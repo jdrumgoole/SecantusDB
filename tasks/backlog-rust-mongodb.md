@@ -661,7 +661,10 @@ These are explicit non-goals. Don't add them without a reason.
       rounds match, and since 2026-11-28 an `insert` of more than 50
       documents takes mongod's read round for the index count that tunes
       its batch size, and a `collMod` of a collection not there takes the
-      same rounds as one of a collection there. Still different,
+      same rounds as one of a collection there; since 2026-11-28 a
+      transaction takes its reads' locks in IX and its statements' profile
+      entries count what the transaction took for each, and a collectionless
+      `aggregate`'s entry is compared with mongod's. Still different,
       measured against a one-member replica set:
       - an `insert` whose batch fails counts an interrupt check for each
         lock on mongod; this server's line prints no `numInterruptChecks`
@@ -672,16 +675,11 @@ These are explicit non-goals. Don't add them without a reason.
       - each global lock taken apart takes an execution ticket, so where
         these locks differ the line's `queues.execution` admissions differ
         too (RM-355);
-      - a statement of a transaction shows the transaction's initial locks
-        in its profile entry on mongod (its line prints `{}` here too since
-        2026-11-17); the entry is not compared yet;
       - a collectionless `aggregate` whose `$lookup` or `$unionWith` reads
-        a collection takes mongod's global IS on its line since 2026-11-18
-        (once, then twice per read of the collection), but its profile
-        entry (one more on mongod) and its line's execution admissions are
-        not compared yet.
+        a collection: its line's execution admissions are not compared yet
+        (RM-355).
       Backlog-ID: RM-357
-      Verify: none -- the interrupt checks are RM-360's and the execution admissions RM-355's; the two profile entries are not measured yet
+      Verify: none -- the interrupt checks are RM-360's and the execution admissions RM-355's
 - [ ] **Some queries have no `queryShapeHash`.** Since 2026-11-07 a
       `find`'s, `distinct`'s and `aggregate`'s line, profile entry and
       `explain` carry mongod's `queryShapeHash` (`secantus-commands`
@@ -1681,13 +1679,14 @@ Still different, all 77:
       `$or` whose clauses mongod pushes into the branches (`OrPushdownTag`;
       9729 for `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`,
       `a_1_c_1` and `b_1_c_1`), an `$or` branch read through
-      `AND_SORTED`, a `$not` over several predicates, `$jsonSchema`, and an
-      `AND_SORTED` winner, and mis-sizes an object `$elemMatch` over
-      several predicates (3486 for `{a: {$lt: 5}, d: {$elemMatch: {e:
-      {$lt: 2}, f: null}}}` over `a_1`, `b_1`, `d.e_1`; this server 3326:
-      no measured figure yet says how its inner `AND` is tagged). Found
-      2026-11-14 (RM-436); object `$elemMatch` sized 2026-11-28.
-      Verify: tests/backlog/test_rm_found_2026_11_08_rm341.py::test_an_object_elem_match_of_two_predicates_reports_its_size
+      `AND_SORTED`, a `$not` over several predicates, `$jsonSchema`, an
+      `AND_SORTED` winner, and an object `$elemMatch` over several
+      predicates read from its index (untagged it is an `ELEM_MATCH_OBJECT`
+      over an `AND`, 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt: 2},
+      f: null}}}` read from `a_1`, sized 2026-11-28; no measured figure yet
+      says how the `AND` is tagged when `d.e_1` wins). Found 2026-11-14
+      (RM-436).
+      Verify: tests/backlog/test_rm_found_2026_11_08_rm341.py::test_an_or_entry_with_or_pushdown_reports_its_size
       Backlog-ID: RM-694
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13

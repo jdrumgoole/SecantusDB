@@ -341,7 +341,9 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
         // ([`elem_match_object`]).
         ["$elemMatch"] => {
             let inner = pred.get_document("$elemMatch").ok()?;
-            if inner.keys().next().is_some_and(|k| !k.starts_with('$')) {
+            let object = inner.keys().next().is_some_and(|k| !k.starts_with('$'))
+                || (inner.len() == 1 && inner.contains_key("$and"));
+            if object {
                 return elem_match_object(inner, tag);
             }
             let mut children = Vec::with_capacity(inner.len());
@@ -380,13 +382,39 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
 /// when the plan read it from the index on `path.<field>`; `tagForSort`
 /// then tags the `ELEM_MATCH_OBJECT` with it too (measured 8.2.11: 3230
 /// for `{a: {$lt: 5}, d: {$elemMatch: {e: 3}}}` over `a_1`, `b_1` and
-/// `d.e_1` on macOS arm64). An inner conjunction of several predicates is
-/// left out: no measured figure says how its `AND` is tagged.
+/// `d.e_1` on macOS arm64). An inner conjunction of several predicates
+/// (canonically `{$and: [...]}`) is an `AND` over one node a predicate
+/// (measured 8.2.11: 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt:
+/// 2}, f: null}}}` read from `a_1`). Read from the index, it is left out:
+/// no measured figure says how that `AND` is tagged.
 fn elem_match_object(inner: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
-    if inner.len() != 1 {
-        return None;
-    }
-    let child = clause_node(inner, tag)?;
+    let preds = match inner.get_array("$and") {
+        Ok(list) if inner.len() == 1 => list
+            .iter()
+            .map(|b| b.as_document().cloned())
+            .collect::<Option<Vec<_>>>()?,
+        _ => inner
+            .iter()
+            .map(|(k, v)| bson::doc! { k: v.clone() })
+            .collect(),
+    };
+    let child = match preds.as_slice() {
+        [] => return None,
+        [one] => clause_node(one, tag)?,
+        _ => {
+            if tag.is_some() {
+                return None;
+            }
+            let mut nodes = Vec::with_capacity(preds.len());
+            for p in &preds {
+                nodes.push(clause_node(p, None)?);
+            }
+            TreeNode {
+                entry: None,
+                children: nodes,
+            }
+        }
+    };
     Some(sort_tagged(TreeNode {
         entry: None,
         children: vec![child],
@@ -546,9 +574,23 @@ mod tests {
         ] {
             assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &[]).is_none());
         }
-        // The object form of `$elemMatch` over several predicates is not built.
+        // The object form of `$elemMatch` over several predicates is not
+        // built when the plan read it from an index.
         let clause = doc! { "a": { "$elemMatch": { "b": 1, "c": 2 } } };
-        assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &[]).is_none());
+        let tags = [ClauseTag::One(a_1("a.b_1"))];
+        assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &tags).is_none());
+    }
+
+    #[test]
+    fn an_untagged_object_elem_match_of_two_predicates_is_an_and() {
+        // `{d: {$elemMatch: {e: {$lt: 2}, f: null}}}`, canonically an
+        // `$and` inside: `ELEM_MATCH_OBJECT` -> `AND` -> two predicates.
+        let clause = doc! { "d": { "$elemMatch": { "$and": [
+            { "e": { "$lt": 2 } }, { "f": null },
+        ] } } };
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &[]).unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].children.len(), 2);
     }
 
     #[test]
