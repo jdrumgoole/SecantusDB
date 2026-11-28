@@ -42,7 +42,8 @@ for each they take (`$addFields`, `$set`, `$unset`, `$project`,
 `$replaceRoot`, `$replaceWith`), each of them pulled once per document and
 once more for the end, a `$limit` after the `$sort` folding into it; and
 a classic `$group` or `$count` after such stages, which pulls them as a
-limited `$sort` does.
+limited `$sort` does, the stages after it passing on its groups as the
+stages before it pass on documents, a `$sort` among them pulling them all.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -542,6 +543,53 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
     "aggregate grouping after an $addFields, batches of 40": (
         _documents(300),
         _pipeline([_ADD, {"$group": {"_id": "$_id"}}], batchSize=40),
+        _PIPELINE,
+    ),
+    # Stages after that `$group` that pass one document on for each tick
+    # once per document returned, and a `$sort` after it pulls every group
+    # (measured 8.2.11, 2026-11-28: 300 groups then a `$project` 15 and a
+    # `getMore` of 5; then a `$sort` 16 and 4).
+    "aggregate grouping after an $addFields, then a $project": (
+        _documents(300),
+        _pipeline([_ADD, {"$group": {"_id": "$y"}}, {"$project": {"k": "$_id"}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, a group each, then a $project": (
+        _documents(300),
+        _pipeline([_ADD, {"$group": {"_id": "$_id"}}, {"$project": {"k": "$_id"}}]),
+        _PIPELINE,
+    ),
+    "aggregate counting after an $addFields, then an $addFields": (
+        _documents(300),
+        _pipeline([_ADD, {"$count": "n"}, {"$addFields": {"m": 1}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort": (
+        _documents(300),
+        _pipeline([_ADD, {"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, a group each, then a $sort": (
+        _documents(300),
+        _pipeline([_ADD, {"$group": {"_id": "$_id"}}, {"$sort": {"_id": -1}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $project, none first": (
+        _documents(300),
+        _pipeline([_ADD, {"$group": {"_id": "$_id"}}, {"$project": {"k": "$_id"}}], batchSize=0),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort and $project, batches of 40": (
+        _documents(300),
+        _pipeline(
+            [_ADD, {"$group": {"_id": "$_id"}}, {"$sort": {"_id": -1}}, {"$project": {"k": 1}}],
+            batchSize=40,
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, a group each, then a $set and $unset": (
+        _documents(300),
+        _pipeline([_ADD, {"$group": {"_id": "$_id"}}, {"$set": {"a": 1}}, {"$unset": "a"}]),
         _PIPELINE,
     ),
 }
