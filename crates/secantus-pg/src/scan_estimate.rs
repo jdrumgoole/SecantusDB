@@ -4405,14 +4405,26 @@ impl PgHandler {
         if !read.contains(&field) {
             read.push(field.clone());
         }
-        let h = self.hash_side(table, filter, &field, &read, &read)?;
+        let mut h = self.hash_side(table, filter, &field, &read, &read)?;
         if h.no_stats || h.default_nd || h.one_row {
             return None;
         }
         // The side read through its key's index is already in the key's
         // order (RP-978); otherwise that index's whole scan is its
-        // ordered path.
+        // ordered path, index-only where the index holds every column the
+        // side reads, its WHERE's included (`check_index_only`), its heap
+        // fetches cut by the visibility map's all-visible fraction.
         let by_key = h.index.is_some() && h.index == h.key_index_name;
+        if !by_key {
+            let quals = costsize::conjuncts(filter);
+            let covered = h.key_index.as_ref().is_some_and(|k| {
+                read.iter().all(|f| k.index.columns.contains(f))
+                    && quals
+                        .as_ref()
+                        .is_some_and(|q| q.iter().all(|(f, _)| k.index.columns.contains(f)))
+            });
+            self.mark_key_only(&mut h, covered);
+        }
         let ordered = if h.key_indexed {
             let k = h.key_index.as_ref()?;
             Some(if by_key {
@@ -9147,6 +9159,13 @@ impl AnalysedSide {
             null_frac: self.hash.stats.1,
             mcv: &self.hash.stats.2,
         }
+    }
+
+    /// The index its ordered path reads, and whether that scan is
+    /// index-only, where one plain B-tree leads with the key (RP-1059).
+    pub(crate) fn ordered_index(&self) -> Option<(String, bool)> {
+        self.hash.key_index.as_ref()?;
+        Some((self.hash.key_index_name.clone()?, self.hash.key_only_read))
     }
 
     /// `mergejoinscansel` of a merge join of this key with `other`'s:
