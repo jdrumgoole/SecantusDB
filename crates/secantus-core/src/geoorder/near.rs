@@ -214,6 +214,12 @@ pub struct NearSearch<P> {
     /// Index entries the ring scans read, and documents they fetched.
     pub keys_examined: i64,
     pub docs_examined: i64,
+    /// Index entries the density estimator's last scan read: each level
+    /// replaces the scan before it, and mongod's operation's line counts the
+    /// one left, which its explain leaves out of its stages and totals
+    /// (mongod 8.2.11: a `find`'s line counts one key more than its explain
+    /// reports, however many levels the estimate took).
+    pub estimate_keys_examined: i64,
     /// What mongod's explain reports of the search so far.
     pub counts: NearCounts,
 }
@@ -232,6 +238,7 @@ impl<P: Clone> NearSearch<P> {
             done: false,
             keys_examined: 0,
             docs_examined: 0,
+            estimate_keys_examined: 0,
             counts: NearCounts::default(),
         }
     }
@@ -279,6 +286,7 @@ impl<P: Clone> NearSearch<P> {
                 let entries = sorted_entries(docs);
                 let sphere = self.measure.index.is_sphere();
                 let works = std::cell::Cell::new(0_i64);
+                let keys = std::cell::Cell::new(0_i64);
                 let any_entry = |geo: &FieldBounds| {
                     let bounds = self.bounds(geo, sphere);
                     let mut scan = IndexScan::new(&entries, &bounds);
@@ -290,6 +298,7 @@ impl<P: Clone> NearSearch<P> {
                         }
                     };
                     works.set(works.get() + scan.counts.works);
+                    keys.set(scan.counts.keys_examined);
                     found
                 };
                 let (centre, full) = (self.measure.near.centre, self.measure.full);
@@ -313,6 +322,7 @@ impl<P: Clone> NearSearch<P> {
                 // A search too small for the next level ends the estimate
                 // on a work of its own, which scans nothing.
                 let init = works.get() + i64::from(cut_short);
+                self.estimate_keys_examined += keys.get();
                 self.counts.works += init;
                 self.counts.need_time += init;
                 self.search = Some(search);

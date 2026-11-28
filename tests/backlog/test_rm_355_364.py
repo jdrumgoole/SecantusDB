@@ -2445,13 +2445,55 @@ def test_a_geo_within_read_counts_what_it_examined(rust_mongo: Any, mongod_rs: A
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_near_read_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 reads a `$near` point through its `2d` index, and its
-    line counts the keys and documents that read examined. This server
-    reads it another way, and counts none."""
+    line counts the keys and documents that read examined, the density
+    estimator's last scan among them (38 keys, where explain says 37). This
+    server left that scan out (37); it now counts it on the line only."""
     query = {"p": {"$near": [0, 0]}}
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.find(query).limit(3)), _points)
+    answers = {s: _counts(_line(lines, "find")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+def _two_indexes(db: Any) -> None:
+    """Forty documents under two single-field indexes a filter on both can use."""
+    db.g.create_index("a")
+    db.g.create_index("b")
+    db.g.insert_many([{"_id": i, "a": i % 4, "b": i % 5} for i in range(40)])
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_distinct_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses a `distinct`'s plan by trial between two
+    indexes, and its line counts what the winner examined (8 keys, 8
+    documents). This server declines a contested plan for a `distinct`, and
+    counts none."""
+    got = _both(rust_mongo, mongod_rs, lambda d: d.g.distinct("a", {"a": 1, "b": 2}), _two_indexes)
+    answers = {s: _counts(_line(lines, "distinct")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+def _scattered(db: Any) -> None:
+    """Thirty points on a slanted line, under a `2d` index."""
+    db.g.create_index([("p", "2d")])
+    db.g.insert_many([{"_id": i, "p": [i * 1.7 - 8, i * 0.9 - 4]} for i in range(30)])
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("centre", [[0.5, 2.3], [40, -40]])
+def test_a_near_read_counts_the_estimators_last_scan(
+    rust_mongo: Any, mongod_rs: Any, centre: list
+) -> None:
+    """A `$near` centre holding no point takes the density estimate several
+    levels; mongod 8.2.11's line counts only the last level's scan (13 and
+    31 keys, one more than explain), not every level's (this server's first
+    attempt counted 32 and 54)."""
+    query = {"p": {"$near": centre}}
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.find(query).limit(4)), _scattered)
     answers = {s: _counts(_line(lines, "find")) for s, (lines, _) in got.items()}
     assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]

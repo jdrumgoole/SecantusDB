@@ -1371,6 +1371,7 @@ impl Stage {
                     t,
                 } = n.as_mut();
                 let (keys, docs) = (search.keys_examined, search.docs_examined);
+                let estimated = search.estimate_keys_examined;
                 let out = {
                     let mut source = NearSource {
                         cx: &*cx,
@@ -1399,7 +1400,9 @@ impl Stage {
                 };
                 let keys = search.keys_examined - keys;
                 let docs = search.docs_examined - docs;
-                cx.keys += keys;
+                // The density estimator's keys count on the operation's line
+                // and not in explain's stages, as mongod's do (RM-363).
+                cx.keys += keys + (search.estimate_keys_examined - estimated);
                 cx.docs += docs;
                 t.keys += keys;
                 t.docs += docs;
