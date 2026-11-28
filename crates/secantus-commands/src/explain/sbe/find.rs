@@ -7,8 +7,8 @@
 //! limit, as `buildCollScan` and `buildLimitSkip` build them, and a simple
 //! projection over them (`buildProjectionSimple`, RM-543): an inclusion or
 //! exclusion of top-level fields. The plan's result is the scanned record,
-//! or the projected one. A sort on top-level fields is built
-//! (`build_sorted`, RM-543). An index-served `find` is not built (`None`),
+//! or the projected one. A sort on top-level fields is built, with a
+//! simple projection under or over it (`build_sorted`, RM-543). An index-served `find` is not built (`None`),
 //! nor a sort on a path, nor a projection of a path, a
 //! computed field or a `$` operator.
 //!
@@ -20,7 +20,7 @@
 //! a slot, then `makeBsonObj` over the record (measured 8.2.11,
 //! 2026-11-14).
 
-use super::expr::{BinOp, Expr};
+use super::expr::{BinOp, Expr, Slot};
 use super::group::{arg_of, scan, Arg, Front, Scanned, Slots};
 use super::stage::Stage;
 use super::Plan;
@@ -95,6 +95,45 @@ fn projection(spec: &Document) -> Option<Projection> {
     })
 }
 
+/// The value `p` makes: `newBsonObj` of the one field the scan read
+/// (its slot in `fields`) for a single inclusion, else `makeBsonObj` over
+/// `record`.
+fn projected(p: &Projection, fields: &[(String, Slot)], record: Slot) -> Option<Expr> {
+    if let Some(field) = p.single() {
+        let slot = fields.iter().find(|(n, _)| n == field)?.1;
+        return Some(Expr::func(
+            "newBsonObj",
+            vec![
+                Expr::Const(Some(Bson::String(field.to_string()))),
+                Expr::Slot(slot),
+            ],
+        ));
+    }
+    Some(Expr::func(
+        "makeBsonObj",
+        vec![
+            Expr::ObjSpec {
+                fields: p.fields.clone(),
+                open: !p.inclusion,
+            },
+            Expr::Slot(record),
+        ],
+    ))
+}
+
+impl Projection {
+    /// The one field an inclusion keeps, `_id` dropped.
+    fn single(&self) -> Option<&str> {
+        (self.inclusion && self.fields.len() == 1).then(|| self.fields[0].as_str())
+    }
+
+    /// Whether every one of `keys` survives the projection.
+    fn keeps(&self, keys: &[(String, bool)]) -> bool {
+        keys.iter()
+            .all(|(k, _)| self.fields.contains(k) == self.inclusion)
+    }
+}
+
 /// The plan for the `find` whose query is `front` and whose projection is
 /// `spec` (`None` or empty: none), over the collection whose UUID is `uuid`.
 pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Option<Plan> {
@@ -143,28 +182,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         mut env,
         query_plan,
     } = scan(&under, uuid, read, &mut slots)?;
-    let value = if single {
-        let field = &p.fields[0];
-        let slot = fields.iter().find(|(n, _)| n == field)?.1;
-        Expr::func(
-            "newBsonObj",
-            vec![
-                Expr::Const(Some(Bson::String(field.clone()))),
-                Expr::Slot(slot),
-            ],
-        )
-    } else {
-        Expr::func(
-            "makeBsonObj",
-            vec![
-                Expr::ObjSpec {
-                    fields: p.fields.clone(),
-                    open: !p.inclusion,
-                },
-                Expr::Slot(record),
-            ],
-        )
-    };
+    let value = projected(&p, &fields, record)?;
     let node = under.nodes() + 1;
     let result = slots.next();
     let mut root = Stage::Project {
@@ -219,7 +237,23 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
 /// its frame the one after the filter's, and the skip a `limitskip none`
 /// over the sort on the skip's slot, with no limit stage (measured 8.2.11,
 /// 2026-11-28). The skip's slot comes before the limit's, as on Linux. `None` for a `seek`.
-pub(super) fn build_sorted(uuid: &str, front: &Front, keys: &[(String, bool)]) -> Option<Plan> {
+///
+/// A projection `spec` of top-level fields goes where mongod's planner
+/// puts it (measured 8.2.11, 2026-11-28): under the sort, its node the
+/// scan's next and its object what the sort carries, when the sort has no
+/// limit and the projection keeps every key; otherwise over the sort and
+/// its skip, the sort carrying the record (or, for one field kept, that
+/// field's slot, the scan reading it with the keys).
+pub(super) fn build_sorted(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    spec: Option<&Document>,
+) -> Option<Plan> {
+    let p = match spec.filter(|p| !p.is_empty()) {
+        Some(spec) => Some(projection(spec)?),
+        None => None,
+    };
     if front.seek.is_some()
         || keys.is_empty()
         || keys.iter().any(|(f, _)| f.is_empty() || f.contains('.'))
@@ -234,9 +268,14 @@ pub(super) fn build_sorted(uuid: &str, front: &Front, keys: &[(String, bool)]) -
         seek: None,
     };
     let mut slots = Slots(0);
-    let read: BTreeSet<String> = keys.iter().map(|(f, _)| f.clone()).collect();
+    let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| f.clone()).collect();
     if read.len() != keys.len() {
         return None;
+    }
+    let before = p.as_ref().filter(|p| front.limit <= 0 && p.keeps(keys));
+    let after = p.as_ref().filter(|_| before.is_none());
+    if let Some(field) = p.as_ref().and_then(Projection::single) {
+        read.insert(field.to_string());
     }
     let Scanned {
         root,
@@ -249,7 +288,35 @@ pub(super) fn build_sorted(uuid: &str, front: &Front, keys: &[(String, bool)]) -
     for (field, _) in keys {
         sources.push(fields.iter().find(|(n, _)| n == field)?.1);
     }
-    let node = under.nodes() + 1;
+    let mut node = under.nodes() + 1;
+    // The projection under the sort: its object is what the sort carries.
+    let (root, carried, query_plan) = match before {
+        Some(p) => {
+            let result = slots.next();
+            let value = projected(p, &fields, record)?;
+            let root = Stage::Project {
+                node,
+                binds: vec![(result, value)],
+                input: Box::new(root),
+            };
+            let plan = doc! {
+                "stage": "PROJECTION_SIMPLE",
+                "planNodeId": node as i32,
+                "transformBy": p.transform_by.clone(),
+                "inputStage": query_plan,
+            };
+            node += 1;
+            (root, result, plan)
+        }
+        None => {
+            // One field kept over the sort: the sort carries its slot.
+            let carried = match after.and_then(Projection::single) {
+                Some(f) => fields.iter().find(|(n, _)| n == f)?.1,
+                None => record,
+            };
+            (root, carried, query_plan)
+        }
+    };
     let mut binds = Vec::new();
     let mut sort_keys = Vec::new();
     for ((_, desc), source) in keys.iter().zip(&sources) {
@@ -337,7 +404,7 @@ pub(super) fn build_sorted(uuid: &str, front: &Front, keys: &[(String, bool)]) -
     let root = Stage::Sort {
         node,
         keys: sort_keys,
-        outputs: vec![record],
+        outputs: vec![carried],
         limit,
         limit_expr,
         input: Box::new(project),
@@ -374,9 +441,29 @@ pub(super) fn build_sorted(uuid: &str, front: &Front, keys: &[(String, bool)]) -
     } else {
         (root, sort)
     };
+    let top = node + u32::from(skip.is_some());
+    let (root, result, query_plan) = match after {
+        Some(p) => {
+            let result = slots.next();
+            let value = projected(p, &fields, record)?;
+            let root = Stage::Project {
+                node: top + 1,
+                binds: vec![(result, value)],
+                input: Box::new(root),
+            };
+            let plan = doc! {
+                "stage": "PROJECTION_SIMPLE",
+                "planNodeId": (top + 1) as i32,
+                "transformBy": p.transform_by.clone(),
+                "inputStage": query_plan,
+            };
+            (root, result, plan)
+        }
+        None => (root, carried, query_plan),
+    };
     Some(Plan {
         root,
-        result: record,
+        result,
         env,
         query_plan,
         eof: false,
@@ -836,7 +923,8 @@ mod tests {
     fn sort_plans_are_mongods() {
         let gt1 = || front(doc! { "x": { "$gt": 1 } }, 0, 0);
         let sorted = |f: &Front, field: &str, desc: bool| {
-            let plan = super::build_sorted("u", f, &[(field.to_string(), desc)]).expect("built");
+            let plan =
+                super::build_sorted("u", f, &[(field.to_string(), desc)], None).expect("built");
             let sbp = plan.winning_plan(false);
             let sbp = sbp.get_document("slotBasedPlan").unwrap();
             (
@@ -870,7 +958,7 @@ mod tests {
             k.iter().map(|(f, d)| (f.to_string(), *d)).collect()
         };
         let multi = |f: &Front, k: &[(&str, bool)]| {
-            let plan = super::build_sorted("u", f, &keys(k)).expect("built");
+            let plan = super::build_sorted("u", f, &keys(k), None).expect("built");
             let sbp = plan.winning_plan(false);
             let sbp = sbp.get_document("slotBasedPlan").unwrap();
             sbp.get_str("stages").unwrap().to_string()
@@ -923,6 +1011,37 @@ mod tests {
              [1] scan s1 s2 none none none none none none [s3 = y, s4 = x] @\"u\" true false "
         );
         // Not built: a path.
-        assert!(super::build_sorted("u", &gt1(), &[("d.e".to_string(), false)]).is_none());
+        assert!(super::build_sorted("u", &gt1(), &[("d.e".to_string(), false)], None).is_none());
+    }
+
+    /// A projection under the sort when it keeps the key and there is no
+    /// limit, over it otherwise (mongod 8.2.11, 2026-11-28).
+    #[test]
+    fn projected_sort_plans_are_mongods() {
+        let stages = |f: &Front, p: bson::Document| {
+            let keys = [("y".to_string(), false)];
+            let plan = super::build_sorted("u", f, &keys, Some(&p)).expect("built");
+            let sbp = plan.winning_plan(false);
+            let sbp = sbp.get_document("slotBasedPlan").unwrap();
+            sbp.get_str("stages").unwrap().to_string()
+        };
+        let gt1 = |skip, limit| front(doc! { "x": { "$gt": 1 } }, skip, limit);
+        assert_eq!(
+            stages(&gt1(0, 0), doc! { "y": 1 }),
+            "[3] sort [s6] [asc] [s5] \n\
+             [3] project [s6 = getSortKeyAsc(s3)] \n\
+             [2] project [s5 = makeBsonObj(MakeObjSpec([y, _id], Closed, RetNothing, 0), s1)] \n\
+             [1] filter {traverseF(s4, lambda(l2.0) { ((move(l2.0) > 1) ?: false) }, false)} \n\
+             [1] scan s1 s2 none none none none none none [s3 = y, s4 = x] @\"u\" true false "
+        );
+        assert_eq!(
+            stages(&gt1(1, 0), doc! { "_id": 0, "x": 1 }),
+            "[4] project [s7 = newBsonObj(\"x\", s3)] \n\
+             [3] limitskip none s6 \n\
+             [2] sort [s5] [asc] [s3] \n\
+             [2] project [s5 = getSortKeyAsc(s4)] \n\
+             [1] filter {traverseF(s3, lambda(l2.0) { ((move(l2.0) > 1) ?: false) }, false)} \n\
+             [1] scan s1 s2 none none none none none none [s3 = x, s4 = y] @\"u\" true false "
+        );
     }
 }

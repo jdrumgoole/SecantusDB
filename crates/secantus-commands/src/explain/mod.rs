@@ -1383,11 +1383,6 @@ fn front_runs_in_sbe(
     sbe_pushdown(storage, db, &s.coll, &hoisted, s.hint.as_ref(), collation).is_some()
 }
 
-/// The read has a projection that is not empty.
-fn projected_find(s: &Shape) -> bool {
-    s.projection.as_ref().is_some_and(|p| !p.is_empty())
-}
-
 /// A `find` command of a collection, not a view's pipeline.
 fn plain_find(s: &Shape) -> bool {
     matches!(s.kind, Kind::Find) && !s.pipeline
@@ -2674,12 +2669,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 }
             );
             // A sort on top-level fields over a forward collection scan,
-            // with no projection (RM-543): `sort` over a `project` of its
-            // keys.
+            // a simple projection under or over it (RM-543): `sort` over a
+            // `project` of its keys.
             let sorted = s
                 .sort
                 .as_ref()
-                .filter(|d| !d.is_empty() && own_read && !projected_find(s))
+                .filter(|d| !d.is_empty() && own_read)
                 .and_then(|d| {
                     d.iter()
                         .map(|(k, v)| match v {
@@ -2699,7 +2694,10 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         keeps_metadata: false,
                         input,
                         ..
-                    } if matches!(**input, Node::CollScan { backward: false, .. })
+                    } if matches!(
+                        input.without_paging(),
+                        Node::CollScan { backward: false, .. }
+                    )
                 );
             let scan = scan || sort_scan;
             let simple = (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan)
@@ -2722,7 +2720,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // An `aggregate`'s projection is not built here.
             let projected = s.projection.as_ref().is_some_and(|p| !p.is_empty());
             let built = |()| match added.as_slice() {
-                [] if sort_scan => sbe::sorted_plan(&uuid, &on, sorted.as_ref()?),
+                [] if sort_scan => {
+                    sbe::sorted_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
+                }
                 [] if own_read => sbe::find_plan(&uuid, &on, s.projection.as_ref()),
                 _ if projected => None,
                 [] => sbe::find_plan(&uuid, &on, None),
