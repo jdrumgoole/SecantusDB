@@ -2538,8 +2538,10 @@ a regression test.
       unannotated: a LEFT join with a WHERE (unpriced too, RP-379, but
       for one testing its nullable side `IS NULL`, priced since RP-1130,
       whose own `Rows Removed by Filter` is not printed either), a
-      parameterized inner index scan with its own Filter, a Merge Join (its
-      Sorts' `Sort Method`), a hash table past `hash_mem` (several
+      parameterized inner index scan with its own Filter, a Merge Join
+      other than one of two Sorts over Seq Scans on one key (counted since
+      2026-11-28, RP-1033: an inner side an Index Scan reads, a join
+      filter, several keys), a hash table past `hash_mem` (several
       batches), and a join with an inner-unique inner side. A chain whose
       lower join is a Hash Join (`z join kz on z.a = kz.a join z z2 on
       z2.a < kz.a`) is counted since 2026-11-15, but is not priced: the
@@ -3863,21 +3865,33 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       the loop's 60.16).
       Verify: none -- no shape measured reaches it: PostgreSQL hashes every join of an expression key against a unique column built so far, up to 100,000 rows a side and at the smallest work_mem
       Backlog-ID: RP-1128
-- [ ] **ANALYZE of a merge join on an expression key counts nothing
-      below it.** `explain (analyze, costs off, timing off, summary off)
-      select * from e join e e2 on e.b = e2.b || 'x'` prints, in
-      PostgreSQL 15.19, `actual rows` on both Sorts and both scans, and
-      `Sort Method: quicksort  Memory: 71kB` (the column side) and `79kB`
-      (the expression side) on the Sorts; here only the Merge Join's own
-      `actual rows=0`. The inner Sort's `actual rows=901`, not 1000: the
-      merge stops reading it once the outer side runs out
-      (`ExecMergeJoin`), so a count must replay the merge, not count the
-      table. `analyze_join_children` (`join_analyze.rs`) recounts only
-      Hash Joins and Nested Loops; no Merge Join is recounted, on a column
-      key either. Measured on the 15.19 reference on port 5415 (found
-      while working RP-981).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a merge join on an expression key]
-      Backlog-ID: RP-1033
+- [ ] **EXPLAIN ANALYZE of a Sort prints no `Sort Method`, and no
+      counts below it.** `explain (analyze, costs off, timing off, summary
+      off) select * from e order by b` (`e` 1,000 rows, analysed) prints
+      `Sort (actual rows=1000 loops=1)` over a bare `Seq Scan on e`; a
+      private PostgreSQL 15.20 cluster prints `Sort Method: quicksort
+      Memory: 71kB` under the Sort Key and `actual rows=1000` on the scan.
+      Since 2026-11-28 a Merge Join's Sorts print both
+      (`join_analyze::tuplesort_space`, a transcription of `tuplesort.c`'s
+      memory accounting); a plain Sort needs its input's target list (the
+      ORDER BY's expressions after the columns read), a bounded sort under
+      a LIMIT (`top-N heapsort`, its tuples in an aset.c context), and a
+      Sort over a join or an aggregate. Found while working RP-1033.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort prints its method and counts its scan]
+      Backlog-ID: RP-1296
+
+- [ ] **A FULL JOIN on an expression key is a Nested Loop.** `explain
+      (costs off) select * from e full join e e2 on e.b = e2.b || 'x'` is
+      a `Nested Loop Full Join` with `Join Filter: (e.b = (e2.b ||
+      'x'::text))` here; a private PostgreSQL 15.20 cluster prints a `Merge
+      Full Join` of two Sorts, `Merge Cond: (e.b = ((e2.b ||
+      'x'::text)))`, and `... on e.a = e2.a + 1` a `Hash Full Join`. The
+      rows match. Inner, LEFT and anti joins on such a key are priced hash
+      and merge joins since RP-981; a FULL one is not. Found while working
+      RP-1033.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key is a merge join]
+      Backlog-ID: RP-1297
+
 
 ## Found while working RP-1130 (2026-11-28)
 

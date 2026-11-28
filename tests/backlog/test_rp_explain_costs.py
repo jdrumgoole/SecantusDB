@@ -7626,7 +7626,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # its Sorts, each Sort's method and memory, and its scans; the inner
     # Sort returns the 901 rows the merge read before the outer side ran out.
     "analyze of a merge join on an expression key": (
-        "RP-1033",
+        "RP-1033:fixed",
         _ANALYSED,
         "explain (analyze, costs off, timing off, summary off)"
         " select * from e join e e2 on e.b = e2.b || 'x'",
@@ -7641,6 +7641,129 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Sort Key: ((e2.b || 'x'::text))",
             "        Sort Method: quicksort  Memory: 79kB",
             "        ->  Seq Scan on e e2 (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the inner Sort counts
+    # each row the merge re-read after restoring its mark, 99,901 for the
+    # 100 groups of 1,000 (RP-1033).
+    "analyze of a merge join re-reads each inner group": (
+        "RP-1033:fixed",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e join e e2 on e.b || '' = e2.b",
+        [
+            "Merge Join (actual rows=100000 loops=1)",
+            "  Merge Cond: (((e.b || ''::text)) = e2.b)",
+            "  ->  Sort (actual rows=1000 loops=1)",
+            "        Sort Key: ((e.b || ''::text))",
+            "        Sort Method: quicksort  Memory: 79kB",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Sort (actual rows=99901 loops=1)",
+            "        Sort Key: e2.b",
+            "        Sort Method: quicksort  Memory: 71kB",
+            "        ->  Seq Scan on e e2 (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a filtered side sorts
+    # the rows its Filter keeps, and the key expression's side holds the
+    # column it reads beside the value it computes (RP-1033).
+    "analyze of a merge join over a filtered scan": (
+        "RP-1033:fixed",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e join e e2 on e.b = e2.b || 'xxxxxxxxxxxxxxxxxxxxx'"
+        " where e.a < 500",
+        [
+            "Merge Join (actual rows=0 loops=1)",
+            "  Merge Cond: (e.b = ((e2.b || 'xxxxxxxxxxxxxxxxxxxxx'::text)))",
+            "  ->  Sort (actual rows=499 loops=1)",
+            "        Sort Key: e.b",
+            "        Sort Method: quicksort  Memory: 48kB",
+            "        ->  Seq Scan on e (actual rows=499 loops=1)",
+            "              Filter: (a < 500)",
+            "              Rows Removed by Filter: 501",
+            "  ->  Sort (actual rows=901 loops=1)",
+            "        Sort Key: ((e2.b || 'xxxxxxxxxxxxxxxxxxxxx'::text))",
+            "        Sort Method: quicksort  Memory: 95kB",
+            "        ->  Seq Scan on e e2 (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a Merge Left Join
+    # (RP-1033).
+    "analyze of a merge left join on an expression key": (
+        "RP-1033:fixed",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e left join e e2 on e.b = e2.b || 'x'",
+        [
+            "Merge Left Join (actual rows=1000 loops=1)",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  ->  Sort (actual rows=1000 loops=1)",
+            "        Sort Key: e.b",
+            "        Sort Method: quicksort  Memory: 71kB",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Sort (actual rows=901 loops=1)",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        Sort Method: quicksort  Memory: 79kB",
+            "        ->  Seq Scan on e e2 (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the outer side's
+    # first NULL key ends an inner merge join, so its Sort returns only the
+    # 259 rows before it (`MJEvalOuterValues`, RP-1033).
+    "analyze of a merge join stops at a null key": (
+        "RP-1033:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g, case when g % 7 = 0 then null"
+            " else 'v' || (g % 5) end from generate_series(1, 300) g",
+            "analyze n",
+        ],
+        "explain (analyze, costs off, timing off, summary off)"
+        " select n.a from n join e on n.b = e.b || ''",
+        [
+            "Merge Join (actual rows=25800 loops=1)",
+            "  Merge Cond: (n.b = ((e.b || ''::text)))",
+            "  ->  Sort (actual rows=259 loops=1)",
+            "        Sort Key: n.b",
+            "        Sort Method: quicksort  Memory: 39kB",
+            "        ->  Seq Scan on n (actual rows=300 loops=1)",
+            "  ->  Sort (actual rows=25801 loops=1)",
+            "        Sort Key: ((e.b || ''::text))",
+            "        Sort Method: quicksort  Memory: 71kB",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a Sort's ANALYZE
+    # prints its method and memory and counts its scan (found while
+    # working RP-1033).
+    "analyze of a sort prints its method and counts its scan": (
+        "RP-1296",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e order by b",
+        [
+            "Sort (actual rows=1000 loops=1)",
+            "  Sort Key: b",
+            "  Sort Method: quicksort  Memory: 71kB",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a FULL join on an
+    # expression key is a merge join (found while working RP-1033).
+    "a full join on an expression key is a merge join": (
+        "RP-1297",
+        _ANALYSED,
+        "explain (costs off) select * from e full join e e2 on e.b = e2.b || 'x'",
+        [
+            "Merge Full Join",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  ->  Sort",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e",
+            "  ->  Sort",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on e e2",
         ],
     ),
     # ------------- RP-1133 an anti join against a primary key

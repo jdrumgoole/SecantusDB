@@ -187,6 +187,340 @@ fn build_hash(lens: &[usize], nbuckets: usize, space_allowed: usize) -> Option<H
     })
 }
 
+/// `INITIAL_MEMTUPSIZE`: `Max(1024, ALLOCSET_SEPARATE_THRESHOLD /
+/// sizeof(SortTuple) + 1)`.
+const INITIAL_MEMTUPSIZE: usize = 1024;
+/// `sizeof(SortTuple)`.
+const SORT_TUPLE: usize = 24;
+/// `ALLOC_CHUNKHDRSZ`: the memtuples array is an aset.c chunk of its own,
+/// past `allocChunkLimit`.
+const ALLOC_CHUNKHDRSZ: usize = 16;
+/// `Generation_CHUNKHDRSZ`: an unbounded sort keeps its tuples in a
+/// generation.c context (`tuplesort_begin_common`).
+const GENERATION_CHUNKHDRSZ: usize = 24;
+/// `MaxAllocHugeSize`.
+const MAX_ALLOC_HUGE: usize = usize::MAX / 2;
+
+/// The bytes an unbounded tuplesort holds once its input is in
+/// (`allowedMem - availMem`, the `maxSpace` `show_sort_info` prints),
+/// given each tuple's `t_len` -- or none, for a sort of pass-by-value
+/// datums, which keeps each in its SortTuple (`tuplesort_putdatum`) --
+/// and `work_mem` in kB. `None` where it would spill to tape (an external
+/// merge, not modelled). Transcribes `tuplesort_begin_common`,
+/// `copytup_heap`'s `USEMEM`, `puttuple_common` and `grow_memtuples`.
+fn tuplesort_space(lens: &[usize], datums: usize, work_mem_kb: usize) -> Option<usize> {
+    let allowed = work_mem_kb.max(64) as i64 * 1024;
+    let array = |n: usize| ((n * SORT_TUPLE + 7) & !7) as i64 + ALLOC_CHUNKHDRSZ as i64;
+    let mut avail = allowed;
+    let mut memtupsize = INITIAL_MEMTUPSIZE;
+    let mut grow = true;
+    avail -= array(memtupsize);
+    let n = if lens.is_empty() { datums } else { lens.len() };
+    for i in 0..n {
+        if let Some(len) = lens.get(i) {
+            avail -= (((len + 7) & !7) + GENERATION_CHUNKHDRSZ) as i64;
+        }
+        if i >= memtupsize - 1 && grow {
+            // `grow_memtuples`.
+            let used = allowed - avail;
+            let mut new = if used <= avail {
+                if memtupsize < (i32::MAX as usize) / 2 {
+                    memtupsize * 2
+                } else {
+                    grow = false;
+                    i32::MAX as usize
+                }
+            } else {
+                grow = false;
+                let ratio = allowed as f64 / used as f64;
+                ((memtupsize as f64 * ratio).min(i32::MAX as f64)) as usize
+            };
+            if new <= memtupsize {
+                grow = false;
+            } else {
+                if new >= MAX_ALLOC_HUGE / SORT_TUPLE {
+                    new = MAX_ALLOC_HUGE / SORT_TUPLE;
+                    grow = false;
+                }
+                if avail < ((new - memtupsize) * SORT_TUPLE) as i64 {
+                    grow = false;
+                } else {
+                    avail += array(memtupsize);
+                    memtupsize = new;
+                    avail -= array(memtupsize);
+                }
+            }
+        }
+        // Past the array or the memory, the sort goes to tape.
+        if i + 1 >= memtupsize || avail < 0 {
+            return None;
+        }
+    }
+    usize::try_from(allowed - avail).ok()
+}
+
+/// What `ExecMergeJoin` read from each side and returned.
+#[derive(Debug, PartialEq, Eq)]
+struct MergeReplay {
+    outer: usize,
+    inner: usize,
+    rows: usize,
+}
+
+/// A merge join's flags (`ExecInitMergeJoin`).
+#[derive(Clone, Copy)]
+struct MergeKind {
+    fill_outer: bool,
+    fill_inner: bool,
+    anti: bool,
+    single_match: bool,
+    skip_mark_restore: bool,
+}
+
+/// `ExecMergeJoin` over sides already sorted on their one key, ascending
+/// with NULLs last (`None`), with no join filter and no qual: the tuples
+/// it fetched from each side -- what their Sorts count, a tuple re-read
+/// after `ExecRestrPos` once more -- and the rows it returned. `None`
+/// where two keys do not compare, or the inner side never ran (its Sort
+/// prints `never executed`, not modelled).
+fn replay_merge_join(
+    outer: &[Option<Bson>],
+    inner: &[Option<Bson>],
+    k: MergeKind,
+) -> Option<MergeReplay> {
+    #[derive(Clone, Copy)]
+    enum St {
+        InitOuter,
+        InitInner,
+        JoinTuples,
+        NextInner,
+        NextOuter,
+        TestOuter,
+        SkipTest,
+        SkipOuterAdvance,
+        SkipInnerAdvance,
+        EndOuter,
+        EndInner,
+    }
+    #[derive(PartialEq)]
+    enum Eval {
+        Matchable,
+        NonMatchable,
+        End,
+    }
+    // `MJEvalOuterValues` / `MJEvalInnerValues`: a NULL key sorted last
+    // ends the join unless that side is filled.
+    let eval = |side: &[Option<Bson>], at: Option<usize>, fill: bool| match at {
+        None => Eval::End,
+        Some(i) if side[i].is_some() => Eval::Matchable,
+        Some(_) if fill => Eval::NonMatchable,
+        Some(_) => Eval::End,
+    };
+    let cmp = |o: usize, i: usize| -> Option<std::cmp::Ordering> {
+        secantus_pgplan::compare_values(outer[o].as_ref()?, inner[i].as_ref()?)
+    };
+    // Each side's cursor: the next tuple a fetch returns.
+    let (mut op, mut ip) = (0usize, 0usize);
+    let mut r = MergeReplay {
+        outer: 0,
+        inner: 0,
+        rows: 0,
+    };
+    let mut inner_ran = false;
+    let mut fetch_outer = |r: &mut MergeReplay| -> Option<usize> {
+        (op < outer.len()).then(|| {
+            op += 1;
+            r.outer += 1;
+            op - 1
+        })
+    };
+    let fetch_inner = |r: &mut MergeReplay, ip: &mut usize, ran: &mut bool| -> Option<usize> {
+        *ran = true;
+        (*ip < inner.len()).then(|| {
+            *ip += 1;
+            r.inner += 1;
+            *ip - 1
+        })
+    };
+    let (mut outer_slot, mut inner_slot, mut marked): (Option<usize>, Option<usize>, usize) =
+        (None, None, 0);
+    // A fill (`MJFillOuter`) returns its row and resumes in the same
+    // state with the tuple marked matched, so that state's fetch follows
+    // at once: the row is counted and the flag reset here in one pass.
+    let (mut matched_outer, mut matched_inner) = (false, false);
+    let mut st = St::InitOuter;
+    loop {
+        match st {
+            St::InitOuter => {
+                outer_slot = fetch_outer(&mut r);
+                match eval(outer, outer_slot, k.fill_outer) {
+                    Eval::Matchable => st = St::InitInner,
+                    Eval::NonMatchable => {
+                        if k.fill_outer {
+                            r.rows += 1;
+                        }
+                    }
+                    Eval::End if k.fill_inner => {
+                        st = St::EndOuter;
+                        matched_inner = true;
+                    }
+                    Eval::End => break,
+                }
+            }
+            St::InitInner => {
+                inner_slot = fetch_inner(&mut r, &mut ip, &mut inner_ran);
+                match eval(inner, inner_slot, k.fill_inner) {
+                    Eval::Matchable => st = St::SkipTest,
+                    Eval::NonMatchable => {
+                        if k.fill_inner {
+                            r.rows += 1;
+                        }
+                    }
+                    Eval::End if k.fill_outer => {
+                        st = St::EndInner;
+                        matched_outer = false;
+                    }
+                    Eval::End => break,
+                }
+            }
+            St::JoinTuples => {
+                st = St::NextInner;
+                matched_outer = true;
+                matched_inner = true;
+                if k.anti {
+                    st = St::NextOuter;
+                } else {
+                    if k.single_match {
+                        st = St::NextOuter;
+                    }
+                    r.rows += 1;
+                }
+            }
+            St::NextInner => {
+                if k.fill_inner && !matched_inner {
+                    r.rows += 1;
+                }
+                inner_slot = fetch_inner(&mut r, &mut ip, &mut inner_ran);
+                matched_inner = false;
+                st = match eval(inner, inner_slot, k.fill_inner) {
+                    Eval::Matchable => match cmp(outer_slot?, inner_slot?)? {
+                        std::cmp::Ordering::Equal => St::JoinTuples,
+                        std::cmp::Ordering::Less => St::NextOuter,
+                        // "mergejoin input data is out of order"
+                        std::cmp::Ordering::Greater => return None,
+                    },
+                    Eval::NonMatchable => St::NextOuter,
+                    Eval::End => {
+                        inner_slot = None;
+                        St::NextOuter
+                    }
+                };
+            }
+            St::NextOuter => {
+                if k.fill_outer && !matched_outer {
+                    r.rows += 1;
+                }
+                outer_slot = fetch_outer(&mut r);
+                matched_outer = false;
+                match eval(outer, outer_slot, k.fill_outer) {
+                    Eval::Matchable => st = St::TestOuter,
+                    Eval::NonMatchable => st = St::NextOuter,
+                    Eval::End if k.fill_inner && inner_slot.is_some() => st = St::EndOuter,
+                    Eval::End => break,
+                }
+            }
+            St::TestOuter => match cmp(outer_slot?, marked)? {
+                std::cmp::Ordering::Equal => {
+                    if !k.skip_mark_restore {
+                        // `ExecRestrPos`: the next fetch re-reads the
+                        // tuple after the mark.
+                        ip = marked + 1;
+                        inner_slot = Some(marked);
+                    }
+                    st = St::JoinTuples;
+                }
+                std::cmp::Ordering::Greater => match eval(inner, inner_slot, k.fill_inner) {
+                    Eval::Matchable => st = St::SkipTest,
+                    Eval::NonMatchable => st = St::SkipInnerAdvance,
+                    Eval::End if k.fill_outer => st = St::EndInner,
+                    Eval::End => break,
+                },
+                std::cmp::Ordering::Less => return None,
+            },
+            St::SkipTest => match cmp(outer_slot?, inner_slot?)? {
+                std::cmp::Ordering::Equal => {
+                    // `ExecMarkPos` (unless skipped) and `MarkInnerTuple`.
+                    marked = inner_slot?;
+                    st = St::JoinTuples;
+                }
+                std::cmp::Ordering::Less => st = St::SkipOuterAdvance,
+                std::cmp::Ordering::Greater => st = St::SkipInnerAdvance,
+            },
+            St::SkipOuterAdvance => {
+                if k.fill_outer && !matched_outer {
+                    r.rows += 1;
+                }
+                outer_slot = fetch_outer(&mut r);
+                matched_outer = false;
+                match eval(outer, outer_slot, k.fill_outer) {
+                    Eval::Matchable => st = St::SkipTest,
+                    Eval::NonMatchable => st = St::SkipOuterAdvance,
+                    Eval::End if k.fill_inner && inner_slot.is_some() => st = St::EndOuter,
+                    Eval::End => break,
+                }
+            }
+            St::SkipInnerAdvance => {
+                if k.fill_inner && !matched_inner {
+                    r.rows += 1;
+                }
+                inner_slot = fetch_inner(&mut r, &mut ip, &mut inner_ran);
+                matched_inner = false;
+                match eval(inner, inner_slot, k.fill_inner) {
+                    Eval::Matchable => st = St::SkipTest,
+                    Eval::NonMatchable => st = St::SkipInnerAdvance,
+                    Eval::End if k.fill_outer && outer_slot.is_some() => st = St::EndInner,
+                    Eval::End => break,
+                }
+            }
+            St::EndOuter => {
+                if !matched_inner {
+                    r.rows += 1;
+                }
+                inner_slot = fetch_inner(&mut r, &mut ip, &mut inner_ran);
+                matched_inner = false;
+                if inner_slot.is_none() {
+                    break;
+                }
+            }
+            St::EndInner => {
+                if !matched_outer {
+                    r.rows += 1;
+                }
+                outer_slot = fetch_outer(&mut r);
+                matched_outer = false;
+                if outer_slot.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    inner_ran.then_some(r)
+}
+
+/// A row's merge key: its key field's value, or the key expression's
+/// over it, `None` for NULL; `Err` where the expression errors.
+fn merge_key_of(d: &Document, k: &crate::scan_estimate::HashKey) -> Result<Option<Bson>, ()> {
+    let v = match &k.expr {
+        None => d.get(&k.field).cloned().unwrap_or(Bson::Null),
+        Some((name, expr)) => {
+            let mut row = Document::new();
+            row.insert(name.clone(), d.get(&k.field).cloned().unwrap_or(Bson::Null));
+            secantus_pgplan::apply_row_expr(expr, &row).map_err(|_| ())?
+        }
+    };
+    Ok((!matches!(v, Bson::Null)).then_some(v))
+}
+
 impl PgHandler {
     /// Annotate a join's children with what running it counted (RP-386).
     /// `actual` is the rows the join itself returned.
@@ -201,6 +535,8 @@ impl PgHandler {
         }
         if tree.name.starts_with("Hash") && tree.name.ends_with(" Join") {
             self.analyze_hash_join(tree, sel, actual);
+        } else if tree.name.starts_with("Merge ") && tree.name.ends_with(" Join") {
+            self.analyze_merge_join(tree, sel, actual);
         } else if tree.name.starts_with("Nested Loop") {
             if tree.children[1].name == "Materialize"
                 && tree.children[1]
@@ -233,6 +569,140 @@ impl PgHandler {
         if let Some(counts) = self.count_hash_join(tree, sel, Some(actual), &[]) {
             apply_hash_counts(tree, &counts);
         }
+    }
+
+    /// A Merge Join of two Sorts, each over a Seq Scan (bare or with its
+    /// own Filter), on one key, its only qual (RP-1033): each Sort's rows
+    /// as the merge read them -- it stops reading a side once the other
+    /// runs out, and re-reads a group of inner rows for each outer row
+    /// that matches it -- and its quicksort's memory, and each scan's rows.
+    fn analyze_merge_join(
+        &self,
+        tree: &mut PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) {
+        if let Some(c) = self.count_merge_join(tree, sel, actual) {
+            let removed = |read: usize, kept: usize, n: &PlanNode| {
+                (!n.details.is_empty()).then(|| read - kept)
+            };
+            for (sort, side) in tree.children.iter_mut().zip(c) {
+                sort.actual_rows = Some(side.fetched);
+                sort.sort_space = Some(side.space);
+                let scan = &mut sort.children[0];
+                scan.removed_by_filter = removed(side.read, side.kept, scan);
+                scan.actual_rows = Some(side.kept);
+            }
+        }
+    }
+
+    /// [`Self::analyze_merge_join`]'s counts, outer side first; `None`
+    /// where any cannot be accounted for exactly.
+    fn count_merge_join(
+        &self,
+        tree: &PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) -> Option<[MergeSideCounts; 2]> {
+        if tree.children.len() != 2
+            || tree.details.len() != 1
+            || tree.details[0].0 != "Merge Cond"
+            || tree.details[0].1.contains(" AND ")
+        {
+            return None;
+        }
+        let (fill_outer, fill_inner, anti, semi) = match tree.name.as_str() {
+            "Merge Join" => (false, false, false, false),
+            "Merge Left Join" => (true, false, false, false),
+            "Merge Right Join" => (false, true, false, false),
+            "Merge Full Join" => (true, true, false, false),
+            "Merge Anti Join" => (true, false, true, false),
+            "Merge Semi Join" => (false, false, false, true),
+            _ => return None,
+        };
+        let mut scans = Vec::new();
+        for sort in &tree.children {
+            if sort.name != "Sort" || sort.children.len() != 1 {
+                return None;
+            }
+            scans.push(filtered_seq_scan(&sort.children[0])?);
+        }
+        let sides = self.merge_join_reads(sel, &scans[0].1, &scans[1].1)?;
+        let work_mem = self.kb_setting("work_mem", 4096);
+        let mut keys: Vec<Vec<Option<Bson>>> = Vec::new();
+        let mut counts = Vec::new();
+        for ((sort, (table, alias)), side) in tree.children.iter().zip(&scans).zip(&sides) {
+            let (docs, read) = self.scan_rows(sel, &sort.children[0], table, alias)?;
+            if docs.is_empty() {
+                return None;
+            }
+            let def = self.defined_table(table)?;
+            let mut side_keys = Vec::with_capacity(docs.len());
+            let mut lens = Vec::with_capacity(docs.len());
+            // One pass-by-value column sorted on itself is a datum sort.
+            let datum = side.key_type.is_none()
+                && side.read.len() == 1
+                && def
+                    .columns
+                    .iter()
+                    .find(|c| c.field() == side.read[0])
+                    .is_some_and(|c| heap::type_byval(&c.pg_type));
+            for d in &docs {
+                let key = merge_key_of(d, &side.key).ok()?;
+                if !datum {
+                    let computed: Vec<(secantus_pgcatalog::Column, Option<Bson>)> = side
+                        .key_type
+                        .iter()
+                        .map(|t| (secantus_pgcatalog::Column::new("", t, false), key.clone()))
+                        .collect();
+                    lens.push(heap::minimal_tuple_len_with(
+                        &def, d, &side.read, &computed,
+                    )?);
+                }
+                side_keys.push(key);
+            }
+            let space = tuplesort_space(&lens, docs.len(), work_mem)?;
+            // Ascending, NULLs last, as the Sort leaves them for the merge.
+            let mut failed = false;
+            side_keys.sort_by(|a, b| match (a, b) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => secantus_pgplan::compare_values(x, y).unwrap_or_else(|| {
+                    failed = true;
+                    std::cmp::Ordering::Equal
+                }),
+            });
+            if failed {
+                return None;
+            }
+            keys.push(side_keys);
+            counts.push(MergeSideCounts {
+                fetched: 0,
+                space,
+                read,
+                kept: docs.len(),
+            });
+        }
+        // `single_match` (`ExecInitMergeJoin`): an inner-unique join, or a
+        // semi join. `skip_mark_restore` (`final_cost_mergejoin`): those,
+        // or an anti join, whose merge clause is its only join clause.
+        let unique = tree.inner_unique;
+        let kind = MergeKind {
+            fill_outer,
+            fill_inner,
+            anti,
+            single_match: unique || semi,
+            skip_mark_restore: unique || semi || anti,
+        };
+        let replay = replay_merge_join(&keys[0], &keys[1], kind)?;
+        if replay.rows != actual {
+            return None;
+        }
+        counts[0].fetched = replay.outer;
+        counts[1].fetched = replay.inner;
+        let mut it = counts.into_iter();
+        Some([it.next()?, it.next()?])
     }
 
     /// A Hash Join's children counted, without touching the tree. `top`
@@ -1113,6 +1583,17 @@ enum OuterCounts {
     Hash(Box<HashCounts>),
 }
 
+/// What running a Merge Join counted on one side.
+struct MergeSideCounts {
+    /// The tuples the merge fetched from the Sort.
+    fetched: usize,
+    /// The Sort's `maxSpace`, in bytes.
+    space: usize,
+    /// The rows the scan read, and those its Filter kept.
+    read: usize,
+    kept: usize,
+}
+
 /// What running a Hash Join counted at each of its nodes.
 struct HashCounts {
     n_outer: usize,
@@ -1252,5 +1733,136 @@ mod tests {
         assert_eq!(per_loop(499_500, 1000), 500);
         assert_eq!(per_loop(10, 4), 2);
         assert_eq!(per_loop(14, 4), 4);
+    }
+
+    /// Each figure a private PostgreSQL 15.20 cluster printed for these
+    /// tuple lengths at the default `work_mem` (RP-1033).
+    #[test]
+    fn a_quicksort_holds_its_array_and_its_tuples() {
+        let kb =
+            |lens: &[usize], n: usize| tuplesort_space(lens, n, 4096).map(|b| b.div_ceil(1024));
+        // 1000 x `(int, 'vN')`, 23 bytes: 24,592 + 1000 x 48.
+        assert_eq!(kb(&[23; 1000], 1000), Some(71));
+        // 1000 x `(int, 'vN', 'vNx')`, 27 bytes: 1000 x 56.
+        assert_eq!(kb(&[27; 1000], 1000), Some(79));
+        // 1000 pass-by-value datums: the array alone.
+        assert_eq!(kb(&[], 1000), Some(25));
+        // 5000 rows double the array twice, to 8192 SortTuples.
+        assert_eq!(kb(&[24; 5000], 5000), Some(427));
+        assert_eq!(kb(&[28; 5000], 5000), Some(466));
+    }
+
+    /// Past `work_mem` the sort goes to tape: not modelled.
+    #[test]
+    fn a_sort_past_work_mem_is_refused() {
+        assert_eq!(tuplesort_space(&[23; 1000], 1000, 64), None);
+        assert_eq!(tuplesort_space(&[23; 1000], 1000, 128), Some(72592));
+    }
+
+    fn texts(groups: &[(&str, usize)]) -> Vec<Option<Bson>> {
+        let mut v = Vec::new();
+        for (t, n) in groups {
+            for _ in 0..*n {
+                v.push((!t.is_empty()).then(|| Bson::String(t.to_string())));
+            }
+        }
+        v
+    }
+
+    const INNER: MergeKind = MergeKind {
+        fill_outer: false,
+        fill_inner: false,
+        anti: false,
+        single_match: false,
+        skip_mark_restore: false,
+    };
+
+    /// `e.b = e2.b || 'x'`: no key matches, and the merge stops reading
+    /// the inner side at the first `v9x` once the outer side runs out.
+    #[test]
+    fn a_merge_with_no_match_stops_at_the_outer_end() {
+        let names: Vec<String> = (0..10).map(|i| format!("v{i}")).collect();
+        let xs: Vec<String> = (0..10).map(|i| format!("v{i}x")).collect();
+        let outer = texts(&names.iter().map(|n| (n.as_str(), 100)).collect::<Vec<_>>());
+        let inner = texts(&xs.iter().map(|n| (n.as_str(), 100)).collect::<Vec<_>>());
+        let r = replay_merge_join(&outer, &inner, INNER).expect("replayed");
+        assert_eq!(
+            r,
+            MergeReplay {
+                outer: 1000,
+                inner: 901,
+                rows: 0
+            }
+        );
+        let left = MergeKind {
+            fill_outer: true,
+            ..INNER
+        };
+        let r = replay_merge_join(&outer, &inner, left).expect("replayed");
+        assert_eq!(
+            r,
+            MergeReplay {
+                outer: 1000,
+                inner: 901,
+                rows: 1000
+            }
+        );
+    }
+
+    /// Ten groups of a hundred on each side: each outer row re-reads its
+    /// group after the mark, 100 x 999 + the first of each next group.
+    #[test]
+    fn a_merge_re_reads_each_group_after_its_mark() {
+        let names: Vec<String> = (0..10).map(|i| format!("v{i}")).collect();
+        let side = texts(&names.iter().map(|n| (n.as_str(), 100)).collect::<Vec<_>>());
+        let r = replay_merge_join(&side, &side, INNER).expect("replayed");
+        assert_eq!(
+            r,
+            MergeReplay {
+                outer: 1000,
+                inner: 99901,
+                rows: 100000
+            }
+        );
+    }
+
+    /// A NULL key sorted last ends an inner join on the outer side; a
+    /// LEFT join returns those rows NULL-extended. The inner side's `c` is
+    /// read to end the last group. A private PostgreSQL 15.20 cluster, with
+    /// hash joins and nested loops off, prints these Sorts' rows.
+    #[test]
+    fn an_outer_null_key_ends_an_inner_merge() {
+        let outer = texts(&[("a", 2), ("b", 1), ("", 3)]);
+        let inner = texts(&[("a", 1), ("b", 2), ("c", 1)]);
+        let r = replay_merge_join(&outer, &inner, INNER).expect("replayed");
+        assert_eq!(
+            r,
+            MergeReplay {
+                outer: 4,
+                inner: 5,
+                rows: 4
+            }
+        );
+        let left = MergeKind {
+            fill_outer: true,
+            ..INNER
+        };
+        let r = replay_merge_join(&outer, &inner, left).expect("replayed");
+        assert_eq!(
+            r,
+            MergeReplay {
+                outer: 6,
+                inner: 5,
+                rows: 7
+            }
+        );
+    }
+
+    /// An outer side of NULL keys alone never runs the inner side.
+    #[test]
+    fn an_inner_side_never_run_is_not_counted() {
+        let outer = texts(&[("", 2)]);
+        let inner = texts(&[("a", 1)]);
+        assert_eq!(replay_merge_join(&outer, &inner, INNER), None);
     }
 }
