@@ -1310,12 +1310,20 @@ pub(crate) enum RowBatch {
 }
 
 impl RowBatch {
-    /// The documents and their total size in bytes (a blob's length, or
-    /// [`doc_bytes`] for a document).
-    pub(crate) fn into_docs(self) -> PgWireResult<(Vec<Document>, usize)> {
-        let rows = self.into_sized_docs()?;
-        let n = rows.iter().map(|(_, n)| n).sum();
-        Ok((rows.into_iter().map(|(d, _)| d).collect(), n))
+    /// The documents and the memory they hold while kept
+    /// ([`doc_mem_bytes`]): what a bound on rows held in memory counts.
+    pub(crate) fn into_held_docs(self) -> PgWireResult<(Vec<Document>, usize)> {
+        let docs = match self {
+            RowBatch::Blobs(blobs) => blobs
+                .iter()
+                .map(|b| {
+                    decode_doc(b).map_err(|e| PgHandler::storage_err("could not decode a row", e))
+                })
+                .collect::<PgWireResult<Vec<_>>>()?,
+            RowBatch::Docs(docs) => docs,
+        };
+        let n = docs.iter().map(doc_mem_bytes).sum();
+        Ok((docs, n))
     }
 
     /// Each document with its size in bytes.
@@ -1356,4 +1364,66 @@ pub(crate) fn doc_bytes(d: &Document) -> usize {
         }
     }
     5 + d.iter().map(|(k, v)| k.len() + 2 + value(v)).sum::<usize>()
+}
+
+/// About the memory a decoded `d` holds: each entry as the map stores it
+/// (its key, its value, the hash and the index slot) and the heap its key
+/// and value point at, each allocation rounded to the allocator's 16-byte
+/// size classes. [`doc_bytes`] is the row's encoded size, and a bound on
+/// rows HELD that counts it holds many times the bound: a joined row of
+/// four `int` / `text` columns is about 60 bytes encoded and 700 decoded
+/// (RP-1227: an aggregate over 194,950 joined rows, 12 MB encoded, held
+/// them all under a 16 MB bound and rose 227 MB).
+pub(crate) fn doc_mem_bytes(d: &Document) -> usize {
+    use std::mem::size_of;
+    fn alloc(n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            n.div_ceil(16) * 16
+        }
+    }
+    fn value(v: &Bson) -> usize {
+        match v {
+            Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => alloc(s.len()),
+            Bson::Document(d) => doc_mem_bytes(d),
+            Bson::Array(a) => {
+                alloc(a.len() * size_of::<Bson>()) + a.iter().map(value).sum::<usize>()
+            }
+            Bson::Binary(b) => alloc(b.bytes.len()),
+            Bson::RegularExpression(r) => alloc(r.pattern.len()) + alloc(r.options.len()),
+            Bson::JavaScriptCodeWithScope(c) => alloc(c.code.len()) + doc_mem_bytes(&c.scope),
+            _ => 0,
+        }
+    }
+    // An entry: the key `String`, the value, its hash, and its slot in the
+    // map's index table (one `usize` and a control byte, at a load of 7/8).
+    const ENTRY: usize = size_of::<String>() + size_of::<Bson>() + 3 * size_of::<usize>();
+    size_of::<Document>()
+        + d.iter()
+            .map(|(k, v)| ENTRY + alloc(k.len()) + value(v))
+            .sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A joined row of two `int` and two `text` columns is held decoded at
+    /// many times its encoded size; a bound on rows held counts the former.
+    #[test]
+    fn a_held_row_counts_more_than_its_encoding() {
+        let row = bson::doc! {
+            "e\u{1f}a": 7_i32,
+            "e\u{1f}b": "v7",
+            "f\u{1f}a": 3_i32,
+            "f\u{1f}b": "v3",
+        };
+        let encoded = doc_bytes(&row);
+        let held = doc_mem_bytes(&row);
+        assert!(held >= 8 * encoded, "held {held}, encoded {encoded}");
+        // Nested values count their own entries and heap.
+        let nested = bson::doc! { "r": row.clone() };
+        assert!(doc_mem_bytes(&nested) > held);
+    }
 }

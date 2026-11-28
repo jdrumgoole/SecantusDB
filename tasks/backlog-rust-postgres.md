@@ -1277,29 +1277,40 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **A join holds every joined row in memory before its consumer sees
-      one.** `select count(*) from e join f on e.a > f.a` (2,000 x 100
-      rows, 194,950 joined) raises the server's RSS 227 MB, about 1.1 KB
-      per joined row; over 20,000 x 200 (3,979,900 rows) it rises 3.9 GB
-      and takes 41 s. PostgreSQL runs it as an Aggregate over a Nested
-      Loop, the inner side under a Materialize, holding the 100 inner rows
-      and none of the joined ones, in 15 ms. Equality joins hold their
-      rows too (`count(*), sum(e.a + f.a)` over `e.b = f.b`, 200,000
-      rows: +128 MB), and every shape measured rose the same with
-      `SECANTUS_PG_JOIN_STREAM=0`, so batch 65's bounded-memory join
-      (`stream_join.rs`) bounded none of them; its tests
-      (`test_rust_pgserver_slice.py`) compare rows, never memory. (A bare
-      `count(*)` over an equality join rose only 25 MB in 0.1 s, a
-      counting path that builds no rows.) A large enough join can run the
-      server out of memory where PostgreSQL's runs in work_mem. It is also
-      CI's longest test: RP-919's
+- [ ] **An aggregate over a join still holds the joined rows for three
+      shapes.** PostgreSQL runs each as an Aggregate (a HashAggregate for
+      the GROUP BY) over a Nested Loop or Hash Join, holding the inner side
+      and its transition states, never an input row. The join itself
+      streams here (`stream_join.rs`), and an ungrouped `count` / `min` /
+      `max` / column `sum` over it is now folded a chunk at a time by the
+      rows' size in memory (`doc_mem_bytes`; the chunk used to count the
+      ENCODED size, ~60 bytes against ~700 held, and held 194,950 rows,
+      +227 MB). Still held, each measured on a fresh debug server
+      (2026-11-28) over `e` 2,000 rows, `f` 100 and `g2` 2,000:
+      - `sum(e.a + f.a)` over `e.b = f.b` (200,000 rows, +178 MB): a sum of
+        an EXPRESSION is not one the bounded path combines (its partials'
+        result type is not settled from `source_type`), so the join is
+        built whole (`sub_source_docs`).
+      - `select e.b, count(*) ... group by e.b` over `e.a > f.a` (+200 MB
+        for ten groups): `grouped_in_bounded_memory_from` holds its input
+        whole up to `group_in_memory_bytes` (64 MB) counted ENCODED, about
+        1 GB decoded, before it sorts. Counting it in memory moves which
+        inputs group in first-seen order and which in key order, so the
+        fix is the HashAggregate's own: fold each batch into the groups'
+        transition states (as `grouping_sets_in_bounded_memory`'s hash
+        path does), holding no rows.
+      - `select sum(x) from (select e.a + f.a as x from e join f on ...) s`
+        (+150 MB): `join_aggregate_source` takes only a bare `JoinRows`, so
+        a join under a FROM-subquery's projection is built whole.
+      Also slow, not only large: RP-919's
       `test_a_chain_of_inequality_joins_runs_in_the_searched_order` builds
       4,994,835 rows (3.6 GB, 62 s for a `count(*)` here; 130-200 s on
-      CI's runner) to read five, where PostgreSQL takes 0.4 s. First find
-      why the streamed path declines (or holds) for these shapes, then
-      make the executor pull rows through the join the way PostgreSQL's
-      nodes do.
-      Verify: tests/backlog/test_rp_join_memory.py::test_an_inequality_join_does_not_hold_its_rows
+      CI's runner) to read five, where PostgreSQL takes 0.4 s -- a join
+      whose order is searched (`three_table_plan`) declines streaming and
+      is materialised whole. And `count(*)` over 3,979,900 joined rows
+      (20,000 x 200) now holds nothing but takes 32 s in a debug build
+      against PostgreSQL's fraction of a second.
+      Verify: tests/backlog/test_rp_join_memory.py::test_a_sum_of_an_expression_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_grouped_aggregate_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_an_aggregate_over_a_subquery_of_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
 
 ## Found by a CI run (2026-11-07)

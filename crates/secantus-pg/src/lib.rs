@@ -62709,6 +62709,9 @@ impl PgHandler {
         }
         // An indexed filter reads through its index a batch at a time
         // (`scan_routed_batches`), in the order the materialised path reads.
+        // The rows held at once: a chunk of at most 16 MB as they sit in
+        // memory (`doc_mem_bytes`, RP-1227 -- counted encoded, the chunk
+        // held fifteen times that), folded into each aggregate's partials.
         let chunk_bytes = group_in_memory_bytes().min(16 << 20);
         let mut partials: Vec<Vec<Bson>> = vec![Vec::new(); agg.items.len()];
         let mut chunk: Vec<Document> = Vec::new();
@@ -62774,7 +62777,7 @@ impl PgHandler {
                 stopped = Some(e);
                 return false;
             }
-            match rows.into_docs() {
+            match rows.into_held_docs() {
                 Ok((docs, n)) => {
                     bytes += n;
                     chunk.extend(docs);
