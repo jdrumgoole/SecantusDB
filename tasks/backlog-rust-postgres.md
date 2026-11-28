@@ -1966,7 +1966,8 @@ a regression test.
       `VerboseChain::full`.) (Since 2026-11-18 so does a FULL JOIN at any
       level below only outer joins, and a LEFT JOIN above or below one:
       an outer join's ON reduces nothing below it.) Still the plain plan: a nested loop or merge
-      join in a chain, a RIGHT join in one (RP-1063 first), a FULL JOIN
+      join in a chain, a RIGHT join in one (its plain plan matches over analysed tables
+      since 2026-11-28), a FULL JOIN
       below an inner join (its plain plan differs too), a WHERE over a FULL JOIN (`... full join e e2
       on e2.a = k.a where e.b <> 'x'` is reduced to a `Hash Left Join` on
       PostgreSQL 15.19, `reduce_outer_joins`, whose plain plan matches here), a LEFT JOIN an inner ON above reduces to an inner one (its plain
@@ -1982,7 +1983,8 @@ a regression test.
       remaining shape probed has a plain plan that differs too, so each
       waits on the item named: a WHERE conjunct reading two relations of a
       chain (RP-1059, all three pairings), a nested loop in a chain (RP-1059
-      for `where e.a < 5`), a RIGHT join (RP-1063). Work those first; the
+      for `where e.a < 5`); a RIGHT join's plain plan matches since
+      2026-11-28, so only its VERBOSE half is left. Work those first; the
       VERBOSE half then follows the chain's `Output` rules above. (Since
       2026-11-26 a join of two relations or a chain whose class a WHERE
       constant fixes, RP-1065's Nested Loops, prints every node's
@@ -2017,16 +2019,35 @@ a regression test.
       side (1,039 of 1,039 such shapes in a randomised sweep against a
       private PostgreSQL 15.20 cluster, tables never analysed). Still
       drawn as written:
-      (1) any chain over an ANALYZED table: `join_side` declines one
-      (`eqjoinsel` over its most common values is not modelled there), so
-      the search does not run at all. `explain (costs off) select e.b,
-      e2.b from e join k on e.a = k.a join e e2 on e2.a = k.a where e2.b
-      <> 'x'` (`e`, `k` analysed, 1000 rows) joins `(e join k) join e2`
-      here; PostgreSQL 15.19 joins `(e2 join e) join k`, `Hash Cond: (e2.a
-      = e.a)` below `Hash Cond: (e.a = k.a)` (on 15.20 every order costs
-      88.89 in total, and `(e2 join e)` beats the written order on its
-      startup cost, 55.00 against 57.50). The same query with `where e2.b <> k.b` and `on e2.a
-      = e.a` is bushy on PostgreSQL 15.19, `e` against a Hash of `(e2 join
+      (1) a chain over an ANALYZED table the search does not price.
+      Since 2026-11-28 it prices one (`PgHandler::analysed_search_side`:
+      the scans' rows and costs from the statistics, each key's distinct
+      count `get_variable_numdistinct`'s, its index correlated as ANALYZE
+      measured) where every join key has no MCV list and no NULLs, so that
+      the search's `1 / max(nd1, nd2)` is `eqjoinsel_inner` and its hash
+      buckets `estimate_hash_bucket_stats`, and where every merge it
+      weighs reads both inputs whole (`PgHandler::merge_reads_whole`). A
+      sweep of 3,456 three-table chains over analysed tables of 20, 300
+      and 3,000 rows (INNER, LEFT, FULL and RIGHT pairs, a WHERE on one
+      table or none) against a private PostgreSQL 15.20 cluster went from
+      563 to 796 plans matching, none lost, rows and their order
+      unchanged. Still declined, drawn as written:
+      (a) a merge whose `mergejoinscansel` fractions are not whole: the
+      search's merge paths (`JoinRel::add_paths_on` over
+      `joincost::merge_join`) read both inputs whole, where
+      `initial_cost_mergejoin` charges only the fractions; `... from e
+      join s on e.a = s.a join k on k.a = e.a` (`s` thirty rows) is there
+      `e` against a Hash of the Merge Join of `k`'s index, read only to
+      `s`'s largest key, and a sorted `s`. Every one of the sweep's 662
+      remaining all-hash differences is a chain of tables of different
+      sizes;
+      (b) a key with an MCV list or NULLs (`eqjoinsel_inner`'s MCV
+      branch, the bucket's MCV skew): `... from e join k on e.b = k.b
+      join e e2 on e2.a = k.a` joins `e2` and `k` first there;
+      (c) a WHERE over two tables or a join filter, whose selectivities
+      the search takes from the defaults of tables never analysed: `...
+      from e join k on e.a = k.a join e e2 on e2.a = e.a where e2.b <>
+      k.b` is bushy on PostgreSQL 15.19, `e` against a Hash of `(e2 join
       k)` with the `Join Filter`.
       (2) a parameterized index nested loop, which the search without a
       LIMIT does not weigh (`JoinRel::add_paths_on` has no parameterized
@@ -2038,22 +2059,26 @@ a regression test.
       m1.a join m2 on m1.b = m2.a`, 20 rows, is PostgreSQL's Merge Join
       over Sorts): the search weighs it, the drawing declines it.
       (4) a FULL join the chain keeps FULL (a RIGHT join atop an inner
-      pair is drawn since 2026-11-26, RP-1063, and a LEFT join below or
-      above an inner one, or a FULL one reduced to it, since 2026-11-26,
-      RP-1064), a join filter, and VERBOSE and ANALYZE, whose lists follow
-      the written chain.
+      pair is drawn since 2026-11-26, and a LEFT join below or above an
+      inner one, or a FULL one reduced to it, since 2026-11-26; each over
+      analysed tables since 2026-11-28), a LEFT pair below a RIGHT join, a
+      WHERE conjunct over two tables beside a RIGHT join, an ON that is
+      not plain column equalities, a join filter, and VERBOSE and ANALYZE,
+      whose lists follow the written chain.
       (5) costs: every node of a three-way chain prints `cost=0.00..0.00
       rows=0 width=0`; the search's estimates match PostgreSQL's
-      (`83.58..123.68` for the first query over tables never analysed) but
+      (`83.58..123.68` for `select e.b, e2.b from e join k on e.a =
+      k.a join e e2 on e2.a = k.a where e2.b <> 'x'` over tables never
+      analysed) but
       its relations carry no width. So does a chain whose class a WHERE
       constant fixes (RP-1065, `PgHandler::chain_class_constant`), drawn
       as Nested Loops in its written order, which the search does not
       weigh at all (`three_table_plan` declines a class with a constant):
       `... join k k2 on k2.a = e.a where e.a = 3` is `0.55..34.10` on a
       private PostgreSQL 15.20 cluster, the lower join `0.28..25.80`.
-      Work (1) first: it is what the two gap tests below measure. Found
-      while working RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filtered relation of a three-way join is joined first], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
+      The gap tests measure (1) (a), (1) (b) and (2). Found while working
+      RP-966.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a pair whose key ranges differ], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join on a key with common values is joined in the searched order], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
       Backlog-ID: RP-1059
 
 - [ ] **A join a class constant fixes stays a Hash Join beside an
@@ -2258,27 +2283,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a materialized cte is a cte scan]
       Backlog-ID: RP-1158
 
-- [ ] **A RIGHT JOIN atop a chain hashes the chain.** `explain (costs
-      off) select e.b, e2.b from e join k on e.a = k.a right join e e2 on
-      e2.a = k.a` is a `Hash Left Join` of `e e2` over a Hash of `(e join
-      k)` here; PostgreSQL 15.19 prints a `Hash Right Join` of the `(e
-      join k)` Hash Join over a Hash of `e e2`. Found while working RP-966.
-      Since 2026-11-26 the join order search plans a RIGHT JOIN atop an
-      inner pair, and `z LEFT JOIN (x JOIN y)` written so, as one chain
-      (`join_search::right_chain`, the pair first), and EXPLAIN draws its
-      hash plans: over tables never analysed both shapes match a private
-      PostgreSQL 15.20 cluster (`... right join k k2 on k2.a = e.a` is its
-      `Hash Right Join` hashing `k k2`; 11 of 11 all-hash shapes in a
-      randomised sweep, against 5 before, rows and their order unchanged).
-      What remains is the analysed case this item measures: `e` and `k`
-      analysed, `join_side` declines the search (RP-1059 (1), `eqjoinsel`
-      over MCVs not modelled there), and the chain is drawn as written.
-      Work RP-1059 (1) first. Still declined with it: a WHERE conjunct
-      over two tables, a LEFT or FULL pair below the RIGHT join, an ON
-      that is not plain column equalities.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a right join atop a chain hashes its preserved relation]
-      Backlog-ID: RP-1063
-
 - [ ] **A hash table that outgrows `work_mem` while it is built returns
       a key's rows in another order.** `select x.c, y.c, z.c from t5 z
       left join (u1 x join t4 y on x.b = y.b) on z.b = x.a` (never
@@ -2311,30 +2315,6 @@ a regression test.
       yet known. Found while working RP-1114.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_left_chain_over_larger_tables_returns_rows_in_postgres_order
       Backlog-ID: RP-1170
-
-- [ ] **A FULL JOIN an inner join above reduces hashes the wrong side.**
-      `explain (costs off) select e.b, e2.b from e full join k on e.a =
-      k.a join e e2 on e2.a = k.a` (`e`, `k` analysed, 1000 rows) is a
-      `Hash Left Join` of `k` over a Hash of `e` here, `Hash Cond: (k.a =
-      e.a)`; PostgreSQL 15.19 reduces the FULL JOIN to a `Hash Right Join`
-      of `e` over a Hash of `k`, `Hash Cond: (e.a = k.a)`, `Inner Unique:
-      true` under VERBOSE (`reduce_outer_joins`, then costing both
-      sides). Found while working RP-966. Since 2026-11-26 EXPLAIN draws
-      a chain of three tables whose LEFT join (written so, or the FULL
-      JOIN an inner join above reduces) sits below or above an inner
-      join in the plan the join order search picks, each LEFT join a
-      `Hash Left Join` with its preserved side outer or a `Hash Right
-      Join` hashing it (`reorder_three_table_chain`): over tables never
-      analysed this query matches a private PostgreSQL 15.20 cluster, and
-      a sweep of 144 three-table chains of 20, 300 and 3,000 rows (INNER,
-      LEFT, RIGHT and FULL pairs) went from 62 to 116 plans matching, none
-      lost, rows unchanged. What remains is the analysed case this item
-      measures: `join_side` declines the search over an analysed table
-      (RP-1059 (1)), and the chain is drawn as written. Work RP-1059 (1)
-      first. Still drawn as written with it: a FULL join the chain keeps
-      FULL, and a LEFT pair below a RIGHT join (RP-1063).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join an inner join reduces hashes its unique side]
-      Backlog-ID: RP-1064
 
 - [ ] **A RIGHT JOIN to a unique key nothing reads is not removed.**
       `explain (costs off) select e.b from k right join e on e.a = k.a`

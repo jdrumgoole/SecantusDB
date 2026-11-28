@@ -541,6 +541,39 @@ impl PgHandler {
         if right2 && spans != 0 {
             return None;
         }
+        // An analysed table is priced from its statistics (RP-1059 (1),
+        // `PgHandler::analysed_search_side`), each scan reading the columns
+        // the query needs of it and its join keys. A WHERE over two tables
+        // or a join filter is then declined: their selectivities here are
+        // the defaults of tables never analysed.
+        let mut analysed = Vec::new();
+        for b in &bases {
+            let count = self
+                .storage
+                .count_matching(self.db(), &b.table, &Document::new(), None)
+                .ok()?;
+            analysed.push(self.planner_table(&b.table, count)?.analyzed.is_some());
+        }
+        let any_analysed = analysed.iter().any(|a| *a);
+        if any_analysed && (spans != 0 || *other1 || *other2) {
+            return None;
+        }
+        let mut reads: Vec<Vec<String>> = vec![Vec::new(); 3];
+        if any_analysed {
+            let needed = needed_keys()?;
+            for (i, b) in bases.iter().enumerate() {
+                let def = self.lookup(&b.table)?;
+                for k in needed.iter().chain([xk, yk, wk, zk]) {
+                    if alias_of(k) != b.alias {
+                        continue;
+                    }
+                    let f = def.field_of(column_of(k)?)?;
+                    if !reads[i].contains(&f) {
+                        reads[i].push(f);
+                    }
+                }
+            }
+        }
         let within = |f: &secantus_pgplan::joins::JoinFilter, a: &str, b: &str| {
             f.aliases.iter().all(|t| t == a || t == b)
         };
@@ -596,7 +629,11 @@ impl PgHandler {
         let shared = wk == xk || wk == yk;
         let side = |i: usize, key: &str| {
             let b = &bases[i];
-            self.join_side(&b.table, JoinKey::Column(column_of(key)?), &b.filter, 0)
+            if analysed[i] {
+                self.analysed_search_side(&b.table, column_of(key)?, &b.filter, &reads[i])
+            } else {
+                self.join_side(&b.table, JoinKey::Column(column_of(key)?), &b.filter, 0)
+            }
         };
         let leaves = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
         // An inner chain whose clauses share a key: one equivalence class
@@ -748,6 +785,23 @@ impl PgHandler {
             }
             (pairs, combos)
         };
+        // The search's merge paths read both inputs whole: over an analysed
+        // key, only where `mergejoinscansel` does too.
+        if any_analysed {
+            fn at<'k>(bases: &'k [Base], key: &'k str) -> Option<(&'k str, &'k str)> {
+                let b = bases.iter().find(|b| b.alias == alias_of(key))?;
+                Some((b.table.as_str(), column_of(key)?))
+            }
+            let clauses = pairs
+                .iter()
+                .map(|p| (&p.a_key, &p.b_key))
+                .chain(combos.iter().map(|c| (&c.pair_key, &c.base_key)));
+            for (ka, kb) in clauses {
+                if !self.merge_reads_whole(at(&bases, ka)?, at(&bases, kb)?)? {
+                    return None;
+                }
+            }
+        }
         // Level 2, in `join_search_one_level`'s order.
         let mut rels = Vec::new();
         let filters_sel = |list: &[(usize, f64)]| list.iter().map(|(_, s)| s).product::<f64>();
