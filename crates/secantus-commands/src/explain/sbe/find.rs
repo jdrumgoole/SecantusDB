@@ -155,10 +155,6 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         });
     };
     let p = projection(spec)?;
-    // A projection under a skip and a limit both: not measured.
-    if front.skip > 0 && front.limit > 0 {
-        return None;
-    }
     // One field kept: `newBsonObj` of the field the scan reads.
     let single = p.inclusion && p.fields.len() == 1;
     let read: BTreeSet<String> = if single {
@@ -167,7 +163,9 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         BTreeSet::new()
     };
     // The projection sits over the skip and under the limit: the scan
-    // builds the skip, the limit goes on top here.
+    // builds the skip, the limit goes on top here, so with both the skip
+    // takes the first slot, the projection the next and the limit the
+    // last (measured 8.2.11, 2026-11-28).
     let under = Front {
         parsed: front.parsed.clone(),
         filter: front.filter.clone(),
@@ -816,6 +814,17 @@ mod tests {
             (
                 "$$RESULT=s5 env: { s4 = 1 }".to_string(),
                 format!("[3] project [s5 = {closed}] \n[2] limitskip none s4 \n{filter}{SCAN_X}")
+            )
+        );
+        let both = find(doc! { "x": 1 }, doc! { "x": { "$eq": 1 } }, 1, 2);
+        assert_eq!(
+            projected(&both, Some(doc! { "y": 1 })),
+            (
+                "$$RESULT=s5 env: { s4 = 1, s6 = 2 }".to_string(),
+                format!(
+                    "[4] limit s6 \n[3] project [s5 = {closed}] \n\
+                     [2] limitskip none s4 \n{filter}{SCAN_X}"
+                )
             )
         );
         let plan = build("u", &x1(), Some(&doc! { "_id": 0, "y": 1 })).unwrap();
