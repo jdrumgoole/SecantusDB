@@ -593,6 +593,7 @@ pub fn bind(
     for line in secantus_commands::diagnostics::topology_version_observer_lines() {
         logs.log(line);
     }
+    logs.log(secantus_commands::diagnostics::mirroring_host_list_deferred_line());
     logs.log(
         LogEntry::new("I", "NETWORK", 23016, "listener", "Waiting for connections").attr(doc! {
             "port": i32::from(address.port()),

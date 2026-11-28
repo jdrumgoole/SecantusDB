@@ -979,15 +979,25 @@ def test_startup_reports_the_topology_version_observer_after_flow_control(
     assert observer == ["TopologyVersionObserver"], observer
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_startup_defers_the_mirroring_host_list_after_the_observer(rust_mongo: Any) -> None:
     """After `Started TopologyVersionObserver` (40445) mongod 8.2.11 writes
     `Defering computation of targeted mirroring host list since config is
     uninitialized` (10735900, COMMAND, no attributes) on `initandlisten`,
     the next line on that thread after 40440 (measured 2026-11-28 on a
-    restart). This server does not write it."""
+    restart). This server did not write it until 2026-11-28."""
     ids = _startup_ids(rust_mongo)
     assert ids[ids.index(40440) + 1] == 10735900, ids
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_initializes_ftdc_between_flow_control_and_the_observer(rust_mongo: Any) -> None:
+    """mongod 8.2.11 writes FTDC's `Initializing full-time diagnostic data
+    capture` (20625) on `initandlisten` between `Flow Control is enabled on
+    this deployment` (20536) and `Starting the TopologyVersionObserver`
+    (40440) (measured 2026-11-28 on a restart). This server does not."""
+    ids = _startup_ids(rust_mongo)
+    assert 20625 in ids[ids.index(20536) : ids.index(40440)], ids
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:

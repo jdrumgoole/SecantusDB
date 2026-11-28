@@ -351,6 +351,21 @@ pub fn topology_version_observer_lines() -> [crate::logbuf::LogEntry; 2] {
     ]
 }
 
+/// `Defering computation of targeted mirroring host list since config is
+/// uninitialized` (10735900, COMMAND, no attributes), which mongod 8.2.11
+/// writes on `initandlisten` right after `Starting the
+/// TopologyVersionObserver` (measured 2026-11-28 on a restart). This server
+/// keeps no replica-set config, so the mirroring host list is never computed.
+pub fn mirroring_host_list_deferred_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "COMMAND",
+        10735900,
+        "initandlisten",
+        "Defering computation of targeted mirroring host list since config is uninitialized",
+    )
+}
+
 /// The most sessions mongod's session cache keeps:
 /// `wiredTigerSessionCacheMaxPercentage` (50) percent of the `session_max`
 /// WiredTiger was opened with (8.2.11 logs 16500 for its 33000), WiredTiger's
@@ -1363,6 +1378,17 @@ mod tests {
             (40445, "TopologyVersionObserver")
         );
         assert!(start.attr.is_none() && started.attr.is_none());
+    }
+
+    /// RM-305: mongod 8.2.11's deferred mirroring host-list line.
+    #[test]
+    fn mirroring_host_list_deferred_is_mongods_line() {
+        let line = mirroring_host_list_deferred_line();
+        assert_eq!(
+            (line.id, line.component, line.ctx.as_str()),
+            (10735900, "COMMAND", "initandlisten")
+        );
+        assert!(line.attr.is_none());
     }
 
     /// RM-305: mongod 8.2.11's flow-control line carries no attributes.
