@@ -9613,6 +9613,8 @@ impl PgHandler {
             key_ops,
             width: None,
             extra: joincost::ExtraKeys::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
         })
     }
 
@@ -47896,7 +47898,16 @@ impl PgHandler {
                 // VERBOSE's and ANALYZE's lists follow the written chain.
                 let mut chain_conds: Option<Vec<String>> = None;
                 if let (None, Statement::Select(sel)) = (&reordered, inner.as_ref()) {
-                    if !options.verbose && !options.analyze {
+                    // A LEFT join of a table to an inner pair that
+                    // `price_nested_outer_join` prices (RP-978) is drawn by
+                    // it in its cheapest path's order, priced: the search
+                    // over analysed tables (RP-1059) would draw the same
+                    // order unpriced.
+                    let nested_priced = || {
+                        let mut written = explain::plan_tree(&inner, &chooser);
+                        self.price_nested_outer_join(sel, &mut written, &options.join_conds)
+                    };
+                    if !options.verbose && !options.analyze && !nested_priced() {
                         if let Some((s, conds)) =
                             self.reorder_three_table_chain(sel, &options.join_conds)
                         {

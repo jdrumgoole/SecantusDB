@@ -3425,8 +3425,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
     # (1)): `k` merged with the thirty-row `s` reads `k`'s index only up
     # to `s`'s largest key (`mergejoinscansel`), which makes that pair the
-    # cheapest; the search's merge paths read both inputs whole, so it
-    # declines a chain whose fractions are not.
+    # cheapest. The search has priced that merge from its fractions since
+    # 2026-11-28; the drawing declines a merge join (RP-1059 (3)).
     "a three-way join merges a pair whose key ranges differ": (
         "RP-1059",
         _ANALYSED_THIRTY,
@@ -3445,11 +3445,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured as above: a chain joined on a column with an MCV list
-    # (`b`, ten values) joins `e e2` and `k` first; the search sizes a
-    # join `1 / max(nd1, nd2)`, which is `eqjoinsel_inner` only for keys
-    # with no MCVs, so it declines this one.
+    # (`b`, ten values) joins `e e2` and `k` first. The search has sized
+    # each join with `eqjoinsel_inner` over the keys' MCV lists since
+    # 2026-11-28 (RP-1059), and draws this order.
     "a three-way join on a key with common values is joined in the searched order": (
-        "RP-1059",
+        "RP-1059:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, e2.b from e join k on e.b = k.b join e e2 on e2.a = k.a",
         [
