@@ -4375,6 +4375,79 @@ impl PgHandler {
         })
     }
 
+    /// One side of the three-table join search (`join_search`) over
+    /// an analysed user table (RP-1059): the join on `key` of `table`,
+    /// read through `filter`, the side's scan, rows and key statistics
+    /// those of a two-table hash join's side ([`Self::hash_side`]), its
+    /// path in the key's order the whole scan of the one B-tree leading
+    /// with the key, as `cost_index` sizes it over the analysed table.
+    /// `read` are the table's fields the query reads (its index-only
+    /// scans), the key's beside them. `None` where the table was never analysed (the search's
+    /// own defaults price it), the key is not measured, or the side is
+    /// not one this models: a WHERE fixing a unique index (an
+    /// `inner_unique` side the search does not weigh), an index leading
+    /// with the key that is not one plain B-tree.
+    pub(crate) fn analysed_join_side(
+        &self,
+        table: &str,
+        key: &str,
+        filter: &Document,
+        read: &[String],
+    ) -> Option<AnalysedSide> {
+        let count = self
+            .storage
+            .count_matching(self.db(), table, &Document::new(), None)
+            .ok()?;
+        let pt = self.planner_table(table, count)?;
+        pt.analyzed.as_ref()?;
+        let field = pt.def.field_of(key)?;
+        let mut read = read.to_vec();
+        if !read.contains(&field) {
+            read.push(field.clone());
+        }
+        let h = self.hash_side(table, filter, &field, &read, &read)?;
+        if h.no_stats || h.default_nd || h.one_row {
+            return None;
+        }
+        // The side read through its key's index is already in the key's
+        // order (RP-978); otherwise that index's whole scan is its
+        // ordered path.
+        let by_key = h.index.is_some() && h.index == h.key_index_name;
+        let ordered = if h.key_indexed {
+            let k = h.key_index.as_ref()?;
+            Some(if by_key {
+                (h.scan.0, h.scan.1)
+            } else {
+                costsize::ordered_index_scan_with(
+                    &k.rel,
+                    &k.index,
+                    &k.quals,
+                    costsize::ColSel::Ndistinct(k.ndistinct),
+                )
+            })
+        } else {
+            None
+        };
+        let side = secantus_pgplan::joincost::JoinSide {
+            rows: h.scan.2,
+            rel_rows: h.rel_rows,
+            tuples: h.tuples,
+            scan: (h.scan.0, h.scan.1),
+            startup_scan: (h.scan.0, h.scan.1),
+            scan_ordered: by_key,
+            ordered,
+            unique: h.unique,
+            ndistinct: h.stats.0,
+            default_ndistinct: false,
+            key_ops: 0.0,
+            width: None,
+            extra: secantus_pgplan::joincost::ExtraKeys::default(),
+            null_frac: h.stats.1,
+            mcv_freq: h.stats.2.first().map_or(0.0, |m| f64::from(m.1)),
+        };
+        Some(AnalysedSide { side, hash: h })
+    }
+
     fn hash_side(
         &self,
         table: &str,
@@ -4621,114 +4694,6 @@ impl PgHandler {
             ndistinct,
             default_nd,
         })
-    }
-
-    /// One base relation of the join order search
-    /// (`join_search::three_table_plan`) over ANALYSED user table `table`,
-    /// joined on its column `column` (RP-1059 (1)): its scan as a lone
-    /// scan's estimate prices it from the statistics (`set_baserel_size_estimates`,
-    /// the cheapest unparameterized path reading `read`, its fields), its
-    /// key's distinct count `get_variable_numdistinct`'s, and its ordered
-    /// path the whole scan of the B-tree leading with the key, correlated
-    /// as ANALYZE measured it.
-    ///
-    /// The search sizes a join `1 / max(nd1, nd2)` and buckets a hash on
-    /// the inner key's distinct count alone, which is `eqjoinsel_inner` and
-    /// `estimate_hash_bucket_stats` exactly where the key has no MCV list
-    /// and no NULLs; `None` for any other key (their MCV branch is not
-    /// modelled there), for a key with no statistics row, and for a WHERE
-    /// that fixes a unique index (`inner_unique` from the restriction).
-    pub(crate) fn analysed_search_side(
-        &self,
-        table: &str,
-        column: &str,
-        filter: &Document,
-        read: &[String],
-    ) -> Option<secantus_pgplan::joincost::JoinSide> {
-        let count = self
-            .storage
-            .count_matching(self.db(), table, &Document::new(), None)
-            .ok()?;
-        let pt = self.planner_table(table, count)?;
-        pt.analyzed.as_ref()?;
-        let field = pt.def.field_of(column)?;
-        let mut read = read.to_vec();
-        if !read.contains(&field) {
-            read.push(field.clone());
-        }
-        let h = self.hash_side(table, filter, &field, &read, &read)?;
-        let (nd, null_frac, mcv) = &h.stats;
-        if h.no_stats || h.default_nd || !mcv.is_empty() || *null_frac != 0.0 || h.one_row {
-            return None;
-        }
-        // A scan through the key's own index is in its order already; any
-        // other index scan leaves the key's index unpriced (`key_index`).
-        let by_key = h.index.is_some() && h.index == h.key_index_name;
-        if h.index.is_some() && !by_key {
-            return None;
-        }
-        let ordered = if by_key {
-            Some((h.scan.0, h.scan.1))
-        } else if h.key_indexed {
-            let k = h.key_index.as_ref()?;
-            Some(costsize::ordered_index_scan_with(
-                &k.rel,
-                &k.index,
-                &k.quals,
-                costsize::ColSel::Ndistinct(k.ndistinct),
-            ))
-        } else {
-            None
-        };
-        Some(secantus_pgplan::joincost::JoinSide {
-            rows: h.scan.2,
-            tuples: h.tuples,
-            scan: (h.scan.0, h.scan.1),
-            startup_scan: (h.scan.0, h.scan.1),
-            ordered,
-            scan_ordered: by_key,
-            unique: h.unique,
-            ndistinct: *nd,
-            default_ndistinct: false,
-            key_ops: 0.0,
-            rel_rows: h.rel_rows,
-            // As the search's sides over tables never analysed: one batch.
-            width: None,
-            extra: secantus_pgplan::joincost::ExtraKeys::default(),
-        })
-    }
-
-    /// Whether `mergejoinscansel` reads both inputs of a merge on `a = b`
-    /// whole (RP-1059 (1)), each `(table, column)`: the only fractions the
-    /// join order search's merge paths price. A key of a table never
-    /// analysed has no range, so its merge is read whole; `None` where the
-    /// fractions are not computed here.
-    pub(crate) fn merge_reads_whole(&self, a: (&str, &str), b: (&str, &str)) -> Option<bool> {
-        let side = |(table, column): (&str, &str)| -> Option<Option<HashSide>> {
-            let count = self
-                .storage
-                .count_matching(self.db(), table, &Document::new(), None)
-                .ok()?;
-            let pt = self.planner_table(table, count)?;
-            if pt.analyzed.is_none() {
-                return Some(None);
-            }
-            let field = pt.def.field_of(column)?;
-            let read = [field.clone()];
-            Some(Some(self.hash_side(
-                table,
-                &Document::new(),
-                &field,
-                &read,
-                &read,
-            )?))
-        };
-        let (Some(sa), Some(sb)) = (side(a)?, side(b)?) else {
-            return Some(true);
-        };
-        let scansel =
-            secantus_pgplan::joincost::mergejoinscansel(&merge_column(&sa)?, &merge_column(&sb)?)?;
-        Some(scansel == (0.0, 1.0, 0.0, 1.0))
     }
 
     /// The plain B-tree of `table` whose key columns are `columns`, sized
@@ -9164,6 +9129,40 @@ impl JoinedRel {
     }
 }
 
+/// One analysed side of the three-table join search (RP-1059,
+/// [`PgHandler::analysed_join_side`]): its `JoinSide`, and the two-table
+/// side it was built from, whose key statistics `eqjoinsel` and
+/// `mergejoinscansel` read.
+pub(crate) struct AnalysedSide {
+    pub(crate) side: secantus_pgplan::joincost::JoinSide,
+    hash: HashSide,
+}
+
+impl AnalysedSide {
+    /// The key's statistics as `eqjoinsel` reads them.
+    pub(crate) fn key_stats(&self) -> secantus_pgplan::joincost::KeyStats<'_> {
+        secantus_pgplan::joincost::KeyStats {
+            ndistinct: self.hash.stats.0,
+            default_ndistinct: false,
+            null_frac: self.hash.stats.1,
+            mcv: &self.hash.stats.2,
+        }
+    }
+
+    /// `mergejoinscansel` of a merge join of this key with `other`'s:
+    /// `None` where it is not modelled (a key whose place in a histogram
+    /// bin is not read, `merge_column`).
+    pub(crate) fn merge_scansel(&self, other: &AnalysedSide) -> Option<(f64, f64, f64, f64)> {
+        if self.hash.pg_type != other.hash.pg_type {
+            return None;
+        }
+        secantus_pgplan::joincost::mergejoinscansel(
+            &merge_column(&self.hash)?,
+            &merge_column(&other.hash)?,
+        )
+    }
+}
+
 struct HashSide {
     scan: Estimate,
     /// The index the scan reads, when it is an Index Scan (RP-369).
@@ -9640,6 +9639,8 @@ fn hash_semi_join_of(
         rel_rows: s.scan.2,
         width: Some(s.scan.3),
         extra: joincost::ExtraKeys::default(),
+        null_frac: 0.0,
+        mcv_freq: 0.0,
     };
     let (outer, inner) = (side(&a), side(&b));
     let nselec = joincost::eqjoinsel_inner(&ka, &kb);
@@ -9778,6 +9779,8 @@ fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
         rel_rows: s.scan.2,
         width: Some(s.scan.3),
         extra: joincost::ExtraKeys::default(),
+        null_frac: 0.0,
+        mcv_freq: 0.0,
     };
     let (outer, inner) = (side(&a), side(&b));
     let nselec = joincost::eqjoinsel_inner(&ka, &kb);
@@ -9980,6 +9983,8 @@ fn hash_join_of(
         rel_rows: s.rel_rows,
         width: Some(s.scan.3),
         extra,
+        null_frac: 0.0,
+        mcv_freq: 0.0,
     };
     // A side unique on its one key is `inner_unique` when hashed, and
     // PostgreSQL then weighs a merge join reading its index presorted and a

@@ -301,6 +301,8 @@ impl Model<'_> {
             rel_rows: rows,
             width: Some(width),
             extra: Default::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
         };
         Some(Side { join, index_only })
     }
@@ -483,6 +485,8 @@ mod tests {
             rel_rows: rows,
             width: Some(width),
             extra: Default::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
         }
     }
 

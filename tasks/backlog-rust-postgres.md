@@ -2020,35 +2020,37 @@ a regression test.
       private PostgreSQL 15.20 cluster, tables never analysed). Still
       drawn as written:
       (1) a chain over an ANALYZED table the search does not price.
-      Since 2026-11-28 it prices one (`PgHandler::analysed_search_side`:
-      the scans' rows and costs from the statistics, each key's distinct
-      count `get_variable_numdistinct`'s, its index correlated as ANALYZE
-      measured) where every join key has no MCV list and no NULLs, so that
-      the search's `1 / max(nd1, nd2)` is `eqjoinsel_inner` and its hash
-      buckets `estimate_hash_bucket_stats`, and where every merge it
-      weighs reads both inputs whole (`PgHandler::merge_reads_whole`). A
-      sweep of 3,456 three-table chains over analysed tables of 20, 300
-      and 3,000 rows (INNER, LEFT, FULL and RIGHT pairs, a WHERE on one
-      table or none) against a private PostgreSQL 15.20 cluster went from
-      563 to 796 plans matching, none lost, rows and their order
-      unchanged. Still declined, drawn as written:
-      (a) a merge whose `mergejoinscansel` fractions are not whole: the
-      search's merge paths (`JoinRel::add_paths_on` over
-      `joincost::merge_join`) read both inputs whole, where
-      `initial_cost_mergejoin` charges only the fractions; `... from e
-      join s on e.a = s.a join k on k.a = e.a` (`s` thirty rows) is there
-      `e` against a Hash of the Merge Join of `k`'s index, read only to
-      `s`'s largest key, and a sorted `s`. Every one of the sweep's 662
-      remaining all-hash differences is a chain of tables of different
-      sizes;
-      (b) a key with an MCV list or NULLs (`eqjoinsel_inner`'s MCV
-      branch, the bucket's MCV skew): `... from e join k on e.b = k.b
-      join e e2 on e2.a = k.a` joins `e2` and `k` first there;
-      (c) a WHERE over two tables or a join filter, whose selectivities
-      the search takes from the defaults of tables never analysed: `...
-      from e join k on e.a = k.a join e e2 on e2.a = e.a where e2.b <>
-      k.b` is bushy on PostgreSQL 15.19, `e` against a Hash of `(e2 join
-      k)` with the `Join Filter`.
+      Since 2026-11-28 it prices one: each side a two-table hash join's
+      (`PgHandler::analysed_join_side`: the scans' rows and costs from the
+      statistics, each key's distinct count `get_variable_numdistinct`'s,
+      its index correlated as ANALYZE measured), each clause's
+      selectivity `eqjoinsel_inner` over the two keys' null fractions and
+      MCV lists (`JoinRel::set_selectivity`), the hashed side's bucket
+      scaled by its most common value (`estimate_hash_bucket_stats`), and
+      each merge reading only its `mergejoinscansel` fractions
+      (`JoinRel::set_merge_scansel`, as `initial_cost_mergejoin`). A sweep
+      of 3,456 three-table chains over analysed tables of 20, 300 and
+      3,000 rows (INNER, LEFT, FULL and RIGHT pairs, a WHERE on one table
+      or none) against a private PostgreSQL 15.20 cluster went from 563
+      to 796 plans matching with keys free of MCVs and NULLs and whole
+      merges; with MCVs, NULLs and partial merges priced too, a sweep of
+      1,000 chains over analysed, skewed, nullable and never-analysed
+      tables (autovacuum off, the never-analysed table
+      `autovacuum_enabled = false` on both servers) went from 46 to 761
+      plans and 442 to 986 row orders matching, none lost, every plan
+      still apart one with an index scan, a merge join or a nested loop
+      ((2), (3)). `... from e join s on e.a = s.a join k on k.a = e.a`
+      (`s` thirty rows) is there `e` against a Hash of the Merge Join of
+      `k`'s Index Only Scan, read only to `s`'s largest key, and a sorted
+      `s`: the search now prices that merge, and the drawing declines it
+      ((3)). Still declined, drawn as written: a WHERE over two tables or
+      a join filter, whose selectivities the search takes from the
+      defaults of tables never analysed (`... from e join k on e.a = k.a
+      join e e2 on e2.a = e.a where e2.b <> k.b` is bushy on PostgreSQL
+      15.19, `e` against a Hash of `(e2 join k)` with the `Join Filter`);
+      a side whose WHERE fixes a unique index (`inner_unique`, not
+      weighed); a key whose distinct count is the 200 default, or whose
+      leading index is not one plain B-tree.
       (2) a parameterized index nested loop, which the search without a
       LIMIT does not weigh (`JoinRel::add_paths_on` has no parameterized
       inner; the LIMIT search's `add_paths_general` does): `... on e2.a =
@@ -2076,9 +2078,9 @@ a regression test.
       weigh at all (`three_table_plan` declines a class with a constant):
       `... join k k2 on k2.a = e.a where e.a = 3` is `0.55..34.10` on a
       private PostgreSQL 15.20 cluster, the lower join `0.28..25.80`.
-      The gap tests measure (1) (a), (1) (b) and (2). Found while working
-      RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a pair whose key ranges differ], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join on a key with common values is joined in the searched order], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
+      The gap tests measure (3) (the partial merge above) and (2). Found
+      while working RP-966.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a pair whose key ranges differ], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
       Backlog-ID: RP-1059
 
 - [ ] **A join a class constant fixes stays a Hash Join beside an
@@ -2513,7 +2515,7 @@ a regression test.
       Measured on a private 15.19 cluster (found while working RP-386,
       the chain while working RP-354).
       Re-sized 2026-11-26 (private PostgreSQL 15.20 cluster): this is
-      not one PR, and it waits on RP-1059's (1), (2) and (5). Plain
+      not one PR, and it waits on RP-1059's (2) and (5). Plain
       EXPLAIN of the query prints `cost=0.00..0.00` on every node here;
       PostgreSQL prints `Nested Loop (cost=1.68..10.19 rows=133
       width=18)` over `Hash Join (cost=1.68..2.94 rows=20 width=12)` and
@@ -2527,9 +2529,10 @@ a regression test.
       does. `nest_loop_chain` (scan_estimate.rs) refuses any equality
       (`inner_join` refuses a non-empty `equi`) and any indexed table
       linked to two others. `three_table_plan` (join_search.rs) wants two
-      equalities, declines analysed tables (RP-1059 (1)), weighs no
-      parameterized inner (RP-1059 (2)) and gives its relations no width
-      (RP-1059 (5)). Order: those three parts of RP-1059 first, then
+      equalities, weighs no parameterized inner (RP-1059 (2)) and gives
+      its relations no width (RP-1059 (5)); it has run over analysed
+      tables, MCVs included, since 2026-11-28. Order: those two parts of
+      RP-1059 first, then
       admit an inequality clause between two of the three tables
       (nested-loop paths only for that pair), then draw the top loop's
       inner through `cost_material` and count the Materialize under
@@ -4005,7 +4008,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `--fast` gate, a planner rewrite of a join's quals that this test's
       CREATE / INSERT never reaches): 3.01 s, beside a 2-worker pytest run
       at a load average of about 5; alone it then passed five of five at
-      load ~3.
+      load ~3. Again on 2026-11-28 (RP-1059's full gate, a change to the
+      three-table join search, which this test never reaches): 3.70 s at a
+      load average of about 3-4, the other lane's pytest run beside it;
+      alone it then passed three of three, and the gate's rerun of the
+      step passed.
       Verify: none -- an intermittent wall-clock bound under load; crates/secantus-pg/tests/embedded.rs::stop_does_not_wait_on_an_idle_connection is the check
       Backlog-ID: RP-1132
 

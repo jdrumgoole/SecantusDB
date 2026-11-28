@@ -542,7 +542,7 @@ impl PgHandler {
             return None;
         }
         // An analysed table is priced from its statistics (RP-1059 (1),
-        // `PgHandler::analysed_search_side`), each scan reading the columns
+        // `PgHandler::analysed_join_side`), each scan reading the columns
         // the query needs of it and its join keys. A WHERE over two tables
         // or a join filter is then declined: their selectivities here are
         // the defaults of tables never analysed.
@@ -627,12 +627,69 @@ impl PgHandler {
         let left2 = k2 == JoinKind::Left;
         let (full1, full2) = (k1 == JoinKind::Full, k2 == JoinKind::Full);
         let shared = wk == xk || wk == yk;
-        let side = |i: usize, key: &str| {
+        // A key's side: over an analysed table the two-table join's side,
+        // its statistics measured (RP-1059); over one never analysed the
+        // planner's defaults (`join_side`, which declines an analysed one).
+        let key_side = |i: usize,
+                        key: &str|
+         -> Option<(JoinSide, Option<crate::scan_estimate::AnalysedSide>)> {
             let b = &bases[i];
+            let column = column_of(key)?;
             if analysed[i] {
-                self.analysed_search_side(&b.table, column_of(key)?, &b.filter, &reads[i])
-            } else {
-                self.join_side(&b.table, JoinKey::Column(column_of(key)?), &b.filter, 0)
+                let a = self.analysed_join_side(&b.table, column, &b.filter, &reads[i])?;
+                return Some((a.side, Some(a)));
+            }
+            let s = self.join_side(&b.table, JoinKey::Column(column), &b.filter, 0)?;
+            Some((s, None))
+        };
+        let side = |i: usize, key: &str| key_side(i, key).map(|(s, _)| s);
+        // The clause joining table `i`'s key, the join's `a`, with table
+        // `j`'s: its selectivity, `eqjoinsel_inner` over their statistics
+        // where either is measured (a joined relation's key is its base
+        // table's column, whose statistics `examine_variable` finds),
+        // `None` -- the sides' defaults -- where neither is; and its merge
+        // joins' `mergejoinscansel` fractions, `(a start, a end, b start,
+        // b end)`, each input read whole where a side has no statistics.
+        type ScanSel = (f64, f64, f64, f64);
+        let clause_sel =
+            |i: usize, ki: &str, j: usize, kj: &str| -> Option<(Option<f64>, ScanSel)> {
+                use secantus_pgplan::joincost::KeyStats;
+                let (si, ai) = key_side(i, ki)?;
+                let (sj, aj) = key_side(j, kj)?;
+                if ai.is_none() && aj.is_none() {
+                    return Some((None, (0.0, 1.0, 0.0, 1.0)));
+                }
+                let scansel = match (&ai, &aj) {
+                    (Some(x), Some(y)) => x.merge_scansel(y)?,
+                    _ => (0.0, 1.0, 0.0, 1.0),
+                };
+                fn stats<'a>(
+                    s: &JoinSide,
+                    a: &'a Option<crate::scan_estimate::AnalysedSide>,
+                ) -> KeyStats<'a> {
+                    match a {
+                        Some(a) => a.key_stats(),
+                        None => KeyStats {
+                            ndistinct: s.ndistinct,
+                            default_ndistinct: s.default_ndistinct,
+                            null_frac: 0.0,
+                            mcv: &[],
+                        },
+                    }
+                }
+                let (ki, kj) = (stats(&si, &ai), stats(&sj, &aj));
+                Some((
+                    Some(secantus_pgplan::joincost::eqjoinsel_inner(&ki, &kj)),
+                    scansel,
+                ))
+            };
+        let rows_of = |a: &JoinSide, b: &JoinSide, left: bool, full: bool, sel: Option<f64>| {
+            use secantus_pgplan::joincost::{full_join_rows, full_join_rows_sel, join_rows_sel};
+            match (full, sel) {
+                (true, Some(s)) => full_join_rows_sel(a, b, s),
+                (true, None) => full_join_rows(a, b),
+                (false, Some(s)) => join_rows_sel(a, b, left, s),
+                (false, None) => join_rows(a, b, left),
             }
         };
         let leaves = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
@@ -785,23 +842,6 @@ impl PgHandler {
             }
             (pairs, combos)
         };
-        // The search's merge paths read both inputs whole: over an analysed
-        // key, only where `mergejoinscansel` does too.
-        if any_analysed {
-            fn at<'k>(bases: &'k [Base], key: &'k str) -> Option<(&'k str, &'k str)> {
-                let b = bases.iter().find(|b| b.alias == alias_of(key))?;
-                Some((b.table.as_str(), column_of(key)?))
-            }
-            let clauses = pairs
-                .iter()
-                .map(|p| (&p.a_key, &p.b_key))
-                .chain(combos.iter().map(|c| (&c.pair_key, &c.base_key)));
-            for (ka, kb) in clauses {
-                if !self.merge_reads_whole(at(&bases, ka)?, at(&bases, kb)?)? {
-                    return None;
-                }
-            }
-        }
         // Level 2, in `join_search_one_level`'s order.
         let mut rels = Vec::new();
         let filters_sel = |list: &[(usize, f64)]| list.iter().map(|(_, s)| s).product::<f64>();
@@ -812,11 +852,10 @@ impl PgHandler {
             let (a, b) = (side(p.a, &p.a_key)?, side(p.b, &p.b_key)?);
             let mut rel = JoinRel::new(false);
             let own: &[(usize, f64)] = if ec { &[] } else { &pair_filters[pi] };
-            let pre = if p.full {
-                secantus_pgplan::joincost::full_join_rows(&a, &b)
-            } else {
-                join_rows(&a, &b, p.left)
-            };
+            let (sel, scansel) = clause_sel(p.a, &p.a_key, p.b, &p.b_key)?;
+            rel.set_selectivity(sel);
+            rel.set_merge_scansel(scansel);
+            let pre = rows_of(&a, &b, p.left, p.full, sel);
             // Its join filters: an operator each on every row the join makes.
             rel.set_extra_cost(CPU_OPERATOR_COST * filters_ops(own) * pre);
             if p.full {
@@ -860,11 +899,14 @@ impl PgHandler {
             };
             // The other pair's filters are this combo's top join's.
             let at_top: &[(usize, f64)] = if ec { &[] } else { &pair_filters[1 - c.pair] };
-            let pre = if c.full {
-                secantus_pgplan::joincost::full_join_rows(&a, &b)
+            let (sel, scansel) = if c.pair_first {
+                clause_sel(key_rel, &c.pair_key, c.base, &c.base_key)?
             } else {
-                join_rows(&a, &b, c.left)
+                clause_sel(c.base, &c.base_key, key_rel, &c.pair_key)?
             };
+            top.set_selectivity(sel);
+            top.set_merge_scansel(scansel);
+            let pre = rows_of(&a, &b, c.left, c.full, sel);
             top.set_extra_cost(CPU_OPERATOR_COST * filters_ops(at_top) * pre);
             if c.full {
                 top.add_full_paths(i, &a, &b, true);
