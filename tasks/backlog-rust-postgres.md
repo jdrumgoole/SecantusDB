@@ -2481,24 +2481,6 @@ a regression test.
       Backlog-ID: RP-1099
 
 
-- [ ] **EXPLAIN ANALYZE prints no lossy pages for a bitmap past
-      `work_mem`.** Since RP-383 an index-only scan prints its `Heap
-      Fetches`, a Bitmap Heap Scan its `Heap Blocks: exact=` and its
-      Bitmap Index Scan its own `actual rows`, an index scan its `Rows
-      Removed by Filter` and a BitmapOr its arms' rows, and since
-      2026-11-26 each of them counts a dead version's index entry as
-      PostgreSQL does (read from the B-tree page model, until VACUUM
-      removes it or a scan marks it dead to all). Still missing: a bitmap
-      whose pages outgrow `work_mem` goes lossy (`tbm_lossify`), so
-      PostgreSQL 15.20 prints `Rows Removed by Index Recheck: 114504` and
-      `Heap Blocks: exact=811 lossy=517` for `select * from big where b =
-      7` (300,000 rows, `b = g % 50`, `work_mem = '64kB'`) where this
-      server prints `exact=1328` and no recheck line. Measured on a private
-      15.20 cluster. The fix is `tidbitmap.c`'s page table: its
-      `maxentries` from `work_mem`, and `tbm_lossify`'s chunking of exact
-      pages into lossy ones, whose every tuple the heap scan rechecks.
-      Backlog-ID: RP-384
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a bitmap past work_mem]
 - [ ] **EXPLAIN ANALYZE prints no counts below most other joins.** Since
       RP-386 a join's children print their actual rows and loops, a
       parameterized inner index-only scan its `Heap Fetches`, a Hash its
