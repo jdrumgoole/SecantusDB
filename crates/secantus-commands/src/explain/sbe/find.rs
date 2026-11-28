@@ -8,9 +8,10 @@
 //! projection over them (`buildProjectionSimple`, RM-543): an inclusion or
 //! exclusion of top-level fields. The plan's result is the scanned record,
 //! or the projected one. A sort on top-level fields is built, with a
-//! simple projection under or over it (`build_sorted`, RM-543). An index-served `find` is not built (`None`),
-//! nor a sort on a path, nor a projection of a path, a
-//! computed field or a `$` operator.
+//! simple projection under or over it (`build_sorted`, RM-543). A
+//! projection of paths is a `PROJECTION_DEFAULT`, its levels nested
+//! `MakeObj` specs. An index-served `find` is not built (`None`), nor a
+//! sort on a path, nor a projection of a computed field or a `$` operator.
 //!
 //! The same plan is what mongod runs for a `distinct`, and for an
 //! `aggregate` whose stages it takes into the query, under
@@ -20,20 +21,21 @@
 //! a slot, then `makeBsonObj` over the record (measured 8.2.11,
 //! 2026-11-14).
 
-use super::expr::{BinOp, Expr, Slot};
+use super::expr::{BinOp, Expr, Slot, SpecField};
 use super::group::{arg_of, scan, Arg, Front, Scanned, Slots};
 use super::stage::Stage;
 use super::Plan;
 use bson::{doc, Bson, Document};
 use std::collections::BTreeSet;
 
-/// A projection of top-level fields, as the planner keeps it.
+/// A projection of fields and paths, as the planner keeps it.
 struct Projection {
-    /// The fields kept (an inclusion) or dropped (an exclusion), in the
-    /// projection's order; an inclusion keeps `_id` last unless it names it.
-    fields: Vec<String>,
+    /// The top-level fields kept (an inclusion) or dropped (an exclusion),
+    /// in the projection's order, a path's inner levels under its first
+    /// component; an inclusion keeps `_id` last unless it names it.
+    fields: Vec<SpecField>,
     inclusion: bool,
-    /// The `PROJECTION_SIMPLE` node's `transformBy`.
+    /// The projection node's `transformBy`, a path's levels nested.
     transform_by: Document,
 }
 
@@ -47,18 +49,60 @@ fn truth(v: &Bson) -> Option<bool> {
     })
 }
 
+/// Puts `parts` into `tree`, a path's levels under its first component;
+/// `None` for a path collision (`{d: 1, "d.e": 1}`), which mongod refuses
+/// before it plans.
+fn insert(tree: &mut Vec<SpecField>, parts: &[&str]) -> Option<()> {
+    let (first, rest) = parts.split_first()?;
+    match tree.iter_mut().find(|f| f.name == *first) {
+        // A field already projected: only a path's level takes more.
+        Some(f) => match (&mut f.sub, rest.is_empty()) {
+            (Some(sub), false) => insert(sub, rest),
+            _ => None,
+        },
+        None => {
+            let mut sub = None;
+            if !rest.is_empty() {
+                let mut inner = Vec::new();
+                insert(&mut inner, rest)?;
+                sub = Some(inner);
+            }
+            tree.push(SpecField {
+                name: first.to_string(),
+                sub,
+            });
+            Some(())
+        }
+    }
+}
+
+/// The `transformBy` of `tree`, each leaf `value`.
+fn transform(tree: &[SpecField], value: bool) -> Document {
+    tree.iter()
+        .map(|f| {
+            let v = match &f.sub {
+                None => Bson::Boolean(value),
+                Some(sub) => Bson::Document(transform(sub, value)),
+            };
+            (f.name.clone(), v)
+        })
+        .collect()
+}
+
 fn projection(spec: &Document) -> Option<Projection> {
-    let mut named: Vec<(String, bool)> = Vec::new();
+    let mut named: Vec<(Vec<&str>, bool)> = Vec::new();
     for (k, v) in spec {
-        if k.is_empty() || k.starts_with('$') || k.contains('.') {
+        let parts: Vec<&str> = k.split('.').collect();
+        if parts.iter().any(|p| p.is_empty() || p.starts_with('$')) {
             return None;
         }
-        named.push((k.clone(), truth(v)?));
+        named.push((parts, truth(v)?));
     }
-    let id = named.iter().find(|(k, _)| k == "_id").map(|(_, b)| *b);
+    let is_id = |parts: &[&str]| parts == ["_id"];
+    let id = named.iter().find(|(k, _)| is_id(k)).map(|(_, b)| *b);
     let others: Vec<bool> = named
         .iter()
-        .filter(|(k, _)| k != "_id")
+        .filter(|(k, _)| !is_id(k))
         .map(|(_, b)| *b)
         .collect();
     let inclusion = match (others.first(), id) {
@@ -75,18 +119,34 @@ fn projection(spec: &Document) -> Option<Projection> {
     if !inclusion && id == Some(true) {
         return None;
     }
-    let mut transform_by: Document = named
-        .iter()
-        .map(|(k, b)| (k.clone(), Bson::Boolean(*b)))
-        .collect();
-    let mut fields: Vec<String> = named
-        .iter()
-        .filter(|(_, b)| *b == inclusion)
-        .map(|(k, _)| k.clone())
-        .collect();
-    if inclusion && id.is_none() {
+    // `_id` dropped from an inclusion: it is in `transformBy`, not in the
+    // spec's fields.
+    let mut fields = Vec::new();
+    let mut transform_by = Document::new();
+    for (parts, b) in &named {
+        if *b == inclusion {
+            insert(&mut fields, parts)?;
+        }
+    }
+    // `transformBy` in the projection's order, `_id` with its own value.
+    let mut by_order = Vec::new();
+    for (parts, _) in &named {
+        insert(&mut by_order, parts)?;
+    }
+    for f in &by_order {
+        let v = match &f.sub {
+            Some(sub) => Bson::Document(transform(sub, inclusion)),
+            None if f.name == "_id" => Bson::Boolean(id.unwrap_or(inclusion)),
+            None => Bson::Boolean(inclusion),
+        };
+        transform_by.insert(f.name.clone(), v);
+    }
+    if inclusion && fields.iter().all(|f| f.name != "_id") && id.is_none() {
         transform_by.insert("_id", true);
-        fields.push("_id".to_string());
+        fields.push(SpecField {
+            name: "_id".into(),
+            sub: None,
+        });
     }
     Some(Projection {
         fields,
@@ -95,42 +155,113 @@ fn projection(spec: &Document) -> Option<Projection> {
     })
 }
 
-/// The value `p` makes: `newBsonObj` of the one field the scan read
-/// (its slot in `fields`) for a single inclusion, else `makeBsonObj` over
-/// `record`.
-fn projected(p: &Projection, fields: &[(String, Slot)], record: Slot) -> Option<Expr> {
-    if let Some(field) = p.single() {
-        let slot = fields.iter().find(|(n, _)| n == field)?.1;
-        return Some(Expr::func(
-            "newBsonObj",
-            vec![
-                Expr::Const(Some(Bson::String(field.to_string()))),
-                Expr::Slot(slot),
-            ],
-        ));
-    }
-    Some(Expr::func(
-        "makeBsonObj",
-        vec![
-            Expr::ObjSpec {
-                fields: p.fields.clone(),
-                open: !p.inclusion,
-            },
-            Expr::Slot(record),
-        ],
-    ))
-}
-
 impl Projection {
     /// The one field an inclusion keeps, `_id` dropped.
-    fn single(&self) -> Option<&str> {
-        (self.inclusion && self.fields.len() == 1).then(|| self.fields[0].as_str())
+    fn single(&self) -> Option<&SpecField> {
+        (self.inclusion && self.fields.len() == 1).then(|| &self.fields[0])
+    }
+
+    /// Whether a field is projected by a path (`PROJECTION_DEFAULT`, not
+    /// `PROJECTION_SIMPLE`).
+    fn nested(&self) -> bool {
+        self.fields.iter().any(|f| f.sub.is_some())
     }
 
     /// Whether every one of `keys` survives the projection.
     fn keeps(&self, keys: &[(String, bool)]) -> bool {
         keys.iter()
-            .all(|(k, _)| self.fields.contains(k) == self.inclusion)
+            .all(|(k, _)| self.fields.iter().any(|f| &f.name == k) == self.inclusion)
+    }
+
+    /// The `project` stage(s) of node `node` over `input` and the slot of
+    /// their object, and the plan node over `plan`. One field kept is
+    /// `newBsonObj` of the field the scan read (its slot in `fields`),
+    /// under it, for a path, a `makeBsonObj` of the path's inner levels
+    /// over that slot, both stages the one node's; otherwise `makeBsonObj`
+    /// over `record` (measured 8.2.11, 2026-11-28).
+    fn stage(
+        &self,
+        fields: &[(String, Slot)],
+        record: Slot,
+        node: u32,
+        slots: &mut Slots,
+        input: Stage,
+        plan: Document,
+    ) -> Option<(Stage, Slot, Document)> {
+        let (root, result) = match self.single() {
+            Some(field) => {
+                let slot = fields.iter().find(|(n, _)| *n == field.name)?.1;
+                let (input, slot) = match &field.sub {
+                    None => (input, slot),
+                    Some(sub) => {
+                        let inner = slots.next();
+                        let value = Expr::func(
+                            "makeBsonObj",
+                            vec![
+                                Expr::ObjSpec {
+                                    fields: sub.clone(),
+                                    open: false,
+                                    top: false,
+                                },
+                                Expr::Slot(slot),
+                            ],
+                        );
+                        let stage = Stage::Project {
+                            node,
+                            binds: vec![(inner, value)],
+                            input: Box::new(input),
+                        };
+                        (stage, inner)
+                    }
+                };
+                let result = slots.next();
+                let value = Expr::func(
+                    "newBsonObj",
+                    vec![
+                        Expr::Const(Some(Bson::String(field.name.clone()))),
+                        Expr::Slot(slot),
+                    ],
+                );
+                let stage = Stage::Project {
+                    node,
+                    binds: vec![(result, value)],
+                    input: Box::new(input),
+                };
+                (stage, result)
+            }
+            None => {
+                let result = slots.next();
+                let value = Expr::func(
+                    "makeBsonObj",
+                    vec![
+                        Expr::ObjSpec {
+                            fields: self.fields.clone(),
+                            open: !self.inclusion,
+                            top: true,
+                        },
+                        Expr::Slot(record),
+                    ],
+                );
+                let stage = Stage::Project {
+                    node,
+                    binds: vec![(result, value)],
+                    input: Box::new(input),
+                };
+                (stage, result)
+            }
+        };
+        let name = if self.nested() {
+            "PROJECTION_DEFAULT"
+        } else {
+            "PROJECTION_SIMPLE"
+        };
+        let plan = doc! {
+            "stage": name,
+            "planNodeId": node as i32,
+            "transformBy": self.transform_by.clone(),
+            "inputStage": plan,
+        };
+        Some((root, result, plan))
     }
 }
 
@@ -156,12 +287,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
     };
     let p = projection(spec)?;
     // One field kept: `newBsonObj` of the field the scan reads.
-    let single = p.inclusion && p.fields.len() == 1;
-    let read: BTreeSet<String> = if single {
-        p.fields.iter().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
+    let read: BTreeSet<String> = p.single().map(|f| f.name.clone()).into_iter().collect();
     // The projection sits over the skip and under the limit: the scan
     // builds the skip, the limit goes on top here, so with both the skip
     // takes the first slot, the projection the next and the limit the
@@ -180,20 +306,9 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         mut env,
         query_plan,
     } = scan(&under, uuid, read, &mut slots)?;
-    let value = projected(&p, &fields, record)?;
     let node = under.nodes() + 1;
-    let result = slots.next();
-    let mut root = Stage::Project {
-        node,
-        binds: vec![(result, value)],
-        input: Box::new(root),
-    };
-    let mut query_plan = doc! {
-        "stage": "PROJECTION_SIMPLE",
-        "planNodeId": node as i32,
-        "transformBy": p.transform_by,
-        "inputStage": query_plan,
-    };
+    let (mut root, result, mut query_plan) =
+        p.stage(&fields, record, node, &mut slots, root, query_plan)?;
     if front.limit > 0 {
         let limit = slots.next();
         let at = (limit, front.limit);
@@ -272,8 +387,15 @@ pub(super) fn build_sorted(
     }
     let before = p.as_ref().filter(|p| front.limit <= 0 && p.keeps(keys));
     let after = p.as_ref().filter(|_| before.is_none());
+    // A path's projection with a sort: measured only over the sort,
+    // keeping no key, and keeping more than one field.
+    if p.as_ref()
+        .is_some_and(|p| p.nested() && (p.single().is_some() || p.keeps(keys)))
+    {
+        return None;
+    }
     if let Some(field) = p.as_ref().and_then(Projection::single) {
-        read.insert(field.to_string());
+        read.insert(field.name.clone());
     }
     let Scanned {
         root,
@@ -290,26 +412,15 @@ pub(super) fn build_sorted(
     // The projection under the sort: its object is what the sort carries.
     let (root, carried, query_plan) = match before {
         Some(p) => {
-            let result = slots.next();
-            let value = projected(p, &fields, record)?;
-            let root = Stage::Project {
-                node,
-                binds: vec![(result, value)],
-                input: Box::new(root),
-            };
-            let plan = doc! {
-                "stage": "PROJECTION_SIMPLE",
-                "planNodeId": node as i32,
-                "transformBy": p.transform_by.clone(),
-                "inputStage": query_plan,
-            };
+            let (root, result, plan) =
+                p.stage(&fields, record, node, &mut slots, root, query_plan)?;
             node += 1;
             (root, result, plan)
         }
         None => {
             // One field kept over the sort: the sort carries its slot.
             let carried = match after.and_then(Projection::single) {
-                Some(f) => fields.iter().find(|(n, _)| n == f)?.1,
+                Some(f) => fields.iter().find(|(n, _)| *n == f.name)?.1,
                 None => record,
             };
             (root, carried, query_plan)
@@ -441,22 +552,7 @@ pub(super) fn build_sorted(
     };
     let top = node + u32::from(skip.is_some());
     let (root, result, query_plan) = match after {
-        Some(p) => {
-            let result = slots.next();
-            let value = projected(p, &fields, record)?;
-            let root = Stage::Project {
-                node: top + 1,
-                binds: vec![(result, value)],
-                input: Box::new(root),
-            };
-            let plan = doc! {
-                "stage": "PROJECTION_SIMPLE",
-                "planNodeId": (top + 1) as i32,
-                "transformBy": p.transform_by.clone(),
-                "inputStage": query_plan,
-            };
-            (root, result, plan)
-        }
+        Some(p) => p.stage(&fields, record, top + 1, &mut slots, root, query_plan)?,
         None => (root, carried, query_plan),
     };
     Some(Plan {
@@ -835,9 +931,19 @@ mod tests {
             qp.get_document("transformBy").unwrap(),
             &doc! { "_id": false, "y": true }
         );
-        // Not built: a path, a computed field, a mixed spec.
+        // A path: `PROJECTION_DEFAULT`, its levels nested (measured
+        // 8.2.11, 2026-11-28).
+        let plan = build("u", &x1(), Some(&doc! { "d.e": 1, "y": 1, "d.f": 1 })).unwrap();
+        let qp = plan.winning_plan(false);
+        let qp = qp.get_document("queryPlan").unwrap();
+        assert_eq!(qp.get_str("stage"), Ok("PROJECTION_DEFAULT"));
+        assert_eq!(
+            qp.get_document("transformBy").unwrap(),
+            &doc! { "d": { "e": true, "f": true }, "y": true, "_id": true }
+        );
+        // Not built: a computed field, a mixed spec, a path collision.
         for spec in [
-            doc! { "d.e": 1 },
+            doc! { "d": 1, "d.e": 1 },
             doc! { "y": "$x" },
             doc! { "y": 1, "z": 0 },
         ] {

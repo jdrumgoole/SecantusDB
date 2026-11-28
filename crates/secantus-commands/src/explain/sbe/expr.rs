@@ -62,8 +62,16 @@ pub(crate) enum Expr {
     /// values, in the order the command gave them): prints `sN`.
     InList(Slot, Vec<Bson>),
     /// `makeBsonObj`'s spec: the fields it keeps (`Closed`, the rest
-    /// dropped) or drops (`Open`, the rest kept), in the projection's order.
-    ObjSpec { fields: Vec<String>, open: bool },
+    /// dropped) or drops (`Open`, the rest kept), in the projection's order;
+    /// a field with a sub-spec is a path's next level (`d = MakeObj([e],
+    /// ...)`). `top`: the spec prints its trailing `, 0` (the outermost
+    /// spec of the record; the single-field one over a field's slot does
+    /// not).
+    ObjSpec {
+        fields: Vec<SpecField>,
+        open: bool,
+        top: bool,
+    },
     /// `makeBsonObj`'s spec for an `$addFields`: the fields it sets, each
     /// from the value argument of its position, over the input object
     /// (`Open`, `NewObj`; RM-542).
@@ -511,15 +519,11 @@ impl Expr {
                 if let Expr::SetSpec(names) = &args[0] {
                     return set_fields(names, args, env);
                 }
-                let Expr::ObjSpec { fields, open } = &args[0] else {
+                let Expr::ObjSpec { fields, open, .. } = &args[0] else {
                     return None;
                 };
                 match args[1].eval(env) {
-                    Some(Bson::Document(d)) => Some(Bson::Document(
-                        d.into_iter()
-                            .filter(|(k, _)| fields.contains(k) != *open)
-                            .collect(),
-                    )),
+                    Some(Bson::Document(d)) => Some(Bson::Document(make_obj(fields, *open, d))),
                     other if *open => other,
                     _ => None,
                 }
@@ -628,5 +632,99 @@ impl Expr {
             },
             _ => None,
         }
+    }
+}
+
+/// A field of a `MakeObjSpec`: its name, and for a path's inner level the
+/// spec of the next one (`MakeObj([...], Closed, RetNothing)` under an
+/// inclusion, `MakeObj([...], Open, RetInput)` under an exclusion).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpecField {
+    pub name: String,
+    pub sub: Option<Vec<SpecField>>,
+}
+
+/// `makeBsonObj` over the object `d`, in `d`'s order: a closed spec keeps
+/// the fields it names, an open one drops them. A field with a sub-spec
+/// applies it to an object, and to each object of an array; under a
+/// closed spec a scalar (an array's included) is dropped (`RetNothing`),
+/// under an open one it is kept (`RetInput`).
+fn make_obj(fields: &[SpecField], open: bool, d: Document) -> Document {
+    let mut out = Document::new();
+    for (k, v) in d {
+        match fields.iter().find(|f| f.name == k) {
+            None if open => {
+                out.insert(k, v);
+            }
+            None => {}
+            Some(SpecField { sub: None, .. }) => {
+                if !open {
+                    out.insert(k, v);
+                }
+            }
+            Some(SpecField { sub: Some(sub), .. }) => {
+                if let Some(v) = make_obj_value(sub, open, v) {
+                    out.insert(k, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn make_obj_value(sub: &[SpecField], open: bool, v: Bson) -> Option<Bson> {
+    match v {
+        Bson::Document(d) => Some(Bson::Document(make_obj(sub, open, d))),
+        Bson::Array(items) => Some(Bson::Array(
+            items
+                .into_iter()
+                .filter_map(|i| match i {
+                    Bson::Document(_) | Bson::Array(_) => make_obj_value(sub, open, i),
+                    other if open => Some(other),
+                    _ => None,
+                })
+                .collect(),
+        )),
+        other if open => Some(other),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{make_obj, SpecField};
+    use bson::doc;
+
+    fn path(name: &str, sub: &[&str]) -> SpecField {
+        SpecField {
+            name: name.into(),
+            sub: Some(
+                sub.iter()
+                    .map(|n| SpecField {
+                        name: (*n).into(),
+                        sub: None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn a_path_inclusion_keeps_its_level_in_objects_and_arrays() {
+        let spec = [path("d", &["e"])];
+        let d = doc! {"_id": 1, "d": [{"e": 1, "f": 2}, 3, {"f": 4}], "y": 5};
+        assert_eq!(make_obj(&spec, false, d), doc! {"d": [{"e": 1}, {}]});
+        let d = doc! {"d": 3};
+        assert_eq!(make_obj(&spec, false, d), doc! {});
+    }
+
+    #[test]
+    fn a_path_exclusion_drops_its_level_and_keeps_scalars() {
+        let spec = [path("d", &["e"])];
+        let d = doc! {"_id": 1, "d": [{"e": 1, "f": 2}, 3], "y": 5};
+        assert_eq!(
+            make_obj(&spec, true, d),
+            doc! {"_id": 1, "d": [{"f": 2}, 3], "y": 5}
+        );
     }
 }
