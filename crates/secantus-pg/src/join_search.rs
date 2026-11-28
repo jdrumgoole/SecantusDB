@@ -320,6 +320,18 @@ pub(crate) struct ThreePlan {
     /// The chain's clauses share a key: one equivalence class over the
     /// three tables, whose derived clause each join prints.
     ec: bool,
+    /// The first join as a merge join, for EXPLAIN to draw (RP-1059):
+    /// whether it reads its inner through a Materialize, and the index
+    /// each of its tables' ordered paths reads (`first.0`'s, then
+    /// `first.1`'s) with whether that scan is index-only. `None` for any
+    /// other method, or a merge whose Materialize is not known.
+    first_merge: Option<FirstMerge>,
+}
+
+/// [`ThreePlan::first_merge`].
+pub(crate) struct FirstMerge {
+    pub(crate) material: bool,
+    pub(crate) index: [Option<(String, bool)>; 2],
 }
 
 /// A planned join's input: its rows and the joined-row keys they carry.
@@ -396,6 +408,10 @@ struct PairRel {
     rows: f64,
     total: JoinChoice,
     keyed: Option<JoinChoice>,
+    /// Whether each of those, a merge join, reads its inner through a
+    /// Materialize (`JoinRel::merge_materializes`).
+    total_material: Option<bool>,
+    keyed_material: Option<bool>,
 }
 
 /// One way to build the three-table relation (level 3): a pair with the
@@ -864,10 +880,15 @@ impl PgHandler {
                 rel.add_paths(0, &a, &b, p.left, true);
             }
             let rows = secantus_pgplan::costsize::clamp_row_est(pre * filters_sel(own));
+            let total = rel.cheapest(None, rows)?;
+            let keyed = rel.cheapest_keyed();
+            let material = |c: &JoinChoice| rel.merge_materializes(c, &a, &b, p.left);
             rels.push(PairRel {
                 rows,
-                total: rel.cheapest(None, rows)?,
-                keyed: rel.cheapest_keyed(),
+                total_material: material(&total),
+                keyed_material: keyed.as_ref().and_then(material),
+                total,
+                keyed,
             });
         }
         // Level 3: every combo's paths in one relation.
@@ -908,10 +929,21 @@ impl PgHandler {
             top.set_merge_scansel(scansel);
             let pre = rows_of(&a, &b, c.left, c.full, sel);
             top.set_extra_cost(CPU_OPERATOR_COST * filters_ops(at_top) * pre);
+            // The three-table relation's order is of no use: no join is
+            // above it, and the search weighs no ORDER BY
+            // (`truncate_useless_pathkeys`), so a merge join's path there
+            // competes with the rest on cost alone.
             if c.full {
                 top.add_full_paths(i, &a, &b, true);
             } else {
-                top.add_paths(i, &a, &b, c.left, true);
+                top.add_paths_on(
+                    i,
+                    secantus_pgplan::joincost::USELESS_KEYS,
+                    &a,
+                    &b,
+                    c.left,
+                    true,
+                );
             }
             rows3.get_or_insert(secantus_pgplan::costsize::clamp_row_est(
                 pre * filters_sel(at_top),
@@ -941,10 +973,22 @@ impl PgHandler {
             }
             _ => false,
         };
-        let first = if pair_unsorted {
-            rel.keyed.as_ref()?
+        let (first, first_material) = if pair_unsorted {
+            (rel.keyed.as_ref()?, rel.keyed_material)
         } else {
-            &rel.total
+            (&rel.total, rel.total_material)
+        };
+        // A merge join's tables read through the index leading with each
+        // key (an analysed table's; one never analysed has none drawn).
+        let ordered_index = |i: usize, key: &str| -> Option<Option<(String, bool)>> {
+            Some(key_side(i, key)?.1.and_then(|a| a.ordered_index()))
+        };
+        let first_merge = match first_material {
+            Some(material) => Some(FirstMerge {
+                material,
+                index: [ordered_index(p.a, &p.a_key)?, ordered_index(p.b, &p.b_key)?],
+            }),
+            None => None,
         };
         let (a, _) = &sides[choice.combo];
         let applied: Vec<usize> = p.on.into_iter().collect();
@@ -1069,6 +1113,7 @@ impl PgHandler {
             first_hash: first.hash,
             second_hash: choice.hash,
             ec,
+            first_merge,
             second_step: Step {
                 method: choice.method,
                 left: c.left,
@@ -1101,14 +1146,20 @@ impl PgHandler {
     /// plans it: an inner one, or a LEFT one as a `Hash Left Join` with
     /// its preserved side outer or a `Hash Right Join` hashing it (RP-1064:
     /// the FULL JOIN an inner join above reduces to a LEFT one too). Every
-    /// join a hash join only, with no join filter, under no LIMIT, ORDER BY
-    /// or DISTINCT (whose paths the search does not weigh); `None` for any
-    /// other chain, which is drawn as written.
+    /// join a hash join, or the first a merge join (RP-1059: how to draw
+    /// it the third value, `explain::merge_chain_pair`), with no join
+    /// filter, under no LIMIT, ORDER BY or DISTINCT (whose paths the
+    /// search does not weigh); `None` for any other chain, which is drawn
+    /// as written.
     pub(crate) fn reorder_three_table_chain(
         &self,
         sel: &secantus_pgplan::Select,
         written: &[String],
-    ) -> Option<(secantus_pgplan::Select, Vec<String>)> {
+    ) -> Option<(
+        secantus_pgplan::Select,
+        Vec<String>,
+        Option<explain::ChainMerge>,
+    )> {
         use secantus_pgplan::Statement;
         let sub = sel.sub.as_ref()?;
         let Statement::JoinRows(j) = sub.plan.as_ref() else {
@@ -1167,14 +1218,27 @@ impl PgHandler {
             return None;
         }
         let plan = with_join_where(j, || self.three_table_plan(tree))?;
-        if !plan.first_hash || !plan.second_hash || !plan.first_filters.is_empty() {
+        let first_merge = matches!(
+            plan.first_step.method,
+            JoinMethod::MergeOuterA { .. }
+                | JoinMethod::MergeOuterB { .. }
+                | JoinMethod::MergeRightB { .. }
+        );
+        if !(plan.first_hash || first_merge) || !plan.second_hash || !plan.first_filters.is_empty()
+        {
             return None;
         }
         // Which side a hash join hashes: `b`, or `a` with `b` outer (an
-        // inner join's, or a LEFT join's hash right join).
+        // inner join's, or a LEFT join's hash right join); for a merge
+        // join, whether `a` is outer.
         let hashes_b = |m: JoinMethod| match m {
-            JoinMethod::HashOuterA | JoinMethod::Other => Some(true),
-            JoinMethod::HashOuterB | JoinMethod::HashRightB => Some(false),
+            JoinMethod::HashOuterA | JoinMethod::Other | JoinMethod::MergeOuterA { .. } => {
+                Some(true)
+            }
+            JoinMethod::HashOuterB
+            | JoinMethod::HashRightB
+            | JoinMethod::MergeOuterB { .. }
+            | JoinMethod::MergeRightB { .. } => Some(false),
             _ => None,
         };
         let leaves = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
@@ -1251,6 +1315,48 @@ impl PgHandler {
             &[aliases[outer].as_str()],
             &[aliases[inner].as_str()],
         )?;
+        // A merge join's inputs (RP-1059): each read through the index
+        // leading with its key or sorted on it, the inner through a
+        // Materialize where its path is. A side read through its index
+        // with a WHERE of its own is not drawn: where its quals print is
+        // not modelled.
+        let merge = match step.method {
+            JoinMethod::MergeOuterA {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeOuterB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeRightB {
+                a_by_index,
+                b_by_index,
+            } => {
+                let m = plan.first_merge.as_ref()?;
+                let input =
+                    |i: usize, by_index: bool, index: &Option<(String, bool)>, key: &str| {
+                        let index = if by_index {
+                            if !plain_leaf_table(leaves[i])?.1.is_empty() {
+                                return None;
+                            }
+                            Some(index.clone()?)
+                        } else {
+                            None
+                        };
+                        Some((index, text(key)?))
+                    };
+                let a_in = input(fa, a_by_index, &m.index[0], &step.a_key)?;
+                let b_in = input(fb, b_by_index, &m.index[1], &step.b_key)?;
+                let (outer_in, inner_in) = if first_b { (a_in, b_in) } else { (b_in, a_in) };
+                Some(explain::ChainMerge {
+                    outer: outer_in,
+                    inner: inner_in,
+                    material: m.material,
+                })
+            }
+            _ => None,
+        };
         let pair = join(
             sides(step, first_b),
             leaves[outer].clone(),
@@ -1316,7 +1422,7 @@ impl PgHandler {
         let mut s = sub.clone();
         s.plan = Box::new(Statement::JoinRows(j));
         out.sub = Some(s);
-        Some((out, vec![first_cond, top_cond]))
+        Some((out, vec![first_cond, top_cond], merge))
     }
 
     /// Each join's condition, post-order (`ExplainOptions::join_conds`),

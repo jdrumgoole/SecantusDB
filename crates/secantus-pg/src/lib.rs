@@ -47897,6 +47897,8 @@ impl PgHandler {
                 // picks, each join's condition as it prints (RP-1059).
                 // VERBOSE's and ANALYZE's lists follow the written chain.
                 let mut chain_conds: Option<Vec<String>> = None;
+                // Its first join a merge join, drawn on the tree below.
+                let mut chain_merge: Option<explain::ChainMerge> = None;
                 if let (None, Statement::Select(sel)) = (&reordered, inner.as_ref()) {
                     // A LEFT join of a table to an inner pair that
                     // `price_nested_outer_join` prices (RP-978) is drawn by
@@ -47908,24 +47910,40 @@ impl PgHandler {
                         self.price_nested_outer_join(sel, &mut written, &options.join_conds)
                     };
                     if !options.verbose && !options.analyze && !nested_priced() {
-                        if let Some((s, conds)) =
+                        if let Some((s, conds, merge)) =
                             self.reorder_three_table_chain(sel, &options.join_conds)
                         {
                             reordered = Some(Statement::Select(s));
                             chain_conds = Some(conds);
+                            chain_merge = merge;
                         }
                     }
                 }
                 // A chain drawn as written, its joins' conditions derived
                 // from the equivalence class its ONs make (RP-1057,
                 // RP-1061); hash joins only, checked on the tree below.
-                let class_conds = match (&reordered, &chain_conds, inner.as_ref()) {
+                let mut class_conds = match (&reordered, &chain_conds, inner.as_ref()) {
                     (None, None, Statement::Select(sel)) => {
                         self.class_chain_conds(sel, &options.join_conds)
                     }
                     _ => None,
                 };
                 let mut tree = explain::plan_tree(reordered.as_ref().unwrap_or(&inner), &chooser);
+                if let Some(m) = &chain_merge {
+                    if !explain::merge_chain_pair(&mut tree, m) {
+                        // Drawn as written when the tree is not the
+                        // chain's (`reorder_three_table_chain`), its
+                        // conditions as `class_conds` above derives them.
+                        tree = explain::plan_tree(&inner, &chooser);
+                        chain_conds = None;
+                        class_conds = match inner.as_ref() {
+                            Statement::Select(sel) => {
+                                self.class_chain_conds(sel, &options.join_conds)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
                 // A removed join's relation stays in the range table
                 // (RP-1060): the group keys print qualified.
                 if options.joins_removed {

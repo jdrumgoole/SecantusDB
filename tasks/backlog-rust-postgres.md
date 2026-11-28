@@ -2039,11 +2039,7 @@ a regression test.
       `autovacuum_enabled = false` on both servers) went from 46 to 761
       plans and 442 to 986 row orders matching, none lost, every plan
       still apart one with an index scan, a merge join or a nested loop
-      ((2), (3)). `... from e join s on e.a = s.a join k on k.a = e.a`
-      (`s` thirty rows) is there `e` against a Hash of the Merge Join of
-      `k`'s Index Only Scan, read only to `s`'s largest key, and a sorted
-      `s`: the search now prices that merge, and the drawing declines it
-      ((3)). Still declined, drawn as written: a WHERE over two tables or
+      ((2), (3)). Still declined, drawn as written: a WHERE over two tables or
       a join filter, whose selectivities the search takes from the
       defaults of tables never analysed (`... from e join k on e.a = k.a
       join e e2 on e2.a = e.a where e2.b <> k.b` is bushy on PostgreSQL
@@ -2057,9 +2053,23 @@ a regression test.
       k.a where e.a < 5` is on PostgreSQL 15.19 a Nested Loop of `(e2 join
       e)`, `e` the filtered Hash, into an Index Only Scan of `k` with
       `Join Filter: (e.a = k.a)`.
-      (3) a plan with a merge join (never-analysed `m0 join m1 on m0.b =
-      m1.a join m2 on m1.b = m2.a`, 20 rows, is PostgreSQL's Merge Join
-      over Sorts): the search weighs it, the drawing declines it.
+      (3) a plan whose top join is a merge join (`... from p20 x join
+      i3000 y on y.b = x.b join h3000 z on z.a = x.a` over analysed
+      tables of 20 and 3,000 rows is on a private PostgreSQL 15.20 cluster
+      a Merge Join of `y`'s Index Only Scan and a Sort of the hash join of
+      `z` and `x`): the search weighs it, the drawing declines it. Since
+      2026-11-28 a first join the search makes a merge join under a hash
+      join is drawn (`explain::merge_chain_pair`): each input read through
+      the index leading with its key, index-only where the index holds
+      every column the side reads, or sorted on it, the inner under a
+      Materialize where the path reads it so (`e` against a Hash of the
+      Merge Join of `k`'s Index Only Scan and a sorted thirty-row `s`).
+      Randomised sweeps of 500 chains over analysed tables of 20 to 3,000
+      rows against a private PostgreSQL 15.20 cluster (autovacuum off on
+      both servers) went from 283 to 365, 271 to 364 and, vacuumed, 292
+      to 379 plans matching, and over tables never analysed from 193 to
+      198 of 400, none lost. Still declined: such a side read through its
+      index with a WHERE of its own, whose quals' place is not modelled.
       (4) a FULL join the chain keeps FULL (a RIGHT join atop an inner
       pair is drawn since 2026-11-26, and a LEFT join below or above an
       inner one, or a FULL one reduced to it, since 2026-11-26; each over
@@ -2078,10 +2088,28 @@ a regression test.
       weigh at all (`three_table_plan` declines a class with a constant):
       `... join k k2 on k2.a = e.a where e.a = 3` is `0.55..34.10` on a
       private PostgreSQL 15.20 cluster, the lower join `0.28..25.80`.
-      The gap tests measure (3) (the partial merge above) and (2). Found
+      The gap tests measure (3) (the top merge above) and (2). Found
       while working RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a pair whose key ranges differ], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges its top join over a hashed pair], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
       Backlog-ID: RP-1059
+- [ ] **A merge join's input read through its index prints `Index Scan`
+      where PostgreSQL's is index-only.** A priced two-table merge join
+      (`explain::apply_join_pick`, `JoinPick::Merge`, whose
+      `name_index_scans` names every presorted side a plain Index Scan)
+      and the LEFT join of a table to an inner pair that
+      `price_nested_outer_join` draws (RP-978) name a side that reads no
+      column its index lacks `Index Scan using ...`, where PostgreSQL's
+      `check_index_only` makes it an Index Only Scan: `explain (costs off)
+      select k.a, s.c from k join s on k.a = s.a` (analysed, `s` thirty
+      rows) is on a private PostgreSQL 15.20 cluster a Merge Join of
+      `Index Only Scan using k_pkey on k` and a sorted `s`; so is a merge
+      under a hash left join (`... from i3000 x join s30 y on x.a = y.b
+      right join n300 z on z.b = y.a`). The plans and the costs printed
+      match, analysed and vacuumed: only the scan's name is wrong. The
+      three-way chain's merge (`analysed_join_side`, RP-1059) names it.
+      Found while working RP-1059.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a two-table merge join reads an index-only side]
+      Backlog-ID: RP-1299
 
 - [ ] **A join a class constant fixes stays a Hash Join beside an
       expression qual on the fixed side.** `explain (costs off) select e.b,

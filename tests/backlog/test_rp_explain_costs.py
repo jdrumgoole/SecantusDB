@@ -92,6 +92,21 @@ _ANALYSED_THIRTY = _ANALYSED + [
     "analyze s",
 ]
 
+# Three analysed tables of 20 and 3,000 rows, one with a second index
+# (RP-1059 (3)).
+_ANALYSED_TOP_MERGE = [
+    "create table p20 (a int primary key, b int, c text)",
+    "insert into p20 select g, g % 5, 'c' || (g % 7) from generate_series(1, 20) g",
+    "create table h3000 (a int, b int, c text)",
+    "insert into h3000 select g, g % 100, 'c' || (g % 13) from generate_series(1, 3000) g",
+    "create table i3000 (a int primary key, b int, c text)",
+    "create index i3000_b on i3000 (b)",
+    "insert into i3000 select g, g % 50, 'c' || (g % 17) from generate_series(1, 3000) g",
+    "analyze p20",
+    "analyze h3000",
+    "analyze i3000",
+]
+
 # Those, and a text column a quarter NULL (RP-1130).
 _ANALYSED_NULLS = _ANALYSED + [
     "create table n (a int, b text)",
@@ -3425,10 +3440,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
     # (1)): `k` merged with the thirty-row `s` reads `k`'s index only up
     # to `s`'s largest key (`mergejoinscansel`), which makes that pair the
-    # cheapest. The search has priced that merge from its fractions since
-    # 2026-11-28; the drawing declines a merge join (RP-1059 (3)).
+    # cheapest. The search priced that merge from its fractions, and the
+    # drawing declined a merge join; drawn so since 2026-11-28 (RP-1059
+    # (3)), `k` index-only as it reads no column but its key.
     "a three-way join merges a pair whose key ranges differ": (
-        "RP-1059",
+        "RP-1059:fixed",
         _ANALYSED_THIRTY,
         "explain (costs off) select e.b, s.c from e join s on e.a = s.a join k on k.a = e.a",
         [
@@ -3442,6 +3458,84 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Sort",
             "                    Sort Key: s.a",
             "                    ->  Seq Scan on s",
+        ],
+    ),
+    # Measured as above (RP-1059 (3)): the same merge with a column of
+    # `k` read above the join is a plain Index Scan of `k`.
+    "a three-way join merges a pair through an index scan": (
+        "RP-1059:fixed",
+        _ANALYSED_THIRTY,
+        "explain (costs off) select e.b, k.b from e join s on e.a = s.a join k on k.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = s.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Merge Join",
+            "              Merge Cond: (k.a = s.a)",
+            "              ->  Index Scan using k_pkey on k",
+            "              ->  Sort",
+            "                    Sort Key: s.a",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    # Measured as above (RP-1059 (3)): the sorted side's WHERE is its
+    # scan's Filter, under the Sort.
+    "a three-way join merges a pair with a filtered sorted side": (
+        "RP-1059:fixed",
+        _ANALYSED_THIRTY,
+        "explain (costs off) select e.b, s.c from s join e on e.a = s.a "
+        "join k on k.a = s.a where s.c <> 'x'",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = s.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Merge Join",
+            "              Merge Cond: (k.a = s.a)",
+            "              ->  Index Only Scan using k_pkey on k",
+            "              ->  Sort",
+            "                    Sort Key: s.a",
+            "                    ->  Seq Scan on s",
+            "                          Filter: (c <> 'x'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
+    # (3)): over analysed tables of 20 and 3,000 rows the top join is a
+    # merge join, `y` read through its index on `b` against a Sort of the
+    # hash join of `z` and `x`. The search weighs it; the drawing declines
+    # a merge join at the top of the chain.
+    "a three-way join merges its top join over a hashed pair": (
+        "RP-1059",
+        _ANALYSED_TOP_MERGE,
+        "explain (costs off) select x.c from p20 x join i3000 y on y.b = x.b "
+        "join h3000 z on z.a = x.a",
+        [
+            "Merge Join",
+            "  Merge Cond: (y.b = x.b)",
+            "  ->  Index Only Scan using i3000_b on i3000 y",
+            "  ->  Sort",
+            "        Sort Key: x.b",
+            "        ->  Hash Join",
+            "              Hash Cond: (z.a = x.a)",
+            "              ->  Seq Scan on h3000 z",
+            "              ->  Hash",
+            "                    ->  Seq Scan on p20 x",
+        ],
+    ),
+    # Measured as above (RP-1299): a merge join's side read through its
+    # index reads no column the index lacks, and is index-only.
+    "a two-table merge join reads an index-only side": (
+        "RP-1299",
+        _ANALYSED_THIRTY,
+        "explain (costs off) select k.a, s.c from k join s on k.a = s.a",
+        [
+            "Merge Join",
+            "  Merge Cond: (k.a = s.a)",
+            "  ->  Index Only Scan using k_pkey on k",
+            "  ->  Sort",
+            "        Sort Key: s.a",
+            "        ->  Seq Scan on s",
         ],
     ),
     # Measured as above: a chain joined on a column with an MCV list
@@ -12621,6 +12715,83 @@ def test_an_index_only_scan_after_a_delete_and_vacuum(rust_pg: Any) -> None:
         "Index Only Scan using k_pkey on k (actual rows=8 loops=1)",
         "  Index Cond: (a < 10)",
         "  Heap Fetches: 0",
+    ]
+
+
+# Vacuumed and analysed, autovacuum off on both servers: every page is on
+# the visibility map, so an index-only scan fetches no heap page.
+_CHAIN_VACUUMED = [
+    "create table p20 (a int primary key, b int, c text) with (autovacuum_enabled = false)",
+    "insert into p20 select g, g % 5, 'c' || (g % 7) from generate_series(1, 20) g",
+    "create table i3000 (a int primary key, b int, c text) with (autovacuum_enabled = false)",
+    "create index i3000_b on i3000 (b)",
+    "insert into i3000 select g, g % 50, 'c' || (g % 17) from generate_series(1, 3000) g",
+    "create table n300 (a int, b int, c text) with (autovacuum_enabled = false)",
+    "insert into n300 select case when g % 4 = 0 then null else g end, g % 20, 'c'"
+    " from generate_series(1, 300) g",
+    "vacuum analyze p20",
+    "vacuum analyze i3000",
+    "vacuum analyze n300",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1059")
+def test_a_three_way_chain_over_vacuumed_tables(rust_pg: Any) -> None:
+    """A three-table chain over vacuumed tables, as a private PostgreSQL
+    15.20 cluster plans it (2026-11-28, RP-1059): `z` merged with `x`
+    through an index-only scan of `i3000_pkey`, which reads no heap page,
+    and that pair hashed under `y`, the rows in that plan's order. The
+    search ties that plan with a merge join of `(x join y)` and `z` on
+    total cost; PostgreSQL keeps the hash join, whose startup is lower,
+    as a merge's order is of no use at the top of the chain. A side whose
+    WHERE reads a column its index lacks is no index-only scan: `y`
+    stays a Seq Scan below the filtered chain."""
+    steps = _CHAIN_VACUUMED + [
+        "explain (costs off) select y.c, x.c, y.a from p20 x join n300 y on x.b = y.a "
+        "join i3000 z on z.a = x.b",
+        "select concat_ws(',', y.c, x.c, y.a) from p20 x join n300 y on x.b = y.a "
+        "join i3000 z on z.a = x.b",
+        "explain (costs off) select z.c from p20 x left join i3000 y on x.a = y.b "
+        "join n300 z on z.a = x.b where y.c <> 'c1'",
+    ]
+    got = run_autocommit(fresh_db(_dsn(rust_pg)), steps)[len(_CHAIN_VACUUMED) :]
+    assert got[0] == [
+        "Hash Join",
+        "  Hash Cond: (y.a = x.b)",
+        "  ->  Seq Scan on n300 y",
+        "  ->  Hash",
+        "        ->  Merge Join",
+        "              Merge Cond: (z.a = x.b)",
+        "              ->  Index Only Scan using i3000_pkey on i3000 z",
+        "              ->  Sort",
+        "                    Sort Key: x.b",
+        "                    ->  Seq Scan on p20 x",
+    ]
+    assert got[1] == [
+        "c,c2,1",
+        "c,c1,1",
+        "c,c6,1",
+        "c,c4,1",
+        "c,c5,2",
+        "c,c3,2",
+        "c,c2,2",
+        "c,c0,2",
+        "c,c4,3",
+        "c,c3,3",
+        "c,c6,3",
+        "c,c1,3",
+    ]
+    assert got[2] == [
+        "Hash Join",
+        "  Hash Cond: (y.b = x.a)",
+        "  ->  Seq Scan on i3000 y",
+        "        Filter: (c <> 'c1'::text)",
+        "  ->  Hash",
+        "        ->  Hash Join",
+        "              Hash Cond: (z.a = x.b)",
+        "              ->  Seq Scan on n300 z",
+        "              ->  Hash",
+        "                    ->  Seq Scan on p20 x",
     ]
 
 

@@ -1480,11 +1480,25 @@ fn merge_join_qp(
 fn merge_join_scansel(
     outer: &JoinSide,
     inner: &JoinSide,
-    (outer_by_index, inner_by_index): (bool, bool),
+    by_index: (bool, bool),
     qp: f64,
     sel: f64,
     scansel: (f64, f64, f64, f64),
 ) -> Option<(f64, f64)> {
+    merge_join_scansel_material(outer, inner, by_index, qp, sel, scansel).map(|(s, t, _)| (s, t))
+}
+
+/// [`merge_join_scansel`] and whether the path reads its inner through a
+/// Materialize (`final_cost_mergejoin`'s `materialize_inner`: when that
+/// is the cheaper way to rescan it).
+fn merge_join_scansel_material(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    (outer_by_index, inner_by_index): (bool, bool),
+    qp: f64,
+    sel: f64,
+    scansel: (f64, f64, f64, f64),
+) -> Option<(f64, f64, bool)> {
     let input = |side: &JoinSide, by_index: bool| -> Option<(f64, f64)> {
         if by_index {
             side.ordered
@@ -1538,16 +1552,13 @@ fn merge_join_scansel(
     let materialized = inner_run + CPU_OPERATOR_COST * mat_rows * ratio;
     // An index scan supports mark and restore, a Sort too; the
     // materialised inner is chosen only when cheaper.
-    run += if !skip_mark_restore && materialized < bare {
-        materialized
-    } else {
-        bare
-    };
+    let materialize = !skip_mark_restore && materialized < bare;
+    run += if materialize { materialized } else { bare };
     let qual = clause_cost(outer, inner);
     startup += qual * skipped;
     run += qual * (outer_read + inner_read * ratio);
     run += (CPU_TUPLE_COST + qp) * tuples;
-    Some((startup, startup + run))
+    Some((startup, startup + run, materialize))
 }
 
 /// Whether a join of `a` and `b` on their keys, under an ORDER BY of the key
@@ -2037,6 +2048,47 @@ impl JoinRel {
     /// b start, b end)`, for the merge joins `add_paths_general` adds next.
     pub fn set_merge_scansel(&mut self, scansel: (f64, f64, f64, f64)) {
         self.scansel = scansel;
+    }
+
+    /// Whether the merge join `choice`, one of the paths `add_paths` (or
+    /// `add_paths_on`) built from `a` and `b` (`left`: a LEFT join, `a`
+    /// preserved) since the last `set_selectivity` and
+    /// `set_merge_scansel`, reads its inner through a Materialize
+    /// (`final_cost_mergejoin`'s `materialize_inner`), as that path was
+    /// priced (RP-1059). `None` for any other method.
+    pub fn merge_materializes(
+        &self,
+        choice: &JoinChoice,
+        a: &JoinSide,
+        b: &JoinSide,
+        left: bool,
+    ) -> Option<bool> {
+        let (b_outer, outer_by_index, inner_by_index) = match choice.method {
+            JoinMethod::MergeOuterA {
+                a_by_index,
+                b_by_index,
+            } => (false, a_by_index, b_by_index),
+            JoinMethod::MergeOuterB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeRightB {
+                a_by_index,
+                b_by_index,
+            } => (true, b_by_index, a_by_index),
+            _ => return None,
+        };
+        let (outer, inner) = if b_outer { (b, a) } else { (a, b) };
+        let sel = self.sel.unwrap_or_else(|| join_selectivity(outer, inner));
+        merge_join_scansel_material(
+            outer,
+            inner,
+            (outer_by_index, inner_by_index),
+            0.0,
+            sel,
+            self.oriented_scansel(b_outer, left),
+        )
+        .map(|(_, _, m)| m)
     }
 
     /// The merge join `choice` (one of this relation's merge paths that
@@ -3814,10 +3866,28 @@ mod tests {
             format!("{:.2}..{:.2}", best.startup, best.total),
             "2.31..4.13"
         );
+        // Its Sort of `s` is read once: no Materialize (RP-1059).
+        assert_eq!(rel.merge_materializes(&best, &k, &s, false), Some(false));
         assert_eq!(
             merge_join_scansel(&k, &s, (true, false), 0.0, sel, WHOLE),
             merge_join(&k, &s, true, false)
         );
+        // An inner read through its index and rescanned for each outer
+        // duplicate is cheaper materialised (`final_cost_mergejoin`).
+        let dup = JoinSide {
+            unique: false,
+            ndistinct: 10.0,
+            ..k
+        };
+        let outer = JoinSide {
+            ordered: None,
+            ..dup
+        };
+        let sel = join_selectivity(&outer, &dup);
+        let (_, _, material) =
+            merge_join_scansel_material(&outer, &dup, (false, true), 0.0, sel, WHOLE)
+                .expect("a cost");
+        assert!(material);
     }
 
     /// A hashed side's measured key carried on its `JoinSide` (RP-1059)
