@@ -376,11 +376,11 @@ def test_an_or_beside_a_clause_is_tried_in_every_combination_of_its_indexes(
     assert plans(rust_mongo) == plans(mongod)
 
 
-@pytest.mark.backlog("RM-694")
+@pytest.mark.backlog_fixed("RM-694")
 def test_an_or_entry_with_or_pushdown_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 sizes the entry for `{$or: [{a: 3}, {b: 5}], c: {$lt:
     3}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1` at 9729 on macOS arm64;
-    this server leaves `estimatedSizeBytes` out (an `OrPushdownTag`)."""
+    this server left `estimatedSizeBytes` out (an `OrPushdownTag`)."""
     only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
     only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
     q = {"$or": [{"a": 3}, {"b": 5}], "c": {"$lt": 3}}
@@ -398,4 +398,21 @@ def test_an_or_entry_with_or_pushdown_reports_its_size(rust_mongo: Any, mongod: 
         return [e.get("estimatedSizeBytes") for e in col.aggregate([{"$planCacheStats": {}}])]
 
     assert sizes(mongod) == [9729]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog("RM-694")
+def test_a_not_of_several_predicates_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sizes the entry for `{a: {$lt: 5}, c: {$lt: 3}, b:
+    {$not: {$gt: 1, $lt: 90}}}` over `a_1` and `c_1` at 3618 on macOS
+    arm64; this server leaves `estimatedSizeBytes` out (a `$not` over several predicates)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"a": {"$lt": 5}, "c": {"$lt": 3}, "b": {"$not": {"$gt": 1, "$lt": 90}}}
+
+    def sizes(client: Any) -> list:
+        entries = _entries(client, ["a", "c"], lambda col: col.find(q))
+        return [e.get("estimatedSizeBytes") for e in entries]
+
+    assert sizes(mongod) == [3618]
     assert sizes(rust_mongo) == sizes(mongod)
