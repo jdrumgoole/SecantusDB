@@ -58,6 +58,60 @@ pub(crate) fn nested_pair_sel(sel: &secantus_pgplan::Select) -> Option<secantus_
     with_tree(sel, right.as_ref().clone(), &[])
 }
 
+/// `outer`, a join whose right side is the nested pair, with the pair's
+/// table `leaf` in its place.
+fn over_leaf(outer: &JoinNode, leaf: &JoinNode) -> Option<JoinNode> {
+    let mut top = outer.clone();
+    let JoinNode::Join { right, .. } = &mut top else {
+        return None;
+    };
+    **right = leaf.clone();
+    Some(top)
+}
+
+/// The LEFT join of `sel` (see [`nested_pair_sel`]) with the pair standing
+/// as the table of it the LEFT join's one equality reads, and that
+/// table's alias: what a hash join over the pair hashes or probes the
+/// pair's rows by under ANALYZE.
+pub(crate) fn nested_top_sel(
+    sel: &secantus_pgplan::Select,
+) -> Option<(secantus_pgplan::Select, String)> {
+    let Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
+        return None;
+    };
+    let JoinNode::Join {
+        kind: JoinKind::Left,
+        right: pair,
+        equi,
+        ..
+    } = &j.tree
+    else {
+        return None;
+    };
+    let JoinNode::Join {
+        kind: JoinKind::Inner,
+        left: x,
+        right: y,
+        ..
+    } = pair.as_ref()
+    else {
+        return None;
+    };
+    let [(_, r)] = equi.as_slice() else {
+        return None;
+    };
+    let key_alias = alias_of(r);
+    let leaf = if leaf_alias(x)? == key_alias {
+        x
+    } else if leaf_alias(y)? == key_alias {
+        y
+    } else {
+        return None;
+    };
+    let top = over_leaf(&j.tree, leaf)?;
+    Some((with_tree(sel, top, &[])?, key_alias.to_string()))
+}
+
 /// `sel` reading `tree` as its join source in place of its own.
 fn with_tree(
     sel: &secantus_pgplan::Select,
@@ -239,41 +293,7 @@ impl PgHandler {
         };
 
         // The LEFT join, the pair standing as its key's table.
-        let JoinNode::Join {
-            kind,
-            left,
-            on,
-            on_aliases,
-            on_other,
-            on_filters,
-            equi,
-            equi_reversed,
-            merged,
-            expr_keys,
-            ec,
-            left_keys,
-            right_keys,
-            ..
-        } = &j.tree
-        else {
-            return None;
-        };
-        let top = JoinNode::Join {
-            kind: *kind,
-            left: left.clone(),
-            right: key_leaf.clone(),
-            on: on.clone(),
-            on_aliases: on_aliases.clone(),
-            on_other: *on_other,
-            on_filters: on_filters.clone(),
-            equi: equi.clone(),
-            equi_reversed: equi_reversed.clone(),
-            merged: merged.clone(),
-            expr_keys: expr_keys.clone(),
-            ec: ec.clone(),
-            left_keys: left_keys.clone(),
-            right_keys: right_keys.clone(),
-        };
+        let top = over_leaf(&j.tree, key_leaf)?;
         let top_sel = with_tree(sel, top, &[])?;
         if hashed {
             let (a, b, join, pick, indexes) = self.hash_join_estimate_over(&top_sel, Some(&rel))?;

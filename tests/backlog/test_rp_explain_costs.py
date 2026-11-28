@@ -11516,8 +11516,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Still open: a LEFT join keyed on a column a B-tree of the pair's
     # table leads with, where the pair could take a path parameterized by
-    # the preserved table, which is not weighed; and ANALYZE's counts below
-    # a hash join over the pair (RP-978).
+    # the preserved table, which is not weighed (RP-978).
     "a nested join keyed on an indexed column under a left join": (
         "RP-978",
         _ANALYSED_THIRTY,
@@ -11534,8 +11533,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on s  (cost=0.00..1.30 rows=30 width=20)",
         ],
     ),
+    # ANALYZE's counts below a Hash Right Join probing with the pair's
+    # nested loop, which printed no actual block below its top (RP-978,
+    # fixed).
     "analyze of a hash right join over a nested loop": (
-        "RP-978",
+        "RP-978:fixed",
         _ANALYSED_THIRTY,
         "explain (analyze, costs off, timing off, summary off)"
         " select * from s left join (e join k on e.a < k.a) on s.a = e.a and k.b = 'v3'",
@@ -11550,6 +11552,48 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on k (actual rows=100 loops=1)",
             "                    Filter: (b = 'v3'::text)",
             "                    Rows Removed by Filter: 900",
+            "  ->  Hash (actual rows=30 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 10kB",
+            "        ->  Seq Scan on s (actual rows=30 loops=1)",
+        ],
+    ),
+    # ANALYZE of a Hash Right Join probing with a lower hash join over the
+    # pair, which printed no actual block below its top (RP-978, fixed):
+    # the lower Hash's tuples hold what the query reads of the pair, all
+    # of `k` here and only its key below.
+    "analyze of a hash right join over a hash join": (
+        "RP-978:fixed",
+        _ANALYSED_THIRTY,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from s left join (e join k on e.a = k.a) on s.a = e.a",
+        [
+            "Hash Right Join (actual rows=30 loops=1)",
+            "  Hash Cond: (e.a = s.a)",
+            "  ->  Hash Join (actual rows=1000 loops=1)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "        ->  Hash (actual rows=1000 loops=1)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 47kB",
+            "              ->  Seq Scan on k (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=30 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 10kB",
+            "        ->  Seq Scan on s (actual rows=30 loops=1)",
+        ],
+    ),
+    "analyze of a hash right join over a hash join reading only its key": (
+        "RP-978:fixed",
+        _ANALYSED_THIRTY,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select s.a from s left join (e join k on e.a = k.a) on s.a = e.a",
+        [
+            "Hash Right Join (actual rows=30 loops=1)",
+            "  Hash Cond: (e.a = s.a)",
+            "  ->  Hash Join (actual rows=1000 loops=1)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "        ->  Hash (actual rows=1000 loops=1)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 44kB",
+            "              ->  Seq Scan on k (actual rows=1000 loops=1)",
             "  ->  Hash (actual rows=30 loops=1)",
             "        Buckets: 1024  Batches: 1  Memory Usage: 10kB",
             "        ->  Seq Scan on s (actual rows=30 loops=1)",

@@ -725,8 +725,14 @@ impl PgHandler {
         if hash.name != "Hash" || hash.children.len() != 1 {
             return None;
         }
-        let (outer_table, outer_alias) = filtered_seq_scan(&tree.children[0])?;
         let (inner_table, inner_alias) = filtered_seq_scan(&hash.children[0])?;
+        // A probe side that is no scan is the inner join a LEFT join
+        // null-extends (RP-978): the pair counted over its own statement,
+        // its rows probing by the column of it the LEFT join's clause reads.
+        if filtered_seq_scan(&tree.children[0]).is_none() {
+            return self.count_hash_over_pair(tree, sel, top?, (&inner_table, &inner_alias));
+        }
+        let (outer_table, outer_alias) = filtered_seq_scan(&tree.children[0])?;
         let (outer_key, inner_key, read, (_, _, plan_rows, plan_width)) = match top {
             Some(_) => {
                 let estimate = hash.children[0].estimate?;
@@ -858,6 +864,124 @@ impl PgHandler {
             joined,
             rows,
             rels: vec![(outer_table, outer_alias), (inner_table, inner_alias)],
+            outer_join: None,
+        })
+    }
+
+    /// The top Hash Join of a LEFT join over an inner join nested on its
+    /// nullable side (RP-978), the pair its probe side -- the `Hash Right
+    /// Join` PostgreSQL draws when hashing the preserved table is
+    /// cheaper: the pair's own join counted as a lower join over the
+    /// pair's statement (a plain nested loop, or a hash join), its rows
+    /// probing the preserved table's hash. `None` where any count cannot
+    /// be accounted for exactly.
+    fn count_hash_over_pair(
+        &self,
+        tree: &PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+        (inner_table, inner_alias): (&str, &str),
+    ) -> Option<HashCounts> {
+        // The pair is the LEFT join's nullable side: probing with it, the
+        // join is a RIGHT one, keeping the preserved rows no pair row
+        // matched -- and its NULL keys (`keepNulls`).
+        if tree.name != "Hash Right Join" {
+            return None;
+        }
+        let pair_sel = crate::nested_join::nested_pair_sel(sel)?;
+        let (top_sel, key_alias) = crate::nested_join::nested_top_sel(sel)?;
+        let pair_node = &tree.children[0];
+        let cond = tree.details[0].1.as_str();
+        let mut pair = if pair_node.name.starts_with("Nested Loop")
+            && crate::explain::param_scan(pair_node.children.get(1)?)
+                .param_cond
+                .is_none()
+        {
+            OuterCounts::Join(Box::new(
+                self.count_plain_nest_loop(pair_node, &pair_sel, None)?,
+            ))
+        } else if pair_node.name == "Hash Join" {
+            OuterCounts::Hash(Box::new(self.count_hash_join(
+                pair_node,
+                &pair_sel,
+                None,
+                &[cond],
+            )?))
+        } else {
+            return None;
+        };
+        let (rows, mut rels) = match &mut pair {
+            OuterCounts::Join(j) => (std::mem::take(&mut j.rows), j.rels.clone()),
+            OuterCounts::Hash(h) => (std::mem::take(&mut h.rows), h.rels.clone()),
+            OuterCounts::Scan { .. } => return None,
+        };
+        let (outer_key, inner_key, read) =
+            self.hash_join_reads(&top_sel, &key_alias, inner_alias)?;
+        let outer_key = crate::scan_estimate::HashKey {
+            field: format!("{}{}", rel_prefix(&key_alias), outer_key.field),
+            expr: outer_key.expr,
+        };
+        let (_, _, plan_rows, plan_width) = tree.children[1].children[0].estimate?;
+        let (inner_docs, inner_read) =
+            self.scan_rows(sel, &tree.children[1].children[0], inner_table, inner_alias)?;
+        // An empty side stops the join before the other is read.
+        if rows.is_empty() || inner_docs.is_empty() {
+            return None;
+        }
+        let def = self.defined_table(inner_table)?;
+        let mut buckets: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+        let mut lens = Vec::new();
+        let mut inner_nulls = 0usize;
+        for d in &inner_docs {
+            match hash_key_of(d, &inner_key)? {
+                Some(k) => *buckets.entry(k).or_default() += 1,
+                None => inner_nulls += 1,
+            }
+            lens.push(heap::minimal_tuple_len(&def, d, &read)?);
+        }
+        let mut joined = 0usize;
+        let mut matched: std::collections::HashSet<Key> = std::collections::HashSet::new();
+        for d in &rows {
+            let Some(k) = hash_key_of(d, &outer_key)? else {
+                continue;
+            };
+            if let Some(&c) = buckets.get(&k) {
+                joined += c;
+                matched.insert(k);
+            }
+        }
+        joined += inner_nulls
+            + buckets
+                .iter()
+                .filter(|(k, _)| !matched.contains(*k))
+                .map(|(_, c)| c)
+                .sum::<usize>();
+        if joined != actual {
+            return None;
+        }
+        let multiplier = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("hash_mem_multiplier")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(2.0);
+        let work_mem = self.kb_setting("work_mem", 4096) * 1024;
+        let space_allowed = (work_mem as f64 * multiplier).min(usize::MAX as f64 / 2.0) as usize;
+        let nbuckets = initial_buckets(plan_rows, plan_width, space_allowed)?;
+        let info = build_hash(&lens, nbuckets, space_allowed)?;
+        rels.push((inner_table.to_string(), inner_alias.to_string()));
+        Some(HashCounts {
+            n_outer: rows.len(),
+            outer_read: rows.len(),
+            n_inner: inner_docs.len(),
+            inner_read,
+            hashed: lens.len(),
+            info,
+            joined,
+            rows: Vec::new(),
+            rels,
+            outer_join: Some(pair),
         })
     }
 
@@ -1610,6 +1734,8 @@ struct HashCounts {
     rows: Vec<Document>,
     /// `(table, alias)` of the outer and the inner relation.
     rels: Vec<(String, String)>,
+    /// The outer side's counts where it is a join (RP-978), not a scan.
+    outer_join: Option<OuterCounts>,
 }
 
 /// Print `counts` onto the Hash Join they were counted over.
@@ -1617,7 +1743,11 @@ fn apply_hash_counts(tree: &mut PlanNode, counts: &HashCounts) {
     let removed =
         |read: usize, kept: usize, n: &PlanNode| (!n.details.is_empty()).then(|| read - kept);
     let outer = &mut tree.children[0];
-    outer.removed_by_filter = removed(counts.outer_read, counts.n_outer, outer);
+    match &counts.outer_join {
+        Some(OuterCounts::Join(j)) => apply_nest_counts(outer, j),
+        Some(OuterCounts::Hash(h)) => apply_hash_counts(outer, h),
+        _ => outer.removed_by_filter = removed(counts.outer_read, counts.n_outer, outer),
+    }
     outer.actual_rows = Some(counts.n_outer);
     let hash = &mut tree.children[1];
     hash.actual_rows = Some(counts.hashed);
