@@ -136,6 +136,7 @@ mod stream_join;
 mod subscriptions;
 mod system_catalogs;
 mod table_locks;
+mod tidbitmap;
 mod tls;
 mod transforms;
 mod triggers;
@@ -14212,54 +14213,167 @@ impl PgHandler {
         Ok(drew)
     }
 
-    /// Every index relation, as PostgreSQL's `pg_index` lists them: a table's
-    /// primary key (`<t>_pkey`, which storage keeps as `_id_`), each storage
-    /// index (CREATE INDEX and every UNIQUE constraint), and an EXCLUDE
-    /// constraint enforced row by row, which has no storage index.
     /// What a scan of user table `table` through its B-tree `index` reaches
     /// under `filter`'s quals on the index's columns (its index quals):
     /// `(index tuples, of those on a page the visibility map leaves
-    /// unmarked, distinct heap pages)` -- an index-only scan's `Heap
-    /// Fetches`, a Bitmap Index Scan's rows and its heap scan's exact pages
-    /// (RP-383). `None` where the index tuples are not the live rows the
-    /// quals match: a heap still holding dead versions, dead line pointers or HOT
-    /// chains (their index entries are visited too), a qual not a plain conjunct of
+    /// unmarked)` -- an index-only scan's `Heap Fetches` (RP-383). `None`
+    /// where `user_index_ctids` refuses: a qual not a plain conjunct of
     /// column conditions, a table without a modelled heap.
     fn user_index_tids(
         &self,
         table: &str,
         index: &str,
         filter: &Document,
-    ) -> Option<(usize, usize, usize)> {
+    ) -> Option<(usize, usize)> {
         let (ctids, not_visible) = self.user_index_ctids(table, index, filter)?;
-        let pages: std::collections::BTreeSet<i64> = ctids.iter().map(|c| c / 65536).collect();
-        Some((ctids.len(), not_visible, pages.len()))
+        Some((ctids.len(), not_visible))
     }
 
     /// A Bitmap Heap Scan over a BitmapOr of one Bitmap Index Scan per arm
-    /// of `filter`'s `$or` (RP-384): each arm's index tuples, in the
-    /// BitmapOr's order, and the distinct heap pages of their union -- the
-    /// heap scan's `exact_pages`, as `tbm_union` merges the arms' bitmaps.
-    /// `None` where `user_index_tids` would refuse an arm, or the arms are
-    /// not the WHERE's `$or` one for one.
+    /// of `filter`'s `$or` (RP-384): see [`Self::user_bitmap_heap`]. The
+    /// `$or` is the WHERE, or one conjunct of it whose others are the
+    /// scan's Filter (RP-1298). `None` where the arms are not that `$or`'s
+    /// one for one.
     fn user_bitmap_or_tids(
         &self,
         table: &str,
         indexes: &[String],
         filter: &Document,
-    ) -> Option<(Vec<usize>, usize)> {
-        let arms = match filter.get("$or") {
-            Some(Bson::Array(arms)) if filter.len() == 1 && arms.len() == indexes.len() => arms,
-            _ => return None,
+        with_filter: bool,
+    ) -> Option<BitmapCounts> {
+        let or_of = |d: &Document| match d.get("$or") {
+            Some(Bson::Array(arms)) if d.len() == 1 && arms.len() == indexes.len() => {
+                Some(arms.clone())
+            }
+            _ => None,
         };
-        let mut tuples = Vec::with_capacity(arms.len());
-        let mut pages = std::collections::BTreeSet::new();
-        for (index, arm) in indexes.iter().zip(arms) {
-            let (ctids, _) = self.user_index_ctids(table, index, arm.as_document()?)?;
-            tuples.push(ctids.len());
-            pages.extend(ctids.iter().map(|c| c / 65536));
+        let arms = match filter.get("$and") {
+            Some(Bson::Array(conjuncts)) if filter.len() == 1 => {
+                let mut ors = conjuncts
+                    .iter()
+                    .filter_map(|c| c.as_document().and_then(or_of));
+                match (ors.next(), ors.next()) {
+                    (Some(arms), None) => arms,
+                    _ => return None,
+                }
+            }
+            _ => or_of(filter)?,
+        };
+        let pairs: Vec<(&str, &Document)> = indexes
+            .iter()
+            .zip(&arms)
+            .map(|(i, a)| Some((i.as_str(), a.as_document()?)))
+            .collect::<Option<_>>()?;
+        self.user_bitmap_heap(table, &pairs, with_filter)
+    }
+
+    /// A Bitmap Heap Scan of user table `table` over one bitmap that each
+    /// of `arms`' Bitmap Index Scans (`(index, its arm of the WHERE)`)
+    /// adds its TIDs to, in turn -- a lone Bitmap Index Scan, or a
+    /// BitmapOr's, which hands its first bitmap to every arm
+    /// (`MultiExecBitmapOr`). Each arm's index tuples, and the heap scan's
+    /// pages: the bitmap is `tidbitmap.c`'s, of `work_mem`, so past its
+    /// `maxentries` pages go lossy as `tbm_lossify` folds them, and every
+    /// live tuple of a lossy page the Recheck Cond rejects is `Rows Removed
+    /// by Index Recheck` (RP-384). Which pages fold depends on the order
+    /// the TIDs arrive, the B-tree's, so past `maxentries` they are read
+    /// from the index's page model; `None` where that model, or
+    /// `user_index_ctids`, refuses. `with_filter`: the scan has a Filter,
+    /// which sees every live row its Recheck Cond keeps (RP-1298).
+    fn user_bitmap_heap(
+        &self,
+        table: &str,
+        arms: &[(&str, &Document)],
+        with_filter: bool,
+    ) -> Option<BitmapCounts> {
+        let mut tids = Vec::with_capacity(arms.len());
+        for (index, filter) in arms {
+            tids.push(self.user_index_ctids(table, index, filter)?.0);
         }
-        Some((tuples, pages.len()))
+        let tuples: Vec<usize> = tids.iter().map(Vec::len).collect();
+        let rechecked = if with_filter {
+            let mut live = std::collections::BTreeSet::new();
+            for (index, filter) in arms {
+                let quals = self.user_index_quals(index, filter)?;
+                live.extend(self.user_index_live_ctids(table, &quals)?);
+            }
+            Some(live.len())
+        } else {
+            None
+        };
+        let maxbytes = self.kb_setting("work_mem", 4096) as f64 * 1024.0;
+        let pages: std::collections::BTreeSet<i64> =
+            tids.iter().flatten().map(|c| c / 65536).collect();
+        // Within `maxentries` no page ever goes lossy, in any order.
+        if pages.len() <= usize::try_from(tidbitmap::calculate_entries(maxbytes)).ok()? {
+            let blocks = explain::HeapBlocks {
+                exact: pages.len(),
+                ..Default::default()
+            };
+            return Some(BitmapCounts {
+                tuples,
+                blocks,
+                rechecked,
+            });
+        }
+        let dead = self.with_heap_read(table, |h| h.has_dead_entries()).ok()?;
+        let mut quals = Vec::with_capacity(arms.len());
+        for (i, (index, filter)) in arms.iter().enumerate() {
+            let q = self.user_index_quals(index, filter)?;
+            // `user_index_ctids` read a dead heap's from the model already.
+            if !dead {
+                tids[i] = self.user_index_entry_tids(table, index, &q)?;
+            }
+            quals.push(q);
+        }
+        let mut tbm = tidbitmap::TidBitmap::new(maxbytes);
+        for c in tids.iter().flatten() {
+            tbm.add(u32::try_from(c / 65536).ok()?);
+        }
+        let (exact, lossy) = tbm.pages();
+        // The Recheck Cond: the arms' index quals, OR'd across a BitmapOr.
+        let and = |q: &[Document]| {
+            let mut d = Document::new();
+            d.insert(
+                "$and",
+                q.iter().cloned().map(Bson::Document).collect::<Vec<_>>(),
+            );
+            d
+        };
+        let cond = if quals.len() == 1 {
+            and(&quals[0])
+        } else {
+            let mut d = Document::new();
+            d.insert(
+                "$or",
+                quals
+                    .iter()
+                    .map(|q| Bson::Document(and(q)))
+                    .collect::<Vec<_>>(),
+            );
+            d
+        };
+        let lossy_set: std::collections::HashSet<i64> =
+            lossy.iter().map(|b| i64::from(*b)).collect();
+        let empty = secantus_core::vars::Vars::new();
+        let mut recheck_removed = 0;
+        for d in self.table_docs(table).ok()? {
+            if lossy_set.contains(&(heap::ctid_of(&d)? / 65536))
+                && !secantus_core::query::matches(&d, &cond, &empty, None).ok()?
+            {
+                recheck_removed += 1;
+            }
+        }
+        let blocks = explain::HeapBlocks {
+            exact: exact.len(),
+            lossy: lossy.len(),
+            recheck_removed,
+        };
+        Some(BitmapCounts {
+            tuples,
+            blocks,
+            rechecked,
+        })
     }
 
     /// The heap ctids a scan of `table`'s B-tree `index` reaches under
@@ -49590,13 +49704,20 @@ impl PgHandler {
                                 .and_then(|i| self.user_index_tids(&sel.table, i, &sel.filter));
                             // A bitmap scan's pages and its index scan's tuples
                             // (RP-383).
+                            let has_filter = tree.details.iter().any(|(k, _)| k == "Filter");
                             let bitmap_tids = (tree.name.starts_with("Bitmap Heap Scan on ")
                                 && tree.children.len() == 1)
                                 .then(|| {
                                     tree.children[0].name.strip_prefix("Bitmap Index Scan on ")
                                 })
                                 .flatten()
-                                .and_then(|i| self.user_index_tids(&sel.table, i, &sel.filter));
+                                .and_then(|i| {
+                                    self.user_bitmap_heap(
+                                        &sel.table,
+                                        &[(i, &sel.filter)],
+                                        has_filter,
+                                    )
+                                });
                             // A BitmapOr's arms (RP-384).
                             let or_indexes: Option<Vec<String>> =
                                 (tree.name.starts_with("Bitmap Heap Scan on ")
@@ -49618,7 +49739,7 @@ impl PgHandler {
                                     })
                                     .flatten();
                             let or_tids = or_indexes.and_then(|ix| {
-                                self.user_bitmap_or_tids(&sel.table, &ix, &sel.filter)
+                                self.user_bitmap_or_tids(&sel.table, &ix, &sel.filter, has_filter)
                             });
                             (ios_index, ios_tids, bitmap_tids, or_tids)
                         }
@@ -49640,7 +49761,7 @@ impl PgHandler {
                 if let (Some(rows), Statement::Select(sel)) = (actual, inner.as_ref()) {
                     if let Some(index) = ios_index {
                         tree.heap_fetches = match ios_tids {
-                            Some((_, not_visible, _)) => Some(not_visible),
+                            Some((_, not_visible)) => Some(not_visible),
                             None => {
                                 self.catalog_heap_fetches(&sel.table, &index, &sel.filter, rows)
                             }
@@ -49666,19 +49787,33 @@ impl PgHandler {
                             tree.removed_by_filter = live.checked_sub(rows);
                         }
                     }
-                    if let Some((tuples, _, blocks)) = bitmap_tids {
-                        tree.heap_blocks = Some(blocks);
-                        tree.children[0].actual_rows = Some(tuples);
+                    // One without a Filter still has its recheck count, which
+                    // the structured formats print as 0 (RP-1298).
+                    if (tree.name.starts_with("Index Scan using ")
+                        || tree.name.starts_with("Index Scan Backward using "))
+                        && tree.children.is_empty()
+                        && tree.details.iter().any(|(k, _)| k == "Index Cond")
+                        && !tree.details.iter().any(|(k, _)| k == "Filter")
+                    {
+                        tree.removed_by_filter = Some(0);
+                    }
+                    // A Filter sees every live row the Recheck Cond keeps,
+                    // and removes those it does not return (RP-1298).
+                    if let Some(b) = bitmap_tids.as_ref().or(or_tids.as_ref()) {
+                        tree.heap_blocks = Some(b.blocks);
+                        tree.removed_by_filter = b.rechecked.and_then(|n| n.checked_sub(rows));
+                    }
+                    if let Some(b) = bitmap_tids {
+                        tree.children[0].actual_rows = b.tuples.first().copied();
                     }
                     // A BitmapOr's arms: each Bitmap Index Scan's tuples, the
                     // heap scan's pages of their union, and the BitmapOr's
                     // own `actual rows=0` -- `MultiExecBitmapOr` returns a
                     // bitmap and counts no tuples.
-                    if let Some((tuples, blocks)) = or_tids {
-                        tree.heap_blocks = Some(blocks);
+                    if let Some(b) = or_tids {
                         let or = &mut tree.children[0];
                         or.actual_rows = Some(0);
-                        for (arm, n) in or.children.iter_mut().zip(tuples) {
+                        for (arm, n) in or.children.iter_mut().zip(b.tuples) {
                             arm.actual_rows = Some(n);
                         }
                     }
@@ -64059,6 +64194,16 @@ fn catalog_typmod(c: &secantus_pgcatalog::Column) -> i32 {
         .ok()
         .and_then(secantus_pgplan::domains::user_domain)
         .map_or(c.typmod, |d| d.typmod)
+}
+
+/// What EXPLAIN ANALYZE prints of a Bitmap Heap Scan's subtree
+/// (RP-383, RP-384, RP-1298): each Bitmap Index Scan's tuples, the heap
+/// scan's pages and recheck count, and under a Filter the live rows its
+/// Recheck Cond kept, which the Filter saw.
+struct BitmapCounts {
+    tuples: Vec<usize>,
+    blocks: explain::HeapBlocks,
+    rechecked: Option<usize>,
 }
 
 #[cfg(test)]

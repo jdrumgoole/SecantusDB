@@ -80,9 +80,9 @@ pub(crate) struct PlanNode {
     /// (RP-354): `(alias, column)` whose comparison with the outer side
     /// is its `Index Cond`, taken from the join's filter.
     pub param_cond: Option<(String, String)>,
-    /// Under ANALYZE, a Bitmap Heap Scan's `Heap Blocks: exact=` (its
-    /// `exact_pages`): the heap pages its bitmap named (RP-383).
-    pub heap_blocks: Option<usize>,
+    /// Under ANALYZE, a Bitmap Heap Scan's pages and recheck count
+    /// (RP-383, RP-384).
+    pub heap_blocks: Option<HeapBlocks>,
     /// Under ANALYZE, a child node's own `actual rows` (a Bitmap Index
     /// Scan's index tuples, RP-383); a child without one prints none.
     pub actual_rows: Option<usize>,
@@ -112,6 +112,34 @@ pub(crate) struct PlanNode {
     pub init_plans: Vec<PlanNode>,
     /// A sub-plan's label: `InitPlan 1 (returns $0)`.
     pub subplan_name: Option<String>,
+}
+
+/// A Bitmap Heap Scan under ANALYZE: its `exact_pages` and `lossy_pages`
+/// (`show_tidbitmap_info`), and its `Rows Removed by Index Recheck` (its
+/// `nfiltered2`): the tuples of its lossy pages its Recheck Cond rejected
+/// (RP-384).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeapBlocks {
+    pub exact: usize,
+    pub lossy: usize,
+    pub recheck_removed: usize,
+}
+
+impl HeapBlocks {
+    /// The text format's line, absent when the scan read no page.
+    fn text(&self) -> Option<String> {
+        if self.exact == 0 && self.lossy == 0 {
+            return None;
+        }
+        let mut line = String::from("Heap Blocks:");
+        if self.exact > 0 {
+            line.push_str(&format!(" exact={}", self.exact));
+        }
+        if self.lossy > 0 {
+            line.push_str(&format!(" lossy={}", self.lossy));
+        }
+        Some(line)
+    }
 }
 
 /// A Memoize node: the stored fields of each row its subplan returns, and
@@ -2058,6 +2086,15 @@ pub(crate) fn render_text(
                     ));
                 }
             }
+            if let (Some(b), Some(_), "Recheck Cond") = (n.heap_blocks, actual, label.as_str()) {
+                if b.recheck_removed > 0 {
+                    out.push(format!(
+                        "{}Rows Removed by Index Recheck: {}",
+                        " ".repeat(2 + 6 * depth + pad),
+                        b.recheck_removed
+                    ));
+                }
+            }
             if let (Some(r), Some(_), "Join Filter") =
                 (n.join_filter_removed, actual, label.as_str())
             {
@@ -2092,11 +2129,8 @@ pub(crate) fn render_text(
                 " ".repeat(2 + 6 * depth + pad)
             ));
         }
-        if let (Some(n), Some(_)) = (n.heap_blocks, actual) {
-            out.push(format!(
-                "{}Heap Blocks: exact={n}",
-                " ".repeat(2 + 6 * depth + pad)
-            ));
+        if let (Some(line), Some(_)) = (n.heap_blocks.and_then(|b| b.text()), actual) {
+            out.push(format!("{}{line}", " ".repeat(2 + 6 * depth + pad)));
         }
         if let (Some(h), Some(_)) = (n.hash_info, actual) {
             out.push(format!("{}{}", " ".repeat(2 + 6 * depth + pad), h.text()));
@@ -2257,6 +2291,13 @@ fn structured(
                     _ => {}
                 }
             }
+            // A bitmap heap scan's, after its Recheck Cond.
+            if let (Some(b), Some(_), "Recheck Cond") = (n.heap_blocks, actual, k.as_str()) {
+                fields.push((
+                    "Rows Removed by Index Recheck".into(),
+                    Value::Num(b.recheck_removed.to_string()),
+                ));
+            }
             if let (Some(r), Some(_), "Join Filter") = (n.join_filter_removed, actual, k.as_str()) {
                 fields.push((
                     "Rows Removed by Join Filter".into(),
@@ -2282,15 +2323,10 @@ fn structured(
             ));
             fields.push(("Heap Fetches".into(), Value::Num(f.to_string())));
         }
-        // A bitmap heap scan's (`show_tidbitmap_info`), after its recheck
-        // count.
+        // A bitmap heap scan's (`show_tidbitmap_info`), after its quals.
         if let (Some(_), Some(b)) = (actual, n.heap_blocks) {
-            fields.push((
-                "Rows Removed by Index Recheck".into(),
-                Value::Num("0".into()),
-            ));
-            fields.push(("Exact Heap Blocks".into(), Value::Num(b.to_string())));
-            fields.push(("Lossy Heap Blocks".into(), Value::Num("0".into())));
+            fields.push(("Exact Heap Blocks".into(), Value::Num(b.exact.to_string())));
+            fields.push(("Lossy Heap Blocks".into(), Value::Num(b.lossy.to_string())));
         }
         // A Memoize's cache (`show_memoize_info`), structured.
         if let (Some(_), Some(m)) = (actual, n.memo.as_ref().and_then(|m| m.stats)) {

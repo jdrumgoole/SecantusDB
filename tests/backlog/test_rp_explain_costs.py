@@ -242,6 +242,23 @@ _N = [
     "analyze n",
 ]
 
+# 300,000 rows of `(a int, b int)`, 226 a page, and a `work_mem` the
+# bitmap of one `b` outgrows (RP-384).
+_BIG = [
+    "create table big (a int, b int)",
+    "insert into big select g, g % 50 from generate_series(1, 300000) g",
+    "create index big_b on big (b)",
+    "analyze big",
+    "set local work_mem = '64kB'",
+]
+
+_N10 = [
+    "create table n (a int, b int, c text)",
+    "insert into n select g, g % 10, 'x' from generate_series(1, 1000) g",
+    "create index n_b on n (b)",
+    "analyze n",
+]
+
 # name: (item, setup, query, PostgreSQL 15.19's rows)
 SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # ------------------------------------------- RP-314 a single Seq Scan
@@ -11937,17 +11954,12 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Heap Fetches: 2",
         ],
     ),
-    # A bitmap whose pages outgrow `work_mem` goes lossy (`tbm_lossify`):
-    # PostgreSQL 15.20 rechecks every tuple of a lossy page.
+    # Fixed: a bitmap whose pages outgrew `work_mem` went lossy
+    # (`tbm_lossify`, over `tidbitmap.c`'s page table): PostgreSQL 15.20
+    # rechecks every tuple of a lossy page.
     "analyze of a bitmap past work_mem": (
-        "RP-384",
-        [
-            "create table big (a int, b int)",
-            "insert into big select g, g % 50 from generate_series(1, 300000) g",
-            "create index big_b on big (b)",
-            "analyze big",
-            "set local work_mem = '64kB'",
-        ],
+        "RP-384:fixed",
+        _BIG,
         "explain (analyze, costs off, timing off, summary off) select * from big where b = 7",
         [
             "Bitmap Heap Scan on big (actual rows=6000 loops=1)",
@@ -11956,6 +11968,145 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Heap Blocks: exact=811 lossy=517",
             "  ->  Bitmap Index Scan on big_b (actual rows=6000 loops=1)",
             "        Index Cond: (b = 7)",
+        ],
+    ),
+    # A BitmapOr's arms add to one bitmap (`MultiExecBitmapOr`), which goes
+    # lossy the same way; a range qual's TIDs arrive in key order.
+    "analyze of a BitmapOr past work_mem": (
+        "RP-384:fixed",
+        _BIG,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from big where b = 7 or b = 9",
+        [
+            "Bitmap Heap Scan on big (actual rows=12000 loops=1)",
+            "  Recheck Cond: ((b = 7) OR (b = 9))",
+            "  Rows Removed by Index Recheck: 112173",
+            "  Heap Blocks: exact=811 lossy=517",
+            "  ->  BitmapOr (actual rows=0 loops=1)",
+            "        ->  Bitmap Index Scan on big_b (actual rows=6000 loops=1)",
+            "              Index Cond: (b = 7)",
+            "        ->  Bitmap Index Scan on big_b (actual rows=6000 loops=1)",
+            "              Index Cond: (b = 9)",
+        ],
+    ),
+    "analyze of a range bitmap past work_mem": (
+        "RP-384:fixed",
+        _BIG,
+        "explain (analyze, costs off, timing off, summary off) select * from big where b < 2",
+        [
+            "Bitmap Heap Scan on big (actual rows=12000 loops=1)",
+            "  Recheck Cond: (b < 2)",
+            "  Rows Removed by Index Recheck: 112152",
+            "  Heap Blocks: exact=811 lossy=517",
+            "  ->  Bitmap Index Scan on big_b (actual rows=12000 loops=1)",
+            "        Index Cond: (b < 2)",
+        ],
+    ),
+    "analyze of a bitmap past work_mem, json": (
+        "RP-384:fixed",
+        _BIG,
+        "explain (analyze, costs off, timing off, summary off, format json)"
+        " select * from big where b = 7",
+        [
+            '[\n  {\n    "Plan": {\n      "Node Type": "Bitmap Heap Scan",\n'
+            '      "Parallel Aware": false,\n      "Async Capable": false,\n'
+            '      "Relation Name": "big",\n      "Alias": "big",\n'
+            '      "Actual Rows": 6000,\n      "Actual Loops": 1,\n'
+            '      "Recheck Cond": "(b = 7)",\n'
+            '      "Rows Removed by Index Recheck": 114504,\n'
+            '      "Exact Heap Blocks": 811,\n      "Lossy Heap Blocks": 517,\n'
+            '      "Plans": [\n        {\n'
+            '          "Node Type": "Bitmap Index Scan",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n          "Index Name": "big_b",\n'
+            '          "Actual Rows": 6000,\n          "Actual Loops": 1,\n'
+            '          "Index Cond": "(b = 7)"\n        }\n      ]\n    },\n'
+            '    "Triggers": [\n    ]\n  }\n]',
+        ],
+    ),
+    # A bitmap that reads no page prints no `Heap Blocks` line
+    # (`show_tidbitmap_info`); it once printed `exact=0`.
+    "analyze of an empty bitmap": (
+        "RP-384:fixed",
+        _N10 + ["set local enable_indexscan = off"],
+        "explain (analyze, costs off, timing off, summary off) select * from n where b = 77",
+        [
+            "Bitmap Heap Scan on n (actual rows=0 loops=1)",
+            "  Recheck Cond: (b = 77)",
+            "  ->  Bitmap Index Scan on n_b (actual rows=0 loops=1)",
+            "        Index Cond: (b = 77)",
+        ],
+    ),
+    # Found while working RP-384 and fixed: a Bitmap Heap Scan's Filter
+    # counts the rows it removed from those its Recheck Cond kept, a
+    # BitmapOr's under a WHERE of another conjunct too, and a lossy one's
+    # beside its recheck count.
+    "analyze of a bitmap heap scan's filter": (
+        "RP-1298:fixed",
+        _N10 + ["set local enable_indexscan = off"],
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from n where b = 7 and a > 500",
+        [
+            "Bitmap Heap Scan on n (actual rows=50 loops=1)",
+            "  Recheck Cond: (b = 7)",
+            "  Filter: (a > 500)",
+            "  Rows Removed by Filter: 50",
+            "  Heap Blocks: exact=6",
+            "  ->  Bitmap Index Scan on n_b (actual rows=100 loops=1)",
+            "        Index Cond: (b = 7)",
+        ],
+    ),
+    "analyze of a BitmapOr's filter": (
+        "RP-1298:fixed",
+        _N10 + ["set local enable_indexscan = off"],
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from n where (b = 7 or b = 8) and a > 500",
+        [
+            "Bitmap Heap Scan on n (actual rows=100 loops=1)",
+            "  Recheck Cond: ((b = 7) OR (b = 8))",
+            "  Filter: (a > 500)",
+            "  Rows Removed by Filter: 100",
+            "  Heap Blocks: exact=6",
+            "  ->  BitmapOr (actual rows=0 loops=1)",
+            "        ->  Bitmap Index Scan on n_b (actual rows=100 loops=1)",
+            "              Index Cond: (b = 7)",
+            "        ->  Bitmap Index Scan on n_b (actual rows=100 loops=1)",
+            "              Index Cond: (b = 8)",
+        ],
+    ),
+    "analyze of a lossy bitmap's filter": (
+        "RP-1298:fixed",
+        _BIG,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from big where b = 7 and a > 100000",
+        [
+            "Bitmap Heap Scan on big (actual rows=4000 loops=1)",
+            "  Recheck Cond: (b = 7)",
+            "  Rows Removed by Index Recheck: 114504",
+            "  Filter: (a > 100000)",
+            "  Rows Removed by Filter: 2000",
+            "  Heap Blocks: exact=811 lossy=517",
+            "  ->  Bitmap Index Scan on big_b (actual rows=6000 loops=1)",
+            "        Index Cond: (b = 7)",
+        ],
+    ),
+    # Found while working RP-384 and fixed: an Index Scan without a Filter
+    # still has its recheck count, which a structured format prints as 0.
+    "analyze of an index scan without a filter, json": (
+        "RP-1298:fixed",
+        _N10,
+        "explain (analyze, costs off, timing off, summary off, format json)"
+        " select * from n where b = 77",
+        [
+            '[\n  {\n    "Plan": {\n      "Node Type": "Index Scan",\n'
+            '      "Parallel Aware": false,\n      "Async Capable": false,\n'
+            '      "Scan Direction": "Forward",\n      "Index Name": "n_b",\n'
+            '      "Relation Name": "n",\n      "Alias": "n",\n'
+            '      "Actual Rows": 0,\n      "Actual Loops": 1,\n'
+            '      "Index Cond": "(b = 77)",\n'
+            '      "Rows Removed by Index Recheck": 0\n    },\n'
+            '    "Triggers": [\n    ]\n  }\n]',
         ],
     ),
     # Split from RP-384 and fixed: a BitmapOr prints `actual rows=0`, each
