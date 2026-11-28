@@ -1681,18 +1681,18 @@ Still different, all 77:
       9729 for `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`,
       `a_1_c_1` and `b_1_c_1`, sized 2026-11-28). A top-level
       `$jsonSchema` beside indexed clauses is sized too (3260, measured
-      2026-11-28). mongod 8.2.11 sizes every entry; this server leaves the
-      field out for a pushed-down clause that is not one plain predicate
-      or that also sets its own index's bounds, an `$or` branch read
-      through `AND_SORTED`, a `$not` over several predicates (3618 for
-      `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt: 1, $lt: 90}}}` over
-      `a_1` and `c_1`), an `AND_SORTED` winner, and an object `$elemMatch` over several
+      2026-11-28), and an untagged `$not` over several predicates (a `NOR`
+      over an `AND`, 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt:
+      1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
+      entry; this server leaves the field out for a pushed-down clause
+      that is not one plain predicate or that also sets its own index's
+      bounds, an `$or` branch read through `AND_SORTED`, an `AND_SORTED` winner, and an object `$elemMatch` over several
       predicates read from its index (untagged it is an `ELEM_MATCH_OBJECT`
       over an `AND`, 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt: 2},
       f: null}}}` read from `a_1`, sized 2026-11-28; no measured figure yet
       says how the `AND` is tagged when `d.e_1` wins). Found 2026-11-14
       (RM-436).
-      Verify: tests/backlog/test_rm_found_2026_11_08_rm341.py::test_a_not_of_several_predicates_reports_its_size
+      Verify: none -- the remaining shapes have no measured mongod figure yet; probe one, then pin it in a gap test
       Backlog-ID: RM-694
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
