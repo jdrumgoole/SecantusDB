@@ -90,9 +90,11 @@ def snapshot() -> str:
     big = [p for p in changed if Path(p).is_file() and Path(p).stat().st_size > MAX_FILE_BYTES]
     if bad or big:
         sys.exit(f"gate_actions: refusing to push build output or large files: {bad + big}")
-    if tree == git("rev-parse", "HEAD^{tree}"):
-        print("    the working tree is HEAD's: gating HEAD", flush=True)
-        return git("rev-parse", "HEAD")
+    # Always a commit of the gate's own, even when the tree is HEAD's: a run's
+    # check runs attach to the commit, and on the commit that lands they
+    # read as the snapshot PR's own. wait_ci.sh saw a gate run's 14 finished
+    # checks on 4e41210e before PR #3158's run had registered, then counted
+    # that run's unfinished checks as failed (2026-11-28).
     msg = f"gate snapshot of the working tree on {git('rev-parse', '--short', 'HEAD')}"
     return git("commit-tree", tree, "-p", "HEAD", "-m", msg)
 
