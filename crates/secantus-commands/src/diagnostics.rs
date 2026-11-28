@@ -327,6 +327,30 @@ pub fn flow_control_line() -> crate::logbuf::LogEntry {
     )
 }
 
+/// `Starting the TopologyVersionObserver` (40440, on `initandlisten`) and
+/// `Started TopologyVersionObserver` (40445, on the observer's own
+/// `TopologyVersionObserver` thread), which mongod 8.2.11 writes after
+/// FTDC's line on a restart (measured 2026-11-28). Neither carries
+/// attributes.
+pub fn topology_version_observer_lines() -> [crate::logbuf::LogEntry; 2] {
+    [
+        crate::logbuf::LogEntry::new(
+            "I",
+            "REPL",
+            40440,
+            "initandlisten",
+            "Starting the TopologyVersionObserver",
+        ),
+        crate::logbuf::LogEntry::new(
+            "I",
+            "REPL",
+            40445,
+            "TopologyVersionObserver",
+            "Started TopologyVersionObserver",
+        ),
+    ]
+}
+
 /// The most sessions mongod's session cache keeps:
 /// `wiredTigerSessionCacheMaxPercentage` (50) percent of the `session_max`
 /// WiredTiger was opened with (8.2.11 logs 16500 for its 33000), WiredTiger's
@@ -1327,6 +1351,18 @@ mod tests {
         let line = spill_idents_line(3);
         assert_eq!(line.id, 10682200);
         assert_eq!(line.attr.as_ref().unwrap(), &doc! {"numIdents": 3i64});
+    }
+
+    /// RM-305: mongod 8.2.11's two observer lines, on their two threads.
+    #[test]
+    fn topology_version_observer_is_mongods_two_lines() {
+        let [start, started] = topology_version_observer_lines();
+        assert_eq!((start.id, start.ctx.as_str()), (40440, "initandlisten"));
+        assert_eq!(
+            (started.id, started.ctx.as_str()),
+            (40445, "TopologyVersionObserver")
+        );
+        assert!(start.attr.is_none() && started.attr.is_none());
     }
 
     /// RM-305: mongod 8.2.11's flow-control line carries no attributes.

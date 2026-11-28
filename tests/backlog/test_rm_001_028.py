@@ -959,17 +959,35 @@ def test_startup_reports_flow_control_after_the_spill_idents(rust_mongo: Any) ->
     assert 20536 in ids[ids.index(10682200) :], ids
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_startup_reports_the_topology_version_observer_after_flow_control(
     rust_mongo: Any,
 ) -> None:
     """After `Flow Control is enabled on this deployment` (20536) and FTDC's
     `Initializing full-time diagnostic data capture` (20625), mongod 8.2.11
     writes `Starting the TopologyVersionObserver` (40440, REPL, no
-    attributes) on `initandlisten` (measured 2026-11-28 on a restart). This
-    server does not write it."""
+    attributes) on `initandlisten`, then `Started TopologyVersionObserver`
+    (40445) on the `TopologyVersionObserver` thread (measured 2026-11-28 on
+    a restart). This server wrote neither until 2026-11-28."""
     ids = _startup_ids(rust_mongo)
     assert 40440 in ids[ids.index(20536) :], ids
+    observer = [
+        e["ctx"]
+        for e in map(json.loads, rust_mongo.admin.command("getLog", "global")["log"])
+        if e["id"] == 40445
+    ]
+    assert observer == ["TopologyVersionObserver"], observer
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_defers_the_mirroring_host_list_after_the_observer(rust_mongo: Any) -> None:
+    """After `Started TopologyVersionObserver` (40445) mongod 8.2.11 writes
+    `Defering computation of targeted mirroring host list since config is
+    uninitialized` (10735900, COMMAND, no attributes) on `initandlisten`,
+    the next line on that thread after 40440 (measured 2026-11-28 on a
+    restart). This server does not write it."""
+    ids = _startup_ids(rust_mongo)
+    assert ids[ids.index(40440) + 1] == 10735900, ids
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:
