@@ -1842,7 +1842,8 @@ What is left, all on the RUST MongoDB server:
       collation, whose filter is `$eq` / `$lt` / `$lte` / `$gt` / `$gte` of
       a number, string or boolean on a path of named fields, `$eq: null`
       (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too, on one
-      field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$eq}` a `$ne` is
+      field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$in}` a `$nin` is
+      (not a dotted one holding null; since 2026-11-28), the `$not: {$eq}` a `$ne` is
       (since 2026-11-14), and the `$and`s of those (`explain/sbe/filter.rs`), with a skip and a limit where the
       group reads no field (RM-072); whose `_id` is a field path, `$$ROOT`,
       a scalar constant or an object of those, whose arguments are field
