@@ -751,7 +751,7 @@ These are explicit non-goals. Don't add them without a reason.
       a `find`, an `aggregate` of a collection mongod's query layer runs
       whole, a `$sort` after an SBE `$group`, or (since 2026-11-18 asked for a first batch of none too, the `$sort` after a `$group` included) whose stages after its cursor stage are `$project`,
       `$unset`, `$addFields`, `$set`, `$replaceRoot`, `$replaceWith`,
-      `$unwind`, `$skip` and (since 2026-11-18, with a cursor stage over a
+      `$unwind`, `$skip`, (since 2026-11-28) `$match` and `$redact`, and (since 2026-11-18, with a cursor stage over a
       plan with a limit filling one buffer to it) `$limit`, and the `getMore`s of its cursor,
       `listIndexes`, `listCollections`, `collStats`, `ping`, `buildInfo`,
       and an `insert`, `update` or `delete` on a member of a replica set
@@ -772,8 +772,7 @@ These are explicit non-goals. Don't add them without a reason.
         since 2026-11-28 a classic `$group` or `$count` after such
         stages, followed by nothing, by such stages or by a `$sort`): a
         `$group` or `$count` with other stages after it, a `$sample`
-        (4), one with a `$match` or `$redact` left after
-        its read, a `$lookup`,
+        (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
         and a `getMore` of 4 on mongod), one over a

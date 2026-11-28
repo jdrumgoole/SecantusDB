@@ -53,12 +53,14 @@ const STREAMING_STAGES: &[&str] = &[
 /// of mongod's `ExpressionContext` interrupt checker -- are counted here
 /// (RM-360): each passes on one document per call, or (`$skip`) drops some,
 /// or (`$unwind`) makes several of one, or (`$limit`) stops asking its
-/// source once it has passed its count. A pipeline with any other prints no
-/// count: a `$lookup` or `$unionWith` reads through
-/// pipelines of its own, and a `$match` or `$redact` left after the read
-/// is not always where mongod's optimizer leaves it (RM-538: a `$match` on
-/// a field an `$addFields` renames moves ahead of it onto the field).
+/// source once it has passed its count, or (`$match`, `$redact`) passes on
+/// some and pulls the next for each it drops. These are the stages mongod's
+/// `explain` leaves after its `$cursor` stage, which this one's matches. A
+/// pipeline with any other prints no count: a `$lookup` or `$unionWith`
+/// reads through pipelines of its own.
 const COUNTED_STAGES: &[&str] = &[
+    "$match",
+    "$redact",
     "$project",
     "$unset",
     "$addFields",
@@ -1471,6 +1473,20 @@ impl AggStream {
                     owed += items.drain(..n).map(|(_, t)| t).sum::<u64>();
                     self.counts[i] = Some(left - n as i64);
                     passed = items;
+                }
+                // A filter pulls from its source until a document passes:
+                // those it drops owe their calls to the next it passes on.
+                None if matches!(stage_name(&self.stages[i]), "$match" | "$redact") => {
+                    for (doc, t) in items {
+                        let mut one = vec![self.stages[i].clone()];
+                        let made = self.run_stages(storage, vec![doc], &mut one)?;
+                        owed += t;
+                        match <[Document; 1]>::try_from(made) {
+                            Ok([d]) => passed.push((d, std::mem::take(&mut owed))),
+                            Err(made) if made.is_empty() => {}
+                            Err(_) => self.counted = false,
+                        }
+                    }
                 }
                 None if stage_name(&self.stages[i]) == "$unwind" => {
                     for (doc, t) in items {
