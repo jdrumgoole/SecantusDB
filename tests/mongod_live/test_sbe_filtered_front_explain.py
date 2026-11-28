@@ -72,6 +72,10 @@ PIPELINES = [
     [{"$match": {"d.e": {"$ne": None}}}, COUNT],
     [{"$match": {"d.e.f": None}}, COUNT],
     [{"$match": {"a": {"$gt": 1}, "d.e": None}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-28): a dotted $in holding null guards each level too.
+    [{"$match": {"d.e": {"$in": [None, 1]}}}, COUNT],
+    [{"$match": {"d.e.f": {"$in": [None, 2]}}}, COUNT],
+    [{"$match": {"a": {"$gt": 0}, "d.e": {"$in": [None, 1]}}}, COUNT],
     # RM-071 (2026-11-28): a dotted `$exists` traverses the levels above.
     [{"$match": {"d.e": {"$exists": True}}}, COUNT],
     [{"$match": {"d.e": {"$exists": False}}}, COUNT],

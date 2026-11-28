@@ -734,7 +734,8 @@ mod tests {
             "$$RESULT=s2 env: { s1 = 1, s5 = InList(1 2), s6 = 2 }"
         );
         // A null in the list folds the value to null, and is built
-        // (RM-071, measured 2026-11-27); on a dotted path it is not.
+        // (RM-071, measured 2026-11-27); on a dotted path too, guarding
+        // each level as a dotted null test does (measured 2026-11-28).
         assert!(crate::explain::sbe::Filter::parse_find(
             &doc! { "x": { "$in": [null, 1] } },
             &doc! { "x": { "$in": [null, 1] } }
@@ -744,7 +745,7 @@ mod tests {
             &doc! { "x.y": { "$in": [null, 1] } },
             &doc! { "x.y": { "$in": [null, 1] } }
         )
-        .is_none());
+        .is_some());
     }
 
     /// The projections mongod 8.2.11 builds over the scan (2026-11-14).

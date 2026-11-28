@@ -1836,8 +1836,8 @@ What is left, all on the RUST MongoDB server:
       is, over a forward collection scan with no sort, projection, hint or
       collation, whose filter is `$eq` / `$lt` / `$lte` / `$gt` / `$gte` of
       a number, string or boolean on a path of named fields, `$eq: null`
-      (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too on one
-      field, since 2026-11-27), the `$not: {$eq}` a `$ne` is
+      (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too, on one
+      field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$eq}` a `$ne` is
       (since 2026-11-14), and the `$and`s of those (`explain/sbe/filter.rs`), with a skip and a limit where the
       group reads no field (RM-072); whose `_id` is a field path, `$$ROOT`,
       a scalar constant or an object of those, whose arguments are field
@@ -1847,8 +1847,7 @@ What is left, all on the RUST MongoDB server:
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28). Still the
-      classic `$cursor` / `stages` shape: any other filter (an `$in` holding
-      null on a dotted path, `$or`, ...), a sorted,
+      classic `$cursor` / `stages` shape: any other filter (`$or`, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
