@@ -156,6 +156,19 @@ SORTED_FINDS = [
     _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, skip=1),
     _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, skip=1, limit=2),
     _find(filter={}, sort={"y": -1, "x": 1}, skip=2, limit=1),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"_id": 0, "y": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"z": 0}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 0}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"_id": 0, "x": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"_id": 0, "z": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 1}, limit=2),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 1}, skip=1),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"_id": 0, "x": 1}, skip=1),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 0}, skip=1),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1, "x": -1}, projection={"y": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1, "x": -1}, projection={"x": 1, "y": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 1}, skip=1, limit=2),
 ]
 
 
@@ -173,7 +186,8 @@ def test_sbe_sorted_find_is_mongods(
     `sort` over a `project` of `getSortKeyAsc` / `getSortKeyDesc`, with the
     parallel-arrays check for two keys or more, a skip a `limitskip`
     over the sort, and a skip with a limit the sort's top-k as a `let` of
-    their sum."""
+    their sum. A simple projection goes under the sort when the sort has
+    no limit and the projection keeps its keys, over it otherwise."""
     if cmd.get("skip") and cmd.get("limit"):
         only_on(
             "linux",

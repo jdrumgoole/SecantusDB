@@ -1301,9 +1301,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       and `$in`s), skip, limit, a simple projection of top-level fields,
       since 2026-11-26 a sort on one top-level field with or without a
       limit, and since 2026-11-28 on several, with mongod's parallel-arrays
-      check, or with a skip, alone or with a limit (`explain/sbe/find.rs`).
+      check, or with a skip, alone or with a limit, and with a simple
+      projection under or over it (`explain/sbe/find.rs`).
       Also not built: a sort on a path (`traverseP` with
-      `getNonLeafSortKeyAsc`), or with a projection; an `$in` holding null
+      `getNonLeafSortKeyAsc`); an `$in` holding null
       (mongod's `typeMatch` program), a
       projection of a path or a computed field, and a projection under both
       a skip and a limit. For an `aggregate` (RM-542) the `$addFields`
