@@ -2550,17 +2550,18 @@ a regression test.
       outer is a `Hash Right Join` -- a merge of either order), the pair
       standing as one side (`JoinedRel`: its path's cost, rows and width,
       its key's statistics its base table's). `ON true`'s loop under
-      ANALYZE counts the pair once under its Materialize. Still zeros, or
-      uncounted:
+      ANALYZE counts the pair once under its Materialize, and since
+      2026-11-28 a `Hash Right Join` probing with the pair (a plain nested
+      loop or a hash join) counts every node below it
+      (`count_hash_over_pair`). Still zeros, or uncounted:
       - a LEFT join keyed on a column a B-tree of the pair's table leads
         with (`s left join (e join k on k.a = e.a) on s.a = k.a`, which
         PostgreSQL 15 plans as `Hash Right Join (cost=29.18..50.86 rows=30
         width=34)`): the pair may then take a path parameterized by `t`
         (`k_pkey` probed by `s.a`), which `JoinedRel` does not weigh, so
         it is declined (`hash_join_estimate_over`);
-      - ANALYZE's counts below a hash join over the pair (`count_hash_join`
-        reads only two scans): a `Hash Right Join` probing with a nested
-        loop prints no actual block below its top;
+      - ANALYZE's counts below a `Hash Left Join` that hashes the pair
+        (`count_hash_join` reads a scan under its Hash, not a join);
       - a WHERE, an ON conjunct over the preserved table, an ON of
         several equalities or one on an expression, a pair whose own
         join is not one `hash_join_estimate` / `nest_loop_estimate`
@@ -2570,7 +2571,7 @@ a regression test.
       The order and method of these plans match PostgreSQL's where they
       are drawn (and the rows already come out in its order).
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested join keyed on an indexed column under a left join], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash right join over a nested loop]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested join keyed on an indexed column under a left join]
       Backlog-ID: RP-978
 - [ ] **EXPLAIN prints no estimate for a join over a scan filtered by an
       expression.** Since RP-404 a comparison of integer or text arithmetic
