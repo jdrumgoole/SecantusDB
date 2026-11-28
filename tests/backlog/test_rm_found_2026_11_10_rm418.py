@@ -107,6 +107,8 @@ BUILT_FINDS = [
     _find(filter={"x": 1}, projection={"y": 1}, limit=2),
     _find(filter={"x": 1}, projection={"y": 1}, skip=1),
     _find(filter={"x": {"$in": [1, 2]}}, projection={"y": 1}),
+    _find(filter={"x": 1}, projection={"y": 1}, skip=1, limit=2),
+    _find(filter={}, projection={"_id": 0, "x": 1}, skip=2, limit=1),
 ]
 
 
