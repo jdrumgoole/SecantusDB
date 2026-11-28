@@ -86,6 +86,30 @@ PIPELINES = [
     [{"$match": {"d.e": {"$exists": False}}}, COUNT],
     [{"$match": {"d.e.f": {"$exists": True}}}, COUNT],
     [{"$match": {"a": {"$gt": 1}, "d.e": {"$exists": True}}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-28): a group that reads fields behind paging: the
+    # dependency projection between the skip and the limit, and `mod`.
+    [{"$match": {"a": {"$gt": 1}}}, {"$limit": 2}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"a": {"$gt": 1}}}, {"$skip": 1}, {"$group": {"_id": "$b", "s": {"$avg": "$a"}}}],
+    [
+        {"$match": {"a": {"$gt": 1}}},
+        {"$skip": 1},
+        {"$limit": 2},
+        {"$group": {"_id": "$b", "s": {"$sum": "$a"}}},
+    ],
+    [{"$limit": 3}, {"$group": {"_id": {"x": "$b", "y": "$a"}, "p": {"$push": "$a"}}}],
+    [{"$limit": 4}, {"$group": {"_id": None, "f": {"$first": "$a"}, "l": {"$last": "$b"}}}],
+    [
+        {"$match": {"a": {"$in": [1, 2, 5]}}},
+        {"$limit": 2},
+        {"$group": {"_id": "$b", "s": {"$addToSet": "$a"}}},
+    ],
+    [
+        {"$match": {"b": {"$gte": 1}}},
+        {"$skip": 2},
+        {"$limit": 5},
+        {"$group": {"_id": {"$mod": ["$a", 2]}, "n": {"$sum": 1}}},
+    ],
+    [{"$match": {"b": {"$gte": 0}}}, {"$group": {"_id": {"$mod": ["$a", 3]}, "n": {"$sum": 1}}}],
 ]
 
 
