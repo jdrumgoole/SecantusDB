@@ -751,7 +751,7 @@ These are explicit non-goals. Don't add them without a reason.
       a `find`, an `aggregate` of a collection mongod's query layer runs
       whole, a `$sort` after an SBE `$group`, or (since 2026-11-18 asked for a first batch of none too, the `$sort` after a `$group` included) whose stages after its cursor stage are `$project`,
       `$unset`, `$addFields`, `$set`, `$replaceRoot`, `$replaceWith`,
-      `$unwind`, `$skip` and (since 2026-11-18, with a cursor stage over a
+      `$unwind`, `$skip`, (since 2026-11-28) `$match` and `$redact`, and (since 2026-11-18, with a cursor stage over a
       plan with a limit filling one buffer to it) `$limit`, and the `getMore`s of its cursor,
       `listIndexes`, `listCollections`, `collStats`, `ping`, `buildInfo`,
       and an `insert`, `update` or `delete` on a member of a replica set
@@ -772,8 +772,7 @@ These are explicit non-goals. Don't add them without a reason.
         since 2026-11-28 a classic `$group` or `$count` after such
         stages, followed by nothing, by such stages or by a `$sort`): a
         `$group` or `$count` with other stages after it, a `$sample`
-        (4), one with a `$match` or `$redact` left after
-        its read, a `$lookup`,
+        (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
         and a `getMore` of 4 on mongod), one over a
@@ -1836,8 +1835,8 @@ What is left, all on the RUST MongoDB server:
       is, over a forward collection scan with no sort, projection, hint or
       collation, whose filter is `$eq` / `$lt` / `$lte` / `$gt` / `$gte` of
       a number, string or boolean on a path of named fields, `$eq: null`
-      (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too on one
-      field, since 2026-11-27), the `$not: {$eq}` a `$ne` is
+      (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too, on one
+      field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$eq}` a `$ne` is
       (since 2026-11-14), and the `$and`s of those (`explain/sbe/filter.rs`), with a skip and a limit where the
       group reads no field (RM-072); whose `_id` is a field path, `$$ROOT`,
       a scalar constant or an object of those, whose arguments are field
@@ -1847,8 +1846,7 @@ What is left, all on the RUST MongoDB server:
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28). Still the
-      classic `$cursor` / `stages` shape: any other filter (an `$in` holding
-      null on a dotted path, `$or`, ...), a sorted,
+      classic `$cursor` / `stages` shape: any other filter (`$or`, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field

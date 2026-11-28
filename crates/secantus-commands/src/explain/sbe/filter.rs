@@ -59,9 +59,15 @@ struct Leaf {
 }
 
 impl Leaf {
-    /// A null test on a dotted path: `null_traverse`'s shape.
+    /// A null test on a dotted path, or an `$in` holding null on one:
+    /// `null_traverse`'s shape (measured 2026-11-28).
     fn dotted_null(&self) -> bool {
-        matches!(self.test, Test::Null) && self.path.len() > 1
+        self.path.len() > 1
+            && match &self.test {
+                Test::Null => true,
+                Test::In(values) => values.iter().any(|v| matches!(v, Bson::Null)),
+                _ => false,
+            }
     }
 
     /// The frame ids generating the program takes before the lambdas take
@@ -169,12 +175,10 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
             return None;
         }
         let values = raw_in(raw?, path)?;
-        // A null member: measured on a one-field path only (2026-11-27); a
-        // dotted path's test reads the levels above it as well.
-        let null_ok = parts.len() == 1;
+        // A null member on a dotted path reads the levels above it as
+        // well (`null_traverse`, measured 2026-11-28).
         let printable = values.iter().all(|v| {
-            (matches!(v, Bson::Null) && null_ok)
-                || (comparable(v) && super::print::list_value(v).is_some())
+            matches!(v, Bson::Null) || (comparable(v) && super::print::list_value(v).is_some())
         });
         return printable.then_some(Leaf {
             path: parts,
@@ -296,7 +300,14 @@ impl Filter {
                 continue;
             }
             if l.dotted_null() {
-                let t = null_traverse(top, Expr::Slot(root?), &l.path, 0, &mut frame);
+                let leaf_test: Box<dyn Fn(Expr) -> Expr> = match &l.test {
+                    Test::In(values) => {
+                        let list = Expr::InList(slots(), values.clone());
+                        Box::new(move |v| Expr::func("isMember", vec![fold_null(v), list.clone()]))
+                    }
+                    _ => Box::new(null_test),
+                };
+                let t = null_traverse(top, Expr::Slot(root?), &l.path, 0, &mut frame, &*leaf_test);
                 built.push(if l.negated { Expr::Not(Box::new(t)) } else { t });
                 continue;
             }
@@ -367,15 +378,18 @@ fn guard(f: &'static str, e: Expr) -> Expr {
 /// !((isArray(parent) ?: false))`
 ///
 /// where `<next>` is `traverseF(getField(move(l), "<leaf>"), lambda(m) {
-/// <null test of m> }, false)` before the last component, and otherwise
+/// <leaf test of m> }, false)` before the last component, and otherwise
 /// the same shape again over `let [k = getField(l, "<next>")]`, with `l`
 /// the parent. At the top `x` is the field's slot and the parent the record.
+/// The leaf test is `null_test`, or for an `$in` holding null
+/// `isMember(<fold_null(m)>, <list>)` (measured 2026-11-28).
 fn null_traverse(
     input: Expr,
     parent: Expr,
     path: &[String],
     depth: usize,
     frame: &mut u32,
+    leaf_test: &dyn Fn(Expr) -> Expr,
 ) -> Expr {
     *frame += 1;
     let mine = *frame;
@@ -395,7 +409,7 @@ fn null_traverse(
                 ),
                 Expr::Lambda {
                     frame: leaf,
-                    body: Box::new(null_test(Expr::local(leaf, true))),
+                    body: Box::new(leaf_test(Expr::local(leaf, true))),
                 },
                 Expr::Const(Some(Bson::Boolean(false))),
             ],
@@ -409,6 +423,7 @@ fn null_traverse(
             path,
             depth + 1,
             frame,
+            leaf_test,
         );
         Expr::let_(
             bound,
@@ -571,8 +586,8 @@ mod tests {
     }
 
     /// An `$in` holding null folds the value as `$eq: null` does; measured
-    /// against mongod 8.2.11 on 2026-11-27 (RM-071). A dotted one is not
-    /// built.
+    /// against mongod 8.2.11 on 2026-11-27 (RM-071). A dotted one guards
+    /// each level as a dotted null test does (measured 2026-11-28).
     #[test]
     fn an_in_holding_null_folds_the_value() {
         let f = doc! { "a": { "$in": [null, 1] } };
@@ -583,8 +598,22 @@ mod tests {
             "traverseF(s3, lambda(l2.0) { isMember(\n    if (typeMatch(l2.0, 1024) ?: true) \n    \
              then null \n    else move(l2.0) \n, s4) }, false)"
         );
-        let dotted = doc! { "x.y": { "$in": [null, 1] } };
-        assert!(Filter::parse_find(&dotted, &dotted).is_none());
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        let dotted = doc! { "d.e": { "$in": [null, 1] } };
+        let built = Filter::parse_find(&dotted, &dotted).unwrap();
+        let slot = |n: &str| (n == "d").then_some(3);
+        assert_eq!(
+            flat(&expression(
+                &built.program(Some(1), &slot, &mut || 4).unwrap()
+            )),
+            flat(
+                "if (typeMatch(s3, 24) ?: false) then traverseF(s3, lambda(l4.0) { \
+                 if (isObject(l4.0) ?: false) then traverseF(getField(move(l4.0), \"e\"), \
+                 lambda(l5.0) { isMember(if (typeMatch(l5.0, 1024) ?: true) then null \
+                 else move(l5.0), s4) }, false) else false }, false) \
+                 else !((isArray(s1) ?: false))"
+            )
+        );
     }
 
     /// `$exists` on a one-field path reads the field's slot with no

@@ -32,7 +32,9 @@ tick; the checker lives with the cursor, so a `getMore` goes on counting
 where the batch before stopped. A `$limit` stops asking its source once it has
 passed its count, and a cursor stage over a plan with a limit fills one
 buffer to it, with no first buffer of 32. Such a `getMore` takes no lock of its own,
-and so reads no storage statistics unless it filled a buffer.
+and so reads no storage statistics unless it filled a buffer. A `$match`
+or `$redact` left after the read pulls from its source until a document
+passes, the calls behind those it drops counting with the next it passes on.
 
 A `$sort` after a `$group` the slot-based engine runs reads the groups
 through the cursor stage in the same way: a global IS per buffer, and a
@@ -97,6 +99,8 @@ def _pipeline(pipeline: list, **kwargs: Any) -> Callable[[Any], Any]:
 
 
 _ADD = {"$addFields": {"q": 1}}
+
+_MOD = {"$addFields": {"q": {"$mod": ["$x", 3]}}}
 
 _GROUP_SORT = [{"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}]
 
@@ -590,6 +594,39 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
     "aggregate grouping after an $addFields, a group each, then a $set and $unset": (
         _documents(300),
         _pipeline([_ADD, {"$group": {"_id": "$_id"}}, {"$set": {"a": 1}}, {"$unset": "a"}]),
+        _PIPELINE,
+    ),
+    "aggregate matching after an $addFields": (
+        _documents(300),
+        _pipeline([_MOD, {"$match": {"q": 0}}]),
+        _PIPELINE,
+    ),
+    "aggregate matching after an $addFields, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, {"$match": {"q": 0}}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate matching nothing after an $addFields": (
+        _documents(300),
+        _pipeline([_MOD, {"$match": {"q": 5}}]),
+        _PIPELINE,
+    ),
+    "aggregate redacting after an $addFields": (
+        _documents(300),
+        _pipeline(
+            [_MOD, {"$redact": {"$cond": [{"$eq": ["$q", 0]}, "$$KEEP", "$$PRUNE"]}}],
+            batchSize=40,
+        ),
+        _PIPELINE,
+    ),
+    "aggregate matching on a field an $addFields renames": (
+        _documents(300),
+        _pipeline([{"$addFields": {"q": "$y"}}, {"$match": {"q": 0}}]),
+        _PIPELINE,
+    ),
+    "aggregate matching after an $addFields, then a $project": (
+        _documents(300),
+        _pipeline([_MOD, {"$match": {"q": 0}}, {"$project": {"q": 1}}], batchSize=40),
         _PIPELINE,
     ),
 }
