@@ -1681,13 +1681,14 @@ Still different, all 77:
       `$or` whose clauses mongod pushes into the branches (`OrPushdownTag`;
       9729 for `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`,
       `a_1_c_1` and `b_1_c_1`), an `$or` branch read through
-      `AND_SORTED`, a `$not` over several predicates, `$jsonSchema`, and an
-      `AND_SORTED` winner, and mis-sizes an object `$elemMatch` over
-      several predicates (3486 for `{a: {$lt: 5}, d: {$elemMatch: {e:
-      {$lt: 2}, f: null}}}` over `a_1`, `b_1`, `d.e_1`; this server 3326:
-      no measured figure yet says how its inner `AND` is tagged). Found
-      2026-11-14 (RM-436); object `$elemMatch` sized 2026-11-28.
-      Verify: tests/backlog/test_rm_found_2026_11_08_rm341.py::test_an_object_elem_match_of_two_predicates_reports_its_size
+      `AND_SORTED`, a `$not` over several predicates, `$jsonSchema`, an
+      `AND_SORTED` winner, and an object `$elemMatch` over several
+      predicates read from its index (untagged it is an `ELEM_MATCH_OBJECT`
+      over an `AND`, 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt: 2},
+      f: null}}}` read from `a_1`, sized 2026-11-28; no measured figure yet
+      says how the `AND` is tagged when `d.e_1` wins). Found 2026-11-14
+      (RM-436).
+      Verify: tests/backlog/test_rm_found_2026_11_08_rm341.py::test_an_or_entry_with_or_pushdown_reports_its_size
       Backlog-ID: RM-694
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
