@@ -147,7 +147,8 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
             return None;
         };
         let (n, v) = inner.iter().next().filter(|_| inner.len() == 1)?;
-        if n != "$eq" && n != "$exists" {
+        // and the `$not: {$in}` a `$nin` of two or more values becomes.
+        if n != "$eq" && n != "$exists" && n != "$in" {
             return None;
         }
         (name, value, negated) = (n, v, true);
@@ -171,10 +172,13 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         });
     }
     if name == "$in" {
-        if negated {
+        // A `$nin` is `$not: {$in}`: the `$in`'s program negated
+        // (measured 2026-11-28, one field and dotted).
+        let values = raw_in(raw?, path, if negated { "$nin" } else { "$in" })?;
+        if negated && parts.len() > 1 && values.iter().any(|v| matches!(v, Bson::Null)) {
+            // A dotted `$nin` holding null: unmeasured.
             return None;
         }
-        let values = raw_in(raw?, path)?;
         // A null member on a dotted path reads the levels above it as
         // well (`null_traverse`, measured 2026-11-28).
         let printable = values.iter().all(|v| {
@@ -194,13 +198,14 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
     })
 }
 
-/// The one `$in` on `path` in the command's filter `raw`, at its top level
-/// or in a top-level `$and`; `None` when there is not exactly one.
-fn raw_in(raw: &Document, path: &str) -> Option<Vec<Bson>> {
+/// The one `op` (`$in` or `$nin`) on `path` in the command's filter `raw`,
+/// at its top level or in a top-level `$and`; `None` when there is not
+/// exactly one.
+fn raw_in(raw: &Document, path: &str, op: &str) -> Option<Vec<Bson>> {
     let mut found = Vec::new();
     let mut look = |d: &Document| {
         if let Some(Bson::Document(cond)) = d.get(path) {
-            if let Some(Bson::Array(values)) = cond.get("$in") {
+            if let Some(Bson::Array(values)) = cond.get(op) {
                 found.push(values.clone());
             }
         }
@@ -701,6 +706,23 @@ mod tests {
             and.contains("lambda(l5.0)") && and.contains("lambda(l7.0){((move(l7.0)>1)"),
             "{and}"
         );
+    }
+
+    /// A `$nin` is the `$in`'s program negated; measured against mongod
+    /// 8.2.11 on 2026-11-28 (RM-071).
+    #[test]
+    fn a_nin_negates_the_in() {
+        let parsed = doc! { "a": { "$not": { "$in": [1, 2] } } };
+        let raw = doc! { "a": { "$nin": [1, 2] } };
+        let built = Filter::parse_find(&parsed, &raw).unwrap();
+        let slot = |n: &str| (n == "a").then_some(3);
+        assert_eq!(
+            expression(&built.program(Some(1), &slot, &mut || 4).unwrap()),
+            "!(traverseF(s3, lambda(l2.0) { isMember(move(l2.0), s4) }, false))"
+        );
+        let parsed = doc! { "a.x": { "$not": { "$in": [null, 1] } } };
+        let raw = doc! { "a.x": { "$nin": [null, 1] } };
+        assert!(Filter::parse_find(&parsed, &raw).is_none());
     }
 
     /// What is not built here is left to the classic explain.
