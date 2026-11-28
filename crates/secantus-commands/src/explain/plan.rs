@@ -885,10 +885,11 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// was assigned -- mongod's index tags under the `OR`. `None` unless the
 /// query is a conjunction holding one `$or`, every branch is one predicate
 /// (or a conjunction of them, exactly one of its paths in the index it reads)
-/// on the leading field of exactly one scanned index, and no scanned index
-/// holds a field of another clause (mongod could push that clause into the
-/// branches, under an `OrPushdownTag`).
-pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<(usize, Vec<Arc<IndexInfo>>)> {
+/// on the leading field of exactly one scanned index. Another clause whose
+/// path a branch's index holds past its leading field is pushed into that
+/// branch (mongod's `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when a
+/// scanned index holds the path of another clause any other way.
+pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
     let inputs = loop {
         match node {
@@ -922,18 +923,6 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<(usize, Vec<Arc<IndexI
     if ors.next().is_some() {
         return None;
     }
-    let outer: BTreeSet<&str> = parts
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != at)
-        .flat_map(|(_, p)| p.keys().map(String::as_str))
-        .collect();
-    if scanned
-        .iter()
-        .any(|ix| ix.fields().iter().any(|(f, _)| outer.contains(*f)))
-    {
-        return None;
-    }
     let mut tags = Vec::new();
     for branch in or.get_array("$or").ok()? {
         // A branch of several predicates is an `AND`: the scanned index
@@ -962,7 +951,46 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<(usize, Vec<Arc<IndexI
         }
         tags.push(one.clone());
     }
-    Some((at, tags))
+    // A clause outside the `$or` on a path a branch's index holds after
+    // its leading field is pushed into that branch; any other overlap is a
+    // tag this does not model.
+    let mut pushdowns = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i == at {
+            continue;
+        }
+        let mut dests = Vec::new();
+        for ix in &tags {
+            let fields = ix.fields();
+            let Some(pos) = fields.iter().position(|(f, _)| p.contains_key(*f)) else {
+                continue;
+            };
+            let simple = p.len() == 1 && !p.keys().any(|k| k.starts_with('$'));
+            if pos == 0 || !simple {
+                return None;
+            }
+            dests.push(ix.clone());
+        }
+        if !dests.is_empty() {
+            pushdowns.push((i, dests));
+        }
+    }
+    Some(OrTags {
+        at,
+        branches: tags,
+        pushdowns,
+    })
+}
+
+/// What [`or_tags`] reads off an `OR` plan.
+pub(crate) struct OrTags {
+    /// The clause of `q.canonical` that is the `$or`.
+    pub at: usize,
+    /// The index each branch reads, in branch order.
+    pub branches: Vec<Arc<IndexInfo>>,
+    /// Per clause pushed into the branches: the index of each branch it is
+    /// pushed into.
+    pub pushdowns: Vec<(usize, Vec<Arc<IndexInfo>>)>,
 }
 
 /// The access under what the rest of the query puts over it.

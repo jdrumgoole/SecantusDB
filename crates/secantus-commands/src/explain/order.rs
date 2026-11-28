@@ -1041,12 +1041,20 @@ fn estimated_size(
             *tags.get_mut(i)? = ClauseTag::One(one.clone());
         }
     } else {
-        let (at, branches) = plan::or_tags(q, winner)?;
-        let branches = branches
+        let or = plan::or_tags(q, winner)?;
+        let branches = or
+            .branches
             .iter()
             .map(|ix| copy(ix))
             .collect::<Option<Vec<_>>>()?;
-        *tags.get_mut(at)? = ClauseTag::Or(branches);
+        *tags.get_mut(or.at)? = ClauseTag::Or(branches);
+        for (clause, dests) in &or.pushdowns {
+            let dests = dests
+                .iter()
+                .map(|ix| copy(ix))
+                .collect::<Option<Vec<_>>>()?;
+            *tags.get_mut(*clause)? = ClauseTag::Pushdown(dests);
+        }
     }
     let tree = super::entry_size::tagged_tree(q.canonical, &clauses, &tags)?;
     let size = super::entry_size::estimate(&layout, created_from, creation, &tree)?;
