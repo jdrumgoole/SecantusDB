@@ -46,6 +46,13 @@ fn maxalign(n: usize) -> usize {
     (n + 7) & !7
 }
 
+/// `typbyval`: a fixed-length type of 1, 2, 4 or 8 bytes is passed by
+/// value (a 64-bit build's `pg_type`), as a one-column sort of it sorts
+/// bare datums (`ExecInitSort`'s `datumSort`, RP-1033).
+pub(crate) fn type_byval(pg_type: &str) -> bool {
+    matches!(layout(pg_type).0, 1 | 2 | 4 | 8)
+}
+
 fn align(n: usize, a: char) -> usize {
     let w = match a {
         'c' => 1,
@@ -378,6 +385,19 @@ pub(crate) fn minimal_tuple_len(
     doc: &Document,
     fields: &[String],
 ) -> Option<usize> {
+    minimal_tuple_len_with(def, doc, fields, &[])
+}
+
+/// [`minimal_tuple_len`] of `fields` followed by computed columns, each
+/// of a type and value of its own: a Sort's input, whose sort key an
+/// expression computes into a column of the scan's target list after the
+/// columns it reads (`prepare_sort_from_pathkeys`, RP-1033).
+pub(crate) fn minimal_tuple_len_with(
+    def: &TableDef,
+    doc: &Document,
+    fields: &[String],
+    computed: &[(secantus_pgcatalog::Column, Option<Bson>)],
+) -> Option<usize> {
     let all: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = def
         .columns
         .iter()
@@ -387,13 +407,18 @@ pub(crate) fn minimal_tuple_len(
     if maxalign(23 + def.columns.len().div_ceil(8)) + whole > TOAST_THRESHOLD {
         return None;
     }
-    let values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
+    let mut values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
         .iter()
         .map(|f| {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
             Some((c, doc.get(f).filter(|v| !matches!(v, Bson::Null))))
         })
         .collect::<Option<_>>()?;
+    values.extend(
+        computed
+            .iter()
+            .map(|(c, v)| (c, v.as_ref().filter(|v| !matches!(v, Bson::Null)))),
+    );
     let has_nulls = values.iter().any(|(_, v)| v.is_none());
     // `SizeofMinimalTupleHeader`: `offsetof(MinimalTupleData, t_bits)`.
     let bitmap = if has_nulls {

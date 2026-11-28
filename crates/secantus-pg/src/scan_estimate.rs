@@ -2287,6 +2287,77 @@ impl PgHandler {
         Some((outer_key, inner_key, inner.read))
     }
 
+    /// For EXPLAIN ANALYZE of a merge join on one key (RP-1033): each
+    /// side's key and the fields its scan projects into the Sort above it
+    /// (its target list, as [`Self::hash_join_reads`] reads the hashed
+    /// side's), outer side first, and for a key that is an expression the
+    /// type of the column it computes after them
+    /// (`prepare_sort_from_pathkeys`). `None` for a join on several keys.
+    pub(crate) fn merge_join_reads(
+        &self,
+        sel: &secantus_pgplan::Select,
+        outer_alias: &str,
+        inner_alias: &str,
+    ) -> Option<[MergeSide; 2]> {
+        if let Some(j) = &sel.join {
+            if j.left_sub.is_some() || j.right_sub.is_some() {
+                return None;
+            }
+            let (a, b) = j.on.as_ref()?;
+            let col = |alias: &str| {
+                if a.0 == alias {
+                    Some(&a.1)
+                } else if b.0 == alias {
+                    Some(&b.1)
+                } else {
+                    None
+                }
+            };
+            let defs = self.shared_table_defs().ok()?;
+            let side = |alias: &str| -> Option<MergeSide> {
+                let (t, _) = [&j.left, &j.right]
+                    .into_iter()
+                    .find(|(_, al)| al == alias)?;
+                let def = defs.iter().find(|d| d.name == *t)?;
+                let key = def.field_of(col(alias)?)?;
+                let mut read: Vec<String> = j
+                    .columns
+                    .iter()
+                    .filter(|(_, side, _)| side == alias)
+                    .map(|(_, _, c)| def.field_of(c))
+                    .collect::<Option<_>>()?;
+                if !read.contains(&key) {
+                    read.push(key.clone());
+                }
+                Some(MergeSide {
+                    key: HashKey::field(key),
+                    read,
+                    key_type: None,
+                })
+            };
+            return Some([side(outer_alias)?, side(inner_alias)?]);
+        }
+        let (a, b, more, _, _, _) = self.joined_sides(sel)?;
+        if !more.is_empty() || !a.exprs.is_empty() || !b.exprs.is_empty() {
+            return None;
+        }
+        let (outer, inner) = if a.alias == outer_alias && b.alias == inner_alias {
+            (a, b)
+        } else if b.alias == outer_alias && a.alias == inner_alias {
+            (b, a)
+        } else {
+            return None;
+        };
+        let side = |s: &JoinedSide| -> Option<MergeSide> {
+            Some(MergeSide {
+                key: side_hash_key(sel, s)?,
+                read: s.read.clone(),
+                key_type: s.key_expr.as_ref().map(|(_, t)| t.clone()),
+            })
+        };
+        Some([side(&outer)?, side(&inner)?])
+    }
+
     /// A Hash node's input, a bare Seq Scan of `table` reading `read`
     /// and hashing on `field`, priced as `hash_side` prices a join's
     /// side: the rows and width `ExecChooseHashTableSize` sizes the table
@@ -8772,6 +8843,15 @@ struct JoinedSide {
     /// Its side of the join clause is an expression over `field` (RP-981):
     /// the operators it evaluates and its result type.
     key_expr: Option<(u32, String)>,
+}
+
+/// A merge join's side, as EXPLAIN ANALYZE recounts the join (RP-1033):
+/// its key, the stored fields its Sort's input reads, and the type of the
+/// column a key expression computes after them.
+pub(crate) struct MergeSide {
+    pub(crate) key: HashKey,
+    pub(crate) read: Vec<String>,
+    pub(crate) key_type: Option<String>,
 }
 
 /// A hash join's key on one side, as EXPLAIN ANALYZE recounts the join

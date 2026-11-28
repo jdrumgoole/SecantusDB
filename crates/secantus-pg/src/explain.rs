@@ -100,6 +100,9 @@ pub(crate) struct PlanNode {
     /// Under ANALYZE, a Hash node's table as `show_hash_info` prints it
     /// (RP-386).
     pub hash_info: Option<HashInfo>,
+    /// Under ANALYZE, a Sort's in-memory quicksort as `show_sort_info`
+    /// prints it: the bytes it held, `maxSpace` (RP-1033).
+    pub sort_space: Option<usize>,
     /// A Memoize node's cache (RP-916): what its rows hold, and under
     /// ANALYZE what `show_memoize_info` prints.
     pub memo: Option<MemoInfo>,
@@ -223,6 +226,7 @@ impl PlanNode {
             actual_loops: None,
             join_filter_removed: None,
             hash_info: None,
+            sort_space: None,
             memo: None,
             skip_cond: false,
             implied_filter: None,
@@ -2073,6 +2077,15 @@ pub(crate) fn render_text(
                 " ".repeat(2 + 6 * depth + pad)
             ));
         }
+        // `show_sort_info`, after the Sort Key: the space in kB, rounded
+        // up.
+        if let (Some(b), Some(_)) = (n.sort_space, actual) {
+            out.push(format!(
+                "{}Sort Method: quicksort  Memory: {}kB",
+                " ".repeat(2 + 6 * depth + pad),
+                b.div_ceil(1024)
+            ));
+        }
         if let (Some(n), Some(_)) = (n.heap_fetches, actual) {
             out.push(format!(
                 "{}Heap Fetches: {n}",
@@ -2250,6 +2263,15 @@ fn structured(
                     Value::Num(r.to_string()),
                 ));
             }
+        }
+        // A Sort's (`show_sort_info`), structured.
+        if let (Some(_), Some(b)) = (actual, n.sort_space) {
+            fields.push(("Sort Method".into(), Value::Str("quicksort".into())));
+            fields.push((
+                "Sort Space Used".into(),
+                Value::Num(b.div_ceil(1024).to_string()),
+            ));
+            fields.push(("Sort Space Type".into(), Value::Str("Memory".into())));
         }
         // An index-only scan's instrumentation after its quals; the
         // structured formats print a zero count too (`show_instrumentation_count`).
