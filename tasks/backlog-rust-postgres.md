@@ -2122,19 +2122,67 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a two-table merge join reads an index-only side]
       Backlog-ID: RP-1299
 
+- [ ] **A scan's class equality goes after a costlier IN list.**
+      `explain (costs off) select e.b, k.b from e join k on e.a = k.a
+      where k.a = 3 and e.b in ('v1', 'v3', 'v5')` (`e`, `k` analysed,
+      1000 rows) prints `Filter: ((b = ANY ('{v1,v3,v5}'::text[])) AND (a =
+      3))` on `e`; a private PostgreSQL 15.20 cluster prints `((a = 3) AND
+      (b = ANY (...)))`: the class's generated equality is appended after
+      the scan's own quals, then `order_qual_clauses` sorts them by cost,
+      and an IN list of three costs one and a half operators
+      (`cost_qual_eval`'s ScalarArrayOpExpr) against the equality's one.
+      `apply_implied_filters` (explain.rs) places the equality before the
+      side's expression comparisons only (`costly`, from
+      `join_expr_quals`, RP-1147); it needs each printed conjunct's cost,
+      which `ruleutils::qual_permutation` computes but `ExplainOptions`
+      does not carry. Found while working RP-1147.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class equality goes before a costlier IN list]
+      Backlog-ID: RP-1300
+
 - [ ] **A join a class constant fixes stays a Hash Join beside an
-      expression qual on the fixed side.** `explain (costs off) select e.b,
-      k.b from e join k on e.a = k.a where e.a = 3 and length(e.b) > 1`
-      (`e`, `k` analysed, 1000 rows, `k.a` the primary key) prints a `Hash
-      Join` on `(e.a = k.a)`, its Hash over an `Index Scan using k_pkey on
-      k` with no `Index Cond`; a private PostgreSQL 15.20 cluster prints
-      the Nested Loop the query gets without the expression (RP-1065):
-      `Filter: ((a = 3) AND (length(b) > 1))` on `e`, `Index Cond: (a =
-      3)` on `k`. `lower(e.b) = 'v3'` and the comma join are the same; with
-      the constant on `k` (`where k.a = 3 and length(e.b) > 1`) `e` also
-      loses the class's `a = 3`. Found while working RP-1101.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an expression qual is a nested loop]
-      Backlog-ID: RP-1147
+      expression qual on the indexed side.** `explain select e.b, k.b from
+      e join k on e.a = k.a where e.a = 3 and length(k.b) > 1` (`e`, `k`
+      analysed, 1000 rows, `k.a` the primary key) prints an unpriced `Hash
+      Join` whose Hash is over `Index Scan using k_pkey on k` with only
+      `Filter: (length(b) > 1)`; a private PostgreSQL 15.20 cluster prints
+      `Nested Loop (cost=0.28..25.81 rows=1 width=6)` over that Index Scan
+      (`cost=0.28..8.30`) with `Index Cond: (a = 3)` and the Filter.
+      `joined_implied_estimate` (scan_estimate.rs) prices a side with
+      expression comparisons as its sequential scan
+      (`residual_scan_beside`), which declines a filtered table with an
+      index; no index path here takes expression quals
+      (`user_scan_path_reading`, `index_scan_estimate`). Found while
+      working RP-1147.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an expression qual on the indexed side]
+      Backlog-ID: RP-1301
+
+- [ ] **A plain aggregate over a class-constant join beside an
+      expression qual prints a Subquery Scan with no name.** `explain
+      select count(*) from e join k on e.a = k.a where e.a = 3 and
+      length(e.b) > 1` prints `Aggregate` over `Subquery Scan on ` (an
+      empty alias) over an unpriced Hash Join; a private PostgreSQL 15.20
+      cluster prints `Aggregate (cost=30.80..30.82 rows=1 width=8)` over
+      the Nested Loop RP-1147 draws, its inner `Index Only Scan using
+      k_pkey on k`. Without the expression (`where e.a = 3`) the
+      aggregate is drawn right (RP-1104): the expression's residual keeps
+      the join under a subquery, which the RP-1104 rewrite
+      (`aggregate_join_select`) does not reach. Found while working
+      RP-1147.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a plain aggregate over a class constant join beside an expression qual]
+      Backlog-ID: RP-1302
+
+- [ ] **EXPLAIN ANALYZE of a class-constant join counts no rows below
+      it.** `explain (analyze, costs off, timing off, summary off) select
+      e.b, k.b from e join k on e.a = k.a where e.a = 3` prints `Nested
+      Loop (actual rows=1 loops=1)` over two bare scans; a private
+      PostgreSQL 15.20 cluster prints each scan's `(actual rows=1
+      loops=1)` and `Rows Removed by Filter: 999` on `e`. The loop is
+      redrawn from the Hash Join the executor ran (`implied_nest_loop`,
+      RP-363 / RP-1065), and nothing counts its scans. Found while working
+      RP-1147.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join]
+      Backlog-ID: RP-1303
+
 
 - [ ] **A LEFT JOIN a strict WHERE makes inner, whose class the WHERE
       fixes to two constants, is not the empty Result.** `explain (costs
@@ -2165,8 +2213,11 @@ a regression test.
       are not weighed (`merges` is `None` there); the narrow path's
       estimate refuses `*` and a WHERE on the nullable side; and over the
       unindexed inner `hash_join_of`'s nested-loop check leaves the plan
-      unpriced. Found while working RP-1103.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key over a non-unique inner index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into an unindexed inner]
+      unpriced. Found while working RP-1103. So does an expression
+      comparison on the preserved side (`... where e.a = 3 and
+      length(e.b) > 1`, PostgreSQL's loop `cost=0.28..30.80` over `Seq
+      Scan on e (cost=0.00..22.50 ...)`), found while working RP-1147.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key over a non-unique inner index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into an unindexed inner], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual]
       Backlog-ID: RP-1149
 
 - [ ] **A WHERE equality written twice on a join's class key is costed
@@ -2521,6 +2572,19 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over a join is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over an inequality join reads the index]
       Backlog-ID: RP-1099
 
+
+- [ ] **EXPLAIN ANALYZE of a lone filtered Seq Scan prints no `Rows
+      Removed by Filter`.** `explain (analyze, costs off, timing off,
+      summary off) select e.b from e where e.a = 3` (`e` analysed, 1000
+      rows) prints `Seq Scan on e (actual rows=1 loops=1)` and its
+      `Filter: (a = 3)`, then nothing; a private PostgreSQL 15.20 cluster
+      prints `Rows Removed by Filter: 999` under it (`nfiltered1`), with or
+      without timing and costs, and for an expression Filter
+      (`length(b) > 2`) too. A join's scans have counted theirs since
+      RP-386; a scan with no join above it does not. Found while working
+      RP-1147.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a lone filtered seq scan]
+      Backlog-ID: RP-1304
 
 - [ ] **EXPLAIN ANALYZE prints no counts below most other joins.** Since
       RP-386 a join's children print their actual rows and loops, a

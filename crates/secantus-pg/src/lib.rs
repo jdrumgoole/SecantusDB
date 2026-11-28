@@ -49705,7 +49705,22 @@ impl PgHandler {
                     explain::attach_join_where(&mut tree, &options.join_where, &index_columns);
                 }
                 explain::move_param_conds(&mut tree);
-                explain::apply_implied_filters(&mut tree, &index_columns, &options.class_ranks);
+                // A side's expression comparisons (RP-423) each cost more
+                // than a class equality's one operator (RP-1147).
+                let costly = |alias: &str| {
+                    options
+                        .join_expr_quals
+                        .iter()
+                        .find(|(a, _)| a == alias)
+                        .and_then(|(_, q)| q.as_ref())
+                        .map_or(0, Vec::len)
+                };
+                explain::apply_implied_filters(
+                    &mut tree,
+                    &index_columns,
+                    &options.class_ranks,
+                    &costly,
+                );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
                 explain::attach_verbose(&mut tree, &options.verbose_scan);
                 explain::attach_verbose_join(&mut tree, &options.verbose_join);
