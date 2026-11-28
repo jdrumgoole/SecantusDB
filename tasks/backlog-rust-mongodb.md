@@ -771,8 +771,9 @@ These are explicit non-goals. Don't add them without a reason.
         that pass one document on for each, `$addFields`, `$set`, `$unset`,
         `$project`, `$replaceRoot`, `$replaceWith`, over a classic read is
         counted, since 2026-11-27 with a `$limit` after the `$sort`, and
-        since 2026-11-28 a classic `$group` or `$count` closing such
-        stages): a `$group` or `$count` with stages after it, a `$sample`
+        since 2026-11-28 a classic `$group` or `$count` after such
+        stages, followed by nothing, by such stages or by a `$sort`): a
+        `$group` or `$count` with other stages after it, a `$sample`
         (4), one with a `$match` or `$redact` left after
         its read, a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`

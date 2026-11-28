@@ -270,6 +270,10 @@ pub struct CursorCounts {
     /// slot-based engine took (RM-360): the pipeline interrupt checker's
     /// ticks to its next check, which each `getMore` goes on counting.
     pub ticks: Option<u32>,
+    /// The stages that tick once for each document a `getMore` returns,
+    /// and once more for the end: the blocking stage and those after it
+    /// that pass one document on for each (0 is read as 1).
+    pub tick_streams: usize,
 }
 
 /// What a plan read whole examined as it returned each document, `(keys,
@@ -1692,7 +1696,10 @@ fn report_counts(
     // checker, which goes on from the batch before (RM-360).
     if let Some(ticks) = counts.ticks {
         secantus_core::deadline::resume_ticks(ticks);
-        secantus_core::deadline::tick_stages((returned + usize::from(found_end)) as u64)?;
+        let streams = counts.tick_streams.max(1);
+        secantus_core::deadline::tick_stages(
+            (streams * (returned + usize::from(found_end))) as u64,
+        )?;
         secantus_core::deadline::pipeline_counted();
         let left = secantus_core::deadline::ticks_to_check();
         cursors.update_counts(cursor_id, |c| c.ticks = Some(left));
