@@ -2634,8 +2634,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # join above a FULL JOIN reduces it to a right join hashing `k`.
     # (`Inner Unique` prints under VERBOSE only: not in this plan, as
     # measured again on a private PostgreSQL 15.20 cluster, 2026-11-26.)
+    # Drawn so over the analysed tables since the join order search priced
+    # them (2026-11-28, RP-1064 and RP-1059 (1)).
     "a full join an inner join reduces hashes its unique side": (
-        "RP-1064",
+        "RP-1064:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, e2.b from e full join k on e.a = k.a "
         "join e e2 on e2.a = k.a",
@@ -2783,8 +2785,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): a RIGHT
     # JOIN atop a chain keeps the chain outer and hashes the preserved side.
+    # Drawn so over the analysed tables since the join order search priced
+    # them (2026-11-28, RP-1063 and RP-1059 (1)).
     "a right join atop a chain hashes its preserved relation": (
-        "RP-1063",
+        "RP-1063:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, e2.b from e join k on e.a = k.a "
         "right join e e2 on e2.a = k.a",
@@ -3359,9 +3363,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): a
-    # relation filtered by the WHERE is the outermost of the chain.
+    # relation filtered by the WHERE is the outermost of the chain. Drawn
+    # so since the join order search priced analysed tables (2026-11-28,
+    # RP-1059 (1)).
     "a filtered relation of a three-way join is joined first": (
-        "RP-1059",
+        "RP-1059:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, e2.b from e join k on e.a = k.a "
         "join e e2 on e2.a = k.a where e2.b <> 'x'",
@@ -3397,6 +3403,48 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Filter: (a < 5)",
             "  ->  Index Only Scan using k_pkey on k",
             "        Index Cond: (a = e2.a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
+    # (1)): `k` merged with the thirty-row `s` reads `k`'s index only up
+    # to `s`'s largest key (`mergejoinscansel`), which makes that pair the
+    # cheapest; the search's merge paths read both inputs whole, so it
+    # declines a chain whose fractions are not.
+    "a three-way join merges a pair whose key ranges differ": (
+        "RP-1059",
+        _ANALYSED_THIRTY,
+        "explain (costs off) select e.b, s.c from e join s on e.a = s.a join k on k.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = s.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Merge Join",
+            "              Merge Cond: (k.a = s.a)",
+            "              ->  Index Only Scan using k_pkey on k",
+            "              ->  Sort",
+            "                    Sort Key: s.a",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    # Measured as above: a chain joined on a column with an MCV list
+    # (`b`, ten values) joins `e e2` and `k` first; the search sizes a
+    # join `1 / max(nd1, nd2)`, which is `eqjoinsel_inner` only for keys
+    # with no MCVs, so it declines this one.
+    "a three-way join on a key with common values is joined in the searched order": (
+        "RP-1059",
+        _ANALYSED,
+        "explain (costs off) select e.b, e2.b from e join k on e.b = k.b join e e2 on e2.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.b = e.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e2.a = k.a)",
+            "        ->  Seq Scan on e e2",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
         ],
     ),
     # Measured on PostgreSQL 15.20, a private cluster (2026-11-25): over
