@@ -2118,28 +2118,20 @@ compressed column, placed by mongod's bucket catalog
       bucket mongod holds outside its open set (measured 2026-11-25).
       Verify: tests/backlog/test_rm_bucket_catalog.py::test_open_and_archived_buckets_split_as_mongod_counts_them
       Backlog-ID: RM-798
-- [ ] **RUST MongoDB server: a dropped collection's buckets are cleared at
-      once, not by era.** mongod 8.2.11's bucket state manager clears them
-      lazily: a drop opens a new era (`currentEra` 1,
-      `trackedClearOperations` 1) and the dropped buckets stay among the
-      open and managed ones (`numOpenBuckets` 2 with `numBuckets` 1, so
-      `numArchivedBuckets` -1) until they are next touched. This server
-      forgets them at once and reports `currentEra` 0 (measured
-      2026-11-25).
-      Verify: tests/backlog/test_rm_bucket_catalog.py::test_dropping_a_collection_clears_its_buckets_by_era
-      Backlog-ID: RM-799
 - [ ] **RUST MongoDB server: `bucketCatalog.memoryUsage` releases a cleared
       bucket at once, not when it is next touched.** Found with RM-710
       (2026-11-27). Linux x86-64 mongod 8.2.11 keeps the buckets of a dropped
       collection, and a bucket a direct write (a delete) cleared, in its
-      catalog until they are next touched, as RM-799 measures for the counts:
+      catalog until they are next touched, as the counts show (RM-799, fixed:
+      a drop now keeps its buckets by era, so the drop half may already hold):
       with two collections written, dropping one takes `memoryUsage` from
       14568 to 14304 (the collection's statistics only), a delete of one
       series' documents leaves 14152 where it was, and the series' next write
       moves it (14224, 14176). This server forgets a cleared bucket at once
       (14568 to 11716; 14152 to 11660). The account itself follows the bytes;
-      the missing piece is the registry's era (RM-799), which decides when a
-      cleared bucket leaves memory.
+      the drop half now keeps the buckets (RM-799, unmeasured here: the
+      bytes are Linux's); a direct write's `clear_bucket` still forgets its
+      bucket at once.
       Verify: tests/backlog/test_rm_bucket_catalog.py::test_memory_usage_keeps_cleared_buckets_until_they_are_touched
       Backlog-ID: RM-833
 - **Scope decision — `listCollections` order around time-series buckets.**
