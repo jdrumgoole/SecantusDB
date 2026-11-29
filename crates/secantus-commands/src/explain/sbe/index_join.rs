@@ -69,6 +69,9 @@ pub(crate) struct Foreign {
     collation: Option<Collation>,
     multikey: bool,
     unique_point: bool,
+    /// A dynamic indexed loop join's `branch` predicate: the index is
+    /// seeked for a set it holds of, the collection scanned for any other.
+    dynamic: Option<Expr>,
     set: Slot,
     unwound: Slot,
     array_slot: Slot,
@@ -250,10 +253,21 @@ pub(super) struct Inputs<'a> {
     pub collator: Option<(Slot, &'a Collation)>,
 }
 
-/// The indexed loop join of one `$lookup` over `root`.
+/// Which keys a dynamic indexed loop join seeks the index for: a set none
+/// of whose keys is a string, an object or an array (`typeMatch` 28), whose
+/// comparison no collation changes.
+const UNCOLLATED: u32 = 28;
+
+/// The indexed loop join of one `$lookup` over `root`. `dynamic`: the
+/// index's collation is not the query's, and mongod 8.2.11 builds a
+/// `DynamicIndexedLoopJoin` (`buildDynamicIndexedLoopJoinLookupStage`,
+/// `gen_lookup.cpp`): the same seeks, under a `branch` that takes them only
+/// for a key set no collation can change, and a scan of the foreign
+/// collection for any other (RM-840).
 pub(super) fn build(
     i: Inputs<'_>,
     index: &ForeignIndex,
+    dynamic: bool,
     slots: &mut Slots,
     env: &mut Vec<(Slot, String)>,
 ) -> Option<Joined> {
@@ -442,11 +456,54 @@ pub(super) fn build(
         }),
     };
     // The frames: the filter's creation takes two for each component of
-    // the path, and the lowering numbers its binders from there.
+    // the path, and the lowering numbers its binders from there; a dynamic
+    // join's branch predicate takes two more before them, its lambda the
+    // second (measured on mongod 8.2.11, 2026-11-29).
     let after_local = frame_base + local_frames;
-    let first_frame = after_local + 2 * foreign.len() as u32 + 1;
+    let extra = if dynamic { 2 } else { 0 };
+    let mut source = fetch;
+    let mut record = record;
+    let mut branch = None;
+    if dynamic {
+        let (scanned, scanned_id) = (slots.next(), slots.next());
+        let (out, out_id) = (slots.next(), slots.next());
+        let lambda = after_local + 2;
+        let predicate = Expr::Not(Box::new(Expr::func(
+            "traverseF",
+            vec![
+                Expr::Slot(set),
+                Expr::Lambda {
+                    frame: lambda,
+                    body: Box::new(Expr::TypeMatch(
+                        Box::new(Expr::local(lambda, true)),
+                        UNCOLLATED,
+                    )),
+                },
+                Expr::Const(Some(Bson::Boolean(false))),
+            ],
+        )));
+        source = Stage::Branch {
+            node,
+            predicate: predicate.clone(),
+            then_slots: vec![record, seek_id],
+            else_slots: vec![scanned, scanned_id],
+            outputs: vec![out, out_id],
+            then_: Box::new(source),
+            else_: Box::new(Stage::Scan {
+                range: None,
+                node,
+                record: scanned,
+                record_id: scanned_id,
+                fields: vec![],
+                uuid: uuid.to_string(),
+            }),
+        };
+        record = out;
+        branch = Some(predicate);
+    }
+    let first_frame = after_local + 2 * foreign.len() as u32 + 1 + extra;
     let filter = foreign_filter(foreign, record, set, first_frame);
-    let (right, matched) = grouped_matches(node, fetch, record, filter.clone(), slots);
+    let (right, matched) = grouped_matches(node, source, record, filter.clone(), slots);
     let result = slots.next();
     let foreign_data = Arc::new(Foreign {
         scan: false,
@@ -457,6 +514,7 @@ pub(super) fn build(
         first_hashed,
         multikey: index.multikey,
         unique_point: index.unique && key.len() == 1,
+        dynamic: branch,
         set,
         unwound,
         array_slot,
@@ -466,10 +524,15 @@ pub(super) fn build(
         filter,
         matched,
     });
+    // A dynamic join's inner side reads the local record too.
+    let mut correlated = vec![set];
+    if dynamic {
+        correlated.push(current);
+    }
     let join = Stage::IndexJoin {
         node,
         projects: vec![current],
-        correlated: vec![set],
+        correlated,
         outer: Box::new(outer),
         inner: Box::new(right),
         foreign: foreign_data,
@@ -485,7 +548,7 @@ pub(super) fn build(
     Some(Joined {
         root: project,
         result,
-        frames: local_frames + 4 * foreign.len() as u32 - 1,
+        frames: local_frames + 4 * foreign.len() as u32 - 1 + extra,
     })
 }
 
@@ -606,6 +669,7 @@ pub(super) fn build_nested(i: Inputs<'_>, slots: &mut Slots) -> Joined {
         collation: None,
         multikey: false,
         unique_point: false,
+        dynamic: None,
         set,
         unwound: 0,
         array_slot: 0,
@@ -667,7 +731,7 @@ fn eval(e: &Expr, row: &Row) -> Value {
 }
 
 /// What the join's inner side did for the rows it ran for.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Tally {
     /// Local rows.
     rows: i64,
@@ -713,11 +777,64 @@ fn limit_coscan(opens: i64, closes: i64, eof: bool) -> Counted {
 /// The statistics of the inner side's stages, in the shape the stage tree
 /// is built in (`build`).
 fn inner_counts(inner: &Stage, t: &Tally, shape: (bool, bool, bool), cut: bool) -> Counted {
-    let (multikey, hashed, unique_point) = shape;
+    if t.rows == 0 {
+        return Counted::blank(inner);
+    }
+    matched_counts(t, fetch_counts(t, shape), t.unique, cut)
+}
+
+/// The statistics of a dynamic indexed loop join's inner side: its
+/// `branch` over the seeks (`fetch_counts`) of the `seeking` rows the
+/// index served, and the scan of the other rows, which read `scanned`
+/// documents in all. Each side is closed as often as it is opened.
+fn dynamic_counts(
+    inner: &Stage,
+    t: &Tally,
+    seeking: &Tally,
+    shape: (bool, bool, bool),
+    scanned: i64,
+    cut: bool,
+) -> Counted {
     let l = t.rows;
     if l == 0 {
         return Counted::blank(inner);
     }
+    let scanning = l - seeking.rows;
+    let then_ = if seeking.rows == 0 {
+        match first_branch(inner) {
+            Some(Stage::Branch { then_, .. }) => Counted::blank(then_),
+            _ => Counted::default(),
+        }
+    } else {
+        fetch_counts(seeking, shape)
+    };
+    let scan = Counted {
+        reads: scanned,
+        ..counts(scanned, scanning, scanning, scanning > 0, None)
+    };
+    let delivered = seeking.unique + scanned;
+    let branch = Counted {
+        tested: l,
+        then_opens: seeking.rows,
+        else_opens: scanning,
+        kids: vec![then_, scan],
+        ..counts(delivered, l, l, true, None)
+    };
+    matched_counts(t, branch, delivered, cut)
+}
+
+fn first_branch(stage: &Stage) -> Option<&Stage> {
+    if matches!(stage, Stage::Branch { .. }) {
+        return Some(stage);
+    }
+    stage.inputs().into_iter().find_map(first_branch)
+}
+
+/// The statistics of the seeks and fetches of the rows `t` counted, in the
+/// shape `build` builds them.
+fn fetch_counts(t: &Tally, shape: (bool, bool, bool)) -> Counted {
+    let (multikey, hashed, unique_point) = shape;
+    let l = t.rows;
     let with_record = t.fetching;
     let more = t.unique;
     // Stages of the values: the unwound keys, and the intervals.
@@ -782,13 +899,12 @@ fn inner_counts(inner: &Stage, t: &Tally, shape: (bool, bool, bool), cut: bool) 
         ..counts(more, more, with_record, false, None)
     };
     let fetch_inner = counts(more, more, with_record, more > 0, Some(seek));
-    let fetch = Counted {
+    Counted {
         kids: vec![outer, fetch_inner],
         inner_opens: more,
         inner_closes: with_record,
         ..counts(more, l, l, true, None)
-    };
-    matched_counts(t, fetch, more, cut)
+    }
 }
 
 /// The statistics of the grouping stages over `source`, which delivered
@@ -857,13 +973,24 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
     };
     let mut out = Vec::with_capacity(rows.len());
     let mut scanned = 0_i64;
+    let mut seeking = 0_i64;
     for mut row in rows {
         let set = match row.get(&f.set).cloned().flatten() {
             Some(Bson::Array(a)) => a,
             _ => Vec::new(),
         };
         let set_value = Some(Bson::Array(set.clone()));
-        if f.scan {
+        // A dynamic join scans for a set its branch predicate fails.
+        let scans = f.scan
+            || f.dynamic.as_ref().is_some_and(|p| {
+                let mut r = Row::new();
+                r.insert(f.set, set_value.clone());
+                eval(p, &r) != Some(Bson::Boolean(true))
+            });
+        if !scans {
+            seeking += 1;
+        }
+        if scans {
             // Every document is read and tested against the set.
             let mut kept: Vec<Bson> = Vec::new();
             for d in &f.docs {
@@ -950,10 +1077,17 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
         out.push(row);
     }
     let cut = demand.is_some_and(|d| out.len() >= d);
+    let shape = (f.multikey, f.first_hashed, f.unique_point);
     let below = if f.scan {
         nested_counts(inner, &t, scanned, cut)
+    } else if f.dynamic.is_some() {
+        let seeks = Tally {
+            rows: seeking,
+            ..t.clone()
+        };
+        dynamic_counts(inner, &t, &seeks, shape, scanned, cut)
     } else {
-        inner_counts(inner, &t, (f.multikey, f.first_hashed, f.unique_point), cut)
+        inner_counts(inner, &t, shape, cut)
     };
     let l = t.rows;
     (

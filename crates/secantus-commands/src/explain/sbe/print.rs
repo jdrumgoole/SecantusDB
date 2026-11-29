@@ -560,14 +560,14 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             stage(then_, level, lines);
             if let Some(first) = lines.get_mut(mark) {
                 let (pad, rest) = first.split_at(level * 4);
-                *first = format!("{pad}[{}] {rest}", slots(then_slots).replace(", ", " "));
+                *first = format!("{pad}[{}] {rest}", slots(then_slots));
             }
             lines.push(" ".repeat(level * 4));
             let mark = lines.len();
             stage(else_, level, lines);
             if let Some(first) = lines.get_mut(mark) {
                 let (pad, rest) = first.split_at(level * 4);
-                *first = format!("{pad}[{}] {rest}", slots(else_slots).replace(", ", " "));
+                *first = format!("{pad}[{}] {rest}", slots(else_slots));
             }
         }
         Stage::Union {
