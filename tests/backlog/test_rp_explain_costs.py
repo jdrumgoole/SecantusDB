@@ -2831,9 +2831,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ["Seq Scan on e", "  Filter: (a > 0)"],
     ),
     # Measured there too: a USING join's equality is its Hash Cond, and a
-    # FULL USING join's merged column is `COALESCE` of its sides.
+    # FULL USING join's merged column is `COALESCE` of its sides. Both
+    # printed nothing until RP-1167 was fixed.
     "a using join prints its hash cond": (
-        "RP-1167",
+        "RP-1167:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e left join k using (b)",
         [
@@ -2845,7 +2846,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a full using join prints its hash cond and its merged column's filter": (
-        "RP-1167",
+        "RP-1167:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e full join k using (a) where a > 0",
         [
@@ -2855,6 +2856,106 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e",
             "  ->  Hash",
             "        ->  Seq Scan on k",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1167): a USING join plans as its ON form, which parse analysis
+    # makes it; each ON form below plans so here too.
+    "a right using join hashes its preserved side as its on form does": (
+        "RP-1337",
+        _ANALYSED,
+        "explain (costs off) select * from e right join k using (a)",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a using join with a where on one side is joined in its on form's order": (
+        "RP-1337",
+        _ANALYSED,
+        "explain (costs off) select * from e join k using (b) where k.a > 3",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.b = e.b)",
+            "  ->  Seq Scan on k",
+            "        Filter: (a > 3)",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a using join's merged column constant reaches both sides": (
+        "RP-1337",
+        _ANALYSED,
+        "explain (costs off) select * from e join k using (a) where a = 5",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 5)",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 5)",
+        ],
+    ),
+    "a using join's filtered subquery side is pulled up": (
+        "RP-1337",
+        _ANALYSED,
+        "explain (costs off) select e.b from e "
+        "join (select a, b from k where b = 'v1') s using (a)",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured there too: a FULL join's merged column, and a COALESCE of
+    # its two sides' columns, group as `COALESCE(e.a, k.a)`.
+    "a full using join's merged group key prints its coalesce": (
+        "RP-1338",
+        _ANALYSED,
+        "explain (costs off) select a, count(*) from e full join k using (a) group by a",
+        [
+            "HashAggregate",
+            "  Group Key: COALESCE(e.a, k.a)",
+            "  ->  Hash Full Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    "a coalesce group key over a full join prints its columns": (
+        "RP-1338",
+        _ANALYSED,
+        "explain (costs off) select coalesce(e.a, k.a), count(*) "
+        "from e full join k on e.a = k.a group by 1",
+        [
+            "HashAggregate",
+            "  Group Key: COALESCE(e.a, k.a)",
+            "  ->  Hash Full Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    # Measured there too: the LEFT JOIN nothing reads is removed and the IN
+    # sublink pulled up into a semi join.
+    "an in sublink over a removable left join is a semi join": (
+        "RP-1339",
+        _ANALYSED_THIRTY,
+        "explain (costs off) select e.b from e left join k on e.a = k.a "
+        "where e.a in (select a from s)",
+        [
+            "Hash Semi Join",
+            "  Hash Cond: (e.a = s.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on s",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): an outer
