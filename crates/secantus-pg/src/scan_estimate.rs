@@ -683,6 +683,47 @@ impl PgHandler {
         (!keys.is_empty()).then_some(keys)
     }
 
+    /// Whether a LEFT join's WHERE restricts its preserved side alone
+    /// (RP-1238): each conjunct reads that side only, so
+    /// `distribute_qual_to_rels` makes it that relation's restriction, run
+    /// in its scan below the join, and no conjunct is strict in the
+    /// nullable side, so `reduce_outer_joins` leaves the join outer. Each
+    /// must be one the planner pushed, whole, into the left leaf's filter
+    /// (as [`Self::left_anti_key`]'s beside its `IS NULL`), where the scan
+    /// prices it; a test of the preserved side `IS NULL` is one such.
+    pub(crate) fn left_preserved_filter(sel: &secantus_pgplan::Select) -> bool {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        use secantus_pgplan::Statement;
+        let Some(Statement::JoinRows(j)) = sel.sub.as_ref().map(|s| s.plan.as_ref()) else {
+            return false;
+        };
+        let JoinNode::Join {
+            kind: JoinKind::Left,
+            left,
+            on: Some(_),
+            ..
+        } = &j.tree
+        else {
+            return false;
+        };
+        // Beside them, the WHERE's expression comparisons over the
+        // preserved side, each pushed to its scan, which prices them, and
+        // re-checked above the join as the residual (RP-423).
+        let preserved_exprs = |r: &secantus_pgplan::ColumnExpr| {
+            join_exprs_modelled()
+                && leaf_alias(left).is_some_and(join_exprs_only_of)
+                && residual_conjuncts(r) == Some(join_exprs_count())
+        };
+        if sel.filter.is_empty()
+            || sel.residual.as_ref().is_some_and(|r| !preserved_exprs(r))
+            || !j.where_filters.is_empty()
+            || j.where_spans_equality
+        {
+            return false;
+        }
+        top_conjuncts(&sel.filter).is_some_and(|cs| cs.iter().all(|c| held_by_leaf(left, c)))
+    }
+
     pub(crate) fn nest_loop_estimate(
         &self,
         sel: &secantus_pgplan::Select,
@@ -2738,9 +2779,13 @@ impl PgHandler {
             && j.where_modelled
             && join_exprs_modelled()
             && leaf_alias(left).is_some_and(join_exprs_only_of);
+        // One whose WHERE restricts its preserved side alone is pushed to
+        // that side's scan, below the join it leaves outer (RP-1238).
+        let preserved_filter = left_join && !anti && Self::left_preserved_filter(sel);
         if left_join
             && !anti
             && !preserved_exprs
+            && !preserved_filter
             && null_filter.is_none()
             && (!sel.filter.is_empty() || sel.residual.is_some())
         {

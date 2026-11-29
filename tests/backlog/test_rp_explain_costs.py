@@ -9163,9 +9163,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (b = 'v1'::text)",
         ],
     ),
-    # Measured on a private PostgreSQL 15.20 cluster (RP-1238, found while
-    # working RP-1130): the preserved side's own NULL test is its scan's
-    # filter, one row, which PostgreSQL hashes.
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1238, fixed;
+    # found while working RP-1130): the preserved side's own NULL test was
+    # its scan's filter, one row, which PostgreSQL hashed.
     "a left join whose where tests its preserved side is null is priced": (
         "RP-1238",
         _ANALYSED,
@@ -9177,6 +9177,122 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
             "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
             "              Filter: (b IS NULL)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1238, fixed): any
+    # restriction of the preserved side alone was its scan's, below the
+    # join it left outer.
+    "a left join whose where restricts its preserved side is priced": (
+        "RP-1238",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where e.b = 'v1'",
+        [
+            "Hash Right Join  (cost=18.75..38.50 rows=100 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join whose where tests its preserved side is not null is priced": (
+        "RP-1238",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where e.b is not null",
+        [
+            "Hash Left Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        Filter: (b IS NOT NULL)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join with a join filter whose where tests its preserved side is null is priced": (
+        "RP-1238",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b < e2.b where e.b is null",
+        [
+            "Hash Right Join  (cost=15.01..33.77 rows=1 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  Join Filter: (e.b < e2.b)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (b IS NULL)",
+        ],
+    ),
+    "a left join on an expression key whose where tests its preserved side is null is priced": (
+        "RP-1238",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a + 1 where e.b is null",
+        [
+            "Hash Right Join  (cost=15.01..35.02 rows=1 width=14)",
+            "  Hash Cond: ((e2.a + 1) = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (b IS NULL)",
+        ],
+    ),
+    # Beside the test, an expression comparison of the preserved side was
+    # pushed to its scan too (RP-423).
+    "a left join whose where tests its preserved side is null beside an expression is priced": (
+        "RP-1238",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a"
+        " where e.b is null and length(e.b) > 1",
+        [
+            "Hash Right Join  (cost=20.01..38.77 rows=1 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "              Filter: ((b IS NULL) AND (length(b) > 1))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1364, found
+    # while working RP-1238): a side's NULL test of its own join key is its
+    # scan's filter, one row, which PostgreSQL hashes.
+    "an inner join whose where tests one side's key is null is priced": (
+        "RP-1364",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where e.a is null",
+        [
+            "Hash Join  (cost=15.01..33.77 rows=1 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (a IS NULL)",
+        ],
+    ),
+    "a left join whose where tests its preserved key is null is priced": (
+        "RP-1364",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where e.a is null",
+        [
+            "Hash Right Join  (cost=15.01..33.77 rows=1 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (a IS NULL)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1317, found while
+    # working RP-1238): the preserved side's NULL test cut it to one row,
+    # which probes the nullable side's primary key.
+    "a left join's preserved side cut to one row by a null test probes the nullable index": (
+        "RP-1317",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.b is null",
+        [
+            "Nested Loop Left Join  (cost=0.28..23.31 rows=1 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "        Filter: (b IS NULL)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
         ],
     ),
     # Measured on PostgreSQL 15.19 (RP-1032, fixed): a text expression key
@@ -14729,6 +14845,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1238",
         "RP-1297",
         "RP-1354",
         "RP-1355",

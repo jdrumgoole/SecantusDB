@@ -2247,8 +2247,15 @@ a regression test.
       the parameterised inner path `match_unsorted_outer` builds for a
       LEFT join, which wins over two outer rows. With `e.a < 30` both
       print the Hash Left Join. The inner join's `where e.a < 3` matches.
-      Found while working RP-1137.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to a few rows probes the nullable index]
+      Found while working RP-1137. A test of the preserved side's other
+      column does the same: `explain select * from e left join k on e.a =
+      k.a where e.b is null` is 15.20's `Nested Loop Left Join
+      (cost=0.28..23.31 rows=1 width=14)` over `e`'s one-row scan and
+      `Index Scan using k_pkey on k`; here, since RP-1238 prices such a
+      WHERE over two plain scans, it is still the unpriced Hash Left
+      Join, as no path into the index is compared (found while working
+      RP-1238).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to a few rows probes the nullable index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to one row by a null test probes the nullable index]
       Backlog-ID: RP-1317
 
 - [ ] **A join's ON equality written twice is two hash clauses.**
@@ -3974,18 +3981,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       inner join.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses whose where tests one is null is an anti join]
       Backlog-ID: RP-1237
-- [ ] **A LEFT join whose WHERE tests its preserved side `IS NULL` is
-      unpriced.** `explain select * from e left join e e2 on e.a = e2.a
-      where e.b is null` is in PostgreSQL 15.20 (a private cluster, the
-      gap tests' analysed `e`) `Hash Right Join (cost=15.01..33.77 rows=1
-      width=14)`, the test pushed to the preserved side's scan (`rows=1`,
-      `Filter: (b IS NULL)`) and that scan hashed. Here the same filter
-      sits on the scan, but the plan is an unpriced `Hash Left Join`:
-      `joined_sides` prices a LEFT join's WHERE only where it is an anti
-      join's (RP-908), the nullable side's `IS NULL` test (RP-1130), or
-      expression comparisons over the preserved side (RP-423).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved side is null is priced]
-      Backlog-ID: RP-1238
 
 ## Found while working RP-1237 (2026-11-29)
 
@@ -4005,6 +4000,23 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       both, as it does any leaf filter naming the tested column.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered subquery tested is null on that column is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered view tested is null on that column is priced]
       Backlog-ID: RP-1358
+
+## Found while working RP-1238 (2026-11-29)
+
+- [ ] **A join side's WHERE test of its own join key `IS NULL` is
+      unpriced.** `explain select * from e join e e2 on e.a = e2.a where
+      e.a is null` is in PostgreSQL 15.20 (a private cluster, the gap
+      tests' analysed `e`) `Hash Join (cost=15.01..33.77 rows=1
+      width=14)`, the test `e`'s scan filter (`rows=1`, `Filter: (a IS
+      NULL)`) and that scan hashed; the LEFT join's form (`e left join e
+      e2 ... where e.a is null`) is the same plan as a `Hash Right Join`.
+      Here both draw that filter on the scan but print every cost zero:
+      `hash_join_estimate_over`'s `priced` refuses a side filter naming
+      the join key (unless `keeps_join_clause`), as a restriction of the
+      key changes the key's statistics `eqjoinsel` and the bucket size
+      read. Found while working RP-1238.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join whose where tests one side's key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved key is null is priced]
+      Backlog-ID: RP-1364
 
 ## Found while working RP-1071 (2026-11-26)
 
