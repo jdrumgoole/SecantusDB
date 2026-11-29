@@ -2280,19 +2280,29 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join's class constant beside an expression equality]
       Backlog-ID: RP-1316
 
-- [ ] **EXPLAIN of a FROM that holds an explicit JOIN and a comma item
-      prints none of its WHERE.** `explain (costs off) select e.b from e
-      join k on e.a = k.a, k k2 where k2.a = e.a` (`e`, `k` analysed, 1000
-      rows) prints the top Hash Join with no `Hash Cond`; a private
-      PostgreSQL 15.20 cluster prints `Hash Cond: (e.a = k2.a)`. With `and
-      e.a = 3` the scans print no `Filter` or `Index Cond` at all here,
-      Hash Joins over three Seq Scans; PostgreSQL prints the Nested Loops
-      RP-1105's all-comma chain gets, into `Index Only Scan using k_pkey`
-      on `k` and on `k2`, each `Index Cond: (a = 3)`. The
-      class-constant chain refuses a chain of ONs and commas both.
-      Found while working RP-1105.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a comma item hashes on the where's equality], tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a comma item takes the where's class constant]
-      Backlog-ID: RP-1154
+- [ ] **A three-table FROM with a comma item is drawn in the order the
+      FROM list makes, not the join order search's.** `explain (costs off)
+      select e.b from e join k on e.a = k.a, k k2 where k2.a = e.a and
+      k2.b = 'v1'` (`e`, `k` analysed, 1000 rows) draws `(e join k)`
+      under a Hash Join with k2; a private PostgreSQL 15.20 cluster joins
+      `e` to the filtered `k2` first and hashes that pair against `k`
+      (`Hash Cond: (k.a = e.a)`, the class's first member each side). The
+      all-comma form (`from e, k, k k2 where e.a = k.a and k2.a = e.a and
+      k2.b = 'v1'`) is drawn alike, and so is a comma item written first
+      (`from k k2, e join k on e.a = k.a where k2.a = e.a`, which
+      PostgreSQL draws as `(e join k2) join k`), a join filter over the
+      comma item (`and e.b <> k2.b`, PostgreSQL's lower join `e join k2`
+      with the `Join Filter`) and an ON on another column (`e join k on
+      e.b = k.b, k k2 where k2.a = e.a`, PostgreSQL's lower join `e join
+      k2`). `reorder_three_table_chain` takes only a chain of two ONs, and
+      `three_table_plan` declines a WHERE equality over two tables
+      (`WHERE_SPANS_EQUALITY`): a comma join's clause is one, so neither
+      search runs. The faithful fix feeds the WHERE's equalities to the
+      search as the class's clauses (`deconstruct_jointree` gives the ONs'
+      and the WHERE's quals one list). The all-ON form of the filtered
+      shape already matches. Found while working RP-1154.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a filtered comma item is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with a filtered table is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item written first is searched]
+      Backlog-ID: RP-1322
 
 - [ ] **A class-constant join is still unpriced where its further ON
       equality wins a hash join, orders it, or holds a constant, and

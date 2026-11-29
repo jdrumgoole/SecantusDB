@@ -48002,8 +48002,21 @@ impl PgHandler {
                         }
                     }
                 }
+                // A comma join's WHERE equality is then one of the class's
+                // clauses, never a Join Filter of its own (RP-1154).
+                let mut class_takes_where: Option<Vec<String>> = None;
                 if class_conds.is_some() && explain::joins_all_hash(&tree) {
                     chain_conds = class_conds;
+                    if let Statement::Select(sel) = inner.as_ref() {
+                        if let Some(Statement::JoinRows(j)) =
+                            sel.sub.as_ref().map(|s| s.plan.as_ref())
+                        {
+                            if !j.where_equalities.is_empty() {
+                                class_takes_where =
+                                    Some(scan_estimate::equality_texts(&j.where_equalities));
+                            }
+                        }
+                    }
                 }
                 // Each join's `Inner Unique` (RP-353): a unique index of
                 // the inner table that is immediate, has no WHERE and keys
@@ -48599,7 +48612,7 @@ impl PgHandler {
                 // `generate_base_implied_equalities_const` replaces by each
                 // member's equality to the constant: no join prints them
                 // (RP-1105).
-                let mut class_replaces_where_joins: Option<Vec<String>> = None;
+                let mut class_replaces_where_joins: Option<Vec<String>> = class_takes_where;
                 if let Statement::Select(sel) = stmt {
                     if tree.name == "Hash Join" && !options.analyze {
                         if let Some(c) = self.chain_class_constant(sel) {
