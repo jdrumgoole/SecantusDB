@@ -22,6 +22,8 @@
 //! Nothing to null) and the `$not: {$eq: c}` a `$ne` canonicalises to
 //! (`!(traverseF(...))`) are built too (RM-071), and `$exists` on a one-field
 //! path (`exists(s)` of its slot; `$exists: false` is `!(exists(s))`).
+//! A top-level `$or` of those leaves (not an `$in`) is right-nested `||`s,
+//! numbered as an `$and` is (measured 8.2.11, 2026-11-29).
 //! Anything else returns `None` and the pipeline is explained classically.
 
 use super::expr::{BinOp, Expr, Slot};
@@ -99,8 +101,11 @@ impl Leaf {
 /// A filter, ready to be given its slots.
 #[derive(Clone, Debug)]
 pub(crate) struct Filter {
-    /// The conjuncts in canonical order; one for a lone comparison.
+    /// The conjuncts (or disjuncts) in canonical order; one for a lone
+    /// comparison.
     leaves: Vec<Leaf>,
+    /// A top-level `$or` of leaves: right-nested `||`s (measured 8.2.11).
+    or: bool,
 }
 
 fn op_of(name: &str) -> Option<BinOp> {
@@ -236,14 +241,21 @@ impl Filter {
     }
 
     fn parse_with(parsed: &Document, raw: Option<&Document>) -> Option<Filter> {
-        let leaves = match parsed.get("$and") {
-            Some(Bson::Array(clauses)) if parsed.len() == 1 => clauses
-                .iter()
-                .map(|c| leaf(c.as_document()?, raw))
-                .collect::<Option<Vec<Leaf>>>()?,
-            _ => vec![leaf(parsed, raw)?],
+        // An `$or` reads no `$in` from the command: `raw_in` looks only at
+        // the top level and a top-level `$and`.
+        let (clauses, or) = match (parsed.get("$and"), parsed.get("$or")) {
+            (Some(Bson::Array(c)), _) if parsed.len() == 1 => (Some(c), false),
+            (_, Some(Bson::Array(c))) if parsed.len() == 1 => (Some(c), true),
+            _ => (None, false),
         };
-        Some(Filter { leaves })
+        let leaves = match clauses {
+            Some(clauses) => clauses
+                .iter()
+                .map(|c| leaf(c.as_document()?, if or { None } else { raw }))
+                .collect::<Option<Vec<Leaf>>>()?,
+            None => vec![leaf(parsed, raw)?],
+        };
+        Some(Filter { leaves, or })
     }
 
     /// The top-level fields the filter reads, sorted.
@@ -377,7 +389,12 @@ impl Filter {
         }
         let mut out = built.pop()?;
         while let Some(prev) = built.pop() {
-            out = Expr::bin(BinOp::LogicAnd, prev, out);
+            let op = if self.or {
+                BinOp::LogicOr
+            } else {
+                BinOp::LogicAnd
+            };
+            out = Expr::bin(op, prev, out);
         }
         Some(out)
     }
@@ -761,9 +778,19 @@ mod tests {
             doc! { "a": { "$not": { "$gt": 2 } } },
             doc! { "a.0": { "$gt": 1 } },
             doc! { "a": { "$gt": f64::NAN } },
-            doc! { "$or": [{ "a": { "$eq": 1 } }, { "b": { "$eq": 1 } }] },
+            doc! { "$or": [{ "a": { "$eq": 1 } }, { "$and": [{ "b": { "$eq": 1 } }, { "c": { "$eq": 1 } }] }] },
         ] {
             assert!(Filter::parse(&parsed).is_none(), "{parsed}");
         }
+    }
+
+    /// A top-level `$or` of leaves is right-nested `||`s, its lambdas
+    /// numbered as an `$and`'s (measured mongod 8.2.11, 2026-11-29).
+    #[test]
+    fn a_top_level_or_is_built() {
+        let f = Filter::parse(&doc! { "$or": [{ "a": { "$eq": 2 } }, { "b": { "$eq": 1 } }] });
+        let f = f.expect("built");
+        assert!(f.or);
+        assert_eq!(f.frames(), 4);
     }
 }
