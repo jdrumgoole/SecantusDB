@@ -2825,10 +2825,31 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # removed when nothing reads its merged column, `COALESCE(e.a, k.a)`,
     # which reads the inner side.
     "a full using join a where reduces to a removable left join is removed": (
-        "RP-1168",
+        "RP-1168:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e full join k using (a) where e.a > 0",
         ["Seq Scan on e", "  Filter: (a > 0)"],
+    ),
+    # Measured there too: reduced to a RIGHT join it is removed the same
+    # way, and one that reads the merged column is kept, a `Hash Left Join`.
+    "a full using join a where reduces to a removable right join is removed": (
+        "RP-1168:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from k full join e using (a) where e.a > 0",
+        ["Seq Scan on e", "  Filter: (a > 0)"],
+    ),
+    "a reduced full using join whose merged column is read is kept": (
+        "RP-1168:fixed",
+        _ANALYSED,
+        "explain (costs off) select a from e full join k using (a) where e.a > 0",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a > 0)",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
     ),
     # Measured there too: a USING join's equality is its Hash Cond, and a
     # FULL USING join's merged column is `COALESCE` of its sides. Both

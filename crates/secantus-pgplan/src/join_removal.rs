@@ -113,9 +113,21 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
     for item in &reduced.from_clause {
         collect_joins(item, &mut joins);
     }
+    let mut written = Vec::new();
+    for item in &s.from_clause {
+        collect_joins(item, &mut written);
+    }
     let mut out = Vec::new();
     for (i, j) in joins.iter().enumerate() {
-        let Some((table, fixed)) = removable(&reduced, &joins, i, j, &ctes, lookup) else {
+        // A FULL USING join's merged column is `COALESCE` of its sides
+        // whatever kind it is reduced to (RP-1168), so it reads the inner
+        // side as well.
+        let merged_reads_both = written
+            .get(i)
+            .is_some_and(|w| w.jointype == JoinType::JoinFull as i32);
+        let Some((table, fixed)) =
+            removable(&reduced, &joins, i, j, merged_reads_both, &ctes, lookup)
+        else {
             continue;
         };
         let always = table.is_none();
@@ -777,11 +789,14 @@ fn literal_type(c: &pg_query::protobuf::AConst) -> Option<String> {
 /// Whether `j`, the `index`-th of `joins`, is a LEFT JOIN (or a RIGHT
 /// one, its sides swapped) that is removable: `Some((None, _))` whatever any index says (its inner side is
 /// one row), `Some((Some(table), fixed))` if `table` is unique on `fixed`.
+/// `merged_reads_both` when the join was written FULL: its USING columns
+/// then read the inner side too.
 fn removable(
     s: &SelectStmt,
     joins: &[&JoinExpr],
     index: usize,
     j: &JoinExpr,
+    merged_reads_both: bool,
     ctes: &[(&CommonTableExpr, usize)],
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<(Option<String>, Vec<String>)> {
@@ -829,8 +844,11 @@ fn removable(
         );
     }
     let probe = N::SelectStmt(Box::new(probe));
+    // A USING column the outer side's alone, unless the join was written
+    // FULL: then it is `COALESCE` of both sides.
+    let outer_using: &[String] = if merged_reads_both { &[] } else { &using };
     if probe.nodes().into_iter().any(|(r, _, _, _)| match r {
-        pg_query::NodeRef::ColumnRef(c) => may_read(c, &refname, &def, &using),
+        pg_query::NodeRef::ColumnRef(c) => may_read(c, &refname, &def, outer_using),
         _ => false,
     }) {
         return None;
@@ -1315,6 +1333,29 @@ mod rp1060_join_removal {
             "select k.b from k right join e on e.a = k.a",
             "select e.b from k right join e on e.a = k.a where k.b is null",
             "select e.b from k full join e on e.a = k.a",
+        ] {
+            assert_eq!(removals(sql), Vec::new(), "{sql}");
+        }
+    }
+
+    /// A FULL USING join the WHERE reduces to a LEFT or RIGHT one is
+    /// removable as an ON join is, unless the query reads its merged
+    /// column, which is `COALESCE` of both sides and so reads the inner
+    /// one (RP-1168; PostgreSQL 15.20).
+    #[test]
+    fn a_reduced_full_using_join_is_removable_unless_its_merged_column_is_read() {
+        assert_eq!(
+            removals("select e.b from e full join k using (a) where e.a > 0"),
+            one("k", &["a"], "SELECT e.b FROM e WHERE e.a > 0")
+        );
+        assert_eq!(
+            removals("select e.b from k full join e using (a) where e.a > 0"),
+            one("k", &["a"], "SELECT e.b FROM e WHERE e.a > 0")
+        );
+        for sql in [
+            "select a from e full join k using (a) where e.a > 0",
+            "select e.b from e full join k using (a) where e.a > 0 and a > 1",
+            "select e.b from e full join k using (a)",
         ] {
             assert_eq!(removals(sql), Vec::new(), "{sql}");
         }

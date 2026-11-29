@@ -8749,7 +8749,7 @@ fn rename_column_in_index_text() {
 /// LEFT join, its right side a RIGHT one, both an inner one; an inner join
 /// above proves what its ON reads, a LEFT join above passes its ON to its
 /// nullable side only, and a FULL join above passes nothing. A USING join
-/// keeps its kind.
+/// is reduced too (RP-1168).
 #[test]
 fn outer_join_kinds_as_reduce_outer_joins_leaves_them() {
     use pg_query::protobuf::JoinType;
@@ -8811,8 +8811,14 @@ fn outer_join_kinds_as_reduce_outer_joins_leaves_them() {
         ),
         [I, I]
     );
+    // A USING join is reduced as any other is (RP-1168); its merged
+    // column stays the parser's `COALESCE`, which proves nothing here.
     assert_eq!(
         reduced("select 1 from e full join k using (a) where e.a > 0"),
+        [L]
+    );
+    assert_eq!(
+        reduced("select 1 from e full join k using (a) where a > 0"),
         [F]
     );
 }
