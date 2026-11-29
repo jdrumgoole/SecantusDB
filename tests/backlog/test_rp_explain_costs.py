@@ -64,6 +64,20 @@ _PULLED = _REMOVABLE + [
     "alter view kvs set (security_barrier)",
 ]
 
+# Those, and tables keyed on a bigint column, unique (`h`) and not (`g`),
+# and one of a float8 (`f`), for comparisons across types (RP-411, RP-1307).
+_CROSS_TYPE = _ANALYSED + [
+    "create table g (a bigint, b text)",
+    "insert into g select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table h (a bigint primary key, b text)",
+    "insert into h select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table f (a float8, b text)",
+    "insert into f select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze g",
+    "analyze h",
+    "analyze f",
+]
+
 # Two tables of ten rows never analysed (RP-1019): the planner sizes each
 # at its default 1,270 rows.
 _NEVER_ANALYSED = [
@@ -10295,7 +10309,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # measured on 15.19 (RP-411): the inner column is unique, so the inner
     # join.
     "an in subquery across types is planned as a join": (
-        "RP-411",
+        "RP-411:fixed",
         _ANALYSED,
         "explain select * from e where a::bigint in (select a from k)",
         [
@@ -10304,6 +10318,101 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
             "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # Across types PostgreSQL coerces the int4 side to float8 (`=` is
+    # `float8eq`, no cross-type member hashes the two), measured on 15.20
+    # (RP-411): not modelled, the scan is printed.
+    "an in subquery coercing its outer side is a hash semi join": (
+        "RP-411",
+        _CROSS_TYPE,
+        "explain select * from e where a in (select a from f)",
+        [
+            "Hash Semi Join  (cost=28.50..52.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    # Over a bigint inner column the semi join hashes on `int48eq`,
+    # measured on 15.20 (RP-411).
+    "an in subquery over a column of another integer type is a hash semi join": (
+        "RP-411:fixed",
+        _CROSS_TYPE,
+        "explain select * from e where a in (select a from g)",
+        [
+            "Hash Semi Join  (cost=28.50..57.25 rows=1000 width=7)",
+            "  Hash Cond: (e.a = g.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on g  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "an exists over a unique column of another integer type is an inner join": (
+        "RP-411:fixed",
+        _CROSS_TYPE,
+        "explain select * from g where exists (select 1 from k where k.a = g.a)",
+        [
+            "Hash Join  (cost=27.50..46.14 rows=1000 width=11)",
+            "  Hash Cond: (g.a = k.a)",
+            "  ->  Seq Scan on g  (cost=0.00..16.00 rows=1000 width=11)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "a not exists over a column of another integer type is a hash anti join": (
+        "RP-411:fixed",
+        _CROSS_TYPE,
+        "explain select * from e where not exists (select 1 from g where g.a = e.a)",
+        [
+            "Hash Anti Join  (cost=28.50..47.25 rows=1 width=7)",
+            "  Hash Cond: (e.a = g.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on g  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    # A join of two integer columns of different types is priced as one of
+    # one type: `int48eq` is in the same hash family (RP-1307).
+    "a join of an int4 column to an int8 column is a priced hash join": (
+        "RP-1307",
+        _CROSS_TYPE,
+        "explain select e.* from e join g on e.a = g.a",
+        [
+            "Hash Join  (cost=27.50..57.25 rows=1000 width=7)",
+            "  Hash Cond: (g.a = e.a)",
+            "  ->  Seq Scan on g  (cost=0.00..16.00 rows=1000 width=8)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join of an int4 column to a unique int8 column is a priced hash join": (
+        "RP-1307",
+        _CROSS_TYPE,
+        "explain select e.* from e join h on e.a = h.a",
+        [
+            "Hash Join  (cost=28.50..46.14 rows=1000 width=7)",
+            "  Hash Cond: (e.a = h.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on h  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    # `eqjoinsel` bounds a semi join's selectivity by its inner join's,
+    # `Ssemi <= N2 * Sinner`: half for an expression key, bounded to 100
+    # rows by the inner side's filter (RP-1308).
+    "a semi join of an expression key is bounded by its inner join": (
+        "RP-1308",
+        _ANALYSED,
+        "explain select * from e where a + 0 in (select a from e e2 where e2.b = 'v3')",
+        [
+            "Hash Semi Join  (cost=18.75..37.73 rows=100 width=7)",
+            "  Hash Cond: ((e.a + 0) = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=4)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=100 width=4)",
+            "              Filter: (b = 'v3'::text)",
         ],
     ),
     # Planned as the inner join `reduce_unique_semijoins` makes of it.
@@ -12621,6 +12730,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1307",
+        "RP-1308",
         "RP-1147",
         "RP-1126",
         "RP-1292",

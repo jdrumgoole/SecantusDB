@@ -379,14 +379,14 @@ pub(crate) fn semi_join_of(
         }
         _ => return None,
     };
-    // Two types would print the coercion PostgreSQL adds; not modelled.
     let side_type = |e: &Option<KeyExpr>, def: &TableDef, col: &str| match e {
         Some(e) => Some(e.pg_type.clone()),
         None => canonical_type(&user_column(def, col)?.pg_type),
     };
-    if side_type(&outer_expr, &outer_def, &outer_col)?
-        != side_type(&inner_expr, &inner_def, &inner_col)?
-    {
+    if !compared_as_written(
+        &side_type(&outer_expr, &outer_def, &outer_col)?,
+        &side_type(&inner_expr, &inner_def, &inner_col)?,
+    ) {
         return None;
     }
     let shown = |e: &Option<KeyExpr>, rel: &str, col: &str| match e {
@@ -411,6 +411,21 @@ pub(crate) fn semi_join_of(
         inner_quals,
         inner_join: None,
     }))
+}
+
+/// Whether `=` between a `left` and a `right` side resolves to an
+/// operator over the two types as they are, hashable, so the clause
+/// prints with no coercion (RP-411): one type, or a cross-type member of
+/// the `integer_ops` (`int84eq`) or `float_ops` (`float48eq`) hash
+/// families, as `pg_operator` has them with `oprcanhash`. Two types any
+/// other `=` relates need the coercion PostgreSQL adds (`int4 = numeric`
+/// is `numeric = numeric`), which is not modelled.
+fn compared_as_written(left: &str, right: &str) -> bool {
+    const FAMILIES: [&[&str]; 2] = [&["int2", "int4", "int8"], &["float4", "float8"]];
+    left == right
+        || FAMILIES
+            .iter()
+            .any(|f| f.contains(&left) && f.contains(&right))
 }
 
 /// Every one-part column reference in `n` qualified by `rel`.
@@ -791,12 +806,25 @@ mod rp411_expression_keys {
         );
     }
 
-    /// Across types PostgreSQL compares through a cross-type operator,
-    /// not modelled; an expression over two columns, or none, is declined.
+    /// Across the integer types PostgreSQL compares through a cross-type
+    /// operator (`int84eq`), the clause printed with no coercion.
+    #[test]
+    fn an_in_across_integer_types_compares_through_the_cross_type_operator() {
+        let sj = semi("select * from e where a::bigint in (select a from k)").unwrap();
+        assert_eq!(sj.hash_cond, "((e.a)::bigint = k.a)");
+        assert!(sj.inner_expr.is_none());
+        assert!(compared_as_written("int8", "int2"));
+        assert!(compared_as_written("float4", "float8"));
+        assert!(!compared_as_written("int4", "numeric"));
+        assert!(!compared_as_written("int4", "float8"));
+    }
+
+    /// Two types `=` relates only through a coercion, an expression over
+    /// two columns, or none, are declined.
     #[test]
     fn other_shapes_are_declined() {
         assert_eq!(
-            semi("select * from e where a::bigint in (select a from k)"),
+            semi("select * from e where a::numeric in (select a from k)"),
             None
         );
         assert_eq!(

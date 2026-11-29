@@ -2784,17 +2784,29 @@ a regression test.
       declines. An outer expression against a unique inner column (`a + 1
       in (select a from k)`) is the inner join `as_inner_join` writes,
       priced since 2026-11-28 as the ON join its WHERE equality makes
-      (`joins::sink_where_join_equalities`). (2)
-      Wider shapes still print the scan: a cross-type comparison
-      (`a::bigint in (select a from k)`, `int8 = int4`, 15.19's `Hash Join
-      (cost=27.50..45.26 rows=1000 width=7)` hashing `k`), an expression
-      over two columns, and an outer conjunct other than a comparison of an
+      (`joins::sink_where_join_equalities`). Since 2026-11-29 the two
+      sides may be of two integer types (`a::bigint in (select a from k)`,
+      `e.a in (select a from g)` over a bigint `g.a`, and the EXISTS and
+      NOT EXISTS forms): `=` is then the cross-type `int48eq` and kin,
+      hashable members of the one `integer_ops` family, so the clause
+      prints with no coercion (`sublink_join::compared_as_written`) and is
+      priced as a same-type one is. (2)
+      Wider shapes still print the scan: a comparison PostgreSQL makes
+      through a coercion (`a in (select a from f)` over a float8 `f.a` is
+      15.20's `Hash Semi Join (cost=28.50..52.38 rows=500 width=7)` on
+      `((e.a)::double precision = f.a)`), a float key expression
+      (`a::real in (select a from f)`, `expr_side` prices none), the
+      `float4 = float8` pair of bare columns (recognised, unpriced), an
+      expression over two columns, an EXISTS whose correlation compares an
+      expression (`not exists (select 1 from e e2 where e2.a + 0 = e.a)`,
+      15.20's `Hash Anti Join (cost=27.50..133.88 rows=500 width=7)`), and
+      an outer conjunct other than a comparison of an
       expression with a constant that the scan's filter does not hold
       whole. Outer conjuncts are pulled up with the sublink and filter that
       scan (`sublink_join::split_where`); one that does not lower is priced
       as an `ExprQual` (`SemiJoin::outer_exprs`).
       Backlog-ID: RP-411
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery across types is planned as a join]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery coercing its outer side is a hash semi join]
 - [ ] **A node above an InitPlan's scan is unpriced.** Since
       RP-440's first slices (2026-11-16) a SELECT over one relation whose WHERE
       compares columns with uncorrelated FROM-less scalar subqueries plans
@@ -4517,3 +4529,20 @@ Measured on PostgreSQL 15.19. The gap tests are in
       the core does not read as PCRE.
       Verify: tests/backlog/test_rp_found_rp1122.py::test_a_dollar_in_a_where_is_the_end_of_the_text
       Backlog-ID: RP-1235
+
+## Found while working RP-411 (2026-11-29)
+
+Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
+`tests/backlog/test_rp_found_rp411.py`.
+
+- [ ] **EXPLAIN plans a subquery over a relation that does not exist.**
+      `explain select * from e where a in (select a from nosuch)` prints
+      `Seq Scan on e (cost=0.00..0.00 rows=0 width=0)` with `Filter:
+      (...)`, where PostgreSQL 15.20 raises 42P01 `relation "nosuch" does
+      not exist` at parse analysis, before any planning; the statement
+      itself, unexplained, raises it here too. An `EXISTS` and a scalar
+      subquery (`a = (select a from nosuch)`) are planned alike. EXPLAIN
+      has to run the same name resolution over every sublink that the
+      execution path runs.
+      Verify: tests/backlog/test_rp_found_rp411.py::test_explain_of_a_subquery_over_a_missing_relation
+      Backlog-ID: RP-1306
