@@ -707,6 +707,18 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int32(1000),
         ),
+        // The FTDC switches that add to the sample (RM-690), off as on
+        // mongod 8.2.11.
+        (
+            "diagnosticDataCollectionEnableLatencyHistograms",
+            true,
+            Bson::Boolean(false),
+        ),
+        (
+            "diagnosticDataCollectionVerboseTCMalloc",
+            true,
+            Bson::Boolean(false),
+        ),
         // The FTDC archive (`crate::ftdc_file`, RM-417); the directory is
         // the dbpath's, answered by `ftdc_directory`.
         (

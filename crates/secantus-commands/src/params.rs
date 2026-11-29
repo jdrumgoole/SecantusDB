@@ -161,6 +161,14 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // Refuse a query the planner would answer with a collection scan
     // (`crate::notablescan`); read on every query, so it is also kept in an
     // atomic beside the stored value.
+    // The FTDC switches that add to the sample (`crate::ftdc`, RM-690):
+    // latency histograms in its `serverStatus`, and tcmalloc's verbose
+    // section (which this server, like macOS mongod, has none of).
+    (
+        "diagnosticDataCollectionEnableLatencyHistograms",
+        ParamKind::Bool,
+    ),
+    ("diagnosticDataCollectionVerboseTCMalloc", ParamKind::Bool),
     ("notablescan", ParamKind::Bool),
     ("quiet", ParamKind::Bool),
     // The time-series bucket catalog's idle bucket expiry reads this on every

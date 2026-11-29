@@ -773,6 +773,49 @@ fn takes_limit(stage: &Bson) -> bool {
 /// (`canSwapWithSkippingOrLimitingStage`): one that hands on one document
 /// for each it reads (measured 8.2.11: a `$project`, `$addFields`, `$set`,
 /// `$replaceRoot`, a `$lookup`; not an `$unwind`, `$group` or `$match`).
+/// Each `$sort` right behind a `$lookup` moved ahead of it when no key of
+/// the sort is the `$lookup`'s `as`, below it or above it (measured 8.2.11,
+/// RM-827: `[$lookup, {$sort: {a: 1}}]` sorts the query under the join,
+/// through two `$lookup`s too, a `let` / `pipeline` one included; a sort on
+/// `z`, `z.b` or `{a: 1, z: 1}` with `as: "z"` stays behind it, as does one
+/// behind an `$addFields` or an absorbed `$unwind`). A key of `$meta` was
+/// not measured, so such a sort stays.
+fn sorts_ahead_of_lookups(out: &mut [Bson]) {
+    let as_of = |s: &Bson| -> Option<String> {
+        let d = s.as_document().filter(|d| d.len() == 1)?;
+        Some(
+            d.get_document("$lookup")
+                .ok()?
+                .get_str("as")
+                .ok()?
+                .to_string(),
+        )
+    };
+    let free_of = |sort: &Document, path: &str| {
+        sort.iter().all(|(k, v)| {
+            !matches!(v, Bson::Document(_))
+                && k != path
+                && !k.starts_with(&format!("{path}."))
+                && !path.starts_with(&format!("{k}."))
+        })
+    };
+    let mut at = 1;
+    while at < out.len() {
+        let moves = out[at]
+            .as_document()
+            .filter(|d| d.len() == 1)
+            .and_then(|d| d.get_document("$sort").ok())
+            .zip(as_of(&out[at - 1]))
+            .is_some_and(|(sort, path)| free_of(sort, &path));
+        if moves {
+            out.swap(at - 1, at);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
+}
+
 fn limit_passes(stage: &Bson) -> bool {
     transforms_one_by_one(stage)
         || stage
@@ -1322,9 +1365,12 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     // `$group` or an `$unwind` the `$limit` stays where it is).
     // A `$match` is part of that front only ahead of every `$skip` and
     // `$limit`: one behind them stays classic.
+    sorts_ahead_of_lookups(&mut out);
     let front = |ahead: &[Bson]| {
         ahead.iter().enumerate().all(|(i, s)| {
-            limit_passes(s) || paging(s) || as_match(s).is_some() && !ahead[..i].iter().any(paging)
+            limit_passes(s)
+                || paging(s)
+                || (as_match(s).is_some() || as_sort(s).is_some()) && !ahead[..i].iter().any(paging)
         })
     };
     // Only a front that holds a `$lookup` moves: behind `$documents`'
@@ -1550,6 +1596,36 @@ mod tests {
 
     fn stages(docs: Vec<bson::Document>) -> Vec<Bson> {
         docs.into_iter().map(Bson::Document).collect()
+    }
+
+    /// A `$sort` behind a `$lookup` moves ahead of it unless a key is the
+    /// `as` or a path above or below it (measured 8.2.11, RM-827).
+    #[test]
+    fn a_sort_moves_ahead_of_a_lookup_not_on_its_as() {
+        let join =
+            doc! { "$lookup": { "from": "d", "localField": "a", "foreignField": "b", "as": "z" } };
+        for (key, moves) in [("a", true), ("zz", true), ("z", false), ("z.b", false)] {
+            let sort = doc! { "$sort": { key: 1 } };
+            let out = hoist_matches(&stages(vec![join.clone(), sort.clone()]));
+            let expect = if moves {
+                stages(vec![sort, join.clone()])
+            } else {
+                stages(vec![join.clone(), sort])
+            };
+            assert_eq!(out, expect, "{key}");
+        }
+        let nested = doc! { "$lookup": { "from": "d", "localField": "a", "foreignField": "b", "as": "a.z" } };
+        let sort = doc! { "$sort": { "a": 1 } };
+        assert_eq!(
+            hoist_matches(&stages(vec![nested.clone(), sort.clone()])),
+            stages(vec![nested, sort])
+        );
+        let added = doc! { "$addFields": { "q": 1 } };
+        let sort = doc! { "$sort": { "a": 1 } };
+        assert_eq!(
+            hoist_matches(&stages(vec![join.clone(), added.clone(), sort.clone()])),
+            stages(vec![join, added, sort])
+        );
     }
 
     /// A `$fill` with a `method` overrides a `$sort` in front, as the

@@ -1225,12 +1225,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
       Backlog-ID: RM-859
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$sort`,
-      `$project` or `$group` in front, and with a `$project`, `$group`,
-      `$count` or `$sort` after it (a `$sort` moves ahead of the `$lookup`
-      into the query, as a `$skip` or `$limit` does since 2026-11-29; a
-      `$project` after it puts a projection of the fields it reads, plus
-      the local field, under it),
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$project`
+      or `$group` in front, and with a `$project`, `$group` or `$count`
+      after it (a `$project` after it puts a projection of the fields it
+      reads, plus the local field, under it; a `$sort` that reads the
+      `as`, or stands behind an `$addFields`, stays classic behind a
+      `$cursor` holding the `$lookup`'s SBE plan),
       over a query an index serves (`IXSCAN` and `FETCH` under the
       `EQ_LOOKUP`), and with a dotted `as`; this server explains each as a
       classic `$cursor` and `$lookup`. Found 2026-11-26 working RM-683, whose builder takes a
@@ -1270,26 +1270,38 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_db_check_extra_index_keys_remainder, tests/backlog/test_rm_219_diag_query_settings.py::test_apply_ops_other_entries
       Backlog-ID: RM-688
-- [ ] **The FTDC archive's periodic metadata is never updated, and two
-      switches that add to the sample are not parameters.** Since
+- [ ] **The FTDC archive's periodic metadata is never updated.** Since
       2026-11-14 samples go to `diagnostic.data` in mongod's format
       (RM-417), and since 2026-11-29 each file's metadata is followed by
       its periodic metadata in full (`type: 2`, `count: 0`, `getParameter`
       of every runtime-settable parameter and `getClusterParameter: "*"`),
-      as mongod 8.2.11 writes it. Open: mongod then writes `type: 2`
+      as mongod 8.2.11 writes it, and the two switches that add to the
+      sample are parameters (`diagnosticDataCollectionEnableLatencyHistograms`
+      asks the sample's `serverStatus` for `opLatencies` histograms, which
+      it does not yet give: RM-895). Open: mongod then writes `type: 2`
       documents holding only what changed, counting up, at
-      `diagnosticDataCollectionMetadataCaptureFrequency` (not registered
-      here; the delta shape is unmeasured); this server writes none.
-      `diagnosticDataCollectionEnableLatencyHistograms` and
-      `diagnosticDataCollectionVerboseTCMalloc`, which add to the sample,
-      are not registered (72 here). In `transportLayerStats` mongod also
+      `diagnosticDataCollectionMetadataCaptureFrequency` (default 300, at
+      least 1, not registered here; the delta shape is unmeasured); this
+      server writes none. `diagnosticDataCollectionVerboseTCMalloc` adds
+      nothing here, as on macOS mongod, which has no `tcmalloc` section (the
+      Linux request form is unprobed). In `transportLayerStats` mongod also
       lists its Unix domain socket (`/tmp/mongodb-<port>.sock`), which this
       server does not listen on, and on Linux measures each TCP listener's
       backlog depth and counts the connections it discards for a client
       that left; macOS mongod reports 0 for both, as this server does
       everywhere (not probed on Linux).
-      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_the_sample_switches_are_parameters
+      Verify: none -- the delta shape is unmeasured; no gap test until it is
       Backlog-ID: RM-690
+- [ ] **`serverStatus` gives no `opLatencies` histograms.** mongod 8.2.11
+      answers `opLatencies: {histograms: true}` (and FTDC's sample, with
+      `diagnosticDataCollectionEnableLatencyHistograms` on) with a
+      `histogram` array of `{micros, count}` buckets under each of
+      `commands`, `reads`, `writes` and `transactions`, from its
+      `OperationLatencyHistogram` (power-of-two buckets, split finer above
+      1024 us; `slowBuckets` adds more); this server keeps only the totals.
+      Found while working RM-690, 2026-11-29.
+      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_server_status_latency_histograms
+      Backlog-ID: RM-895
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
       mongod's settings, a read of their shape is refused (411) or planned
