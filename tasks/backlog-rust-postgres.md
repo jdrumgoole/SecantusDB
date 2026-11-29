@@ -2239,18 +2239,20 @@ a regression test.
       Backlog-ID: RP-1314
 
 - [ ] **A comma chain whose class a WHERE constant fixes stays Hash
-      Joins beside a conjunct over two tables that is not an equality.**
+      Joins beside an `=` over two tables that is not a column pair.**
       `explain (costs off) select e.b from e, k, k k2 where e.a = k.a and
-      k2.a = e.a and e.a = 3 and e.b <> k.b` (`e`, `k` analysed, 1000
-      rows) prints Hash Joins with `Join Filter: ((e.a = k.a) AND (e.b <>
-      k.b))` and `(k2.a = e.a)` over Seq Scans here; a private PostgreSQL
-      15.20 cluster prints the Nested Loops the chain gets without it
-      (RP-1105), `Index Cond: (a = 3)` on `k` and `k2`, and `Join Filter:
-      (e.b <> k.b)` on the lower join alone. `chain_class_constant` takes
-      only the class's equalities among the WHERE's conjuncts over two
-      tables. Found while working RP-1105.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join's class constant beside a join filter]
-      Backlog-ID: RP-1153
+      k2.a = e.a and e.a = 3 and e.b = lower(k.b)` (`e`, `k` analysed,
+      1000 rows) prints Hash Joins over Seq Scans here; PostgreSQL 15.20
+      (the reference on port 5415) prints RP-1105's Nested Loops, `Join
+      Filter: (e.b = lower(k.b))` on the lower join and `Index Cond: (a =
+      3)` on `k` and `k2`. The `=` makes an equivalence class of its own
+      (`process_equivalence`), a join clause the join search can hash or
+      merge on, so `chain_class_constant` takes a conjunct over two tables
+      only when it is no `=` (RP-1153): the plan this one gets is a
+      costed choice between the Nested Loop and a join on the clause.
+      Found while working RP-1153.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join's class constant beside an expression equality]
+      Backlog-ID: RP-1316
 
 - [ ] **EXPLAIN of a FROM that holds an explicit JOIN and a comma item
       prints none of its WHERE.** `explain (costs off) select e.b from e
