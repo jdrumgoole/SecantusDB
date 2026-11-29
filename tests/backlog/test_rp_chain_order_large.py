@@ -13,7 +13,11 @@ Both shapes are measured on PostgreSQL 15.20 (a private cluster,
   order than one table holding them all.
 - `u1 x JOIN t4 y ON x.b = y.b LEFT JOIN t5 z ON z.b = x.a` with `u1` 3,000
   rows, `t4` 300 and `t5` 3,000 is a Merge Join of `y` with a Hash Right
-  Join of `z` and `x`; this server hashes `x` and `y` first.
+  Join of `z` and `x`. The search planned it so; the rows came out in
+  another order because `t5`'s sequential scan did not read the heap in
+  ctid order (RP-1170): a short row the free space map put back on an
+  earlier page (`zwww643` at `(2,128)`, after `(2,127)`'s row 387) was
+  read where it was inserted.
 
 - `t5 z FULL JOIN (u1 x JOIN t4 y ON x.b = y.b) ON z.b = x.a` over the
   first shape's tables (2026-11-29) is a Hash Full Join over the same
@@ -113,11 +117,13 @@ def test_a_table_split_into_32_batches_returns_rows_in_postgres_order(
     assert _digest(rows) == "deed64b6be06ea861302f238e0897154050f8b016bbdc7bf1d411447809da58f"
 
 
-@pytest.mark.backlog("RP-1170")
+@pytest.mark.backlog_fixed("RP-1170")
 def test_a_left_chain_over_larger_tables_returns_rows_in_postgres_order(
     rust_pg: Any,
 ) -> None:
-    """The first rows in the order PostgreSQL 15.20 returns them."""
+    """The first rows came out in the order PostgreSQL 15.20 returns them
+    once a sequential scan read `t5` in ctid order; the whole 238,311 rows
+    matched in order too."""
     rows = _rows(
         rust_pg,
         _setup(300, 3000, 3000),
@@ -132,6 +138,66 @@ def test_a_left_chain_over_larger_tables_returns_rows_in_postgres_order(
         ("u5", "x14", "zwwwww285"),
         ("u1930", "x14", None),
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1170")
+def test_a_row_the_free_space_map_puts_on_an_earlier_page_is_scanned_there(
+    rust_pg: Any,
+) -> None:
+    """`t5`'s 3,000 rows of varying length leave page 2 with room for a
+    short row once a longer one has gone past it to page 3; the free space
+    map hands it back when page 3 is full, so `zwww643` sits at `(2,128)`
+    and a sequential scan reads it after row 387, as PostgreSQL 15.20 does
+    (a private cluster, 2026-11-29)."""
+    rows = _rows(rust_pg, _setup(300, 3000, 3000), "select ctid::text, c from t5")
+    assert len(rows) == 3000
+    i = [r[1] for r in rows].index("zwww643")
+    assert i == 387
+    assert rows[i - 1 : i + 2] == [
+        ("(2,127)", "z" + "w" * 27 + "387"),
+        ("(2,128)", "zwww643"),
+        ("(3,1)", "z" + "w" * 28 + "388"),
+    ]
+
+
+@pytest.mark.backlog("RP-1335")
+def test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres_order(
+    rust_pg: Any,
+) -> None:
+    """`u1 x LEFT JOIN t5 z ON z.b = x.a` (3,000 rows each) is a Hash Right
+    Join hashing `x`, whose 3,000 rows outgrow the 2,048 buckets its
+    estimate of 2,040 sized (`Buckets: 4096 (originally 2048)`): the probes
+    come out in `z`'s scan order and the 2,994 rows nothing matched after
+    them, in the grown table's order (PostgreSQL 15.20, a private cluster,
+    2026-11-29)."""
+    rows = _rows(
+        rust_pg,
+        _setup(300, 3000, 3000),
+        "select x.c, z.c from u1 x left join t5 z on z.b = x.a",
+    )
+    assert len(rows) == 5566
+    assert rows[:8] == [
+        ("u1", "zw1"),
+        ("u2", "zww2"),
+        ("u3", "zwww3"),
+        ("u4", "zwwww4"),
+        ("u5", "zwwwww5"),
+        ("u6", "zwwwwww6"),
+        ("u1", "zwwwwwwww8"),
+        ("u2", "zwwwwwwwww9"),
+    ]
+    unmatched = [i for i, r in enumerate(rows) if r[1] is None]
+    assert len(unmatched) == 2994
+    assert unmatched[0] == 2572
+    assert rows[2572:2578] == [
+        ("u251", None),
+        ("u2848", None),
+        ("u2026", None),
+        ("u2409", None),
+        ("u264", None),
+        ("u2024", None),
+    ]
+    assert _digest(rows) == "714b752329218f4125561c535e18d1711ee1551607923af8a000e1a70a1bbe83"
 
 
 @pytest.mark.backlog("RP-1333")
