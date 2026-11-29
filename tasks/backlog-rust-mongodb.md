@@ -1691,8 +1691,10 @@ Still different, all 77:
       over an `AND`, 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt:
       1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
       entry; this server leaves the field out for a pushed-down clause
-      that is not one plain predicate or that also sets its own index's
-      bounds, an `$or` branch read through `AND_SORTED`, and an `AND_SORTED`
+      that is not one plain predicate (a nested `$and` / `$or`; a range,
+      `$in` or `$not` on one path is sized, and a clause pushed onto a
+      branch's leading field too: 7061 for `{$or: [{a: 3}, {c: 5}], c:
+      {$lt: 3}}` over `a_1`, `a_1_c_1` and `c_1`, 2026-11-29), an `$or` branch read through `AND_SORTED`, and an `AND_SORTED`
       winner. (An object `$elemMatch` over several predicates is sized
       either way: 3486 read from `a_1`, 4331 read from `d.e_1`, the
       predicate on the index's leading field tagged, 2026-11-29.) Found
