@@ -286,7 +286,8 @@ pub(crate) struct Step {
     pub(crate) batches: Option<(u64, u64, String)>,
     /// A hash join's hashed side's columns in its tuples' order, with
     /// their layouts, when its tuples' sizes are known: a table that
-    /// outgrows its buckets is rebuilt in chunk order (`hash_grown_order`).
+    /// outgrows its buckets is rebuilt in chunk order, and one that outgrows
+    /// `hash_mem` splits into batches (`hash_batches`).
     pub(crate) hash_tuple: Option<Vec<(String, crate::TupleCol)>>,
     /// Further clauses' keys `(a_key, b_key)`, sorted and matched on after
     /// the first (a join of two relations on several clauses).
@@ -1792,9 +1793,20 @@ impl PgHandler {
         {
             return Ok(None);
         }
-        // A hash table that outgrows the buckets its estimate sized: its
-        // rows in the rebuilt chains' order, which every arm below keeps.
+        // A hash table built from tuples of known sizes (`hash_batches`).
+        // One that outgrows the buckets its estimate sized leaves its rows
+        // in its rebuilt chains' order, which every arm below keeps; one
+        // that outgrows `hash_mem` splits into batches, joined batch by
+        // batch below (`batched`).
         let mut grown = false;
+        let mut batched: Option<crate::hash_batches::HashBuild> = None;
+        let outer_type = match step.method {
+            JoinMethod::HashOuterA | JoinMethod::HashFullA => a_type.clone(),
+            JoinMethod::HashOuterB | JoinMethod::HashRightB | JoinMethod::HashFullB => {
+                b_type.clone()
+            }
+            _ => None,
+        };
         if let (None, Some(cols)) = (&step.batches, &step.hash_tuple) {
             let (rows, key, ty, estimate, keep_nulls) = match step.method {
                 JoinMethod::HashOuterA => (&mut b.rows, &step.b_key, &b_type, step.b_rows, false),
@@ -1806,11 +1818,30 @@ impl PgHandler {
                 _ => (&mut a.rows, &step.a_key, &None, 0.0, false),
             };
             if let Some(ty) = ty {
-                if let Some(ordered) =
-                    crate::hash_grown_order(rows, key, ty, estimate, keep_nulls, cols)
-                {
-                    *rows = ordered;
-                    grown = true;
+                let spec = crate::hash_batches::HashSpec {
+                    key,
+                    ty,
+                    cols,
+                    keep_nulls,
+                    nbuckets: secantus_pgplan::joincost::hash_buckets(estimate),
+                    nbatch: 1,
+                    space_allowed: self.hash_mem_bytes(),
+                };
+                if let Some(build) = crate::hash_batches::build(rows, &spec) {
+                    let sizes = build.sizes();
+                    if sizes.nbatch > 1 {
+                        batched = Some(build);
+                        grown = true;
+                    } else if sizes.nbuckets != sizes.nbuckets_original {
+                        let mut taken: Vec<Option<Document>> =
+                            std::mem::take(rows).into_iter().map(Some).collect();
+                        *rows = build
+                            .table_order()
+                            .into_iter()
+                            .filter_map(|i| taken[i].take())
+                            .collect();
+                        grown = true;
+                    }
                 }
             }
         }
@@ -1912,6 +1943,58 @@ impl PgHandler {
                 }
             }
         };
+        // A table that split into batches as it was built: each batch's
+        // outer rows joined with its table in turn, a right or full join's
+        // unmatched rows after each batch's probes.
+        if let Some(build) = batched {
+            let Some(ty) = outer_type else {
+                return Ok(None);
+            };
+            let fill_outer = matches!(kind, JoinKind::Left | JoinKind::Full);
+            let fill_inner = matches!(kind, JoinKind::Right | JoinKind::Full);
+            let Some(batches) = build.probe(&outer.rows, &outer_key, &ty, fill_outer, fill_inner)
+            else {
+                return Ok(None);
+            };
+            let mut outer_rows: Vec<Option<Document>> = outer.rows.into_iter().map(Some).collect();
+            let mut inner_rows: Vec<Option<Document>> = inner.rows.into_iter().map(Some).collect();
+            let equi = [(outer_key, inner_key)];
+            let mut out = Vec::new();
+            for batch in batches {
+                let probed: Vec<Document> = batch
+                    .outer
+                    .iter()
+                    .filter_map(|&i| outer_rows[i].take())
+                    .collect();
+                let table: Vec<Document> = batch
+                    .inner
+                    .iter()
+                    .filter_map(|&i| inner_rows[i].take())
+                    .collect();
+                let mut probed = Some(probed);
+                self.join_rows_core(
+                    kind,
+                    on,
+                    &equi,
+                    &[],
+                    &outer.keys,
+                    &inner.keys,
+                    &mut |sink| {
+                        if let Some(rows) = probed.take() {
+                            sink(rows)?;
+                        }
+                        Ok(())
+                    },
+                    table,
+                    &mut |docs| {
+                        out.extend(docs);
+                        Ok(true)
+                    },
+                )?;
+            }
+            let keys = outer.keys.into_iter().chain(inner.keys).collect();
+            return Ok(Some(Input { rows: out, keys }));
+        }
         // A hash table split into batches joins each outer row in its key's
         // batch: batch 0's as the outer side is read, every later batch's
         // after it, in the order they were read (`ExecHashJoinNewBatch`). A

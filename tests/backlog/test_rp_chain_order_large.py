@@ -15,12 +15,18 @@ Both shapes are measured on PostgreSQL 15.20 (a private cluster,
   rows, `t4` 300 and `t5` 3,000 is a Merge Join of `y` with a Hash Right
   Join of `z` and `x`; this server hashes `x` and `y` first.
 
+- `t5 z FULL JOIN (u1 x JOIN t4 y ON x.b = y.b) ON z.b = x.a` over the
+  first shape's tables (2026-11-29) is a Hash Full Join over the same
+  batched table: each batch's unmatched pair rows come out after its
+  probes.
+
 Each run is in a database of its own, in a transaction it rolls back, so
 no table is ever analysed.
 """
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import psycopg
@@ -42,6 +48,11 @@ def _setup(n4: int, n5: int, n1: int) -> list[str]:
     ]
 
 
+def _digest(rows: list[tuple]) -> str:
+    """The rows' order as one SHA-256, each row's `repr` a line."""
+    return hashlib.sha256("\n".join(map(repr, rows)).encode()).hexdigest()
+
+
 def _rows(server: Any, setup: list[str], query: str) -> list[tuple]:
     with psycopg.connect(_dsn(server) + " dbname=postgres", autocommit=True) as c:
         c.execute("drop database if exists rp_chain_large")
@@ -55,19 +66,19 @@ def _rows(server: Any, setup: list[str], query: str) -> list[tuple]:
             c.rollback()
 
 
-@pytest.mark.backlog("RP-1169")
+@pytest.mark.backlog_fixed("RP-1169")
 def test_a_hash_table_that_grows_batches_returns_a_keys_rows_in_postgres_order(
     rust_pg: Any,
 ) -> None:
-    """The rows of `x.c = 'u1'` in the order PostgreSQL 15.20 returns them."""
+    """The rows of `x.c = 'u1'` came out in the order PostgreSQL 15.20
+    returns them once the table's batch doubling was modelled
+    (`hash_batches`); the whole 110,681 rows matched in order too."""
     rows = _rows(
         rust_pg,
         _setup(3000, 300, 1000),
         "select x.c, y.c, z.c from t5 z left join (u1 x join t4 y on x.b = y.b) on z.b = x.a",
     )
     assert len(rows) == 110681
-    # Some keys' rows (`u6`'s) come out in PostgreSQL's order here; `u1`'s
-    # do not.
     u1 = [r[1] for r in rows if r[0] == "u1"]
     assert len(u1) == 18447
     assert u1[:10] == [
@@ -82,6 +93,24 @@ def test_a_hash_table_that_grows_batches_returns_a_keys_rows_in_postgres_order(
         "x2983",
         "x841",
     ]
+    assert _digest(rows) == "7ca3a52993abd25cb20b891bb5460adeb8dfe8cae883fbf7194f1817460bd8c1"
+
+
+@pytest.mark.backlog_fixed("RP-1169")
+def test_a_table_split_into_32_batches_returns_rows_in_postgres_order(
+    rust_pg: Any,
+) -> None:
+    """At `work_mem = '1MB'` PostgreSQL 15.20's table of the same pair
+    ends at `Buckets: 65536 (originally 16384)  Batches: 32 (originally
+    1)`, batches doubling again as later batches reload: the 110,681 rows
+    came out in its order."""
+    rows = _rows(
+        rust_pg,
+        [*_setup(3000, 300, 1000), "set work_mem = '1MB'"],
+        "select x.c, y.c, z.c from t5 z left join (u1 x join t4 y on x.b = y.b) on z.b = x.a",
+    )
+    assert len(rows) == 110681
+    assert _digest(rows) == "deed64b6be06ea861302f238e0897154050f8b016bbdc7bf1d411447809da58f"
 
 
 @pytest.mark.backlog("RP-1170")
@@ -103,3 +132,29 @@ def test_a_left_chain_over_larger_tables_returns_rows_in_postgres_order(
         ("u5", "x14", "zwwwww285"),
         ("u1930", "x14", None),
     ]
+
+
+@pytest.mark.backlog("RP-1333")
+def test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order(
+    rust_pg: Any,
+) -> None:
+    """The first rows, and where the unmatched pair rows begin, in the order
+    PostgreSQL 15.20 returns them (a private cluster, 2026-11-29)."""
+    rows = _rows(
+        rust_pg,
+        _setup(3000, 300, 1000),
+        "select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b = y.b) on z.b = x.a",
+    )
+    assert len(rows) == 536908
+    assert rows[:6] == [
+        ("u1", "x2136", "zw1"),
+        ("u1", "x862", "zw1"),
+        ("u1", "x2143", "zw1"),
+        ("u1", "x2878", "zw1"),
+        ("u1", "x855", "zw1"),
+        ("u1", "x2150", "zw1"),
+    ]
+    # Batch 0's unmatched pair rows come out after its probes.
+    unmatched = [i for i, r in enumerate(rows) if r[2] is None]
+    assert len(unmatched) == 426227
+    assert unmatched[0] == 36894

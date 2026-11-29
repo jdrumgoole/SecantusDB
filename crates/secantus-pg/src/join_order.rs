@@ -1866,7 +1866,7 @@ impl PgHandler {
             (nbatch > 1).then_some((nbuckets, nbatch, ty))
         });
         // The hashed side's tuples: the columns needed above it, when all
-        // are of one fixed length (`hash_grown_order`).
+        // are of one fixed length (`hash_batches`).
         let hash_tuple = hashed.and_then(|(rel, _, _)| search.hash_tuple(chain, rel));
         let step = Step {
             method: best.method,
