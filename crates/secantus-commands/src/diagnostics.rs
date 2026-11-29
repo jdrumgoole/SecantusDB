@@ -297,6 +297,23 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
     ]
 }
 
+/// FCV's `current featureCompatibilityVersion value` (5853300), which mongod
+/// 8.2.11 writes on `initandlisten` between `Initializing all collections in
+/// durable catalog` and `Clearing temp directory`, under `REPL`, with the
+/// version its `admin.system.version` held as it started: `"unset"` on a
+/// new store, whose version is written only after the line, and `"8.2"` on
+/// a restart (measured 2026-11-29, `--replSet`).
+pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "REPL",
+        5853300,
+        "initandlisten",
+        "current featureCompatibilityVersion value",
+    )
+    .attr(doc! {"featureCompatibilityVersion": version, "context": "startup"})
+}
+
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
 /// `initandlisten` just before `Dropping spill idents`, with no attributes,
 /// as it empties `<dbpath>/_tmp` (measured 2026-11-29, standalone and
