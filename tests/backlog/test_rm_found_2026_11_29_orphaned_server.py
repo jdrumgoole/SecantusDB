@@ -75,6 +75,9 @@ def test_a_killed_owner_takes_its_rust_server_with_it(tmp_path: Path) -> None:
 
 #: Files that start a `secantusd-mdb` of their own name the binary one of these ways.
 _STARTS_THE_BINARY = ("RS_BINARY", "secantusd-mdb", "SECANTUSDB_BIN")
+#: The ways a file starts the watchdog: `mongod_reference._start_watchdog`,
+#: or `server_pipes.watch_server` (RP-1344's, on the PG side).
+_WATCHES = ("_start_watchdog", "watch_server(", "_mongod_watchdog")
 
 
 @pytest.mark.backlog("RM-897")
@@ -89,6 +92,6 @@ def test_every_test_that_starts_a_rust_server_watches_its_owner() -> None:
         and path != Path(__file__)
         and "subprocess.Popen" in (text := path.read_text(encoding="utf-8"))
         and any(name in text for name in _STARTS_THE_BINARY)
-        and "_start_watchdog" not in text
+        and not any(name in text for name in _WATCHES)
     )
     assert not unwatched, unwatched

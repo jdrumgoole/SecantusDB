@@ -134,6 +134,10 @@ def _start_watchdog(proc: subprocess.Popen, dbpath: str) -> None:
     """
     if sys.platform == "win32":
         return
+    # Reap the ones whose server has stopped: an unpolled one stays a zombie
+    # until this process exits, and `rust_mongo_server` starts one for every
+    # server a test asks for (RM-897).
+    _WATCHDOGS[:] = [w for w in _WATCHDOGS if w.poll() is None]
     _WATCHDOGS.append(
         subprocess.Popen(
             [sys.executable, "-I", str(_WATCHDOG), str(os.getpid()), str(proc.pid), dbpath],

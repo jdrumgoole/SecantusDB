@@ -3160,8 +3160,10 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       **In part since 2026-11-29:** `rust_mongo_server`, which `tests/backlog`
       and `tests/mongod_live` take their servers from, starts the RM-804
       watchdog (`test_a_killed_owner_takes_its_rust_server_with_it`). What
-      is left: the 25 test files that run `subprocess.Popen` on the binary
-      themselves. The sweep that removes the store (`_sweep_stale_pytest_tmp`
+      is left: the test files that run `subprocess.Popen` on the binary
+      themselves (the gap test lists them; the PG server's files and
+      `tests/server_pipes.py` watch theirs through `watch_server` since
+      RP-1344). The sweep that removes the store (`_sweep_stale_pytest_tmp`
       reaping a dead run's tree under its orphaned server) is RP-1344's, on
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
