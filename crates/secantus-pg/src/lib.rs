@@ -149,6 +149,7 @@ mod tuplesort;
 mod txn_gucs;
 mod txn_state;
 mod type_depend;
+mod type_names;
 mod window_order;
 mod wire_portals;
 mod x509;
@@ -15856,17 +15857,6 @@ impl PgHandler {
             && !secantus_pgplan::pgtypes::shadowed_by_catalog(name)
     }
 
-    /// Is `name` taken by ANY type in the default search_path -- an enum, a
-    /// composite, a range, a base type (shell or not), or a builtin? The
-    /// 42710 `type "x" already exists` gate every CREATE TYPE shares.
-    fn type_name_taken(&self, name: &str) -> PgWireResult<bool> {
-        Ok(self.composites()?.iter().any(|(n, _, _)| n == name)
-            || self.enums()?.iter().any(|(n, _, _)| n == name)
-            || self.ranges()?.iter().any(|(n, _, _)| n == name)
-            || self.base_types()?.iter().any(|b| b.name == name)
-            || Self::builtin_name_taken(name))
-    }
-
     /// Raise a NOTICE for the statement in flight: sent at once when a
     /// client is listening (as PostgreSQL sends one -- a DROP's CASCADE list
     /// arrives before the statement's long tail), else at its end.
@@ -17062,12 +17052,7 @@ impl PgHandler {
         let Some(mut doc) = self.view_to_alter(view, missing_ok)? else {
             return Ok(vec![Response::Execution(Tag::new(tag))]);
         };
-        if self.relation_exists(to)? {
-            return Err(Self::user_error(
-                "42P07",
-                format!("relation \"{to}\" already exists"),
-            ));
-        }
+        self.check_relation_rename(to)?;
         doc.insert("_id", to);
         doc.insert("view", to);
         self.replace_view_doc(view, doc)?;
@@ -18105,7 +18090,7 @@ impl PgHandler {
         members: &[String],
     ) -> PgWireResult<Vec<(String, String)>> {
         match kind {
-            "table" => {
+            "table" | "foreign table" => {
                 let children: Vec<String> = self
                     .partitions_of(key)?
                     .into_iter()
@@ -20265,7 +20250,15 @@ impl PgHandler {
             .into_iter()
             .find(|(n, _)| *n == name)
             .map(|(_, d)| d);
-        if existing.is_none() && self.relation_exists(&name)? {
+        let (schema, bare) = secantus_pgplan::schemas::split_key(&name);
+        if existing.is_none() && self.relation_exists_in(&schema, &bare)? {
+            // `DefineVirtualRelation`: OR REPLACE replaces only a view.
+            if cv.replace {
+                return Err(Self::user_error(
+                    "42809",
+                    format!("\"{bare}\" is not a view"),
+                ));
+            }
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42P07".into(),
@@ -20390,11 +20383,19 @@ impl PgHandler {
         // Its oids: the relation, its array type, its row type and its
         // `_RETURN` rule, drawn in that order as `DefineView` draws them
         // (RP-137); `CREATE OR REPLACE` keeps them.
+        // A new view's row type needs its name, checked once its query is
+        // analysed; a shell's oid goes on to the row type that completes it.
+        let mut shell = None;
         let (relid, type_oid, rule_oid) = match self.view_oids(&name) {
             Some(kept) => kept,
             None => {
+                // A view recorded before oids were drawn is not new.
+                if existing.is_none() {
+                    shell = self.check_new_relation_type_name(&name)?;
+                }
                 let first = self.mint_global_oids(4)?;
-                (first, first + 2, first + 3)
+                let type_oid = shell.as_ref().map_or(first + 2, |(_, oid)| *oid);
+                (first, type_oid, first + 3)
             }
         };
         let mut doc = bson::doc! {
@@ -20422,6 +20423,7 @@ impl PgHandler {
             doc.insert("ev_qual", qual);
             doc.insert("ev_action", action);
         }
+        self.take_shell(shell)?;
         if existing.is_some() {
             self.storage
                 .delete_matching(
@@ -22680,20 +22682,11 @@ impl PgHandler {
 
     fn create_domain(&self, mut d: secantus_pgplan::domains::Domain) -> PgWireResult<()> {
         self.ensure_collection(Self::DOMAIN_COLLECTION)?;
-        let taken = self.domains()?.iter().any(|x| x.name == d.name)
-            || self.enums()?.iter().any(|(n, _, _)| *n == d.name)
-            || self.composites()?.iter().any(|(n, _, _)| *n == d.name)
-            || Self::builtin_name_taken(&d.name);
-        if taken {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".into(),
-                "42710".into(),
-                format!(
-                    "type \"{}\" already exists",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(&d.name)
-                ),
-            ))));
+        if Self::builtin_name_taken(&d.name) {
+            return Err(Self::type_exists(&d.name));
         }
+        let (schema, bare) = secantus_pgplan::schemas::split_key(&d.name);
+        let shell = self.check_new_type_name(&schema, &bare)?;
         let base_domain = self.domains()?.into_iter().find(|x| x.name == d.base);
         // `typenameType`: a base written `t[]` is `t`'s array type, which
         // a user type (a domain or an enum) has as well as a built-in.
@@ -22715,7 +22708,7 @@ impl PgHandler {
         if d.default_sql.is_none() {
             d.default_sql = base_domain.and_then(|b| b.default_sql);
         }
-        d.oid = self.mint_composite_oid()?;
+        d.oid = self.complete_shell(shell, || self.mint_composite_oid())?;
         self.insert_type_doc(
             Self::DOMAIN_COLLECTION,
             &d.name.clone(),
@@ -45426,11 +45419,10 @@ impl PgHandler {
                 if self.lookup(&def.name).is_some()
                     || self.views()?.iter().any(|(n, _)| *n == def.name)
                     || {
-                        // An index is named bare in its table's schema.
+                        // An index is named bare in its table's schema, and
+                        // a composite type is a relation too.
                         let (schema, bare) = secantus_pgplan::schemas::split_key(&def.name);
-                        self.index_owners(&bare)?
-                            .iter()
-                            .any(|t| secantus_pgplan::schemas::split_key(t).0 == schema)
+                        self.relation_exists_in(&schema, &bare)?
                     }
                 {
                     // `IF NOT EXISTS` is a NO-OP on an existing table, tag and
@@ -45447,36 +45439,10 @@ impl PgHandler {
                     ))));
                 }
                 // The table's name is also its ROW TYPE's, so it must be free
-                // as a type IN ITS SCHEMA. Measured on 16: over a composite
-                // (which is a relation too) it is 42P07; over an enum or a
-                // range it is 42710 with the hint. A built-in type is in
-                // `pg_catalog`, so `create table int4 (...)` or `tid` is a
-                // new type in `public` and succeeds (15.19).
-                if self.composite_keyed(&def.name)? {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42P07".into(),
-                        format!("relation \"{}\" already exists", def.name),
-                    ))));
-                }
-                if self.enums()?.iter().any(|(n, _, _)| *n == def.name)
-                    || self.ranges()?.iter().any(|(n, _, _)| *n == def.name)
-                {
-                    let mut info = ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(),
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&def.name)
-                        ),
-                    );
-                    info.hint = Some(
-                        "A relation has an associated type of the same name, so you must \
-                         use a name that doesn't conflict with any existing type."
-                            .into(),
-                    );
-                    return Err(PgWireError::UserError(Box::new(info)));
-                }
+                // as a type IN ITS SCHEMA (42710 with the hint). A built-in
+                // type is in `pg_catalog`, so `create table int4 (...)` or
+                // `tid` is a new type in `public` and succeeds (15.19).
+                let shell = self.check_new_relation_type_name(&def.name)?;
                 // A column may not be typed as a SHELL: 42704 `is only a
                 // shell` (measured on 16), the same refusal a cast gets.
                 for col in &def.columns {
@@ -45525,6 +45491,7 @@ impl PgHandler {
                 }
                 // The creating role owns the table.
                 def.extra.insert("owner", self.current_role_name());
+                let shell_oid = self.take_shell(shell)?;
                 self.storage
                     .create_collection(self.db(), &def.name)
                     .map_err(|e| Self::storage_err("could not create the table", e))?;
@@ -45621,7 +45588,11 @@ impl PgHandler {
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
                 let relid = self.mint_composite_oid()?;
-                let oid = self.mint_composite_oid()?;
+                // A shell's oid goes on to the row type that completes it.
+                let oid = match shell_oid {
+                    Some(oid) => oid,
+                    None => self.mint_composite_oid()?,
+                };
                 let (field_docs, widths) = Self::row_type_fields(&def);
                 let row_type = bson::doc! {
                     "_id": &def.name,
@@ -45694,9 +45665,17 @@ impl PgHandler {
                     let bare = table.rsplit('.').next().unwrap_or(&table);
                     self.statement_rule_refusal('m', bare, "_RETURN", 0)?;
                 }
-                if self.lookup(&table).is_some() {
+                // `CreateTableAsRelExists`: any relation, in its schema.
+                let (schema, bare) = secantus_pgplan::schemas::split_key(&table);
+                if self.relation_exists_in(&schema, &bare)? {
                     if if_not_exists {
-                        return Ok(vec![Response::Execution(Tag::new("CREATE TABLE AS"))]);
+                        return Ok(vec![Response::Execution(Tag::new(
+                            if matview_sql.is_some() {
+                                "CREATE MATERIALIZED VIEW"
+                            } else {
+                                "CREATE TABLE AS"
+                            },
+                        ))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -45781,6 +45760,9 @@ impl PgHandler {
                 }
                 let targets: Vec<String> = def.columns.iter().map(|c| c.name.clone()).collect();
                 let written_width = targets.len();
+                // `intorel_startup` makes the table, and so checks its name
+                // as a type's, before the query runs.
+                self.check_new_relation_type_name(&table)?;
                 // The rows are read BEFORE the table exists so a query that
                 // fails leaves nothing behind, as PostgreSQL's single
                 // transaction would.
@@ -46530,34 +46512,25 @@ impl PgHandler {
             } => {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t`) is a distinct type
-                // from a bare `t`; unqualified lands in `public`. A duplicate is
-                // 42710, checked per (schema, name): a composite collides only
-                // with another composite in the same schema, and an unqualified
-                // name additionally collides with an enum or builtin (those live
-                // in the default search_path).
+                // from a bare `t`; unqualified lands in `public`. Its name
+                // must be free as a type's (42710), then, a composite being
+                // a relation too, as a relation's (42P07).
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
-                let composite_dup = self
-                    .composites_with_schema()?
-                    .iter()
-                    .any(|(s, n, _, _)| *s == schema_name && *n == name);
                 let unqualified = schema.is_none();
-                let taken = composite_dup
-                    || (unqualified
-                        && (self.enums()?.iter().any(|(n, _, _)| *n == name)
-                            || Self::builtin_name_taken(&name)));
-                if taken {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(),
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if unqualified && Self::builtin_name_taken(&name) {
+                    return Err(Self::type_exists(&name));
+                }
+                let shell = self.check_new_type_name(&schema_name, &name)?;
+                let relname = secantus_pgplan::pgtypes::user_type_catalog_name(&name);
+                if self.relation_exists_in(&schema_name, relname)? {
+                    return Err(Self::user_error(
+                        "42P07",
+                        format!("relation \"{relname}\" already exists"),
+                    ));
                 }
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
-                let oid = self.mint_composite_oid()?;
+                let oid = self.complete_shell(shell, || self.mint_composite_oid())?;
                 // Fields as the Python server writes them: [name, tag, null].
                 let field_docs: Vec<Bson> = fields
                     .iter()
@@ -46619,33 +46592,15 @@ impl PgHandler {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t AS RANGE`) is a
                 // distinct type from a bare `t`; unqualified lands in `public`.
-                // A duplicate is 42710, checked per (schema, name): a range
-                // collides with another range in the same schema, and an
-                // unqualified name additionally collides with a composite, enum
-                // or builtin (those live in the default search_path).
+                // Its name, and its multirange's, must be free (42710).
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
-                let unqualified = schema.is_none();
-                let range_dup = self
-                    .ranges_with_schema()?
-                    .iter()
-                    .any(|(s, n, _, _)| *s == schema_name && *n == name);
-                let taken = range_dup
-                    || (unqualified
-                        && (self.composites()?.iter().any(|(n2, _, _)| *n2 == name)
-                            || self.enums()?.iter().any(|(n2, _, _)| *n2 == name)
-                            || Self::builtin_name_taken(&name)));
-                if taken {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(),
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if schema.is_none() && Self::builtin_name_taken(&name) {
+                    return Err(Self::type_exists(&name));
                 }
+                let shell = self.check_new_type_name(&schema_name, &name)?;
+                self.check_multirange_name(&schema_name, &name)?;
                 self.ensure_collection(Self::RANGE_COLLECTION)?;
-                let oid = self.mint_range_oid()?;
+                let oid = self.complete_shell(shell, || self.mint_range_oid())?;
                 // `_id` is keyed on (schema, name) so a bare `t` and a `schema.t`
                 // do not collide; `range` stays the BARE name (pg_type.typname is
                 // unqualified, as in PostgreSQL).
@@ -46674,19 +46629,19 @@ impl PgHandler {
                 // 16). It exists so `CREATE FUNCTION ... RETURNS "a-b"` can
                 // name it; a value cannot be cast to it until the full
                 // CREATE TYPE completes it.
+                // `DefineType` asks this before it looks at the name.
+                if !self.is_superuser(&self.current_role_name()) {
+                    return Err(Self::user_error(
+                        "42501",
+                        "must be superuser to create a base type".into(),
+                    ));
+                }
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
                 let id_key = Self::type_resolution(&schema_name, &name);
-                let taken = self.base_type_named(&id_key)?.is_some()
-                    || (schema.is_none() && self.type_name_taken(&name)?);
-                if taken {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(), // duplicate_object
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if (schema.is_none() && Self::builtin_name_taken(&name))
+                    || self.type_name_held(&schema_name, &name)?.is_some()
+                {
+                    return Err(Self::type_exists(&name));
                 }
                 self.ensure_collection(Self::BASE_TYPE_COLLECTION)?;
                 let oid = self.mint_base_type_oid()?;
@@ -46713,6 +46668,13 @@ impl PgHandler {
                 // (42710 + hint), both I/O functions must be named (42P17),
                 // each must exist with the exact signature (42883), and each
                 // must return the right type (42P17).
+                // `DefineType` asks this before it looks at the name.
+                if !self.is_superuser(&self.current_role_name()) {
+                    return Err(Self::user_error(
+                        "42501",
+                        "must be superuser to create a base type".into(),
+                    ));
+                }
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
                 let id_key = Self::type_resolution(&schema_name, &name);
                 let quoted = secantus_pgplan::scalar::quote_identifier(&name);
@@ -46729,15 +46691,10 @@ impl PgHandler {
                     }
                     Some(b) => b,
                     None => {
-                        if schema.is_none() && self.type_name_taken(&name)? {
-                            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                                "ERROR".into(),
-                                "42710".into(),
-                                format!(
-                                    "type \"{}\" already exists",
-                                    secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                                ),
-                            ))));
+                        if (schema.is_none() && Self::builtin_name_taken(&name))
+                            || self.type_name_held(&schema_name, &name)?.is_some()
+                        {
+                            return Err(Self::type_exists(&name));
                         }
                         // 42710 (not 42704) with a hint: measured on 16.
                         let mut info = ErrorInfo::new(
@@ -47540,34 +47497,16 @@ impl PgHandler {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t AS ENUM`) is a
                 // distinct type from a bare `t`; unqualified lands in `public`.
-                // A duplicate is 42710, distinct from a table's 42P07, checked
-                // per (schema, name): an enum collides with another enum in the
-                // same schema, and an unqualified name additionally collides with
-                // a builtin (`create type text as enum ...` is the same refusal).
+                // A duplicate is 42710, distinct from a table's 42P07; a
+                // grammar spelling collides in `public` too.
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
-                let unqualified = schema.is_none();
-                let enum_dup = self
-                    .enums_with_schema()?
-                    .iter()
-                    .any(|(s, n, _, _)| *s == schema_name && *n == name);
-                let exists = enum_dup
-                    || (unqualified
-                        && (Self::builtin_name_taken(&name)
-                            || self.composites()?.iter().any(|(n, _, _)| *n == name)
-                            || self.ranges()?.iter().any(|(n, _, _)| *n == name)));
-                if exists {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(), // duplicate_object
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if schema.is_none() && Self::builtin_name_taken(&name) {
+                    return Err(Self::type_exists(&name));
                 }
+                let shell = self.check_new_type_name(&schema_name, &name)?;
                 self.ensure_collection(Self::ENUM_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
-                let oid = self.mint_enum_oid()?;
+                let oid = self.complete_shell(shell, || self.mint_enum_oid())?;
                 let id_key = Self::type_resolution(&schema_name, &name);
                 let doc = bson::doc! {
                     "_id": &id_key,
@@ -47962,13 +47901,7 @@ impl PgHandler {
                         format!("relation \"{table}\" does not exist"),
                     ))));
                 };
-                if self.lookup(&to).is_some() {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42P07".into(), // duplicate_table
-                        format!("relation \"{to}\" already exists"),
-                    ))));
-                }
+                self.check_relation_rename(&to)?;
                 self.storage
                     .rename_collection(self.db(), &table, self.db(), &to, false)
                     .map_err(|e| Self::storage_err("could not rename the table", e))?;
@@ -48123,13 +48056,19 @@ impl PgHandler {
                         format!("relation \"{name}\" already exists"),
                     ))));
                 }
-                if self.lookup(&name).is_some() {
+                let (schema, bare) = secantus_pgplan::schemas::split_key(&name);
+                if self.relation_exists_in(&schema, &bare)? {
+                    if if_not_exists {
+                        return Ok(vec![Response::Execution(Tag::new("CREATE SEQUENCE"))]);
+                    }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
                         "42P07".into(),
                         format!("relation \"{name}\" already exists"),
                     ))));
                 }
+                // A sequence makes no type, but its name is checked as one.
+                self.check_new_relation_type_name(&name)?;
                 let _ = temp;
                 let mut doc = Self::new_sequence_doc(&name, &options)?;
                 doc.insert("oid", self.mint_global_oids(1)?);
@@ -51242,21 +51181,10 @@ impl PgHandler {
                 // user already made: PostgreSQL's script fails on the first
                 // `CREATE TYPE` with the ordinary 42710.
                 for ty in types {
-                    let taken = if schema == "public" {
-                        self.type_name_taken(ty)?
-                    } else {
-                        self.base_type_named(&Self::type_resolution(&schema, ty))?
-                            .is_some()
-                    };
-                    if taken {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "42710".into(), // duplicate_object
-                            format!(
-                                "type \"{}\" already exists",
-                                secantus_pgplan::pgtypes::user_type_catalog_name(ty)
-                            ),
-                        ))));
+                    if (schema == "public" && Self::builtin_name_taken(ty))
+                        || self.type_name_held(&schema, ty)?.is_some()
+                    {
+                        return Err(Self::type_exists(ty));
                     }
                 }
                 self.ensure_collection(Self::EXTENSION_COLLECTION)?;

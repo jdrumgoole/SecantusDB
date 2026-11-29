@@ -481,6 +481,17 @@ impl PgHandler {
                 server,
                 options,
             } => {
+                // The relation is made before its server is looked up, so a
+                // name already taken is answered first: refused, or IF NOT
+                // EXISTS's no-op, which leaves what has the name as it is (an
+                // ordinary table was made foreign, its rows unreadable, and
+                // went with its wrapper's DROP CASCADE).
+                let (schema, bare) = secantus_pgplan::schemas::split_key(&table);
+                if self.relation_exists_in(&schema, &bare)? {
+                    self.execute(*create, 0)?;
+                    return done();
+                }
+                self.check_new_relation_type_name(&table)?;
                 let Some(s) = self.fdw_doc("server", &server) else {
                     return Err(Self::server_missing(&server));
                 };
@@ -674,10 +685,11 @@ impl PgHandler {
                 .iter()
                 .filter(|t| secantus_pgplan::fdw::is_foreign(t))
                 .map(|t| {
+                    let (schema, name) = secantus_pgplan::schemas::split_key(&t.name);
                     let mut r = Document::new();
                     r.insert(f("foreign_table_catalog"), db.as_str());
-                    r.insert(f("foreign_table_schema"), "public");
-                    r.insert(f("foreign_table_name"), t.name.as_str());
+                    r.insert(f("foreign_table_schema"), schema);
+                    r.insert(f("foreign_table_name"), name);
                     r.insert(f("foreign_server_catalog"), db.as_str());
                     r.insert(
                         f("foreign_server_name"),

@@ -137,7 +137,12 @@ impl PgHandler {
         }
         for t in self.all_table_defs()? {
             if t.name.starts_with(&prefix) && !matviews.contains(&t.name) {
-                out.push(("table", t.name));
+                let kind = if secantus_pgplan::fdw::is_foreign(&t) {
+                    "foreign table"
+                } else {
+                    "table"
+                };
+                out.push((kind, t.name));
             }
         }
         for d in self.all_sequence_docs()? {
@@ -163,6 +168,7 @@ impl PgHandler {
                 "materialized view" => {
                     format!("DROP MATERIALIZED VIEW IF EXISTS {quoted} CASCADE")
                 }
+                "foreign table" => format!("DROP FOREIGN TABLE IF EXISTS {quoted} CASCADE"),
                 "table" => format!("DROP TABLE IF EXISTS {quoted} CASCADE"),
                 _ => format!("DROP SEQUENCE IF EXISTS {quoted}"),
             };

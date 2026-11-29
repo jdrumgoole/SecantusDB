@@ -1284,6 +1284,13 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 }
             }
         }
+        // A foreign table is made in a schema as any table is.
+        N::CreateForeignTableStmt(c) => {
+            if let Some(r) = c.base_stmt.as_mut().and_then(|b| b.relation.as_mut()) {
+                qualify_target(r)?;
+                target = Some(r as *const _);
+            }
+        }
         N::CreateTableAsStmt(c) => {
             if let Some(r) = c.into.as_mut().and_then(|i| i.rel.as_mut()) {
                 qualify_target(r)?;
@@ -1667,6 +1674,7 @@ fn node_mentions_schema(node: &N) -> bool {
         | N::RenameStmt(_)
         | N::AlterSeqStmt(_)
         | N::CreateStmt(_)
+        | N::CreateForeignTableStmt(_)
         | N::CreateSeqStmt(_)
         | N::ViewStmt(_)
         | N::CreateTableAsStmt(_)

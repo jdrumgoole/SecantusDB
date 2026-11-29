@@ -3323,15 +3323,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster after `create schema s85x`.
 The gap tests are in `tests/backlog/test_rp_found_rp1085.py`.
 
-- [ ] **A schema's types do not share one name space across kinds.**
-      `create domain s85x.dup as int` then `create type s85x.dup as enum
-      ('x')` (or `as (a int)`), and an enum `s85x.dup2` then `create domain
-      s85x.dup2`, are each made here; on PostgreSQL 15.20 each is 42710
-      `type "dup" already exists` (`pg_type`'s unique index on `(typname,
-      typnamespace)`). The cross-kind check runs only for an unqualified
-      name in `public` (`CreateEnum` / `CreateComposite` in `lib.rs`).
-      Verify: tests/backlog/test_rp_found_rp1085.py::test_type_name_unique_across_kinds_in_schema
-      Backlog-ID: RP-1220
 - [ ] **A `pg_catalog` written first on the path is not where an
       unqualified CREATE lands.** After `set search_path = pg_catalog`,
       `create type zz85x as enum ('a')` is made in `pg_catalog` on
@@ -4693,3 +4684,50 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       which is right only for one-operator comparisons.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where fixing its column takes the constant], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list orders the list last]
       Backlog-ID: RP-1347
+
+## Found while working RP-1220 (2026-11-29)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1220.py`.
+
+- [ ] **`ALTER TABLE ... SET SCHEMA` is refused.** `alter table s.t set
+      schema public` (and a view's, a sequence's) is 0A000
+      `AlterObjectSchemaStmt is not supported yet`. PostgreSQL 15.20 moves
+      the relation with its row type, indexes and owned sequences
+      (`AlterTableNamespace`), refusing a name a relation holds (42P07
+      `relation "t" already exists in schema "public"`), then one a type
+      holds (42710 `type "t" already exists in schema "public"`). A type's
+      and a domain's SET SCHEMA work (`move_type`, `renames.rs`).
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_alter_table_set_schema
+      Backlog-ID: RP-1376
+- [ ] **A range's multirange has no name of its own.** It is worked out
+      from the range's name (`multirange_name_for`), so `create type r as
+      range (subtype = int4, multirange_type_name = mr)` ignores the
+      option and makes `r_multirange`, where PostgreSQL 15.20 makes `mr`;
+      and after `alter type r rename to r2` the multirange is
+      `r2_multirange`, where PostgreSQL keeps `r_multirange`. The name
+      belongs in the range's catalog row, read at each call of
+      `multirange_name_for`.
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_multirange_keeps_its_name
+      Backlog-ID: RP-1377
+- [ ] **A SQL function takes a shell type as a parameter.** `create type
+      s.c` then `create function s.f(s.c) returns int language sql as
+      'select 1'` makes the function; on PostgreSQL 15.20 it is 42P13
+      `SQL function cannot accept shell type s.c`
+      (`interpret_function_parameter_list`).
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_sql_function_refuses_a_shell_parameter
+      Backlog-ID: RP-1378
+- [ ] **A foreign table cannot be renamed or commented on.** `alter
+      foreign table f rename to g` is 0A000 `this RENAME is not supported
+      yet` and `comment on foreign table f is 'x'` is 0A000; `alter
+      foreign table f rename column a to b` works but answers `ALTER
+      TABLE`. PostgreSQL 15.20 runs each, the renames as `ALTER FOREIGN
+      TABLE`.
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_foreign_table_rename_and_comment
+      Backlog-ID: RP-1379
+- [ ] **A table column of a shell type names it without its schema.**
+      `create table s.t (x s.sh)` over a shell `s.sh` is 42704 `type "sh"
+      is only a shell`; PostgreSQL 15.20 names the type as the statement
+      wrote it, `type "s.sh" is only a shell` (`TypeNameToString`).
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_shell_column_type_named_as_written
+      Backlog-ID: RP-1380
