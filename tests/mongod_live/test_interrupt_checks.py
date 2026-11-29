@@ -47,7 +47,9 @@ a classic `$group` or `$count` after such stages, which pulls them as a
 limited `$sort` does, the stages after it passing on its groups as the
 stages before it pass on documents, a `$sort` among them pulling them all,
 a `$skip` pulling those it drops and a `$limit` answering the end without
-asking once it has passed its count.
+asking once it has passed its count; two `$skip`s side by side run as one
+of their sum and two `$limit`s as the smaller, as mongod's optimizer folds
+them, while a `$skip` and a `$limit` stay as written.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -715,6 +717,46 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
                 {"$skip": 250},
             ]
         ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip and a $limit": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 7}, {"$limit": 50}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip and a $limit, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 7}, {"$limit": 150}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit and a $skip": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 50}, {"$skip": 7}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit and a $skip, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 150}, {"$skip": 7}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then two $limits": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 50}, {"$limit": 20}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then two $skips": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 7}, {"$skip": 5}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then two $skips, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 7}, {"$skip": 5}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $skip, $limit, $skip": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 3}, {"$limit": 100}, {"$skip": 4}]),
         _PIPELINE,
     ),
 }

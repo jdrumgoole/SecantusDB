@@ -771,9 +771,8 @@ These are explicit non-goals. Don't add them without a reason.
         counted, since 2026-11-27 with a `$limit` after the `$sort`, and
         since 2026-11-28 a classic `$group` or `$count` after such
         stages, followed by nothing, by such stages or by a `$sort`, and
-        since 2026-11-29 by a `$skip` or `$limit` too, but not two side
-        by side nor a `$limit` a `$sort` takes in, which mongod's
-        optimizer folds): a
+        since 2026-11-29 by `$skip`s and `$limit`s too, side by side
+        included, but not a `$limit` a `$sort` before it takes in): a
         `$group` or `$count` with other stages after it, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
@@ -882,18 +881,24 @@ These are explicit non-goals. Don't add them without a reason.
   diagnostic data capture` (20625, since 2026-11-29) and, last, `mongod
   startup complete` (8423403). mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
-  lines (10158003, 10158006, 10158007), the cluster server parameters line
-  `Initializing cluster server parameters from disk` (6608200, just before
-  20536), FCV and FTDC lines (measured 2026-10-24,
+  lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
+  the startup warning 22120 (no access control), FCV's `current
+  featureCompatibilityVersion value` (5853300) and `Clearing temp
+  directory` (5071100, which empties `<dbpath>/_tmp` -- keeping the spill
+  engine's `spilldb` -- so the line needs that mechanism in the storage
+  crate, not a log call), and FTDC lines (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-16). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
   after the open (a checkpoint's or compaction's progress, the shutdown's
   recovery lines) is held (up to 4096) but never logged, where mongod logs
   each. The vendored WiredTiger 7.0 writes four on a new store where
-  mongod's newer engine writes fourteen. Found with RM-302.
+  mongod's newer engine writes fourteen. The cluster server parameters
+  line (6608200) is a standalone's: mongod 8.2.11 with `--replSet`, as
+  this server reports itself, does not write it (measured 2026-11-29).
+  Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_initializes_cluster_parameters_before_flow_control
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_clears_the_temp_directory_before_dropping_spill_idents
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
