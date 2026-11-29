@@ -197,11 +197,12 @@ def test_min_and_max_are_tightened_by_the_filter(rust_mongo: Any) -> None:
 # The plan cache of a clustered collection (mongod 8.2.11, 2026-11-26): a
 # `find` that mongod tries two plans for -- `{_id: {$gt: 1}, x: 1}` beside
 # `x_1`, which wins -- leaves an entry in `$planCacheStats` that is active
-# after the second run. A read of a clustered collection goes through no
-# trial here (`Storage::can_stream` is false for it), so it caches nothing.
+# after the second run. A read of a clustered collection went through no
+# trial here (`Storage::can_stream` was false for it), so it cached nothing
+# until RM-819 streamed it.
 
 
-@pytest.mark.backlog("RM-819")
+@pytest.mark.backlog_fixed("RM-819")
 def test_a_contested_read_of_a_clustered_collection_is_cached(rust_mongo: Any) -> None:
     db = _collection(rust_mongo, range(1, 11))
     db.c.create_index("x")
@@ -211,6 +212,26 @@ def test_a_contested_read_of_a_clustered_collection_is_cached(rust_mongo: Any) -
     assert [(e["createdFromQuery"]["query"], e["isActive"]) for e in entries] == [
         ({"_id": {"$gt": 1}, "x": 3}, True)
     ]
+
+
+# The streamed CLUSTERED_IXSCAN seeks the near end and stops at the first
+# document past the far one (mongod 8.2.11: `docsExamined` is the documents
+# inside, plus that one), across the stream's batches and in both directions.
+@pytest.mark.backlog_fixed("RM-819")
+@pytest.mark.parametrize("direction", [1, -1])
+def test_a_streamed_clustered_range_reads_the_documents_inside(
+    rust_mongo: Any, direction: int
+) -> None:
+    db = _collection(rust_mongo, range(1, 1001))
+    flt = {"_id": {"$gte": 100, "$lt": 700}}
+    got = [d["_id"] for d in db.c.find(flt).sort("_id", direction).batch_size(50)]
+    assert got == list(range(100, 700))[::direction]
+    e = db.command(
+        "explain",
+        {"find": "c", "filter": flt, "sort": {"_id": direction}},
+        verbosity="executionStats",
+    )
+    assert e["executionStats"]["totalDocsExamined"] == 601
 
 
 # A `$group` the SBE runs over an `_id` range (mongod 8.2.11, 2026-11-26)

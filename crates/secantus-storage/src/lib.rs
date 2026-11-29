@@ -21000,14 +21000,27 @@ impl Storage {
     /// Whether a read of `db.coll` can stream: an ordinary collection's
     /// documents in RecordId order and its indexes' entries, the rows
     /// `records_after` / `index_entries_from` read. Not the oplog, a table a
-    /// read overlay covers, a time-series or a clustered collection -- the
-    /// ones [`Self::matching_rows`] does not offer either.
+    /// read overlay covers or a time-series collection. A clustered
+    /// collection streams by its `_id` KeyString RecordIds (RM-819).
     pub fn can_stream(&self, db: &str, coll: &str) -> Result<bool> {
         if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
             return Ok(false);
         }
         let session = self.op_session()?;
-        Ok(!self.is_timeseries(&session, db, coll)? && !is_clustered(&session, db, coll)?)
+        Ok(!self.is_timeseries(&session, db, coll)?)
+    }
+
+    /// The RecordId a clustered `db.coll` keys the document with this `_id`
+    /// by, whether or not there is one: where a scan between two `_id`s
+    /// starts and stops. `None` when the collection is not clustered.
+    pub fn cluster_key(&self, db: &str, coll: &str, id: &Bson) -> Result<Option<RecordId>> {
+        let session = self.op_session()?;
+        if !is_clustered(&session, db, coll)? {
+            return Ok(None);
+        }
+        self.id_index(&session, db, coll, None)?
+            .cluster_key(id)
+            .map(Some)
     }
 
     /// Up to `max` documents of `db.coll` after RecordId `after` (from the

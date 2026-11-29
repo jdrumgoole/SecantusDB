@@ -2965,22 +2965,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_count_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_distinct_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_an_update_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_delete_over_an_id_range_reads_the_clustered_scan
       Backlog-ID: RM-816
 
-- [ ] **A read of a clustered collection goes through no plan trial and
-      leaves nothing in the plan cache.** mongod 8.2.11 (2026-11-26) caches
-      the winner of `{_id: {$gt: 1}, x: 3}` beside an `x_1` index
-      (`$planCacheStats`: one active entry after the second run, its
-      `cachedPlan` the `FETCH` over `x_1`, or a `CLUSTERED_IXSCAN` with its
-      `minRecord` / `maxRecord` where that scan wins). `Storage::can_stream`
-      is false for a clustered collection, so `order::planned` never reaches
-      the trial, the plan cache or the buffered first batch, and the
-      stream executor (`stream::stage_of`) has no ranged scan to run
-      either (it declines a `CLUSTERED_IXSCAN`, which `explain` runs over the
-      documents it holds). Streaming a clustered table by `_id` (the
-      RecordId is the key) is the storage half; the ranged
-      `stream::CollScan` the other.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_contested_read_of_a_clustered_collection_is_cached
-      Backlog-ID: RM-819
-
 - [ ] **`{_id: {$gt: NaN}}` on a clustered collection is a plain
       `COLLSCAN`, where mongod bounds it (2026-11-26).** mongod 8.2.11
       explains it as `CLUSTERED_IXSCAN` with `minRecord` NaN and
@@ -3034,22 +3018,40 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_824_winner_works.py::test_the_winners_works_count_the_final_eof_run
       Backlog-ID: RM-824
 
-- [ ] **A time-series collection's own namespace still has a table and a
-      registry entry, and its buckets collection's catalog options are
-      short.** mongod keeps `app.ts` as a view (one `system.views` document)
-      over `app.system.buckets.ts`, with no table of its own; the buckets
-      entry in `_mdb_catalog` has `options.validator` (the `$jsonSchema` of
-      the bucket shape), `options.timeseries` (the time-series options with
-      `bucketMaxSpanSeconds`), `clusteredIndex: true` and
-      `md.timeseriesBucketsMayHaveMixedSchemaData: false`, and its `create`
-      oplog entry logs the same (`create: system.buckets.ts` with those, then
-      `createIndexes` for `m_1_t_1`, then the `system.views` `create` and
-      insert). This server creates `app.ts` with a table, and the buckets
-      with `{clusteredIndex: true}` alone. Compare with
-      `tools/probes/mongod_store_layout.py --secantusd <binary>`; it belongs
-      with phase 7's views.
-      Verify: none -- a layout and catalog comparison with the phase 0 fixture (`tests/fixtures/storage_model/mongod-8.2.11-layout.json`), made by the phase 0c comparison tool; no client call shows it
+- [ ] **A time-series collection's DDL is logged in this server's own
+      shape, not mongod's.** Creating `app.ts` logs a `create` of `ts`
+      (its `timeseries` options and an `idIndex`), a `create` of
+      `system.buckets.ts` with `clusteredIndex` alone, and a
+      `createIndexes` of `ts` beside the buckets' one. mongod 8.2.11 logs
+      the buckets' `create` with the options it keeps for them
+      (`clusteredIndex`, `timeseries`, the bucket `validator`), the
+      buckets' `createIndexes`, then `system.views`' own `create` and the
+      view document's insert, and nothing naming `ts`. The catalog half of
+      this item is done (phase 7: `app.ts` has no table, the buckets'
+      `_mdb_catalog` options and `system.views` match, and mongod opens
+      the store and lists both as it would its own; measured 2026-11-29).
+      The fix moves where the time-series definition lives in the log:
+      replay (`replay.rs`, crash recovery and a killed store) must rebuild
+      the definition from the buckets' `create` and the view insert, the
+      drop and `collMod` paths need the same measurement, and the change
+      events read from these entries (RM-891).
+      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_create_is_logged_as_mongods
       Backlog-ID: RM-740
+
+- [ ] **A change stream shows a time-series collection's buckets, and
+      describes its `create` by the wrong options.** With
+      `showExpandedEvents`, creating `ts`, inserting a measurement and
+      dropping it shows on mongod 8.2.11 one `create` of `ts` described by
+      its view document (`viewOn: "system.buckets.ts"`, the
+      `$_internalUnpackBucket` pipeline; `nsType: "timeseries"`) and one
+      `drop` of `ts`. This server shows the `create` of `ts` with its
+      `timeseries` options and an `idIndex`, then a `create`, a
+      `createIndexes`, the bucket insert and a `drop` of
+      `system.buckets.ts`, and a `createIndexes` of `ts`. The events come
+      from the oplog entries RM-740 reshapes, so it is fixed with or after
+      it.
+      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
+      Backlog-ID: RM-891
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 

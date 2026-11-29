@@ -1571,6 +1571,19 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// The RecordId a clustered collection keys the document with this
+    /// `_id` by (its KeyString, as mongod's `keyForObj`): where a
+    /// `CLUSTERED_IXSCAN` between two `_id`s starts and stops. `None` when
+    /// the collection is not clustered, or the store cannot say.
+    fn cluster_key(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _id: &Bson,
+    ) -> Result<Option<RecordId>, StorageError> {
+        Ok(None)
+    }
+
     /// Up to `max` documents after RecordId `after` (from the start when
     /// `None`), in RecordId order, with their RecordIds, on this call's
     /// snapshot: a collection scan a streaming cursor resumes batch by batch.

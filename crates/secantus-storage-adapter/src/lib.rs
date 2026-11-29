@@ -1732,6 +1732,15 @@ impl CmdStorage for StorageAdapter {
         self.inner.can_stream(db, coll).map_err(map_err)
     }
 
+    fn cluster_key(
+        &self,
+        db: &str,
+        coll: &str,
+        id: &Bson,
+    ) -> Result<Option<RecordId>, StorageError> {
+        self.inner.cluster_key(db, coll, id).map_err(map_err)
+    }
+
     fn records_after(
         &self,
         db: &str,
