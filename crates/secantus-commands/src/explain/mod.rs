@@ -2225,7 +2225,7 @@ pub(crate) fn run_through(pipeline: &[Document], i: usize) -> Vec<Document> {
 /// A blocking stage's memory and spill counters in an explain, as mongod
 /// 8.2.11 lists them: a `$sort`'s, a `$group`'s, and a
 /// `$_internalSetWindowFields`'s (RM-328).
-fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlimit::SpillReport) {
+pub(super) fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlimit::SpillReport) {
     match stage.keys().next().map(String::as_str) {
         Some("$sort") => {
             stage.insert(
@@ -2295,7 +2295,7 @@ fn count_through(
 }
 
 /// [`count_through`], and what the run spilled (RM-315).
-fn count_and_spills(
+pub(super) fn count_and_spills(
     ctx: &mut CommandContext,
     target: &Bson,
     pipeline: &[Document],

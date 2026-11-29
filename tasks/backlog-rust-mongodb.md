@@ -1895,16 +1895,17 @@ What is left, all on the RUST MongoDB server:
       **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_count_on_a_view_fetching_from_index_intervals
       Backlog-ID: RM-831
-- [ ] **A fusion input pipeline's `$unionWith` counts none of the stages
-      after its `$cursor`.** At `executionStats`, mongod 8.2.11 gives each
-      stage a `$rankFusion` input pipeline runs in its `$unionWith` an
-      `nReturned` and `executionTimeMillisEstimate` (4 each under a `$limit: 4`
-      in pipeline `b`), the `$_internalSetWindowFields` its memory and spill
-      figures, and the top-level `$_internalSetWindowFields` / `$group`
-      their `maxFunctionMemoryUsageBytes` / `maxAccumulatorMemoryUsageBytes`;
-      this server lists those stages with no counts. The `$cursor` itself
-      matches since RM-696. Found 2026-11-26 working RM-696.
-      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusion_input_unions_stages_count_as_mongod_does
+- [ ] **A fusion's window and group stages report no memory figures.**
+      At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
+      a `$rankFusion` runs (top level and in its input's `$unionWith`) its
+      `maxFunctionMemoryUsageBytes` per rank field (`a_rank: 344`) and
+      `maxTotalMemoryUsageBytes`, the top-level `$group` its
+      `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`) and
+      `totalOutputDataSizeBytes`, and the `$sort` its
+      `totalDataSizeSortedBytesEstimate`; this server reports them empty or
+      zero (the memory tracker records nothing for these desugared stages).
+      The counts match since 2026-11-29. Found 2026-11-26 working RM-696.
+      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
       Backlog-ID: RM-830
 
 ### 7.074 Change streams, command by command -- 2026-10-11
