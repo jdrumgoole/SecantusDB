@@ -2301,7 +2301,7 @@ impl PgHandler {
             }
             return Some((HashKey::field(outer_key), HashKey::field(inner_key), read));
         }
-        let (a, b, more, _, _, _) = self.joined_sides(sel)?;
+        let (a, b, more, ..) = self.joined_sides_of(sel, true)?;
         if !more.is_empty() || !a.exprs.is_empty() || !b.exprs.is_empty() {
             return None;
         }
@@ -2367,7 +2367,7 @@ impl PgHandler {
             };
             return Some([side(outer_alias)?, side(inner_alias)?]);
         }
-        let (a, b, more, _, _, _) = self.joined_sides(sel)?;
+        let (a, b, more, ..) = self.joined_sides_of(sel, true)?;
         if !more.is_empty() || !a.exprs.is_empty() || !b.exprs.is_empty() {
             return None;
         }
@@ -2501,7 +2501,8 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         over: Option<&JoinedRel>,
     ) -> Option<JoinEstimate> {
-        let (a, b, more, filter, left_join, target_width) = self.joined_sides(sel)?;
+        let (a, b, more, filter, left_join, target_width, full_join) =
+            self.joined_sides_of(sel, over.is_none())?;
         // A WHERE conjunct pushed into a side's scan (RP-365) is priced as
         // that scan's filter, through an index where that is the cheaper
         // path (RP-369, in `hash_side`). Not where it names the join key: a
@@ -2552,6 +2553,14 @@ impl PgHandler {
             .iter()
             .map(|(l, r)| Some((priced(l)?, priced(r)?)))
             .collect::<Option<_>>()?;
+        if full_join {
+            if !more.is_empty() || filter.count != 0 {
+                return None;
+            }
+            let mut est = hash_full_join_of(priced(&a)?, priced(&b)?)?;
+            est.2 .3 += target_width;
+            return Some(est);
+        }
         if left_join && Self::left_anti_key(sel).is_some() {
             if !more.is_empty() || filter.count != 0 {
                 return None;
@@ -2574,9 +2583,9 @@ impl PgHandler {
     /// left table is preserved. `None` for any other shape
     /// ([`Self::hash_join_estimate`] lists them).
     #[allow(clippy::type_complexity)]
-    fn joined_sides<'q>(
+    fn joined_sides(
         &self,
-        sel: &'q secantus_pgplan::Select,
+        sel: &secantus_pgplan::Select,
     ) -> Option<(
         JoinedSide,
         JoinedSide,
@@ -2584,6 +2593,29 @@ impl PgHandler {
         JoinFilterCost,
         bool,
         i64,
+    )> {
+        let (a, b, more, filter, left_join, width, _) = self.joined_sides_of(sel, false)?;
+        Some((a, b, more, filter, left_join, width))
+    }
+
+    /// [`Self::joined_sides`], with `full` also a FULL join of the two
+    /// tables on one equality over an expression and nothing else -- no
+    /// WHERE, no join filter (RP-1297) -- whose sides are its left and
+    /// right tables, neither preserved over the other; the last value says
+    /// it is one.
+    #[allow(clippy::type_complexity)]
+    fn joined_sides_of<'q>(
+        &self,
+        sel: &'q secantus_pgplan::Select,
+        full: bool,
+    ) -> Option<(
+        JoinedSide,
+        JoinedSide,
+        Vec<(JoinedSide, JoinedSide)>,
+        JoinFilterCost,
+        bool,
+        i64,
+        bool,
     )> {
         use secantus_pgplan::joins::{JoinKind, JoinNode, JoinRows};
         use secantus_pgplan::Statement;
@@ -2606,7 +2638,7 @@ impl PgHandler {
             return None;
         }
         let JoinNode::Join {
-            kind: kind @ (JoinKind::Inner | JoinKind::Left),
+            kind: kind @ (JoinKind::Inner | JoinKind::Left | JoinKind::Full),
             left,
             right,
             on,
@@ -2622,6 +2654,21 @@ impl PgHandler {
             return None;
         };
         let left_join = *kind == JoinKind::Left;
+        // A FULL join's WHERE is applied above it, where it can reduce the
+        // join (`reduce_outer_joins`), and a join filter beside its clause
+        // leaves it a hash full join only (`select_mergejoin_clauses`):
+        // priced with neither, on one expression equality (RP-1297).
+        let full_join = *kind == JoinKind::Full;
+        if full_join
+            && (!full
+                || *on_other
+                || !sel.filter.is_empty()
+                || sel.residual.is_some()
+                || !equi.is_empty()
+                || expr_keys.len() != 1)
+        {
+            return None;
+        }
         // A constant in the select list is a column of the join's target
         // list, of its type's width (`set_pathtarget_cost_width`) and no
         // cost to evaluate (RP-435); any other computed entry stays
@@ -3230,7 +3277,7 @@ impl PgHandler {
             selectivity,
             pushed_selectivity,
         };
-        Some((a, b, more, filter, left_join, target_width))
+        Some((a, b, more, filter, left_join, target_width, full_join))
     }
 
     /// A plain Aggregate over a join's rows, as the select of those rows
@@ -10328,6 +10375,142 @@ fn hash_semi_join_of(
 /// join probing the index is not drawn. A preserved side read through an
 /// index for its own WHERE, and a keyed side read through any index, are
 /// not priced.
+/// A FULL join of two priced sides on their one join clause (RP-1297):
+/// `add_paths_to_joinrel` for `JOIN_FULL`, each side outer in turn --
+/// the merge join of both inputs sorted (`sort_inner_and_outer`), merge
+/// joins over an outer read in the key's order through its B-tree with the
+/// inner sorted or presorted (`match_unsorted_outer`, whose nested loops a
+/// FULL join cannot use), then the hash join -- and the cheapest of the
+/// paths `add_path` keeps (`set_cheapest`). A FULL merge reads both inputs
+/// whole (`initial_cost_mergejoin` takes no `mergejoinscansel` for it), and
+/// the join keeps at least every row of either side
+/// (`calc_joinrel_size_estimate`). An expression key has no MCV list, so
+/// `eqjoinsel` is its formula without lists, as `JoinRel` prices it.
+fn hash_full_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
+    use secantus_pgplan::joincost::{
+        self, base_pathlist, InPath, JoinMethod, JoinRel, JoinSide, KeyStats, RelPaths,
+    };
+    if !hash_key_types_match(&a, &b) || (a.key_ops == 0.0 && b.key_ops == 0.0) {
+        return None;
+    }
+    // The join clause's class (`Search`'s numbering, as
+    // `unique_key_other_paths` keys it).
+    const CLASS: usize = 2;
+    let side = |s: &HashSide| JoinSide {
+        rows: s.scan.2,
+        tuples: s.tuples,
+        scan: (s.scan.0, s.scan.1),
+        startup_scan: (s.scan.0, s.scan.1),
+        ordered: None,
+        scan_ordered: false,
+        // `innerrel_is_unique` holds for a FULL join too.
+        unique: s.one_row || s.unique,
+        ndistinct: s.stats.0,
+        default_ndistinct: s.default_nd,
+        key_ops: s.key_ops,
+        rel_rows: s.rel_rows,
+        width: Some(s.scan.3),
+        extra: joincost::ExtraKeys::default(),
+        null_frac: s.stats.1,
+        mcv_freq: s.stats.2.first().map_or(0.0, |m| f64::from(m.1)),
+    };
+    // Each side's pathlist: its cheapest scan, and for a key a B-tree
+    // leads with, that index read whole in the key's order. A FULL join
+    // takes no path parameterized by the other side.
+    let paths = |s: &HashSide| -> Option<Vec<InPath>> {
+        let mut out = vec![InPath::scan(s.scan.0, s.scan.1, s.scan.2, None)];
+        if s.key_indexed {
+            let k = s.key_index.as_ref()?;
+            if s.index.is_some() && s.index == s.key_index_name {
+                out[0] = InPath::scan(s.scan.0, s.scan.1, s.scan.2, Some(CLASS));
+            } else {
+                let (st, tt) = costsize::ordered_index_scan_with(
+                    &k.rel,
+                    &k.index,
+                    &k.quals,
+                    costsize::ColSel::Ndistinct(k.ndistinct),
+                );
+                out.push(InPath::scan(st, tt, s.scan.2, Some(CLASS)));
+            }
+        }
+        Some(out)
+    };
+    let (side_a, side_b) = (side(&a), side(&b));
+    let (pa, pb) = (paths(&a)?, paths(&b)?);
+    let (ka, ta, sa) = base_pathlist(&pa, false)?;
+    let (kb, tb, sb) = base_pathlist(&pb, false)?;
+    let pa: Vec<InPath> = ka.iter().map(|&i| pa[i]).collect();
+    let pb: Vec<InPath> = kb.iter().map(|&i| pb[i]).collect();
+    let rel_paths =
+        |side: JoinSide, paths, (cheapest_total, cheapest_startup), s: &HashSide, bit| RelPaths {
+            side,
+            paths,
+            cheapest_total,
+            cheapest_startup,
+            set: bit,
+            width: s.scan.3,
+            unique: side.unique,
+            key_table: bit,
+        };
+    let ra = rel_paths(side_a, &pa, (ta, sa), &a, 1);
+    let rb = rel_paths(side_b, &pb, (tb, sb), &b, 2);
+    fn key(s: &HashSide) -> KeyStats<'_> {
+        KeyStats {
+            ndistinct: s.stats.0,
+            default_ndistinct: s.default_nd,
+            null_frac: s.stats.1,
+            mcv: &s.stats.2,
+        }
+    }
+    let selectivity = joincost::eqjoinsel_inner(&key(&a), &key(&b));
+    let rows = costsize::clamp_row_est(
+        (side_a.rows * side_b.rows * selectivity)
+            .max(side_a.rows)
+            .max(side_b.rows),
+    );
+    let mut rel = JoinRel::new(false);
+    rel.add_full_paths_general(0, Some(CLASS), Some(CLASS), &ra, &rb, rows);
+    let (cheapest, _) = rel.set_cheapest()?;
+    let best = rel.pathlist().get(cheapest).copied()?;
+    let width = a.above + b.above;
+    let join = (best.startup, best.total, rows, width);
+    let (pick, b_first, by_index) = match best.method {
+        JoinMethod::HashFullA => (JoinPick::Hash { swap: false }, false, (false, false)),
+        JoinMethod::HashFullB => (JoinPick::Hash { swap: true }, true, (false, false)),
+        JoinMethod::MergeFullA {
+            a_by_index,
+            b_by_index,
+        }
+        | JoinMethod::MergeFullB {
+            a_by_index,
+            b_by_index,
+        } => {
+            let b_outer = matches!(best.method, JoinMethod::MergeFullB { .. });
+            let plan = rel.merge_plan(&best, &ra, &rb, false)?;
+            (
+                JoinPick::Merge { b_outer, plan },
+                b_outer,
+                (a_by_index, b_by_index),
+            )
+        }
+        _ => return None,
+    };
+    // A side read in the key's order through its index names it.
+    let index = |s: &HashSide, presorted: bool| {
+        if presorted {
+            s.key_index_name.clone()
+        } else {
+            s.index.clone()
+        }
+    };
+    let (ia, ib) = (index(&a, by_index.0), index(&b, by_index.1));
+    Some(if b_first {
+        (b.scan, a.scan, join, pick, [ib, ia])
+    } else {
+        (a.scan, b.scan, join, pick, [ia, ib])
+    })
+}
+
 fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
     if !hash_key_types_match(&a, &b) || a.index.is_some() {

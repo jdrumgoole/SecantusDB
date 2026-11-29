@@ -8541,10 +8541,15 @@ pub fn explain_verbose_join(
         return None;
     }
     let jt = pg_query::protobuf::JoinType::try_from(j.jointype).ok()?;
-    if !matches!(
-        jt,
-        pg_query::protobuf::JoinType::JoinInner | pg_query::protobuf::JoinType::JoinLeft
-    ) {
+    // A FULL join with no WHERE (RP-1297): its ON restricts neither side,
+    // and a WHERE could reduce it (`reduce_outer_joins`).
+    let full = jt == pg_query::protobuf::JoinType::JoinFull && s.where_clause.is_none();
+    if !full
+        && !matches!(
+            jt,
+            pg_query::protobuf::JoinType::JoinInner | pg_query::protobuf::JoinType::JoinLeft
+        )
+    {
         return None;
     }
     let side = |n: &Option<Box<Node>>| -> Option<(String, TableDef, Option<String>)> {

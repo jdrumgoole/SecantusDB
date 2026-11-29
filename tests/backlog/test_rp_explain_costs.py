@@ -9593,8 +9593,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on w (actual rows=1000 loops=1)",
         ],
     ),
+    # ------------- RP-1297 a FULL join on an expression key
     # Measured on a private PostgreSQL 15.20 cluster: a FULL join on an
-    # expression key is a merge join (found while working RP-1033).
+    # expression key is a merge join (found while working RP-1033). It was
+    # an unpriced Nested Loop Full Join with the ON its Join Filter.
     "a full join on an expression key is a merge join": (
         "RP-1297",
         _ANALYSED,
@@ -9608,6 +9610,212 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Sort",
             "        Sort Key: ((e2.b || 'x'::text))",
             "        ->  Seq Scan on e e2",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the merge priced,
+    # `add_paths_to_joinrel` weighing it against each side hashed.
+    "a full join on an expression key is priced": (
+        "RP-1297",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.b = e2.b || 'x'",
+        [
+            "Merge Full Join  (cost=129.66..224.66 rows=5000 width=14)",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: hashing the column's
+    # side, the expression's outer.
+    "a full join on an expression key is a hash full join": (
+        "RP-1297",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.a = e2.a + 1",
+        [
+            "Hash Full Join  (cost=27.50..57.50 rows=1000 width=14)",
+            "  Hash Cond: ((e2.a + 1) = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: an expression on
+    # each side sorts both on their expressions.
+    "a full join on two expressions is a merge full join": (
+        "RP-1297",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.a + 1 = e2.a - 1",
+        [
+            "Merge Full Join  (cost=129.66..239.66 rows=5000 width=14)",
+            "  Merge Cond: (((e.a + 1)) = ((e2.a - 1)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.a - 1))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the primary key's
+    # side hashed, inner unique, beside the merges reading its index.
+    "a full join on an expression key against a primary key hashes it": (
+        "RP-1297",
+        _ANALYSED,
+        "explain select * from k full join e on e.a + 1 = k.a",
+        [
+            "Hash Full Join  (cost=27.50..45.26 rows=1000 width=14)",
+            "  Hash Cond: ((e.a + 1) = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: over a table never
+    # analysed, 1,270 rows a side, a merge (`approx_tuple_count`'s
+    # 8064.500000000001 tuples, which round up).
+    "a full join on an expression key over a table never analysed is a merge full join": (
+        "RP-1297",
+        _E + ["insert into e select g, 'v' || (g % 10) from generate_series(1, 300) g"],
+        "explain select * from e full join e e2 on e.a = e2.a + 1",
+        [
+            "Merge Full Join  (cost=176.34..327.01 rows=8064 width=72)",
+            "  Merge Cond: (e.a = ((e2.a + 1)))",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Sort Key: ((e2.a + 1))",
+            "        ->  Seq Scan on e e2  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: ANALYZE counts each
+    # side of the hash full join and its Hash's buckets.
+    "analyze of a full join on an expression key counts its sides": (
+        "RP-1297",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) "
+        "select * from e full join e e2 on e.a = e2.a + 1",
+        [
+            "Hash Full Join (actual rows=1001 loops=1)",
+            "  Hash Cond: ((e2.a + 1) = e.a)",
+            "  ->  Seq Scan on e e2 (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=1000 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 47kB",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: and of the merge,
+    # each Sort's method and memory.
+    "analyze of a merge full join on an expression key counts its sorts": (
+        "RP-1297",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) "
+        "select * from e full join e e2 on e.b = e2.b || 'x'",
+        [
+            "Merge Full Join (actual rows=2000 loops=1)",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  ->  Sort (actual rows=1000 loops=1)",
+            "        Sort Key: e.b",
+            "        Sort Method: quicksort  Memory: 71kB",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Sort (actual rows=1000 loops=1)",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        Sort Method: quicksort  Memory: 79kB",
+            "        ->  Seq Scan on e e2 (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: VERBOSE prints a
+    # two-table FULL join's target lists (found while working RP-1297).
+    "explain verbose of a two-table full join": (
+        "RP-1354",
+        _ANALYSED,
+        "explain (verbose, costs off) select * from e full join e e2 on e.a = e2.a",
+        [
+            "Hash Full Join",
+            "  Output: e.a, e.b, e2.a, e2.b",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on public.e",
+            "        Output: e.a, e.b",
+            "  ->  Hash",
+            "        Output: e2.a, e2.b",
+            "        ->  Seq Scan on public.e e2",
+            "              Output: e2.a, e2.b",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: and a merge's on an
+    # expression key, its Sort's resjunk expression.
+    "explain verbose of a full join on an expression key": (
+        "RP-1354",
+        _ANALYSED,
+        "explain verbose select e.b, e2.a from e full join e e2 on e.b = e2.b || 'x'",
+        [
+            "Merge Full Join  (cost=129.66..224.66 rows=5000 width=7)",
+            "  Output: e.b, e2.a",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Output: e.b",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=3)",
+            "              Output: e.b",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Output: e2.a, e2.b, ((e2.b || 'x'::text))",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on public.e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: e2.a, e2.b, (e2.b || 'x'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: an expression of the
+    # outer side equal to the inner side's primary key proves it unique
+    # (`relation_has_unique_index_for`, found while working RP-1297).
+    "an expression key against a primary key is inner unique": (
+        "RP-1355",
+        _ANALYSED,
+        "explain verbose select * from e join k on e.a + 1 = k.a",
+        [
+            "Hash Join  (cost=27.50..45.26 rows=1000 width=14)",
+            "  Output: e.a, e.b, k.a, k.b",
+            "  Inner Unique: true",
+            "  Hash Cond: ((e.a + 1) = k.a)",
+            "  ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        Output: e.a, e.b",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        Output: k.a, k.b",
+            "        ->  Seq Scan on public.k  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: k.a, k.b",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a FULL join on a
+    # column key over analysed tables (found while working RP-1297).
+    "a full join on a column key over analysed tables is priced": (
+        "RP-1356",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.a = e2.a",
+        [
+            "Hash Full Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: beside a join
+    # filter a FULL join is a hash full join only (found while working
+    # RP-1297).
+    "a full join on an expression key beside an inequality is a hash full join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.b = e2.b || 'x' and e.a < e2.a",
+        [
+            "Hash Full Join  (cost=27.50..357.50 rows=1667 width=14)",
+            "  Hash Cond: (e.b = (e2.b || 'x'::text))",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # ------------- RP-1133 an anti join against a primary key
@@ -14399,6 +14607,9 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1297",
+        "RP-1354",
+        "RP-1355",
         "RP-1173",
         "RP-1171",
         "RP-1346",
@@ -14982,3 +15193,47 @@ def test_vacuumed_parameterized_inner_reads_index_only(rust_pg: Any) -> None:
         "  ->  Index Only Scan using k_pkey on k  (cost=0.28..4.29 rows=1 width=4)",
         "        Index Cond: (a = e.a)",
     ]
+
+
+_NEVER_ANALYSED_N = [
+    "create table n (a int, b text)",
+    "insert into n select g, 'v' || (g % 10) from generate_series(1, 300) g",
+    "insert into n values (null, 'vx'), (null, null)",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1297")
+@pytest.mark.parametrize(
+    ("query", "count", "first", "last"),
+    [
+        (
+            "select e.a, e2.a from n e full join n e2 on e.a + 1 = e2.a - 1",
+            306,
+            [(None, 1), (None, 2), (1, 3), (2, 4), (3, 5), (4, 6)],
+            [(None, None), (None, None), (299, None), (300, None), (None, None), (None, None)],
+        ),
+        (
+            "select e.a, e2.a from n e full join n e2 on e.a = e2.a * 2",
+            454,
+            [(1, None), (2, 1), (3, None), (4, 2), (5, None), (6, 3)],
+            [(None, 297), (None, 298), (None, 299), (None, 300), (None, None), (None, None)],
+        ),
+    ],
+)
+def test_full_join_on_an_expression_key_returns_the_merges_order(
+    query: str, count: int, first: list[Any], last: list[Any], rust_pg: Any
+) -> None:
+    """A FULL join on an expression key over a table never analysed ran as
+    a nested loop, each left row with its matches and the right rows
+    nothing matched last; PostgreSQL 15.20 (a private cluster) runs the
+    Merge Full Join its EXPLAIN prints, an inner row nothing matched
+    emitted once the outer key passes it and each NULL key where its
+    scan reaches it (RP-1297)."""
+    with psycopg.connect(fresh_db(_dsn(rust_pg))) as c:
+        try:
+            for s in _NEVER_ANALYSED_N:
+                c.execute(s)
+            rows = c.execute(query).fetchall()
+        finally:
+            c.rollback()
+    assert (len(rows), rows[:6], rows[-6:]) == (count, first, last)

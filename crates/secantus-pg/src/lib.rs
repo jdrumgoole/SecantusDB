@@ -11771,11 +11771,31 @@ impl PgHandler {
                 if let GeneralOrder::MergeFull {
                     outer_key,
                     inner_key,
-                    ..
+                    swap,
                 } = &order
                 {
                     let tail = out.split_off(last);
-                    out = merge_full_place(out, tail, outer_key, inner_key, inner_max.as_ref());
+                    out = match (outer_key == EXPR_JOIN_KEY, &expr_keys[..]) {
+                        // On an expression key, each side's value of its
+                        // expression, which the joined rows do not carry:
+                        // evaluated over them (RP-1297). Only a row's own
+                        // side is read, never a NULL-extended one's.
+                        (true, [e]) => {
+                            let (outer, inner) = if *swap {
+                                (&e.right, &e.left)
+                            } else {
+                                (&e.left, &e.right)
+                            };
+                            merge_full_place_by(
+                                out,
+                                tail,
+                                &|d| secantus_pgplan::apply_row_expr(outer, d).ok(),
+                                &|d| secantus_pgplan::apply_row_expr(inner, d).ok(),
+                                inner_max.as_ref(),
+                            )
+                        }
+                        _ => merge_full_place(out, tail, outer_key, inner_key, inner_max.as_ref()),
+                    };
                 }
                 Ok(out)
             }
@@ -12478,16 +12498,37 @@ impl PgHandler {
             ec,
             limit,
         ) {
+            // A side's key type: its column's, or its expression's value's
+            // (RP-1297).
+            let key_type =
+                |node: &secantus_pgplan::joins::JoinNode, key: &str, left_side: bool| match (
+                    key == EXPR_JOIN_KEY,
+                    expr_keys,
+                ) {
+                    (true, [e]) => {
+                        let (column, value) = if left_side {
+                            (&e.left_column, &e.left)
+                        } else {
+                            (&e.right_column, &e.right)
+                        };
+                        match column {
+                            Some(c) => leaf_key_type(node, c),
+                            None => Some(secantus_pgplan::column_expr_type(value).to_string()),
+                        }
+                    }
+                    (true, _) => None,
+                    (false, _) => leaf_key_type(node, key),
+                };
             // A hash full join: the probes' matches and the hashed rows
             // nothing matched both in the hash table's order.
             if method == JoinMethod::HashFullA {
-                if let Some(ty) = leaf_key_type(right, &rk) {
+                if let Some(ty) = key_type(right, &rk, false) {
                     hash_table_order(rrows, &rk, &ty, b_rows);
                 }
                 return GeneralOrder::Keep;
             }
             if method == JoinMethod::HashFullB {
-                if let Some(ty) = leaf_key_type(left, &lk) {
+                if let Some(ty) = key_type(left, &lk, true) {
                     hash_table_order(lrows, &lk, &ty, a_rows);
                 }
                 return GeneralOrder::Swap;
@@ -12567,9 +12608,14 @@ impl PgHandler {
             _ => (equi, &[]),
         };
         // A FULL join on one column equality: its ON is its join clause,
-        // which PostgreSQL merges or hashes on (RP-028).
+        // which PostgreSQL merges or hashes on (RP-028); or on one
+        // equality over an expression, merged or hashed on its value
+        // (RP-1297).
         if !(matches!(kind, JoinKind::Inner | JoinKind::Left)
-            || (full && ec.is_none() && expr_keys.is_empty() && equi.len() == 1))
+            || (full
+                && ec.is_none()
+                && ((expr_keys.is_empty() && equi.len() == 1)
+                    || (equi.is_empty() && expr_keys.len() == 1))))
         {
             return None;
         }
@@ -48933,11 +48979,16 @@ impl PgHandler {
                 }
                 // A join on an expression key is hashed on the expression
                 // where that path prices (RP-981): the right side under a
-                // Hash, and its ON (attached below) the Hash Cond.
+                // Hash, and its ON (attached below) the Hash Cond. A FULL
+                // one too (RP-1297), redrawn as a merge where that is the
+                // path.
                 fn hash_expr_key(node: &mut explain::PlanNode) {
                     if matches!(
                         node.name.as_str(),
-                        "Nested Loop" | "Nested Loop Left Join" | "Nested Loop Anti Join"
+                        "Nested Loop"
+                            | "Nested Loop Left Join"
+                            | "Nested Loop Anti Join"
+                            | "Nested Loop Full Join"
                     ) && node.children.len() == 2
                         && node.children.iter().all(|c| c.children.is_empty())
                     {
@@ -48966,7 +49017,7 @@ impl PgHandler {
                     };
                     matches!(
                         node.name.as_str(),
-                        "Hash Join" | "Hash Left Join" | "Hash Anti Join"
+                        "Hash Join" | "Hash Left Join" | "Hash Anti Join" | "Hash Full Join"
                     ) && node.children.len() == 2
                         && node.children[0].children.is_empty()
                         && plain_scan(&node.children[0].name)
@@ -64470,7 +64521,26 @@ pub(crate) fn merge_full_place(
     inner_key: &str,
     inner_max: Option<&Bson>,
 ) -> Vec<Document> {
-    let key = |d: &Document, k: &str| d.get(k).filter(|v| **v != Bson::Null).cloned();
+    merge_full_place_by(
+        main,
+        tail,
+        &|d| d.get(outer_key).cloned(),
+        &|d| d.get(inner_key).cloned(),
+        inner_max,
+    )
+}
+
+/// [`merge_full_place`] with each row's outer and inner key read by
+/// `outer_key` and `inner_key` (an expression's value, RP-1297).
+pub(crate) fn merge_full_place_by(
+    main: Vec<Document>,
+    tail: Vec<Document>,
+    outer_key: &dyn Fn(&Document) -> Option<Bson>,
+    inner_key: &dyn Fn(&Document) -> Option<Bson>,
+    inner_max: Option<&Bson>,
+) -> Vec<Document> {
+    let key =
+        |d: &Document, k: &dyn Fn(&Document) -> Option<Bson>| k(d).filter(|v| *v != Bson::Null);
     let mut out = Vec::with_capacity(main.len() + tail.len());
     let mut nulls = Vec::new();
     let mut main = main.into_iter().peekable();

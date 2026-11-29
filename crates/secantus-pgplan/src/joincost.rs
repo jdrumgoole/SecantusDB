@@ -830,7 +830,10 @@ fn hash_join_core(
     } else {
         run +=
             clause_cost(outer, inner) * outer.rows * clamp_row_est(inner.rows * bucketsize) * 0.5;
-        clamp_row_est(outer.rows * inner.rows * sel)
+        // `approx_tuple_count` multiplies the selectivity first, which can
+        // round apart from the rows multiplied first (8064.500000000001
+        // over two never-analysed tables, RP-1297).
+        clamp_row_est(sel * outer.rows * inner.rows)
     };
     run = (CPU_TUPLE_COST + qp).mul_add(tuples, run);
     (startup, startup + run)
@@ -1520,7 +1523,8 @@ fn merge_join_scansel_material(
     };
     let (os, ot) = input(outer, outer_by_index)?;
     let (is, it) = input(inner, inner_by_index)?;
-    let tuples = clamp_row_est(outer.rows * inner.rows * sel);
+    // `approx_tuple_count`'s order: the selectivity first (RP-1297).
+    let tuples = clamp_row_est(sel * outer.rows * inner.rows);
     // An inner side known unique skips mark and restore: nothing rescanned.
     let skip_mark_restore = inner.unique;
     let rescanned = if skip_mark_restore {
@@ -2106,6 +2110,8 @@ impl JoinRel {
     /// The merge join `choice` (one of this relation's merge paths that
     /// `add_paths_general` built from `a` and `b`) as a plan: its inputs'
     /// costs, Sorts and Material (RP-401). `None` for any other method.
+    /// A FULL one's (`add_full_paths_general`, RP-1297) reads both inputs
+    /// whole, as it was priced.
     pub fn merge_plan(
         &self,
         choice: &JoinChoice,
@@ -2118,6 +2124,14 @@ impl JoinRel {
                 a_by_index,
                 b_by_index,
             } => (false, a_by_index, b_by_index),
+            JoinMethod::MergeFullA {
+                a_by_index,
+                b_by_index,
+            } if self.scansel == WHOLE => (false, a_by_index, b_by_index),
+            JoinMethod::MergeFullB {
+                a_by_index,
+                b_by_index,
+            } if self.scansel == WHOLE => (true, a_by_index, b_by_index),
             JoinMethod::MergeOuterB {
                 a_by_index,
                 b_by_index,
@@ -4508,5 +4522,66 @@ mod tests {
             0,
         );
         assert!(none.pathlist().iter().all(|p| p.req_outer == 0));
+    }
+
+    /// PostgreSQL 15.20, `n FULL JOIN n n2 ON n.a = n2.a + 1` over a table
+    /// never analysed (1,270 rows a side estimated, width 36, scans
+    /// 0.00..22.70): `Merge Full Join (cost=176.34..327.01 rows=8064)` of
+    /// two Sorts (88.17..91.35), the merge's tuples `approx_tuple_count`'s
+    /// 8064.500000000001, the selectivity multiplied first, which rounds
+    /// up (RP-1297).
+    #[test]
+    fn a_full_merge_on_an_expression_key_counts_its_tuples_selectivity_first() {
+        let side = JoinSide {
+            rows: 1270.0,
+            tuples: 1270.0,
+            rel_rows: 1270.0,
+            scan: (0.0, 22.70),
+            startup_scan: (0.0, 22.70),
+            width: Some(36),
+            ..plain()
+        };
+        let a: &'static [InPath] = Box::leak(Box::new([InPath::scan(0.0, 22.70, 1270.0, None)]));
+        let b: &'static [InPath] = Box::leak(Box::new([InPath::scan(0.0, 22.70, 1270.0, None)]));
+        let rel = |paths: &'static [InPath], side: JoinSide, set: u32| RelPaths {
+            side,
+            paths,
+            cheapest_total: 0,
+            cheapest_startup: 0,
+            set,
+            width: 36,
+            unique: false,
+            key_table: set,
+        };
+        let (ra, rb) = (
+            rel(a, side, 1),
+            rel(
+                b,
+                JoinSide {
+                    key_ops: 1.0,
+                    ..side
+                },
+                2,
+            ),
+        );
+        let rows = full_join_rows(&ra.side, &rb.side);
+        assert_eq!(rows, 8064.0);
+        let mut full = JoinRel::new(false);
+        full.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, rows);
+        let (i, _) = full.set_cheapest().expect("paths");
+        let best = full.pathlist()[i];
+        assert!(
+            matches!(best.method, JoinMethod::MergeFullA { .. }),
+            "{best:?}"
+        );
+        assert!(
+            close(best.startup, 176.34) && close(best.total, 327.01),
+            "{best:?}"
+        );
+        let plan = full
+            .merge_plan(&best, &ra, &rb, false)
+            .expect("a merge plan");
+        assert!(close(plan.outer_sort.0, 88.17) && close(plan.outer_sort.1, 91.35));
+        assert!(close(plan.inner_sort.0, 88.17) && plan.material.is_none());
     }
 }

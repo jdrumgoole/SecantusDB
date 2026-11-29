@@ -3910,17 +3910,25 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort on an expression key]
       Backlog-ID: RP-1296
 
-- [ ] **A FULL JOIN on an expression key is a Nested Loop.** `explain
-      (costs off) select * from e full join e e2 on e.b = e2.b || 'x'` is
-      a `Nested Loop Full Join` with `Join Filter: (e.b = (e2.b ||
-      'x'::text))` here; a private PostgreSQL 15.20 cluster prints a `Merge
-      Full Join` of two Sorts, `Merge Cond: (e.b = ((e2.b ||
-      'x'::text)))`, and `... on e.a = e2.a + 1` a `Hash Full Join`. The
-      rows match. Inner, LEFT and anti joins on such a key are priced hash
-      and merge joins since RP-981; a FULL one is not. Found while working
-      RP-1033.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key is a merge join]
-      Backlog-ID: RP-1297
+
+## Found while working RP-1297 (2026-11-29)
+
+- [ ] **A FULL JOIN on a column key over analysed tables is unpriced.**
+      `explain select * from e full join e e2 on e.a = e2.a` is `Hash Full
+      Join (cost=27.50..56.25 rows=1000 width=14)` in PostgreSQL 15.20 (a
+      private cluster, the gap tests' analysed `e`); here the same plan
+      with every cost zero, and EXPLAIN ANALYZE prints no counts below it
+      (`count_hash_join` reads the hashed scan's estimate). Since RP-1297
+      a FULL join on an expression key is priced (`hash_full_join_of`,
+      over `JoinRel::add_full_paths_general`), but that path prices a
+      clause's selectivity by `join_selectivity`, without the keys' MCV
+      lists `eqjoinsel` matches, so a pair of columns is declined
+      (`joined_sides_of`). Over tables never analysed the same plans
+      print a Hash Full Join where PostgreSQL merges (`g1 full join g2 on
+      g1.a = g2.a`, 300 rows a side: `Merge Full Join
+      (cost=176.34..303.67 rows=8064 width=72)`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on a column key over analysed tables is priced]
+      Backlog-ID: RP-1356
 
 
 ## Found while working RP-1130 (2026-11-28)
@@ -3992,8 +4000,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       expression on each side, and where PostgreSQL hashes instead: `e
       join k on e.a = k.a - 1 and k.b > e.b` is `Hash Join
       (cost=27.50..60.00 rows=333 width=3)`, `Hash Cond: ((k.a - 1) =
-      e.a)`, `k` outer (found while working RP-1171).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join]
+      e.a)`, `k` outer (found while working RP-1171). A FULL join too:
+      `e full join e e2 on e.b = e2.b || 'x' and e.a < e2.a` is `Hash Full
+      Join (cost=27.50..357.50 rows=1667 width=14)`, `Hash Cond: (e.b =
+      (e2.b || 'x'::text))` and `Join Filter: (e.a < e2.a)` (a merge full
+      join takes no join filter), here an unpriced `Nested Loop Full Join`
+      (found while working RP-1297).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key beside an inequality is a hash full join]
       Backlog-ID: RP-1240
 - [ ] **A join on a cast of an expression is unpriced.** `explain select
       * from e join e e2 on (e.a + 1)::bigint = e2.a` is in PostgreSQL

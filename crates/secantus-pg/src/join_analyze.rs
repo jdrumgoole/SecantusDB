@@ -1083,9 +1083,11 @@ impl PgHandler {
         }
         let def = self.defined_table(&inner_table)?;
         // A RIGHT join keeps the inner side's NULL keys in the table
-        // (`keepNulls`); the others do not hash them.
-        let right = tree.name == "Hash Right Join";
-        let left = tree.name == "Hash Left Join";
+        // (`keepNulls`); the others do not hash them. A FULL join fills
+        // both sides (`HJ_FILL_OUTER`, `HJ_FILL_INNER`, RP-1297).
+        let full = tree.name == "Hash Full Join";
+        let right = tree.name == "Hash Right Join" || full;
+        let left = tree.name == "Hash Left Join" || full;
         // An anti join returns each outer row no hashed row matches
         // (RP-1033), a LEFT join's NULL-extended rows.
         let anti = tree.name == "Hash Anti Join";
