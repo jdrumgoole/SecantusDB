@@ -3324,7 +3324,9 @@ impl<'a> Printer<'a> {
                 self.expr_as(test, &lw)?;
                 if kind == SubLinkType::AllSublink {
                     self.buf.push_str(&format!(" {op} ALL ("));
-                } else if op == "=" && s.oper_name.is_empty() {
+                } else if op == "=" {
+                    // `get_sublink_expr` represents `= ANY` as IN, however
+                    // the query wrote it (RP-1225).
                     self.buf.push_str(" IN (");
                 } else {
                     self.buf.push_str(&format!(" {op} ANY ("));
@@ -7774,6 +7776,30 @@ mod tests {
             assert_eq!(
                 viewdef_pretty(sql, None, &cat).as_deref(),
                 Some(pretty),
+                "{sql} (pretty)"
+            );
+        }
+    }
+    /// `get_sublink_expr` represents an `= ANY` sublink as IN however it
+    /// was written: PostgreSQL 15.20 prints both spellings alike, in both
+    /// modes (RP-1225).
+    #[test]
+    fn an_equals_any_sublink_prints_as_in() {
+        let none = |_: &str| None;
+        let cat = Catalog {
+            lookup: &cat_lookup,
+            view_sql: &none,
+            home_schema: None,
+        };
+        let want = " SELECT vd_u.id\n   FROM vd_u\n  WHERE (vd_u.id IN ( SELECT vd_u_1.id\n           FROM vd_u vd_u_1));";
+        for sql in [
+            "SELECT id FROM vd_u WHERE id = ANY (SELECT id FROM vd_u)",
+            "SELECT id FROM vd_u WHERE id IN (SELECT id FROM vd_u)",
+        ] {
+            assert_eq!(viewdef(sql, None, &cat).as_deref(), Some(want), "{sql}");
+            assert_eq!(
+                viewdef_pretty(sql, None, &cat).as_deref(),
+                Some(want),
                 "{sql} (pretty)"
             );
         }

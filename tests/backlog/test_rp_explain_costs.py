@@ -6367,7 +6367,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1119): the Hash of a comma join's inner side.
+    # RP-1119): the Hash of a comma join's inner side, which stored `k`'s
+    # columns in the table's order, `(a, b)`, a byte shorter than the
+    # target list's `(b, a)`, and printed 47kB (fixed, RP-1173).
     "analyze of a comma join counts its hash table's memory": (
         "RP-1173",
         _ANALYSED,
@@ -14316,6 +14318,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1173",
         "RP-1171",
         "RP-1346",
         "RP-1172",

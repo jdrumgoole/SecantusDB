@@ -2543,17 +2543,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key over a join prices its sort]
       Backlog-ID: RP-1119
 
-- [ ] **EXPLAIN ANALYZE of a join planned as joined rows prints its
-      Hash's memory a kB short.** `explain (analyze, timing off, summary
-      off, costs off) select e.b, k.b from e, k where e.a = k.a` (`e`,
-      `k` analysed, 1000 rows) prints `Buckets: 1024  Batches: 1  Memory
-      Usage: 47kB` under the Hash; PostgreSQL 15.20 prints `48kB`, as this
-      server does for the same join written `e join k on e.a = k.a` on the
-      narrow path. The same under a Sort over joined rows (`order by x`
-      for `e.b as x`). Found while working RP-1119.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a comma join counts its hash table's memory]
-      Backlog-ID: RP-1173
-
 - [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a
       WHERE constant fixes over one table or beside another key.**
       `explain select e.b from e where e.b = 'v1' order by e.b` (`e`, `k`
@@ -3249,15 +3238,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 `create table p (k int, t text)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1095.py`.
 
-- [ ] **`pg_get_viewdef` prints `x = ANY (subquery)` as written, not as
-      `IN`.** `get_sublink_expr` represents an `= ANY` sublink as `IN`,
-      however it was written: `create view v as select k from p where k =
-      any (select k from p)` prints `WHERE (p.k IN ( SELECT p_1.k ...))` on
-      PostgreSQL 15.20, in both print modes. Here `(p.k = ANY ( SELECT
-      ...))`: the printer writes `IN` only when the query wrote `IN` (an
-      empty `oper_name`).
-      Verify: tests/backlog/test_rp_found_rp1095.py::test_pg_get_viewdef_prints_an_equals_any_sublink_as_in
-      Backlog-ID: RP-1225
 - [ ] **`pg_get_viewdef` relabels the members of an `ARRAY[...]` of one
       domain.** Over `create domain dint as int` and `u(k int, dd dint)`,
       `select array[dd, dd] from u` prints `ARRAY[u.dd, u.dd]` on

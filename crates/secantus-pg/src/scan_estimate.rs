@@ -3058,10 +3058,36 @@ impl PgHandler {
                     && !equi.iter().any(|(l, r)| l == key || r == key)
                     && filters.is_empty()
             };
+            // In the target list's order, which lays out the tuples a Hash
+            // or a Sort above the scan stores: the columns the query reads
+            // above the join, in the order its text first reads each
+            // (`build_base_rel_tlists`), then the join's keys, clause by
+            // clause (`distribute_qual_to_rels`), then the rest. A
+            // timestamp's hidden companion stays beside its column
+            // (RP-1173: in the table's order, `e, k where e.a = k.a`
+            // stored `k`'s `(a, b)` for PostgreSQL's `(b, a)`, a byte
+            // shorter, and its Hash printed 47kB for 48kB).
+            let rank = |key: &str| -> usize {
+                let base = key
+                    .strip_prefix(secantus_pgplan::SUBMS_PREFIX)
+                    .unwrap_or(key);
+                j.needed
+                    .iter()
+                    .position(|n| n == base)
+                    .or_else(|| {
+                        equi.iter()
+                            .flat_map(|(l, r)| [l, r])
+                            .position(|k| k == base)
+                            .map(|i| j.needed.len() + i)
+                    })
+                    .unwrap_or(usize::MAX)
+            };
+            let mut ordered: Vec<&(String, String)> = columns.iter().collect();
+            ordered.sort_by_key(|(key, _)| rank(key));
             let carried = if above_filter.is_empty() {
                 Some(
-                    columns
-                        .iter()
+                    ordered
+                        .into_iter()
                         .filter(|(key, _)| JoinRows::carries(project, key))
                         .map(|(key, f)| Some((key, stored(leaf, f)?)))
                         .collect::<Option<Vec<_>>>()?
