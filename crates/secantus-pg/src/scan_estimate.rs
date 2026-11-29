@@ -54,20 +54,26 @@ impl ChainConstant {
     /// The comma joins' equalities as EXPLAIN prints a WHERE conjunct,
     /// in either order: the texts the class replaces (RP-1153).
     pub(crate) fn equality_texts(&self) -> Vec<String> {
-        use secantus_pgplan::scalar::quote_identifier as q;
-        let key = |k: &str| {
-            let alias = crate::join_search::alias_of(k);
-            let column = crate::join_search::column_of(k).unwrap_or_default();
-            format!("{}.{}", q(alias), q(column))
-        };
-        self.equalities
-            .iter()
-            .flat_map(|(l, r)| {
-                let (l, r) = (key(l), key(r));
-                [format!("({l} = {r})"), format!("({r} = {l})")]
-            })
-            .collect()
+        equality_texts(&self.equalities)
     }
+}
+
+/// Equalities of two joined keys as EXPLAIN prints a WHERE conjunct, in
+/// either order.
+pub(crate) fn equality_texts(pairs: &[(String, String)]) -> Vec<String> {
+    use secantus_pgplan::scalar::quote_identifier as q;
+    let key = |k: &str| {
+        let alias = crate::join_search::alias_of(k);
+        let column = crate::join_search::column_of(k).unwrap_or_default();
+        format!("{}.{}", q(alias), q(column))
+    };
+    pairs
+        .iter()
+        .flat_map(|(l, r)| {
+            let (l, r) = (key(l), key(r));
+            [format!("({l} = {r})"), format!("({r} = {l})")]
+        })
+        .collect()
 }
 
 /// The index an index scan reads, and whether the scan is index-only (the
@@ -3328,9 +3334,9 @@ impl PgHandler {
         if leaves.len() < 3 {
             return None;
         }
-        // Every join is a comma's or every one an ON's (a chain of both is
-        // RP-1154), and the WHERE's conjuncts over more than one table are
-        // the comma joins' equalities, each one join's clause, and any that
+        // The joins are a comma's or an ON's, in any mix (`deconstruct_jointree`
+        // gives both quals to one class, RP-1154), and the WHERE's
+        // conjuncts over more than one table are the comma joins' equalities, each one join's clause, and any that
         // is no `=` at all: no equivalence class takes it, so it stays a
         // clause of its own, the Join Filter of the lowest join holding
         // its tables (`distribute_qual_to_rels`, RP-1153). An `=` over an
@@ -3345,8 +3351,7 @@ impl PgHandler {
             .iter()
             .filter(|f| !is_equality_operator(&f.expr))
             .count();
-        if (!comma.is_empty() && comma.len() != pairs.len())
-            || j.where_filters.len() != comma.len() + extra
+        if j.where_filters.len() != comma.len() + extra
             || j.where_span_aliases.len() != j.where_filters.len()
             || j.where_equalities.len() != comma.len()
             || j.where_spans_equality == comma.is_empty()
@@ -11075,7 +11080,7 @@ fn is_equality_operator(e: &secantus_pgplan::ColumnExpr) -> bool {
                 if matches!(op.node.as_ref(), Some(N::String(s)) if s.sval == "=")))
 }
 
-fn is_key_equality(
+pub(crate) fn is_key_equality(
     residual: &secantus_pgplan::ColumnExpr,
     pairs: &[(String, String)],
     extra: usize,

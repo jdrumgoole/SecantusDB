@@ -13106,14 +13106,15 @@ fn plan_explain(
                     home_schema: None,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
-                // RP-329), whose WHERE's conjuncts over both are join quals.
+                // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),
+                // whose WHERE's conjuncts over both are join quals.
                 let joined = match s.from_clause.as_slice() {
                     [one] => matches!(one.node.as_ref(), Some(N::JoinExpr(_))),
                     many => {
                         many.len() > 1
-                            && many
-                                .iter()
-                                .all(|n| matches!(n.node.as_ref(), Some(N::RangeVar(_))))
+                            && many.iter().all(|n| {
+                                matches!(n.node.as_ref(), Some(N::RangeVar(_) | N::JoinExpr(_)))
+                            })
                     }
                 };
                 // A join's ORDER BY keys, qualified (RP-919).

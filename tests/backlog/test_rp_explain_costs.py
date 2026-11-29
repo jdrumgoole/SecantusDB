@@ -5089,11 +5089,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 3)",
         ],
     ),
-    # Measured likewise: a FROM of an explicit JOIN and a comma item. Here
-    # the WHERE prints nowhere -- no join clause for `k2.a = e.a`, no
-    # Filter for `e.a = 3`.
+    # Measured likewise: a FROM of an explicit JOIN and a comma item. The
+    # WHERE printed nowhere -- no join clause for `k2.a = e.a`, no Filter
+    # for `e.a = 3` (fixed, RP-1154).
     "a join beside a comma item hashes on the where's equality": (
-        "RP-1154",
+        "RP-1154:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e join k on e.a = k.a, k k2 where k2.a = e.a",
         [
@@ -5109,7 +5109,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a join beside a comma item takes the where's class constant": (
-        "RP-1154",
+        "RP-1154:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e join k on e.a = k.a, k k2 "
         "where k2.a = e.a and e.a = 3",
@@ -5122,6 +5122,147 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = 3)",
             "  ->  Index Only Scan using k_pkey on k k2",
             "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1154): beside the
+    # ON, a comma item's two-member class is its join's clause, and a
+    # redundant equality of the class adds none.
+    "a join beside a comma item hashes on a two-member class": (
+        "RP-1154:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a, k k2 where k2.b = e.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k2.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k2",
+        ],
+    ),
+    "a join beside a comma item hashes once on a redundant equality": (
+        "RP-1154:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a, k k2 "
+        "where k2.a = e.a and k2.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k2.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k2",
+        ],
+    ),
+    # Measured likewise: a three-table comma join's WHERE equalities make
+    # the class whose first members each join hashes on; they printed as
+    # Join Filters of Hash Joins with no Hash Cond (fixed, RP-1321).
+    "a three-way comma join hashes on its where's class": (
+        "RP-1321:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 where e.a = k.a and k2.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k2.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k2",
+        ],
+    ),
+    "a three-way comma join hashes on two classes": (
+        "RP-1321:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 where e.a = k.a and k2.b = k.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.b = k2.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k2",
+        ],
+    ),
+    "a three-way comma join's where order makes its class": (
+        "RP-1321:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 where k2.a = e.a and e.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k2.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k2",
+        ],
+    ),
+    # Measured likewise: a FROM with a comma item in PostgreSQL's join
+    # search order; drawn here in the FROM list's (RP-1322).
+    "a join beside a filtered comma item is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a, k k2 "
+        "where k2.a = e.a and k2.b = 'v1'",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k2.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k k2",
+            "                          Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a three-way comma join with a filtered table is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 "
+        "where e.a = k.a and k2.a = e.a and k2.b = 'v1'",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k2.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k k2",
+            "                          Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a comma item written first is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from k k2, e join k on e.a = k.a where k2.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k2.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): with a

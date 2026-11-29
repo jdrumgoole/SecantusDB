@@ -1454,18 +1454,25 @@ impl PgHandler {
         };
         if sel.join.is_some()
             || ((!sel.filter.is_empty() || sel.residual.is_some()) && !j.where_modelled)
-            || j.where_spans_equality
-            || !j.where_filters.is_empty()
-            || !j.where_span_aliases.is_empty()
-            || !j.where_equalities.is_empty()
         {
             return None;
         }
-        // Each join's (left aliases, right aliases, its ON's equality as
-        // written), post-order; every leaf's aliases and key types.
+        // Each join, post-order; every leaf's aliases and key types.
+        struct Step {
+            left: Vec<String>,
+            right: Vec<String>,
+            /// Its ON's equality as written.
+            pair: [String; 2],
+            /// A comma join's, whose equality is a WHERE conjunct's
+            /// (RP-1154).
+            comma: bool,
+        }
         struct Walk {
-            joins: Vec<(Vec<String>, Vec<String>, [String; 2])>,
+            joins: Vec<Step>,
             types: Vec<(String, String)>,
+            /// Every comma join's equalities: one, or more of one class
+            /// (`k2.a = e.a and k2.a = k.a`), each a WHERE conjunct.
+            comma: Vec<(String, String)>,
         }
         fn walk(n: &JoinNode, out: &mut Walk) -> Option<Vec<String>> {
             match n {
@@ -1486,7 +1493,7 @@ impl PgHandler {
                     kind: JoinKind::Inner,
                     left,
                     right,
-                    on: Some(_),
+                    on,
                     on_other: false,
                     on_filters,
                     equi,
@@ -1496,9 +1503,14 @@ impl PgHandler {
                     ec: None,
                     ..
                 } if on_filters.is_empty() && merged.is_empty() && expr_keys.is_empty() => {
-                    let [(l, r)] = equi.as_slice() else {
-                        return None;
+                    let (l, r) = match equi.as_slice() {
+                        [one] => one,
+                        [first, ..] if on.is_none() => first,
+                        _ => return None,
                     };
+                    if on.is_none() {
+                        out.comma.extend(equi.iter().cloned());
+                    }
                     let la = walk(left, out)?;
                     let ra = walk(right, out)?;
                     let pair = if equi_reversed.first().copied().unwrap_or(false) {
@@ -1508,7 +1520,12 @@ impl PgHandler {
                     };
                     let mut all = la.clone();
                     all.extend(ra.iter().cloned());
-                    out.joins.push((la, ra, pair));
+                    out.joins.push(Step {
+                        left: la,
+                        right: ra,
+                        pair,
+                        comma: on.is_none(),
+                    });
                     Some(all)
                 }
                 _ => None,
@@ -1517,15 +1534,53 @@ impl PgHandler {
         let mut w = Walk {
             joins: Vec::new(),
             types: Vec::new(),
+            comma: Vec::new(),
         };
         walk(&j.tree, &mut w)?;
-        if w.joins.len() < 2 || w.joins.len() != written.len() {
+        let comma = std::mem::take(&mut w.comma);
+        let on_joins = w.joins.iter().filter(|s| !s.comma).count();
+        if w.joins.len() < 2 || on_joins != written.len() {
             return None;
         }
+        // The WHERE's conjuncts over more than one table are exactly the
+        // comma joins' equalities, each one join's clause (none without a
+        // comma join); the executor re-checks them above the join as the
+        // select's residual.
+        let same_pair = |(l, r): &(String, String), (x, y): &(String, String)| {
+            (l, r) == (x, y) || (l, r) == (y, x)
+        };
+        if j.where_spans_equality == comma.is_empty()
+            || j.where_filters.len() != comma.len()
+            || j.where_span_aliases.len() != comma.len()
+            || j.where_equalities.len() != comma.len()
+            || !comma
+                .iter()
+                .all(|p| j.where_equalities.iter().any(|q| same_pair(p, q)))
+            || !j
+                .where_equalities
+                .iter()
+                .all(|q| comma.iter().any(|p| same_pair(p, q)))
+        {
+            return None;
+        }
+        match &sel.residual {
+            None => {}
+            Some(r) if !comma.is_empty() && crate::scan_estimate::is_key_equality(r, &comma, 0) => {
+            }
+            Some(_) => return None,
+        }
         let type_of = |key: &str| w.types.iter().find(|(k, _)| k == key).map(|(_, t)| t);
-        // `process_equivalence`, clause by clause.
+        // `process_equivalence`, clause by clause: the ONs' bottom-up, then
+        // the WHERE's in the order written (`deconstruct_recurse`
+        // distributes a FROM list's own quals after its items').
+        let ons = w.joins.iter().filter(|s| !s.comma).map(|s| s.pair.clone());
+        let wheres = j
+            .where_equalities
+            .iter()
+            .map(|(a, b)| [a.clone(), b.clone()]);
+        let clauses: Vec<[String; 2]> = ons.chain(wheres).collect();
         let mut classes: Vec<Vec<String>> = Vec::new();
-        for (_, _, [a, b]) in &w.joins {
+        for [a, b] in &clauses {
             if type_of(a)? != type_of(b)? {
                 return None;
             }
@@ -1543,7 +1598,9 @@ impl PgHandler {
                 (None, None) => classes.push(vec![a.clone(), b.clone()]),
             }
         }
-        if classes.iter().all(|c| c.len() < 3) {
+        // A comma join's clause is the class's whatever its size: no ON
+        // wrote it.
+        if comma.is_empty() && classes.iter().all(|c| c.len() < 3) {
             return None;
         }
         let text = |key: &str| -> Option<String> {
@@ -1554,7 +1611,13 @@ impl PgHandler {
             ))
         };
         let mut conds = Vec::new();
-        for (la, ra, [a, _]) in &w.joins {
+        for Step {
+            left: la,
+            right: ra,
+            pair: [a, _],
+            ..
+        } in &w.joins
+        {
             let class = classes.iter().find(|c| c.contains(a))?;
             // Another class over both sides would add a second clause,
             // whose order is not modelled.
