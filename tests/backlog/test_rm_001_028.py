@@ -1000,14 +1000,27 @@ def test_startup_initializes_ftdc_between_flow_control_and_the_observer(rust_mon
     assert 20625 in ids[ids.index(20536) : ids.index(40440)], ids
 
 
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_writes_no_cluster_parameters_line_as_a_replica_set(rust_mongo: Any) -> None:
+    """A STANDALONE mongod 8.2.11 writes `Initializing cluster server
+    parameters from disk` (6608200) just before `Flow Control is enabled on
+    this deployment` (20536); one started with `--replSet`, as this server
+    reports itself, writes no 6608200 at all, on a new store or a restart
+    (measured 2026-11-29). The item had asked for the standalone's line."""
+    assert 6608200 not in _startup_ids(rust_mongo)
+
+
 @pytest.mark.backlog("RM-305")
-def test_startup_initializes_cluster_parameters_before_flow_control(rust_mongo: Any) -> None:
-    """mongod 8.2.11 writes `Initializing cluster server parameters from
-    disk` (6608200, CONTROL, no attributes) on `initandlisten` as the line
-    just before `Flow Control is enabled on this deployment` (20536)
-    (measured 2026-11-29 on a new store). This server does not."""
+def test_startup_clears_the_temp_directory_before_dropping_spill_idents(
+    rust_mongo: Any,
+) -> None:
+    """mongod 8.2.11 writes `Clearing temp directory` (5071100, STORAGE, no
+    attributes) on `initandlisten` as the line just before `Dropping spill
+    idents` (10682200), standalone or with `--replSet`, on a new store and a
+    restart (measured 2026-11-29), as it empties `<dbpath>/_tmp`. This
+    server neither clears it nor writes the line."""
     ids = _startup_ids(rust_mongo)
-    assert ids[ids.index(20536) - 1] == 6608200, ids
+    assert ids[ids.index(10682200) - 1] == 5071100, ids
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:
