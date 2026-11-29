@@ -2791,25 +2791,44 @@ a regression test.
       FROM, a correlated one, or a sublink beside any other non-constant
       qual is still printed inline (`select * from e where b = (select b
       from k limit 1)`); a join's ON InitPlan is unpriced; other nodes above
-      the scan (a computed sort key, a GROUP BY of an expression) are
-      unpriced. Aggregates of stored columns grouped by stored columns
+      the scan (a computed sort key) are unpriced. Aggregates grouped
       straight over the scan, on a table with no index, are hashed and
       priced (`init_plan_grouped_aggs`: counts since 2026-11-18, `sum`,
       `avg`, `min`, `max`, `bool_and` / `bool_or` since 2026-11-26, with
-      `get_agg_clause_costs`' shared states and final calls); an aggregate
-      of an expression (`sum(a + 1)`, its argument's cost unpriced), or any
-      over a table with an index (`k`, whose primary key the keys do not
-      lead: 15.20 still hashes a Seq Scan), is not. A SELECT
+      `get_agg_clause_costs`' shared states and final calls; since
+      2026-11-29 an aggregate of an operator expression, `sum(a + 1)`, its
+      argument priced a row, and a key that is an expression, `upper(b)`
+      or `a % 3`, computed by the scan and priced again a group); an
+      argument with a function call (`sum(length(b))`, which
+      `column_expr_cost` refuses) is not, nor is any grouping over a table
+      with an index (`k`, whose primary key the keys do not lead: 15.20
+      still hashes a Seq Scan, after pricing the Index Scan and Bitmap
+      Heap Scan `a > $0` matches on `k_pkey`, which the server does not
+      cost for a parameter). A SELECT
       DISTINCT of stored columns straight over the scan, on a table with no
       index, is hashed and priced since 2026-11-18 (`create_distinct_paths`
       against a Sort and Unique); over an indexed table, or with an ORDER
       BY, it is still unpriced. A Limit above a Sort of the scan, the Sort bounded
       by OFFSET + LIMIT (`cost_sort`'s `limit_tuples`), is priced since
       2026-11-18. Plain aggregates other than counts over the scan are
-      priced since 2026-11-18 (`plain_agg_estimate`). Measured on a private
-      15.19 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouped sum of an expression above an initplan's scan is priced]
+      priced since 2026-11-18 (`plain_agg_estimate`), of an operator
+      expression since 2026-11-29. Measured on private 15.19 and 15.20
+      clusters.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouped sum above an initplan's scan of an indexed table is priced]
       Backlog-ID: RP-440
+- [ ] **A GROUP BY of an expression is unpriced.** With no InitPlan,
+      `explain select upper(b), count(*) from e group by upper(b)` over an
+      analysed table is a HashAggregate and Seq Scan at `cost=0.00..0.00
+      rows=0 width=0`; PostgreSQL 15.20 prices it `(cost=22.50..22.62
+      rows=10 width=40)` over `(cost=0.00..17.50 rows=1000 width=32)`:
+      the scan computes the key (`make_group_input_target`, its cost a row
+      in `cost_seqscan`), the output target prices it again a group, and
+      `estimate_num_groups` counts the groups of the columns it reads
+      (`(a % 3)` is 1000 groups, `a`'s distinct count). The same shape
+      above an InitPlan's scan is priced since RP-440
+      (`init_plan_grouped_aggs`). Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by of an expression is priced]
+      Backlog-ID: RP-1310
 
 ## Found by batch 54 (2026-10-24)
 
@@ -4434,17 +4453,16 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-1108 (2026-11-27)
 
-- [ ] **A computed GROUP BY key prints its column name as its Group Key.**
-      `explain (costs off) select length(e.b), count(*) from e group by
-      length(e.b)` (`e` analysed, 1000 rows) prints `Group Key: length`
-      here, the name the key's output column takes (`GroupKey::name`);
-      a private PostgreSQL 15.20 cluster prints `Group Key: length(b)`.
-      `group by e.b, e.a % 3` prints `Group Key: b, ?column?`. With
-      `order by 2, 1` PostgreSQL also draws a `GroupAggregate` whose
-      `Group Key: ((a % 3)), b` is in the ORDER BY's order, over a `Sort`
-      by the same keys, where this server keeps the `HashAggregate` under
-      a `Sort` (whose `Sort Key: ((a % 3)), b` already matches, RP-1108).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash aggregate over a computed key prints the expression], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a column and a computed key ordered by both]
+- [ ] **A GROUP BY of a column and a computed key ordered by both is a
+      HashAggregate.** `explain (costs off) select e.b, e.a % 3, count(*)
+      from e group by e.b, e.a % 3 order by 2, 1` (`e` analysed, 1000
+      rows): a private PostgreSQL 15.20 cluster draws a `GroupAggregate`
+      whose `Group Key: ((a % 3)), b` is in the ORDER BY's order, over a
+      `Sort` by the same keys, where this server keeps the `HashAggregate`
+      under a `Sort` (whose `Sort Key: ((a % 3)), b` already matches,
+      RP-1108). A computed key prints as its expression since 2026-11-29
+      (`GroupKey::explain`; it printed its output column's name).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a column and a computed key ordered by both]
       Backlog-ID: RP-1162
 
 - [ ] **A Sort prints a key the ORDER BY repeats.** `explain (costs off)

@@ -394,7 +394,14 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                 PlanNode::over("Aggregate", source)
             } else {
                 let mut n = PlanNode::over("HashAggregate", source);
-                let keys: Vec<String> = agg.group_by.iter().map(|k| k.name.clone()).collect();
+                let keys: Vec<String> = agg
+                    .group_by
+                    .iter()
+                    .map(|k| match &k.explain {
+                        Some((alone, _)) => alone.clone(),
+                        None => k.name.clone(),
+                    })
+                    .collect();
                 n.details.push(("Group Key".into(), keys.join(", ")));
                 n
             };

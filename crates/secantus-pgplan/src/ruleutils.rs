@@ -6889,6 +6889,12 @@ fn folded_array_literal(items: &[Node], elem: &str) -> Option<String> {
     Some(format!("'{}'", out.replace('\'', "''")))
 }
 
+/// An expression over one relation as EXPLAIN prints it, constants
+/// folded: a GROUP BY key's `Group Key` (RP-440).
+pub fn explain_expr(n: &Node, def: &TableDef) -> Option<String> {
+    expr_node_planned(n, def)
+}
+
 /// An expression over one relation as EXPLAIN prints it once the plan's
 /// range table holds more than one relation: its columns qualified by
 /// `def.name`, constants folded (a semi join's hash clause, RP-411).

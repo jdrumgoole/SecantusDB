@@ -2955,6 +2955,11 @@ pub struct GroupKey {
     /// An expression key -- `GROUP BY length(data)`, or `GROUP BY 2` naming
     /// such a target -- evaluated per row; `None` for a bare column.
     pub expr: Option<ColumnExpr>,
+    /// An expression key as EXPLAIN prints it: over the one relation
+    /// (`upper(b)`), and once the plan's range table holds more than one,
+    /// its columns qualified by the table (`upper(e.b)`, RP-440). `None`
+    /// for a bare column, or an expression `ruleutils` does not print.
+    pub explain: Option<(String, String)>,
     /// The key's declared PostgreSQL type, for the row description.
     pub pg_type: String,
     /// A bare column key's modifier (`char(n)` pads on output); -1 otherwise.
@@ -23000,6 +23005,7 @@ fn resolve_group_key(
                     name,
                     field: column.field(),
                     expr: None,
+                    explain: None,
                     pg_type: column.pg_type.clone(),
                     typmod: column.typmod,
                 },
@@ -23020,6 +23026,8 @@ fn resolve_group_key(
                     name: expression_column_name(node),
                     field: String::new(),
                     expr: Some(expr),
+                    explain: ruleutils::explain_expr(node, def)
+                        .zip(ruleutils::explain_qualified_expr(node, def)),
                     pg_type,
                     typmod: -1,
                 },
@@ -33808,7 +33816,7 @@ fn finish_aggregate(
 /// same expression compare equal wherever they sat in the query text --
 /// PostgreSQL's `equal()` for the purpose of matching a target to a GROUP BY
 /// key.
-pub(crate) fn node_print(node: &pg_query::protobuf::Node) -> String {
+pub fn node_print(node: &pg_query::protobuf::Node) -> String {
     static LOCATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     LOCATION
         .get_or_init(|| regex::Regex::new(r"location: -?\d+").expect("a fixed pattern"))
