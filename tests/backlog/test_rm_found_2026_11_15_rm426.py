@@ -130,11 +130,11 @@ def _union_counts(reply: dict) -> list:
     ]
 
 
-@pytest.mark.backlog("RM-830")
+@pytest.mark.backlog_fixed("RM-830")
 def test_a_fusion_input_unions_stages_count_as_mongod_does(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 counts each stage after a fusion input `$unionWith`'s
-    `$cursor` (`nReturned` 4 after a `$limit: 4`); this server lists them
-    with no counts."""
+    `$cursor` (`nReturned` 4 after a `$limit: 4`); this server listed them
+    with no counts until RM-830."""
     want = _union_counts(_fusion_explain(mongod, RANK_FUSION, "executionStats"))
     assert _union_counts(_fusion_explain(rust_mongo, RANK_FUSION, "executionStats")) == want
 
@@ -167,3 +167,35 @@ def test_a_fusion_input_union_opens_with_its_cursor(rust_mongo: Any, mongod: Any
     its own. This server listed the desugared stages with no `$cursor`."""
     heads = _fusion_union_head(mongod)
     assert heads and _fusion_union_head(rust_mongo) == heads
+
+
+def _fusion_memory(reply: dict) -> list:
+    """The memory figures' keys of each window and group stage, top level
+    and in each `$unionWith`, in order."""
+    out = []
+
+    memory = {
+        "$group": "maxAccumulatorMemoryUsageBytes",
+        "$_internalSetWindowFields": "maxFunctionMemoryUsageBytes",
+    }
+
+    def walk(stages: list) -> None:
+        for stage in stages:
+            name = next(iter(stage))
+            if name == "$unionWith":
+                walk(stage[name]["pipeline"][1:])
+            elif name in memory:
+                out.append((name, sorted(stage.get(memory[name], {}))))
+
+    walk(reply["stages"])
+    return out
+
+
+@pytest.mark.backlog("RM-830")
+def test_a_fusions_stages_report_their_memory_as_mongod_does(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 gives a `$rankFusion`'s `$_internalSetWindowFields`
+    its `maxFunctionMemoryUsageBytes` (`a_rank`, `b_rank`) and its `$group`
+    its `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`);
+    this server reports them empty or not at all."""
+    want = _fusion_memory(_fusion_explain(mongod, RANK_FUSION, "executionStats"))
+    assert _fusion_memory(_fusion_explain(rust_mongo, RANK_FUSION, "executionStats")) == want

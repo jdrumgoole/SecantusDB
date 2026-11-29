@@ -46,11 +46,15 @@ pub(super) fn explain_unions(
         // parser takes.
         let fusion = fusions.next().flatten();
         let sub = match fusion {
-            Some((prefix, listed_len)) => {
+            Some((prefix, listed_len, runnable)) => {
                 let Some(mut sub) = explained(&coll, &prefix, verbosity, ctx) else {
                     continue;
                 };
-                sub.extend(pipeline.iter().skip(listed_len).cloned());
+                let mut rest: Vec<Bson> = pipeline.iter().skip(listed_len).cloned().collect();
+                if verbosity != Verbosity::QueryPlanner {
+                    count_fusion_stages(&coll, &runnable, prefix.len(), &mut rest, ctx);
+                }
+                sub.extend(rest);
                 sub
             }
             None => {
@@ -74,7 +78,11 @@ pub(super) fn explain_unions(
 /// one a fusion input pipeline runs in, the stages of that pipeline the
 /// user wrote (those before the first the fusion added) and how many
 /// stages they list as.
-fn fusion_inputs(inner: &Document) -> Vec<Option<(Vec<Bson>, usize)>> {
+/// A fusion input's user-written stages, how many stages they list as,
+/// and the whole pipeline its `$unionWith` runs.
+type FusionInput = (Vec<Bson>, usize, Vec<Document>);
+
+fn fusion_inputs(inner: &Document) -> Vec<Option<FusionInput>> {
     let (Ok(coll), Ok(pipeline)) = (inner.get_str("aggregate"), inner.get_array("pipeline")) else {
         return Vec::new();
     };
@@ -104,9 +112,46 @@ fn fusion_inputs(inner: &Document) -> Vec<Option<(Vec<Bson>, usize)>> {
                 .filter_map(Bson::as_document)
                 .map(|d| super::shape::listed_stage(d, "").len())
                 .sum();
-            Some((prefix, listed))
+            let runnable = sub.iter().filter_map(Bson::as_document).cloned().collect();
+            Some((prefix, listed, runnable))
         })
         .collect()
+}
+
+/// Stamps the listed stages a fusion input's `$unionWith` runs after its
+/// `$cursor` (`listed`, from `runnable[skip..]`) with what each returned
+/// and, for a blocking one, its memory and spill counters, as mongod
+/// 8.2.11 counts the stages of any pipeline it explains (RM-830).
+fn count_fusion_stages(
+    coll: &str,
+    runnable: &[Document],
+    skip: usize,
+    listed: &mut [Bson],
+    ctx: &mut CommandContext,
+) {
+    let target = Bson::String(coll.to_owned());
+    let options = Document::new();
+    let mut before = secantus_core::memlimit::SpillReport::default();
+    if skip > 0 {
+        let through = super::run_through(runnable, skip - 1);
+        before = super::count_and_spills(ctx, &target, &through, &options).1;
+    }
+    let mut at = 0;
+    for i in skip..runnable.len() {
+        let through = super::run_through(runnable, i);
+        let (n, report) = super::count_and_spills(ctx, &target, &through, &options);
+        let spilled = report.less(&before);
+        before = report;
+        for _ in 0..super::shape::listed_stage(&runnable[i], "").len() {
+            let Some(stage) = listed.get_mut(at).and_then(Bson::as_document_mut) else {
+                return;
+            };
+            super::spill_fields(stage, &spilled);
+            stage.insert("nReturned", Bson::Int64(n));
+            stage.insert("executionTimeMillisEstimate", Bson::Int64(0));
+            at += 1;
+        }
+    }
 }
 
 /// The stages mongod lists for `pipeline` over `coll`: its explain's
