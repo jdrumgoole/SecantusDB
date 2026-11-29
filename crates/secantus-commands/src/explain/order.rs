@@ -1517,7 +1517,10 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         Some(_) => None,
         None => geo::hinted_geo(storage, ask.db, ask.coll, ask.hint)?,
     };
-    let store_hint = if near_index.is_some() || hinted_geo.is_some() {
+    let store_hint = if near_index.is_some()
+        || hinted_geo.is_some()
+        || (near.is_none() && geo::hinted_whole_hashed(storage, ask.db, ask.coll, ask.hint)?)
+    {
         None
     } else {
         ask.hint
