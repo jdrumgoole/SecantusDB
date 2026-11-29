@@ -2783,9 +2783,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-27, found
-    # while working RP-1118): `reduce_outer_joins_pass2` flips a RIGHT join
-    # into the LEFT join of its sides swapped, which `remove_useless_joins`
-    # then removes, a written one or a FULL join reduced to one.
+    # while working RP-1118): `reduce_outer_joins_pass2` flipped a RIGHT
+    # join into the LEFT join of its sides swapped, which
+    # `remove_useless_joins` then removed, a written one or a FULL join
+    # reduced to one; here it was kept, until RP-1166.
     "a right join to a key nothing reads is removed": (
         "RP-1166",
         _ANALYSED,
@@ -2797,6 +2798,28 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         _ANALYSED,
         "explain (costs off) select e.b from k full join e on e.a = k.a where e.a > 0",
         ["Seq Scan on e", "  Filter: (a > 0)"],
+    ),
+    # Measured there too (2026-11-29, RP-1166): a RIGHT USING join's merged
+    # column is its kept side's, so reading it reads no inner row; and a
+    # RIGHT join nested under another one is removed inside it.
+    "a right using join reading its merged column is removed": (
+        "RP-1166",
+        _ANALYSED,
+        "explain (costs off) select a from k right join e using (a)",
+        ["Seq Scan on e"],
+    ),
+    "a right join nested in a right join is removed": (
+        "RP-1166",
+        _REMOVABLE,
+        "explain (costs off) select u.b from (k right join e on e.a = k.a)"
+        " right join u on u.a = e.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on u",
+        ],
     ),
     # Measured there too: a FULL USING join reduced to a LEFT join is
     # removed when nothing reads its merged column, `COALESCE(e.a, k.a)`,
@@ -13881,6 +13904,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1166",
         "RP-1157",
         "RP-1139",
         "RP-1138",

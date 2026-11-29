@@ -21,7 +21,9 @@
 //! A join is judged as `reduce_outer_joins` leaves it (RP-1118,
 //! [`joins::reduced_join_kinds`]): a FULL join the WHERE or a join above
 //! reduces to a LEFT join is removable as a written one is. A RIGHT join,
-//! which PostgreSQL flips into a LEFT one, is not removed here.
+//! written or reduced from a FULL one, is the LEFT join of its sides
+//! swapped (`reduce_outer_joins_pass2` flips it, RP-1166): its inner side
+//! is `larg` and the side it keeps `rarg`.
 //!
 //! Recognised here: an ON equality whose inner operand is a bare column and
 //! whose other operand is a column of the outer side, a literal or a cast
@@ -118,16 +120,20 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
         };
         let always = table.is_none();
         let table = table.unwrap_or_default();
+        let keep_right = j.jointype == JoinType::JoinRight as i32;
         let mut rewritten: SelectStmt = (**s).clone();
         let mut seen = 0;
         for item in &mut rewritten.from_clause {
-            if replace_join(item, i, &mut seen) {
+            if replace_join(item, i, keep_right, &mut seen) {
                 break;
             }
         }
         // A CTE read only there is read nowhere now (`inline_cte` leaves
         // no CTE behind).
-        if let Some(N::RangeVar(rv)) = j.rarg.as_deref().and_then(|r| r.node.as_ref()) {
+        if let Some(N::RangeVar(rv)) = sides(j)
+            .map(|(_, inner)| inner)
+            .and_then(|r| r.node.as_ref())
+        {
             if ctes
                 .iter()
                 .any(|(c, refs)| c.ctename == rv.relname && *refs == 1)
@@ -163,15 +169,32 @@ fn collect_joins<'a>(n: &'a Node, out: &mut Vec<&'a JoinExpr>) {
     }
 }
 
+/// A LEFT or RIGHT join's outer side and its inner side. A RIGHT join is
+/// the LEFT join of its sides swapped (`reduce_outer_joins_pass2`).
+fn sides(j: &JoinExpr) -> Option<(&Node, &Node)> {
+    let (l, r) = (j.larg.as_deref()?, j.rarg.as_deref()?);
+    match JoinType::try_from(j.jointype).ok()? {
+        JoinType::JoinLeft => Some((l, r)),
+        JoinType::JoinRight => Some((r, l)),
+        _ => None,
+    }
+}
+
 /// The `target`-th join (in [`collect_joins`]'s order) replaced by its
-/// outer side.
-fn replace_join(n: &mut Node, target: usize, seen: &mut usize) -> bool {
+/// outer side: `larg`, or `rarg` when `keep_right` (a RIGHT join as
+/// `reduce_outer_joins` leaves it).
+fn replace_join(n: &mut Node, target: usize, keep_right: bool, seen: &mut usize) -> bool {
     let Some(N::JoinExpr(j)) = n.node.as_mut() else {
         return false;
     };
     if *seen == target {
-        if let Some(larg) = j.larg.take() {
-            *n = *larg;
+        let kept = if keep_right {
+            j.rarg.take()
+        } else {
+            j.larg.take()
+        };
+        if let Some(kept) = kept {
+            *n = *kept;
         }
         return true;
     }
@@ -180,7 +203,7 @@ fn replace_join(n: &mut Node, target: usize, seen: &mut usize) -> bool {
         .into_iter()
         .flatten()
     {
-        if replace_join(side, target, seen) {
+        if replace_join(side, target, keep_right, seen) {
             return true;
         }
     }
@@ -189,14 +212,19 @@ fn replace_join(n: &mut Node, target: usize, seen: &mut usize) -> bool {
 
 /// The `target`-th join's ON and inner side dropped, so that what is left
 /// reads only what the query reads outside them: a subquery's own column
-/// references are its own.
-fn clear_quals(n: &mut Node, target: usize, seen: &mut usize) -> bool {
+/// references are its own. The inner side is `larg` when `inner_left` (a
+/// RIGHT join).
+fn clear_quals(n: &mut Node, target: usize, inner_left: bool, seen: &mut usize) -> bool {
     let Some(N::JoinExpr(j)) = n.node.as_mut() else {
         return false;
     };
     if *seen == target {
         j.quals = None;
-        j.rarg = None;
+        if inner_left {
+            j.larg = None;
+        } else {
+            j.rarg = None;
+        }
         return true;
     }
     *seen += 1;
@@ -204,7 +232,7 @@ fn clear_quals(n: &mut Node, target: usize, seen: &mut usize) -> bool {
         .into_iter()
         .flatten()
     {
-        if clear_quals(side, target, seen) {
+        if clear_quals(side, target, inner_left, seen) {
             return true;
         }
     }
@@ -746,8 +774,8 @@ fn literal_type(c: &pg_query::protobuf::AConst) -> Option<String> {
     }
 }
 
-/// Whether `j`, the `index`-th of `joins`, is a LEFT JOIN that is
-/// removable: `Some((None, _))` whatever any index says (its inner side is
+/// Whether `j`, the `index`-th of `joins`, is a LEFT JOIN (or a RIGHT
+/// one, its sides swapped) that is removable: `Some((None, _))` whatever any index says (its inner side is
 /// one row), `Some((Some(table), fixed))` if `table` is unique on `fixed`.
 fn removable(
     s: &SelectStmt,
@@ -757,20 +785,18 @@ fn removable(
     ctes: &[(&CommonTableExpr, usize)],
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<(Option<String>, Vec<String>)> {
-    if j.jointype != JoinType::JoinLeft as i32
-        || j.is_natural
-        || j.alias.is_some()
-        || j.join_using_alias.is_some()
-    {
+    if j.is_natural || j.alias.is_some() || j.join_using_alias.is_some() {
         return None;
     }
+    let (larg, rarg) = sides(j)?;
+    let inner_left = j.jointype == JoinType::JoinRight as i32;
     let scope = Scope {
         ctes,
         recursive: s.with_clause.as_ref().is_some_and(|w| w.recursive),
         nested: false,
         lookup,
     };
-    let (refname, pulled) = pulled_item(j.rarg.as_deref()?, &scope, 0)?;
+    let (refname, pulled) = pulled_item(rarg, &scope, 0)?;
     let def = pulled.relation(&refname);
     let cte_names: Vec<String> = ctes.iter().map(|(c, _)| c.ctename.clone()).collect();
     let using = string_names(&j.using_clause);
@@ -793,14 +819,11 @@ fn removable(
     let mut probe = s.clone();
     let mut seen = 0;
     for item in &mut probe.from_clause {
-        if clear_quals(item, index, &mut seen) {
+        if clear_quals(item, index, inner_left, &mut seen) {
             break;
         }
     }
-    if let (Some(with), Some(N::RangeVar(rv))) = (
-        probe.with_clause.as_mut(),
-        j.rarg.as_deref().and_then(|r| r.node.as_ref()),
-    ) {
+    if let (Some(with), Some(N::RangeVar(rv))) = (probe.with_clause.as_mut(), rarg.node.as_ref()) {
         with.ctes.retain(
             |c| !matches!(c.node.as_ref(), Some(N::CommonTableExpr(c)) if c.ctename == rv.relname),
         );
@@ -828,7 +851,7 @@ fn removable(
         column(&base, b)
     };
     let mut outer = Vec::new();
-    let outer_complete = outer_rels(j.larg.as_deref()?, &cte_names, lookup, &mut outer).is_some();
+    let outer_complete = outer_rels(larg, &cte_names, lookup, &mut outer).is_some();
     let mut fixed: Vec<String> = restricted;
     for u in &using {
         let Some(inner) = base_column(u) else {
@@ -864,7 +887,7 @@ fn removable(
                 def: &def,
                 outer: &outer,
                 outer_complete,
-                larg: j.larg.as_deref()?,
+                larg,
                 lookup,
             };
             if let (Some(t), Some(b)) = (other_type(other, &side), base_column(&col.name)) {
@@ -1267,6 +1290,33 @@ mod rp1060_join_removal {
             "select e.b from e left join (select 1 as a) s on s.a = e.a left join k on k.a = s.a",
         ] {
             assert_eq!(always(sql), Vec::<bool>::new(), "{sql}");
+        }
+    }
+
+    /// A RIGHT join is the LEFT join of its sides swapped
+    /// (`reduce_outer_joins_pass2`), so its inner side is `larg` and the
+    /// query keeps `rarg`: a written one, or a FULL join the WHERE reduces
+    /// to one (RP-1166).
+    #[test]
+    fn a_right_join_is_the_left_join_of_its_sides_swapped() {
+        assert_eq!(
+            removals("select e.b from k right join e on e.a = k.a"),
+            one("k", &["a"], "SELECT e.b FROM e")
+        );
+        assert_eq!(
+            removals("select e.b from k full join e on e.a = k.a where e.a > 0"),
+            one("k", &["a"], "SELECT e.b FROM e WHERE e.a > 0")
+        );
+        assert_eq!(
+            removals("select e.b from k right join e on e.a = k.a join h on h.a = e.a"),
+            one("k", &["a"], "SELECT e.b FROM e JOIN h ON h.a = e.a")
+        );
+        for sql in [
+            "select k.b from k right join e on e.a = k.a",
+            "select e.b from k right join e on e.a = k.a where k.b is null",
+            "select e.b from k full join e on e.a = k.a",
+        ] {
+            assert_eq!(removals(sql), Vec::new(), "{sql}");
         }
     }
 }

@@ -2503,22 +2503,6 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
       Backlog-ID: RP-1333
 
-- [ ] **A RIGHT JOIN to a unique key nothing reads is not removed.**
-      `explain (costs off) select e.b from k right join e on e.a = k.a`
-      (`e`, `k` analysed, 1000 rows, `k.a` the primary key) is a `Hash
-      Left Join` of `e` over a Hash of `k` here; on a private PostgreSQL
-      15.20 cluster it is `Seq Scan on e`: `reduce_outer_joins_pass2`
-      flips a RIGHT join into the LEFT join of its sides swapped, which
-      `remove_useless_joins` then removes. Likewise a FULL join the WHERE
-      reduces to a RIGHT one (`k full join e on e.a = k.a where e.a > 0`,
-      `Seq Scan on e` with `Filter: (a > 0)` there). `join_removal.rs`
-      takes only a LEFT join, and `joins::reduced_join_kinds` keeps each
-      side where it is written, so the removal must mirror its checks for
-      the RIGHT kind (the inner side is `larg`, the kept one `rarg`).
-      Found while working RP-1118.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a right join to a key nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a full join a where reduces to a removable right join is removed]
-      Backlog-ID: RP-1166
-
 - [ ] **A USING join's EXPLAIN prints no Hash Cond.** `explain (costs
       off) select e.b, k.b from e left join k using (b)` (`e`, `k`
       analysed, 1000 rows) prints `Hash Left Join` over `e` and a Hash of
