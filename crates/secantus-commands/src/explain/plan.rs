@@ -1939,7 +1939,10 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
             return found;
         }
     }
-    collscan(only_or, false)
+    // An aggregate front mongod runs in SBE scans an `$or` a branch of
+    // which has no index with no SUBPLAN above it (measured 8.2.11,
+    // 2026-11-29, RM-071); `find` keeps the SUBPLAN.
+    collscan(only_or && !q.sbe, false)
 }
 
 /// mongod's plan of a `$near` / `$nearSphere`: the ring search of a geo

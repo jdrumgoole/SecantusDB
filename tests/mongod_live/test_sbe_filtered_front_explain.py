@@ -110,6 +110,11 @@ PIPELINES = [
         {"$group": {"_id": {"$mod": ["$a", 2]}, "n": {"$sum": 1}}},
     ],
     [{"$match": {"b": {"$gte": 0}}}, {"$group": {"_id": {"$mod": ["$a", 3]}, "n": {"$sum": 1}}}],
+    # RM-071 (2026-11-29): a top-level `$or`, right-nested `||`s.
+    [{"$match": {"$or": [{"a": 2}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$or": [{"a": {"$gt": 30}}, {"d.e": 3}, {"s": "4"}]}}, COUNT],
+    [{"$match": {"$or": [{"a": None}, {"b": {"$ne": 1}}]}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"$or": [{"a": {"$exists": False}}, {"t": True}]}}, {"$limit": 3}, COUNT],
 ]
 
 
