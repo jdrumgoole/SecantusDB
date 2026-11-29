@@ -3316,13 +3316,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster after `create schema s85x`.
 The gap tests are in `tests/backlog/test_rp_found_rp1085.py`.
 
-- [ ] **Renaming a domain outside `public` does nothing, and says it
-      worked.** `create domain s85x.dd as int; alter domain s85x.dd rename
-      to ddb` answers `ALTER DOMAIN` and leaves the domain named `dd`, so a
-      following `drop domain s85x.ddb` is 42704. On PostgreSQL 15.20 the
-      domain is `s85x.ddb`. An enum in the same schema renames correctly.
-      Verify: tests/backlog/test_rp_found_rp1085.py::test_rename_non_public_domain
-      Backlog-ID: RP-1218
 - [ ] **A bare type name in `DROP TYPE` reaches `public` when the path does
       not.** After `create type public.pub85x as enum ('a'); set
       search_path = s85x`, `drop type if exists pub85x` drops
@@ -3353,6 +3346,23 @@ The gap tests are in `tests/backlog/test_rp_found_rp1085.py`.
       `recomputeNamespacePath` skips only the implicitly added one.
       Verify: tests/backlog/test_rp_found_rp1085.py::test_explicit_pg_catalog_is_creation_namespace
       Backlog-ID: RP-1222
+
+## Found while working RP-1218 (2026-11-29)
+
+Measured on PostgreSQL 15.20. The gap test is in
+`tests/backlog/test_rp_found_rp1218.py`.
+
+- [ ] **A `DROP TYPE` / `DROP DOMAIN` of a missing type carries a
+      position, and a `public.` qualifier is lost.** `drop domain nosuchd`
+      (and `drop type nosucht`, `drop domain s.nosuchd`) is 42704 with no
+      statement position on PostgreSQL 15.20; here it carries one (13 for
+      `DROP DOMAIN`, 11 for `DROP TYPE`). `drop domain public.nosuchd`
+      reads `type "public.nosuchd" does not exist` there, echoing the name
+      as written; here it is `type "nosuchd"`, the parser folding `public.`
+      into the bare key (`DropStmt` in `secantus-pgplan`), the shape
+      RP-1363 has for relations.
+      Verify: tests/backlog/test_rp_found_rp1218.py::test_drop_missing_type_error
+      Backlog-ID: RP-1365
 
 ## Found while working RP-1048 (2026-11-25)
 

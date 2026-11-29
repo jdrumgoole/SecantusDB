@@ -51,9 +51,10 @@ def answers(dsn: str, statements: list[str]) -> list[Any]:
     return out
 
 
-@pytest.mark.backlog("RP-1218")
+@pytest.mark.backlog_fixed("RP-1218")
 def test_rename_non_public_domain(dsn: str) -> None:
-    """`ALTER DOMAIN s.d RENAME TO e` renames the domain in its schema."""
+    """`ALTER DOMAIN s.d RENAME TO e` renamed the domain in its schema
+    (it answered ALTER DOMAIN and left the name as it was)."""
     got = answers(
         dsn,
         [
@@ -64,6 +65,41 @@ def test_rename_non_public_domain(dsn: str) -> None:
         ],
     )
     assert got == ["CREATE DOMAIN", "ALTER DOMAIN", [("ddb",)]]
+
+
+@pytest.mark.backlog_fixed("RP-1218")
+def test_renamed_non_public_domain_follows_its_column(dsn: str) -> None:
+    """A renamed non-public domain kept its check and its column, answered
+    to its new name only, and dropped by it. (A DROP of the old name is
+    left out: its 42704 carries a position PostgreSQL omits, RP-1365.)"""
+    got = answers(
+        dsn,
+        [
+            "create domain s85x.dd as int check (value > 0)",
+            "create table s85x.t (a s85x.dd)",
+            "alter domain s85x.dd rename to ddb",
+            "insert into s85x.t values (1)",
+            "insert into s85x.t values (-1)",
+            "select format_type(atttypid, atttypmod) from pg_attribute"
+            " where attrelid = 's85x.t'::regclass and attname = 'a'",
+            "select 3::s85x.ddb",
+            "select 3::s85x.dd",
+            "alter domain s85x.ddb rename to ddb",
+            "drop domain s85x.ddb cascade",
+        ],
+    )
+    assert got == [
+        "CREATE DOMAIN",
+        "CREATE TABLE",
+        "ALTER DOMAIN",
+        "INSERT 0 1",
+        ("23514", 'value for domain s85x.ddb violates check constraint "dd_check"', None),
+        [("s85x.ddb",)],
+        [(3,)],
+        ("42704", 'type "s85x.dd" does not exist', "11"),
+        ("42710", 'type "ddb" already exists', None),
+        "DROP DOMAIN",
+    ]
 
 
 @pytest.mark.backlog("RP-1219")
