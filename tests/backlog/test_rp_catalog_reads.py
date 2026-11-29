@@ -3828,25 +3828,85 @@ def test_an_index_scan_with_a_filter_counts_one_index_scan(rust_pg: Any, query: 
     assert (after[0] - before[0], after[1] - before[1]) == (0, 1)
 
 
-# Found while working RP-1097: a fresh PostgreSQL 15.20 cluster's
-# `relpages`, `reltuples` and `relallvisible` of the four catalogs whose
-# `pg15_class_sizes.tsv` literal came from the shared reference cluster
-# (private cluster, 2026-11-27, `initdb` then `select ... from pg_class`).
+# Found while working RP-1097: a fresh cluster's `relpages`, `reltuples`
+# and `relallvisible` of the four catalogs, and of their indexes, whose
+# `pg15_class_sizes.tsv` literal came from a database of the shared
+# reference cluster (private PostgreSQL 15.20 cluster, 2026-11-29,
+# `initdb` then `select ... from pg_class`; a second `initdb` gives the
+# same). `pg_statistic` is 15.19's: the server's catalogs are 15.19's
+# `initdb` (`pg15_catalog_heaps.txt`, from a fresh 15.19 cluster), whose
+# closing VACUUM FREEZE found the 404 rows on 19 blocks, all visible;
+# 15.20's `initdb` lays the same 404 rows on 20 (and `pg_attribute` on 65
+# blocks against 15.19's 56, with one more `pg_proc` row), so its 20 / 404
+# / 20 is another release's heap.
 FRESH_CLUSTER_SIZES = [
     ("pg_shdepend", 0, 0.0, 0),
+    ("pg_shdepend_depender_index", 1, 0.0, 0),
+    ("pg_shdepend_reference_index", 1, 0.0, 0),
     ("pg_authid", 1, 13.0, 1),
     ("pg_auth_members", 1, 3.0, 1),
-    ("pg_statistic", 20, 404.0, 20),
+    ("pg_statistic", 19, 404.0, 19),
+    ("pg_authid_rolname_index", 2, 13.0, 0),
+    ("pg_authid_oid_index", 2, 13.0, 0),
+    ("pg_statistic_relid_att_inh_index", 1, 0.0, 0),
 ]
 
 
-@pytest.mark.backlog("RP-1144")
+@pytest.mark.backlog_fixed("RP-1144")
 def test_a_fresh_servers_pg_class_holds_a_fresh_clusters_sizes(tmp_path: Any) -> None:
+    """Fixed: the shared catalogs, `pg_statistic` and their indexes showed
+    the reference cluster's sizes (`pg_shdepend` 5 / 494 / 5, `pg_authid`
+    1 / 16 / 0, `pg_statistic` 27 / 411 / 27), so a database-wide
+    ANALYZE's `vac_update_relstats` check found them changed. They now
+    hold what `initdb` leaves, which a first ANALYZE measures again."""
     from tests.test_rust_pgserver_slice import _Server
 
     with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
         got = conn.execute(
             "select relname::text, relpages, reltuples::float8, relallvisible "
-            "from pg_class where oid in (1214, 1260, 1261, 2619) order by oid"
+            "from pg_class where oid in (1214, 1232, 1233, 1260, 1261, 2619, "
+            "2676, 2677, 2696) order by oid"
         ).fetchall()
     assert [tuple(r) for r in got] == FRESH_CLUSTER_SIZES
+
+
+# Found while working RP-1144: `initdb`'s `pg_depend` rows that are not a
+# function's, by depender and referenced catalog and dependency type, as a
+# fresh PostgreSQL 15.20 cluster holds them (private cluster, 2026-11-29):
+# the system views' and `information_schema`'s rewrite rules and row types,
+# the snowball text search objects, the TOAST tables and `plpgsql`. A
+# function's rows are left out: 15.20 has one more built-in function than
+# 15.19, whose catalogs the server serves.
+INITDB_DEPENDENCIES = [
+    ("pg_class", "pg_class", "a", 8),
+    ("pg_class", "pg_class", "i", 4),
+    ("pg_class", "pg_namespace", "n", 69),
+    ("pg_class", "pg_type", "n", 684),
+    ("pg_constraint", "pg_type", "a", 2),
+    ("pg_language", "pg_extension", "e", 1),
+    ("pg_language", "pg_proc", "n", 3),
+    ("pg_rewrite", "pg_class", "a", 2),
+    ("pg_rewrite", "pg_class", "i", 140),
+    ("pg_rewrite", "pg_class", "n", 395),
+    ("pg_rewrite", "pg_proc", "n", 31),
+    ("pg_rewrite", "pg_type", "n", 118),
+    ("pg_ts_config", "pg_ts_dict", "n", 30),
+    ("pg_ts_dict", "pg_ts_template", "n", 28),
+    ("pg_ts_template", "pg_proc", "n", 2),
+    ("pg_type", "pg_class", "i", 144),
+    ("pg_type", "pg_namespace", "n", 5),
+    ("pg_type", "pg_type", "i", 149),
+]
+
+
+@pytest.mark.backlog("RP-1329")
+def test_a_fresh_database_holds_initdbs_dependencies(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
+        got = conn.execute(
+            "select classid::regclass::text, refclassid::regclass::text, deptype::text, "
+            "count(*) from pg_depend where classid <> 'pg_proc'::regclass "
+            "group by 1, 2, 3 order by 1, 2, 3"
+        ).fetchall()
+    assert [tuple(r) for r in got] == INITDB_DEPENDENCIES

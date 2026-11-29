@@ -304,7 +304,14 @@ def other_descriptions(conn: psycopg.Connection) -> None:
 
 def class_sizes(conn: psycopg.Connection) -> None:
     """Each built-in relation's `relpages`, `reltuples` and `relallvisible`
-    as `initdb`'s VACUUM left them, which the planner reads (RP-314)."""
+    as `initdb`'s VACUUM left them, which the planner reads (RP-314).
+
+    Dump them from a PRIVATE, freshly `initdb`'d cluster: on a shared one
+    the shared catalogs (`pg_authid`, `pg_shdepend`, ...) hold that
+    cluster's roles, and `pg_statistic` its databases' ANALYZEs, whatever
+    the database (RP-1144). The sizes must be the same release's as the
+    heaps (`pg15_catalog_heaps.txt`): 15.20 lays `pg_statistic` and
+    `pg_attribute` on more blocks than 15.19."""
     out = [
         f"{oid}\t{pages}\t{tuples}\t{allvisible}\n"
         for oid, pages, tuples, allvisible in conn.execute(

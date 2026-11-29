@@ -1835,23 +1835,25 @@ a regression test.
       RP-1141.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_superuser_signals_the_launchers
       Backlog-ID: RP-1323
-- [ ] **A fresh server's `pg_class` shows another cluster's size for four
-      catalogs.** `pg15_class_sizes.tsv`, from which `pg_class` takes each
-      built-in catalog's `relpages`, `reltuples` and `relallvisible`, was
-      dumped from a database of the shared reference cluster, whose shared
-      catalogs hold that cluster's roles and dependencies. A fresh
-      PostgreSQL 15.20 cluster (private, 2026-11-27) shows `pg_shdepend`
-      0 / 0 / 0, `pg_authid` 1 / 13 / 1, `pg_auth_members` 1 / 3 / 1 and
-      `pg_statistic` 20 / 404 / 20; here 5 / 494 / 5, 1 / 16 / 0, 1 / 3 / 0
-      and 27 / 411 / 27. Since RP-1097 the gap also moves a database-wide
-      ANALYZE's `vac_update_relstats` check, which compares its measure
-      with what `pg_class` holds: the first one also invalidates
-      `pg_authid`, `pg_auth_members` and `pg_statistic`, whose measure
-      differs only from the wrong literal. The planner sizes those
-      catalogs from the same literal (RP-314), so a fix re-measures their
-      estimates too (found while working RP-1097).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_pg_class_holds_a_fresh_clusters_sizes
-      Backlog-ID: RP-1144
+- [ ] **A fresh database's `pg_depend` holds 4 of `initdb`'s 1831 rows.**
+      Only `plpgsql`'s extension membership is there. A fresh PostgreSQL
+      15.20 cluster (private, 2026-11-29) also holds the system views' and
+      `information_schema`'s rewrite rules' dependencies (`pg_rewrite` on
+      `pg_class`, `pg_type`, `pg_proc`: 686), their relations' on their row
+      types and schemas (`pg_class` on `pg_type`, `pg_namespace`, and on
+      `pg_class`: 765), the row and array types' (298), the
+      snowball text search objects' (60), `plpgsql`'s on its handler
+      functions (3) and two domain constraints' (2), with 16 functions'
+      rows (15.20 has one more built-in function than 15.19). A
+      database-wide ANALYZE measures 4 rows where `pg_class` holds
+      initdb's 1831 and re-measures the catalog, which a fresh cluster's
+      first ANALYZE does not. The same first ANALYZE re-measures
+      `pg_collation` (911 rows here, 1283 on the box's cluster) and
+      `pg_description` (5137, 5233), whose rows `initdb` takes from the
+      operating system's locales, so which set a fresh server should hold
+      needs its own probe (found while working RP-1144).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_database_holds_initdbs_dependencies
+      Backlog-ID: RP-1329
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the
       built-in catalogs. A plain `ANALYZE` (or `VACUUM ANALYZE`)
