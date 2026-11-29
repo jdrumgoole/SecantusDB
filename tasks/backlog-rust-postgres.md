@@ -3271,18 +3271,45 @@ tests are in `tests/backlog/test_rp_found_rp1226.py`.
       Verify: tests/backlog/test_rp_found_rp1226.py::test_view_column_over_an_array_of_a_domain
       Backlog-ID: RP-1353
 
-## Found while working RP-1089 (2026-11-27)
+## Found while working RP-1217 (2026-11-29)
 
-Measured on PostgreSQL 15.20; it needs no objects. The gap tests are in
-`tests/backlog/test_rp_found_rp1089.py`.
+Measured on PostgreSQL 15.20. The gap tests are in
+`tests/backlog/test_rp_found_rp1217.py`; each runs in a transaction it
+rolls back.
 
-- [ ] **`CREATE RULE` on a missing relation reports a position.** `create
-      rule r as on insert to nosuch do instead nothing` is 42P01 `relation
-      "nosuch" does not exist` with no position on PostgreSQL 15.20 (the
-      relation is opened by name, `RangeVarGetRelid` in `DefineRule`, outside
-      any expression); here it is at 35, the relation's name.
-      Verify: tests/backlog/test_rp_found_rp1089.py::test_create_rule_missing_relation_unpositioned
-      Backlog-ID: RP-1217
+- [ ] **A rule action's missing relation or column is accepted, or
+      misreported.** `create table t1217(x int); create rule r1217 as on
+      insert to t1217 do instead insert into nosuch1217 values (1)` is 42P01
+      `relation "nosuch1217" does not exist` at 64 on PostgreSQL 15.20
+      (`transformRuleStmt` analyses each action, `parserOpenTable`); here
+      it answers `CREATE RULE` and stores a rule whose action cannot run.
+      `create rule r1217 as on select to t1217 do instead select nosuchcol` is
+      42703 `column "nosuchcol" does not exist` at 59 there; here it is
+      the 42P17 `_RETURN` name check that PostgreSQL raises later. The
+      analysis (`nodetostring` `range_var_get_relid`, a column's lookup)
+      returns `unsupported` for a name it cannot find, which
+      `statement_rule_trees` takes as "no trees" and lets the statement go
+      ahead (its catalog snapshot is not trusted to hold every relation),
+      so the fix is to make the analysis catalog complete enough to refuse.
+      Verify: tests/backlog/test_rp_found_rp1217.py::test_rule_action_missing_name_refused
+      Backlog-ID: RP-1361
+- [ ] **A rule on a system catalog is accepted.** `create rule r as on
+      insert to pg_class do instead nothing` is 42501 `permission denied:
+      "pg_class" is a system catalog` on PostgreSQL 15.20
+      (`DefineQueryRewrite`, `IsSystemRelation` without
+      `allow_system_table_mods`); here it answers `CREATE RULE`.
+      Verify: tests/backlog/test_rp_found_rp1217.py::test_rule_on_system_catalog_refused
+      Backlog-ID: RP-1362
+- [ ] **A `public.`-qualified missing relation loses its schema in the
+      42P01.** `select * from public.nosuch1217` (and `insert into`,
+      `alter table`, `create index on`, `comment on table`) is `relation
+      "public.nosuch1217" does not exist` on PostgreSQL 15.20, which
+      echoes the name as written; here it is `relation "nosuch1217" does
+      not exist`, the catalog key `public` names being stored bare. Another
+      schema keeps its qualification (`s.nosuch` reads `"s.nosuch"`).
+      `CREATE RULE` already reads the name back from the statement's text.
+      Verify: tests/backlog/test_rp_found_rp1217.py::test_public_qualified_missing_relation_named_as_written
+      Backlog-ID: RP-1363
 
 ## Found while working RP-1085 (2026-11-27)
 
