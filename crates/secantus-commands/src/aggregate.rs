@@ -1074,12 +1074,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 sort,
                                 projection: front.projection.as_ref(),
                                 // A front SBE runs is tried through the
-                                // plan cache too (RM-363), but one that
-                                // takes a skip or a limit keeps its read:
-                                // its entry's reads are the trial's to
-                                // that limit, which this read does not
-                                // bound (RM-340).
-                                cached: !sbe_read || (front.skip == 0 && front.limit == 0),
+                                // plan cache too (RM-363), its trial bounded
+                                // by the front's skip and limit.
+                                cached: true,
                                 distinct: None,
                                 sbe: sbe_read,
                             },
@@ -1124,6 +1121,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     // A sort or filter the read refuses is the pipeline's
                     // to report: read as if neither had been moved.
                     Some(sort) => read(Some(sort), lead.limit).or_else(|_| read(None, 0)),
+                    // A front that limits what an unsorted read hands on
+                    // bounds the read, as mongod's plan stops at its LIMIT
+                    // (RM-363); the pipeline's own stages still skip and
+                    // limit what it returns.
+                    None if front.sort.is_none() && front.limit > 0 => {
+                        read(None, front.skip.saturating_add(front.limit))
+                    }
                     None => read(None, 0),
                 }
                 .map_err(|e| {
