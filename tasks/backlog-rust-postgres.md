@@ -4500,8 +4500,8 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 
 ## Found while working RP-1167 (2026-11-29)
 
-- [ ] **A test run that dies leaves its servers running, and the four
-      servers of one live gate died of a WiredTiger panic unexplained.**
+- [ ] **The four servers of one live gate died of a WiredTiger panic,
+      unexplained.**
       23 of the 24 `secantusd-pg` panics on this Mac (2026-11-25..29, in
       `~/Library/Logs/DiagnosticReports/`) and 14 of the 20 `secantusd-mdb`
       ones were ORPHANS (`parentProc` launchd): their test run had died
@@ -4513,17 +4513,21 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       `::test_an_orphaned_server_is_stopped_and_its_tree_kept`); a panic's
       cause is kept in `secantus-panic.log` and the harness's report
       (`tests/test_rust_pgserver_slice.py::test_a_wiredtiger_panic_names_its_cause`).
-      Two parts remain. (1) A server should not outlive the run that
-      started it: a harness-started server exits when its parent goes, as
-      RM-804's watchdog does for the reference mongods (`secantusd-mdb`'s
-      side is filed in its own backlog). (2) At 13:39:41 on 2026-11-29 the four module
-      servers of `tests/backlog/test_rp_explain_costs.py` in RP-1167's
-      gate died together while their gate ran (verify: 136 `REGRESSED`,
-      12 `BROKEN`; the rerun was green). The one report from that second
-      is an orphan's (launched 13:34:10, parent launchd), so whether the
-      live servers died of the same deletion is not shown; the next such
-      gate log or `secantus-panic.log` names the file and errno.
-      Verify: none -- (1) needs a run killed under its servers, (2) is intermittent; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
+      Since 2026-11-29 a server the PG tests start does not outlive its
+      test process either: `tests/server_pipes.py::watch_server` starts
+      RM-804's watchdog beside every `secantusd-pg` the harness spawns
+      (`_Server` and the six files that spawn it themselves), which stops it
+      and removes a temp store when the owner dies
+      (`tests/test_rust_pgserver_slice.py::test_a_killed_owner_takes_its_server_with_it`;
+      `secantusd-mdb`'s side is RM-897). What remains: at 13:39:41 on
+      2026-11-29 the four module servers of
+      `tests/backlog/test_rp_explain_costs.py` in RP-1167's gate died
+      together while their gate ran (verify: 136 `REGRESSED`, 12 `BROKEN`;
+      the rerun was green). The one report from that second is an
+      orphan's (launched 13:34:10, parent launchd), so whether the live
+      servers died of the same deletion is not shown; the next such gate
+      log or `secantus-panic.log` names the file and errno.
+      Verify: none -- intermittent, not reproduced on demand; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
 
 - [ ] **A USING join is planned unlike the same join written with ON.**

@@ -20,10 +20,13 @@ before it that names the failing file, otherwise went nowhere (RP-1344).
 from __future__ import annotations
 
 import collections
+import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+from pathlib import Path
 
 #: The lines of a server's output :func:`drain` keeps, newest last.
 TAIL_LINES = 200
@@ -73,4 +76,46 @@ def crash_report(proc: subprocess.Popen, what: str) -> str | None:
     return (
         f"{what} (pid {proc.pid}) died of {signal.Signals(-rc).name} while in use; "
         f"the last of its output:\n{tail}"
+    )
+
+
+#: The watchdog that stops a server whose test process died without its
+#: teardown (`tests/_mongod_watchdog.py`, RM-804's), and the ones running.
+_WATCHDOG = Path(__file__).with_name("_mongod_watchdog.py")
+_WATCHDOGS: list[subprocess.Popen[bytes]] = []
+
+
+def watch_server(proc: subprocess.Popen, home: os.PathLike[str] | str) -> None:
+    """Stop `proc` if this process dies first, and remove `home` too when it
+    is under the temp directory (a store elsewhere is kept).
+
+    Call it right after starting a server. A run that died without stopping
+    its servers left them running, reparented to PID 1; the temp sweep then
+    deleted the dead run's tree under them and they died of a WiredTiger
+    panic: 23 of 24 `secantusd-pg` crash reports on one Mac (RP-1344).
+    POSIX only, as the watchdog is.
+    """
+    if sys.platform == "win32":
+        return
+    temp = os.path.realpath(tempfile.gettempdir())
+    store = os.path.realpath(home)
+    keep = store == temp or os.path.commonpath([temp, store]) != temp
+    # A finished watchdog is reaped here, or a module of servers leaves one
+    # zombie each.
+    _WATCHDOGS[:] = [w for w in _WATCHDOGS if w.poll() is None]
+    _WATCHDOGS.append(
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                str(_WATCHDOG),
+                str(os.getpid()),
+                str(proc.pid),
+                "-" if keep else store,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     )

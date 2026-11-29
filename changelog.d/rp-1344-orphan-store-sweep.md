@@ -15,3 +15,7 @@ reports on one Mac in five days.
   reclaims it. Fixes RP-1344 in part
   (`tests/test_clean_pytest_tmp.py::test_a_dead_run_whose_server_still_runs_is_not_swept`,
   `tests/test_clean_pytest_tmp.py::test_an_orphaned_server_is_stopped_and_its_tree_kept`).
+- A `secantusd-pg` the tests start no longer outlives a test process
+  killed before its teardown: the harness starts RM-804's watchdog beside
+  each one, which stops it and removes a temp store. Fixes RP-1344 in part
+  (`tests/test_rust_pgserver_slice.py::test_a_killed_owner_takes_its_server_with_it`).
