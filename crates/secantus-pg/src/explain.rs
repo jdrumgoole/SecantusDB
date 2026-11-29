@@ -1412,6 +1412,29 @@ fn unqualify(text: &str, alias: &str) -> String {
     out
 }
 
+/// The `Join Filter` of a Nested Loop whose ON keeps equalities beside
+/// one an equivalence class with a constant replaced (RP-1138): each a
+/// class of its own, which `generate_join_implied_equalities` turns back
+/// into a clause with the outer relation's member first
+/// (`create_join_clause`), in the order the classes were made. `pairs`
+/// are `(left, right)` operands; `b_outer` puts the right ones first.
+pub(crate) fn class_join_filter(pairs: &[(String, String)], b_outer: bool) -> String {
+    let parts: Vec<String> = pairs
+        .iter()
+        .map(|(l, r)| {
+            if b_outer {
+                format!("({r} = {l})")
+            } else {
+                format!("({l} = {r})")
+            }
+        })
+        .collect();
+    match parts.as_slice() {
+        [one] => one.clone(),
+        many => format!("({})", many.join(" AND ")),
+    }
+}
+
 /// A `Join Filter`'s conjuncts: `((x) AND (y))` is `(x)` and `(y)`; one
 /// conjunct is itself.
 pub(crate) fn split_conjuncts(text: &str) -> Vec<String> {
@@ -3898,6 +3921,28 @@ pub(crate) fn attach_join_where(
             }
             n.details.push((label.into(), combine(&parts)));
         }
+    }
+}
+
+#[cfg(test)]
+mod class_join_filter_tests {
+    use super::class_join_filter;
+
+    /// A further ON equality is printed outer side first, several joined
+    /// by AND in ON order (RP-1138).
+    #[test]
+    fn the_outer_side_is_first() {
+        let one = [("e.b".to_string(), "k.b".to_string())];
+        assert_eq!(class_join_filter(&one, false), "(e.b = k.b)");
+        assert_eq!(class_join_filter(&one, true), "(k.b = e.b)");
+        let two = [
+            ("e.b".to_string(), "k.b".to_string()),
+            ("e.c".to_string(), "k.c".to_string()),
+        ];
+        assert_eq!(
+            class_join_filter(&two, false),
+            "((e.b = k.b) AND (e.c = k.c))"
+        );
     }
 }
 

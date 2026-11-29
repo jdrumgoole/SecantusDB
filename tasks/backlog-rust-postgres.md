@@ -2271,13 +2271,13 @@ a regression test.
       (e.a = k.a))` and `rows=1` here; a private PostgreSQL 15.20 cluster
       prints `Hash Join (cost=27.50..45.14 rows=1000 width=6)`, `Hash
       Cond: (e.a = k.a)`, the two clauses one equivalence class
-      (`process_equivalence`) and one join clause. With `where e.a = 3`
-      it is the unpriced Hash Join over the doubled condition here, where
-      PostgreSQL prints the single ON's Nested Loop into `Index Scan using
-      k_pkey`, `Index Cond: (a = 3)`. A repeated WHERE equality is folded
-      on the narrow path (RP-1150, `fold_repeated_equalities`); the ON's
-      keys are collected apart from it. Found while working RP-1150.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join's on equality written twice], tests/backlog/test_rp_explain_costs.py::test_plan[a join's on equality written twice beside a class constant]
+      (`process_equivalence`) and one join clause. (With `where e.a = 3`
+      the repeat is folded since RP-1138, in `joined_implied_estimate`,
+      and the plan is PostgreSQL's Nested Loop.) A repeated WHERE equality
+      is folded on the narrow path (RP-1150, `fold_repeated_equalities`);
+      the ON's keys are collected apart from it, and `hash_join_estimate`
+      does not fold them. Found while working RP-1150.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join's on equality written twice]
       Backlog-ID: RP-1314
 
 - [ ] **A comma chain whose class a WHERE constant fixes stays Hash
@@ -2310,25 +2310,38 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a comma item hashes on the where's equality], tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a comma item takes the where's class constant]
       Backlog-ID: RP-1154
 
-- [ ] **A join a class constant fixes stays a Hash Join under an ORDER BY
-      or LIMIT, or beside a second ON equality.** `explain (costs off)
-      select e.b, k.b from e join k on e.a = k.a where e.a = 3 order by e.b
-      limit 2` (`e`, `k` analysed, 1000 rows) prints a `Hash Join` on `(e.a
-      = k.a)` under the Sort, its Hash over an `Index Scan using k_pkey on
-      k` that prints no `Index Cond`; a private PostgreSQL 15.20 cluster
-      prints the Nested Loop the query gets without them (RP-1065), `Index
-      Cond: (a = 3)` on `k`. `... on e.a = k.a and e.b = k.b where e.a =
-      3` is the same here, `Hash Cond: ((e.a = k.a) AND (e.b = k.b))`; on
-      PostgreSQL a Nested Loop with `Join Filter: (e.b = k.b)` into the
-      same index scan. Both are declined by the class-constant drawing
-      (`joined_implied_estimate`), which takes one ON equality and no ORDER
-      BY or LIMIT. Found while working RP-966. A LEFT JOIN whose WHERE
-      fixes its outer key is the same under a LIMIT (`... left join k on
-      e.a = k.a where e.a = 3 limit 5`): an unpriced `Hash Left Join` here,
-      RP-1103's Nested Loop Left Join under the Limit on PostgreSQL 15.20
-      (`join_select_hash_estimate` refuses a LIMIT).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join under a limit is a nested loop], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a second on equality is a nested loop]
-      Backlog-ID: RP-1138
+- [ ] **A class-constant join is still unpriced where its further ON
+      equality wins a hash join, orders it, or holds a constant, and
+      under an aggregate, a LEFT join's ORDER BY and LIMIT, or VERBOSE.**
+      RP-1138 drew the Nested Loop a WHERE constant's class leaves under a
+      LIMIT and beside further ON equalities (`joined_implied_estimate`,
+      the loop weighed against the hash and merge paths with
+      `nest_loop_kept`). Still a `Hash Join` on every ON equality, costs
+      0, where a private PostgreSQL 15.20 cluster prints otherwise (`e`,
+      `k` analysed, 1000 rows):
+      `select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where
+      d1.a = 1` (1000 rows each, `a = g % 2`) is a `Hash Join` on `(d1.b =
+      d2.b)` alone over both scans filtered `(a = 1)`: the hash path won,
+      which the drawing has no form for. `... on e.a = k.a and e.b = k.b
+      where e.a = 3 order by e.b` sorts the Nested Loop: `joined_sort_select`
+      refuses an ORDER BY of a join key. `... where e.a = 3 and k.b =
+      'v3'` puts the second equality in a class with a constant too: a
+      Nested Loop with no Join Filter, `e` filtered `((a = 3) AND (b =
+      'v3'::text))` and `k` `Filter: (b = 'v3'::text)` beside its `Index
+      Cond`. `select count(*) from e join k on e.a = k.a and e.b = k.b
+      where e.a = 3` is the Aggregate over the Nested Loop (the RP-1104
+      block reaches no estimate for it). `... from e left join k on e.a =
+      k.a where e.a = 3 order by e.b limit 5` is RP-1103's Nested Loop
+      Left Join under the Sort and Limit: with ORDER BY and LIMIT it is
+      planned as joined rows, which the LIMIT's lift does not price. Also
+      unmodelled: VERBOSE over a loop with a Join Filter (PostgreSQL adds
+      `Inner Unique: true` and the loop's `Output`), a self join (`e join e
+      e2 on e.a = e2.a and e.b = e2.b where e.a = 3`: two filtered Seq
+      Scans), and a LIMIT smaller than the join's rows, whose fractional
+      path is not weighed (the lift leaves such a plan as it was). Found
+      while working RP-1138.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join sorted by its further equality's key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality holds a constant], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a class constant join with a further equality], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant left join sorted under a limit]
+      Backlog-ID: RP-1320
 
 - [ ] **A scan a class constant filters beside another qual is priced
       for one operator too many.** `explain select e.b, k.b from e join k
