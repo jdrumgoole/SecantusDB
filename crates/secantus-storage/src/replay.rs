@@ -48,6 +48,35 @@ fn build_uuid(o: &Document) -> Option<[u8; 16]> {
     }
 }
 
+/// A time-series collection's index is logged only as its buckets' (RM-740,
+/// as mongod 8.2.11 logs it): replaying an index on `system.buckets.<name>`
+/// also makes the collection's own, its key read back from the buckets'.
+fn time_series_index(storage: &Storage, db: &str, coll: &str, spec: &Document) -> Result<()> {
+    let Some(name) = coll.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX) else {
+        return Ok(());
+    };
+    let Ok(ts) = storage
+        .get_collection_options(db, name)
+        .map(|o| o.get_document("timeseries").cloned())
+    else {
+        return Ok(());
+    };
+    let Ok(ts) = ts else { return Ok(()) };
+    let Some(own) = secantus_core::viewdefs::collection_index_spec(spec, &ts) else {
+        return Ok(());
+    };
+    let (Ok(ix_name), Ok(key)) = (own.get_str("name"), own.get_document("key")) else {
+        return Ok(());
+    };
+    let options: Document = own
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "v" | "key" | "name"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    storage.create_index(db, name, ix_name, key, &options)?;
+    Ok(())
+}
+
 /// Apply a `c` (command) oplog entry's `o` to the matching Storage DDL. Mirrors
 /// the `c` shapes Storage emits (create / drop / dropDatabase / createIndexes /
 /// dropIndexes / collMod / renameCollection).
@@ -71,6 +100,19 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
                 options.insert(k.clone(), v.clone());
             }
         }
+        // A time-series collection is logged as its buckets' create, with
+        // the options mongod keeps for them (RM-740): the collection's own
+        // definition is made first, then the buckets with theirs. Its view
+        // document is the `system.views` insert that follows.
+        if let Some(name) = coll.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX) {
+            if let Some((own, buckets)) =
+                secantus_core::viewdefs::split_buckets_catalog_options(&options)
+            {
+                storage.create_collection_with_options(db, name, &own)?;
+                storage.create_collection_with_options(db, coll, &buckets)?;
+                return Ok(());
+            }
+        }
         storage.create_collection_with_options(db, coll, &options)?;
     } else if let Ok(coll) = o.get_str("drop") {
         storage.drop_collection(db, coll)?;
@@ -89,6 +131,7 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 storage.create_index(db, coll, name, key, &options)?;
+                time_series_index(storage, db, coll, spec)?;
             }
         }
     } else if let Ok(coll) = o.get_str("startIndexBuild") {
@@ -115,6 +158,7 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 storage.create_index(db, coll, name, key, &options)?;
+                time_series_index(storage, db, coll, spec)?;
             }
         }
         if let Some(uuid) = build_uuid(o) {

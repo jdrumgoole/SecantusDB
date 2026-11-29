@@ -557,6 +557,12 @@ impl CmdStorage for StorageAdapter {
         secantus_storage::take_last_logged_seq()
     }
 
+    fn finish_time_series_create(&self, db: &str, coll: &str) -> Result<(), StorageError> {
+        self.inner
+            .finish_time_series_create(db, coll)
+            .map_err(map_err)
+    }
+
     fn unreplicated(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(secantus_storage::unreplicated()))
     }

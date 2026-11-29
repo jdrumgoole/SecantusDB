@@ -3067,24 +3067,18 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_824_winner_works.py::test_the_winners_works_count_the_final_eof_run
       Backlog-ID: RM-824
 
-- [ ] **A time-series collection's DDL is logged in this server's own
-      shape, not mongod's.** Creating `app.ts` logs a `create` of `ts`
-      (its `timeseries` options and an `idIndex`), a `create` of
-      `system.buckets.ts` with `clusteredIndex` alone, and a
-      `createIndexes` of `ts` beside the buckets' one. mongod 8.2.11 logs
-      the buckets' `create` with the options it keeps for them
-      (`clusteredIndex`, `timeseries`, the bucket `validator`), the
-      buckets' `createIndexes`, then `system.views`' own `create` and the
-      view document's insert, and nothing naming `ts`. The catalog half of
-      this item is done (phase 7: `app.ts` has no table, the buckets'
-      `_mdb_catalog` options and `system.views` match, and mongod opens
-      the store and lists both as it would its own; measured 2026-11-29).
-      The fix moves where the time-series definition lives in the log:
-      replay (`replay.rs`, crash recovery and a killed store) must rebuild
-      the definition from the buckets' `create` and the view insert, the
-      drop and `collMod` paths need the same measurement, and the change
-      events read from these entries (RM-891).
-      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_create_is_logged_as_mongods
+- [ ] **A time-series collection's `collMod` and `drop` are logged in
+      this server's own shape, not mongod's.** Its `create` is logged as
+      mongod's since 2026-11-29 (the buckets' `create` and `createIndexes`,
+      then `system.views`' own and the view's insert; replay rebuilds the
+      collection from them). mongod 8.2.11 logs each `collMod` on
+      `system.buckets.ts` (a changed granularity also as the view
+      document's replacement, before the command) and a drop as the view
+      document's delete, then the buckets' drop. This server logs the
+      `collMod`s on `ts` and drops the buckets, then `ts`. Replay
+      (`replay.rs`) must then rebuild the change from the buckets' entries,
+      and the change events read from them (RM-891).
+      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collmod_and_drop_are_logged_as_mongods
       Backlog-ID: RM-740
 
 - [ ] **A change stream shows a time-series collection's buckets, and
@@ -3093,14 +3087,32 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       dropping it shows on mongod 8.2.11 one `create` of `ts` described by
       its view document (`viewOn: "system.buckets.ts"`, the
       `$_internalUnpackBucket` pipeline; `nsType: "timeseries"`) and one
-      `drop` of `ts`. This server shows the `create` of `ts` with its
-      `timeseries` options and an `idIndex`, then a `create`, a
-      `createIndexes`, the bucket insert and a `drop` of
-      `system.buckets.ts`, and a `createIndexes` of `ts`. The events come
-      from the oplog entries RM-740 reshapes, so it is fixed with or after
-      it.
+      `drop` of `ts`. This server, logging mongod's entries since RM-740,
+      shows a `create` (`nsType: "timeseries"`) and a `createIndexes` of
+      `system.buckets.ts`, the `create` of `ts` from its `system.views`
+      insert but with `nsType: "view"`, the bucket insert, and a `drop` of
+      `system.buckets.ts` before the `drop` of `ts` (measured 2026-11-29).
+      The projector must hide the buckets' events and tag a view document
+      on `system.buckets.*` as `timeseries`.
       Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
       Backlog-ID: RM-891
+
+## Found working RM-740, time-series DDL (2026-11-29)
+
+- [ ] **`batchedDeletesTargetBatchTimeMS` is a constant 5 ms that
+      `setParameter` cannot change.** mongod 8.2.11 answers `getParameter`
+      with it (5) and sets it (0 means no limit); this server refuses both
+      (72, "attempted to set unrecognized parameter"), while its batched
+      delete (`delete_chunk_txn`) stops a batch at the same constant 5 ms. So
+      on a loaded runner ten deletes outrun the budget and split 9 + 1, and
+      `tests/backlog/test_rm_219_apply_ops.py::test_oplog_batched_delete_is_apply_ops`
+      (RM-224, measured unloaded) went red on CI on 2026-11-29 with no
+      change to deletes; it cannot pin the budget as it would on mongod.
+      The fix reads the budget (and `batchedDeletesTargetBatchDocs` /
+      `batchedDeletesTargetStagedDocBytes`) from server parameters, and that
+      test then sets it to 0 on both servers.
+      Verify: tests/backlog/test_rm_found_rm740.py::test_the_batched_delete_time_budget_is_a_server_parameter
+      Backlog-ID: RM-896
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 

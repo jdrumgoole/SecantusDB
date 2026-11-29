@@ -738,6 +738,9 @@ pub fn create_missing_buckets(storage: &dyn Storage) -> Result<usize, CommandErr
                 created += 1;
             }
             sync_bucket_indexes(storage, &db, &coll)?;
+            storage
+                .finish_time_series_create(&db, &coll)
+                .map_err(crate::util::command_error)?;
         }
     }
     Ok(created)
