@@ -1929,6 +1929,26 @@ mod tests {
         assert_eq!(numeric_bytes("0"), 2);
     }
 
+    /// An INSERT the free space map puts on an earlier page lands before
+    /// tuples stored ahead of it (RP-1170): page 0 is left with 152 bytes
+    /// when a 2,000-byte tuple goes past it, page 1 fills, and a 100-byte
+    /// tuple that page 1 cannot hold goes back to page 0, as
+    /// `RelationGetBufferForTuple` places it; a scan then sorts by ctid.
+    #[test]
+    fn an_insert_the_free_space_map_places_earlier_disorders_the_heap() {
+        let mut heap = Heap::default();
+        for _ in 0..4 {
+            heap.insert(1, 800, 2000);
+        }
+        for _ in 0..4 {
+            heap.insert(1, 800, 2000);
+        }
+        assert_eq!(heap.insert(1, 800, 140), tid(1, 5));
+        assert!(!heap.disordered);
+        assert_eq!(heap.insert(1, 800, 100), tid(0, 5));
+        assert!(heap.disordered);
+    }
+
     /// An UPDATE moves a tuple out of the stored order; a scan then sorts
     /// by ctid, a row without one first.
     #[test]

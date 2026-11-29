@@ -2467,23 +2467,31 @@ a regression test.
       takes 2.7 s (4.7 s on a freshly built binary's first launch), the
       same with and without RP-1158's change. Where a start spends 30 s is
       not known: time each startup phase (store open, catalog bootstrap)
-      under a loaded run. Found while working RP-1158.
+      under a loaded run. Seen again in the full `gate_pg.sh` while working
+      RP-1170 (2026-11-29, the M1, `pg-suites` at `-n 4`, load average 4-5):
+      `tests/test_rust_pgserver_slice.py::test_binary_result_columns[select
+      1::int2-1]` failed the same way, 1 of 2,122. Alone, all 19 of its cases
+      pass, and a start takes 2.75 s (median of 5) with and without
+      RP-1170's change. Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
-- [ ] **A LEFT chain over larger tables is joined in another order.**
-      `select x.c, y.c, z.c from u1 x join t4 y on x.b = y.b left join t5 z
-      on z.b = x.a` (never analysed: `u1` 3,000 rows keyed on `a`, `t4`
-      300, `t5` 3,000; setup in the gap test) returns the same 238,311
-      rows as a private PostgreSQL 15.20 cluster in another order:
-      PostgreSQL plans a Merge Join of `y` with the Hash Right Join of `z`
-      and `x` (`Buckets: 4096 (originally 2048)`), its first rows `(u5,
-      x14, z...586)`; here the chain is a Hash Left Join of `z` over the
-      Hash Join of `x` and `y` (EXPLAIN draws it so), its first `(u2145,
-      x14, NULL)`. Which of the search's costs picks the other order is not
-      yet known. Found while working RP-1114.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_left_chain_over_larger_tables_returns_rows_in_postgres_order
-      Backlog-ID: RP-1170
+- [ ] **A two-table hash right join whose table outgrows its buckets
+      returns its rows in another order.** `select x.c, z.c from u1 x left
+      join t5 z on z.b = x.a` (never analysed, 3,000 rows each; setup in
+      the gap test) is a Hash Right Join hashing `x` on both servers, whose
+      3,000 rows outgrow the 2,048 buckets the estimate of 2,040 sized
+      (`Buckets: 4096 (originally 2048)` on a private PostgreSQL 15.20
+      cluster). PostgreSQL returns the probes in `z`'s scan order, then the
+      2,994 rows nothing matched in the grown table's order; here
+      `hash_table_order_on` declines a table holding more rows than its
+      buckets, and `order_general_join_inputs` then keeps the inputs as
+      written, so the rows come out grouped by `x` (`u1` with every `z` it
+      matches first). The three-table chain sizes such a table's tuples
+      (`hash_batches`, RP-1114); the two-table general join carries no
+      hashed-tuple layout. Found while working RP-1170.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres_order
+      Backlog-ID: RP-1335
 
 - [ ] **A FULL chain over a large hashed pair is planned and ordered
       differently.** `select x.c, y.c, z.c from t5 z full join (u1 x join
