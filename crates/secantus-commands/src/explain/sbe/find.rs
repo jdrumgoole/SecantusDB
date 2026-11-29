@@ -368,6 +368,18 @@ pub(super) fn build_sorted(
     keys: &[(String, bool)],
     spec: Option<&Document>,
 ) -> Option<Plan> {
+    sorted(uuid, front, keys, spec, &mut Slots(0)).map(|(plan, _)| plan)
+}
+
+/// [`build_sorted`], its slots taken from `slots`, with the node id of its
+/// top stage: what a `$lookup` over the sort builds on (RM-827).
+pub(super) fn sorted(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    spec: Option<&Document>,
+    slots: &mut Slots,
+) -> Option<(Plan, u32)> {
     let p = match spec.filter(|p| !p.is_empty()) {
         Some(spec) => Some(projection(spec)?),
         None => None,
@@ -393,7 +405,6 @@ pub(super) fn build_sorted(
         limit: 0,
         seek: None,
     };
-    let mut slots = Slots(0);
     let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| path_root(f).to_string()).collect();
     if read.len() != keys.len() {
         return None;
@@ -416,7 +427,7 @@ pub(super) fn build_sorted(
         fields,
         mut env,
         query_plan,
-    } = scan(&under, uuid, read, &mut slots)?;
+    } = scan(&under, uuid, read, slots)?;
     let mut sources = Vec::new();
     for (field, _) in keys {
         sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
@@ -425,8 +436,7 @@ pub(super) fn build_sorted(
     // The projection under the sort: its object is what the sort carries.
     let (root, carried, query_plan) = match before {
         Some(p) => {
-            let (root, result, plan) =
-                p.stage(&fields, record, node, &mut slots, root, query_plan)?;
+            let (root, result, plan) = p.stage(&fields, record, node, slots, root, query_plan)?;
             node += 1;
             (root, result, plan)
         }
@@ -604,17 +614,21 @@ pub(super) fn build_sorted(
     };
     let top = node + u32::from(skip.is_some());
     let (root, result, query_plan) = match after {
-        Some(p) => p.stage(&fields, record, top + 1, &mut slots, root, query_plan)?,
+        Some(p) => p.stage(&fields, record, top + 1, slots, root, query_plan)?,
         None => (root, carried, query_plan),
     };
-    Some(Plan {
-        root,
-        result,
-        env,
-        query_plan,
-        eof: false,
-        collation: None,
-    })
+    let top = top + u32::from(after.is_some());
+    Some((
+        Plan {
+            root,
+            result,
+            env,
+            query_plan,
+            eof: false,
+            collation: None,
+        },
+        top,
+    ))
 }
 
 /// The first component of a dotted path.

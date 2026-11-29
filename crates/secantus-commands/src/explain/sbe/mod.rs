@@ -107,8 +107,9 @@ pub(crate) fn lookup_plan(
     joins: &[Join],
     last: bool,
     collation: Option<&secantus_core::collation::Collation>,
+    sort: Option<&[(String, bool)]>,
 ) -> Option<Plan> {
-    lookup::build(uuid, front, joins, last, collation)
+    lookup::build(uuid, front, joins, last, collation, sort)
 }
 
 /// The plan mongod builds over a collection that does not exist.

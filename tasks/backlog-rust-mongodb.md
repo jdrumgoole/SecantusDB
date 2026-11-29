@@ -1225,12 +1225,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
       Backlog-ID: RM-859
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$sort`,
-      `$project` or `$group` in front, and with a `$project`, `$group`,
-      `$count` or `$sort` after it (a `$sort` moves ahead of the `$lookup`
-      into the query, as a `$skip` or `$limit` does since 2026-11-29; a
-      `$project` after it puts a projection of the fields it reads, plus
-      the local field, under it),
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$project`
+      or `$group` in front, and with a `$project`, `$group` or `$count`
+      after it (a `$project` after it puts a projection of the fields it
+      reads, plus the local field, under it; a `$sort` that reads the
+      `as`, or stands behind an `$addFields`, stays classic behind a
+      `$cursor` holding the `$lookup`'s SBE plan),
       over a query an index serves (`IXSCAN` and `FETCH` under the
       `EQ_LOOKUP`), and with a dotted `as`; this server explains each as a
       classic `$cursor` and `$lookup`. Found 2026-11-26 working RM-683, whose builder takes a

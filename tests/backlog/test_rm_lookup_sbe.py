@@ -6,6 +6,7 @@ compared with mongod 8.2.11 (a one-member replica set, macOS arm64).
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -245,11 +246,9 @@ def test_a_lookup_on_a_large_foreign_collection_is_a_nested_loop_join(
 def _shapes(client: Any) -> dict:
     pipelines = {
         "project after": [_join(), {"$project": {"z": 1}}],
-        "sort after": [_join(), {"$sort": {"a": 1}}],
         "match after on another field": [_join(), {"$match": {"a": 1}}],
         "group after": [_join(), {"$group": {"_id": "$a"}}],
         "count after": [_join(), {"$count": "n"}],
-        "sort before": [{"$sort": {"a": 1}}, _join()],
         "project before": [{"$project": {"a": 1}}, _join()],
         "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
         "as a dotted path": [_join(**{"as": "z.y"})],
@@ -266,12 +265,11 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$sort`, `$project`
-    or `$group` before it, a `$project`, `$group`, `$count` or `$sort`
-    after it (a `$sort` moves ahead of it into the query; a `$project`
-    after it puts a projection of the fields it reads under it), over a
-    query an index serves, and with a dotted `as`; this server explains
-    each as a classic `$cursor` and `$lookup`."""
+    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$project` or
+    `$group` before it, a `$project`, `$group` or `$count` after it (a
+    `$project` after it puts a projection of the fields it reads under it),
+    over a query an index serves, and with a dotted `as`; this server
+    explains each as a classic `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
 
 
@@ -307,6 +305,63 @@ def test_a_skip_or_limit_after_a_lookup_moves_into_the_query(
     `$lookup` and the `$limit` as classic stages until RM-827. Found
     2026-11-26 working RM-683."""
     assert _paged(rust_mongo) == _paged(mongod_rs)
+
+
+def _sbe_text(client: Any, pipeline: list) -> Any:
+    """The SBE plan's text of an `aggregate` over `c`, its collection UUIDs
+    blanked; `None` when the reply is classic."""
+    client.drop_database("rm683lk")
+    db = client.rm683lk
+    db.c.insert_many([{"_id": n, "a": n} for n in range(1, 4)])
+    db.d.insert_many(_FOREIGN)
+
+    def run() -> Any:
+        reply = db.command(
+            "explain",
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            verbosity="queryPlanner",
+        )
+        winning = reply.get("queryPlanner", {}).get("winningPlan", {})
+        sbe = winning.get("slotBasedPlan")
+        if sbe is None:
+            return None
+        return {
+            "queryPlan": winning.get("queryPlan"),
+            "slots": sbe["slots"],
+            "stages": re.sub(r'@"[0-9a-f-]+"', "@uuid", sbe["stages"]),
+        }
+
+    return mongo_answer(run)
+
+
+def _sorted(client: Any) -> dict:
+    shapes = {
+        name: _sbe_text(client, p)
+        for name, p in {
+            "sort after": [_join(), {"$sort": {"a": 1}}],
+            "sort before": [{"$sort": {"a": 1}}, _join()],
+            "sort after, then a limit": [_join(), {"$sort": {"a": -1}}, {"$limit": 2}],
+            "match, then sort after": [{"$match": {"a": {"$gt": 1}}}, _join(), {"$sort": {"a": 1}}],
+            "sort after two": [_join(), _join(), {"$sort": {"a": 1}}],
+        }.items()
+    }
+    pipeline = {"$lookup": {"from": "d", "let": {}, "pipeline": [], "as": "z"}}
+    shapes["sort after a pipeline $lookup"] = _classic(client, [pipeline, {"$sort": {"a": 1}}])
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_sort_after_a_lookup_moves_into_the_query(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 moves a `$sort` right behind a `$lookup` ahead of it
+    when no sort key is the `$lookup`'s `as` (or a path above or below it),
+    and runs the `$lookup` in SBE over a sorted scan, as it does a `$sort`
+    written in front of it; this server listed the `$lookup` and the
+    `$sort` as classic stages until RM-827. Found 2026-11-26 working
+    RM-683."""
+    assert _sorted(rust_mongo) == _sorted(mongod_rs)
 
 
 def _classic(client: Any, pipeline: list) -> Any:

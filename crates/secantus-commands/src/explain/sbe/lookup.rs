@@ -230,28 +230,41 @@ pub(super) fn build(
     joins: &[Join],
     last: bool,
     collation: Option<&Collation>,
+    sort: Option<&[(String, bool)]>,
 ) -> Option<Plan> {
     if joins.is_empty() || front.seek.is_some() {
         return None;
     }
-    if collation.is_some() && (front.filter.is_some() || front.skip != 0 || front.limit != 0) {
+    if collation.is_some()
+        && (front.filter.is_some() || front.skip != 0 || front.limit != 0 || sort.is_some())
+    {
         return None;
     }
     let mut slots = Slots(0);
-    let Scanned {
-        mut root,
-        record,
-        mut env,
-        mut query_plan,
-        ..
-    } = scan(front, uuid, BTreeSet::new(), &mut slots)?;
+    // A sort in the query is `buildSort`'s, as a `find` sorts, under the
+    // first join (measured 8.2.11, RM-827).
+    let (mut root, record, mut env, mut query_plan, mut node) = match sort {
+        Some(keys) => {
+            let (plan, top) = super::find::sorted(uuid, front, keys, None, &mut slots)?;
+            (plan.root, plan.result, plan.env, plan.query_plan, top)
+        }
+        None => {
+            let Scanned {
+                root,
+                record,
+                env,
+                query_plan,
+                ..
+            } = scan(front, uuid, BTreeSet::new(), &mut slots)?;
+            (root, record, env, query_plan, front.nodes())
+        }
+    };
     let collator = collation.map(|c| {
         let slot = slots.next();
         env.push((slot, collator_text(c)));
         (slot, c)
     });
     let mut frame_base = front.filter.as_ref().map_or(0, |f| f.frames());
-    let mut node = front.nodes();
     let mut current = record;
     for (i, join) in joins.iter().enumerate() {
         node += 1;

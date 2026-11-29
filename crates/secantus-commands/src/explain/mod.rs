@@ -2715,7 +2715,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         ((forward_scan || on.range.is_some()) && filtered) || on.seek.is_some()
                     })
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
-            } else if forward_scan && filtered {
+            } else if (forward_scan || sorted_scan(s, &plan).is_some()) && filtered {
+                let sort = sorted_scan(s, &plan);
                 t.docs(storage)
                     .ok()
                     .and_then(|local| {
@@ -2724,7 +2725,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         lookup_joins(ctx, &front.lookups, local, disk, collation.as_ref())
                     })
                     .and_then(|joins| {
-                        sbe::lookup_plan(&uuid, &on, &joins, last, collation.as_ref())
+                        sbe::lookup_plan(
+                            &uuid,
+                            &on,
+                            &joins,
+                            last,
+                            collation.as_ref(),
+                            sort.as_deref(),
+                        )
                     })
             } else {
                 None
@@ -2784,17 +2792,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 .sort
                 .as_ref()
                 .filter(|d| !d.is_empty() && own_read)
-                .and_then(|d| {
-                    d.iter()
-                        .map(|(k, v)| match v {
-                            Bson::Int32(1) | Bson::Int64(1) => Some((k.to_string(), false)),
-                            Bson::Double(d) if *d == 1.0 => Some((k.to_string(), false)),
-                            Bson::Int32(-1) | Bson::Int64(-1) => Some((k.to_string(), true)),
-                            Bson::Double(d) if *d == -1.0 => Some((k.to_string(), true)),
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>()
-                });
+                .and_then(sort_keys);
             let sort_scan = sorted.is_some()
                 && matches!(
                     plan.without_paging(),
@@ -3293,8 +3291,9 @@ fn sbe_front(
         vec![]
     };
     // A `$lookup` is built under a collation (RM-839); a `$group` is not.
-    let plain = ((group.is_some() && pushed == 1 && collation.is_none()) || !lookups.is_empty())
-        && s.sort.is_none()
+    // A `$lookup` sorts under it as a `find` does (RM-827).
+    let plain = ((group.is_some() && pushed == 1 && collation.is_none() && s.sort.is_none())
+        || !lookups.is_empty())
         && s.projection_stage.is_none()
         && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
@@ -4482,6 +4481,43 @@ fn listed_local_sessions(spec: &Document, caller: &[(String, String)]) -> Docume
             .collect()
     };
     doc! { "allUsers": false, "users": users }
+}
+
+/// A sort's keys, each `true` when descending; `None` for a key that is
+/// not 1 or -1.
+fn sort_keys(d: &Document) -> Option<Vec<(String, bool)>> {
+    d.iter()
+        .map(|(k, v)| match v {
+            Bson::Int32(1) | Bson::Int64(1) => Some((k.to_string(), false)),
+            Bson::Double(d) if *d == 1.0 => Some((k.to_string(), false)),
+            Bson::Int32(-1) | Bson::Int64(-1) => Some((k.to_string(), true)),
+            Bson::Double(d) if *d == -1.0 => Some((k.to_string(), true)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys of the query's sort when the plan is a blocking `SORT` over a
+/// forward collection scan, as a `$lookup` in SBE sorts under it (RM-827).
+fn sorted_scan(s: &Shape, plan: &Node) -> Option<Vec<(String, bool)>> {
+    let keys = s
+        .sort
+        .as_ref()
+        .filter(|d| !d.is_empty())
+        .and_then(sort_keys)?;
+    matches!(
+        plan.without_paging(),
+        Node::Sort {
+            on_keys: false,
+            keeps_metadata: false,
+            input,
+            ..
+        } if matches!(
+            input.without_paging(),
+            Node::CollScan { backward: false, range: None, .. }
+        )
+    )
+    .then_some(keys)
 }
 
 #[cfg(test)]
