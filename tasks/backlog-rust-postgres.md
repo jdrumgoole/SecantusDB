@@ -3055,164 +3055,6 @@ its domain through a join, a WITH, a FROM subquery and a set operation all
 of whose branches are of the domain (`domain_scope.rs`).
 
 
-## Found while working RP-672 (2026-11-09)
-
-Measured on a private PostgreSQL 15.19 cluster with the `_SETUP` in
-`tests/backlog/test_rp_found_rp672.py`: `t672c(a char(3))` holding `'xy'`.
-
-- [ ] **`CREATE TABLE AS` of an unsized `bpchar` drops its blanks.** `create
-      table c as select 'xy '::bpchar a` makes a `bpchar` column with no
-      modifier on PostgreSQL 15.19, and `octet_length(a)` is 3; so is a
-      value over a `char(3)` column UNIONed with `text` inserted into it.
-      Here the column holds `xy`, 2 bytes: a `bpchar` column is stored
-      trimmed and padded on the way out to its width, and one with no
-      width pads nothing. The same holds for any unsized `bpchar` column
-      (`create table u (a bpchar)`: `'ab  '` reads back `ab`), and for a
-      `max`, a GROUP BY or a DISTINCT over one. Sized while working RP-681
-      (2026-11-09): comparisons, `IN`, ranges and joins already agree with
-      PostgreSQL, but keeping the blanks breaks the keys -- a UNIQUE
-      constraint and a primary key are storage indexes over the stored
-      value (the PK is `_id`), so `'k'` and `'k '` would stop colliding
-      (both are 23505 on 15.19 today, rightly) -- and GROUP BY, DISTINCT
-      and an indexed `=` would separate them too. The faithful fix keeps
-      the value as written and keys it by `bpchar`'s comparison (trailing
-      blanks ignored), which reaches the storage keys: more than one PR.
-      Surveyed 2026-11-14 (no code changed): a sized `char(n)` stored
-      trimmed and padded on output is already PostgreSQL's answer, so only
-      the unsized column needs the as-written value. The trimmed form is
-      assumed at many sites that each need a `bpchar`-aware key instead:
-      `join_text_hash` (secantus-pg lib.rs), `coerce_to_column`'s
-      `bpchar[]` arm and `arrays.rs` equality, `hashpart.rs`,
-      `hashfn.rs` `hashbpchar`, `cmpfn.rs` `bpcharcmp`, and the sort-key
-      paths in lib.rs that trim before comparing. UNIQUE could reuse
-      `value_unique` / `check_collated_unique` (already used for jsonb and
-      nondeterministic collations); a PRIMARY KEY is `_id`, so it needs a
-      trimmed key with the as-written value kept in the row. Plan: (1)
-      keep blanks for unsized `bpchar` on write, plus UNIQUE through
-      `value_unique`; (2) a PK key; (3) GROUP BY / DISTINCT / indexed `=`.
-      Reviewed 2026-11-14 for a bundle session: step (1) cannot land
-      alone. Once the blanks are stored, a PK, GROUP BY, DISTINCT and an
-      indexed `=` over an unsized `bpchar` would separate `'k'` from
-      `'k '`, which is a wrong answer PostgreSQL never gives. (2) and (3)
-      have to land with it, or before it behind trimmed keys (in
-      `group_key_ident` at lib.rs ~2782, `join_text_hash`, and an `_id` key).
-      So the first PR should be the keys, which change no answer.
-      Probed 2026-11-14 (bundle session, no code changed): an expression
-      keeps the blanks already (`octet_length('ab  '::bpchar)` is 4 here
-      as on 15.19); only the stored cell loses them, at `cast_value`'s
-      `target == "bpchar"` arm (secantus-pgplan lib.rs ~40876), which trims
-      every `bpchar` cast, sized or not. GROUP BY / DISTINCT / PARTITION BY
-      already key a `bpchar` value trimmed (`typed_ident`, RP-725) and
-      `join_text_hash` trims, so those two keys are done. What remains
-      before the write can keep blanks: the `_id` key of a `bpchar`
-      PRIMARY KEY (trimmed key, as-written value kept in the row -- a
-      storage-layout change), UNIQUE through `value_unique`, and an
-      indexed `=` over a trimmed index key.
-      Re-read 2026-11-14 (second bundle session, no code changed): add to
-      that list the pushed-down `=` filter. `cast_value`'s comment says
-      equality "lowers to a filter against the stored value", so a
-      `where a = 'xy'` over a stored `'xy '` would miss in the MQL engine,
-      which compares strings exactly. The faithful shape is a `bpchar`
-      comparison that ignores trailing blanks in every key and filter
-      path (`bpchareq` / `bcTruelen`), not a trimmed copy of the value;
-      that is several PRs touching the stored row, so it needs its own
-      planned sequence, not a bundle slot.
-      **Decided (Joe, 2026-11-18): build the faithful fix in steps,
-      including the on-disk change for `bpchar` keys -- a `bpchar` PRIMARY
-      KEY / UNIQUE / index is keyed by the value with trailing blanks
-      trimmed (`bpchareq` / `bcTruelen`), while the row keeps the value as
-      written.** Steps: (1) a `bpchar` PRIMARY KEY's `_id` trimmed, the
-      row's value as written -- LANDED 2026-11-18, below; (2) UNIQUE --
-      LANDED 2026-11-18, below; (3)
-      ON CONFLICT on a UNIQUE arbiter -- LANDED 2026-11-18, below; (4) an indexed and a pushed-down
-      `=` -- LANDED 2026-11-18, below; (5) the write keeping the blanks of every unsized `bpchar`
-      column.
-      Step 1 as built (2026-11-18): a single-column unsized `bpchar`
-      PRIMARY KEY made by CREATE TABLE gets `field_override` = its own
-      name (`Column::is_written_bpchar_key`; the catalog's `field` is the
-      name, so it survives a restart), holding the value as written, and
-      `_id` is derived trimmed by `TableDef::derive_bpchar_keys` on every
-      write (`insert_row_typed`, the UPDATE SET list and per-row `after`,
-      `with_expr_fields` / `stored_rows_of`, which COPY reaches). ON
-      CONFLICT's `arbiter_key` and the foreign-key fields (`fk_fields`)
-      use `_id` for such a column; a predicate on it is evaluated per row
-      (`keeps_bpchar_blanks`), so an `=` on it scans until step 4.
-      `derive_bpchar_keys` also trims, in place, every other `bpchar` key
-      field: COPY had written `'w  '` untrimmed into the key of a
-      `char(n)`, a composite or an ALTER-added unsized key, so a later
-      `'w'` did not collide (23505 on 15.19). Still on the old, trimmed
-      layout (key right, value without its blanks): a `bpchar` member of
-      a COMPOSITE key (`primary key (a, b)` over two unsized `bpchar`:
-      `octet_length` of `'a '` is 2 on 15.19, 1 here) and a key added by
-      `ALTER TABLE ... ADD PRIMARY KEY` (its rows move into `_id`); both
-      go with step 5, which keeps the blanks of the non-key column they
-      start from. The page models (`heap.rs`, `btree.rs`) still size a
-      key from `_id`, trimmed, where PostgreSQL's index tuple holds the
-      value as written: unprobed, check with `bt_page_items` at step 4.
-      Tests: `tests/test_rust_pg_bpchar_key.py`, and
-      `bpchar_key_tests` in secantus-pgcatalog.
-      Stores written before step 1: every `bpchar` value this server wrote
-      went through `cast_value`'s trim, so an existing `_id` is already the
-      trimmed key and the value has lost its blanks, which no reader can
-      restore. Such a table's catalog names `_id` as the key's field, so it
-      keeps that layout and reads back as it always has (measured with the
-      pre-change binary's store; pinned by
-      `a_key_stored_before_the_layout_stays_in_id`). An untrimmed `_id`
-      can only come from the MongoDB server writing the collection, the
-      MongoDB -> SQL hand-off CLAUDE.md says does not work.
-      **Decided (Joe, 2026-11-18, replacing the step-2 'Decision needed'):
-      option (a), a storage unique index over a derived field holding the
-      trimmed value (PostgreSQL's btree over `bpcharcmp`)**, not
-      `value_unique`'s read-before-write, which misses a concurrent writer.
-      Step 2 as built (2026-11-18): a UNIQUE constraint (CREATE TABLE or
-      ALTER TABLE ADD) or a CREATE UNIQUE INDEX with an unsized `bpchar`
-      column is an expression index over the bare quoted columns
-      (`unique_needs_expression`, the route a `"dot.s"` column already
-      took), and `ExprIndex` keys every `bpchar` key -- a bare `bpchar`
-      column or a `bpchar`-typed expression (`expr_index::is_bpchar_key`)
-      -- with its trailing blanks trimmed; `sqlKeys` / `sqlExpressions`
-      stay the column, so `pg_index` (`indkey`, no `indexprs`),
-      `pg_indexes` and `\d` match 15.19. The build's pre-checks
-      (`check_existing_unique`, `expression_key`) compare `bpchar` trimmed
-      and report the row stored first, as written (`Key (a)=(k  ) is
-      duplicated.` on 15.19); before, a CREATE UNIQUE INDEX over a COPYed
-      `'k  '` and an inserted `'k'` left the index behind. Tests: the
-      step-2 tests in `tests/test_rust_pg_bpchar_key.py`. A table whose
-      UNIQUE was made before step 2 keeps its plain storage index, which
-      is right while every write trims; step 5 must rebuild such an index
-      as the expression index before the write keeps blanks. ON CONFLICT
-      on such a UNIQUE arbitrated correctly only while the stored value
-      was trimmed. Step 3 as built (2026-11-18): an ON CONFLICT target
-      that is such a UNIQUE -- a column list, `on constraint`, or a column
-      list inferring a (partial) CREATE UNIQUE INDEX -- arbitrates on the
-      expression index's trimmed field (`expression_arbiter`), not on the
-      column's value: over a COPYed `'w  '`, `'w'` had been 23505 under a
-      constraint and 42P10 (no arbiter) under a unique index. A UNIQUE made
-      before step 2 falls back to the column. Tests: the step-3 tests in
-      `tests/test_rust_pg_bpchar_key.py`. Still unpinned until step 5: 15.19's DETAIL for a
-      UNIQUE collision shows the NEW row's key as written (`Key (a)=(k  )
-      already exists.` for `'k'` then `'k  '`), and the ON CONFLICT row
-      keeps `octet_length(a)` 3.
-      Step 4 as built (2026-11-18): a top-level comparison of a bare
-      `bpchar` column against a constant reads its trimmed key when it has
-      one -- `_id` for a written `bpchar` PRIMARY KEY, the step-2
-      expression index's field for a UNIQUE (`expr_where::rewrite`, which
-      already served `lower(t) = 'x'`) -- as a `bpchar` field, so the
-      constant is trimmed (`bpchar_operand`) and the filter is `bpchareq`
-      / `bpcharlt` pushed down, or a text comparison against a `text`
-      constant, the field being exactly `a::text`. EXPLAIN shows `Index
-      Scan using t_pkey` / `t_a_key` as 15.19 does (was `Seq Scan`). An
-      OR, or a column with no trimmed key, is still evaluated per row
-      (`keeps_bpchar_blanks`). Left for step 5: a plain (non-unique)
-      CREATE INDEX on an unsized `bpchar` is a storage index over the
-      value, right only while every write trims; it must become a trimmed
-      key, as a UNIQUE made before step 2 must, before the write keeps
-      blanks. An `=` ANDed with another filter is a Seq Scan in EXPLAIN
-      for every index (RP-1070). Tests: the step-4 test in
-      `tests/test_rust_pg_bpchar_key.py`.
-      Verify: tests/backlog/test_rp_found_rp672.py::test_create_table_as_of_an_unsized_bpchar_keeps_its_blanks
-      Backlog-ID: RP-693
-
 ## Found while working RP-693 (2026-11-18)
 
 Measured on PostgreSQL 15.19 (port 5415) over a scratch table. The gap
@@ -3246,6 +3088,40 @@ test is in `tests/backlog/test_rp_found_rp693.py`.
       Only the plan text differs: the rows are right.
       Verify: tests/backlog/test_rp_found_rp693.py::test_explain_non_unique_text_index_with_a_filter, tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
       Backlog-ID: RP-1070
+
+## Found while working RP-693 step 5 (2026-11-29)
+
+Measured on PostgreSQL 15.20 (port 5415) and the Rust server over the
+same statements. The gap tests are in `tests/backlog/test_rp_found_rp693.py`.
+
+- [ ] **OPEN -- a unique violation's DETAIL shows the key trimmed, not the
+      new row's value as written.** Over an unsized `bpchar` holding `'k'`,
+      inserting `'k  '` into a UNIQUE column, a PRIMARY KEY or an all-`=`
+      EXCLUDE is refused rightly, but 15.20's DETAIL is `Key (a)=(k  )
+      already exists.` (the EXCLUDE's `Key (a)=(k  ) conflicts with
+      existing key (a)=(k).`), and here `Key (a)=(k)`: the message is
+      built from the storage index's key, which is trimmed
+      (`unique_violation`), not from the row the statement wrote. The fix
+      carries the attempted row's value into the report. Only the DETAIL
+      differs: the refusal and its SQLSTATE are right.
+      Verify: tests/backlog/test_rp_found_rp693.py::test_a_unique_violation_shows_the_new_value_as_written
+      Backlog-ID: RP-1340
+
+- [ ] **OPEN -- a member of a composite PRIMARY KEY over an unsized
+      `bpchar` loses its blanks.** `create table c (a bpchar, b bpchar,
+      primary key (a, b))`, then `insert into c values ('k', 'a ')`:
+      `octet_length(b)` is 2 on 15.20, 1 here; an `ALTER TABLE ... ADD
+      PRIMARY KEY (a, b)` over rows holding `'k  '` trims them as it moves
+      them into the key. A composite key's members are stored only inside
+      the `_id` subdocument (`_id.<name>`), so the value IS the key, and the
+      key must be trimmed (`bcTruelen`); keeping the value as written needs
+      the written-key layout for a composite: the members in their own
+      fields as written, `_id` derived from them trimmed
+      (`TableDef::derive_bpchar_keys`), as RP-693 step 1 did for one
+      column. Only the stored value differs: keys and comparisons are
+      right.
+      Verify: tests/backlog/test_rp_found_rp693.py::test_a_composite_key_member_keeps_its_blanks
+      Backlog-ID: RP-1341
 
 ## Found while working RP-1070 (2026-11-29)
 

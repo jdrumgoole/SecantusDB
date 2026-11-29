@@ -7284,11 +7284,14 @@ fn any_array_bpchar_trims_follow_operator_resolution() {
 /// An unsized `bpchar` column of a materialised source keeps its cells'
 /// trailing blanks (`stored_bpchar_cell` has no width to pad back to), so a
 /// predicate over it is evaluated per row, as `bpchar`, not lowered to an
-/// MQL filter that reads the blanks (RP-775). A stored table's unsized
-/// `bpchar` cell is written trimmed, and its predicate still lowers.
+/// MQL filter that reads the blanks (RP-775). So is a stored table's
+/// unsized `bpchar`, whose cell keeps the value as written (RP-693); a
+/// stored `char(n)` cell is written trimmed, and its predicate still lowers.
 #[test]
 fn a_blank_keeping_bpchar_column_is_compared_per_row() {
-    let mut stored = TableDef::new("t", vec![Column::new("f", "bpchar", false)]);
+    let mut sized = Column::new("g", "bpchar", false);
+    sized.typmod = 8;
+    let mut stored = TableDef::new("t", vec![Column::new("f", "bpchar", false), sized]);
     stored.system_columns = secantus_pgcatalog::system_columns();
     let lookup = |name: &str| (name == "t").then(|| stored.clone());
     let planned = |sql: &str| match plan(sql, &lookup).expect("should plan") {
@@ -7307,7 +7310,8 @@ fn a_blank_keeping_bpchar_column_is_compared_per_row() {
         planned("SELECT f FROM (VALUES ('uu'::char(4)), ('tt'::char(4))) s(f) WHERE f = 'uu'"),
         (false, false)
     );
-    assert_eq!(planned("SELECT f FROM t WHERE f = 'uu'"), (false, false));
+    assert_eq!(planned("SELECT f FROM t WHERE f = 'uu'"), (true, true));
+    assert_eq!(planned("SELECT f FROM t WHERE g = 'uu'"), (false, false));
 }
 
 /// An IN list of more than one non-Var member compares those members as
