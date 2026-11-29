@@ -2602,15 +2602,31 @@ pub(crate) fn counted_plan(
             multi,
             upsert,
             returns,
-        } if contested => tried_write(
-            storage,
-            ask,
-            &query,
-            &catalog,
-            &canonical,
-            (delete, multi, upsert, returns),
-        )?,
+        } if contested => {
+            let Some(plan) = tried_write(
+                storage,
+                ask,
+                &query,
+                &catalog,
+                &canonical,
+                (delete, multi, upsert, returns),
+            )?
+            else {
+                return Ok(None);
+            };
+            plan
+        }
         Planned::Count { .. } => plan::count(&query, &catalog),
+        Planned::Distinct(key) if contested => {
+            let asked = !ask.filter.is_empty();
+            let Some(plan) = tried_by_cache(storage, ask, &query, &catalog, &canonical, |q| {
+                plan::distinct(q, &catalog, key, asked)
+            })?
+            else {
+                return Ok(None);
+            };
+            plan
+        }
         Planned::Distinct(key) => plan::distinct(&query, &catalog, key, !ask.filter.is_empty()),
         Planned::Write {
             delete,
@@ -2641,7 +2657,8 @@ pub(crate) fn counted_plan(
 /// read: a write, which mongod tries over what its candidate plans reach
 /// and then writes each document the winner returns, so that a write of
 /// many out of time part-way has written some (RM-390) and a write of one
-/// reads only as far as its document (RM-610). Not when the trial cannot
+/// reads only as far as its document (RM-610); or a `distinct`, whose line
+/// counts what the winner examined (RM-363). Not when the trial cannot
 /// run the filters itself ([`trial_runs_filters`]), which would leave the
 /// write to plan through the cache a second time.
 fn tries_write(
@@ -2650,7 +2667,11 @@ fn tries_write(
     query: &Query,
     catalog: &[Arc<super::IndexInfo>],
 ) -> bool {
-    matches!(planned, Planned::Write { .. }) && trial_runs_filters(ask, query, catalog)
+    match planned {
+        Planned::Write { .. } => trial_runs_filters(ask, query, catalog),
+        Planned::Distinct(_) => !mentions_geo(ask.filter),
+        Planned::Count { .. } => false,
+    }
 }
 
 /// Whether mongod's trial of a contested read can be run here over only
@@ -2691,7 +2712,24 @@ fn tried_write(
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
     (delete, multi, upsert, returns): (bool, bool, bool, bool),
-) -> Result<Node, StorageError> {
+) -> Result<Option<Node>, StorageError> {
+    tried_by_cache(storage, ask, query, catalog, canonical, |q| {
+        plan::write(q, catalog, delete, multi, upsert, returns)
+    })
+}
+
+/// A contested read's plan chosen by mongod's trial through the plan
+/// cache, over only what each candidate's scan reaches: a write's
+/// ([`tried_write`]) or a `distinct`'s, whose line then counts what the
+/// winner examined (RM-363).
+fn tried_by_cache(
+    storage: &dyn Storage,
+    ask: &Ask,
+    query: &Query,
+    catalog: &[Arc<super::IndexInfo>],
+    canonical: &Document,
+    build: impl FnOnce(&Query) -> Node,
+) -> Result<Option<Node>, StorageError> {
     let ask = Ask {
         db: ask.db,
         coll: ask.coll,
@@ -2706,27 +2744,38 @@ fn tried_write(
             ..ask.asked
         },
     };
+    // A trial that cannot run the filters itself (an index intersection
+    // among the candidates, an `$expr`) is given every match, as a
+    // `find`'s is ([`tried`]); a write never gets here so.
+    let rows = if trial_runs_filters(&ask, query, catalog) {
+        None
+    } else {
+        match storage.matching_rows(
+            ask.db,
+            ask.coll,
+            ask.filter,
+            ask.hint,
+            ask.collation,
+            ask.vars,
+        )? {
+            Some(matched) => Some(matched.rows),
+            None => return Ok(None),
+        }
+    };
     let hook = ReadCache::new(storage, &ask, canonical.clone(), catalog_of(storage, &ask)?)?;
-    let whole = Lazy::new(storage, &ask, None, catalog, canonical);
+    let whole = Lazy::new(storage, &ask, rows.as_ref(), catalog, canonical);
     let trial = plan::Trial {
         total: None,
-        matched: None,
+        matched: rows.as_ref().map(|r| r.len()),
         whole: &whole,
         ranked: Default::default(),
         cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
         cached_ran: Default::default(),
     };
-    let plan = plan::write(
-        &Query {
-            trial: Some(&trial),
-            ..query.clone()
-        },
-        catalog,
-        delete,
-        multi,
-        upsert,
-        returns,
-    );
+    let plan = build(&Query {
+        trial: Some(&trial),
+        ..query.clone()
+    });
     // The write ran the plan cache's active plan, or a trial's winner.
     if hook.is_some() {
         let from_plan_cache = trial.cached_ran.get();
@@ -2735,7 +2784,7 @@ fn tried_write(
             from_plan_cache,
         });
     }
-    Ok(plan)
+    Ok(Some(plan))
 }
 
 /// What a write's read of its documents found, run as mongod's plan runs

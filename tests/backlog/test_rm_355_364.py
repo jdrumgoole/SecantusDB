@@ -2465,12 +2465,13 @@ def _two_indexes(db: Any) -> None:
     db.g.insert_many([{"_id": i, "a": i % 4, "b": i % 5} for i in range(40)])
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_contested_distinct_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 chooses a `distinct`'s plan by trial between two
-    indexes, and its line counts what the winner examined (8 keys, 8
-    documents). This server declines a contested plan for a `distinct`, and
-    counts none."""
+    indexes (and their intersection), and its line counts what the winner
+    examined (8 keys, 8 documents). This server declined a contested plan
+    for a `distinct`, and counted none; it now runs the trial through the
+    plan cache, as a `find` does, and counts the winner's read."""
     got = _both(rust_mongo, mongod_rs, lambda d: d.g.distinct("a", {"a": 1, "b": 2}), _two_indexes)
     answers = {s: _counts(_line(lines, "distinct")) for s, (lines, _) in got.items()}
     assert answers["mongod"].get("keysExamined")
@@ -2495,5 +2496,21 @@ def test_a_near_read_counts_the_estimators_last_scan(
     query = {"p": {"$near": centre}}
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.find(query).limit(4)), _scattered)
     answers = {s: _counts(_line(lines, "find")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_count_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses a `count`'s plan by trial between two indexes,
+    and its line counts what the winner examined. This server declines a
+    contested plan for a `count`, and counts none."""
+    got = _both(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.command("count", "g", query={"a": 1, "b": 2}),
+        _two_indexes,
+    )
+    answers = {s: _counts(_line(lines, "count")) for s, (lines, _) in got.items()}
     assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]
