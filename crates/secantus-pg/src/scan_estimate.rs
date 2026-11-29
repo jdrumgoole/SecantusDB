@@ -9280,10 +9280,14 @@ fn key_constant(filter: &Document, field: &str) -> Option<Option<bson::Bson>> {
 }
 
 /// The WHERE conjuncts the planner already pushed into a scan: its filter
-/// itself, and the single-field conjuncts of its top-level `$and`, found
-/// by field and value in constant time. Scanning the `$and` once per
-/// conjunct above the join made EXPLAIN quadratic in the number of
-/// conjuncts a client writes (RP-388).
+/// itself, and the single-field conjuncts of its `$and`, found by field
+/// and value in constant time. Scanning the `$and` once per conjunct
+/// above the join made EXPLAIN quadratic in the number of conjuncts a
+/// client writes (RP-388). An `$and` nested in it is flattened, as
+/// PostgreSQL's restriction list is one flat list of clauses: a `<>` is
+/// lowered as its own `$and` with `$ne: null` beside it, and beside
+/// another conjunct it is nested, where a top-level look missed it and
+/// counted it again (RP-1139).
 struct PushedConjuncts<'f> {
     filter: &'f Document,
     by_key: HashMap<(&'f str, u64), Vec<&'f bson::Bson>>,
@@ -9292,9 +9296,16 @@ struct PushedConjuncts<'f> {
 impl<'f> PushedConjuncts<'f> {
     fn new(filter: &'f Document) -> Self {
         let mut by_key: HashMap<(&'f str, u64), Vec<&'f bson::Bson>> = HashMap::new();
-        if let Ok(items) = filter.get_array("$and") {
+        let mut ands: Vec<&'f bson::Array> = filter.get_array("$and").into_iter().collect();
+        while let Some(items) = ands.pop() {
             for d in items.iter().filter_map(bson::Bson::as_document) {
                 if let (1, Some((field, v))) = (d.len(), d.iter().next()) {
+                    if field == "$and" {
+                        if let bson::Bson::Array(inner) = v {
+                            ands.push(inner);
+                        }
+                        continue;
+                    }
                     by_key
                         .entry((field.as_str(), bson_value_hash(v)))
                         .or_default()
@@ -9306,7 +9317,7 @@ impl<'f> PushedConjuncts<'f> {
     }
 
     /// `filter` is `{field: v}` itself, or holds it as one of its
-    /// top-level `$and` conjuncts.
+    /// `$and` conjuncts, at any depth.
     fn holds(&self, field: &str, v: &bson::Bson) -> bool {
         self.filter.get(field) == Some(v)
             || self
@@ -11256,6 +11267,22 @@ mod pushed_conjuncts_tests {
         let one = bson::doc! { "y": 5 };
         assert!(PushedConjuncts::new(&one).holds("y", &bson::Bson::Int32(5)));
         assert!(!PushedConjuncts::new(&one).holds("y", &bson::Bson::Int32(6)));
+    }
+
+    #[test]
+    fn a_conjunct_of_a_nested_and_is_pushed() {
+        // RP-1139: `b <> 'x' and a = 3` pushed to a scan nests the `<>`'s
+        // own `$and` (`$ne: null` beside it); each of its conjuncts is
+        // one the scan already holds.
+        let filter = bson::doc! { "$and": [
+            { "$and": [ { "b": { "$ne": "x" } }, { "b": { "$ne": null } } ] },
+            { "a": 3 },
+        ] };
+        let pushed = PushedConjuncts::new(&filter);
+        assert!(pushed.holds("b", &bson::Bson::Document(bson::doc! { "$ne": "x" })));
+        assert!(pushed.holds("b", &bson::Bson::Document(bson::doc! { "$ne": null })));
+        assert!(pushed.holds("a", &bson::Bson::Int32(3)));
+        assert!(!pushed.holds("b", &bson::Bson::Document(bson::doc! { "$ne": "y" })));
     }
 }
 

@@ -2343,18 +2343,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join sorted by its further equality's key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality holds a constant], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a class constant join with a further equality], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant left join sorted under a limit]
       Backlog-ID: RP-1320
 
-- [ ] **A scan a class constant filters beside another qual is priced
-      for one operator too many.** `explain select e.b, k.b from e join k
-      on e.a = k.a where e.a = 3 and e.b <> 'x'` (`e`, `k` analysed, 1000
-      rows) prices `Seq Scan on e` at `cost=0.00..22.50` and the Nested
-      Loop at `0.28..30.80`; a private PostgreSQL 15.20 cluster prints
-      `0.00..20.00` and `0.28..28.30`: its two quals, `cpu_operator_cost`
-      each per row over 1,000 rows, on 15.00 of pages and tuples. The
-      class's equality is counted once more than it is printed. Without
-      `e.b <> 'x'` the price matches (17.50). Found while working RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant scan beside another qual is priced for its two quals]
-      Backlog-ID: RP-1139
-
 - [ ] **A LEFT JOIN nothing reads, to a subquery distinct on its ON or by
       NATURAL, is not removed.** A view, an inlined CTE and a FROM subquery
       over one table are pulled up and their join removed as a table's is,

@@ -4112,7 +4112,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 3)",
         ],
     ),
-    # Measured likewise: the scan is priced for the two quals it prints.
+    # Measured likewise (fixed): the scan is priced for the two quals it
+    # prints. Its `<>` is lowered as an `$and` of its own, nested beside
+    # the other qual, which the count of the quals already pushed to the
+    # scan did not look into, so the `<>` was counted again.
     "a class constant scan beside another qual is priced for its two quals": (
         "RP-1139",
         _ANALYSED,
@@ -4123,6 +4126,20 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: ((b <> 'x'::text) AND (a = 3))",
             "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1139, fixed): the
+    # same with no class constant, a range beside the `<>`.
+    "a scan's `<>` beside a range is priced for its two quals": (
+        "RP-1139",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a < 3 and e.b <> 'x'",
+        [
+            "Nested Loop  (cost=0.28..36.60 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=2 width=7)",
+            "        Filter: ((a < 3) AND (b <> 'x'::text))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -13551,6 +13568,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1139",
         "RP-1138",
         "RP-1137",
         "RP-1150",
