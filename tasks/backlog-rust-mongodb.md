@@ -1295,9 +1295,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       only at the next start (mongod's op observer reloads it).
       Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
       Backlog-ID: RM-418
-- [ ] **A `find` under `queryFramework: "sbe"` that is sorted on a path,
-      or index-served with a sort, paging or projection, is explained in
-      the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
+- [ ] **A `find` under `queryFramework: "sbe"` that is index-served with
+      a sort, paging or projection, or projects a computed field, is
+      explained in the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
       this server builds the slot program for a forward collection scan,
       and since 2026-11-29 for an index-served `find` with none of those
       (`nlj` of an `ixseek` and a `limit 1` `seek`, under a `filter` of
@@ -1310,8 +1310,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       projection under or over it, and since 2026-11-28 an unsorted simple
       projection under both a skip and a limit, and a projection of paths
       (`PROJECTION_DEFAULT`, nested `MakeObj` specs), over the sort when
-      sorted (`explain/sbe/find.rs`). Also not built: a sort on a path
-      (`traverseP` with `getNonLeafSortKeyAsc`); a computed field in a
+      sorted, and since 2026-11-29 a sort on a path (`traverseP` of each
+      level, `getNonLeafSortKeyAsc` over an array; a path of three levels
+      or more only as the one key) (`explain/sbe/find.rs`). Also not
+      built: two sort keys under one root field (mongod's
+      `generateSortKey(SortSpec(...))`); a computed field in a
       projection; a sorted projection of paths that keeps a sort key or
       keeps one field (unmeasured). For an `aggregate` (RM-542) the `$addFields`
       after its query are built when they set new top-level fields to
@@ -1851,7 +1854,7 @@ What is left, all on the RUST MongoDB server:
       (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too, on one
       field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$in}` a `$nin` is
       (not a dotted one holding null; since 2026-11-28), the `$not: {$eq}` a `$ne` is
-      (since 2026-11-14), and the `$and`s of those, or a top-level `$or` of them (no `$in`, since 2026-11-29; `explain/sbe/filter.rs`), with a skip and a limit where the
+      (since 2026-11-14), and the `$and`s of those, or a top-level `$or` of them (since 2026-11-29; `explain/sbe/filter.rs`), with a skip and a limit where the
       group reads no field (RM-072), and under a group that reads top-level
       fields with its dependency projection between the skip and the limit
       (since 2026-11-28); whose `_id` is a field path, `$$ROOT`,
@@ -1862,7 +1865,7 @@ What is left, all on the RUST MongoDB server:
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28). Still the
-      classic `$cursor` / `stages` shape: any other filter (an `$or` holding an `$in` or another `$and` / `$or`, ...), a sorted,
+      classic `$cursor` / `stages` shape: any other filter (an `$or` holding another `$and` / `$or`, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field

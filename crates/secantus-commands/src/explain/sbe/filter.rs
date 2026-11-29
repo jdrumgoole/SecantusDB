@@ -22,7 +22,7 @@
 //! Nothing to null) and the `$not: {$eq: c}` a `$ne` canonicalises to
 //! (`!(traverseF(...))`) are built too (RM-071), and `$exists` on a one-field
 //! path (`exists(s)` of its slot; `$exists: false` is `!(exists(s))`).
-//! A top-level `$or` of those leaves (not an `$in`) is right-nested `||`s,
+//! A top-level `$or` of those leaves is right-nested `||`s,
 //! numbered as an `$and` is (measured 8.2.11, 2026-11-29).
 //! Anything else returns `None` and the pipeline is explained classically.
 
@@ -204,8 +204,8 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
 }
 
 /// The one `op` (`$in` or `$nin`) on `path` in the command's filter `raw`,
-/// at its top level or in a top-level `$and`; `None` when there is not
-/// exactly one.
+/// at its top level or in a top-level `$and` or `$or`; `None` when there
+/// is not exactly one.
 fn raw_in(raw: &Document, path: &str, op: &str) -> Option<Vec<Bson>> {
     let mut found = Vec::new();
     let mut look = |d: &Document| {
@@ -216,10 +216,12 @@ fn raw_in(raw: &Document, path: &str, op: &str) -> Option<Vec<Bson>> {
         }
     };
     look(raw);
-    if let Some(Bson::Array(clauses)) = raw.get("$and") {
-        for c in clauses {
-            if let Bson::Document(c) = c {
-                look(c);
+    for key in ["$and", "$or"] {
+        if let Some(Bson::Array(clauses)) = raw.get(key) {
+            for c in clauses {
+                if let Bson::Document(c) = c {
+                    look(c);
+                }
             }
         }
     }
@@ -241,8 +243,6 @@ impl Filter {
     }
 
     fn parse_with(parsed: &Document, raw: Option<&Document>) -> Option<Filter> {
-        // An `$or` reads no `$in` from the command: `raw_in` looks only at
-        // the top level and a top-level `$and`.
         let (clauses, or) = match (parsed.get("$and"), parsed.get("$or")) {
             (Some(Bson::Array(c)), _) if parsed.len() == 1 => (Some(c), false),
             (_, Some(Bson::Array(c))) if parsed.len() == 1 => (Some(c), true),
@@ -251,7 +251,7 @@ impl Filter {
         let leaves = match clauses {
             Some(clauses) => clauses
                 .iter()
-                .map(|c| leaf(c.as_document()?, if or { None } else { raw }))
+                .map(|c| leaf(c.as_document()?, raw))
                 .collect::<Option<Vec<Leaf>>>()?,
             None => vec![leaf(parsed, raw)?],
         };
@@ -792,5 +792,15 @@ mod tests {
         let f = f.expect("built");
         assert!(f.or);
         assert_eq!(f.frames(), 4);
+    }
+
+    /// An `$in` in a top-level `$or` reads its values from the command's
+    /// `$or` (measured mongod 8.2.11, 2026-11-29).
+    #[test]
+    fn an_or_holding_an_in_is_built() {
+        let parsed = doc! { "$or": [{ "a": { "$in": [1, 2] } }, { "b": { "$eq": 1 } }] };
+        let raw = doc! { "$or": [{ "a": { "$in": [2, 1] } }, { "b": 1 }] };
+        let f = Filter::parse_find(&parsed, &raw).expect("built");
+        assert!(f.or);
     }
 }

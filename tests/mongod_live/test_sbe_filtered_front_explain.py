@@ -115,6 +115,11 @@ PIPELINES = [
     [{"$match": {"$or": [{"a": {"$gt": 30}}, {"d.e": 3}, {"s": "4"}]}}, COUNT],
     [{"$match": {"$or": [{"a": None}, {"b": {"$ne": 1}}]}}, {"$group": {"_id": "$b"}}],
     [{"$match": {"$or": [{"a": {"$exists": False}}, {"t": True}]}}, {"$limit": 3}, COUNT],
+    # RM-071 (2026-11-29): an `$or` holding an `$in` or a `$nin`.
+    [{"$match": {"$or": [{"a": {"$in": [1, 2, "str"]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$or": [{"a": {"$in": [None, 3]}}, {"d.e": {"$gt": 30}}]}}, COUNT],
+    [{"$match": {"$or": [{"a": {"$nin": [1, 2]}}, {"b": 0}]}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"$or": [{"a": {"$in": [5, 6]}}, {"s": {"$in": ["7", "8"]}}]}}, COUNT],
 ]
 
 

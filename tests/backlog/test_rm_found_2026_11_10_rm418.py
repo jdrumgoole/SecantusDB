@@ -67,12 +67,12 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 
 FINDS = [
-    ({"find": "a", "filter": {}, "sort": {"d.e": 1}}, False),
+    ({"find": "a", "filter": {}, "projection": {"z": {"$add": ["$x", 1]}}}, False),
 ]
 
 
 @pytest.mark.backlog("RM-543")
-@pytest.mark.parametrize("cmd,index", FINDS, ids=["sort on a path"])
+@pytest.mark.parametrize("cmd,index", FINDS, ids=["computed projection"])
 def test_sbe_find_shapes_are_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
@@ -156,6 +156,28 @@ def test_sbe_find_in_and_projection_are_mongods(
 
 
 SORTED_FINDS = [
+    _find(filter={}, sort={"d.e": 1}),
+    _find(filter={}, sort={"d.e": -1}),
+    _find(filter={}, sort={"d.e": 1}, limit=2),
+    _find(filter={}, sort={"d.e": 1}, skip=1),
+    _find(filter={}, sort={"d.e": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$gt": 1}}, sort={"d.e": 1}),
+    _find(filter={"y": {"$in": [1, 2]}, "x": {"$gt": 1}}, sort={"d.e": 1}),
+    _find(filter={"x": {"$gt": 1}, "y": {"$lt": 3}}, sort={"d.e": 1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"d.e": 1}, skip=1, limit=2),
+    _find(filter={}, sort={"d.e.f": 1}),
+    _find(filter={}, sort={"d.e.f.g": -1}),
+    _find(filter={}, sort={"d.e.f": -1}, skip=1, limit=2),
+    _find(filter={}, sort={"d.e": 1, "x": 1}),
+    _find(filter={}, sort={"x": 1, "d.e": 1}),
+    _find(filter={}, sort={"d.e": 1, "x": 1, "y": 1}),
+    _find(filter={}, sort={"d.e": 1, "f.g": 1}),
+    _find(filter={}, sort={"d.e": 1, "f.g": 1, "h.i": -1}),
+    _find(filter={}, sort={"x": 1, "d.e": 1, "f.g": 1}),
+    _find(filter={"x": 1}, sort={"d.e": 1, "y": -1}, limit=3),
+    _find(filter={}, sort={"d.e": 1}, projection={"y": 1}),
+    _find(filter={}, sort={"d.e": 1}, projection={"d": 1}),
+    _find(filter={}, sort={"d.e": 1}, projection={"y": 1}, skip=1, limit=2),
     _find(filter={"x": {"$gt": 1}}, sort={"y": 1}),
     _find(filter={"x": {"$gt": 1}}, sort={"y": -1}),
     _find(filter={"x": {"$gt": 1}}, sort={"x": 1}),
@@ -201,7 +223,10 @@ def test_sbe_sorted_find_is_mongods(
     parallel-arrays check for two keys or more, a skip a `limitskip`
     over the sort, and a skip with a limit the sort's top-k as a `let` of
     their sum. A simple projection goes under the sort when the sort has
-    no limit and the projection keeps its keys, over it otherwise."""
+    no limit and the projection keeps its keys, over it otherwise. A key
+    on a path was explained classic until 2026-11-29; it is now mongod's
+    `traverseP` of each level, with `getNonLeafSortKeyAsc` /
+    `getNonLeafSortKeyDesc` over an array."""
     if cmd.get("skip") and cmd.get("limit"):
         only_on(
             "linux",
