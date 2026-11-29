@@ -1,6 +1,7 @@
 """`explain` of a `$count` (or a `$group` that reads no field) over a
 `FETCH` with a filter of its own over an index scan, and of `count` on a
-view so served (RM-695).
+view so served (RM-695), the index scan of one interval or of several
+points (RM-831).
 
 mongod 8.2.11 runs the plan in SBE: a `queryPlan` of `GROUP` over `FETCH`
 over `IXSCAN`, and a slot program of a `filter` over an `nlj` whose outer
@@ -37,6 +38,10 @@ PIPELINES = [
     [{"$match": {"b": 7, "a": {"$gt": 1}}}, COUNT],
     [{"$match": {"d": {"$lt": -10}, "x": 12}}, COUNT],
     [{"$match": {"b": 1, "a": {"$gte": 3}}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+    # Several point intervals (RM-831): an `unwind` of the environment's
+    # array of seek keys, each `ixseek`ed in turn.
+    [{"$match": {"b": {"$in": [0, 2]}, "a": {"$lt": 15}}}, COUNT],
+    [{"$match": {"d": {"$in": [-3, -30, -7]}, "x": {"$gt": 5}}}, COUNT],
 ]
 
 
@@ -80,6 +85,8 @@ COUNTS = [
     {"count": "v", "query": {"b": 2}},
     {"count": "v", "query": {"b": 7}},
     {"count": "v", "query": {"d": {"$gt": -20}}},
+    {"count": "v", "query": {"b": {"$in": [1, 2]}}},
+    {"count": "v", "query": {"b": {"$in": [5, 6]}}},
     {"aggregate": "v", "pipeline": [{"$match": {"b": 0}}, COUNT], "cursor": {}},
 ]
 

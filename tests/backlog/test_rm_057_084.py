@@ -501,13 +501,14 @@ def test_explain_of_count_on_a_view_fetching_from_an_index(rust_mongo: Any, mong
     assert _view_count_over_an_index(rust_mongo, q) == _view_count_over_an_index(mongod, q)
 
 
-@pytest.mark.backlog("RM-831")
+@pytest.mark.backlog_fixed("RM-831")
 def test_explain_of_count_on_a_view_fetching_from_index_intervals(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 runs the same `FETCH` over an `IXSCAN` of more than one
-    interval (`{b: {$in: [1, 2]}}` over `b_-1`) in SBE too; this server
-    keeps it classic."""
+    point interval (`{b: {$in: [1, 2]}}` over `b_-1`) in SBE too: an
+    `unwind` of the seek keys into the `ixseek`. Fixed 2026-11-29
+    (tests/mongod_live/test_sbe_fetch_explain.py)."""
     q = {"b": {"$in": [1, 2]}}
     assert _view_count_over_an_index(rust_mongo, q) == _view_count_over_an_index(mongod, q)
 

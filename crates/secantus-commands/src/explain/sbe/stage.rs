@@ -234,6 +234,10 @@ pub(crate) enum Stage {
         snapshot: Slot,
         index: String,
         uuid: String,
+        /// The intervals of an index scan of the collection itself
+        /// (RM-831), which the seek runs over in turn; `None` under a
+        /// `$lookup`, whose join runs it.
+        local: Option<std::sync::Arc<LocalSeeks>>,
     },
     /// `UniqueRoaringStage`: each record id once (a multikey index returns a
     /// document once for each of its keys the seeks reach).
@@ -695,6 +699,9 @@ impl Stage {
                 )
             }
             Stage::HashLookup { .. } => corr::hash_lookup(self, docs, demand),
+            Stage::Nlj { inner, .. } if local_seeks(inner).is_some() => {
+                interval_seeks(self, docs, demand)
+            }
             Stage::Nlj { outer, inner, .. } if fetch_of(inner).is_some() => {
                 fetch_join(outer, inner, docs, demand)
             }
@@ -715,6 +722,146 @@ impl Stage {
             }
         }
     }
+}
+
+/// The seeks of an index scan of several intervals of the collection
+/// (RM-831).
+#[derive(Debug, PartialEq)]
+pub struct LocalSeeks {
+    /// The index's (top-level) key field and its direction.
+    pub path: String,
+    pub descending: bool,
+    /// Each interval's low and high seek key, in the index's order.
+    pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn local_seeks(inner: &Stage) -> Option<(&Stage, &LocalSeeks)> {
+    match inner {
+        Stage::IxSeekBounds { local: Some(l), .. } => Some((inner, l)),
+        _ => None,
+    }
+}
+
+/// An `nlj` of the intervals an `unwind` of the environment's array yields
+/// (a `project` of each one's ends over the `unwind` of a `limit 1`
+/// `coscan`) and the `ixseek` between each pair (RM-831). The seek lands
+/// on the first entry after the low key and reads on until one is past
+/// the high key: one read more than it returns, for each interval.
+fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec<Row>, Counted) {
+    let Stage::Nlj { inner, .. } = nlj else {
+        unreachable!("checked by the caller")
+    };
+    let Some((
+        Stage::IxSeekBounds {
+            low: low_slot,
+            high: high_slot,
+            record_id,
+            ..
+        },
+        local,
+    )) = local_seeks(inner)
+    else {
+        unreachable!("checked by the caller")
+    };
+    let mut entries: Vec<(Vec<u8>, i64)> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let v = d.get(&local.path).cloned().unwrap_or(Bson::Null);
+        let Ok(key) = crate::key_string::encode_key(&[(&v, local.descending)], None) else {
+            continue;
+        };
+        entries.push((key, i as i64 + 1));
+    }
+    entries.sort();
+    let mut out = Vec::new();
+    let (mut opened, mut reads) = (0_i64, 0_i64);
+    let mut stopped = false;
+    for (low, high) in &local.intervals {
+        if demand.is_some_and(|d| out.len() >= d) {
+            stopped = true;
+            break;
+        }
+        opened += 1;
+        let mut ended = true;
+        for (_, id) in entries
+            .iter()
+            .filter(|(k, _)| k.as_slice() > low.as_slice() && k.as_slice() < high.as_slice())
+        {
+            if demand.is_some_and(|d| out.len() >= d) {
+                ended = false;
+                break;
+            }
+            let mut row = Row::new();
+            row.insert(
+                *low_slot,
+                Some(Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Generic,
+                    bytes: low.clone(),
+                })),
+            );
+            row.insert(
+                *high_slot,
+                Some(Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Generic,
+                    bytes: high.clone(),
+                })),
+            );
+            row.insert(*record_id, Some(Bson::Int64(*id)));
+            out.push(row);
+            reads += 1;
+        }
+        if ended {
+            reads += 1;
+        } else {
+            stopped = true;
+            break;
+        }
+    }
+    let n = out.len() as i64;
+    let bounds_eof = !stopped;
+    let coscan = Counted {
+        returned: 1,
+        eof: false,
+        ..Counted::default()
+    };
+    let limit = Counted {
+        returned: 1,
+        eof: true,
+        input: Some(Box::new(coscan)),
+        ..Counted::default()
+    };
+    let unwind = Counted {
+        returned: opened,
+        eof: bounds_eof,
+        input: Some(Box::new(limit)),
+        ..Counted::default()
+    };
+    let project = Counted {
+        returned: opened,
+        eof: bounds_eof,
+        input: Some(Box::new(unwind)),
+        ..Counted::default()
+    };
+    let seek = Counted {
+        returned: n,
+        reads,
+        keys: n,
+        seeks: opened,
+        opens: Some(opened),
+        closes: Some(opened.min(1)),
+        eof: bounds_eof,
+        ..Counted::default()
+    };
+    (
+        out,
+        Counted {
+            returned: n,
+            eof: bounds_eof,
+            kids: vec![project, seek],
+            inner_opens: opened,
+            inner_closes: opened.min(1),
+            ..Counted::default()
+        },
+    )
 }
 
 /// The `seek` under the `limit 1` an `nlj`'s inner side is when it
