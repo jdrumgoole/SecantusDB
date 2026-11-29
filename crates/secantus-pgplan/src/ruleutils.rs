@@ -838,10 +838,16 @@ impl<'a> Printer<'a> {
     /// The type operator and function resolution sees for an expression:
     /// its analysed type with a domain reduced to its base, as
     /// `binary_oper_exact`, `func_select_candidate` and
-    /// `select_common_type` reduce one (`getBaseType`).
+    /// `select_common_type` reduce one (`getBaseType`), and an array of a
+    /// domain reduced to its base's array type, as `make_scalar_array_op`
+    /// reads its element (`get_base_element_type`).
     fn typ(&mut self, n: &Node) -> Option<String> {
         let t = self.typ_dom(n)?;
-        Some(domain_base(&t).unwrap_or(t))
+        Some(
+            domain_array_base(&t)
+                .or_else(|| domain_base(&t))
+                .unwrap_or(t),
+        )
     }
 
     /// `make_fn_arguments` / `coerce_to_common_type` over an argument:
@@ -1062,9 +1068,19 @@ impl<'a> Printer<'a> {
                 }
                 _ => return None,
             },
+            // `transformArrayExpr` types the array by `select_common_type`
+            // of its members, so members all of one domain make an array
+            // of that domain (`_dint`), printed with no relabel (RP-1226).
+            // An element that is itself an `ARRAY[...]` makes the array
+            // multi-dimensional, of its sub-arrays' common type
+            // (`multidims`): `ARRAY[ARRAY[k]]` is an int4[].
             N::AArrayExpr(a) => {
-                let t = self.common_type(&a.elements)?;
-                format!("{t}[]")
+                let t = self.common_type_dom(&a.elements)?;
+                if multidims(a) {
+                    t
+                } else {
+                    format!("{t}[]")
+                }
             }
             // `arr[i]`: the element type (a slice keeps the array's).
             N::AIndirection(ind) if field_of_call(ind).is_some() => {
@@ -1123,7 +1139,13 @@ impl<'a> Printer<'a> {
             }
         }
         match first {
-            Some(t) if same && t != "unknown" && domain_base(&t).is_some() => Some(t),
+            Some(t)
+                if same
+                    && t != "unknown"
+                    && (domain_base(&t).is_some() || domain_array_base(&t).is_some()) =>
+            {
+                Some(t)
+            }
             _ => self.common_type(nodes),
         }
     }
@@ -1773,6 +1795,26 @@ impl<'a> Printer<'a> {
                     }
                     return self.const_as(arg, &target);
                 }
+                // `transformTypeCast` hands an `ARRAY[...]` cast to an array
+                // type the target's element type, to which
+                // `transformArrayExpr` coerces each member: there is no
+                // cast of the whole array (`ARRAY[(u.dd)::integer, ...]`
+                // for `array[dd, dd]::int[]`, PostgreSQL 15.20).
+                if typmod < 0 {
+                    if let (Some(N::AArrayExpr(a)), Some(elem)) =
+                        (arg.node.as_ref(), target.strip_suffix("[]"))
+                    {
+                        // An empty one is an ArrayExpr of the target type,
+                        // which `get_rule_expr` labels: `ARRAY[]::integer[]`.
+                        if a.elements.is_empty() {
+                            self.buf.push_str(&format!("ARRAY[]::{label}"));
+                            return Some(());
+                        }
+                        if !elem.ends_with("[]") {
+                            return self.array_expr(a, &target);
+                        }
+                    }
+                }
                 if own == target && typmod < 0 {
                     return self.expr(arg);
                 }
@@ -1909,16 +1951,9 @@ impl<'a> Printer<'a> {
             N::CaseExpr(c) => self.case_expr(c)?,
             N::SubLink(s) => self.sublink(s)?,
             N::AArrayExpr(a) => {
-                let t = self.typ(n)?;
-                let elem = t.trim_end_matches("[]").to_string();
-                self.buf.push_str("ARRAY[");
-                for (i, x) in a.elements.iter().enumerate() {
-                    if i > 0 {
-                        self.buf.push_str(", ");
-                    }
-                    self.expr_as(x, &elem)?;
-                }
-                self.buf.push(']');
+                // An array of one domain keeps its members as they are.
+                let t = self.typ_dom(n)?;
+                self.array_expr(a, &t)?;
             }
             // A FieldSelect: the argument always parenthesised, as
             // ruleutils does unless it is a subscript or another field.
@@ -1993,6 +2028,24 @@ impl<'a> Printer<'a> {
             let (a, b, _) = Self::arith_result(op, lt, rt)?;
             Some((a, b))
         }
+    }
+
+    /// `ARRAY[...]` of `array_type` (`transformArrayExpr`): each member
+    /// coerced to its element type, a sub-array to the array type itself.
+    fn array_expr(&mut self, a: &pg_query::protobuf::AArrayExpr, array_type: &str) -> Option<()> {
+        let elem = array_type.strip_suffix("[]")?.to_string();
+        self.buf.push_str("ARRAY[");
+        for (i, x) in a.elements.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            match x.node.as_ref() {
+                Some(N::AArrayExpr(sub)) => self.array_expr(sub, array_type)?,
+                _ => self.expr_as(x, &elem)?,
+            }
+        }
+        self.buf.push(']');
+        Some(())
     }
 
     /// An operator expression: parenthesised unless pretty. An operand
@@ -2272,7 +2325,13 @@ impl<'a> Printer<'a> {
                 }
                 self.child(l, &lw, Parent::Other)?;
                 self.buf.push_str(&format!(" {op} {quant} ("));
-                self.expr(r)?;
+                // An array of a domain is coerced to its base's array type,
+                // the operator's right input, and ruleutils shows the
+                // coercion: `= ANY ((ARRAY[u.dd, u.dd])::integer[])`.
+                match domain_array_base(&self.typ_dom(r)?) {
+                    Some(base) => self.expr_as(r, &base)?,
+                    None => self.expr(r)?,
+                }
                 self.buf.push(')');
                 if open {
                     self.buf.push(')');
@@ -3549,6 +3608,21 @@ fn domain_base(t: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether an `ARRAY[...]` is multi-dimensional: an element is itself an
+/// `ARRAY[...]` (`transformArrayExpr`'s `multidims`).
+fn multidims(a: &pg_query::protobuf::AArrayExpr) -> bool {
+    a.elements
+        .iter()
+        .any(|e| matches!(e.node.as_ref(), Some(N::AArrayExpr(_))))
+}
+
+/// The base's array type of an array of a domain (`_dint` -> `int4[]`);
+/// `None` for any other type.
+fn domain_array_base(t: &str) -> Option<String> {
+    let elem = t.strip_suffix("[]")?;
+    Some(format!("{}[]", domain_base(elem)?))
 }
 
 pub(crate) fn base_type(t: &str) -> String {

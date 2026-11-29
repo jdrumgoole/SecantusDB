@@ -1,5 +1,6 @@
 """`pg_get_viewdef` relabels a user domain operand to its base type, as
-PostgreSQL does (RP-1095).
+PostgreSQL does (RP-1095), and types an `ARRAY[...]` of one domain as
+that domain's array (RP-1226).
 
 An operator or a function over a domain resolves on the domain's base type
 (`binary_oper_exact`, `func_select_candidate`, `select_common_type` reduce
@@ -571,6 +572,104 @@ VIEWS: list[tuple[str, str, str]] = [
         "select nullif(dd, dd) as x from u",
         " SELECT NULLIF((u.dd)::integer, (u.dd)::integer) AS x\n   FROM u;",
         " SELECT NULLIF(u.dd::integer, u.dd::integer) AS x    FROM u;",
+    ),
+    # `ARRAY[...]` (RP-1226 and the finds beside it): members all of one
+    # domain make an array of that domain, printed bare, which `= ANY`
+    # coerces to the base's array type; a cast to an array type is
+    # handed to the members, sub-arrays included, and an empty array
+    # is labelled with its type.
+    (
+        "select array[dd, dd] as x from u",
+        " SELECT ARRAY[u.dd, u.dd] AS x\n   FROM u;",
+        " SELECT ARRAY[u.dd, u.dd] AS x    FROM u;",
+    ),
+    (
+        "select array[dd, k] as x from u",
+        " SELECT ARRAY[(u.dd)::integer, u.k] AS x\n   FROM u;",
+        " SELECT ARRAY[u.dd::integer, u.k] AS x    FROM u;",
+    ),
+    (
+        "select array[dd, null] as x from u",
+        " SELECT ARRAY[(u.dd)::integer, NULL::integer] AS x\n   FROM u;",
+        " SELECT ARRAY[u.dd::integer, NULL::integer] AS x    FROM u;",
+    ),
+    (
+        "select k from u where dd = any (array[dd, dd])",
+        " SELECT u.k\n   FROM u\n  WHERE ((u.dd)::integer = ANY ((ARRAY[u.dd, u.dd])::integer[]));",
+        " SELECT u.k    FROM u   WHERE u.dd::integer = ANY (ARRAY[u.dd, u.dd]::integer[]);",
+    ),
+    (
+        "select k from u where dd <> all (array[dd, dd])",
+        " SELECT u.k\n   FROM u\n  WHERE ((u.dd)::integer <> ALL "
+        "((ARRAY[u.dd, u.dd])::integer[]));",
+        " SELECT u.k    FROM u   WHERE u.dd::integer <> ALL (ARRAY[u.dd, u.dd]::integer[]);",
+    ),
+    (
+        "select k from u where k = any (array[dd, dd])",
+        " SELECT u.k\n   FROM u\n  WHERE (u.k = ANY ((ARRAY[u.dd, u.dd])::integer[]));",
+        " SELECT u.k    FROM u   WHERE u.k = ANY (ARRAY[u.dd, u.dd]::integer[]);",
+    ),
+    (
+        "select array[dd] || array[dd] as x from u",
+        " SELECT (ARRAY[u.dd] || ARRAY[u.dd]) AS x\n   FROM u;",
+        " SELECT ARRAY[u.dd] || ARRAY[u.dd] AS x    FROM u;",
+    ),
+    (
+        "select coalesce(array[dd], array[dd]) as x from u",
+        " SELECT COALESCE(ARRAY[u.dd], ARRAY[u.dd]) AS x\n   FROM u;",
+        " SELECT COALESCE(ARRAY[u.dd], ARRAY[u.dd]) AS x    FROM u;",
+    ),
+    (
+        "select case when k > 0 then array[dd] else array[dd] end as x from u",
+        " SELECT\n        CASE\n            WHEN (u.k > 0) THEN ARRAY[u.dd]\n"
+        "            ELSE ARRAY[u.dd]\n        END AS x\n   FROM u;",
+        " SELECT         CASE             WHEN u.k > 0 THEN ARRAY[u.dd]"
+        "             ELSE ARRAY[u.dd]         END AS x    FROM u;",
+    ),
+    (
+        "select array[dd, dd]::int[] as x from u",
+        " SELECT ARRAY[(u.dd)::integer, (u.dd)::integer] AS x\n   FROM u;",
+        " SELECT ARRAY[u.dd::integer, u.dd::integer] AS x    FROM u;",
+    ),
+    (
+        "select array[dd, dd]::dint[] as x from u",
+        " SELECT ARRAY[u.dd, u.dd] AS x\n   FROM u;",
+        " SELECT ARRAY[u.dd, u.dd] AS x    FROM u;",
+    ),
+    (
+        "select array[k, k]::dint[] as x from u",
+        " SELECT ARRAY[(u.k)::dint, (u.k)::dint] AS x\n   FROM u;",
+        " SELECT ARRAY[u.k::dint, u.k::dint] AS x    FROM u;",
+    ),
+    (
+        "select array[k, k]::bigint[] as x from u",
+        " SELECT ARRAY[(u.k)::bigint, (u.k)::bigint] AS x\n   FROM u;",
+        " SELECT ARRAY[u.k::bigint, u.k::bigint] AS x    FROM u;",
+    ),
+    (
+        "select array[array[k], array[k]] as x from u",
+        " SELECT ARRAY[ARRAY[u.k], ARRAY[u.k]] AS x\n   FROM u;",
+        " SELECT ARRAY[ARRAY[u.k], ARRAY[u.k]] AS x    FROM u;",
+    ),
+    (
+        "select array[array[dd], array[dd]] as x from u",
+        " SELECT ARRAY[ARRAY[u.dd], ARRAY[u.dd]] AS x\n   FROM u;",
+        " SELECT ARRAY[ARRAY[u.dd], ARRAY[u.dd]] AS x    FROM u;",
+    ),
+    (
+        "select array[array[k], array[k]]::bigint[] as x from u",
+        " SELECT ARRAY[ARRAY[(u.k)::bigint], ARRAY[(u.k)::bigint]] AS x\n   FROM u;",
+        " SELECT ARRAY[ARRAY[u.k::bigint], ARRAY[u.k::bigint]] AS x    FROM u;",
+    ),
+    (
+        "select array[]::int[] as x from u",
+        " SELECT ARRAY[]::integer[] AS x\n   FROM u;",
+        " SELECT ARRAY[]::integer[] AS x    FROM u;",
+    ),
+    (
+        "select k from u where k = any (array[]::int[])",
+        " SELECT u.k\n   FROM u\n  WHERE (u.k = ANY (ARRAY[]::integer[]));",
+        " SELECT u.k    FROM u   WHERE u.k = ANY (ARRAY[]::integer[]);",
     ),
 ]
 

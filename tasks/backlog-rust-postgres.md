@@ -3238,19 +3238,38 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 `create table p (k int, t text)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1095.py`.
 
-- [ ] **`pg_get_viewdef` relabels the members of an `ARRAY[...]` of one
-      domain.** Over `create domain dint as int` and `u(k int, dd dint)`,
-      `select array[dd, dd] from u` prints `ARRAY[u.dd, u.dd]` on
-      PostgreSQL 15.20: members all of one domain resolve to it
-      (`select_common_type`), and the array is that domain's array type
-      (`_dint`). `where dd = any (array[dd, dd])` is then `((u.dd)::integer
-      = ANY ((ARRAY[u.dd, u.dd])::integer[]))`, the array coerced to the
-      base's array type. Here `ARRAY[(u.dd)::integer, (u.dd)::integer]` in
-      both: the printer types an array by its members' base type
-      (RP-1095 kept `COALESCE` / `CASE` of one domain as the domain, not
-      `ARRAY`), and has no domain array types.
-      Verify: tests/backlog/test_rp_found_rp1095.py::test_pg_get_viewdef_keeps_an_array_of_one_domain
-      Backlog-ID: RP-1226
+
+## Found while working RP-1226 (2026-11-29)
+
+Measured on PostgreSQL 15.20 (port 5415, a scratch database) over
+`create domain dint1226 as int` and `u1226 (k int, dd dint1226)`. The gap
+tests are in `tests/backlog/test_rp_found_rp1226.py`.
+
+- [ ] **A view over a subscripted `ARRAY[...]` cannot be created.**
+      `select (array[1, 2])[1]` runs, but `create view s as select
+      (array[1, 2])[1] as x` is 42601 `syntax error at or near "["`;
+      PostgreSQL 15.20 creates it, `pg_get_viewdef` prints `(ARRAY[1,
+      2])[1]`, and the view reads 1. The view's stored text loses the
+      parentheses an `A_Indirection` over an `A_ArrayExpr` needs (a
+      subscript straight after `ARRAY[...]` does not parse); not yet
+      traced to the step that writes it.
+      Verify: tests/backlog/test_rp_found_rp1226.py::test_view_over_a_subscripted_array_expression
+      Backlog-ID: RP-1352
+- [ ] **A view column over an array of a domain has no `pg_attribute`
+      row.** `create view a as select array[dd, dd] as x from u` gives
+      `x` as `dint1226[]` in `pg_attribute` on PostgreSQL 15.20; here the
+      view has no attribute row at all (the domain does have its array
+      type, `_dint1226`, in `pg_type`). The same holds for
+      `array[dd, dd]::dint1226[]`, `COALESCE` / `CASE` of two such arrays
+      and `ARRAY[dd] || ARRAY[dd]`. A mix of sub-arrays,
+      `ARRAY[ARRAY[dd], ARRAY[k]]`, is `dint1226[]` there
+      (`select_common_type` keeps the first of two mutually coercible
+      types), and prints `ARRAY[ARRAY[u1226.dd],
+      (ARRAY[u1226.k])::dint1226[]]`; here the column is `text` and the
+      printer resolves the mix to the base, `ARRAY[ARRAY[(u1226.dd)::integer],
+      ARRAY[u1226.k]]`.
+      Verify: tests/backlog/test_rp_found_rp1226.py::test_view_column_over_an_array_of_a_domain
+      Backlog-ID: RP-1353
 
 ## Found while working RP-1089 (2026-11-27)
 
