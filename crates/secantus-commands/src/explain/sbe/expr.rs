@@ -27,6 +27,10 @@ pub(crate) enum BinOp {
     Div,
     LogicOr,
     LogicAnd,
+    /// `<=>`: the three-way comparison, an int32 -1, 0 or 1.
+    Cmp3w,
+    /// `+`.
+    Add,
 }
 
 /// An SBE expression.
@@ -58,12 +62,26 @@ pub(crate) enum Expr {
     /// values, in the order the command gave them): prints `sN`.
     InList(Slot, Vec<Bson>),
     /// `makeBsonObj`'s spec: the fields it keeps (`Closed`, the rest
-    /// dropped) or drops (`Open`, the rest kept), in the projection's order.
-    ObjSpec { fields: Vec<String>, open: bool },
+    /// dropped) or drops (`Open`, the rest kept), in the projection's order;
+    /// a field with a sub-spec is a path's next level (`d = MakeObj([e],
+    /// ...)`). `top`: the spec prints its trailing `, 0` (the outermost
+    /// spec of the record; the single-field one over a field's slot does
+    /// not).
+    ObjSpec {
+        fields: Vec<SpecField>,
+        open: bool,
+        top: bool,
+    },
     /// `makeBsonObj`'s spec for an `$addFields`: the fields it sets, each
     /// from the value argument of its position, over the input object
     /// (`Open`, `NewObj`; RM-542).
     SetSpec(Vec<String>),
+    /// `ELocalBind`: `let [lF.0 = bind] in body`.
+    Let {
+        frame: u32,
+        bind: Box<Expr>,
+        body: Box<Expr>,
+    },
 }
 
 /// The mask `typeMatch` and `fillType` take for null and undefined:
@@ -90,6 +108,10 @@ impl Expr {
                 c.collect_lists(out);
                 t.collect_lists(out);
                 e.collect_lists(out);
+            }
+            Expr::Let { bind, body, .. } => {
+                bind.collect_lists(out);
+                body.collect_lists(out);
             }
             Expr::Not(e) | Expr::TypeMatch(e, _) | Expr::ConvertInt32(e) => e.collect_lists(out),
             Expr::Lambda { body, .. } => body.collect_lists(out),
@@ -120,6 +142,18 @@ impl Expr {
 
     pub fn fill_empty(l: Expr, r: Expr) -> Expr {
         Expr::bin(BinOp::FillEmpty, l, r)
+    }
+
+    pub fn let_(frame: u32, bind: Expr, body: Expr) -> Expr {
+        Expr::Let {
+            frame,
+            bind: Box::new(bind),
+            body: Box::new(body),
+        }
+    }
+
+    pub fn local(frame: u32, moved: bool) -> Expr {
+        Expr::Local { frame, moved }
     }
 
     pub fn if_(c: Expr, t: Expr, e: Expr) -> Expr {
@@ -340,6 +374,13 @@ impl Expr {
             Expr::Local { frame, .. } => env.local(*frame),
             Expr::Const(v) => v.clone(),
             Expr::Int64(n) => Some(Bson::Int64(*n)),
+            Expr::Let { frame, bind, body } => {
+                let v = bind.eval(env);
+                env.locals.push((*frame, v));
+                let out = body.eval(env);
+                env.locals.pop();
+                out
+            }
             Expr::Bin(op, l, r) => {
                 let a = l.eval(env);
                 match op {
@@ -360,6 +401,20 @@ impl Expr {
                             return None;
                         };
                         match op {
+                            BinOp::Cmp3w => {
+                                Some(Bson::Int32(match secantus_core::order::cmp(&x, &y) {
+                                    Ordering::Less => -1,
+                                    Ordering::Equal => 0,
+                                    Ordering::Greater => 1,
+                                }))
+                            }
+                            BinOp::Add => match (&x, &y) {
+                                (Bson::Int32(p), Bson::Int32(q)) => Some(
+                                    p.checked_add(*q)
+                                        .map_or(Bson::Int64(*p as i64 + *q as i64), Bson::Int32),
+                                ),
+                                _ => Some(Bson::Double(as_f64(&x)? + as_f64(&y)?)),
+                            },
                             BinOp::Div => {
                                 let (p, q) = (as_f64(&x)?, as_f64(&y)?);
                                 (q != 0.0).then(|| Bson::Double(p / q))
@@ -439,6 +494,8 @@ impl Expr {
                 let vals: Vec<Value> = args.iter().map(|a| a.eval(env)).collect();
                 new_obj(&vals)
             }
+            // `exists(v)`: whether `v` is not Nothing.
+            "exists" => Some(Bson::Boolean(args[0].eval(env).is_some())),
             // `isMember(v, inList)`: `v` equals one of the list's values
             // under BSON comparison; Nothing is a member of nothing.
             "isMember" => {
@@ -458,24 +515,148 @@ impl Expr {
             // by the spec, in the root's order; Nothing over a non-object
             // (`RetNothing`) for a closed spec, the input for an open one
             // (`RetInput`).
-            "makeBsonObj" => {
+            "makeBsonObj" | "makeObj" => {
                 if let Expr::SetSpec(names) = &args[0] {
                     return set_fields(names, args, env);
                 }
-                let Expr::ObjSpec { fields, open } = &args[0] else {
+                let Expr::ObjSpec { fields, open, .. } = &args[0] else {
                     return None;
                 };
                 match args[1].eval(env) {
-                    Some(Bson::Document(d)) => Some(Bson::Document(
-                        d.into_iter()
-                            .filter(|(k, _)| fields.contains(k) != *open)
-                            .collect(),
-                    )),
+                    Some(Bson::Document(d)) => Some(Bson::Document(make_obj(fields, *open, d))),
                     other if *open => other,
                     _ => None,
                 }
             }
+            // `getSortKeyAsc(v)` / `getSortKeyDesc(v)`: the value an
+            // ascending (descending) sort orders `v` by: an array's least
+            // (greatest) element, an empty array's `undefined`, a missing
+            // value's null.
+            "getSortKeyAsc" | "getSortKeyDesc" => {
+                let desc = name == "getSortKeyDesc";
+                match args[0].eval(env) {
+                    None => Some(Bson::Null),
+                    Some(Bson::Array(items)) => {
+                        let mut best: Option<Bson> = None;
+                        for v in items {
+                            let better = match &best {
+                                None => true,
+                                Some(b) => {
+                                    let o = compare(&Some(v.clone()), &Some(b.clone()));
+                                    if desc {
+                                        o == Ordering::Greater
+                                    } else {
+                                        o == Ordering::Less
+                                    }
+                                }
+                            };
+                            if better {
+                                best = Some(v);
+                            }
+                        }
+                        Some(best.unwrap_or(Bson::Undefined))
+                    }
+                    other => other,
+                }
+            }
+            // `fail(code, message)`: the error is the command's to raise
+            // (a `find` on parallel arrays fails with code 2 on both
+            // servers); an `executionStats` explain of it answers on
+            // mongod 8.2.11 too (measured 2026-11-28), so it is Nothing.
+            "fail" => None,
             "isNumber" => args[0].eval(env).map(|v| Bson::Boolean(is_number(&v))),
+            // `mod(x, y)` (`genericMod`): the remainder with the dividend's
+            // sign, in the wider of the two integer types, or `fmod` when
+            // either is a double; a zero integer divisor is the command's
+            // error, so Nothing here. A decimal is not reproduced: Nothing.
+            "mod" => match (args[0].eval(env)?, args[1].eval(env)?) {
+                (Bson::Int32(a), Bson::Int32(b)) if b != 0 => Some(Bson::Int32(a.wrapping_rem(b))),
+                (a @ (Bson::Int32(_) | Bson::Int64(_)), b @ (Bson::Int32(_) | Bson::Int64(_))) => {
+                    let as64 = |v: &Bson| match v {
+                        Bson::Int32(i) => i64::from(*i),
+                        Bson::Int64(i) => *i,
+                        _ => 0,
+                    };
+                    let (a, b) = (as64(&a), as64(&b));
+                    (b != 0).then(|| Bson::Int64(a.wrapping_rem(b)))
+                }
+                (a, b) => {
+                    let as_f = |v: &Bson| match v {
+                        Bson::Int32(i) => Some(f64::from(*i)),
+                        Bson::Int64(i) => Some(*i as f64),
+                        Bson::Double(d) => Some(*d),
+                        _ => None,
+                    };
+                    let (a, b) = (as_f(&a)?, as_f(&b)?);
+                    (b != 0.0).then(|| Bson::Double(a % b))
+                }
+            },
+            "isArray" => args[0]
+                .eval(env)
+                .map(|v| Bson::Boolean(matches!(v, Bson::Array(_)))),
+            "isObject" => args[0]
+                .eval(env)
+                .map(|v| Bson::Boolean(matches!(v, Bson::Document(_)))),
+            "isArrayEmpty" => match args[0].eval(env) {
+                Some(Bson::Array(a)) => Some(Bson::Boolean(a.is_empty())),
+                _ => None,
+            },
+            // `newArray(v, ...)`: the values that are not `Nothing`.
+            "newArray" => Some(Bson::Array(
+                args.iter().filter_map(|a| a.eval(env)).collect(),
+            )),
+            "makeOwn" => args[0].eval(env),
+            // `getNonLeafSortKeyAsc(a)` / `...Desc(a)`: over the sort keys a
+            // path's traversal gave for an array, the least (greatest); an
+            // empty array's null (measured 8.2.11, 2026-11-29).
+            "getNonLeafSortKeyAsc" | "getNonLeafSortKeyDesc" => match args[0].eval(env) {
+                Some(Bson::Array(items)) => {
+                    let desc = name == "getNonLeafSortKeyDesc";
+                    let best = items.into_iter().reduce(|b, v| {
+                        let o = compare(&Some(v.clone()), &Some(b.clone()));
+                        if (desc && o == Ordering::Greater) || (!desc && o == Ordering::Less) {
+                            v
+                        } else {
+                            b
+                        }
+                    });
+                    Some(best.unwrap_or(Bson::Null))
+                }
+                other => other,
+            },
+            // `arrayToSet(a)`: the array's distinct values under BSON
+            // comparison, in the order they first appear.
+            // `collArrayToSet(collator, a)`: the same under the collator,
+            // which is the active collation while the plan runs.
+            "arrayToSet" | "collArrayToSet" => match args[args.len() - 1].eval(env) {
+                Some(Bson::Array(items)) => {
+                    let mut out: Vec<Bson> = Vec::new();
+                    for v in items {
+                        if !out
+                            .iter()
+                            .any(|o| secantus_core::order::cmp(o, &v) == Ordering::Equal)
+                        {
+                            out.push(v);
+                        }
+                    }
+                    Some(Bson::Array(out))
+                }
+                _ => None,
+            },
+            // `unwindArray(a)`: the array with each element that is itself
+            // an array replaced by its elements.
+            "unwindArray" => match args[0].eval(env) {
+                Some(Bson::Array(items)) => Some(Bson::Array(
+                    items
+                        .into_iter()
+                        .flat_map(|v| match v {
+                            Bson::Array(inner) => inner,
+                            other => vec![other],
+                        })
+                        .collect(),
+                )),
+                other => other,
+            },
             "fillType" => {
                 let v = args[0].eval(env);
                 let mask = match &args[1] {
@@ -497,5 +678,99 @@ impl Expr {
             },
             _ => None,
         }
+    }
+}
+
+/// A field of a `MakeObjSpec`: its name, and for a path's inner level the
+/// spec of the next one (`MakeObj([...], Closed, RetNothing)` under an
+/// inclusion, `MakeObj([...], Open, RetInput)` under an exclusion).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpecField {
+    pub name: String,
+    pub sub: Option<Vec<SpecField>>,
+}
+
+/// `makeBsonObj` over the object `d`, in `d`'s order: a closed spec keeps
+/// the fields it names, an open one drops them. A field with a sub-spec
+/// applies it to an object, and to each object of an array; under a
+/// closed spec a scalar (an array's included) is dropped (`RetNothing`),
+/// under an open one it is kept (`RetInput`).
+fn make_obj(fields: &[SpecField], open: bool, d: Document) -> Document {
+    let mut out = Document::new();
+    for (k, v) in d {
+        match fields.iter().find(|f| f.name == k) {
+            None if open => {
+                out.insert(k, v);
+            }
+            None => {}
+            Some(SpecField { sub: None, .. }) => {
+                if !open {
+                    out.insert(k, v);
+                }
+            }
+            Some(SpecField { sub: Some(sub), .. }) => {
+                if let Some(v) = make_obj_value(sub, open, v) {
+                    out.insert(k, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn make_obj_value(sub: &[SpecField], open: bool, v: Bson) -> Option<Bson> {
+    match v {
+        Bson::Document(d) => Some(Bson::Document(make_obj(sub, open, d))),
+        Bson::Array(items) => Some(Bson::Array(
+            items
+                .into_iter()
+                .filter_map(|i| match i {
+                    Bson::Document(_) | Bson::Array(_) => make_obj_value(sub, open, i),
+                    other if open => Some(other),
+                    _ => None,
+                })
+                .collect(),
+        )),
+        other if open => Some(other),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{make_obj, SpecField};
+    use bson::doc;
+
+    fn path(name: &str, sub: &[&str]) -> SpecField {
+        SpecField {
+            name: name.into(),
+            sub: Some(
+                sub.iter()
+                    .map(|n| SpecField {
+                        name: (*n).into(),
+                        sub: None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn a_path_inclusion_keeps_its_level_in_objects_and_arrays() {
+        let spec = [path("d", &["e"])];
+        let d = doc! {"_id": 1, "d": [{"e": 1, "f": 2}, 3, {"f": 4}], "y": 5};
+        assert_eq!(make_obj(&spec, false, d), doc! {"d": [{"e": 1}, {}]});
+        let d = doc! {"d": 3};
+        assert_eq!(make_obj(&spec, false, d), doc! {});
+    }
+
+    #[test]
+    fn a_path_exclusion_drops_its_level_and_keeps_scalars() {
+        let spec = [path("d", &["e"])];
+        let d = doc! {"_id": 1, "d": [{"e": 1, "f": 2}, 3], "y": 5};
+        assert_eq!(
+            make_obj(&spec, true, d),
+            doc! {"_id": 1, "d": [{"f": 2}, 3], "y": 5}
+        );
     }
 }

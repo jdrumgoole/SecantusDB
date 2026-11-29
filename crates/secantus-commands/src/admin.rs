@@ -270,6 +270,7 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     argtypes::require_object(doc, "timeseries", "create.timeseries")?;
     argtypes::require_object(doc, "collation", "create.collation")?;
     crate::ddl_checks::create(doc)?;
+    create_storage_engines_problem(ctx.storage()?, doc)?;
     // `capped` is bool-OR-number here; `size` / `max` are plain numeric. A null
     // in any of the three is ACCEPTED as absent and then answers the semantic
     // error ("the 'size' field is required when 'capped' is true"), not a type
@@ -686,6 +687,7 @@ pub fn coll_mod(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::ddl_checks::coll_mod(doc)?;
     // mongod's reply ends with `ok`, after what the command changed.
     let mut reply = coll_mod_inner(doc, ctx)?;
+    sync_bucket_indexes_after(doc, "collMod", ctx, &reply)?;
     if reply.get("ok").is_some_and(crate::util::truthy) {
         if let Some(ok) = reply.remove("ok") {
             reply.insert("ok", ok);
@@ -1692,6 +1694,18 @@ pub(crate) fn collection_entries(
             .into_iter()
             .filter(|(_, v)| !matches!(v, Bson::Null))
             .collect();
+        // An empty `storageEngine`, and `indexOptionDefaults` with no
+        // `storageEngine` in them, are not listed (measured 8.2.11,
+        // 2026-11-25); `indexOptionDefaults: {storageEngine: {}}` is.
+        if matches!(options.get("storageEngine"), Some(Bson::Document(d)) if d.is_empty()) {
+            options.remove("storageEngine");
+        }
+        if matches!(
+            options.get("indexOptionDefaults"),
+            Some(Bson::Document(d)) if !matches!(d.get("storageEngine"), Some(Bson::Document(_)))
+        ) {
+            options.remove("indexOptionDefaults");
+        }
         let off = |o: &Document, field: &str, key: &str, value: Bson| {
             o.get_document(field)
                 .is_ok_and(|d| d.get(key) == Some(&value))
@@ -2244,6 +2258,30 @@ fn is_falsy(v: &Bson) -> bool {
 }
 
 pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let reply = create_indexes_inner(doc, ctx)?;
+    sync_bucket_indexes_after(doc, "createIndexes", ctx, &reply)?;
+    Ok(reply)
+}
+
+/// A time-series collection's index changed: make its copies over the
+/// buckets as many (RM-701). `name` is the command that ran.
+fn sync_bucket_indexes_after(
+    doc: &Document,
+    name: &str,
+    ctx: &mut CommandContext,
+    reply: &Document,
+) -> Result<(), CommandError> {
+    if !reply.get("ok").is_some_and(crate::util::truthy) {
+        return Ok(());
+    }
+    let Ok(coll) = doc.get_str(name) else {
+        return Ok(());
+    };
+    let storage = ctx.storage()?;
+    crate::ts_store::sync_bucket_indexes(storage, &ctx.db_name, coll)
+}
+
+fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `indexes` is an array of specs; a scalar there used to report ok:1 and
     // create NOTHING, so a driver believed an index existed that did not.
     // An explicit `indexes: null` means ABSENT on 8.x (40414), identical to
@@ -2264,6 +2302,21 @@ pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
         return Ok(e.into_reply());
     }
     let storage = ctx.storage()?;
+    if let Some(Bson::Array(specs)) = doc.get("indexes") {
+        if let Some(spec) = specs.iter().find_map(|s| match s {
+            Bson::Document(s) if s.contains_key("clustered") => Some(s),
+            _ => None,
+        }) {
+            let exists = storage
+                .collection_exists(&ctx.db_name, &coll)
+                .map_err(command_error)?;
+            let clustered = exists
+                && storage
+                    .get_collection_options(&ctx.db_name, &coll)
+                    .is_ok_and(|o| o.contains_key("clusteredIndex"));
+            return Ok(clustered_build_problem(spec, exists, clustered).into_reply());
+        }
+    }
     let specs: Vec<Bson> = match doc.get("indexes") {
         Some(Bson::Array(a)) => a.clone(),
         _ => Vec::new(),
@@ -2752,6 +2805,24 @@ pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
                     ),
                 ));
             }
+            // A `configString` WiredTiger will not build the table from: the
+            // build fails with WiredTiger's code and text (RM-796).
+            Err(StorageError::WriteError { code, errmsg, .. })
+                if errmsg.starts_with(INDEX_TABLE_FAILED) =>
+            {
+                undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
+                let why = errmsg[INDEX_TABLE_FAILED.len()..].to_string();
+                let e = build_failure(
+                    storage,
+                    &ctx.db_name,
+                    &coll,
+                    created_coll,
+                    &specs,
+                    BuildStep::Prepare,
+                    BuildProblem::Refused(code, why),
+                );
+                return Ok(e.into_reply());
+            }
             Err(e) => return Err(command_error(e)),
         };
         if created {
@@ -3066,8 +3137,9 @@ fn run_index_build(
                 (cause, reply)
             }
             Failure::Storage(StorageError::WriteError { code, errmsg, .. }) => {
+                let errmsg = errmsg.strip_prefix(INDEX_TABLE_FAILED).unwrap_or(errmsg);
                 let name = crate::util::error_code_name(*code);
-                let cause = IndexBuildAbort::new(*code, &name, errmsg.clone());
+                let cause = IndexBuildAbort::new(*code, &name, errmsg.to_string());
                 let reply = doc! {
                     "ok": 0.0,
                     "errmsg": wrapped(errmsg),
@@ -3654,6 +3726,11 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
     None
 }
 
+/// What the storage layer's error message begins with when an index's table
+/// could not be made from the `configString` it was given
+/// (`secantus_storage::TABLE_CREATE_FAILED`).
+const INDEX_TABLE_FAILED: &str = "index table creation failed :: ";
+
 /// What mongod refuses in an index's `storageEngine` option, last of all the
 /// checks on a spec, and in the order it makes them (measured 8.2.11,
 /// 2026-11-24). The spec is quoted with the index version it has been given
@@ -3689,46 +3766,116 @@ fn storage_engine_problem(storage: &dyn crate::Storage, spec: &Document) -> Opti
                 .to_string(),
         );
     }
+    if let Some((code, name, why)) = engine_options_problem(storage, engines, "has to be") {
+        return refuse(code, name, why);
+    }
+    None
+}
+
+/// What mongod refuses in the engines of a `storageEngine` option (an index
+/// spec's, a collection's, a collection's `indexOptionDefaults`'), as
+/// `(code, name, why)` in the order it makes its checks (measured 8.2.11,
+/// 2026-11-25). `must` is how an engine's options not being a document is
+/// worded: "has to be" for an index and a collection, "must be" (no full
+/// stop) for `indexOptionDefaults`.
+fn engine_options_problem(
+    storage: &dyn crate::Storage,
+    engines: &Document,
+    must: &str,
+) -> Option<(i32, &'static str, String)> {
     for (engine, options) in engines {
         let Bson::Document(options) = options else {
-            return refuse(
+            let stop = if must == "has to be" { "." } else { "" };
+            return Some((
                 2,
                 "BadValue",
-                format!("'storageEngine.{engine}' has to be an embedded document."),
-            );
+                format!("'storageEngine.{engine}' {must} an embedded document{stop}"),
+            ));
         };
         if engine != "wiredTiger" {
-            return refuse(
+            return Some((
                 72,
                 "InvalidOptions",
                 format!("{engine} is not a registered storage engine for this server"),
-            );
+            ));
         }
         for (option, value) in options {
             if option != "configString" {
-                return refuse(
+                return Some((
                     72,
                     "InvalidOptions",
                     format!("'{option}' is not a supported option."),
-                );
+                ));
             }
             let Bson::String(config) = value else {
-                return refuse(
+                return Some((
                     14,
                     "TypeMismatch",
                     "'configString' must be a string.".to_string(),
-                );
+                ));
             };
+            // In the order mongod makes them: a NUL byte, then the two
+            // configurations it refuses by name (a substring `type=lsm`; an
+            // `encryption=(...)` group), then WiredTiger's own check.
+            if config.contains('\0') {
+                return Some((
+                    9,
+                    "FailedToParse",
+                    "malformed 'configString' value.".to_string(),
+                ));
+            }
+            if config.contains("type=lsm") {
+                return Some((
+                    6627201,
+                    "Location6627201",
+                    "Configuration 'type=lsm' is not supported.".to_string(),
+                ));
+            }
+            if config
+                .find("encryption=(")
+                .is_some_and(|at| config[at..].contains(')'))
+            {
+                return Some((
+                    20,
+                    "IllegalOperation",
+                    "Manual configuration of encryption options as part of 'configString' is not \
+                     supported"
+                        .to_string(),
+                ));
+            }
             if let Err((code, message)) = storage.validate_wt_config("WT_SESSION.create", config) {
-                return refuse(
+                return Some((
                     2,
                     "BadValue",
                     format!("{code}: {} - . {message}.", wt_strerror(code)),
-                );
+                ));
             }
         }
     }
     None
+}
+
+/// The `storageEngine` and `indexOptionDefaults` options of `create`, as
+/// mongod checks them once the command is parsed (RM-796).
+fn create_storage_engines_problem(
+    storage: &dyn crate::Storage,
+    doc: &Document,
+) -> Result<(), CommandError> {
+    let refuse =
+        |(code, name, why): (i32, &'static str, String)| CommandError::new(code, name, why);
+    if let Some(Bson::Document(engines)) = doc.get("storageEngine") {
+        if let Some(problem) = engine_options_problem(storage, engines, "has to be") {
+            return Err(refuse(problem));
+        }
+    }
+    if let Some(Bson::Document(defaults)) = doc.get("indexOptionDefaults") {
+        if let Some(Bson::Document(engines)) = defaults.get("storageEngine") {
+            if let Some(problem) = engine_options_problem(storage, engines, "must be") {
+                return Err(refuse(problem));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `strerror` for the codes WiredTiger's configuration check returns.
@@ -3737,6 +3884,98 @@ fn wt_strerror(code: i32) -> &'static str {
         22 => "Invalid argument",
         _ => "Unknown error",
     }
+}
+
+/// A spec holding `clustered` is parsed by mongod as a clustered index spec
+/// (measured 8.2.11, 2026-11-29, RM-795): a field other than `key`, `name`,
+/// `unique`, `v` and `clustered` is refused first (197, "for a clustered
+/// index specification"), then `clustered` and `unique` in the order given
+/// must convert to bool (14), then a false `clustered` is 6492800 and a
+/// missing or false `unique` 67. A spec that passes is refused by the build
+/// ([`clustered_build_problem`]).
+fn clustered_spec_problem(spec: &Document, text: &str) -> Option<CommandError> {
+    let in_spec = |code: i32, name: &str, why: &str| {
+        CommandError::new(
+            code,
+            name,
+            format!("Error in specification {text} :: caused by :: {why}"),
+        )
+    };
+    if let Some(unknown) = spec
+        .keys()
+        .find(|k| !matches!(k.as_str(), "key" | "name" | "unique" | "v" | "clustered"))
+    {
+        return Some(in_spec(
+            197,
+            "InvalidIndexSpecificationOption",
+            &format!(
+                "The field '{unknown}' is not valid for a clustered index specification. \
+                 Specification: {text}"
+            ),
+        ));
+    }
+    for field in spec.keys() {
+        if matches!(field.as_str(), "clustered" | "unique") {
+            if let Err(e) = argtypes::require_index_spec_bool(spec, field) {
+                return Some(e);
+            }
+        }
+    }
+    if !spec.get("clustered").is_some_and(crate::util::truthy) {
+        return Some(in_spec(
+            6492800,
+            "Location6492800",
+            "Value 'false' for field 'clustered' is invalid",
+        ));
+    }
+    if !spec.get("unique").is_some_and(crate::util::truthy) {
+        return Some(in_spec(
+            67,
+            "CannotCreateIndex",
+            "The 'unique' field is required when 'clustered' is specified",
+        ));
+    }
+    None
+}
+
+/// A clustered spec that parsed, refused as mongod's build refuses it: on a
+/// collection that does not exist yet (6100900), or on one that is not
+/// clustered (6243700, quoting the spec with `v` filled in), which every
+/// collection is that was not created clustered. On a clustered collection
+/// mongod checks the spec against its clustered index (a no-op when it
+/// matches); that is not built yet and the spec is refused as before (RM-858).
+fn clustered_build_problem(spec: &Document, exists: bool, clustered: bool) -> CommandError {
+    if clustered {
+        let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
+        return CommandError::new(
+            197,
+            "InvalidIndexSpecificationOption",
+            format!(
+                "Error in specification {text} :: caused by :: The field 'clustered' is not \
+                 valid for an index specification. Specification: {text}"
+            ),
+        );
+    }
+    if !exists {
+        return CommandError::new(
+            6100900,
+            "Location6100900",
+            "Cannot implicitly create a new collection with createIndex 'clustered' option",
+        );
+    }
+    let mut shown = spec.clone();
+    if !shown.contains_key("v") {
+        shown.insert("v", 2);
+    }
+    let text = argtypes::render_stage_value(&Bson::Document(shown));
+    CommandError::new(
+        6243700,
+        "Location6243700",
+        format!(
+            "Error in specification {text} :: caused by :: Cannot create index with option \
+             'clustered' that does not match an existing clustered index"
+        ),
+    )
 }
 
 /// The option fields mongod's index-spec parse reads, checked as it reads
@@ -3766,6 +4005,9 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
             ),
         )
     };
+    if spec.contains_key("clustered") {
+        return clustered_spec_problem(spec, &text);
+    }
     let key = spec.get_document("key").ok();
     // The `_id` index has an unknown-field check of its own.
     let is_id = key.is_some_and(|k| {
@@ -3884,6 +4126,22 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
                         "FailedToParse",
                         "The 'wildcardProjection' field can't be an empty object",
                     ));
+                }
+                // mongod parses it as an aggregation projection that bans
+                // computed fields (measured 8.2.11, 2026-11-29, RM-794).
+                if let Err(f) = secantus_core::expr_parse::wildcard_projection_spec(projection) {
+                    if let Some((code, why)) = f.as_mongo() {
+                        let name = crate::mongod_codes::code_name(code)
+                            .map_or_else(|| format!("Location{code}"), str::to_string);
+                        return Some(CommandError::new(
+                            code,
+                            name,
+                            format!(
+                                "Error in specification {text} :: caused by :: Failed to parse \
+                                 projection: wildcardProjection :: caused by :: {why}"
+                            ),
+                        ));
+                    }
                 }
                 // A compound wildcard key's other fields are indexed whole: a
                 // projection may not include any of them (or what holds one).
@@ -4382,7 +4640,7 @@ fn conflict_spec_text(spec: &Document) -> String {
 fn equivalent_spec_text(spec: &Document) -> String {
     let mut out = Document::new();
     out.insert("v", 2i32);
-    let trailing = |k: &str| matches!(k, "expireAfterSeconds" | "hidden");
+    let trailing = |k: &str| matches!(k, "expireAfterSeconds" | "hidden" | "storageEngine");
     let listed =
         |k: &str| !matches!(k, "v" | "key" | "name" | "ns") && !INDEX_CATALOG_ONLY.contains(&k);
     for (k, v) in spec.iter().filter(|(k, _)| listed(k) && !trailing(k)) {
@@ -4489,7 +4747,7 @@ fn index_conflict(
                 .filter(|(k, _)| {
                     !matches!(
                         k.as_str(),
-                        "expireAfterSeconds" | "hidden" | "prepareUnique"
+                        "expireAfterSeconds" | "hidden" | "prepareUnique" | "storageEngine"
                     )
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -4506,8 +4764,26 @@ fn index_conflict(
                 format!(
                     "An equivalent index already exists with the same name but different \
                      options. Requested index: {}, existing index: {}",
-                    equivalent_spec_text(spec),
+                    conflict_spec_text(spec),
                     equivalent_spec_text(idx),
+                ),
+            ));
+        }
+        // The same key under another name, differing only in those options:
+        // equivalent, and refused (measured 8.2.11, 2026-11-25).
+        if !same_name
+            && same_key
+            && !same_opts
+            && docs_equal_by_value(&identity(&index_options(idx)), &identity(&wanted))
+        {
+            return Some(CommandError::new(
+                85,
+                "IndexOptionsConflict",
+                format!(
+                    "An equivalent index already exists with a different name and options. \
+                     Requested index: {}, existing index: {}",
+                    conflict_spec_text(spec),
+                    conflict_spec_text(idx),
                 ),
             ));
         }
@@ -4573,6 +4849,13 @@ pub fn drop_indexes_parse(doc: &Document) -> Result<Option<Vec<String>>, Command
 }
 
 pub fn drop_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let reply = drop_indexes_inner(doc, ctx)?;
+    let name = doc.keys().next().map_or("dropIndexes", |k| k.as_str());
+    sync_bucket_indexes_after(doc, name, ctx, &reply)?;
+    Ok(reply)
+}
+
+fn drop_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let names = drop_indexes_parse(doc)?;
     let coll = coll_arg(doc, doc.keys().next().map_or("dropIndexes", |k| k.as_str()))?;
     let storage = ctx.storage()?;
@@ -5040,6 +5323,22 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     };
     if let Some(status) = status {
         reply.insert("asserts", status.asserts());
+    }
+    // The batched deleteMany's counters (RM-803), as mongod's
+    // `BatchedDeletesSSS` reports them, after `asserts`.
+    if let Some([batches, docs, staged, millis, refetches]) =
+        ctx.storage().ok().and_then(|s| s.batched_deletes())
+    {
+        reply.insert(
+            "batchedDeletes",
+            doc! {
+                "batches": Bson::Int64(batches),
+                "docs": Bson::Int64(docs),
+                "stagedSizeBytes": Bson::Int64(staged),
+                "timeInBatchMillis": Bson::Int64(millis),
+                "refetchesDueToYield": Bson::Int64(refetches),
+            },
+        );
     }
     // The time-series bucket catalog (RM-709), once a time-series
     // collection has been written to.
@@ -6189,6 +6488,55 @@ mod parity_tests {
         }
     }
 
+    #[test]
+    fn create_checks_its_storage_engines_as_mongod_does() {
+        let code = |d: Document| {
+            create_storage_engines_problem(&FakeStorage, &d)
+                .err()
+                .map(|e| (e.code, e.errmsg))
+        };
+        let se = |v: Bson| doc! {"create": "c", "storageEngine": v};
+        let defaults = |v: Bson| doc! {"create": "c", "indexOptionDefaults": {"storageEngine": v}};
+        assert_eq!(code(se(bson::bson!({"nope": {}}))).map(|e| e.0), Some(72));
+        // An engine that is no document is 2 before its name is looked at,
+        // worded one way for `storageEngine` and another for the defaults.
+        assert_eq!(
+            code(se(bson::bson!({"x": 1}))),
+            Some((
+                2,
+                "'storageEngine.x' has to be an embedded document.".to_string()
+            ))
+        );
+        assert_eq!(
+            code(defaults(bson::bson!({"x": 1}))),
+            Some((
+                2,
+                "'storageEngine.x' must be an embedded document".to_string()
+            ))
+        );
+        assert_eq!(
+            code(se(bson::bson!({"wiredTiger": {"configString": 1}}))).map(|e| e.0),
+            Some(14)
+        );
+        assert_eq!(
+            code(se(bson::bson!({"wiredTiger": {"x": 1}}))).map(|e| e.0),
+            Some(72)
+        );
+        // Refused by name before WiredTiger's own check, in mongod's order.
+        for (config, want) in [
+            ("bogus=1\u{0}", 9),
+            ("bogus=1,type=lsm", 6_627_201),
+            ("bogus=1,encryption=(name=x)", 20),
+            ("encryption=(name=x", -1),
+            ("block_compressor=zstd", -1),
+        ] {
+            let got = code(defaults(
+                bson::bson!({"wiredTiger": {"configString": config}}),
+            ));
+            assert_eq!(got.map_or(-1, |e| e.0), want, "{config:?}");
+        }
+    }
+
     /// Minimal in-memory `Storage`: only the methods without a default impl.
     struct FakeStorage;
 
@@ -6492,5 +6840,34 @@ mod index_spec_fields_tests {
             Some(7_246_208)
         );
         assert_eq!(wp(doc! {"a": 1, "b.$**": 1}, doc! {"b": 1}.into()), Some(9));
+    }
+}
+
+/// A spec holding `clustered` is read as mongod reads a clustered index spec
+/// (measured 8.2.11, 2026-11-29, RM-795).
+#[cfg(test)]
+mod clustered_spec_tests {
+    use super::index_spec_fields_problem;
+    use bson::doc;
+
+    fn code(d: bson::Document) -> Option<i32> {
+        index_spec_fields_problem(&d).map(|e| e.code)
+    }
+
+    #[test]
+    fn a_clustered_spec_is_checked_in_mongods_order() {
+        let k = || doc! {"key": {"a": 1}, "name": "ix"};
+        let with = |extra: bson::Document| {
+            let mut d = k();
+            d.extend(extra);
+            code(d)
+        };
+        assert_eq!(with(doc! {"clustered": true}), Some(67));
+        assert_eq!(with(doc! {"clustered": true, "unique": false}), Some(67));
+        assert_eq!(with(doc! {"clustered": 0}), Some(6492800));
+        assert_eq!(with(doc! {"clustered": "x", "unique": true}), Some(14));
+        assert_eq!(with(doc! {"clustered": true, "unique": "q"}), Some(14));
+        assert_eq!(with(doc! {"sparse": "y", "clustered": "x"}), Some(197));
+        assert_eq!(with(doc! {"clustered": true, "unique": true}), None);
     }
 }

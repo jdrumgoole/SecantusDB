@@ -24,8 +24,14 @@ import bson
 import pymongo
 import pytest
 
-from tests.backlog.conftest import _RS_BANNER, RS_BINARY, mongo_answer, rust_mongo_server
-from tests.mongod_reference import MONGOD
+from tests.backlog.conftest import (
+    _RS_BANNER,
+    RS_BINARY,
+    drain_output,
+    mongo_answer,
+    rust_mongo_server,
+)
+from tests.mongod_reference import MONGOD, _LostPortRace, _wait_owned
 
 #: `storage.bson` in a mongod 8.2.11 store (phase 0b).
 MONGOD_STORAGE_BSON = {
@@ -62,37 +68,42 @@ def _mongod_on(
     8.2.11 started under another name or port leaves such a store REMOVED
     ("NodeNotFound"), its own store included (measured 2026-11-21)."""
     assert MONGOD, "no mongod on PATH: the reference server is required"
-    port = port or _free_port()
-    proc = subprocess.Popen(
-        [
-            MONGOD,
-            "--dbpath",
-            str(dbpath),
-            "--port",
-            str(port),
-            "--bind_ip",
-            "127.0.0.1",
-            "--replSet",
-            set_name,
-            "--logpath",
-            str(dbpath.parent / f"mongod-{port}.log"),
-            "--logappend",
-            *extra,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return proc, None
+    for attempt in range(4):
+        member_port = port or _free_port()
+        proc = subprocess.Popen(
+            [
+                MONGOD,
+                "--dbpath",
+                str(dbpath),
+                "--port",
+                str(member_port),
+                "--bind_ip",
+                "127.0.0.1",
+                "--replSet",
+                set_name,
+                "--logpath",
+                str(dbpath.parent / f"mongod-{member_port}.log"),
+                "--logappend",
+                *extra,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                break
-        except OSError:
-            time.sleep(0.2)
+            owned = _wait_owned(proc, member_port, 60)
+        except _LostPortRace:
+            # Another worker's mongod took a port `_free_port()` had handed
+            # out; a store that names its port cannot move, so only a port we
+            # chose is tried again. Four lost in a row is still an error.
+            _stop_mongod(proc, None)
+            if port is not None or attempt == 3:
+                raise
+            continue
+        if not owned and proc.poll() is not None:
+            return proc, None
+        break
     client = pymongo.MongoClient(
-        f"mongodb://127.0.0.1:{port}/?directConnection=true", serverSelectionTimeoutMS=10_000
+        f"mongodb://127.0.0.1:{member_port}/?directConnection=true", serverSelectionTimeoutMS=10_000
     )
     return proc, client
 
@@ -625,6 +636,370 @@ def test_mongod_opens_the_index_specs_secantus_wrote_and_reindexed(tmp_path: Pat
             assert _specs_and_listing(client) == ours
             result = client["app"].command("validate", "c", full=True)
             assert (result["valid"], result["nrecords"]) == (True, 5)
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog_fixed("RM-797")
+@pytest.mark.parametrize("round_", range(3))
+def test_mongod_starts_on_a_standalone_store_closed_within_the_second(
+    tmp_path: Path, round_: int
+) -> None:
+    """mongod 8.2 started on a `--standalone` store of ours initiates a set
+    with its first write at the wall clock's second, increment 1. A store
+    that carried a stable timestamp at its newest oplog entry, one at that
+    second or the next (a reopened store's clock runs a second ahead), made
+    WiredTiger refuse that write -- "commit timestamp (T, 1) must be after
+    the stable timestamp (T, n)" -- and mongod died on a fatal assertion
+    (28560). A standalone's clean close takes an unstable checkpoint, as
+    mongod's does, so no stable timestamp comes with the store (RM-797). Each
+    round reopens the store once (the second life's entries sit in the
+    second ahead) and starts mongod at once; before the fix about three
+    rounds in four died."""
+    store = tmp_path / "store"
+    with rust_mongo_server(store, "--standalone") as client:
+        _spec_options(client)
+    with rust_mongo_server(store, "--standalone") as client:
+        client["app"]["c"].insert_one({"_id": 99})
+        client["app"]["c"].update_one({"_id": 99}, {"$set": {"x": 1}})
+    proc, client = _mongod_on(store, None, "rs0")
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            client["app"]["c"].insert_one({"_id": 100})
+            assert client["app"]["c"].count_documents({}) == 7
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog_fixed("RM-805")
+def test_mongod_starts_on_a_standalone_store_killed_within_the_second(tmp_path: Path) -> None:
+    """The kill case of RM-797. A standalone store that is SIGKILLed keeps
+    the stable-timestamp checkpoint its periodic thread took, at its newest
+    oplog entry (T, n); each reopen of the store dates its entries a second
+    ahead of the last (`max(last, now) + 1`), so after a few quick lives T is
+    in the wall clock's future, and mongod 8.2's `replSetInitiate` first write
+    at (now, 1) was refused by WiredTiger ("commit timestamp (T, 1) must be
+    after the stable timestamp (T, n)", fatal 28560). A standalone mongod
+    sets no stable timestamp, so a store with no replica-set configuration
+    keeps none while it runs."""
+    store = tmp_path / "store"
+
+    def setup(c: pymongo.MongoClient) -> None:
+        c.app.c.insert_one({"_id": time.monotonic_ns()})
+        c.admin.command("fsync")  # a stable checkpoint at the newest entry
+
+    for _ in range(5):
+        _killed_secantus_store(store, setup, "--standalone")
+    proc, client = _mongod_on(store, None, "rs0")
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            client["app"]["c"].insert_one({"_id": -1})
+            assert client["app"]["c"].count_documents({}) == 6
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog_fixed("RM-806")
+def test_mongod_starts_as_primary_on_a_standalone_store_killed_long_ago(tmp_path: Path) -> None:
+    """A `--standalone` store keeps `local.replset.oplogTruncateAfterPoint`
+    null, as a standalone mongod's journal flusher leaves it: only a primary
+    moves it. It used to hold the newest whole entry, so a SIGKILL left it
+    non-null, and mongod 8.2.11 started as `--replSet` on the store (no
+    configuration, so no startup recovery) died on the invariant
+    `getOplogTruncateAfterPoint(opCtx).isNull()` at its first election."""
+    store = tmp_path / "store"
+
+    def setup(c: pymongo.MongoClient) -> None:
+        c.app.c.insert_one({"_id": 1})
+        c.admin.command("fsync")  # the write is in a checkpoint, which mongod reads
+        time.sleep(1)  # the journal flusher's rounds
+
+    _killed_secantus_store(store, setup, "--standalone")
+    proc, client = _mongod_on(store, None, "rs0")
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            client["app"]["c"].insert_one({"_id": 2})
+            assert client["app"]["c"].count_documents({}) == 2
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog_fixed("RM-808")
+def test_mongod_keeps_the_writes_of_a_killed_standalone_store(tmp_path: Path) -> None:
+    """A standalone mongod keeps every journaled write across a kill, and
+    mongod 8.2.11 started as `--replSet` on a killed `--standalone` store of
+    ours holds them too: as mongod's `setTableLogging` does at startup, a
+    store opened as a standalone has its collections and indexes LOGGED, so
+    WiredTiger's own log recovery keeps what the data tables would have lost
+    to a kill between checkpoints (RM-808)."""
+    store = tmp_path / "store"
+
+    def setup(c: pymongo.MongoClient) -> None:
+        coll = c.app.get_collection("c", write_concern=pymongo.WriteConcern(w=1, j=True))
+        coll.insert_one({"_id": 1})
+
+    _killed_secantus_store(store, setup, "--standalone")
+    proc, client = _mongod_on(store, None, "rs0")
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            assert client["app"]["c"].count_documents({}) == 1
+    finally:
+        _stop_mongod(proc, client)
+
+
+class _Model:
+    """What a writer was told, so a kill can be judged against it: the
+    documents `{_id: v}` every acknowledged operation leaves, and the one
+    operation in flight when the server died, which may or may not have
+    committed."""
+
+    def __init__(self, docs: dict[int, int]) -> None:
+        self.docs = dict(docs)
+        self.pending: tuple[str, int, int] | None = None
+        self.next_id = max(docs, default=0) + 1
+
+    def settle(self) -> list[dict[int, int]]:
+        """The states the store may be in: with and without the operation
+        that was in flight."""
+        states = [dict(self.docs)]
+        if self.pending:
+            op, i, v = self.pending
+            other = dict(self.docs)
+            if op == "delete":
+                other.pop(i, None)
+            else:
+                other[i] = v
+            states.append(other)
+        return states
+
+
+def _write_until(
+    store: Path,
+    kill_after: float,
+    model: _Model,
+    *extra: str,
+    env: dict | None = None,
+    standalone: bool = True,
+    kill: bool = True,
+) -> int:
+    """Start `secantusd-mdb` (`--standalone`, or as a replica-set member)
+    on `store`, write inserts, `$inc` updates and deletes one at a time (each
+    acknowledged operation goes in `model`), and SIGKILL the server
+    `kill_after` seconds in, mid-operation (or, without `kill`, stop the
+    writer and the server cleanly). Returns the port it listened on."""
+    import os
+    import random
+    import threading
+
+    proc = subprocess.Popen(
+        [
+            str(RS_BINARY),
+            "--port",
+            "0",
+            "--storage-path",
+            str(store),
+            *(["--standalone"] if standalone else []),
+            *extra,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**os.environ, **(env or {})},
+    )
+    try:
+        assert proc.stdout is not None
+        m = None
+        for _ in range(40):
+            line = proc.stdout.readline()
+            m = _RS_BANNER.search(line)
+            if m or not line:
+                break
+        assert m, f"secantusd-mdb did not start: {line!r}"
+        drain_output(proc)
+        client = pymongo.MongoClient(
+            m.group(1),
+            int(m.group(2)),
+            serverSelectionTimeoutMS=3000,
+            retryWrites=False,
+            # Acknowledged once journaled: a plain `w: 1` write of the last
+            # 100 ms is lost to a kill, as on mongod.
+            w=1,
+            journal=True,
+        )
+        coll = client.app.c
+        rnd = random.Random(kill_after)
+        stop = threading.Event()
+
+        def writer() -> None:
+            try:
+                while not stop.is_set():
+                    pick = rnd.random()
+                    if pick < 0.5 or not model.docs:
+                        i = model.next_id
+                        model.next_id += 1
+                        model.pending = ("insert", i, 0)
+                        coll.insert_one({"_id": i, "v": 0, "pad": "x" * 200})
+                        model.docs[i] = 0
+                    elif pick < 0.85:
+                        i = rnd.choice(list(model.docs))
+                        model.pending = ("update", i, model.docs[i] + 1)
+                        coll.update_one({"_id": i}, {"$inc": {"v": 1}})
+                        model.docs[i] += 1
+                    else:
+                        i = rnd.choice(list(model.docs))
+                        model.pending = ("delete", i, 0)
+                        coll.delete_one({"_id": i})
+                        del model.docs[i]
+                    model.pending = None
+            except pymongo.errors.PyMongoError:
+                return
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        time.sleep(kill_after)
+        if kill:
+            proc.send_signal(signal.SIGKILL)
+            proc.wait()
+            stop.set()
+            t.join(timeout=30)
+        else:
+            stop.set()
+            t.join(timeout=30)
+            proc.terminate()
+            proc.wait(timeout=60)
+        client.close()
+        return int(m.group(2))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def _open_and_kill(
+    store: Path, delay: float = 0.0, env: dict | None = None, standalone: bool = True
+) -> None:
+    """Open `store` as `secantusd-mdb --standalone` (replaying what a crash
+    left) and SIGKILL it `delay` seconds after it listens, with no clean
+    close in between: the next open replays again, over what the first
+    replay and its checkpoint wrote."""
+    import os
+
+    proc = subprocess.Popen(
+        [
+            str(RS_BINARY),
+            "--port",
+            "0",
+            "--storage-path",
+            str(store),
+            *(["--standalone"] if standalone else []),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**os.environ, **(env or {})},
+    )
+    try:
+        assert proc.stdout is not None
+        for _ in range(40):
+            line = proc.stdout.readline()
+            if _RS_BANNER.search(line) or not line:
+                break
+        assert _RS_BANNER.search(line), f"secantusd-mdb did not start: {line!r}"
+        drain_output(proc)
+        time.sleep(delay)
+    finally:
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
+
+
+def _store_state(store: Path, *extra: str, standalone: bool = True) -> dict[int, int]:
+    """Open the store with `secantusd-mdb` (`--standalone`, or as a member),
+    read it whole, and check its indexes and `validate`; stop it cleanly."""
+    with rust_mongo_server(store, *(["--standalone"] if standalone else []), *extra) as client:
+        docs = list(client.app.c.find({}))
+        ids = [d["_id"] for d in docs]
+        assert len(ids) == len(set(ids)), "a document twice"
+        assert client.app.c.count_documents({}) == len(docs)
+        if docs:
+            check = client.app.command("validate", "c", full=True)
+            assert check["valid"], check
+        return {d["_id"]: d["v"] for d in docs}
+
+
+def _assert_matches(model: _Model, got: dict[int, int], where: str) -> None:
+    states = model.settle()
+    changed = [
+        (i, model.docs[i], got[i]) for i in model.docs if i in got and got[i] != model.docs[i]
+    ]
+    assert got in states, (
+        f"{where}: the store holds {len(got)} documents; an acknowledged write is missing "
+        f"or applied twice. expected one of {[len(s) for s in states]} documents; "
+        f"missing {sorted(set(model.docs) - set(got))[:5]}, "
+        f"changed {changed[:5]}, "
+        f"extra {sorted(set(got) - set(model.docs))[:5]}"
+    )
+    # An in-flight operation that did commit is part of the next baseline.
+    model.docs = got
+    model.pending = None
+    model.next_id = (
+        max(got, default=0) + max(model.next_id, 1)
+        if False
+        else max(model.next_id, max(got, default=0) + 1)
+    )
+
+
+@pytest.mark.backlog_fixed("RM-805")
+@pytest.mark.parametrize(
+    "case, lives, kill_after, checkpoint_seconds",
+    [
+        ("after_an_insert", 1, 0.3, "60"),
+        ("mid_batch_of_work", 1, 2.0, "60"),
+        ("right_after_a_checkpoint", 1, 2.2, "1"),
+        ("during_checkpoints", 4, 1.7, "1"),
+        ("repeated_quick_kills", 8, 0.6, "60"),
+    ],
+)
+def test_a_killed_standalone_store_keeps_every_acknowledged_write_once(
+    tmp_path: Path, case: str, lives: int, kill_after: float, checkpoint_seconds: str
+) -> None:
+    """SIGKILL a `--standalone` store at several points of a writer's life
+    (RM-805): the store carries no stable timestamp (as a standalone mongod's
+    does not), so a crash replays its oplog from the position its last
+    checkpoint recorded, and the replay must leave every acknowledged insert,
+    `$inc` and delete in place exactly once -- over a checkpoint that already
+    holds some of them. After the kills the store opens, validates and is
+    handed to mongod 8.2.11 as `--replSet`, which initiates and takes a write."""
+    store = tmp_path / "store"
+    env = {"SECANTUS_CHECKPOINT_SECONDS": checkpoint_seconds}
+    model = _Model({})
+    for life in range(lives):
+        _write_until(store, kill_after + 0.13 * life, model, env=env)
+        # Opening the store IS the replay: it must leave the model's state.
+        _open_and_kill(store, 0.2 * life, env)  # killed again while recovered
+        got = _store_state(store)
+        _assert_matches(model, got, f"{case}, life {life}")
+    _write_until(store, kill_after, model, env=env)
+    proc, client = _mongod_on(store, None, "rs0")
+    # A kill with no open in between is mongod's to open: it has no
+    # configuration to replay from, so only its start and a write are asked.
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            client["app"]["post"].insert_one({"_id": -1})
     finally:
         _stop_mongod(proc, client)
 
@@ -1308,6 +1683,240 @@ def test_mongod_opens_a_killed_secantus_store(tmp_path: Path) -> None:
         # clean after an `fsync` (measured 8.2.11, 2026-11-22).
         mongod.admin.command("fsync")
         assert _validation(mongod, "app", "c") == (True, [], [])
+
+
+def _mongod_standalone_on(
+    dbpath: Path, *extra: str
+) -> tuple[subprocess.Popen, pymongo.MongoClient | None]:
+    """mongod 8.2.11 started WITHOUT `--replSet` on `dbpath`: a standalone."""
+    assert MONGOD, "no mongod on PATH: the reference server is required"
+    for attempt in range(4):
+        port = _free_port()
+        proc = subprocess.Popen(
+            [
+                MONGOD,
+                "--dbpath",
+                str(dbpath),
+                "--port",
+                str(port),
+                "--bind_ip",
+                "127.0.0.1",
+                "--logpath",
+                str(dbpath.parent / f"mongod-{port}.log"),
+                "--logappend",
+                *extra,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            owned = _wait_owned(proc, port, 60)
+        except _LostPortRace:
+            _stop_mongod(proc, None)
+            if attempt == 3:
+                raise
+            continue
+        if not owned and proc.poll() is not None:
+            return proc, None
+        break
+    return proc, pymongo.MongoClient(
+        f"mongodb://127.0.0.1:{port}/?directConnection=true", serverSelectionTimeoutMS=10_000
+    )
+
+
+def _mongod_docs(client: pymongo.MongoClient) -> dict[int, int]:
+    return {d["_id"]: d["v"] for d in client.app.c.find({})}
+
+
+@pytest.mark.backlog_fixed("RM-808")
+@pytest.mark.parametrize(
+    "mode, target, kill_after",
+    [
+        ("standalone", "standalone", 0.4),
+        ("standalone", "standalone", 2.0),
+        ("standalone", "replset", 0.4),
+        ("standalone", "replset", 2.0),
+        ("member", "replset", 1.2),
+    ],
+)
+def test_a_killed_store_is_handed_straight_to_mongod_with_every_write(
+    tmp_path: Path, mode: str, target: str, kill_after: float
+) -> None:
+    """`secantusd-mdb` SIGKILLed mid-write (journaled writes, `$inc`s and
+    deletes), and mongod 8.2.11 started on the store with NO `secantusd-mdb`
+    open in between, as a standalone or as `--replSet`: every acknowledged
+    write is there, and mongod takes a write (RM-808). A standalone's tables
+    are logged, so WiredTiger's log recovery keeps them (mongod's
+    `setTableLogging`); a member's recovery is mongod's own, from the oplog.
+    A killed member opened by a standalone mongod is not asked: with no
+    `--replSet` mongod does not replay the oplog, as with its own stores."""
+    store = tmp_path / "store"
+    model = _Model({})
+    port = _write_until(store, kill_after, model, standalone=mode == "standalone")
+    if target == "standalone":
+        proc, client = _mongod_standalone_on(store)
+    else:
+        if mode == "member":
+            # The set the member recorded, under its name and on its port.
+            proc, client = _mongod_on(store, port, SECANTUS_SET)
+        else:
+            proc, client = _mongod_on(store, None, "rs0")
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            if target == "replset":
+                host, mport = client.address or ("127.0.0.1", 0)
+                if mode == "standalone":
+                    _wait_primary(client, f"{host}:{mport}")
+                else:
+                    _until_primary(client)
+            states = model.settle()
+            got = _mongod_docs(client)
+            assert got in states, (
+                f"mongod holds {len(got)} documents; acknowledged: {len(model.docs)}"
+            )
+            client["app"]["post"].insert_one({"_id": -1})
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog_fixed("RM-808")
+@pytest.mark.parametrize("kill", [True, False])
+def test_a_store_switched_between_standalone_and_member_keeps_every_write(
+    tmp_path: Path, kill: bool
+) -> None:
+    """The mode a server starts in sets its tables' logging as mongod's
+    `setTableLogging` does (a standalone's logged, a member's unlogged):
+    lives alternate between them on one store, each ended by a SIGKILL or a
+    clean stop, and the next life -- in the OTHER mode as often as not --
+    finds every acknowledged write exactly once (RM-808)."""
+    store = tmp_path / "store"
+    env = {"SECANTUS_CHECKPOINT_SECONDS": "1"}
+    model = _Model({})
+    modes = [True, False, True, True, False, False, True]
+    for life, standalone in enumerate(modes):
+        _write_until(store, 0.8 + 0.1 * life, model, env=env, standalone=standalone, kill=kill)
+        nxt = modes[(life + 1) % len(modes)]
+        got = _store_state(store, standalone=nxt)
+        _assert_matches(
+            model,
+            got,
+            f"life {life} ({'standalone' if standalone else 'member'}) -> "
+            f"{'standalone' if nxt else 'member'}",
+        )
+
+
+@pytest.mark.backlog_fixed("RM-808")
+@pytest.mark.parametrize("how", ["clean", "killed"])
+def test_secantus_opens_a_standalone_mongod_store_in_both_modes(tmp_path: Path, how: str) -> None:
+    """A store written by a STANDALONE mongod 8.2.11 (logged tables, no
+    oplog), stopped cleanly or killed, opened by `secantusd-mdb` as a
+    standalone and as a replica-set member (which makes the tables unlogged):
+    every document is there both times (RM-808)."""
+    store = tmp_path / "store"
+    store.mkdir()
+    proc, client = _mongod_standalone_on(store)
+    assert client is not None, "mongod did not start on an empty directory"
+    try:
+        client.app.get_collection("c", write_concern=pymongo.WriteConcern(j=True)).insert_many(
+            [{"_id": i, "v": i} for i in range(50)]
+        )
+        client.app.c.create_index("v")
+        if how == "killed":
+            # `fsync` checkpoints: without it the kill can land before the
+            # checkpoint that holds the finished build, and the store's
+            # catalog still has `v_1` unfinished, which no server opens
+            # (RM-812). What a store killed mid-build is, is RM-811's test.
+            client.admin.command("fsync")
+            proc.send_signal(signal.SIGKILL)
+            proc.wait()
+    finally:
+        if how == "killed":
+            client.close()
+        else:
+            _stop_mongod(proc, client)
+    expected = {i: i for i in range(50)}
+    copy = tmp_path / "member"
+    shutil.copytree(store, copy)
+    with rust_mongo_server(store, "--standalone") as c:
+        assert _mongod_docs(c) == expected
+    with rust_mongo_server(copy) as c:
+        assert _mongod_docs(c) == expected
+
+
+def _build_v_quietly(client: pymongo.MongoClient) -> None:
+    with contextlib.suppress(pymongo.errors.PyMongoError):
+        client.app.c.create_index("v")
+
+
+@pytest.mark.backlog_fixed("RM-811")
+def test_secantus_drops_an_index_build_a_standalone_mongod_left_unfinished(
+    tmp_path: Path,
+) -> None:
+    """A standalone mongod 8.2.11 SIGKILLed while `create_index("v")` is
+    unfinished (held by `hangAfterInitializingIndexBuild`, the catalog made
+    durable by `fsync`) leaves the index in its catalog with `ready: false`
+    and NO build UUID. mongod's startup does not rebuild it: it logs
+    "Dropping unfinished index" (id 22256) and serves the collection with the
+    `_id` index alone; the documents are all there and `validate` passes.
+    `secantusd-mdb` refused the store ("is unfinished and names no build
+    UUID"); it now drops the index the same way, takes the store in both
+    modes and hands it back to mongod, which can build the index (RM-811)."""
+    import threading
+
+    store = tmp_path / "store"
+    store.mkdir()
+    proc, client = _mongod_standalone_on(store, "--setParameter", "enableTestCommands=1")
+    assert client is not None, "mongod did not start on an empty directory"
+    try:
+        client.app.get_collection("c", write_concern=pymongo.WriteConcern(j=True)).insert_many(
+            [{"_id": i, "v": i} for i in range(50)]
+        )
+        client.admin.command(
+            "configureFailPoint", "hangAfterInitializingIndexBuild", mode="alwaysOn"
+        )
+        threading.Thread(target=_build_v_quietly, args=(client,), daemon=True).start()
+        deadline = time.monotonic() + 30
+        while "v_1" not in {i["name"] for i in client.app.c.list_indexes()}:
+            assert time.monotonic() < deadline, "the build never started"
+            time.sleep(0.1)
+        client.admin.command("fsync")
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
+    finally:
+        client.close()
+    expected = {i: i for i in range(50)}
+    member = tmp_path / "member"
+    shutil.copytree(store, member)
+    ref = tmp_path / "reference" / "store"
+    shutil.copytree(store, ref)
+    # mongod's own restart: the index is dropped, nothing is rebuilt.
+    proc, client = _mongod_standalone_on(ref)
+    assert client is not None, "mongod refused its own store"
+    try:
+        with _mongod_answers(ref):
+            assert [i["name"] for i in client.app.c.list_indexes()] == ["_id_"]
+            assert _mongod_docs(client) == expected
+            assert client.app.command("validate", "c", full=True)["valid"]
+    finally:
+        _stop_mongod(proc, client)
+    for path, args in ((store, ("--standalone",)), (member, ())):
+        with rust_mongo_server(path, *args) as c:
+            assert [i["name"] for i in c.app.c.list_indexes()] == ["_id_"]
+            assert _mongod_docs(c) == expected
+            assert c.app.command("validate", "c", full=True)["valid"]
+            assert [d["_id"] for d in c.app.c.find({"v": 7})] == [7]
+    # Back to mongod, which builds the index on the store this server held.
+    proc, client = _mongod_standalone_on(store)
+    assert client is not None, "mongod refused the store secantusd-mdb held"
+    try:
+        with _mongod_answers(store):
+            assert _mongod_docs(client) == expected
+            client.app.c.create_index("v")
+            assert [d["_id"] for d in client.app.c.find({"v": 7}).hint("v_1")] == [7]
+            assert client.app.command("validate", "c", full=True)["valid"]
+    finally:
+        _stop_mongod(proc, client)
 
 
 def _mongod_store(tmp_path: Path, setup: Any, kill: bool = False) -> Path:
@@ -2248,3 +2857,133 @@ def test_secantus_refuses_a_2dsphere_version_it_does_not_key_by_name(tmp_path: P
     store = _mongod_store(tmp_path, setup)
     outcome, said = _secantus_open(store)
     assert (outcome, "app.c" in said, "loc_v2" in said) == ("refused", True, True), said
+
+
+_CONFIG_KEYS = (
+    "block_compressor",
+    "prefix_compression",
+    "prefix_compression_min",
+    "leaf_page_max",
+    "internal_page_max",
+    "allocation_size",
+    "key_format",
+    "value_format",
+    "app_metadata",
+    "checksum",
+)
+
+
+def _config_string_indexes(client: Any) -> None:
+    """A collection whose `indexOptionDefaults` and indexes carry
+    `configString`s (RM-796): the defaults reach `_id_` and the index made
+    without its own, an index's own string overrides them key by key."""
+    from tests.backlog.test_rm_index_config_string import _se
+
+    db = client["cfg"]
+    db.create_collection(
+        "c", indexOptionDefaults={"storageEngine": _se("block_compressor=zstd,leaf_page_max=8KB")}
+    )
+    db["c"].insert_many([{"_id": i, "a": i, "b": i % 3} for i in range(40)])
+    db.command(
+        "createIndexes",
+        "c",
+        indexes=[
+            {
+                "key": {"a": 1},
+                "name": "a_1",
+                "storageEngine": _se("block_compressor=snappy,prefix_compression=false"),
+            },
+            {"key": {"b": 1}, "name": "b_1"},
+            {
+                "key": {"a": 1, "b": 1},
+                "name": "ab_1",
+                "unique": True,
+                "storageEngine": _se("internal_page_max=32KB,block_compressor=none"),
+            },
+        ],
+    )
+
+
+def _config_string_state(client: Any) -> tuple[dict, list]:
+    """Each table's configuration (the keys a configString can set) and the
+    index specs, as the catalog and `listIndexes` show them."""
+    from tests.backlog.test_rm_index_config_string import _config
+
+    details = client["cfg"].command("collStats", "c")["indexDetails"]
+    tables = {
+        name: {k: v for k, v in _config(d["creationString"]).items() if k in _CONFIG_KEYS}
+        for name, d in details.items()
+    }
+    specs = [list(i.items()) for i in client["cfg"]["c"].list_indexes()]
+    return tables, specs
+
+
+def _expected_config_string_tables(tables: dict) -> None:
+    assert {n: (t["block_compressor"], t["prefix_compression"]) for n, t in tables.items()} == {
+        "_id_": ("zstd", "true"),
+        "a_1": ("snappy", "false"),
+        "b_1": ("zstd", "true"),
+        "ab_1": ("none", "true"),
+    }, tables
+    assert {n: (t["leaf_page_max"], t["internal_page_max"]) for n, t in tables.items()} == {
+        "_id_": ("8KB", "16k"),
+        "a_1": ("8KB", "16k"),
+        "b_1": ("8KB", "16k"),
+        "ab_1": ("8KB", "32KB"),
+    }, tables
+
+
+@pytest.mark.backlog_fixed("RM-796")
+def test_mongod_opens_the_config_string_indexes_secantus_wrote(tmp_path: Path) -> None:
+    """A store `secantusd-mdb` wrote with `configString`s on its indexes and
+    its collection's `indexOptionDefaults` is one mongod 8.2.11 validates:
+    each table has the configuration it was made with, the same one
+    `secantusd-mdb` listed, and the specs are the same."""
+    store = tmp_path / "store"
+    with rust_mongo_server(store, "--standalone") as client:
+        _config_string_indexes(client)
+        ours = _config_string_state(client)
+    _expected_config_string_tables(ours[0])
+    proc, client = _mongod_on(store, None, "rs0")
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            assert _config_string_state(client) == ours
+            result = client["cfg"].command("validate", "c", full=True)
+            assert (result["valid"], result["nrecords"]) == (True, 40), result
+            assert client["cfg"]["c"].find({"a": {"$gte": 35}}).hint("a_1").to_list() == [
+                {"_id": i, "a": i, "b": i % 3} for i in range(35, 40)
+            ]
+            # An index made on the store under mongod gets the defaults.
+            client["cfg"]["c"].create_index("c", name="c_1")
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog_fixed("RM-796")
+def test_secantus_serves_the_config_string_indexes_mongod_wrote(tmp_path: Path) -> None:
+    """A store mongod 8.2.11 wrote with the same `configString`s is adopted,
+    not refused: the specs keep their `storageEngine`, each table keeps its
+    configuration, reads use the indexes, and `validate` is clean."""
+    seen: dict[str, Any] = {}
+
+    def setup(client: Any) -> None:
+        _config_string_indexes(client)
+        seen["state"] = _config_string_state(client)
+
+    store = _mongod_store(tmp_path, setup)
+    _expected_config_string_tables(seen["state"][0])
+    with rust_mongo_server(store) as rust:
+        assert _config_string_state(rust) == seen["state"]
+        plan = rust["cfg"]["c"].find({"a": {"$gte": 35}}).hint("a_1")
+        assert plan.to_list() == [{"_id": i, "a": i, "b": i % 3} for i in range(35, 40)]
+        result = rust["cfg"].command("validate", "c", full=True)
+        assert (result["valid"], result["nrecords"]) == (True, 40), result
+        # A write keeps every index, and a new one gets the defaults.
+        rust["cfg"]["c"].insert_one({"_id": 40, "a": 40, "b": 1})
+        rust["cfg"]["c"].create_index("c", name="c_1")
+        tables = _config_string_state(rust)[0]
+        assert tables["c_1"]["block_compressor"] == "zstd", tables
+        assert rust["cfg"].command("validate", "c", full=True)["valid"] is True

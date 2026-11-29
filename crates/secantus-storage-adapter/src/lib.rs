@@ -238,6 +238,7 @@ impl CmdStorage for StorageAdapter {
             config: r.config,
             messages: r.messages,
             open: r.open,
+            dropped_idents: r.dropped_idents,
         }))
     }
 
@@ -993,6 +994,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.validate_wt_config(method, config)
     }
 
+    fn table_creation_string(&self, uri: &str) -> Option<(String, String)> {
+        self.inner.table_creation_string(uri).ok()?
+    }
+
     fn collection_count_at_most(
         &self,
         db: &str,
@@ -1549,6 +1554,17 @@ impl CmdStorage for StorageAdapter {
         Some((m.sleep_secs, m.enabled, m.passes, m.deleted))
     }
 
+    fn batched_deletes(&self) -> Option<[i64; 5]> {
+        let s = self.inner.batched_deletes();
+        Some([
+            s.batches,
+            s.docs,
+            s.staged_size_bytes,
+            s.time_in_batch_millis,
+            s.refetches_due_to_yield,
+        ])
+    }
+
     fn spill_engine_status(
         &self,
     ) -> Option<Result<(i64, String, Vec<(String, i64)>), StorageError>> {
@@ -1714,6 +1730,15 @@ impl CmdStorage for StorageAdapter {
 
     fn can_stream(&self, db: &str, coll: &str) -> Result<bool, StorageError> {
         self.inner.can_stream(db, coll).map_err(map_err)
+    }
+
+    fn cluster_key(
+        &self,
+        db: &str,
+        coll: &str,
+        id: &Bson,
+    ) -> Result<Option<RecordId>, StorageError> {
+        self.inner.cluster_key(db, coll, id).map_err(map_err)
     }
 
     fn records_after(

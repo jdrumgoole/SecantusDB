@@ -436,14 +436,15 @@ def _sbe_filters(client: Any) -> Any:
     return out
 
 
-@pytest.mark.backlog("RM-071")
+@pytest.mark.backlog_fixed("RM-071")
 def test_explain_of_a_filter_sbe_runs_beyond_comparisons(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 runs a `$count` behind an `$in` holding null or an
     `$exists`, and a field-reading `$group` behind a `$limit`, in SBE: an
     `isMember` of the null-folded value, an `exists` program, and the
-    dependency projection among the paging. Comparisons, `{a: null}`, an
-    `$in`, a `$ne` and their `$and`s already are (2026-11-14,
-    tests/mongod_live/test_sbe_filtered_front_explain.py)."""
+    dependency projection among the paging. Fixed in slices: comparisons,
+    `{a: null}`, an `$in`, a `$ne` and their `$and`s (2026-11-14), an `$in`
+    holding null on one field (2026-11-27), an `$exists` on one field and
+    the `$limit` (2026-11-28, tests/mongod_live/test_sbe_filtered_front_explain.py)."""
     assert _sbe_filters(rust_mongo) == _sbe_filters(mongod)
 
 
@@ -490,12 +491,25 @@ def test_explain_of_count_on_a_view_over_an_index(rust_mongo: Any, mongod: Any) 
     assert _view_count_over_an_index(rust_mongo, None) == _view_count_over_an_index(mongod, None)
 
 
-@pytest.mark.backlog("RM-695")
+@pytest.mark.backlog_fixed("RM-695")
 def test_explain_of_count_on_a_view_fetching_from_an_index(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 explains `count` on a view whose filter is left to a
     `FETCH` over an `IXSCAN` as a slot-based plan too: a `GROUP` over the
-    `FETCH` and `IXSCAN`, run as an `nlj` of an `ixseek` and a `seek`."""
+    `FETCH` and `IXSCAN`, run as an `nlj` of an `ixseek` and a `seek`.
+    Fixed 2026-11-27 (tests/mongod_live/test_sbe_fetch_explain.py)."""
     q = {"b": 2}
+    assert _view_count_over_an_index(rust_mongo, q) == _view_count_over_an_index(mongod, q)
+
+
+@pytest.mark.backlog_fixed("RM-831")
+def test_explain_of_count_on_a_view_fetching_from_index_intervals(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 runs the same `FETCH` over an `IXSCAN` of more than one
+    point interval (`{b: {$in: [1, 2]}}` over `b_-1`) in SBE too: an
+    `unwind` of the seek keys into the `ixseek`. Fixed 2026-11-29
+    (tests/mongod_live/test_sbe_fetch_explain.py)."""
+    q = {"b": {"$in": [1, 2]}}
     assert _view_count_over_an_index(rust_mongo, q) == _view_count_over_an_index(mongod, q)
 
 

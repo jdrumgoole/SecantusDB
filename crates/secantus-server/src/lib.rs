@@ -584,6 +584,50 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
+    // FCV, as mongod read it before it wrote one: a new store has none yet.
+    let fcv = if times.new_store {
+        "unset".to_string()
+    } else {
+        storage
+            .find(
+                "admin",
+                "system.version",
+                &doc! {"_id": "featureCompatibilityVersion"},
+                None,
+                None,
+            )
+            .map_err(|e| io::Error::other(format!("reading the FCV: {e:?}")))?
+            .first()
+            .map(|raw| secantus_commands::bsondoc::from_bytes(raw))
+            .transpose()
+            .map_err(|e| io::Error::other(format!("decoding the FCV: {e}")))?
+            .and_then(|d| d.get_str("version").ok().map(str::to_string))
+            .unwrap_or_else(|| "unset".to_string())
+    };
+    logs.log(secantus_commands::diagnostics::fcv_startup_line(&fcv));
+    // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
+    // after loading its catalog and before dropping the spill idents.
+    if let Some(dbpath) = storage.data_path().filter(|p| !p.is_empty()) {
+        clear_temp_directory(std::path::Path::new(&dbpath))
+            .map_err(|e| io::Error::other(format!("clearing the temp directory: {e}")))?;
+        logs.log(secantus_commands::diagnostics::clearing_temp_directory_line());
+    }
+    if let Some(spill) = &spill_opening {
+        logs.log(secantus_commands::diagnostics::spill_idents_line(
+            spill.dropped_idents,
+        ));
+    }
+    logs.log(secantus_commands::diagnostics::flow_control_line());
+    // FTDC writes `diagnostic.data` only for a store with a directory.
+    if let Some(dbpath) = storage.data_path() {
+        logs.log(secantus_commands::diagnostics::ftdc_initializing_line(
+            &dbpath,
+        ));
+    }
+    for line in secantus_commands::diagnostics::topology_version_observer_lines() {
+        logs.log(line);
+    }
+    logs.log(secantus_commands::diagnostics::mirroring_host_list_deferred_line());
     logs.log(
         LogEntry::new("I", "NETWORK", 23016, "listener", "Waiting for connections").attr(doc! {
             "port": i32::from(address.port()),
@@ -805,7 +849,9 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
                         drop(guard);
                     });
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return,
             }
         }
@@ -924,12 +970,7 @@ fn handle_connection(tcp: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
                 }
                 match conn.complete_io(&mut tcp) {
                     Ok(_) => {}
-                    Err(ref e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
+                    Err(ref e) if is_read_poll(e) => continue,
                     // Handshake failure / peer hung up — drop the connection.
                     Err(_) => return Ok(()),
                 }
@@ -1919,9 +1960,7 @@ fn stream_awaitable_hello<S: Read + Write>(
             match stream.read(&mut probe) {
                 Ok(0) => return Ok(false), // EOF: client closed / killed
                 Ok(_) => return Ok(false), // unexpected data mid-stream: drop
-                Err(ref e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut => {}
+                Err(ref e) if is_read_poll(e) => {}
                 Err(_) => return Ok(false), // socket error: drop
             }
         }
@@ -1989,6 +2028,20 @@ fn send_bad_value<S: Write>(
     write_op_msg(stream, req, shared, &reply, None)
 }
 
+/// Whether a failed read on a connection socket is only the poll ending
+/// rather than the connection failing: the read timeout (`READ_POLL`) lapsing,
+/// or `Interrupted`. A stop and continue of the server (SIGSTOP/SIGCONT, a
+/// container pause, a debugger attach) fails a read that has a timeout with
+/// EINTR on Linux whatever the signal handlers (signal(7)), and the
+/// connection must go on, as mongod's does (RM-836; found by RM-372's
+/// ingress limiter test, which stops the server).
+fn is_read_poll(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
 enum ReadOutcome {
     Filled,
     Closed,
@@ -2036,9 +2089,7 @@ fn read_full<S: Read>(
                     }
                 }
             }
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
+            Err(ref e) if is_read_poll(e) => {
                 // Read timeout: loop to re-check the stop flag and deadline. (If
                 // we got a partial read before timing out, `filled` is preserved.)
                 continue;
@@ -2047,6 +2098,33 @@ fn read_full<S: Read>(
         }
     }
     Ok(ReadOutcome::Filled)
+}
+
+#[cfg(test)]
+mod read_poll_tests {
+    use super::is_read_poll;
+    use std::io::{Error, ErrorKind};
+
+    /// RM-836: EINTR from a read with a timeout, after a SIGSTOP/SIGCONT,
+    /// is a poll ending and not a failed connection.
+    #[test]
+    fn an_interrupted_read_is_a_poll_not_a_failure() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(is_read_poll(&Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::InvalidData,
+        ] {
+            assert!(!is_read_poll(&Error::from(kind)), "{kind:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2103,5 +2181,54 @@ mod alloc_budget_tests {
         let b = AllocBudget::new(100);
         let _r = b.acquire(500);
         assert_eq!(*b.used.lock().unwrap(), 500);
+    }
+}
+
+/// Empty `<dbpath>/_tmp` as mongod 8.2 does at startup
+/// (`clearTempFilesExceptForResumableBuilds`, log line 5071100): everything
+/// in it goes except the spill engine's `spilldb`, which is open by then.
+/// This server keeps no resumable index builds, so nothing else is kept.
+fn clear_temp_directory(dbpath: &std::path::Path) -> io::Result<()> {
+    let tmp = dbpath.join("_tmp");
+    let entries = match std::fs::read_dir(&tmp) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == "spilldb" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod clear_temp_directory_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_spilldb_and_removes_the_rest() {
+        let dir = std::env::temp_dir().join(format!("secantus-rm305-{}", std::process::id()));
+        let tmp = dir.join("_tmp");
+        std::fs::create_dir_all(tmp.join("spilldb")).unwrap();
+        std::fs::create_dir_all(tmp.join("leftover-sorter")).unwrap();
+        std::fs::write(tmp.join("extsort-index.1"), b"x").unwrap();
+        clear_temp_directory(&dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("spilldb")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A store with no `_tmp` is left as it is.
+        clear_temp_directory(&dir).unwrap();
     }
 }

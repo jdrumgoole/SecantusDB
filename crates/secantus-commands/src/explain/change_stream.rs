@@ -24,11 +24,13 @@
 //! joins the read's filter and the unwind's (RM-452), as mongod's
 //! `change_stream_rewrite_helpers.cpp` rewrites it.
 //!
-//! So are a `$match` on `documentKey` and (inexactly) on `fullDocument`
-//! (RM-698). Not reproduced: the rewrites of `ns`, `to`,
-//! `updateDescription`, `fullDocumentBeforeChange`, the renamed
-//! `clusterTime` / `lsid` / `txnNumber`, and of `$expr` (RM-698), and the
-//! change stream's `queryShapeHash` (RM-454). The unwind's filter goes through
+//! So are a `$match` on `documentKey`, (inexactly) on `fullDocument`, on
+//! `ns` and `to`, an `$expr` on `operationType`, `documentKey`, `ns`
+//! or `to`, and the renamed `clusterTime` / `lsid` / `txnNumber`, an
+//! `$expr` on them included, and `updateDescription` and (inexactly)
+//! `fullDocumentBeforeChange` (RM-698).
+//! Not reproduced: a `$type`, `$regex` or `$size` on a renamed path
+//! (RM-698), and the change stream's `queryShapeHash` (RM-454). The unwind's filter goes through
 //! mongod's Boolean simplifier (`simplify.rs`, RM-699).
 
 use bson::{doc, Bson, Document, Timestamp};
@@ -90,15 +92,23 @@ enum Leaf {
     Lt,
     Gt,
     Gte,
+    Size,
     Regex,
     Exists,
     In,
     Type,
+    /// The `$_internalExpr*` twins the optimizer derives from an `$expr`.
+    ExprEq,
+    ExprGt,
+    ExprGte,
+    ExprLt,
+    ExprLte,
 }
 
 impl Leaf {
     fn rank(self) -> u8 {
         match self {
+            Leaf::Size => 4,
             Leaf::Eq => 5,
             Leaf::Lte => 6,
             Leaf::Lt => 7,
@@ -108,6 +118,11 @@ impl Leaf {
             Leaf::Exists => 12,
             Leaf::In => 13,
             Leaf::Type => 20,
+            Leaf::ExprEq => 30,
+            Leaf::ExprGt => 31,
+            Leaf::ExprGte => 32,
+            Leaf::ExprLt => 33,
+            Leaf::ExprLte => 34,
         }
     }
 
@@ -118,10 +133,16 @@ impl Leaf {
             Leaf::Lt => "$lt",
             Leaf::Gt => "$gt",
             Leaf::Gte => "$gte",
+            Leaf::Size => "$size",
             Leaf::Regex => "$regex",
             Leaf::Exists => "$exists",
             Leaf::In => "$in",
             Leaf::Type => "$type",
+            Leaf::ExprEq => "$_internalExprEq",
+            Leaf::ExprGt => "$_internalExprGt",
+            Leaf::ExprGte => "$_internalExprGte",
+            Leaf::ExprLt => "$_internalExprLt",
+            Leaf::ExprLte => "$_internalExprLte",
         }
     }
 }
@@ -137,6 +158,8 @@ enum M {
     Leaf(String, Leaf, Bson),
     Not(Box<M>),
     ElemObject(String, Box<M>),
+    /// `$expr` of an aggregation expression, as `parsedQuery` prints it.
+    Expr(Document),
 }
 
 impl M {
@@ -148,6 +171,7 @@ impl M {
             M::Leaf(_, leaf, _) => leaf.rank(),
             M::Not(_) => 18,
             M::Nor(_) => 19,
+            M::Expr(_) => 23,
             M::False => 24,
             M::True => 25,
         }
@@ -164,7 +188,7 @@ impl M {
         match self {
             M::And(c) | M::Or(c) | M::Nor(c) => c,
             M::Not(c) | M::ElemObject(_, c) => std::slice::from_ref(&**c),
-            M::Leaf(..) | M::True | M::False => &[],
+            M::Leaf(..) | M::Expr(_) | M::True | M::False => &[],
         }
     }
 
@@ -257,9 +281,17 @@ impl M {
             M::And(c) => doc! { "$and": list(c) },
             M::Or(c) => doc! { "$or": list(c) },
             M::Nor(c) => doc! { "$nor": list(c) },
+            // A regex with options prints as mongod's `$regex` / `$options`.
+            M::Leaf(path, Leaf::Regex, Bson::RegularExpression(r)) if !r.options.is_empty() => {
+                doc! { path.clone(): { "$regex": r.pattern.clone(), "$options": r.options.clone() } }
+            }
+            M::Leaf(path, Leaf::Regex, Bson::RegularExpression(r)) => {
+                doc! { path.clone(): { "$regex": r.pattern.clone() } }
+            }
             M::Leaf(path, leaf, value) => doc! { path.clone(): { leaf.op(): value.clone() } },
             M::True => doc! { "$alwaysTrue": 1 },
             M::False => doc! { "$alwaysFalse": 1 },
+            M::Expr(e) => doc! { "$expr": e.clone() },
             // A `$not` of a tree prints as the `$nor` of it.
             M::Not(child) if !matches!(**child, M::Leaf(..)) => doc! { "$nor": [child.to_doc()] },
             M::Not(child) => {
@@ -416,13 +448,18 @@ enum U {
     Nor(Vec<U>),
     Not(Box<U>),
     Eq(String, Bson),
-    /// The equalities, and whether the list held a regex.
-    In(String, Vec<Bson>, bool),
+    /// The equalities, and the regexes the list held.
+    In(String, Vec<Bson>, Vec<bson::Regex>),
     /// `{$exists: true}`; `false` parses as its `$not`.
     Exists(String),
     /// Any other predicate on a path: its operator and operand.
     Other(String, String, Bson),
-    /// `$expr`, `$where`, `$text`, ... -- nothing on a path.
+    /// `$_internalExprEq`, which the `$match`'s optimizer derived from an
+    /// `$expr`'s `$eq` of a field path and a constant (`RewriteExpr`).
+    ExprEq(String, Bson),
+    /// An `$expr`'s aggregation expression.
+    Expr(Bson),
+    /// `$where`, `$text`, ... -- nothing on a path.
     Opaque,
     False,
 }
@@ -445,6 +482,7 @@ impl U {
                 "$or" => all.push(U::Or(list())),
                 "$nor" => all.push(U::Nor(list())),
                 "$alwaysFalse" => all.push(U::False),
+                "$expr" => all.push(U::Expr(v.clone())),
                 k if k.starts_with('$') => all.push(U::Opaque),
                 path => all.push(U::path(path, v)),
             }
@@ -466,6 +504,7 @@ impl U {
             let one = |op: &str, arg: &Bson| -> U {
                 match op {
                     "$eq" => U::Eq(path.to_string(), arg.clone()),
+                    "$_internalExprEq" => U::ExprEq(path.to_string(), arg.clone()),
                     "$in" => match arg {
                         Bson::Array(a) if a.is_empty() => U::False,
                         Bson::Array(a) => U::In(
@@ -474,11 +513,28 @@ impl U {
                                 .filter(|b| !matches!(b, Bson::RegularExpression(_)))
                                 .cloned()
                                 .collect(),
-                            a.iter().any(|b| matches!(b, Bson::RegularExpression(_))),
+                            a.iter()
+                                .filter_map(|b| match b {
+                                    Bson::RegularExpression(r) => Some(r.clone()),
+                                    _ => None,
+                                })
+                                .collect(),
                         ),
                         _ => U::Opaque,
                     },
                     "$exists" => U::Exists(path.to_string()),
+                    // A `$regex` takes its `$options` with it.
+                    "$regex" => match (arg, ops.get("$options")) {
+                        (Bson::String(pattern), Some(Bson::String(options))) => U::Other(
+                            path.to_string(),
+                            op.to_string(),
+                            Bson::RegularExpression(bson::Regex {
+                                pattern: pattern.clone(),
+                                options: options.clone(),
+                            }),
+                        ),
+                        _ => U::Other(path.to_string(), op.to_string(), arg.clone()),
+                    },
                     _ => U::Other(path.to_string(), op.to_string(), arg.clone()),
                 }
             };
@@ -565,7 +621,11 @@ fn matches_missing(u: &U) -> bool {
     match u {
         U::Eq(_, v) => matches!(v, Bson::Null),
         U::In(_, vs, _) => vs.iter().any(|v| matches!(v, Bson::Null)),
-        U::Other(_, op, v) => matches!(op.as_str(), "$gte" | "$lte") && matches!(v, Bson::Null),
+        U::Other(_, op, v) => {
+            (matches!(op.as_str(), "$gte" | "$lte") && matches!(v, Bson::Null))
+                // Missing sorts below every value in an expression.
+                || matches!(op.as_str(), "$_internalExprLt" | "$_internalExprLte")
+        }
         _ => false,
     }
 }
@@ -579,21 +639,105 @@ fn renamed(u: &U, to: &str) -> Option<M> {
         None => to.to_string(),
     };
     Some(match u {
+        // A regex as the value is its `$regex`.
+        U::Eq(p, Bson::RegularExpression(r)) => {
+            M::Leaf(path(p), Leaf::Regex, Bson::RegularExpression(r.clone()))
+        }
         U::Eq(p, v) => M::Leaf(path(p), Leaf::Eq, v.clone()),
-        U::In(p, vs, false) => M::Leaf(path(p), Leaf::In, Bson::Array(vs.clone())),
+        U::In(p, vs, res) => {
+            // The regexes sort after every value an `$in` can hold here.
+            let mut all = vs.clone();
+            all.extend(res.iter().cloned().map(Bson::RegularExpression));
+            M::Leaf(path(p), Leaf::In, Bson::Array(all))
+        }
         U::Exists(p) => M::Leaf(path(p), Leaf::Exists, Bson::Boolean(true)),
+        U::ExprEq(p, v) => M::Leaf(path(p), Leaf::ExprEq, v.clone()),
         U::Other(p, op, v) => {
             let kind = match op.as_str() {
+                "$_internalExprGt" => Leaf::ExprGt,
+                "$_internalExprGte" => Leaf::ExprGte,
+                "$_internalExprLt" => Leaf::ExprLt,
+                "$_internalExprLte" => Leaf::ExprLte,
                 "$lt" => Leaf::Lt,
                 "$lte" => Leaf::Lte,
                 "$gt" => Leaf::Gt,
                 "$gte" => Leaf::Gte,
+                "$size" => Leaf::Size,
+                "$regex" => {
+                    let r = match v {
+                        Bson::String(s) => bson::Regex {
+                            pattern: s.clone(),
+                            options: String::new(),
+                        },
+                        Bson::RegularExpression(r) => r.clone(),
+                        _ => return None,
+                    };
+                    return Some(M::Leaf(path(p), Leaf::Regex, Bson::RegularExpression(r)));
+                }
+                "$type" => return Some(M::Leaf(path(p), Leaf::Type, type_codes(v)?)),
                 _ => return None,
             };
             M::Leaf(path(p), kind, v.clone())
         }
         _ => return None,
     })
+}
+
+/// A `$type`'s operand as `parsedQuery` prints it: the type numbers, sorted
+/// and once each, after the `number` alias; `None` for a bad operand.
+fn type_codes(v: &Bson) -> Option<Bson> {
+    const NAMES: &[(i32, &str)] = &[
+        (-1, "minKey"),
+        (1, "double"),
+        (2, "string"),
+        (3, "object"),
+        (4, "array"),
+        (5, "binData"),
+        (6, "undefined"),
+        (7, "objectId"),
+        (8, "bool"),
+        (9, "date"),
+        (10, "null"),
+        (11, "regex"),
+        (12, "dbPointer"),
+        (13, "javascript"),
+        (14, "symbol"),
+        (15, "javascriptWithScope"),
+        (16, "int"),
+        (17, "timestamp"),
+        (18, "long"),
+        (19, "decimal"),
+        (127, "maxKey"),
+    ];
+    let one = |b: &Bson| -> Option<i32> {
+        let n = match b {
+            Bson::String(s) => return NAMES.iter().find(|(_, n)| n == s).map(|(c, _)| *c),
+            Bson::Int32(n) => i64::from(*n),
+            Bson::Int64(n) => *n,
+            Bson::Double(d) if d.fract() == 0.0 => *d as i64,
+            _ => return None,
+        };
+        NAMES
+            .iter()
+            .find(|(c, _)| i64::from(*c) == n)
+            .map(|(c, _)| *c)
+    };
+    let all: Vec<&Bson> = match v {
+        Bson::Array(a) => a.iter().collect(),
+        b => vec![b],
+    };
+    let number = all.iter().any(|b| b.as_str() == Some("number"));
+    let mut codes = all
+        .into_iter()
+        .filter(|b| b.as_str() != Some("number"))
+        .map(one)
+        .collect::<Option<Vec<i32>>>()?;
+    codes.sort_unstable();
+    codes.dedup();
+    // The `number` alias prints by name, before the numbers.
+    let mut out: Vec<Bson> = number.then(|| Bson::from("number")).into_iter().collect();
+    out.extend(codes.into_iter().map(Bson::Int32));
+    Some(Bson::Array(out))
 }
 
 /// `{$nor: [{op: "i"}, {op: "u"}, {op: "d"}]}`: an entry that is no CRUD
@@ -631,6 +775,100 @@ fn rewrite_full_document(u: &U) -> Option<M> {
         any.push(not_crud());
     }
     Some(M::Or(any))
+}
+
+/// An update event's entry: `{op: "u"}` without a replacement's `o._id`.
+fn an_update() -> Vec<M> {
+    vec![op_is("u"), M::Not(Box::new(exists("o._id")))]
+}
+
+/// Whether a predicate matches nothing but a missing or null value.
+fn only_null(u: &U) -> bool {
+    match u {
+        U::Eq(_, v) => matches!(v, Bson::Null),
+        U::In(_, vs, res) => res.is_empty() && vs.iter().all(|v| matches!(v, Bson::Null)),
+        U::Other(_, op, v) => matches!(op.as_str(), "$gte" | "$lte") && matches!(v, Bson::Null),
+        _ => false,
+    }
+}
+
+/// mongod's `matchRewriteUpdateDescription`, as mongod 8.2.11 prints it:
+/// `updateDescription` is only an update's. A field of `updatedFields` is
+/// that field of the entry's `$set`, or of its diff's `i` or `u`; a name in
+/// `removedFields` that field of its `$unset`, or of its diff's `d`. A
+/// predicate that matches a missing value also passes every other event.
+fn rewrite_update_description(u: &U, inexact: bool) -> Option<M> {
+    let path = match u {
+        U::Eq(p, _) | U::In(p, ..) | U::Exists(p) | U::Other(p, ..) | U::ExprEq(p, _) => p,
+        _ => return None,
+    };
+    let parts: Vec<&str> = path.split('.').collect();
+    let others = || {
+        vec![
+            M::And(vec![op_is("u"), exists("o._id")]),
+            M::Not(Box::new(op_is("u"))),
+        ]
+    };
+    if parts.len() == 3 && parts[1] == "updatedFields" {
+        let f = parts[2];
+        let three = ["o.diff.i", "o.diff.u", "o.$set"]
+            .iter()
+            .map(|to| renamed(u, &format!("{to}.{f}")).map(|m| retarget(m, &format!("{to}.{f}"))))
+            .collect::<Option<Vec<M>>>()?;
+        let mut update = an_update();
+        if matches_missing(u) {
+            update.extend(three);
+            let mut any = others();
+            any.push(M::And(update));
+            return Some(M::Or(any));
+        }
+        update.push(M::Or(three));
+        return Some(M::And(update));
+    }
+    let known = parts.len() == 1
+        || (parts.len() == 2
+            && matches!(
+                parts[1],
+                "updatedFields" | "removedFields" | "truncatedArrays"
+            ));
+    if matches_missing(u) {
+        // These fields are always on an update's event, never null.
+        return (known && only_null(u)).then(|| M::Or(others()));
+    }
+    if parts.len() == 2 && parts[1] == "removedFields" {
+        let names: Option<Vec<&str>> = match u {
+            U::Eq(_, Bson::String(s)) => Some(vec![s.as_str()]),
+            U::In(_, vs, res) if res.is_empty() => vs.iter().map(|v| v.as_str()).collect(),
+            _ => None,
+        };
+        if let Some(names) = names {
+            let mut any = Vec::new();
+            for n in names {
+                any.push(exists(&format!("o.$unset.{n}")));
+                any.push(exists(&format!("o.diff.d.{n}")));
+            }
+            let mut update = an_update();
+            update.push(M::Or(any));
+            return Some(M::And(update));
+        }
+    }
+    (inexact || (known && matches!(u, U::Exists(_)))).then(|| M::And(an_update()))
+}
+
+/// A renamed leaf, its path set whole (`renamed` keeps the rest of the
+/// user's path).
+fn retarget(m: M, to: &str) -> M {
+    match m {
+        M::Leaf(_, kind, v) => M::Leaf(to.to_string(), kind, v),
+        other => other,
+    }
+}
+
+/// mongod's `matchRewriteFullDocumentBeforeChange`, inexact only: a
+/// pre-image is an update's, a replacement's or a delete's.
+fn rewrite_before_change(u: &U, inexact: bool) -> Option<M> {
+    (inexact && !matches_missing(u))
+        .then(|| leaf("op", Leaf::In, Bson::Array(vec!["d".into(), "u".into()])))
 }
 
 /// The commands that name a collection in a string field of `o`.
@@ -673,15 +911,238 @@ fn on_regex(path: &str, patterns: &[String], many: bool) -> M {
     }
 }
 
+/// The commands that name a collection in `o`, in the order mongod's
+/// `matchRewriteGenericNamespace` lists them for a regex (an `$expr`
+/// sorts by nothing, so the order shows).
+const REGEX_COMMANDS: [&str; 8] = [
+    "drop",
+    "create",
+    "createIndexes",
+    "commitIndexBuild",
+    "startIndexBuild",
+    "abortIndexBuild",
+    "dropIndexes",
+    "collMod",
+];
+
+/// A regex predicate's pattern and options: `{$regex}` (with its
+/// `$options`) or a bare regex value.
+fn regex_of(u: &U) -> Option<(String, String)> {
+    match u {
+        U::Eq(_, Bson::RegularExpression(r)) => Some((r.pattern.clone(), r.options.clone())),
+        U::Other(_, op, v) if op == "$regex" => match v {
+            Bson::String(p) => Some((p.clone(), String::new())),
+            Bson::RegularExpression(r) => Some((r.pattern.clone(), r.options.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Which part of a namespace string a regex is matched against.
+#[derive(Clone, Copy)]
+enum Part {
+    Whole,
+    Db,
+    Coll,
+}
+
+/// mongod's `$expr` for a regex on a namespace held as a string in
+/// `field`: the string (or its part before / after the first dot) by
+/// `$regexMatch`, and nothing when the field is no string.
+fn ns_regex(field: &str, part: Part, (pattern, options): &(String, String)) -> M {
+    let dot = doc! { "$ifNull": [
+        { "$indexOfBytes": ["$$oplogField", { "$const": "." }] },
+        { "$const": 0_i32 },
+    ] };
+    let input = match part {
+        Part::Whole => Bson::String("$$oplogField".into()),
+        Part::Db => Bson::Document(doc! {
+            "$substrBytes": ["$$oplogField", { "$const": 0_i32 }, dot]
+        }),
+        Part::Coll => Bson::Document(doc! {
+            "$substrBytes": [
+                "$$oplogField",
+                { "$add": [{ "$const": 1_i32 }, dot] },
+                { "$const": -1_i32 },
+            ]
+        }),
+    };
+    let field = format!("${field}");
+    M::Expr(doc! { "$let": {
+        "vars": { "oplogField": { "$cond": [
+            { "$eq": [{ "$type": [field.as_str()] }, { "$const": "string" }] },
+            field.as_str(),
+            "$$REMOVE",
+        ] } },
+        "in": { "$regexMatch": {
+            "input": input,
+            "regex": { "$const": pattern.as_str() },
+            "options": { "$const": options.as_str() },
+        } },
+    } })
+}
+
+/// The part of a namespace a path past `ns` / `to` names, if any.
+fn part_of(path: &str) -> Option<Part> {
+    match path.split_once('.').map(|(_, rest)| rest) {
+        Some("db") => Some(Part::Db),
+        Some("coll") => Some(Part::Coll),
+        _ => None,
+    }
+}
+
+/// mongod's `matchRewriteGenericNamespace` for a regex on `ns.db` or
+/// `ns.coll`: an `$expr` on each command field that names it, and on a
+/// write's `ns`. A whole `ns` is an object, which no regex matches.
+fn namespace_regex(re: &(String, String), path: &str) -> M {
+    let (cmd, crud) = match part_of(path) {
+        Some(Part::Coll) => {
+            let mut cmd = vec![ns_regex("o.renameCollection", Part::Coll, re)];
+            cmd.extend(
+                REGEX_COMMANDS
+                    .iter()
+                    .map(|f| ns_regex(&format!("o.{f}"), Part::Whole, re)),
+            );
+            (cmd, ns_regex("ns", Part::Coll, re))
+        }
+        Some(_) => {
+            let mut cmd = vec![
+                M::And(vec![
+                    leaf("o.dropDatabase", Leaf::Eq, 1_i32),
+                    ns_regex("ns", Part::Db, re),
+                ]),
+                ns_regex("o.renameCollection", Part::Db, re),
+            ];
+            cmd.extend(REGEX_COMMANDS.iter().map(|_| ns_regex("ns", Part::Db, re)));
+            (cmd, ns_regex("ns", Part::Db, re))
+        }
+        None => return M::False,
+    };
+    M::Or(vec![
+        M::And(vec![M::Or(cmd), op_is("c")]),
+        M::And(vec![crud, M::Not(Box::new(op_is("c")))]),
+    ])
+}
+
+/// The equalities an `$in` holds besides its regexes, as mongod parses
+/// them: an `$eq` of one, an `$in` of several.
+fn equalities(p: &str, vs: &[Bson]) -> U {
+    match vs {
+        [v] => U::Eq(p.to_string(), v.clone()),
+        _ => U::In(p.to_string(), vs.to_vec(), Vec::new()),
+    }
+}
+
+fn regex_pair(r: &bson::Regex) -> (String, String) {
+    (r.pattern.clone(), r.options.clone())
+}
+
+/// The command and write branches of a namespace rewrite.
+fn branches(m: M) -> Option<(Vec<M>, Vec<M>)> {
+    let M::Or(mut top) = m else { return None };
+    if top.len() != 2 {
+        return None;
+    }
+    let side = |m: M| match m {
+        M::And(mut c) if c.len() == 2 => match c.swap_remove(0) {
+            M::Or(v) => Some(v),
+            other => Some(vec![other]),
+        },
+        _ => None,
+    };
+    let crud = side(top.pop()?)?;
+    let cmd = side(top.pop()?)?;
+    Some((cmd, crud))
+}
+
+/// Appends the lists' first items, then their second, and so on.
+fn interleave(out: &mut Vec<M>, mut lists: Vec<std::vec::IntoIter<M>>) {
+    loop {
+        let before = out.len();
+        out.extend(lists.iter_mut().filter_map(Iterator::next));
+        if out.len() == before {
+            return;
+        }
+    }
+}
+
+/// mongod's `matchRewriteGenericNamespace` for an `$in` on `ns` holding
+/// regexes: each command field and a write's `ns` match an equality or a
+/// regex, the equalities as [`rewrite_namespace`] has them and each regex
+/// as [`namespace_regex`]'s `$expr`.
+fn namespace_in_regex(p: &str, vs: &[Bson], res: &[bson::Regex], path: &str) -> Option<M> {
+    let (mut cmd, mut crud) = (Vec::new(), Vec::new());
+    let mut eq_db_drop = None;
+    if !vs.is_empty() {
+        let eq = equalities(p, vs);
+        match rewrite_namespace(&eq, path) {
+            Some(m @ M::Or(_)) => {
+                let (mut c, w) = branches(m)?;
+                if matches!(part_of(path), Some(Part::Db)) {
+                    // `ns.db`: the `dropDatabase` branch takes the regexes too.
+                    eq_db_drop = Some(c.remove(0));
+                }
+                cmd = c;
+                crud = w;
+            }
+            Some(M::False) => {}
+            other => return other,
+        }
+    }
+    // Each field takes its regexes together, field by field.
+    let mut drop_regexes = Vec::new();
+    let (mut cmds, mut cruds) = (Vec::new(), Vec::new());
+    for r in res {
+        let Some((mut c, w)) = branches(namespace_regex(&regex_pair(r), path)) else {
+            continue;
+        };
+        if matches!(part_of(path), Some(Part::Db)) {
+            if let M::And(mut d) = c.remove(0) {
+                drop_regexes.push(d.pop().expect("the regex"));
+            }
+        }
+        cmds.push(c.into_iter());
+        cruds.push(w.into_iter());
+    }
+    interleave(&mut cmd, cmds);
+    interleave(&mut crud, cruds);
+    if matches!(part_of(path), Some(Part::Db)) {
+        let mut on_ns = Vec::new();
+        if let Some(M::And(mut d)) = eq_db_drop {
+            on_ns.push(d.pop().expect("the namespace"));
+        }
+        on_ns.extend(drop_regexes);
+        cmd.insert(
+            0,
+            M::And(vec![leaf("o.dropDatabase", Leaf::Eq, 1_i32), M::Or(on_ns)]),
+        );
+    }
+    if cmd.is_empty() && crud.is_empty() {
+        return Some(M::False);
+    }
+    Some(M::Or(vec![
+        M::And(vec![M::Or(cmd), op_is("c")]),
+        M::And(vec![M::Or(crud), M::Not(Box::new(op_is("c")))]),
+    ]))
+}
+
 /// mongod's `matchRewriteGenericNamespace` for `ns`, `$eq` and `$in`: the
 /// commands' `o` fields that name the namespace, and a write's `ns`.
-/// A regex (which mongod rewrites into an `$expr`) is not rewritten here.
+/// A regex is [`namespace_regex`]'s.
 fn rewrite_namespace(u: &U, path: &str) -> Option<M> {
+    if let Some(re) = regex_of(u) {
+        return Some(namespace_regex(&re, path));
+    }
+    if let U::In(p, vs, res) = u {
+        if !res.is_empty() {
+            return namespace_in_regex(p, vs, res, path);
+        }
+    }
     let parts: Vec<&str> = path.split('.').collect();
     let (values, many): (Vec<Bson>, bool) = match u {
         U::Eq(_, v) => (vec![v.clone()], false),
-        U::In(_, _, true) => return None,
-        U::In(_, vs, false) => (vs.clone(), true),
+        U::In(_, vs, _) => (vs.clone(), true),
         _ => return None,
     };
     let (mut cmd, mut crud) = (Vec::new(), Vec::new());
@@ -769,12 +1230,39 @@ fn rewrite_namespace(u: &U, path: &str) -> Option<M> {
 /// mongod's `matchRewriteGenericNamespace` for `to`, `$eq` and `$in`: a
 /// rename's `o.to`, the one oplog field holding a rename's target. A
 /// whole `to` names a collection, so a `{db}` alone matches nothing. A
-/// regex (which mongod rewrites into an `$expr`) is not rewritten here.
+/// regex on `to.db` / `to.coll` is an `$expr` on `o.to`.
 fn rewrite_to(u: &U, path: &str) -> Option<M> {
+    if let Some(re) = regex_of(u) {
+        return Some(match part_of(path) {
+            Some(part) => M::And(vec![ns_regex("o.to", part, &re), op_is("c")]),
+            None => M::False,
+        });
+    }
+    if let U::In(p, vs, res) = u {
+        if !res.is_empty() {
+            // Each equality and each regex, as mongod's `$or` of them.
+            let mut on_to = Vec::new();
+            if !vs.is_empty() {
+                let eq = equalities(p, vs);
+                match rewrite_to(&eq, path) {
+                    Some(M::And(mut c)) if c.len() == 2 => on_to.push(c.swap_remove(0)),
+                    Some(M::False) => {}
+                    _ => return None,
+                }
+            }
+            if let Some(part) = part_of(path) {
+                on_to.extend(res.iter().map(|r| ns_regex("o.to", part, &regex_pair(r))));
+            }
+            return Some(if on_to.is_empty() {
+                M::False
+            } else {
+                M::And(vec![M::Or(on_to), op_is("c")])
+            });
+        }
+    }
     let (values, many): (Vec<Bson>, bool) = match u {
         U::Eq(_, v) => (vec![v.clone()], false),
-        U::In(_, _, true) => return None,
-        U::In(_, vs, false) => (vs.clone(), true),
+        U::In(_, vs, _) => (vs.clone(), true),
         _ => return None,
     };
     let to = match path.split('.').collect::<Vec<_>>().as_slice() {
@@ -843,9 +1331,9 @@ fn rewrite_operation_type(u: &U, path: &str) -> Option<M> {
     };
     match u {
         U::Eq(_, v) => Some(named(v).map_or(M::False, |(_, m)| m)),
-        U::In(_, _, true) => None,
-        U::In(_, vs, false) if vs.is_empty() => Some(M::False),
-        U::In(_, vs, false) => {
+        U::In(_, _, res) if !res.is_empty() => None,
+        U::In(_, vs, _) if vs.is_empty() => Some(M::False),
+        U::In(_, vs, _) => {
             let mut names: Vec<String> = vs.iter().filter_map(named).map(|(s, _)| s).collect();
             names.sort();
             names.dedup();
@@ -868,12 +1356,31 @@ fn rewrite_operation_type(u: &U, path: &str) -> Option<M> {
 /// mongod's `rewriteMatchExpressionTree`, for the fields this server
 /// rewrites: `operationType`, `documentKey` and `fullDocument`. `None` is
 /// no rewrite.
-fn rewrite(u: &U, inexact: bool) -> Option<M> {
+/// The event fields mongod renames into the oplog's (`clusterTime` is an
+/// entry's `ts`); they rewrite into the transaction filter as well.
+const RENAMES: [(&str, &str); 3] = [
+    ("clusterTime", "ts"),
+    ("lsid", "lsid"),
+    ("txnNumber", "txnNumber"),
+];
+
+/// Which event fields a rewrite may use: all of them (the read's events),
+/// all but the renamed ones (the unwind's events, whose entries take those
+/// from the `applyOps` that holds them), or only the renamed ones (the
+/// transaction filter).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fields {
+    Event,
+    Unwind,
+    Transaction,
+}
+
+fn rewrite(u: &U, inexact: bool, fields: Fields) -> Option<M> {
     match u {
         U::And(c) => {
             let mut out = Vec::new();
             for child in c {
-                match rewrite(child, inexact) {
+                match rewrite(child, inexact, fields) {
                     Some(m) => out.push(m),
                     None if inexact => {}
                     None => return None,
@@ -883,13 +1390,13 @@ fn rewrite(u: &U, inexact: bool) -> Option<M> {
         }
         U::Or(c) => c
             .iter()
-            .map(|x| rewrite(x, inexact))
+            .map(|x| rewrite(x, inexact, fields))
             .collect::<Option<Vec<_>>>()
             .map(M::Or),
         U::Nor(c) => {
             let mut out = Vec::new();
             for child in c {
-                match rewrite(child, false) {
+                match rewrite(child, false, fields) {
                     Some(m) => out.push(m),
                     None if inexact => {}
                     None => return None,
@@ -897,27 +1404,369 @@ fn rewrite(u: &U, inexact: bool) -> Option<M> {
             }
             Some(M::Nor(out))
         }
-        U::Not(c) => rewrite(c, false).map(|m| M::Not(Box::new(m))),
+        U::Not(c) => rewrite(c, false, fields).map(|m| M::Not(Box::new(m))),
+        U::Eq(p, _) | U::In(p, ..) | U::Exists(p) | U::Other(p, ..) if fields != Fields::Event => {
+            let first = p.split('.').next().unwrap_or(p);
+            match RENAMES.iter().find(|(from, _)| *from == first) {
+                Some((_, to)) if fields == Fields::Transaction => renamed(u, to),
+                _ if fields == Fields::Transaction => None,
+                Some(_) => None,
+                None => rewrite(u, inexact, Fields::Event),
+            }
+        }
         U::Eq(p, _) | U::In(p, ..) | U::Exists(p) | U::Other(p, ..) => match p.split('.').next() {
+            Some(first @ ("clusterTime" | "lsid" | "txnNumber")) => {
+                let (_, to) = RENAMES.iter().find(|(from, _)| *from == first)?;
+                renamed(u, to)
+            }
             Some("operationType") => rewrite_operation_type(u, p),
             Some("documentKey") => rewrite_document_key(u),
             Some("ns") => rewrite_namespace(u, p),
             Some("to") => rewrite_to(u, p),
             Some("fullDocument") if inexact => rewrite_full_document(u),
+            Some("updateDescription") => rewrite_update_description(u, inexact),
+            Some("fullDocumentBeforeChange") => rewrite_before_change(u, inexact),
+            _ => None,
+        },
+        // `documentKey` and `fullDocument` keep the twin's operator (their
+        // rewrites rename the predicate); every other field rewrites it as
+        // the equality.
+        // The transaction filter takes only the renamed fields' twins.
+        U::ExprEq(p, _)
+            if fields == Fields::Transaction
+                && !RENAMES.iter().any(|(f, _)| p.split('.').next() == Some(*f)) =>
+        {
+            None
+        }
+        U::ExprEq(p, _) if p.split('.').next() == Some("documentKey") => rewrite_document_key(u),
+        U::ExprEq(p, _) if p.split('.').next() == Some("updateDescription") => {
+            rewrite_update_description(u, inexact)
+        }
+        U::ExprEq(p, _) if p.split('.').next() == Some("fullDocumentBeforeChange") => {
+            rewrite_before_change(u, inexact)
+        }
+        U::ExprEq(p, _) if p.split('.').next() == Some("fullDocument") => {
+            inexact.then(|| rewrite_full_document(u)).flatten()
+        }
+        // A twin on a renamed field keeps its operator under the new name;
+        // the unwind leaves it out, the transaction filter keeps only it.
+        U::ExprEq(p, _) => match RENAMES
+            .iter()
+            .find(|(f, _)| p.split('.').next() == Some(*f))
+        {
+            Some((_, to)) if fields != Fields::Unwind => renamed(u, to),
+            Some(_) => None,
+            None if fields == Fields::Transaction => None,
+            None => match u {
+                U::ExprEq(p, v) => rewrite(&U::Eq(p.clone(), v.clone()), inexact, fields),
+                _ => None,
+            },
+        },
+        U::Expr(e) => match rewrite_agg(e, inexact, fields)? {
+            Bson::Document(d) => {
+                // The oplog filter is optimised again, twice, and each pass
+                // derives the `$_internalExpr*` twins of the rewritten
+                // expression afresh (mongod 8.2.11 prints three copies of a
+                // renamed field's twin, the user's own among them).
+                let twins = expr_twins(&d);
+                if twins.is_empty() {
+                    Some(M::Expr(d))
+                } else {
+                    let mut all = vec![M::Expr(d)];
+                    all.extend(twins.iter().cloned());
+                    all.extend(twins);
+                    Some(M::And(all))
+                }
+            }
             _ => None,
         },
         U::Opaque | U::False => None,
     }
 }
 
+/// A field path of an aggregation expression (`"$a.b"`), not a variable.
+fn field_path(b: &Bson) -> Option<&str> {
+    match b {
+        Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") => Some(&s[1..]),
+        _ => None,
+    }
+}
+
+/// A constant of an aggregation expression: a literal that is not a path,
+/// a variable, an operator or an array or document holding one.
+fn constant(b: &Bson) -> Option<Bson> {
+    match b {
+        Bson::String(s) if s.starts_with('$') => None,
+        // `$const` is how the optimizer prints a constant, `$literal` how a
+        // user writes one.
+        Bson::Document(d)
+            if d.len() == 1 && (d.contains_key("$const") || d.contains_key("$literal")) =>
+        {
+            d.values().next().cloned()
+        }
+        Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) => None,
+        Bson::Document(d) => d.values().all(|v| constant(v).is_some()).then(|| b.clone()),
+        Bson::Array(a) => a.iter().all(|v| constant(v).is_some()).then(|| b.clone()),
+        other => Some(other.clone()),
+    }
+}
+
+/// `$operationType` as an expression over the oplog entry (mongod's
+/// `exprRewriteOperationType`).
+fn operation_type_expr() -> Bson {
+    let is = |op: &str| doc! { "$eq": ["$op", { "$const": op }] };
+    let cmd = |field: &str, name: &str| {
+        doc! { "case": { "$ne": [format!("$o.{field}"), "$$REMOVE"] }, "then": { "$const": name } }
+    };
+    Bson::Document(doc! { "$switch": {
+        "branches": [
+            { "case": is("i"), "then": { "$const": "insert" } },
+            { "case": { "$and": [is("u"), { "$eq": ["$o._id", "$$REMOVE"] }] }, "then": { "$const": "update" } },
+            { "case": { "$and": [is("u"), { "$ne": ["$o._id", "$$REMOVE"] }] }, "then": { "$const": "replace" } },
+            { "case": is("d"), "then": { "$const": "delete" } },
+            { "case": { "$ne": ["$op", { "$const": "c" }] }, "then": "$$REMOVE" },
+            cmd("drop", "drop"),
+            cmd("create", "create"),
+            cmd("dropDatabase", "dropDatabase"),
+            cmd("renameCollection", "rename"),
+            cmd("createIndexes", "createIndexes"),
+            cmd("commitIndexBuild", "createIndexes"),
+            cmd("startIndexBuild", "startIndexBuild"),
+            cmd("abortIndexBuild", "abortIndexBuild"),
+            cmd("dropIndexes", "dropIndexes"),
+            cmd("collMod", "modify"),
+        ],
+        "default": "$$REMOVE",
+    } })
+}
+
+/// `$documentKey[.rest]` as an expression over the oplog entry (mongod's
+/// `exprRewriteDocumentKey`): `o` of a delete, `o2` of an insert or update.
+fn document_key_expr(rest: Option<&str>) -> Bson {
+    let at = |f: &str| match rest {
+        Some(r) => format!("${f}.{r}"),
+        None => format!("${f}"),
+    };
+    Bson::Document(doc! { "$switch": {
+        "branches": [
+            { "case": { "$eq": ["$op", { "$const": "d" }] }, "then": at("o") },
+            { "case": { "$in": ["$op", { "$const": ["i", "u"] }] }, "then": at("o2") },
+        ],
+        "default": "$$REMOVE",
+    } })
+}
+
+/// `$ns`, `$ns.db` or `$ns.coll` as an expression over the oplog entry
+/// (mongod's `exprRewriteNs`); `None` for any other path under `ns`.
+fn namespace_expr(rest: Option<&str>) -> Option<Bson> {
+    let after_db = |field: &str| {
+        doc! { "$substrBytes": [
+            field,
+            { "$add": [{ "$strLenBytes": ["$$dbName"] }, { "$const": 1 }] },
+            { "$const": -1 },
+        ] }
+    };
+    let field = |name: &str| {
+        let f = format!("$o.{name}");
+        doc! { "case": { "$ne": [f.clone(), "$$REMOVE"] }, "then": f }
+    };
+    let coll = || {
+        Bson::Document(doc! { "$switch": {
+            "branches": [
+                { "case": { "$in": ["$op", { "$const": ["i", "u", "d"] }] }, "then": after_db("$ns") },
+                { "case": { "$ne": ["$op", { "$const": "c" }] }, "then": "$$REMOVE" },
+                { "case": { "$ne": ["$o.dropDatabase", "$$REMOVE"] }, "then": "$$REMOVE" },
+                { "case": { "$ne": ["$o.renameCollection", "$$REMOVE"] }, "then": after_db("$o.renameCollection") },
+                field("drop"),
+                field("create"),
+                field("createIndexes"),
+                field("commitIndexBuild"),
+                field("startIndexBuild"),
+                field("abortIndexBuild"),
+                field("dropIndexes"),
+                field("collMod"),
+            ],
+            "default": "$$REMOVE",
+        } })
+    };
+    let inner = match rest {
+        None => Bson::Document(doc! { "db": "$$dbName", "coll": coll() }),
+        Some("db") => Bson::String("$$dbName".into()),
+        Some("coll") => coll(),
+        Some(_) => return None,
+    };
+    Some(Bson::Document(doc! { "$let": {
+        "vars": { "dbName": { "$substrBytes": [
+            "$ns", { "$const": 0 }, { "$indexOfBytes": ["$ns", { "$const": "." }] },
+        ] } },
+        "in": inner,
+    } }))
+}
+
+/// `$to`, `$to.db` or `$to.coll` as an expression over the oplog entry
+/// (mongod's `exprRewriteTo`): parts of a rename's `o.to`; `None` for any
+/// other path under `to`.
+fn to_expr(rest: Option<&str>) -> Option<Bson> {
+    let dot = doc! { "$indexOfBytes": ["$o.to", { "$const": "." }] };
+    let db = doc! { "$substrBytes": ["$o.to", { "$const": 0 }, dot.clone()] };
+    let coll = doc! { "$substrBytes": [
+        "$o.to", { "$add": [dot, { "$const": 1 }] }, { "$const": -1 },
+    ] };
+    let value = match rest {
+        None => Bson::Document(doc! { "db": db, "coll": coll }),
+        Some("db") => Bson::Document(db),
+        Some("coll") => Bson::Document(coll),
+        Some(_) => return None,
+    };
+    Some(Bson::Document(doc! { "$cond": [
+        { "$and": [{ "$eq": ["$op", { "$const": "c" }] }, { "$ne": ["$o.to", "$$REMOVE"] }] },
+        value,
+        "$$REMOVE",
+    ] }))
+}
+
+/// A field path of the event as an expression over the oplog entry, for
+/// the fields mongod rewrites in an expression; `fullDocument` and the
+/// rest are not.
+fn event_path_expr(p: &str, fields: Fields) -> Option<Bson> {
+    let (head, rest) = match p.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (p, None),
+    };
+    if let Some((_, to)) = RENAMES.iter().find(|(f, _)| *f == head) {
+        if fields == Fields::Unwind {
+            return None;
+        }
+        return Some(Bson::String(match rest {
+            Some(r) => format!("${to}.{r}"),
+            None => format!("${to}"),
+        }));
+    }
+    if fields == Fields::Transaction {
+        return None;
+    }
+    match head {
+        "operationType" if rest.is_none() => Some(operation_type_expr()),
+        "documentKey" => Some(document_key_expr(rest)),
+        "ns" => namespace_expr(rest),
+        "to" => to_expr(rest),
+        _ => None,
+    }
+}
+
+/// mongod's `rewriteAggExpressionTree`, for the fields this server rewrites
+/// in an expression: `operationType`, `documentKey`, `ns` and `to`. An `$and` drops a child it cannot
+/// rewrite when the rewrite may be inexact; anything else needs all of its
+/// paths rewritten. Constants print as `$const`, as the optimizer leaves
+/// them. `None` is no rewrite.
+fn rewrite_agg(e: &Bson, inexact: bool, fields: Fields) -> Option<Bson> {
+    if let Some(p) = field_path(e) {
+        return event_path_expr(p, fields);
+    }
+    if let Some(c) = constant(e) {
+        return Some(Bson::Document(doc! { "$const": c }));
+    }
+    let d = e.as_document()?;
+    if d.len() != 1 {
+        return None;
+    }
+    let (op, args) = d.iter().next()?;
+    let args = match args {
+        Bson::Array(a) => a.clone(),
+        one => vec![one.clone()],
+    };
+    let out: Vec<Bson> = match op.as_str() {
+        "$and" => {
+            let kept: Vec<Bson> = args
+                .iter()
+                .filter_map(|a| rewrite_agg(a, inexact, fields))
+                .collect();
+            if (kept.len() != args.len() && !inexact) || kept.is_empty() {
+                return None;
+            }
+            kept
+        }
+        "$or" | "$not" | "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$in" => args
+            .iter()
+            .map(|a| rewrite_agg(a, false, fields))
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    Some(Bson::Document(doc! { op.clone(): out }))
+}
+
+/// The `$_internalExpr*` twins mongod's `RewriteExpr` derives from an
+/// expression: a comparison of a field path and a constant (not an array),
+/// or an `$and` or `$or` of them. A rewritten path that is no plain field (a
+/// `$switch`, a `$let`) derives none.
+fn expr_twins(e: &Document) -> Vec<M> {
+    let Some((op, args)) = e.iter().next().filter(|_| e.len() == 1) else {
+        return Vec::new();
+    };
+    if op == "$and" {
+        return match args {
+            Bson::Array(a) => a
+                .iter()
+                .filter_map(Bson::as_document)
+                .flat_map(expr_twins)
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+    if op == "$or" {
+        // mongod's `_rewriteOrExpression`: an `$or` of each child's twins,
+        // or none when a child derives none.
+        let Bson::Array(a) = args else {
+            return Vec::new();
+        };
+        let mut any = Vec::with_capacity(a.len());
+        for child in a {
+            let mut t = child.as_document().map(expr_twins).unwrap_or_default();
+            match t.len() {
+                0 => return Vec::new(),
+                1 => any.push(t.remove(0)),
+                _ => any.push(M::And(t)),
+            }
+        }
+        return vec![M::Or(any)];
+    }
+    let kind = |flipped: bool| match (op.as_str(), flipped) {
+        ("$eq", _) => Some(Leaf::ExprEq),
+        ("$gt", false) | ("$lt", true) => Some(Leaf::ExprGt),
+        ("$gte", false) | ("$lte", true) => Some(Leaf::ExprGte),
+        ("$lt", false) | ("$gt", true) => Some(Leaf::ExprLt),
+        ("$lte", false) | ("$gte", true) => Some(Leaf::ExprLte),
+        _ => None,
+    };
+    let Some([a, b]) = args.as_array().map(Vec::as_slice) else {
+        return Vec::new();
+    };
+    let value = |c: &Bson| match c {
+        Bson::Document(d) if d.len() == 1 => d.get("$const").cloned(),
+        _ => None,
+    };
+    let (path, c, flipped) = match (field_path(a), field_path(b)) {
+        (Some(p), None) => (p, value(b), false),
+        (None, Some(p)) => (p, value(a), true),
+        _ => return Vec::new(),
+    };
+    match (kind(flipped), c) {
+        (Some(k), Some(c)) if !matches!(c, Bson::Array(_)) => vec![M::Leaf(path.to_string(), k, c)],
+        _ => Vec::new(),
+    }
+}
+
 /// The rewrite of the `$match` after the stream into the oplog's terms, if
 /// it has one; mongod skips a `$match` its optimizer folded to a constant.
-fn rewritten(user: Option<&Document>) -> Option<M> {
+fn rewritten(user: Option<&Document>, fields: Fields) -> Option<M> {
     let u = U::parse(user?);
     if u.always_false() {
         return None;
     }
-    rewrite(&u, true)
+    match rewrite(&u, true, fields)? {
+        M::And(c) if c.is_empty() => None,
+        m => Some(m),
+    }
 }
 
 /// An oplog entry that writes a document: not a no-op, not a command.
@@ -1069,7 +1918,9 @@ fn filters(
     user: Option<&Document>,
 ) -> (Document, Document) {
     let n = Names::of(scope, spec.system);
-    let user = rewritten(user);
+    let txn_user = rewritten(user, Fields::Transaction);
+    let unwind_user = rewritten(user, Fields::Unwind);
+    let user = rewritten(user, Fields::Event);
     let user = user.as_ref();
     let mut any = Vec::new();
     if spec.expanded {
@@ -1079,19 +1930,24 @@ fn filters(
     }
     any.push(events(scope, &n, spec, user));
     any.extend(invalidations(scope));
-    any.push(transactions(&n));
+    // mongod's transaction filter: the renamed fields of the `$match`
+    // apply to the entries that hold a transaction's events too.
+    let txns = M::Or(vec![
+        transactions(&n),
+        M::And(vec![
+            leaf("o.commitTransaction", Leaf::Eq, 1_i32),
+            op_is("c"),
+        ]),
+        M::And(vec![op_is("n"), regex("o2.endOfTransaction", &n.ns)]),
+    ]);
+    match txn_user {
+        Some(m) => any.push(M::And(vec![txns, m])),
+        None => any.push(txns),
+    }
     any.push(sharding(&n, spec));
-    any.push(M::And(vec![
-        leaf("o.commitTransaction", Leaf::Eq, 1_i32),
-        op_is("c"),
-    ]));
-    any.push(M::And(vec![
-        op_is("n"),
-        regex("o2.endOfTransaction", &n.ns),
-    ]));
     let mut oplog = vec![M::Or(any), leaf("ts", Leaf::Gte, start)];
     oplog.extend(not_from_migration(&n, spec));
-    let mut unwind = vec![events(scope, &n, spec, user)];
+    let mut unwind = vec![events(scope, &n, spec, unwind_user.as_ref())];
     unwind.extend(not_from_migration(&n, spec));
     // The unwind's filter goes through mongod's Boolean simplifier
     // (`internalUnwindTransaction` optimises it as a query is; the oplog
@@ -1483,6 +2339,7 @@ pub(super) fn reply(
             projection: Some(&transform_by),
             collation: None,
             distinct: None,
+            distinct_backward: false,
             sbe: false,
             subplanner: false,
         },
@@ -1655,6 +2512,7 @@ mod tests {
                 projection: Some(&projection(&spec)),
                 collation: None,
                 distinct: None,
+                distinct_backward: false,
                 sbe: false,
                 subplanner: false,
             },
@@ -1853,6 +2711,31 @@ mod tests {
             // RM-698: `documentKey` and, inexactly, `fullDocument`.
             (doc! { "fullDocument.a": 1 }, "193DCAB5"),
             (doc! { "documentKey._id": 1 }, "97E310BC"),
+            // RM-698: a regex on the namespace, an `$expr` per field.
+            (doc! { "ns.coll": { "$regex": "^c" } }, "EE5C1E5A"),
+            (
+                doc! { "ns.db": { "$regex": "^r", "$options": "i" } },
+                "B38D21DB",
+            ),
+            (
+                doc! { "ns.coll": { "$not": bson::Regex { pattern: "^c".into(), options: String::new() } } },
+                "5CA25166",
+            ),
+            (doc! { "ns": { "$regex": "^c" } }, "33ABFEAA"),
+            (doc! { "to.coll": { "$regex": "^c" } }, "6F8558DD"),
+            // RM-698: an `$in` holding regexes, measured on mongod 8.2.11.
+            (
+                doc! { "ns.coll": { "$in": ["x", bson::Regex { pattern: "^c".into(), options: "iu".into() }] } },
+                "7426DAC8",
+            ),
+            (
+                doc! { "ns.db": { "$in": ["x", bson::Regex { pattern: "^r".into(), options: "u".into() }] } },
+                "5E53332A",
+            ),
+            (
+                doc! { "to.coll": { "$in": ["x", bson::Regex { pattern: "^c".into(), options: "u".into() }] } },
+                "5BF65C39",
+            ),
         ];
         for (user, want) in cases {
             let (q, _) = hashes_after(&coll, doc! {}, Some(user.clone()));

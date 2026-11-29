@@ -1,0 +1,483 @@
+"""Gap tests for the parts of a `$lookup` mongod 8.2.11 runs in SBE that
+this server does not yet explain as SBE (RM-683 slice 1 built the hash join
+over a plain query; what follows is what working it found and left),
+compared with mongod 8.2.11 (a one-member replica set, macOS arm64).
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import pytest
+from bson import Decimal128
+
+from tests.backlog.conftest import mongo_answer
+from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
+
+
+def _join(**over: Any) -> dict:
+    spec = {"from": "d", "localField": "a", "foreignField": "b", "as": "z"}
+    spec.update(over)
+    return {"$lookup": spec}
+
+
+def _top(
+    client: Any,
+    pipeline: list,
+    foreign: list,
+    index: Any = None,
+    local_index: Any = None,
+    options: dict | None = None,
+    index_options: dict | None = None,
+    local: list | None = None,
+    local_collection: dict | None = None,
+) -> Any:
+    """How the reply names the `$lookup` it explains: its explain version,
+    whether it lists classic `stages`, and the strategy of its `EQ_LOOKUP`."""
+    client.drop_database("rm683lk")
+    db = client.rm683lk
+    if local_collection:
+        db.create_collection("c", **local_collection)
+    db.c.insert_many(local or [{"_id": n, "a": n} for n in range(1, 4)])
+    db.d.insert_many(foreign)
+    if index:
+        db.d.create_index(index, **(index_options or {}))
+    if local_index:
+        db.c.create_index(local_index)
+
+    def run() -> dict:
+        reply = db.command(
+            "explain",
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}, **(options or {})},
+            verbosity="queryPlanner",
+        )
+        plan = reply.get("queryPlanner", {}).get("winningPlan", {}).get("queryPlan", {})
+        while plan.get("stage") not in (None, "EQ_LOOKUP"):
+            plan = plan.get("inputStage", {})
+        return {
+            "explainVersion": reply.get("explainVersion"),
+            "stages": "stages" in reply,
+            "strategy": plan.get("strategy"),
+            "slotBased": "slotBasedPlan" in reply.get("queryPlanner", {}).get("winningPlan", {}),
+        }
+
+    return mongo_answer(run)
+
+
+_FOREIGN = [{"_id": n, "b": n} for n in range(1, 3)]
+
+
+def _indexed(client: Any) -> dict:
+    return {
+        "index on the foreign field": _top(client, [_join()], _FOREIGN, [("b", 1)]),
+        "compound index led by it": _top(client, [_join()], _FOREIGN, [("b", 1), ("x", 1)]),
+        "foreign _id": _top(client, [_join(foreignField="_id")], _FOREIGN),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-683")
+def test_a_lookup_on_an_indexed_foreign_field_is_an_indexed_loop_join(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` whose foreign field leads an index
+    (and one on `_id`) as SBE with the `IndexedLoopJoin` strategy; this
+    server explains it as a classic `$cursor` and `$lookup`."""
+    assert _indexed(rust_mongo) == _indexed(mongod_rs)
+
+
+def _decimal(client: Any) -> dict:
+    local = [{"_id": 1, "a": Decimal128("4")}, {"_id": 2, "a": [Decimal128("1.5"), 2]}]
+    foreign = [{"_id": 1, "b": 4}, {"_id": 2, "b": Decimal128("1.5")}]
+    return {"a decimal local key": _top(client, [_join()], foreign, [("b", 1)], local=local)}
+
+
+@pytest.mark.backlog_fixed("RM-838")
+def test_an_indexed_loop_join_over_decimal_keys_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 seeks a decimal as it seeks any number (a decimal and
+    an int or double that are equal share a KeyString); this server's
+    KeyString encoder did not write a `Decimal128`, so it explained the
+    `$lookup` as a classic `$cursor` and `$lookup`. It now writes a decimal
+    a double holds exactly as that double."""
+    assert _decimal(rust_mongo) == _decimal(mongod_rs)
+
+
+def _inexact_decimal(client: Any) -> dict:
+    local = [{"_id": 1, "a": Decimal128("0.1")}, {"_id": 2, "a": 3}]
+    foreign = [{"_id": 1, "b": Decimal128("0.1")}, {"_id": 2, "b": 0.1}]
+    return {
+        "an inexact decimal local key": _top(client, [_join()], foreign, [("b", 1)], local=local)
+    }
+
+
+@pytest.mark.backlog_fixed("RM-838")
+def test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` whose keys hold a decimal no
+    double holds exactly (`0.1`) as an `IndexedLoopJoin`; this server's
+    KeyString encoder refused such a decimal (its continuation bytes were not
+    written), so it explained the `$lookup` as a classic stage. It now
+    writes mongod's continuation."""
+    assert _inexact_decimal(rust_mongo) == _inexact_decimal(mongod_rs)
+
+
+def _collated(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    return {
+        "a command collation over a collated index": _top(
+            client, [_join()], _FOREIGN, [("b", 1)], options=en, index_options=en
+        ),
+        "a command collation over a plain index": _top(
+            client, [_join()], _FOREIGN, [("b", 1)], options=en
+        ),
+        "a collated local collection": _top(
+            client, [_join()], _FOREIGN, [("b", 1)], local_collection=en
+        ),
+        "a collated foreign index under a plain query": _top(
+            client, [_join()], _FOREIGN, [("b", 1)], index_options=en
+        ),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-839")
+def test_a_lookup_under_a_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` under the command's collation, or
+    over a local collection with a default one, as SBE, joining by an index
+    whose collation is the query's (`IndexedLoopJoin`, its seeks made with
+    `collKs`) and by hash otherwise; this server explained each as a
+    classic `$cursor` and `$lookup`, and now builds the collated plan."""
+    assert _collated(rust_mongo) == _collated(mongod_rs)
+
+
+def _dynamic(client: Any) -> dict:
+    en = {"collation": {"locale": "en"}}
+    return {
+        "without allowDiskUse": _top(
+            client,
+            [_join()],
+            _FOREIGN,
+            [("b", 1)],
+            options={"allowDiskUse": False},
+            index_options=en,
+        ),
+        "past 10,000 documents": _top(
+            client,
+            [_join()],
+            [{"_id": n, "b": n} for n in range(10_001)],
+            [("b", 1)],
+            index_options=en,
+        ),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-840")
+def test_a_collated_index_without_a_hash_join_is_a_dynamic_indexed_loop_join(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 joins by `DynamicIndexedLoopJoin` when the only index
+    that leads with the foreign field has a collation the query lacks and no
+    hash join is possible (`allowDiskUse: false`, or a foreign collection
+    past 10,000 documents), explained as SBE; this server explained it as a
+    classic `$cursor` and `$lookup`, and now builds the dynamic join."""
+    assert _dynamic(rust_mongo) == _dynamic(mongod_rs)
+
+
+def _dynamic_collated(client: Any) -> dict:
+    no_disk = {"allowDiskUse": False}
+    en = {"collation": {"locale": "en", "strength": 2}}
+    return {
+        "a command collation over a plain index": _top(
+            client, [_join()], _FOREIGN, [("b", 1)], options={**no_disk, **en}
+        ),
+        "a command collation over an index collated otherwise": _top(
+            client,
+            [_join()],
+            _FOREIGN,
+            [("b", 1)],
+            options={**no_disk, **en},
+            index_options={"collation": {"locale": "fr"}},
+        ),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-840")
+def test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 joins by `DynamicIndexedLoopJoin` under the command's
+    collation when the only index has another collation (or none) and no
+    hash join is possible; this server built the dynamic join only for a
+    query with no collation, and explained this one as a classic stage."""
+    assert _dynamic_collated(rust_mongo) == _dynamic_collated(mongod_rs)
+
+
+def _nested(client: Any) -> dict:
+    big = [{"_id": n, "b": n % 7} for n in range(10_001)]
+    return {
+        "past 10,000 documents": _top(client, [_join()], big),
+        "without allowDiskUse": _top(client, [_join()], _FOREIGN, options={"allowDiskUse": False}),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-683")
+def test_a_lookup_on_a_large_foreign_collection_is_a_nested_loop_join(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 joins a foreign collection of more than 10,000
+    documents (or 100 MiB), or any collection no index serves when the
+    command has `allowDiskUse: false` (a hash join needs it), by
+    `NestedLoopJoin`, explained as SBE; this server explains it as a classic
+    `$cursor` and `$lookup`."""
+    assert _nested(rust_mongo) == _nested(mongod_rs)
+
+
+def _shapes(client: Any) -> dict:
+    pipelines = {
+        "project after": [_join(), {"$project": {"z": 1}}],
+        "match after on another field": [_join(), {"$match": {"a": 1}}],
+        "group after": [_join(), {"$group": {"_id": "$a"}}],
+        "count after": [_join(), {"$count": "n"}],
+        "project before": [{"$project": {"a": 1}}, _join()],
+        "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
+        "as a dotted path": [_join(**{"as": "z.y"})],
+    }
+    shapes = {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
+    shapes["match before on an indexed field"] = _top(
+        client, [{"$match": {"a": {"$gt": 1}}}, _join()], _FOREIGN, local_index=[("a", 1)]
+    )
+    return shapes
+
+
+@pytest.mark.backlog("RM-827")
+def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$project` or
+    `$group` before it, a `$project`, `$group` or `$count` after it (a
+    `$project` after it puts a projection of the fields it reads under it),
+    over a query an index serves, and with a dotted `as`; this server
+    explains each as a classic `$cursor` and `$lookup`."""
+    assert _shapes(rust_mongo) == _shapes(mongod_rs)
+
+
+def _paged(client: Any) -> dict:
+    pipelines = {
+        "limit after": [_join(), {"$limit": 1}],
+        "skip after": [_join(), {"$skip": 1}],
+        "skip and limit after": [_join(), {"$skip": 1}, {"$limit": 1}],
+        "limit after two": [_join(), _join(), {"$limit": 1}],
+        "limit after an $addFields after": [_join(), {"$addFields": {"q": 1}}, {"$limit": 1}],
+    }
+    shapes = {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
+    shapes["classic, then a limit"] = _classic(
+        client, [{"$lookup": {"from": "d", "let": {}, "pipeline": [], "as": "z"}}, {"$limit": 1}]
+    )
+    shapes["a limit, then an absorbed unwind"] = _classic(
+        client, [_join(), {"$limit": 2}, {"$unwind": "$z"}]
+    )
+    shapes["behind an $unwind, a limit stays"] = _classic(
+        client, [{"$unwind": "$a"}, _join(), {"$limit": 1}]
+    )
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_skip_or_limit_after_a_lookup_moves_into_the_query(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 moves a `$skip` or `$limit` behind a `$lookup` (and
+    the stages after it that hand on one document each) into the query, so
+    the `$lookup` runs in SBE over a limited scan; this server listed the
+    `$lookup` and the `$limit` as classic stages until RM-827. Found
+    2026-11-26 working RM-683."""
+    assert _paged(rust_mongo) == _paged(mongod_rs)
+
+
+def _sbe_text(client: Any, pipeline: list) -> Any:
+    """The SBE plan's text of an `aggregate` over `c`, its collection UUIDs
+    blanked; `None` when the reply is classic."""
+    client.drop_database("rm683lk")
+    db = client.rm683lk
+    db.c.insert_many([{"_id": n, "a": n} for n in range(1, 4)])
+    db.d.insert_many(_FOREIGN)
+
+    def run() -> Any:
+        reply = db.command(
+            "explain",
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            verbosity="queryPlanner",
+        )
+        winning = reply.get("queryPlanner", {}).get("winningPlan", {})
+        sbe = winning.get("slotBasedPlan")
+        if sbe is None:
+            return None
+        return {
+            "queryPlan": winning.get("queryPlan"),
+            "slots": sbe["slots"],
+            "stages": re.sub(r'@"[0-9a-f-]+"', "@uuid", sbe["stages"]),
+        }
+
+    return mongo_answer(run)
+
+
+def _sorted(client: Any) -> dict:
+    shapes = {
+        name: _sbe_text(client, p)
+        for name, p in {
+            "sort after": [_join(), {"$sort": {"a": 1}}],
+            "sort before": [{"$sort": {"a": 1}}, _join()],
+            "sort after, then a limit": [_join(), {"$sort": {"a": -1}}, {"$limit": 2}],
+            "match, then sort after": [{"$match": {"a": {"$gt": 1}}}, _join(), {"$sort": {"a": 1}}],
+            "sort after two": [_join(), _join(), {"$sort": {"a": 1}}],
+        }.items()
+    }
+    pipeline = {"$lookup": {"from": "d", "let": {}, "pipeline": [], "as": "z"}}
+    shapes["sort after a pipeline $lookup"] = _classic(client, [pipeline, {"$sort": {"a": 1}}])
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_sort_after_a_lookup_moves_into_the_query(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 moves a `$sort` right behind a `$lookup` ahead of it
+    when no sort key is the `$lookup`'s `as` (or a path above or below it),
+    and runs the `$lookup` in SBE over a sorted scan, as it does a `$sort`
+    written in front of it; this server listed the `$lookup` and the
+    `$sort` as classic stages until RM-827. Found 2026-11-26 working
+    RM-683."""
+    assert _sorted(rust_mongo) == _sorted(mongod_rs)
+
+
+def _classic(client: Any, pipeline: list) -> Any:
+    """The stages a classic explain lists after the cursor, and the cursor's
+    parsed query."""
+    client.drop_database("rm683lk")
+    db = client.rm683lk
+    db.c.insert_many([{"_id": n, "a": n} for n in range(1, 4)])
+    db.d.insert_many(_FOREIGN)
+
+    def run() -> dict:
+        reply = db.command(
+            "explain",
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            verbosity="queryPlanner",
+        )
+        stages = reply.get("stages", [])
+        cursor = stages[0].get("$cursor", {}).get("queryPlanner", {}) if stages else {}
+        return {
+            "parsedQuery": cursor.get("parsedQuery"),
+            "stages": [
+                {k: v for k, v in s.items() if k not in ("$cursor", "nReturned")}
+                for s in stages[1:]
+            ],
+        }
+
+    return mongo_answer(run)
+
+
+def _swapped(client: Any) -> dict:
+    # A `$lookup` with a pipeline stays classic.
+    classic = {"$lookup": {"from": "d", "let": {}, "pipeline": [], "as": "z"}}
+    return {
+        "match on another field": _classic(client, [classic, {"$match": {"a": 1}}]),
+        "match on the joined field": _classic(client, [classic, {"$match": {"z.b": 1}}]),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-828")
+def test_a_match_moves_ahead_of_a_classic_lookup_that_does_not_read_it(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 moves a `$match` that does not read the `as` field
+    ahead of the `$lookup`, into the query (`parsedQuery` {a: {$eq: 1}});
+    this server listed it after the `$lookup` with an empty query until
+    RM-828. Found 2026-11-26 working RM-683."""
+    assert _swapped(rust_mongo) == _swapped(mongod_rs)
+
+
+def _unwound(client: Any) -> dict:
+    classic = {"$lookup": {"from": "d", "let": {}, "pipeline": [], "as": "z"}}
+    return {
+        "on join fields": _classic(client, [_join(), {"$unwind": "$z"}]),
+        "with a pipeline": _classic(client, [classic, {"$unwind": "$z"}]),
+        "preserving": _classic(
+            client, [_join(), {"$unwind": {"path": "$z", "preserveNullAndEmptyArrays": True}}]
+        ),
+        "with an array index": _classic(
+            client, [_join(), {"$unwind": {"path": "$z", "includeArrayIndex": "i"}}]
+        ),
+    }
+
+
+@pytest.mark.backlog_fixed("RM-829")
+def test_an_unwind_after_a_lookup_is_listed_inside_it(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 absorbs a `$unwind` of the `as` field into the
+    `$lookup` stage it lists (`unwinding: {preserveNullAndEmptyArrays:
+    false}`); this server listed the two stages until RM-829 folded them.
+    Found 2026-11-26 working RM-683."""
+    assert _unwound(rust_mongo) == _unwound(mongod_rs)
+
+
+def _collated_nested(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    return {
+        "without allowDiskUse": _top(
+            client, [_join()], _FOREIGN, options={"allowDiskUse": False, **en}
+        ),
+    }
+
+
+@pytest.mark.backlog("RM-859")
+def test_a_nested_loop_join_under_a_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 joins by `NestedLoopJoin` under the command's
+    collation when no index serves and a hash join is not allowed, explained
+    as SBE; this server explains it as a classic `$cursor` and `$lookup`."""
+    assert _collated_nested(rust_mongo) == _collated_nested(mongod_rs)
+
+
+def _dynamic_hashed(client: Any) -> dict:
+    return {
+        "a collated hashed index without allowDiskUse": _top(
+            client,
+            [_join()],
+            _FOREIGN,
+            [("b", "hashed")],
+            options={"allowDiskUse": False},
+            index_options={"collation": {"locale": "en"}},
+        ),
+    }
+
+
+@pytest.mark.backlog("RM-840")
+def test_a_dynamic_indexed_loop_join_over_a_hashed_index_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's answer for a `$lookup` whose only index on the foreign
+    field is a collated hashed one, with no hash join possible; this server
+    declines the dynamic join over a hashed index and explains it as a
+    classic stage."""
+    assert _dynamic_hashed(rust_mongo) == _dynamic_hashed(mongod_rs)

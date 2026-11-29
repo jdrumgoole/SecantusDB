@@ -297,6 +297,121 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
     ]
 }
 
+/// FCV's `current featureCompatibilityVersion value` (5853300), which mongod
+/// 8.2.11 writes on `initandlisten` between `Initializing all collections in
+/// durable catalog` and `Clearing temp directory`, under `REPL`, with the
+/// version its `admin.system.version` held as it started: `"unset"` on a
+/// new store, whose version is written only after the line, and `"8.2"` on
+/// a restart (measured 2026-11-29, `--replSet`).
+pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "REPL",
+        5853300,
+        "initandlisten",
+        "current featureCompatibilityVersion value",
+    )
+    .attr(doc! {"featureCompatibilityVersion": version, "context": "startup"})
+}
+
+/// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
+/// `initandlisten` just before `Dropping spill idents`, with no attributes,
+/// as it empties `<dbpath>/_tmp` (measured 2026-11-29, standalone and
+/// `--replSet`, a new store and a restart).
+pub fn clearing_temp_directory_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "STORAGE",
+        5071100,
+        "initandlisten",
+        "Clearing temp directory",
+    )
+}
+
+/// `Dropping spill idents` (10682200), which mongod 8.2.11 writes on
+/// `initandlisten` right after `Initializing all collections in durable
+/// catalog` (measured 2026-11-18 and 2026-11-28), with how many tables an
+/// earlier run left in the spill engine (`numIdents`).
+pub fn spill_idents_line(dropped: i64) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "STORAGE",
+        10682200,
+        "initandlisten",
+        "Dropping spill idents",
+    )
+    .attr(doc! {"numIdents": dropped})
+}
+
+/// `Flow Control is enabled on this deployment` (20536), which mongod
+/// 8.2.11 writes on `initandlisten` after `Dropping spill idents` (measured
+/// 2026-11-28, a new store and a restart). Flow control cannot be turned off
+/// on this server (it has no `enableFlowControl`), so the line is always
+/// mongod's default one.
+pub fn flow_control_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "CONTROL",
+        20536,
+        "initandlisten",
+        "Flow Control is enabled on this deployment",
+    )
+}
+
+/// `Starting the TopologyVersionObserver` (40440, on `initandlisten`) and
+/// `Started TopologyVersionObserver` (40445, on the observer's own
+/// `TopologyVersionObserver` thread), which mongod 8.2.11 writes after
+/// FTDC's line on a restart (measured 2026-11-28). Neither carries
+/// attributes.
+pub fn topology_version_observer_lines() -> [crate::logbuf::LogEntry; 2] {
+    [
+        crate::logbuf::LogEntry::new(
+            "I",
+            "REPL",
+            40440,
+            "initandlisten",
+            "Starting the TopologyVersionObserver",
+        ),
+        crate::logbuf::LogEntry::new(
+            "I",
+            "REPL",
+            40445,
+            "TopologyVersionObserver",
+            "Started TopologyVersionObserver",
+        ),
+    ]
+}
+
+/// `Defering computation of targeted mirroring host list since config is
+/// uninitialized` (10735900, COMMAND, no attributes), which mongod 8.2.11
+/// writes on `initandlisten` right after `Starting the
+/// TopologyVersionObserver` (measured 2026-11-28 on a restart). This server
+/// keeps no replica-set config, so the mirroring host list is never computed.
+pub fn mirroring_host_list_deferred_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "COMMAND",
+        10735900,
+        "initandlisten",
+        "Defering computation of targeted mirroring host list since config is uninitialized",
+    )
+}
+
+/// `Initializing full-time diagnostic data capture` (20625), which mongod
+/// 8.2.11 writes on `initandlisten` between the flow-control line and the
+/// TopologyVersionObserver's (measured 2026-11-29), naming the
+/// `diagnostic.data` directory under the dbpath as it was given.
+pub fn ftdc_initializing_line(dbpath: &str) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "FTDC",
+        20625,
+        "initandlisten",
+        "Initializing full-time diagnostic data capture",
+    )
+    .attr(doc! {"dataDirectory": crate::ftdc_file::directory_of(dbpath)})
+}
+
 /// The most sessions mongod's session cache keeps:
 /// `wiredTigerSessionCacheMaxPercentage` (50) percent of the `session_max`
 /// WiredTiger was opened with (8.2.11 logs 16500 for its 33000), WiredTiger's
@@ -1261,6 +1376,7 @@ mod tests {
             config: "create,cache_size=100M".into(),
             messages: vec!["not json".into()],
             open: std::time::Duration::from_millis(7),
+            dropped_idents: 0,
         };
         let lines = spill_opening_lines(&opening);
         assert_eq!(
@@ -1288,6 +1404,56 @@ mod tests {
         assert_eq!(lines[0].attr.as_ref().unwrap(), &doc! {"numRecords": 6i64});
         assert!(lines[1].attr.is_none());
         assert_eq!(lines[2].attr.as_ref().unwrap(), &doc! {"numEntries": 6i64});
+    }
+
+    /// RM-305: mongod 8.2.11's `Dropping spill idents` and its count.
+    #[test]
+    fn spill_idents_is_mongods_line() {
+        let line = spill_idents_line(3);
+        assert_eq!(line.id, 10682200);
+        assert_eq!(line.attr.as_ref().unwrap(), &doc! {"numIdents": 3i64});
+    }
+
+    /// RM-305: mongod 8.2.11's two observer lines, on their two threads.
+    #[test]
+    fn topology_version_observer_is_mongods_two_lines() {
+        let [start, started] = topology_version_observer_lines();
+        assert_eq!((start.id, start.ctx.as_str()), (40440, "initandlisten"));
+        assert_eq!(
+            (started.id, started.ctx.as_str()),
+            (40445, "TopologyVersionObserver")
+        );
+        assert!(start.attr.is_none() && started.attr.is_none());
+    }
+
+    /// RM-305: mongod 8.2.11's deferred mirroring host-list line.
+    #[test]
+    fn mirroring_host_list_deferred_is_mongods_line() {
+        let line = mirroring_host_list_deferred_line();
+        assert_eq!(
+            (line.id, line.component, line.ctx.as_str()),
+            (10735900, "COMMAND", "initandlisten")
+        );
+        assert!(line.attr.is_none());
+    }
+
+    /// RM-305: mongod 8.2.11's flow-control line carries no attributes.
+    #[test]
+    fn flow_control_is_mongods_line() {
+        let line = flow_control_line();
+        assert_eq!((line.id, line.component), (20536, "CONTROL"));
+        assert!(line.attr.is_none());
+    }
+
+    /// RM-305: mongod 8.2.11's FTDC line names `<dbpath>/diagnostic.data`.
+    #[test]
+    fn ftdc_initializing_is_mongods_line() {
+        let line = ftdc_initializing_line("db");
+        assert_eq!((line.id, line.component), (20625, "FTDC"));
+        assert_eq!(
+            line.attr.as_ref().unwrap(),
+            &doc! {"dataDirectory": crate::ftdc_file::directory_of("db")}
+        );
     }
 
     #[test]

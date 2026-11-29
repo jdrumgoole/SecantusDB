@@ -21,7 +21,6 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
-import pytest
 from pymongo import MongoClient
 
 MONGOD = shutil.which("mongod")
@@ -87,6 +86,62 @@ def _stop_mongod(proc: subprocess.Popen, dbpath: str) -> None:
         "died measured nothing. This is a crash of the oracle, not a test "
         f"failure.\nlog kept at: {kept or '(none captured)'}\n"
         f"--- last of mongod's output ---\n{tail or '(empty)'}"
+    )
+
+
+class _MongodNeverReady(RuntimeError):
+    """The reference mongod never answered its ping.
+
+    A FAILURE, never a skip (RM-837): a mongod that crashes or hangs while it
+    starts is a broken reference server, and a skipped comparison reads as one
+    that was not asked for. The message carries the tail of mongod's own log,
+    which is the only thing that says why, and the process's exit status when it
+    exited.
+    """
+
+    def __init__(self, proc: subprocess.Popen, port: int, dbpath: str) -> None:
+        returncode = proc.poll()
+        state = (
+            f"exited on its own (returncode={returncode})"
+            if returncode is not None
+            else "was still running but never answered"
+        )
+        tail = ""
+        log = _mongod_log(dbpath)
+        if log.exists():
+            with contextlib.suppress(OSError):
+                tail = log.read_text(encoding="utf-8", errors="replace")[-2000:]
+        super().__init__(
+            f"the reference mongod on port {port} did not become ready in 30 s: it {state}. "
+            "This is a failure of the reference server, not a test to skip.\n"
+            f"--- last of mongod's output ---\n{tail or '(empty)'}"
+        )
+
+
+_WATCHDOG = Path(__file__).with_name("_mongod_watchdog.py")
+#: Held so a never-waited watchdog does not warn when its handle is collected.
+_WATCHDOGS: list[subprocess.Popen] = []
+
+
+def _start_watchdog(proc: subprocess.Popen, dbpath: str) -> None:
+    """Stop `proc` and remove `dbpath` if this process dies first (RM-804).
+
+    A teardown runs only when this process unwinds; a SIGKILL or a session
+    that ends left the mongod reparented to PID 1 with its port and store.
+    The watchdog has its own session, so a signal to this process group does
+    not take it down with us. POSIX only: Windows has no reparenting to
+    watch, and its children die with the job.
+    """
+    if sys.platform == "win32":
+        return
+    _WATCHDOGS.append(
+        subprocess.Popen(
+            [sys.executable, "-I", str(_WATCHDOG), str(os.getpid()), str(proc.pid), dbpath],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     )
 
 
@@ -156,30 +211,17 @@ def _start_mongod_once(
     )
     if log is not subprocess.DEVNULL:
         log.close()  # the child holds its own descriptor
+    _start_watchdog(proc, tmp)
     uri = f"mongodb://127.0.0.1:{port}/"
     # Everything from here to the `return` runs under `_reap_on_failure`: the
     # caller only gets a `finally` to clean up with once it HOLDS the handle, so
-    # any exit before the return -- the skip below, the race guard's raise, a
+    # any exit before the return -- the failure below, the race guard's raise, a
     # KeyboardInterrupt -- would otherwise leave a live mongod and its dbpath
-    # behind. `pytest.skip` raises `Skipped`, which is a `BaseException` and not
-    # an `Exception`, so the guard has to catch the wider one.
+    # behind. The guard catches `BaseException` so that an interrupt, which is
+    # not an `Exception`, reaps too.
     with _reap_on_failure(proc, tmp):
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                # `directConnection` matters for the replica-set fixture: an
-                # UNINITIATED member fails server selection through normal
-                # discovery, so the readiness probe timed out and the whole
-                # step-down comparison skipped with "mongod did not become
-                # ready" rather than running.
-                MongoClient(uri, serverSelectionTimeoutMS=500, directConnection=True).admin.command(
-                    "ping"
-                )
-                break
-            except Exception:  # noqa: BLE001 - polling for readiness
-                time.sleep(0.25)
-        else:
-            pytest.skip("mongod did not become ready")
+        if not _wait_owned(proc, port, 30):
+            raise _MongodNeverReady(proc, port, tmp)
         _assert_owns_port(proc, port)
     return proc, uri, tmp
 
@@ -197,6 +239,68 @@ def _reap_on_failure(proc: subprocess.Popen, dbpath: str) -> Iterator[None]:
         raise
 
 
+def _answering_pid(port: int) -> int | None:
+    """The pid of the mongod that answers on `port`, or `None` when nothing
+    does. `serverStatus` reports it whichever role the member has.
+
+    `directConnection` matters for the replica-set fixture: an UNINITIATED
+    member fails server selection through normal discovery, so the readiness
+    probe timed out and the whole step-down comparison skipped with "mongod
+    did not become ready" rather than running."""
+    client = MongoClient(
+        f"mongodb://127.0.0.1:{port}/", serverSelectionTimeoutMS=500, directConnection=True
+    )
+    try:
+        status = client.admin.command(
+            {"serverStatus": 1, "repl": 0, "metrics": 0, "locks": 0, "wiredTiger": 0}
+        )
+        return int(status["pid"])
+    except Exception:  # noqa: BLE001 - nothing answering yet
+        return None
+    finally:
+        client.close()
+
+
+def _wait_owned(proc: subprocess.Popen, port: int, timeout: float) -> bool:
+    """Wait until the mongod answering on `port` is `proc` itself.
+
+    Returns `True` once it is, and `False` when `proc` exited with nothing
+    answering (it refused to start: its own log says why) or `timeout`
+    passed with nothing answering. Raises `_LostPortRace` when a DIFFERENT
+    mongod answers: `_free_port()` closes its probe socket before `proc`
+    binds, and mongod opens WiredTiger BEFORE it binds, so another worker's
+    mongod can take the port while `proc` is still starting. `proc` has not
+    exited yet at that point, so "it is still alive" proves nothing; the pid
+    the server reports is the identity (2026-11-27: 108 setup errors, one
+    xdist worker's `replSetInitiate` reaching a standalone mongod).
+    """
+    deadline = time.monotonic() + timeout
+    foreign: int | None = None
+    while time.monotonic() < deadline:
+        pid = _answering_pid(port)
+        if pid == proc.pid:
+            return True
+        if pid is not None:
+            foreign = pid
+        if proc.poll() is not None:
+            # Dead. A server still answering on the port took it from us;
+            # nothing answering means mongod itself refused to start.
+            foreign = _answering_pid(port)
+            if foreign is not None and foreign != proc.pid:
+                raise _LostPortRace(
+                    f"mongod on port {port} exited during startup and pid {foreign} "
+                    "holds the port: a ping would have reached a DIFFERENT server, "
+                    "so this gate would have compared against a mongod it does not own"
+                )
+            return False
+        time.sleep(0.25)
+    if foreign is not None:
+        raise _LostPortRace(
+            f"pid {foreign} answers on port {port} and mongod pid {proc.pid} never did"
+        )
+    return False
+
+
 def _assert_owns_port(proc: subprocess.Popen, port: int) -> None:
     # A ping that succeeds is NOT proof it reached the mongod spawned above.
     # `_free_port()` closes its probe socket before this child binds, so
@@ -204,16 +308,18 @@ def _assert_owns_port(proc: subprocess.Popen, port: int) -> None:
     # "address already in use" while the ping lands on THEIRS. This gate
     # would go on measuring a server it does not own -- and, being a
     # differential gate, would report agreement it never actually tested.
-    # A child that lost the race is long gone by the time a ping succeeds,
-    # so its exit is the reliable tell. Fail loudly rather than measure the
-    # wrong server. (The same race broke `pg-oracle` on 2026-09-09; the
-    # `secantusd-pg` harness fixed it properly by binding :0 and reading the
-    # port back, which mongod gives us no way to do.)
-    if proc.poll() is not None:
+    # "Ours has not exited" is not an answer either (it is still opening
+    # WiredTiger when the other one answers), so the identity is checked
+    # outright: the pid the answering server reports must be `proc`'s.
+    # (The same race broke `pg-oracle` on 2026-09-09; the `secantusd-pg`
+    # harness fixed it properly by binding :0 and reading the port back,
+    # which mongod gives us no way to do.)
+    pid = _answering_pid(port)
+    if proc.poll() is not None or pid != proc.pid:
         raise _LostPortRace(
-            f"mongod on port {port} exited during startup; the ping that "
-            "succeeded reached a DIFFERENT server, so this gate would have "
-            "compared against a mongod it does not own"
+            f"mongod pid {proc.pid} on port {port} is not the server answering there "
+            f"(pid {pid}); a ping that succeeded reached a DIFFERENT server, so this "
+            "gate would have compared against a mongod it does not own"
         )
 
 

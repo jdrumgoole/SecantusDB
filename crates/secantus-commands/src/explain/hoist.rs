@@ -102,8 +102,13 @@ fn new_root_path(stage: &Bson) -> Option<&str> {
         (_, Some(Bson::String(root))) => root.as_str(),
         _ => return None,
     };
-    root.strip_prefix('$')
-        .filter(|p| !p.is_empty() && !p.starts_with('$'))
+    // `$$ROOT.x` and `$$CURRENT.x` read the same field as `$x` (measured
+    // 8.2.11, RM-662: a `$match` behind `$$ROOT.x` moves renamed onto `x`).
+    let path = ["$$ROOT.", "$$CURRENT."]
+        .iter()
+        .find_map(|v| root.strip_prefix(v))
+        .or_else(|| root.strip_prefix('$'))?;
+    Some(path).filter(|p| !p.is_empty() && !p.starts_with('$'))
 }
 
 /// A stage that turns each document into one other (mongod's
@@ -498,6 +503,12 @@ fn reshapes(stage: &Bson) -> Option<Reshape> {
     if let Some(unwind) = d.get("$unwind") {
         return unwind_paths(unwind).map(writes);
     }
+    // A `$lookup` writes only its `as` field (mongod 8.2
+    // `DocumentSourceLookUp::getModifiedPaths`): a `$match` that does not
+    // read it moves ahead (measured 8.2.11, RM-828).
+    if let Ok(spec) = d.get_document("$lookup") {
+        return spec.get_str("as").ok().map(|a| writes(vec![a.to_string()]));
+    }
     if let Ok(spec) = d
         .get_document("$addFields")
         .or_else(|_| d.get_document("$set"))
@@ -762,6 +773,49 @@ fn takes_limit(stage: &Bson) -> bool {
 /// (`canSwapWithSkippingOrLimitingStage`): one that hands on one document
 /// for each it reads (measured 8.2.11: a `$project`, `$addFields`, `$set`,
 /// `$replaceRoot`, a `$lookup`; not an `$unwind`, `$group` or `$match`).
+/// Each `$sort` right behind a `$lookup` moved ahead of it when no key of
+/// the sort is the `$lookup`'s `as`, below it or above it (measured 8.2.11,
+/// RM-827: `[$lookup, {$sort: {a: 1}}]` sorts the query under the join,
+/// through two `$lookup`s too, a `let` / `pipeline` one included; a sort on
+/// `z`, `z.b` or `{a: 1, z: 1}` with `as: "z"` stays behind it, as does one
+/// behind an `$addFields` or an absorbed `$unwind`). A key of `$meta` was
+/// not measured, so such a sort stays.
+fn sorts_ahead_of_lookups(out: &mut [Bson]) {
+    let as_of = |s: &Bson| -> Option<String> {
+        let d = s.as_document().filter(|d| d.len() == 1)?;
+        Some(
+            d.get_document("$lookup")
+                .ok()?
+                .get_str("as")
+                .ok()?
+                .to_string(),
+        )
+    };
+    let free_of = |sort: &Document, path: &str| {
+        sort.iter().all(|(k, v)| {
+            !matches!(v, Bson::Document(_))
+                && k != path
+                && !k.starts_with(&format!("{path}."))
+                && !path.starts_with(&format!("{k}."))
+        })
+    };
+    let mut at = 1;
+    while at < out.len() {
+        let moves = out[at]
+            .as_document()
+            .filter(|d| d.len() == 1)
+            .and_then(|d| d.get_document("$sort").ok())
+            .zip(as_of(&out[at - 1]))
+            .is_some_and(|(sort, path)| free_of(sort, &path));
+        if moves {
+            out.swap(at - 1, at);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
+}
+
 fn limit_passes(stage: &Bson) -> bool {
     transforms_one_by_one(stage)
         || stage
@@ -897,6 +951,7 @@ pub(crate) fn runnable(stages: Vec<Bson>) -> Vec<Bson> {
 /// 1}}]` sorts twice. The ties of the later `$sort` then come in the order
 /// the documents had before the earlier one, not in its order.
 pub(crate) fn drop_overridden_sorts(pipeline: &[Bson]) -> Vec<Bson> {
+    let pipeline = &windows_absorb_sorts(pipeline);
     pipeline
         .iter()
         .enumerate()
@@ -909,6 +964,107 @@ pub(crate) fn drop_overridden_sorts(pipeline: &[Bson]) -> Vec<Bson> {
         })
         .map(|(_, stage)| stage.clone())
         .collect()
+}
+
+/// `pipeline` with each `$sort` right behind a window taken into the
+/// `$sort` the window runs behind, when either key is a prefix of the
+/// other: that `$sort` takes the longer key, and the one behind goes
+/// (measured 8.2.11, RM-639: `[{$set}, {$setWindowFields: {sortBy: {n:
+/// 1}}}, {$sort: {n: 1, _id: 1}}]` lists `$sort` `{n: 1, _id: 1}` ahead of
+/// a `$_internalSetWindowFields` whose `sortBy` is still `{n: 1}`, and
+/// nothing behind it). mongod does it on the stages a window parses into
+/// ([`super::shape::desugared_window`]), `[$sort, $_internalSetWindowFields,
+/// $sort]`, so not with any stage between, nor where the window's `$sort`
+/// has gone ahead of an `$unwind` first (an `$unwind` behind only
+/// `$match`es, whose paths that `$sort` does not read). A second
+/// window's `$sort` is taken in alike, leaving that window none to take
+/// in the `$sort` behind it (`[$set, W{n}, W{n}, $sort{n}]` lists no
+/// `$sort` between the windows, and keeps the last).
+fn windows_absorb_sorts(pipeline: &[Bson]) -> Vec<Bson> {
+    let mut out = pipeline.to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        // A `$sort` that took one in is tried again where it stands, as
+        // mongod's optimizer does (`[$set, W{n}, $sort{n}, W{n},
+        // $sort{n}]` lists one `$sort` ahead of both windows, one behind).
+        if let Some((merged, taken)) = absorbed(&out[..i], &out[i..]) {
+            out[i] = merged;
+            // The `$sort` taken in, and the `$skip`s of 0 mongod erased
+            // ahead of it (measured 8.2.11).
+            out.drain(i + 2..=i + taken);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The window `$sort` at the head of `at` with the longer of its key and
+/// that of the `$sort` two stages on, when it takes that one in
+/// ([`windows_absorb_sorts`]); `before` is the stages ahead of it.
+fn absorbed(before: &[Bson], at: &[Bson]) -> Option<(Bson, usize)> {
+    let [first, window, rest @ ..] = at else {
+        return None;
+    };
+    let zero_skip = |s: &Bson| {
+        s.as_document()
+            .filter(|d| d.len() == 1)
+            .and_then(|d| d.get("$skip"))
+            .is_some_and(|v| match v {
+                Bson::Int32(0) | Bson::Int64(0) => true,
+                Bson::Double(d) => *d == 0.0,
+                _ => false,
+            })
+    };
+    let skipped = rest.iter().take_while(|s| zero_skip(s)).count();
+    let next = rest.get(skipped)?;
+    let single = |s: &Bson, name: &str| -> Option<Document> {
+        let d = s.as_document().filter(|d| d.len() == 1)?;
+        d.get_document(name).ok().cloned()
+    };
+    let own = single(first, super::shape::WINDOW_SORT)?;
+    single(window, "$_internalSetWindowFields")?;
+    let after = single(next, "$sort").or_else(|| single(next, super::shape::WINDOW_SORT))?;
+    if !super::order::plain_sort(&own) || !super::order::plain_sort(&after) {
+        return None;
+    }
+    let dir = |v: &Bson| match v {
+        Bson::Int32(n) => i64::from(n.signum()),
+        Bson::Int64(n) => n.signum(),
+        Bson::Double(d) => *d as i64,
+        _ => 0,
+    };
+    let pairs = |d: &Document| {
+        d.iter()
+            .map(|(k, v)| (k.clone(), dir(v)))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (pairs(&own), pairs(&after));
+    let n = a.len().min(b.len());
+    if a[..n] != b[..n] {
+        return None;
+    }
+    // The window's `$sort` goes ahead of an `$unwind` it reads nothing of
+    // before it could take this one in.
+    let unwind = before
+        .iter()
+        .rev()
+        .find(|s| as_match(s).is_none())
+        .and_then(|s| s.as_document()?.get("$unwind"));
+    if let Some(unwind) = unwind {
+        let paths = unwind_paths(unwind)?;
+        if own
+            .keys()
+            .all(|k| !paths.iter().any(|p| paths_overlap(k, p)))
+        {
+            return None;
+        }
+    }
+    let longer = if b.len() > a.len() { after } else { own };
+    Some((
+        Bson::Document(doc! { super::shape::WINDOW_SORT: longer }),
+        skipped + 2,
+    ))
 }
 
 /// [`drop_overridden_sorts`] on `pipeline` and on every `$facet`, `$lookup`
@@ -969,6 +1125,19 @@ fn overridden(after: &[Bson]) -> bool {
                     return false;
                 };
                 let first = super::shape::desugared_window(spec).into_iter().next();
+                return first
+                    .as_ref()
+                    .and_then(|s| s.get_document(super::shape::WINDOW_SORT).ok())
+                    .is_some_and(|keys| reads_none(keys, &unwound));
+            }
+            // A `$fill` with a `method` is the `$setWindowFields` mongod
+            // parses it into, so it overrides as one; one of values only is
+            // an `$addFields` and sorts nothing (measured 8.2.11, RM-767).
+            "$fill" => {
+                let Some(window) = spec.as_document().and_then(fill_window) else {
+                    return false;
+                };
+                let first = super::shape::desugared_window(&window).into_iter().next();
                 return first
                     .as_ref()
                     .and_then(|s| s.get_document(super::shape::WINDOW_SORT).ok())
@@ -1187,6 +1356,49 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             || as_sort(s).is_some()
             || transforms_one_by_one(s)
     };
+    // A `$skip` or `$limit` moves into the query through the stages ahead
+    // of it when each of them hands on one document for each it reads: a
+    // `$lookup` or a stage that transforms one by one, after `$match`es
+    // (measured 8.2.11, RM-827: `[$lookup, {$limit: 1}]` and `[$lookup,
+    // $addFields, {$limit: 1}]` limit the query, and `[$lookup, {$limit:
+    // 2}, $unwind]` absorbs the `$unwind` into the `$lookup`; behind a
+    // `$group` or an `$unwind` the `$limit` stays where it is).
+    // A `$match` is part of that front only ahead of every `$skip` and
+    // `$limit`: one behind them stays classic.
+    sorts_ahead_of_lookups(&mut out);
+    let front = |ahead: &[Bson]| {
+        ahead.iter().enumerate().all(|(i, s)| {
+            limit_passes(s)
+                || paging(s)
+                || (as_match(s).is_some() || as_sort(s).is_some()) && !ahead[..i].iter().any(paging)
+        })
+    };
+    // Only a front that holds a `$lookup` moves: behind `$documents`'
+    // `$replaceRoot` alone a `$limit` stays where it is (measured 8.2.11,
+    // RM-414: `[$documents, {$limit: 2}]` lists the `$limit` last).
+    let is_lookup = |s: &Bson| {
+        s.as_document()
+            .is_some_and(|d| d.len() == 1 && d.contains_key("$lookup"))
+    };
+    let mut at = 1;
+    while at < out.len() {
+        if paging(&out[at])
+            && limit_passes(&out[at - 1])
+            && front(&out[..at - 1])
+            && out[..at].iter().any(is_lookup)
+        {
+            out.swap(at - 1, at);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
+    let written_constant = |k: &str| {
+        pipeline
+            .iter()
+            .filter_map(as_match)
+            .any(|m| m.contains_key(k))
+    };
     'again: loop {
         for at in 1..out.len() {
             if !out[..at].iter().all(leading) {
@@ -1225,6 +1437,14 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
                 out[at - 1] = Bson::Document(doc! { PUSHED_MATCH: moved });
                 continue 'again;
             }
+            // A `$match` of nothing goes (`{}`, or a `$sampleRate` of 1
+            // parsed into nothing): measured 8.2.11 behind a `$group` and
+            // a `$set`, RM-662;
+            // one behind a `$replaceRoot` moves ahead of it (RM-414).
+            if m.is_empty() {
+                out.remove(at);
+                continue 'again;
+            }
             // A rewritten `$match` stays one as it moves on.
             let key = if pushed { PUSHED_MATCH } else { "$match" };
             // A `$match` behind a `$sort` goes ahead of it (measured 8.2.11:
@@ -1256,7 +1476,16 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
                     kept: names,
                     renamed,
                 } => through_projection(k, v, names, renamed),
-                Reshape::Groups { renamed, .. } => through_projection(k, v, &[], renamed),
+                // A written `$alwaysTrue` / `$alwaysFalse` stays behind a
+                // `$group`; the `$alwaysFalse` a `$sampleRate` of 0 parses
+                // into moves (measured 8.2.11, RM-662).
+                Reshape::Groups { renamed, .. } => {
+                    if matches!(k, "$alwaysTrue" | "$alwaysFalse") && written_constant(k) {
+                        None
+                    } else {
+                        through_projection(k, v, &[], renamed)
+                    }
+                }
             };
             let mut moved = Vec::new();
             let mut kept = Vec::new();
@@ -1328,6 +1557,35 @@ pub(crate) fn unwind_paths(unwind: &Bson) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// The `$setWindowFields` mongod parses a `$fill` with a `method` into: its
+/// `sortBy`, and its partition (`partitionByFields` as the object of those
+/// paths). `None` for a `$fill` of values only, which sorts nothing.
+fn fill_window(spec: &Document) -> Option<Document> {
+    let output = spec.get_document("output").ok()?;
+    let has_method = output
+        .values()
+        .any(|o| o.as_document().is_some_and(|o| o.contains_key("method")));
+    if !has_method {
+        return None;
+    }
+    let mut window = Document::new();
+    if let Some(by) = spec.get("partitionBy") {
+        window.insert("partitionBy", by.clone());
+    } else if let Ok(fields) = spec.get_array("partitionByFields") {
+        let mut by = Document::new();
+        for f in fields {
+            let f = f.as_str()?;
+            by.insert(f, format!("${f}"));
+        }
+        window.insert("partitionBy", by);
+    }
+    if let Ok(sort_by) = spec.get_document("sortBy") {
+        window.insert("sortBy", sort_by.clone());
+    }
+    window.insert("output", Document::new());
+    Some(window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1338,6 +1596,52 @@ mod tests {
 
     fn stages(docs: Vec<bson::Document>) -> Vec<Bson> {
         docs.into_iter().map(Bson::Document).collect()
+    }
+
+    /// A `$sort` behind a `$lookup` moves ahead of it unless a key is the
+    /// `as` or a path above or below it (measured 8.2.11, RM-827).
+    #[test]
+    fn a_sort_moves_ahead_of_a_lookup_not_on_its_as() {
+        let join =
+            doc! { "$lookup": { "from": "d", "localField": "a", "foreignField": "b", "as": "z" } };
+        for (key, moves) in [("a", true), ("zz", true), ("z", false), ("z.b", false)] {
+            let sort = doc! { "$sort": { key: 1 } };
+            let out = hoist_matches(&stages(vec![join.clone(), sort.clone()]));
+            let expect = if moves {
+                stages(vec![sort, join.clone()])
+            } else {
+                stages(vec![join.clone(), sort])
+            };
+            assert_eq!(out, expect, "{key}");
+        }
+        let nested = doc! { "$lookup": { "from": "d", "localField": "a", "foreignField": "b", "as": "a.z" } };
+        let sort = doc! { "$sort": { "a": 1 } };
+        assert_eq!(
+            hoist_matches(&stages(vec![nested.clone(), sort.clone()])),
+            stages(vec![nested, sort])
+        );
+        let added = doc! { "$addFields": { "q": 1 } };
+        let sort = doc! { "$sort": { "a": 1 } };
+        assert_eq!(
+            hoist_matches(&stages(vec![join.clone(), added.clone(), sort.clone()])),
+            stages(vec![join, added, sort])
+        );
+    }
+
+    /// A `$fill` with a `method` overrides a `$sort` in front, as the
+    /// window it parses into does; one of values only does not (RM-767).
+    #[test]
+    fn a_fill_with_a_method_overrides_a_sort() {
+        let k = doc! { "$sort": { "k": 1 } };
+        let locf =
+            doc! { "$fill": { "sortBy": { "n": 1 }, "output": { "a": { "method": "locf" } } } };
+        let value = doc! { "$fill": { "sortBy": { "n": 1 }, "output": { "a": { "value": 1 } } } };
+        assert_eq!(
+            drop_overridden_sorts(&stages(vec![k.clone(), locf.clone()])),
+            stages(vec![locf])
+        );
+        let kept = stages(vec![k, value]);
+        assert_eq!(drop_overridden_sorts(&kept), kept);
     }
 
     /// A `$sort` goes when a later one overrides it, over the stages mongod
@@ -1394,6 +1698,110 @@ mod tests {
             vec![],
             doc! { "$_internalSetWindowFields": { "sortBy": { "n": 1 }, "output": {} } },
         );
+    }
+
+    /// A `$sort` right behind a window goes into the `$sort` the window
+    /// runs behind when either key is a prefix of the other (measured
+    /// 8.2.11, RM-639).
+    #[test]
+    fn a_window_takes_in_the_sort_behind_it() {
+        use crate::explain::shape::WINDOW_SORT;
+        let set = doc! { "$set": { "w": 1 } };
+        let ws = |by: bson::Document| doc! { WINDOW_SORT: by };
+        let iw = doc! { "$_internalSetWindowFields": { "sortBy": { "n": 1 }, "output": {} } };
+        let sort = |by: bson::Document| doc! { "$sort": by };
+        let run = |p: Vec<bson::Document>| drop_overridden_sorts(&stages(p));
+        let n = || doc! { "n": 1 };
+        let nid = || doc! { "n": 1, "_id": 1 };
+        assert_eq!(
+            run(vec![set.clone(), ws(n()), iw.clone(), sort(n())]),
+            stages(vec![set.clone(), ws(n()), iw.clone()])
+        );
+        assert_eq!(
+            run(vec![set.clone(), ws(n()), iw.clone(), sort(nid())]),
+            stages(vec![set.clone(), ws(nid()), iw.clone()])
+        );
+        assert_eq!(
+            run(vec![set.clone(), ws(nid()), iw.clone(), sort(n())]),
+            stages(vec![set.clone(), ws(nid()), iw.clone()])
+        );
+        assert_eq!(
+            run(vec![
+                set.clone(),
+                ws(n()),
+                iw.clone(),
+                ws(n()),
+                iw.clone(),
+                sort(n())
+            ]),
+            stages(vec![
+                set.clone(),
+                ws(n()),
+                iw.clone(),
+                iw.clone(),
+                sort(n())
+            ])
+        );
+        assert_eq!(
+            run(vec![
+                set.clone(),
+                ws(n()),
+                iw.clone(),
+                sort(n()),
+                ws(n()),
+                iw.clone(),
+                sort(n())
+            ]),
+            stages(vec![
+                set.clone(),
+                ws(n()),
+                iw.clone(),
+                iw.clone(),
+                sort(n())
+            ])
+        );
+        assert_eq!(
+            run(vec![
+                set.clone(),
+                ws(n()),
+                iw.clone(),
+                doc! { "$skip": 0 },
+                sort(n())
+            ]),
+            stages(vec![set.clone(), ws(n()), iw.clone()])
+        );
+        let kept = |p: Vec<bson::Document>| assert_eq!(run(p.clone()), stages(p));
+        kept(vec![
+            set.clone(),
+            ws(doc! { "n": -1 }),
+            iw.clone(),
+            sort(n()),
+        ]);
+        kept(vec![
+            set.clone(),
+            ws(n()),
+            iw.clone(),
+            sort(doc! { "_id": 1 }),
+        ]);
+        kept(vec![
+            set.clone(),
+            ws(doc! { "a": 1, "n": 1 }),
+            iw.clone(),
+            sort(n()),
+        ]);
+        kept(vec![
+            doc! { "$unwind": "$t" },
+            ws(n()),
+            iw.clone(),
+            sort(n()),
+        ]);
+        kept(vec![
+            set,
+            ws(n()),
+            iw.clone(),
+            doc! { "$match": { "n": 2 } },
+            sort(n()),
+        ]);
     }
 
     /// Sub-pipelines are optimized alike (RM-524).
@@ -1525,6 +1933,38 @@ mod tests {
             runnable(moved),
             vec![doc! { "$match": filter }.into(), over_x]
         );
+    }
+
+    /// `$$ROOT.x` is the field `x`: a `$match` behind it moves as behind
+    /// `"$x"` (measured 8.2.11, RM-662).
+    #[test]
+    fn a_match_moves_ahead_of_a_root_variable_new_root() {
+        let m = Bson::from(doc! { "$match": { "a": 1 } });
+        for root in ["$$ROOT.x", "$$CURRENT.x"] {
+            let stage = Bson::from(doc! { "$replaceRoot": { "newRoot": root } });
+            let moved = hoist_matches(&[stage.clone(), m.clone()]);
+            assert_eq!(moved.len(), 2, "{root}");
+            assert!(super::is_pushed(&moved[0]), "{root}");
+            assert_eq!(moved[1], stage);
+        }
+    }
+
+    /// Behind a `$group`, a `$match` of nothing goes and `$alwaysTrue`
+    /// stays (measured 8.2.11, RM-662).
+    #[test]
+    fn a_match_behind_a_group_as_the_optimizer_leaves_it() {
+        let group = Bson::from(doc! { "$group": { "_id": "$a" } });
+        for empty in [doc! {}, doc! { "$sampleRate": 1 }] {
+            let m = Bson::from(doc! { "$match": empty });
+            assert_eq!(hoist_matches(&[group.clone(), m]), vec![group.clone()]);
+        }
+        let set = Bson::from(doc! { "$set": { "c": 1 } });
+        assert_eq!(
+            hoist_matches(&[group.clone(), set.clone(), doc! { "$match": {} }.into()]),
+            vec![group.clone(), set]
+        );
+        let t = Bson::from(doc! { "$match": { "$alwaysTrue": 1 } });
+        assert_eq!(hoist_matches(&[group.clone(), t.clone()]), vec![group, t]);
     }
 
     /// mongod 8.2.11 drops a `$replaceRoot` / `$replaceWith` of the document

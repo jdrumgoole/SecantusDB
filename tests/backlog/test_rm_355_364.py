@@ -507,7 +507,45 @@ _MATCHING_WRITES = {
     # A global IS alone, then the collection in X twice in one write round
     # (measured 2026-11-16).
     "collMod": lambda d: d.command("collMod", "c", writeConcern={"w": 1}),
+    "collMod of one not there": lambda d: _collmod_missing(d),
+    # A batch of several documents that fails is inserted again a document
+    # at a time, in rounds that end at each failure; an unordered batch
+    # opens a new round for the documents after one, and a retryable
+    # write's documents each write the session's row (measured 2026-11-27).
+    "insert of three, one a duplicate": lambda d: _insert_with_a_duplicate(_plain(d)),
+    "ordered insert of three, one a duplicate": lambda d: _insert_with_a_duplicate(
+        _plain(d), ordered=True
+    ),
+    "insert of four, two duplicates": lambda d: _insert_with_a_duplicate(
+        _plain(d), docs=[{"_id": 200}, {"_id": 1}, {"_id": 201}, {"_id": 2}]
+    ),
+    "retryable insert, a duplicate last": lambda d: _insert_with_a_duplicate(
+        d, ordered=True, docs=[{"_id": 200}, {"_id": 201}, {"_id": 1}]
+    ),
+    # More documents than a tenth of `internalInsertMaxBatchSize` (500)
+    # take one read round for the collection's index count, which tunes the
+    # batch size, outside a transaction (`getTunedMaxBatchSize`, measured
+    # 2026-11-28).
+    "insert of fifty": lambda d: _plain(d).c.insert_many([{"_id": 300 + n} for n in range(50)]),
+    "insert of fifty-one": lambda d: _plain(d).c.insert_many([{"_id": 300 + n} for n in range(51)]),
+    "retryable insert of two hundred": lambda d: d.c.insert_many(
+        [{"_id": 300 + n} for n in range(200)]
+    ),
+    "unordered insert of sixty-four, one a duplicate": lambda d: _insert_with_a_duplicate(
+        _plain(d), docs=[{"_id": 1 if n == 30 else 300 + n} for n in range(64)]
+    ),
+    "insert of fifty-one in a transaction": lambda d: _insert_many_in_transaction(d, 51),
 }
+
+
+def _collmod_missing(d: Any) -> None:
+    with pytest.raises(pymongo.errors.OperationFailure):
+        d.command("collMod", "k9", writeConcern={"w": 1})
+
+
+def _insert_many_in_transaction(d: Any, n: int) -> None:
+    with d.client.start_session() as s, s.start_transaction():
+        d.c.insert_many([{"_id": 300 + i} for i in range(n)], session=s)
 
 
 @pytest.mark.backlog_fixed("RM-357")
@@ -529,25 +567,24 @@ def test_a_write_reports_mongods_locks_and_flow_control(
     transition lock (`setLastOpToSystemLastOpTime`, measured 2026-11-12);
     this server did not. A `collMod` takes the global IS alone, then the
     collection in X twice under one write round (measured 2026-11-16); this
-    server took the plain chain once."""
+    server took the plain chain once; a `collMod` of a collection not
+    there takes the same rounds, then reads the latest optime (measured
+    2026-11-28). An insert of several documents one of
+    which fails takes a round for each run of the documents inserted again
+    one at a time (measured 2026-11-27); this server took one round. An
+    insert of more than 50 documents takes one read round more, for the
+    index count that tunes its batch size (measured 2026-11-28); this
+    server took none."""
     answers = _write_locks(rust_mongo, mongod_rs, _MATCHING_WRITES[name])
     assert answers["mongod"]
     assert answers["rust"] == answers["mongod"]
 
 
-#: Writes whose locks are not mongod's yet (RM-357's remainder).
-_DIVERGING_WRITES = {
-    # mongod inserts a batch again a document at a time once one fails,
-    # each under a transition, global, database and collection lock of its
-    # own (`insertBatchAndHandleErrors`); this server takes no such rounds.
-    "insert of three, one a duplicate": lambda d: _insert_with_a_duplicate(d),
-}
-
-
-def _insert_with_a_duplicate(d: Any) -> None:
+def _insert_with_a_duplicate(d: Any, ordered: bool = False, docs: list | None = None) -> None:
     # The duplicate's failure is the point: the lines are what is compared.
+    docs = docs or [{"_id": 200}, {"_id": 1}, {"_id": 201}]
     with contextlib.suppress(pymongo.errors.BulkWriteError):
-        _plain(d).c.insert_many([{"_id": 200}, {"_id": 1}, {"_id": 201}], ordered=False)
+        d.c.insert_many(docs, ordered=ordered)
 
 
 _LOOKUP = {"from": "c", "localField": "_id", "foreignField": "_id", "as": "j"}
@@ -615,17 +652,118 @@ _UNLOCKED_READS = {
 @pytest.mark.backlog_fixed("RM-357")
 @pytest.mark.parametrize("name", list(_UNLOCKED_READS))
 def test_a_collectionless_aggregate_reads_under_no_lock(
-    rust_mongo: Any, mongod_rs: Any, name: str
+    rust_mongo: Any, mongod_rs_no_yield: Any, name: str
 ) -> None:
     """mongod 8.2.11's line for a collectionless `aggregate` whose
     `$lookup` or `$unionWith` reads a collection takes the global IS once
     and then twice for each read of it, which its sub-pipeline cache makes
     once unless the `$lookup`'s first stage is correlated (`Global: {r: 7}`
     for an equality `$lookup` of three documents; measured 2026-11-18).
-    This server took the global IS once."""
+    This server took the global IS once. Time-based yields are off: each
+    yield releases and takes the lock again, which load decides (RM-768)."""
     answers = _write_locks(
-        rust_mongo, mongod_rs, lambda d: list(_plain(d).aggregate(_UNLOCKED_READS[name]))
+        rust_mongo,
+        mongod_rs_no_yield,
+        lambda d: list(_plain(d).aggregate(_UNLOCKED_READS[name])),
     )
+    assert answers["mongod"]
+    assert answers["rust"] == answers["mongod"]
+
+
+def _entry_locks(rust_mongo: Any, mongod: Any, op: Any) -> dict:
+    """Each server's `(op, command, locks)` for each profile entry `op` wrote."""
+    try:
+        got = _both(rust_mongo, mongod, op)
+    finally:
+        while _PLAIN:
+            _PLAIN.pop().close()
+    return {
+        server: [
+            (e.get("op"), next(iter(e.get("command", {})), ""), e.get("locks")) for e in entries
+        ]
+        for server, (_, entries) in got.items()
+    }
+
+
+@pytest.mark.backlog_fixed("RM-357")
+@pytest.mark.parametrize("name", list(_UNLOCKED_READS))
+def test_a_collectionless_aggregates_entry_counts_mongods_locks(
+    rust_mongo: Any, mongod_rs_no_yield: Any, name: str
+) -> None:
+    """A collectionless `aggregate` whose `$lookup` or `$unionWith` reads a
+    collection: its profile entry counts mongod 8.2.11's global IS, one more
+    than its line (measured 2026-11-28)."""
+    answers = _entry_locks(
+        rust_mongo,
+        mongod_rs_no_yield,
+        lambda d: list(_plain(d).aggregate(_UNLOCKED_READS[name])),
+    )
+    assert answers["mongod"]
+    assert answers["rust"] == answers["mongod"]
+
+
+def _in_transaction(*statements: Any) -> Any:
+    def run(d: Any) -> None:
+        with d.client.start_session() as s, s.start_transaction():
+            for statement in statements:
+                statement(d, s)
+
+    return run
+
+
+def _txn_insert(d: Any, s: Any) -> None:
+    d.c.insert_one({"_id": 500}, session=s)
+
+
+def _txn_update(d: Any, s: Any) -> None:
+    d.c.update_one({"_id": 1}, {"$set": {"q": 1}}, session=s)
+
+
+def _txn_find(d: Any, s: Any) -> None:
+    list(d.c.find({"_id": 1}, session=s))
+
+
+def _txn_delete(d: Any, s: Any) -> None:
+    d.c.delete_one({"_id": 2}, session=s)
+
+
+def _txn_find_other(d: Any, s: Any) -> None:
+    list(d.k.find({}, session=s))
+
+
+def _txn_insert_other(d: Any, s: Any) -> None:
+    d.k.insert_one({"_id": 1}, session=s)
+
+
+#: Transactions whose statements' profile entries are compared.
+_TRANSACTIONS = {
+    "insert, update, find, delete": _in_transaction(
+        _txn_insert, _txn_update, _txn_find, _txn_delete
+    ),
+    "update then find": _in_transaction(_txn_update, _txn_find),
+    "find then update": _in_transaction(_txn_find, _txn_update),
+    "two finds": _in_transaction(_txn_find, _txn_find),
+    "find, then a find of another collection": _in_transaction(_txn_find, _txn_find_other),
+    "insert, then an insert into another collection": _in_transaction(
+        _txn_insert, _txn_insert_other
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-357")
+@pytest.mark.parametrize("name", list(_TRANSACTIONS))
+def test_a_transaction_statements_entry_counts_what_it_took(
+    rust_mongo: Any, mongod_rs_no_yield: Any, name: str
+) -> None:
+    """mongod 8.2.11 takes a transaction's locks in IX, reads too, and
+    profiles each statement by the locks its transaction took for it: the
+    first command's entry the barrier, transition, global, database and
+    collection locks, an update or delete statement only the database and
+    collection locks, and a later statement only a collection it had not
+    held, with no global IS for its storage statistics and no lock for the
+    profile write (measured 2026-11-28). This server took IS for a read and
+    printed the transaction's running totals."""
+    answers = _entry_locks(rust_mongo, mongod_rs_no_yield, _TRANSACTIONS[name])
     assert answers["mongod"]
     assert answers["rust"] == answers["mongod"]
 
@@ -765,17 +903,6 @@ def test_a_find_and_modify_that_removes_takes_one_round(
 def _in_transaction(d: Any) -> None:
     with d.client.start_session() as s, s.start_transaction():
         d.c.insert_one({"_id": 200}, session=s)
-
-
-@pytest.mark.backlog("RM-357")
-@pytest.mark.parametrize("name", list(_DIVERGING_WRITES))
-def test_more_writes_report_mongods_locks(rust_mongo: Any, mongod_rs: Any, name: str) -> None:
-    """mongod 8.2.11's `locks` and `flowControl` on the lines of the writes
-    above (measured 2026-11-07), which this server's lock rounds do not
-    take yet."""
-    answers = _write_locks(rust_mongo, mongod_rs, _DIVERGING_WRITES[name])
-    assert answers["mongod"]
-    assert answers["rust"] == answers["mongod"]
 
 
 @pytest.mark.backlog_fixed("RM-357")
@@ -1703,14 +1830,31 @@ def test_a_count_stage_time_series_read_counts_what_it_examined(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_group_after_a_measurement_match_counts_what_it_examined(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """mongod 8.2.11 runs a `$group` after a `$match` on a measurement field
     in the slot-based engine, and its line counts the buckets it examined.
-    This server reads the collection whole there, and counts nothing."""
+    This server read the collection whole there, and counted nothing, until
+    it read the buckets through its cursor (RM-363)."""
     pipeline = [{"$match": {"v": {"$gte": 10}}}, {"$group": {"_id": "$m", "n": {"$sum": 1}}}]
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _series)
+    answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
+    assert "docsExamined" in answers["mongod"]
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_group_after_a_meta_match_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 reads a `$match` on the meta field through its index
+    over the buckets before a `$group`, and its line counts what that read
+    examined (three keys, three buckets). This server read the collection
+    whole there, and counted nothing, until the `$group` ran over the
+    bounded scan of that index (RM-363)."""
+    pipeline = [{"$match": {"m": {"$gte": 2}}}, {"$group": {"_id": "$m", "n": {"$sum": 1}}}]
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _series)
     answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
     assert "docsExamined" in answers["mongod"]
@@ -2154,7 +2298,7 @@ def _await_data_admissions(client: Any, is_mongod: bool) -> Any:
 
 @pytest.mark.backlog_fixed("RM-355")
 def test_an_await_data_get_more_takes_mongods_execution_tickets(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs_no_yield: Any
 ) -> None:
     """mongod 8.2.11's `awaitData` getMore yields twice for its wait, so its
     line counts 4 execution admissions for a 500 ms wait; this server's
@@ -2162,7 +2306,7 @@ def test_an_await_data_get_more_takes_mongods_execution_tickets(
     tail's oplog position read 0, so the wait never blocked."""
     got = {
         "rust": _await_data_admissions(rust_mongo, False),
-        "mongod": _await_data_admissions(mongod_rs, True),
+        "mongod": _await_data_admissions(mongod_rs_no_yield, True),
     }
     assert got["rust"] == got["mongod"]
 
@@ -2201,14 +2345,14 @@ def _filtered_await_data_admissions(client: Any, is_mongod: bool) -> Any:
 
 @pytest.mark.backlog_fixed("RM-355")
 def test_an_await_data_get_more_woken_twice_takes_mongods_tickets(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs_no_yield: Any
 ) -> None:
     """mongod 8.2.11 yields twice for each wait, so a filtered tail a
     rejected write wakes (two waits) counts 6 admissions; this server's
     counted 24,000-odd until 2026-11-17, its wait rescanning in a loop."""
     got = {
         "rust": _filtered_await_data_admissions(rust_mongo, False),
-        "mongod": _filtered_await_data_admissions(mongod_rs, True),
+        "mongod": _filtered_await_data_admissions(mongod_rs_no_yield, True),
     }
     assert got["rust"] == got["mongod"]
 
@@ -2279,4 +2423,199 @@ def test_a_contested_group_run_again_counts_what_its_cached_plan_examined(
 
     answers = _contested_lines(rust_mongo, mongod_rs, twice)
     assert answers["mongod"][0][0][1].get("keysExamined") == 133
+    assert answers["rust"] == answers["mongod"]
+
+
+def _points(db: Any) -> None:
+    """Ten points on a line, under a `2d` index."""
+    db.g.create_index([("p", "2d")])
+    db.g.insert_many([{"_id": i, "p": [i, i]} for i in range(10)])
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_geo_within_read_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 reads a `$geoWithin` box through its `2d` index, and its
+    line counts the keys and documents that read examined. This server read
+    it another way and counted none; it now counts what `explain`'s run of
+    the same plan examines."""
+    query = {"p": {"$geoWithin": {"$box": [[0, 0], [3.5, 3.5]]}}}
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.find(query)), _points)
+    answers = {s: _counts(_line(lines, "find")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_near_read_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 reads a `$near` point through its `2d` index, and its
+    line counts the keys and documents that read examined, the density
+    estimator's last scan among them (38 keys, where explain says 37). This
+    server left that scan out (37); it now counts it on the line only."""
+    query = {"p": {"$near": [0, 0]}}
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.find(query).limit(3)), _points)
+    answers = {s: _counts(_line(lines, "find")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+def _two_indexes(db: Any) -> None:
+    """Forty documents under two single-field indexes a filter on both can use."""
+    db.g.create_index("a")
+    db.g.create_index("b")
+    db.g.insert_many([{"_id": i, "a": i % 4, "b": i % 5} for i in range(40)])
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_contested_distinct_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses a `distinct`'s plan by trial between two
+    indexes (and their intersection), and its line counts what the winner
+    examined (8 keys, 8 documents). This server declined a contested plan
+    for a `distinct`, and counted none; it now runs the trial through the
+    plan cache, as a `find` does, and counts the winner's read."""
+    got = _both(rust_mongo, mongod_rs, lambda d: d.g.distinct("a", {"a": 1, "b": 2}), _two_indexes)
+    answers = {s: _counts(_line(lines, "distinct")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+def _scattered(db: Any) -> None:
+    """Thirty points on a slanted line, under a `2d` index."""
+    db.g.create_index([("p", "2d")])
+    db.g.insert_many([{"_id": i, "p": [i * 1.7 - 8, i * 0.9 - 4]} for i in range(30)])
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("centre", [[0.5, 2.3], [40, -40]])
+def test_a_near_read_counts_the_estimators_last_scan(
+    rust_mongo: Any, mongod_rs: Any, centre: list
+) -> None:
+    """A `$near` centre holding no point takes the density estimate several
+    levels; mongod 8.2.11's line counts only the last level's scan (13 and
+    31 keys, one more than explain), not every level's (this server's first
+    attempt counted 32 and 54)."""
+    query = {"p": {"$near": centre}}
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.find(query).limit(4)), _scattered)
+    answers = {s: _counts(_line(lines, "find")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_contested_count_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses a `count`'s plan by trial between two indexes,
+    and its line counts what the winner examined (8 keys, 8 documents).
+    This server declined a contested plan for a `count`, and counted none;
+    it now tries the candidates through the plan cache, as a `distinct`
+    does, and counts the winner's read."""
+    got = _both(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.command("count", "g", query={"a": 1, "b": 2}),
+        _two_indexes,
+    )
+    answers = {s: _counts(_line(lines, "count")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_contested_limited_group_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses by trial between two indexes for an `aggregate`
+    that groups what a `$match` and a `$limit` read, and its line counts what
+    the winner examined. This server declined a contested plan there, and
+    counted none; it now tries it through the plan cache, bounded by the
+    limit."""
+    got = _both(
+        rust_mongo,
+        mongod_rs,
+        lambda d: list(
+            d.g.aggregate(
+                [
+                    {"$match": {"a": 1, "b": 2}},
+                    {"$limit": 3},
+                    {"$group": {"_id": "$a", "n": {"$sum": 1}}},
+                ]
+            )
+        ),
+        _two_indexes,
+    )
+    answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+def _many_matches(db: Any) -> None:
+    """Four hundred documents under two single-field indexes, twenty of them
+    matching `{a: 1, b: 2}`: a limit of three ends the trial early."""
+    db.g.create_index("a")
+    db.g.create_index("b")
+    db.g.insert_many([{"_id": i, "a": i % 4, "b": i % 5} for i in range(400)])
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "front",
+    [[{"$limit": 3}], [{"$skip": 2}, {"$limit": 3}], [{"$skip": 4}]],
+    ids=["limit", "skip-limit", "skip"],
+)
+def test_a_contested_bounded_group_counts_its_trial(
+    rust_mongo: Any, mongod_rs: Any, front: list[dict[str, Any]]
+) -> None:
+    """Where the limit stops mongod 8.2.11's trial before the winner runs out,
+    an `aggregate` that groups what a `$match` and a `$skip` / `$limit` read
+    counts what the winner examined to that bound, as mongod's line does."""
+    pipeline = [{"$match": {"a": 1, "b": 2}}, *front, {"$group": {"_id": "$a", "n": {"$sum": 1}}}]
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.aggregate(pipeline)), _many_matches)
+    answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+_CONTESTED_WRITES = {
+    "update_many": (lambda d: d.g.update_many({"a": 1, "b": 2}, {"$set": {"q": 1}}), "update"),
+    "delete_many": (lambda d: d.g.delete_many({"a": 1, "b": 2}), "remove"),
+    "update_many-range": (
+        lambda d: d.g.update_many({"a": 1, "b": {"$gt": 2}}, {"$set": {"q": 1}}),
+        "update",
+    ),
+}
+
+
+def _write_counts(rust_mongo: Any, mongod_rs: Any, op: Any, kind: str) -> dict:
+    got = _both(rust_mongo, mongod_rs, op, _many_matches)
+    return {
+        s: _counts(next(a for _, a in lines if a.get("type") == kind))
+        for s, (lines, _) in got.items()
+    }
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("write", list(_CONTESTED_WRITES))
+def test_a_contested_update_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, write: str
+) -> None:
+    """mongod 8.2.11 chooses a write of many's plan by trial between two
+    indexes, and its WRITE line counts what the winner examined (80 keys
+    over 400 documents, measured 2026-11-29). This server's line counted
+    none where an index intersection was among the candidates; its trial
+    now runs the filters itself, the intersection included."""
+    op, kind = _CONTESTED_WRITES[write]
+    answers = _write_counts(rust_mongo, mongod_rs, op, kind)
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_write_of_one_counts_its_trial(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's WRITE line for a contested `update_one` counts the
+    trial's 100 keys and documents: its winner ran on to the end of the
+    trial before the write took its first document (measured 2026-11-29).
+    This server's counts the 3 its winner read to the first match."""
+    answers = _write_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.g.update_one({"a": 1, "b": {"$gt": 2}}, {"$set": {"q": 1}}),
+        "update",
+    )
+    assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]

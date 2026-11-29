@@ -15,12 +15,16 @@
 //!
 //! Built here: `$eq`, `$lt`, `$lte`, `$gt` and `$gte` of a number (not NaN),
 //! a string or a boolean, on a path of named fields, and `$and`s of those;
-//! given the command's filter (`Filter::parse_find`), also an `$in` of such values but
-//! null: `isMember` against an `InList` the plan's environment binds, its
+//! given the command's filter (`Filter::parse_find`), also an `$in` of such values (and
+//! null, on a one-field path, with the value folded as `$eq: null` folds it): `isMember` against an `InList` the plan's environment binds, its
 //! values in the command's own order (the `parsedQuery` sorts them). An
 //! `$eq: null` on a one-field path (`typeMatch` folding undefined and
 //! Nothing to null) and the `$not: {$eq: c}` a `$ne` canonicalises to
-//! (`!(traverseF(...))`) are built too (RM-071).
+//! (`!(traverseF(...))`) are built too (RM-071), and `$exists` on a one-field
+//! path (`exists(s)` of its slot; `$exists: false` is `!(exists(s))`).
+//! A top-level `$or` of those leaves is right-nested `||`s,
+//! numbered as an `$and` is, and an `$and` / `$or` nested in either is
+//! its own parenthesised `&&`s / `||`s (measured 8.2.11, 2026-11-29).
 //! Anything else returns `None` and the pipeline is explained classically.
 
 use super::expr::{BinOp, Expr, Slot};
@@ -35,11 +39,16 @@ const UNDEFINED_MASK: u32 = 1024;
 #[derive(Clone, Debug)]
 enum Test {
     Compare(BinOp, Bson),
-    /// `$in`: the values as the command gave them.
+    /// `$in`: the values as the command gave them. One holding null tests
+    /// the value folded as `$eq: null` folds it (Nothing and undefined
+    /// read as null), on a one-field path only.
     In(Vec<Bson>),
     /// `$eq: null`: null, undefined or missing (`generateComparison`'s
     /// null case, `typeMatch` of undefined folding it to null).
     Null,
+    /// `$exists: true`: `exists(s)` of the field's slot, no traversal; a
+    /// `$exists: false` is its `$not`. One-field path only.
+    Exists,
 }
 
 /// One comparison of the filter.
@@ -52,11 +61,110 @@ struct Leaf {
     negated: bool,
 }
 
+impl Leaf {
+    /// A null test on a dotted path, or an `$in` holding null on one:
+    /// `null_traverse`'s shape (measured 2026-11-28).
+    fn dotted_null(&self) -> bool {
+        self.path.len() > 1
+            && match &self.test {
+                Test::Null => true,
+                Test::In(values) => values.iter().any(|v| matches!(v, Bson::Null)),
+                _ => false,
+            }
+    }
+
+    /// The frame ids generating the program takes before the lambdas take
+    /// theirs. An `exists` leaf has no lambda but takes one all the same; a
+    /// dotted null test takes `2n - 1` for `n` components (measured
+    /// 2026-11-28: `d.e` alone numbers its lambdas from `l4`, `d.e.f` from
+    /// `l6`).
+    fn taken(&self) -> u32 {
+        let n = self.path.len() as u32;
+        if self.dotted_null() {
+            2 * n - 1
+        } else {
+            n
+        }
+    }
+
+    /// The frame ids its program numbers: a lambda per component, and a
+    /// dotted null test's `let` per level strictly inside the path.
+    fn used(&self) -> u32 {
+        let n = self.path.len() as u32;
+        if self.dotted_null() {
+            2 * n - 2
+        } else {
+            n
+        }
+    }
+}
+
 /// A filter, ready to be given its slots.
 #[derive(Clone, Debug)]
 pub(crate) struct Filter {
-    /// The conjuncts in canonical order; one for a lone comparison.
+    /// The conjuncts (or disjuncts) in canonical order; one for a lone
+    /// comparison.
     leaves: Vec<Leaf>,
+    /// A top-level `$or` of leaves: right-nested `||`s (measured 8.2.11).
+    or: bool,
+    /// The top level's children: each a leaf (the next of `leaves`, in
+    /// order) or a nested `$and` / `$or` of its own children, which prints
+    /// as its own right-nested `&&`s / `||`s in parentheses (measured
+    /// 8.2.11, 2026-11-29; the lambdas are numbered over the whole tree).
+    shape: Vec<Shape>,
+}
+
+/// One child of an `$and` / `$or` in the filter's tree.
+#[derive(Clone, Debug)]
+enum Shape {
+    Leaf,
+    /// A nested `$or` (`true`) or `$and` (`false`).
+    Group(bool, Vec<Shape>),
+}
+
+/// The children of `clauses` as shapes, pushing their leaves onto `leaves`
+/// in the order the program prints them.
+fn shapes(clauses: &[Bson], raw: Option<&Document>, leaves: &mut Vec<Leaf>) -> Option<Vec<Shape>> {
+    clauses
+        .iter()
+        .map(|c| {
+            let c = c.as_document()?;
+            match (c.get("$and"), c.get("$or")) {
+                (Some(Bson::Array(inner)), _) if c.len() == 1 => {
+                    Some(Shape::Group(false, shapes(inner, raw, leaves)?))
+                }
+                (_, Some(Bson::Array(inner))) if c.len() == 1 => {
+                    Some(Shape::Group(true, shapes(inner, raw, leaves)?))
+                }
+                _ => {
+                    leaves.push(leaf(c, raw)?);
+                    Some(Shape::Leaf)
+                }
+            }
+        })
+        .collect()
+}
+
+/// `parts` joined right-nested by `op`: `(a op (b op c))`.
+fn joined(mut parts: Vec<Expr>, or: bool) -> Option<Expr> {
+    let op = if or { BinOp::LogicOr } else { BinOp::LogicAnd };
+    let mut out = parts.pop()?;
+    while let Some(prev) = parts.pop() {
+        out = Expr::bin(op, prev, out);
+    }
+    Some(out)
+}
+
+/// The program of `shape`, taking its leaves' programs from `built` in order.
+fn assemble(shape: &[Shape], or: bool, built: &mut std::vec::IntoIter<Expr>) -> Option<Expr> {
+    let parts = shape
+        .iter()
+        .map(|s| match s {
+            Shape::Leaf => built.next(),
+            Shape::Group(inner_or, inner) => assemble(inner, *inner_or, built),
+        })
+        .collect::<Option<Vec<Expr>>>()?;
+    joined(parts, or)
 }
 
 fn op_of(name: &str) -> Option<BinOp> {
@@ -103,28 +211,43 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
             return None;
         };
         let (n, v) = inner.iter().next().filter(|_| inner.len() == 1)?;
-        if n != "$eq" {
+        // and the `$not: {$in}` a `$nin` of two or more values becomes.
+        if n != "$eq" && n != "$exists" && n != "$in" {
             return None;
         }
         (name, value, negated) = (n, v, true);
     }
+    if name == "$exists" {
+        // The planner canonicalises `$exists: false` to `$not: {$exists:
+        // true}`; measured on one field and on dotted paths (2026-11-28).
+        return matches!(value, Bson::Boolean(true)).then_some(Leaf {
+            path: parts,
+            test: Test::Exists,
+            negated,
+        });
+    }
     if name == "$eq" && matches!(value, Bson::Null) {
-        // Measured on a one-field path only: a dotted path's null test
-        // reads the levels above it as well.
-        return (parts.len() == 1).then_some(Leaf {
+        // A dotted path's null test reads the levels above it as well
+        // (`null_traverse`, measured 2026-11-28).
+        return Some(Leaf {
             path: parts,
             test: Test::Null,
             negated,
         });
     }
     if name == "$in" {
-        if negated {
+        // A `$nin` is `$not: {$in}`: the `$in`'s program negated
+        // (measured 2026-11-28, one field and dotted).
+        let values = raw_in(raw?, path, if negated { "$nin" } else { "$in" })?;
+        if negated && parts.len() > 1 && values.iter().any(|v| matches!(v, Bson::Null)) {
+            // A dotted `$nin` holding null: unmeasured.
             return None;
         }
-        let values = raw_in(raw?, path)?;
-        let printable = values
-            .iter()
-            .all(|v| comparable(v) && super::print::list_value(v).is_some());
+        // A null member on a dotted path reads the levels above it as
+        // well (`null_traverse`, measured 2026-11-28).
+        let printable = values.iter().all(|v| {
+            matches!(v, Bson::Null) || (comparable(v) && super::print::list_value(v).is_some())
+        });
         return printable.then_some(Leaf {
             path: parts,
             test: Test::In(values),
@@ -139,25 +262,31 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
     })
 }
 
-/// The one `$in` on `path` in the command's filter `raw`, at its top level
-/// or in a top-level `$and`; `None` when there is not exactly one.
-fn raw_in(raw: &Document, path: &str) -> Option<Vec<Bson>> {
+/// The one `op` (`$in` or `$nin`) on `path` in the command's filter `raw`,
+/// at its top level or in an `$and` or `$or` at any depth; `None` when
+/// there is not exactly one.
+fn raw_in(raw: &Document, path: &str, op: &str) -> Option<Vec<Bson>> {
     let mut found = Vec::new();
     let mut look = |d: &Document| {
         if let Some(Bson::Document(cond)) = d.get(path) {
-            if let Some(Bson::Array(values)) = cond.get("$in") {
+            if let Some(Bson::Array(values)) = cond.get(op) {
                 found.push(values.clone());
             }
         }
     };
-    look(raw);
-    if let Some(Bson::Array(clauses)) = raw.get("$and") {
-        for c in clauses {
-            if let Bson::Document(c) = c {
-                look(c);
+    fn walk(d: &Document, look: &mut dyn FnMut(&Document)) {
+        look(d);
+        for key in ["$and", "$or"] {
+            if let Some(Bson::Array(clauses)) = d.get(key) {
+                for c in clauses {
+                    if let Bson::Document(c) = c {
+                        walk(c, look);
+                    }
+                }
             }
         }
     }
+    walk(raw, &mut look);
     (found.len() == 1).then(|| found.remove(0))
 }
 
@@ -176,14 +305,20 @@ impl Filter {
     }
 
     fn parse_with(parsed: &Document, raw: Option<&Document>) -> Option<Filter> {
-        let leaves = match parsed.get("$and") {
-            Some(Bson::Array(clauses)) if parsed.len() == 1 => clauses
-                .iter()
-                .map(|c| leaf(c.as_document()?, raw))
-                .collect::<Option<Vec<Leaf>>>()?,
-            _ => vec![leaf(parsed, raw)?],
+        let (clauses, or) = match (parsed.get("$and"), parsed.get("$or")) {
+            (Some(Bson::Array(c)), _) if parsed.len() == 1 => (Some(c), false),
+            (_, Some(Bson::Array(c))) if parsed.len() == 1 => (Some(c), true),
+            _ => (None, false),
         };
-        Some(Filter { leaves })
+        let mut leaves = Vec::new();
+        let shape = match clauses {
+            Some(clauses) => shapes(clauses, raw, &mut leaves)?,
+            None => {
+                leaves.push(leaf(parsed, raw)?);
+                vec![Shape::Leaf]
+            }
+        };
+        Some(Filter { leaves, or, shape })
     }
 
     /// The top-level fields the filter reads, sorted.
@@ -193,54 +328,115 @@ impl Filter {
 
     /// How many frame ids generating the program takes: two per lambda.
     pub fn frames(&self) -> u32 {
-        2 * self.lambdas()
+        self.leaves.iter().map(|l| l.taken() + l.used()).sum()
     }
 
     fn lambdas(&self) -> u32 {
-        self.leaves.iter().map(|l| l.path.len() as u32).sum()
+        self.leaves.iter().map(Leaf::taken).sum()
     }
 
     /// The program, reading each top-level field from `slot_of`; each
     /// `$in`'s list takes the next slot of `slots`, in the program's order.
+    /// `root` is the scan's record slot, which a dotted null test reads
+    /// (`None` where that shape is unmeasured: the program is not built).
     pub fn program(
         &self,
+        root: Option<Slot>,
         slot_of: &dyn Fn(&str) -> Option<Slot>,
         slots: &mut dyn FnMut() -> Slot,
+    ) -> Option<Expr> {
+        self.built(root, slot_of, slots, false)
+    }
+
+    /// The program reading each top-level field from the record in `root`
+    /// with `getField`, as the filter over a clustered collection's ranged
+    /// scan reads it (RM-820, measured mongod 8.2.11: `getField(s3, "x")`).
+    pub fn program_from_record(&self, root: Slot, slots: &mut dyn FnMut() -> Slot) -> Option<Expr> {
+        self.built(Some(root), &|_| None, slots, true)
+    }
+
+    fn built(
+        &self,
+        root: Option<Slot>,
+        slot_of: &dyn Fn(&str) -> Option<Slot>,
+        slots: &mut dyn FnMut() -> Slot,
+        from_record: bool,
     ) -> Option<Expr> {
         let mut frame = self.lambdas();
         let mut built = Vec::new();
         for l in &self.leaves {
-            let top = Expr::Slot(slot_of(&l.path[0])?);
+            let top = if from_record {
+                Expr::func(
+                    "getField",
+                    vec![
+                        Expr::Slot(root?),
+                        Expr::Const(Some(Bson::String(l.path[0].clone()))),
+                    ],
+                )
+            } else {
+                Expr::Slot(slot_of(&l.path[0])?)
+            };
+            if let Test::Exists = l.test {
+                // A frame id is taken for it all the same (measured
+                // 2026-11-28: beside one `$in`, the `$in`'s lambda is `l3.0`).
+                // A dotted path traverses every level but the last, whose
+                // field it tests: `traverseF(s, lambda(l) {
+                // exists(getField(move(l), "e")) }, false)` for `d.e`.
+                let e = match l.path.split_last() {
+                    Some((last, above)) if !above.is_empty() => {
+                        let shorter = Leaf {
+                            path: above.to_vec(),
+                            test: Test::Exists,
+                            negated: false,
+                        };
+                        let last = last.clone();
+                        let test = move |v: Expr| {
+                            Expr::func(
+                                "exists",
+                                vec![Expr::func(
+                                    "getField",
+                                    vec![v, Expr::Const(Some(Bson::String(last.clone())))],
+                                )],
+                            )
+                        };
+                        traverse(top, &shorter, &test, 0, &mut frame)
+                    }
+                    _ => Expr::func("exists", vec![top]),
+                };
+                built.push(if l.negated { Expr::Not(Box::new(e)) } else { e });
+                continue;
+            }
+            if l.dotted_null() {
+                let leaf_test: Box<dyn Fn(Expr) -> Expr> = match &l.test {
+                    Test::In(values) => {
+                        let list = Expr::InList(slots(), values.clone());
+                        Box::new(move |v| Expr::func("isMember", vec![fold_null(v), list.clone()]))
+                    }
+                    _ => Box::new(null_test),
+                };
+                let t = null_traverse(top, Expr::Slot(root?), &l.path, 0, &mut frame, &*leaf_test);
+                built.push(if l.negated { Expr::Not(Box::new(t)) } else { t });
+                continue;
+            }
             let test: Box<dyn Fn(Expr) -> Expr> = match &l.test {
                 Test::In(values) => {
                     let list = Expr::InList(slots(), values.clone());
-                    Box::new(move |v| Expr::func("isMember", vec![v, list.clone()]))
+                    let nullish = values.iter().any(|v| matches!(v, Bson::Null));
+                    Box::new(move |v| {
+                        let v = if nullish { fold_null(v) } else { v };
+                        Expr::func("isMember", vec![v, list.clone()])
+                    })
                 }
                 // `((if (typeMatch(l, 1024) ?: true) then null else
                 // move(l) == null) ?: false)`: Nothing and undefined read
                 // as null.
                 Test::Null => Box::new(|v| {
-                    let Expr::Local { frame, .. } = v else {
-                        unreachable!("a traversal's lambda reads its local")
-                    };
-                    let read = Expr::Local {
-                        frame,
-                        moved: false,
-                    };
-                    let nullish = Expr::fill_empty(
-                        Expr::TypeMatch(Box::new(read), UNDEFINED_MASK),
-                        Expr::Const(Some(Bson::Boolean(true))),
-                    );
-                    let folded = Expr::If(
-                        Box::new(nullish),
-                        Box::new(Expr::Const(Some(Bson::Null))),
-                        Box::new(v),
-                    );
                     Expr::fill_empty(
-                        Expr::bin(BinOp::Eq, folded, Expr::Const(Some(Bson::Null))),
+                        Expr::bin(BinOp::Eq, fold_null(v), Expr::Const(Some(Bson::Null))),
                         Expr::Const(Some(Bson::Boolean(false))),
                     )
                 }),
+                Test::Exists => unreachable!("an `exists` leaf is built above"),
                 Test::Compare(op, value) => {
                     let (op, value) = (*op, value.clone());
                     Box::new(move |v| {
@@ -254,12 +450,144 @@ impl Filter {
             let t = traverse(top, l, &*test, 0, &mut frame);
             built.push(if l.negated { Expr::Not(Box::new(t)) } else { t });
         }
-        let mut out = built.pop()?;
-        while let Some(prev) = built.pop() {
-            out = Expr::bin(BinOp::LogicAnd, prev, out);
-        }
-        Some(out)
+        assemble(&self.shape, self.or, &mut built.into_iter())
     }
+}
+
+/// `Test::Null`'s comparison of a lambda's local:
+/// `((if (typeMatch(l, 1024) ?: true) then null else move(l) == null) ?: false)`.
+fn null_test(v: Expr) -> Expr {
+    Expr::fill_empty(
+        Expr::bin(BinOp::Eq, fold_null(v), Expr::Const(Some(Bson::Null))),
+        Expr::Const(Some(Bson::Boolean(false))),
+    )
+}
+
+/// `(f(e) ?: false)`.
+fn guard(f: &'static str, e: Expr) -> Expr {
+    Expr::fill_empty(
+        Expr::func(f, vec![e]),
+        Expr::Const(Some(Bson::Boolean(false))),
+    )
+}
+
+/// The null test of a dotted path, as mongod 8.2.11 prints it (measured
+/// 2026-11-28 on `d.e` and `d.e.f`): level `depth`'s value `input` is
+/// traversed only when it is an object or an array, and otherwise the path
+/// is missing, which matches null unless its `parent` is an array:
+///
+/// `if (typeMatch(x, 24) ?: false) then traverseF(x, lambda(l) { if
+/// (isObject(l) ?: false) then <next> else false }, false) else
+/// !((isArray(parent) ?: false))`
+///
+/// where `<next>` is `traverseF(getField(move(l), "<leaf>"), lambda(m) {
+/// <leaf test of m> }, false)` before the last component, and otherwise
+/// the same shape again over `let [k = getField(l, "<next>")]`, with `l`
+/// the parent. At the top `x` is the field's slot and the parent the record.
+/// The leaf test is `null_test`, or for an `$in` holding null
+/// `isMember(<fold_null(m)>, <list>)` (measured 2026-11-28).
+fn null_traverse(
+    input: Expr,
+    parent: Expr,
+    path: &[String],
+    depth: usize,
+    frame: &mut u32,
+    leaf_test: &dyn Fn(Expr) -> Expr,
+) -> Expr {
+    *frame += 1;
+    let mine = *frame;
+    let next = &path[depth + 1];
+    let inner = if depth + 2 == path.len() {
+        *frame += 1;
+        let leaf = *frame;
+        Expr::func(
+            "traverseF",
+            vec![
+                Expr::func(
+                    "getField",
+                    vec![
+                        Expr::local(mine, true),
+                        Expr::Const(Some(Bson::String(next.clone()))),
+                    ],
+                ),
+                Expr::Lambda {
+                    frame: leaf,
+                    body: Box::new(leaf_test(Expr::local(leaf, true))),
+                },
+                Expr::Const(Some(Bson::Boolean(false))),
+            ],
+        )
+    } else {
+        *frame += 1;
+        let bound = *frame;
+        let body = null_traverse(
+            Expr::local(bound, true),
+            Expr::local(mine, true),
+            path,
+            depth + 1,
+            frame,
+            leaf_test,
+        );
+        Expr::let_(
+            bound,
+            Expr::func(
+                "getField",
+                vec![
+                    Expr::local(mine, false),
+                    Expr::Const(Some(Bson::String(next.clone()))),
+                ],
+            ),
+            body,
+        )
+    };
+    let lambda_body = Expr::if_(
+        guard("isObject", Expr::local(mine, false)),
+        inner,
+        Expr::Const(Some(Bson::Boolean(false))),
+    );
+    let test_input = match &input {
+        Expr::Local { frame, .. } => Expr::local(*frame, false),
+        other => other.clone(),
+    };
+    Expr::if_(
+        Expr::fill_empty(
+            Expr::TypeMatch(Box::new(test_input), 24),
+            Expr::Const(Some(Bson::Boolean(false))),
+        ),
+        Expr::func(
+            "traverseF",
+            vec![
+                input,
+                Expr::Lambda {
+                    frame: mine,
+                    body: Box::new(lambda_body),
+                },
+                Expr::Const(Some(Bson::Boolean(false))),
+            ],
+        ),
+        Expr::Not(Box::new(guard("isArray", parent))),
+    )
+}
+
+/// `if (typeMatch(l, 1024) ?: true) then null else move(l)`: the lambda's
+/// value with Nothing and undefined read as null.
+fn fold_null(v: Expr) -> Expr {
+    let Expr::Local { frame, .. } = v else {
+        unreachable!("a traversal's lambda reads its local")
+    };
+    let read = Expr::Local {
+        frame,
+        moved: false,
+    };
+    let nullish = Expr::fill_empty(
+        Expr::TypeMatch(Box::new(read), UNDEFINED_MASK),
+        Expr::Const(Some(Bson::Boolean(true))),
+    );
+    Expr::If(
+        Box::new(nullish),
+        Box::new(Expr::Const(Some(Bson::Null))),
+        Box::new(v),
+    )
 }
 
 /// `traverseF` over `input`, the field `leaf.path[depth]` of the level
@@ -311,7 +639,7 @@ mod tests {
     fn text(parsed: bson::Document, slots: &[(&str, u32)]) -> String {
         let f = Filter::parse(&parsed).unwrap();
         let slot = |n: &str| slots.iter().find(|(k, _)| *k == n).map(|(_, s)| *s);
-        expression(&f.program(&slot, &mut || 9).unwrap())
+        expression(&f.program(Some(1), &slot, &mut || 9).unwrap())
     }
 
     /// The filters mongod 8.2.11 prints, measured 2026-11-08.
@@ -360,6 +688,141 @@ mod tests {
         );
     }
 
+    /// An `$in` holding null folds the value as `$eq: null` does; measured
+    /// against mongod 8.2.11 on 2026-11-27 (RM-071). A dotted one guards
+    /// each level as a dotted null test does (measured 2026-11-28).
+    #[test]
+    fn an_in_holding_null_folds_the_value() {
+        let f = doc! { "a": { "$in": [null, 1] } };
+        let built = Filter::parse_find(&f, &f).unwrap();
+        let slot = |n: &str| (n == "a").then_some(3);
+        assert_eq!(
+            expression(&built.program(Some(1), &slot, &mut || 4).unwrap()),
+            "traverseF(s3, lambda(l2.0) { isMember(\n    if (typeMatch(l2.0, 1024) ?: true) \n    \
+             then null \n    else move(l2.0) \n, s4) }, false)"
+        );
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        let dotted = doc! { "d.e": { "$in": [null, 1] } };
+        let built = Filter::parse_find(&dotted, &dotted).unwrap();
+        let slot = |n: &str| (n == "d").then_some(3);
+        assert_eq!(
+            flat(&expression(
+                &built.program(Some(1), &slot, &mut || 4).unwrap()
+            )),
+            flat(
+                "if (typeMatch(s3, 24) ?: false) then traverseF(s3, lambda(l4.0) { \
+                 if (isObject(l4.0) ?: false) then traverseF(getField(move(l4.0), \"e\"), \
+                 lambda(l5.0) { isMember(if (typeMatch(l5.0, 1024) ?: true) then null \
+                 else move(l5.0), s4) }, false) else false }, false) \
+                 else !((isArray(s1) ?: false))"
+            )
+        );
+    }
+
+    /// `$exists` on a one-field path reads the field's slot with no
+    /// traversal, and still takes a frame id; measured against mongod
+    /// 8.2.11 on 2026-11-28 (RM-071). A dotted one is not built.
+    #[test]
+    fn exists_reads_the_slot() {
+        assert_eq!(
+            text(doc! { "c": { "$exists": true } }, &[("c", 3)]),
+            "exists(s3)"
+        );
+        assert_eq!(
+            text(doc! { "c": { "$not": { "$exists": true } } }, &[("c", 3)]),
+            "!(exists(s3))"
+        );
+        assert_eq!(
+            text(
+                doc! { "$and": [{ "a": { "$gt": 2 } }, { "c": { "$not": { "$exists": true } } }] },
+                &[("a", 3), ("c", 4)]
+            ),
+            "(traverseF(s3, lambda(l3.0) { ((move(l3.0) > 2) ?: false) }, false) && !(exists(s4)))"
+        );
+    }
+
+    /// A dotted `$exists` traverses every level but the last and tests
+    /// that field; measured against mongod 8.2.11 on 2026-11-28 (RM-071).
+    #[test]
+    fn a_dotted_exists_traverses_the_levels_above() {
+        assert_eq!(
+            text(doc! { "d.e": { "$exists": true } }, &[("d", 3)]),
+            "traverseF(s3, lambda(l3.0) { exists(getField(move(l3.0), \"e\")) }, false)"
+        );
+        assert_eq!(
+            text(
+                doc! { "d.e.f": { "$not": { "$exists": true } } },
+                &[("d", 3)]
+            ),
+            "!(traverseF(s3, lambda(l4.0) { traverseF(getField(move(l4.0), \"e\"), \
+             lambda(l5.0) { exists(getField(move(l5.0), \"f\")) }, false) }, false))"
+        );
+        assert_eq!(
+            text(
+                doc! { "$and": [{ "a": { "$gt": 1 } }, { "d.e": { "$exists": true } }] },
+                &[("a", 3), ("d", 4)]
+            ),
+            "(traverseF(s3, lambda(l4.0) { ((move(l4.0) > 1) ?: false) }, false) && \
+             traverseF(s4, lambda(l5.0) { exists(getField(move(l5.0), \"e\")) }, false))"
+        );
+    }
+
+    /// A null test on a dotted path traverses only objects and arrays,
+    /// and a missing level matches unless its parent is an array; measured
+    /// against mongod 8.2.11 on 2026-11-28 (RM-071), whose plans print
+    /// these (whitespace aside).
+    #[test]
+    fn a_dotted_null_test_guards_each_level() {
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        assert_eq!(
+            flat(&text(doc! { "d.e": { "$eq": null } }, &[("d", 3)])),
+            flat(
+                "if (typeMatch(s3, 24) ?: false) then traverseF(s3, lambda(l4.0) { \
+                 if (isObject(l4.0) ?: false) then traverseF(getField(move(l4.0), \"e\"), \
+                 lambda(l5.0) { ((if (typeMatch(l5.0, 1024) ?: true) then null else move(l5.0) \
+                 == null) ?: false) }, false) else false }, false) else !((isArray(s1) ?: false))"
+            )
+        );
+        assert_eq!(
+            flat(&text(doc! { "d.e.f": { "$eq": null } }, &[("d", 3)])),
+            flat(
+                "if (typeMatch(s3, 24) ?: false) then traverseF(s3, lambda(l6.0) { \
+                 if (isObject(l6.0) ?: false) then let [l7.0 = getField(l6.0, \"e\")] in \
+                 if (typeMatch(l7.0, 24) ?: false) then traverseF(move(l7.0), lambda(l8.0) { \
+                 if (isObject(l8.0) ?: false) then traverseF(getField(move(l8.0), \"f\"), \
+                 lambda(l9.0) { ((if (typeMatch(l9.0, 1024) ?: true) then null else move(l9.0) \
+                 == null) ?: false) }, false) else false }, false) \
+                 else !((isArray(move(l6.0)) ?: false)) else false }, false) \
+                 else !((isArray(s1) ?: false))"
+            )
+        );
+        let and = flat(&text(
+            doc! { "$and": [{ "d.e": { "$eq": null } }, { "a": { "$gt": 1 } }] },
+            &[("a", 3), ("d", 4)],
+        ));
+        assert!(
+            and.contains("lambda(l5.0)") && and.contains("lambda(l7.0){((move(l7.0)>1)"),
+            "{and}"
+        );
+    }
+
+    /// A `$nin` is the `$in`'s program negated; measured against mongod
+    /// 8.2.11 on 2026-11-28 (RM-071).
+    #[test]
+    fn a_nin_negates_the_in() {
+        let parsed = doc! { "a": { "$not": { "$in": [1, 2] } } };
+        let raw = doc! { "a": { "$nin": [1, 2] } };
+        let built = Filter::parse_find(&parsed, &raw).unwrap();
+        let slot = |n: &str| (n == "a").then_some(3);
+        assert_eq!(
+            expression(&built.program(Some(1), &slot, &mut || 4).unwrap()),
+            "!(traverseF(s3, lambda(l2.0) { isMember(move(l2.0), s4) }, false))"
+        );
+        let parsed = doc! { "a.x": { "$not": { "$in": [null, 1] } } };
+        let raw = doc! { "a.x": { "$nin": [null, 1] } };
+        assert!(Filter::parse_find(&parsed, &raw).is_none());
+    }
+
     /// What is not built here is left to the classic explain.
     #[test]
     fn other_filters_are_not_built() {
@@ -367,12 +830,74 @@ mod tests {
             doc! {},
             doc! { "a": { "$in": [1, 2] } },
             doc! { "a": { "$not": { "$gt": 2 } } },
-            doc! { "a.b": { "$eq": null } },
             doc! { "a.0": { "$gt": 1 } },
             doc! { "a": { "$gt": f64::NAN } },
-            doc! { "$or": [{ "a": { "$eq": 1 } }, { "b": { "$eq": 1 } }] },
         ] {
             assert!(Filter::parse(&parsed).is_none(), "{parsed}");
         }
+    }
+
+    /// A top-level `$or` of leaves is right-nested `||`s, its lambdas
+    /// numbered as an `$and`'s (measured mongod 8.2.11, 2026-11-29).
+    #[test]
+    fn a_top_level_or_is_built() {
+        let f = Filter::parse(&doc! { "$or": [{ "a": { "$eq": 2 } }, { "b": { "$eq": 1 } }] });
+        let f = f.expect("built");
+        assert!(f.or);
+        assert_eq!(f.frames(), 4);
+    }
+
+    /// An `$in` in a top-level `$or` reads its values from the command's
+    /// `$or` (measured mongod 8.2.11, 2026-11-29).
+    #[test]
+    fn an_or_holding_an_in_is_built() {
+        let parsed = doc! { "$or": [{ "a": { "$in": [1, 2] } }, { "b": { "$eq": 1 } }] };
+        let raw = doc! { "$or": [{ "a": { "$in": [2, 1] } }, { "b": 1 }] };
+        let f = Filter::parse_find(&parsed, &raw).expect("built");
+        assert!(f.or);
+    }
+
+    /// An `$or` holding an `$and`, and an `$and` holding an `$or`, print
+    /// as nested groups, the lambdas numbered over the whole tree
+    /// (measured mongod 8.2.11, 2026-11-29).
+    #[test]
+    fn nested_and_or_are_built() {
+        let parsed = doc! { "$or": [
+            { "$and": [
+                { "$or": [{ "a": { "$eq": 3 } }, { "d.e": { "$eq": 4 } }] },
+                { "s": { "$eq": "x" } },
+            ] },
+            { "a": { "$eq": 1 } },
+        ] };
+        let f = Filter::parse(&parsed).expect("built");
+        assert!(f.or);
+        assert_eq!(f.lambdas(), 5);
+        let mut n = 10;
+        let slot = |p: &str| {
+            Some(match p {
+                "a" => 3,
+                "d" => 4,
+                _ => 5,
+            })
+        };
+        let e = f
+            .program(None, &slot, &mut || {
+                n += 1;
+                n
+            })
+            .expect("program");
+        let printed = super::super::print::expression(&e);
+        assert!(
+            printed.starts_with("(((traverseF(s3, lambda(l6.0)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(")) && traverseF(s5, lambda(l9.0)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(") || traverseF(s3, lambda(l10.0)"),
+            "{printed}"
+        );
     }
 }

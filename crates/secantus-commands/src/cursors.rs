@@ -270,6 +270,97 @@ pub struct CursorCounts {
     /// slot-based engine took (RM-360): the pipeline interrupt checker's
     /// ticks to its next check, which each `getMore` goes on counting.
     pub ticks: Option<u32>,
+    /// The stages that tick once for each document a `getMore` returns,
+    /// and once more for the end: the blocking stage and those after it
+    /// that pass one document on for each (0 is read as 1).
+    pub tick_streams: usize,
+    /// The stages after a `$group` that drop or stop (`$skip`, `$limit`),
+    /// which tick as they pull, in place of `tick_streams` (RM-360).
+    pub tail: Option<TickTail>,
+}
+
+/// A stage after the blocking stage a pipeline read through mongod's
+/// cursor stage ends in (RM-360).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailStage {
+    /// Passes on one document for each it takes.
+    One,
+    /// Drops this many more before it passes any on.
+    Skip(usize),
+    /// Passes on this many more, then answers the end without asking.
+    Limit(usize),
+    /// A `$match`: pulls until a document passes, the document it takes
+    /// passing as the front of [`TickTail::masks`]'s entry says.
+    Match(usize),
+}
+
+/// The stages after the blocking stage, and the documents it has still to
+/// pass on to them: each `getNext` of a stage is a tick of the pipeline's
+/// interrupt checker (RM-360).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickTail {
+    pub stages: Vec<TailStage>,
+    pub left: usize,
+    /// For each `$match` among the stages, whether each document it has
+    /// still to take passes, in the order it takes them.
+    pub masks: Vec<std::collections::VecDeque<bool>>,
+}
+
+impl TickTail {
+    /// Pull one document from stage `i` (the blocking stage below index
+    /// 0), counting each `getNext`; `false` is the end.
+    fn pull(&mut self, i: usize, ticks: &mut u64) -> bool {
+        *ticks += 1;
+        if i == 0 {
+            if self.left == 0 {
+                return false;
+            }
+            self.left -= 1;
+            return true;
+        }
+        match self.stages[i - 1] {
+            TailStage::One => self.pull(i - 1, ticks),
+            TailStage::Skip(_) => loop {
+                if !self.pull(i - 1, ticks) {
+                    return false;
+                }
+                match &mut self.stages[i - 1] {
+                    TailStage::Skip(n) if *n > 0 => *n -= 1,
+                    _ => return true,
+                }
+            },
+            TailStage::Match(m) => loop {
+                if !self.pull(i - 1, ticks) {
+                    return false;
+                }
+                if self.masks[m].pop_front().unwrap_or(false) {
+                    return true;
+                }
+            },
+            TailStage::Limit(0) => false,
+            TailStage::Limit(n) => {
+                let got = self.pull(i - 1, ticks);
+                if got {
+                    self.stages[i - 1] = TailStage::Limit(n - 1);
+                }
+                got
+            }
+        }
+    }
+
+    /// A batch of up to `wanted` documents (`None`: as many as there are):
+    /// the ticks it took, and the documents it returned.
+    pub fn batch(&mut self, wanted: Option<usize>) -> (u64, usize) {
+        let (mut ticks, mut returned) = (0u64, 0usize);
+        let top = self.stages.len();
+        while wanted.is_none_or(|w| returned < w) {
+            if !self.pull(top, &mut ticks) {
+                break;
+            }
+            returned += 1;
+        }
+        (ticks, returned)
+    }
 }
 
 /// What a plan read whole examined as it returned each document, `(keys,
@@ -1692,10 +1783,18 @@ fn report_counts(
     // checker, which goes on from the batch before (RM-360).
     if let Some(ticks) = counts.ticks {
         secantus_core::deadline::resume_ticks(ticks);
-        secantus_core::deadline::tick_stages((returned + usize::from(found_end)) as u64)?;
+        let mut tail = counts.tail.clone();
+        let n = match tail.as_mut() {
+            Some(t) => t.batch(batch_size.filter(|n| *n > 0).map(|n| n as usize)).0,
+            None => (counts.tick_streams.max(1) * (returned + usize::from(found_end))) as u64,
+        };
+        secantus_core::deadline::tick_stages(n)?;
         secantus_core::deadline::pipeline_counted();
         let left = secantus_core::deadline::ticks_to_check();
-        cursors.update_counts(cursor_id, |c| c.ticks = Some(left));
+        cursors.update_counts(cursor_id, |c| {
+            c.ticks = Some(left);
+            c.tail = tail;
+        });
     }
     let Some(mut loads) = counts.loads.clone() else {
         return Ok(());
@@ -2434,5 +2533,51 @@ mod exhaustion_parity_tests {
         let id = r.register("db.c", blobs(3)).unwrap();
         let (batch, done) = r.next_batch(id, 0, usize::MAX).unwrap();
         assert_eq!((batch.len(), done), (3, true));
+    }
+}
+
+#[cfg(test)]
+mod tick_tail_tests {
+    use super::{TailStage, TickTail};
+
+    #[test]
+    fn a_skip_pulls_what_it_drops_and_a_limit_stops_asking() {
+        // `[{$group}, {$skip: 7}]` of 300 groups, one batch: the `$skip`
+        // is asked 294 times, the group 301.
+        let mut t = TickTail {
+            stages: vec![TailStage::Skip(7)],
+            left: 300,
+            masks: Vec::new(),
+        };
+        assert_eq!(t.batch(None), (294 + 301, 293));
+        // `[{$group}, {$limit: 2}]` of 3 groups: the limit is asked 3
+        // times and asks the group twice.
+        let mut t = TickTail {
+            stages: vec![TailStage::Limit(2)],
+            left: 3,
+            masks: Vec::new(),
+        };
+        assert_eq!(t.batch(None), (5, 2));
+        // Batches go on where the last stopped.
+        let mut t = TickTail {
+            stages: vec![TailStage::Limit(5)],
+            left: 10,
+            masks: Vec::new(),
+        };
+        assert_eq!(t.batch(Some(3)), (6, 3));
+        assert_eq!(t.batch(None), (5, 2));
+    }
+
+    #[test]
+    fn a_match_pulls_until_one_passes() {
+        // `[{$group}, {$match}]` of 4 groups, the second and fourth
+        // passing: the `$match` is asked 3 times (twice to pass one on,
+        // once for the end) and asks the group 5 times.
+        let mut t = TickTail {
+            stages: vec![TailStage::Match(0)],
+            left: 4,
+            masks: vec![[false, true, false, true].into()],
+        };
+        assert_eq!(t.batch(None), (3 + 5, 2));
     }
 }

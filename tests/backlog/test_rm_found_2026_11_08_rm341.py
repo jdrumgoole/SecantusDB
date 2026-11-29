@@ -84,11 +84,12 @@ def test_more_or_and_elem_match_entries_report_their_size(rust_mongo: Any, mongo
     assert sizes(rust_mongo) == sizes(mongod)
 
 
-@pytest.mark.backlog("RM-694")
+@pytest.mark.backlog_fixed("RM-694")
 def test_a_not_inside_elem_match_entry_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 sizes the entry for `{a: {$lt: 5}, b: {$elemMatch:
+    """mongod 8.2.11 sized the entry for `{a: {$lt: 5}, b: {$elemMatch:
     {$not: {$gt: 3}}}}` over `a_1` and `b_1` at 3350 on macOS arm64; this
-    server leaves `estimatedSizeBytes` out."""
+    server left `estimatedSizeBytes` out. Its winner reads `b_1`, and mongod
+    tags the `ELEM_MATCH_VALUE` itself, not the predicates inside."""
     only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
     only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
     q = {"a": {"$lt": 5}, "b": {"$elemMatch": {"$not": {"$gt": 3}}}}
@@ -104,7 +105,7 @@ def test_a_not_inside_elem_match_entry_reports_its_size(rust_mongo: Any, mongod:
 
 
 @pytest.mark.backlog_fixed("RM-437")
-def test_a_sort_merge_candidate_counts_as_mongods(rust_mongo: Any, mongod: Any) -> None:
+def test_a_sort_merge_candidate_counts_as_mongods(rust_mongo: Any, mongod_rs_no_yield: Any) -> None:
     """mongod 8.2.11's winning SORT_MERGE for `{a: {$in: [1, 2]}, b: {$lt:
     90}}` sorted by `c` over `a_1_c_1` and `b_1` reports 82 `works` and its
     `dupsTested` and `dupsDropped` in `creationExecStats`; this server's
@@ -124,7 +125,7 @@ def test_a_sort_merge_candidate_counts_as_mongods(rust_mongo: Any, mongod: Any) 
             if s["stage"] == "SORT_MERGE"
         ]
 
-    assert merge(rust_mongo) == merge(mongod)
+    assert merge(rust_mongo) == merge(mongod_rs_no_yield)
 
 
 def _losers(client: Any, q: dict) -> list:
@@ -145,14 +146,14 @@ def _losers(client: Any, q: dict) -> list:
 
 
 @pytest.mark.backlog_fixed("RM-438")
-def test_a_nin_candidate_reads_mongods_keys(rust_mongo: Any, mongod: Any) -> None:
+def test_a_nin_candidate_reads_mongods_keys(rust_mongo: Any, mongod_rs_no_yield: Any) -> None:
     """mongod 8.2.11's losing candidate for `{a: {$lt: 5}, b: {$nin: [3,
     4]}}` -- `b_1` read over three intervals -- examines 101 keys in the
     trial, seeking 3 times and returning 99; this server's sought twice and
     returned 100, until a seek to the next interval landed at its start
     (RM-433's fix)."""
     q = {"a": {"$lt": 5}, "b": {"$nin": [3, 4]}}
-    assert _losers(rust_mongo, q) == _losers(mongod, q)
+    assert _losers(rust_mongo, q) == _losers(mongod_rs_no_yield, q)
 
 
 @pytest.mark.backlog_fixed("RM-439")
@@ -166,24 +167,24 @@ def test_a_nin_candidate_reads_mongods_keys(rust_mongo: Any, mongod: Any) -> Non
     ],
 )
 def test_an_exists_candidates_filter_is_in_mongods_order(
-    rust_mongo: Any, mongod: Any, q: dict
+    rust_mongo: Any, mongod_rs_no_yield: Any, q: dict
 ) -> None:
     """mongod 8.2.11's losing candidate for `{a: {$lt: 5}, b: {$exists:
     true}}` over `b_1` rechecks `{$and: [{b: {$exists: true}}, {a: {$lt:
     5}}]}` in its FETCH -- the inexact `$exists`, tagged with the index,
     first (`sortUsingTags`); this server put `a` first."""
-    assert _losers(rust_mongo, q) == _losers(mongod, q)
+    assert _losers(rust_mongo, q) == _losers(mongod_rs_no_yield, q)
 
 
 @pytest.mark.backlog_fixed("RM-440")
-def test_a_type_candidate_reads_mongods_keys(rust_mongo: Any, mongod: Any) -> None:
+def test_a_type_candidate_reads_mongods_keys(rust_mongo: Any, mongod_rs_no_yield: Any) -> None:
     """mongod 8.2.11's losing candidate for `{a: {$lt: 5}, b: {$type:
     "int"}}` over `b_1` rechecks `$type` against each key and returns all
     101 keys it examines (every `b` is an int) to its FETCH in the trial;
     this server's returned 6 -- the documents the FETCH keeps -- because it
     answered the scan's key filter with whether the whole query matched."""
     q = {"a": {"$lt": 5}, "b": {"$type": "int"}}
-    assert _losers(rust_mongo, q) == _losers(mongod, q)
+    assert _losers(rust_mongo, q) == _losers(mongod_rs_no_yield, q)
 
 
 @pytest.mark.backlog_fixed("RM-441")
@@ -206,3 +207,256 @@ def test_a_multikey_index_covers_a_field_that_holds_no_array(rust_mongo: Any, mo
 
     assert plan(mongod)[0] == ["PROJECTION_COVERED", "IXSCAN"]
     assert plan(rust_mongo) == plan(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_elem_match_the_winner_reads_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sized the entries for an `$elemMatch` over operators
+    that the winning `b_1` scan reads at 3214 (`{$lt: 4}`) and 3318 (`{$gt:
+    1, $lt: 4}`) on macOS arm64; this server left `estimatedSizeBytes` out."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+
+    def sizes(client: Any) -> list:
+        out = []
+        for inner in ({"$lt": 4}, {"$gt": 1, "$lt": 4}):
+            q = {"a": {"$lt": 5}, "b": {"$elemMatch": inner}}
+            out += [
+                e.get("estimatedSizeBytes")
+                for e in _entries(client, ["a", "b"], lambda col, q=q: col.find(q))
+            ]
+        return out
+
+    assert sizes(mongod) == [3214, 3318]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+def _with_d(client: Any, run: Any) -> list:
+    client.drop_database("rm341_found")
+    col = client.rm341_found.c
+    col.insert_many(
+        [
+            {"_id": i, "a": i % 100, "b": (i // 20) % 100, "c": i % 7, "d": [{"e": i % 5}]}
+            for i in range(2000)
+        ]
+    )
+    for keys in ("a", "b", "d.e"):
+        col.create_index(keys)
+    for _ in range(2):
+        list(run(col))
+    return list(col.aggregate([{"$planCacheStats": {}}]))
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_object_elem_match_entry_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sizes the entry for `{a: {$lt: 5}, d: {$elemMatch: {e:
+    3}}}` over `a_1`, `b_1` and `d.e_1` at 3230 on macOS arm64 (read from
+    `a_1`), and at 3656 with `a: {$lt: 50}` (read from `d.e_1`); this server
+    left `estimatedSizeBytes` out of both."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    queries = [
+        {"a": {"$lt": 5}, "d": {"$elemMatch": {"e": 3}}},
+        {"a": {"$lt": 50}, "d": {"$elemMatch": {"e": 3}}},
+    ]
+
+    def sizes(client: Any) -> list:
+        return [
+            [e.get("estimatedSizeBytes") for e in _with_d(client, lambda col, q=q: col.find(q))]
+            for q in queries
+        ]
+
+    assert sizes(mongod) == [[3230], [3656]]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_object_elem_match_of_two_predicates_reports_its_size(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 sizes the entry for `{a: {$lt: 5}, d: {$elemMatch: {e:
+    {$lt: 2}, f: null}}}` over `a_1`, `b_1` and `d.e_1` at 3486 on macOS
+    arm64; this server sized it at 3326 (an inner `AND` it did not build)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"a": {"$lt": 5}, "d": {"$elemMatch": {"e": {"$lt": 2}, "f": None}}}
+
+    def sizes(client: Any) -> list:
+        return [e.get("estimatedSizeBytes") for e in _with_d(client, lambda col: col.find(q))]
+
+    assert sizes(mongod) == [3486]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_or_entry_with_a_compound_branch_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sizes the entry for `{$or: [{a: 3, c: 2}, {b: 5}], c:
+    {$lt: 3}}` over `a_1`, `b_1` and `c_1` at 10381 on macOS arm64; this
+    server left `estimatedSizeBytes` out (a branch of several
+    predicates)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"$or": [{"a": 3, "c": 2}, {"b": 5}], "c": {"$lt": 3}}
+
+    def sizes(client: Any) -> list:
+        client.drop_database("rm341_found")
+        col = client.rm341_found.c
+        col.insert_many(
+            [{"_id": i, "a": i % 100, "b": (i // 20) % 100, "c": i % 7} for i in range(2000)]
+        )
+        for keys in ("a", "b", "c"):
+            col.create_index(keys)
+        for _ in range(2):
+            list(col.find(q))
+        return [e.get("estimatedSizeBytes") for e in col.aggregate([{"$planCacheStats": {}}])]
+
+    assert sizes(mongod) == [10381]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-826")
+def test_the_plan_cache_holds_the_entries_mongod_holds(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 caches no entry for `{a: {$lt: 5}, b: {$not: {$gt: 3,
+    $lt: 9}}}` over `a_1` and `b_1`, and one for `{a: {$lt: 5}, d:
+    {$elemMatch: {e: {$lt: 2}, f: null}}}` over `a_1`, `b_1` and `d.e_1`;
+    this server caches the first and not the second."""
+    queries = [
+        {"a": {"$lt": 5}, "b": {"$not": {"$gt": 3, "$lt": 9}}},
+        {"a": {"$lt": 5}, "d": {"$elemMatch": {"e": {"$lt": 2}, "f": None}}},
+    ]
+
+    def counts(client: Any) -> list:
+        return [len(_with_d(client, lambda col, q=q: col.find(q))) for q in queries]
+
+    assert counts(mongod) == [0, 1]
+    assert counts(rust_mongo) == counts(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-826")
+def test_an_or_beside_a_clause_is_tried_in_every_combination_of_its_indexes(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 tries four plans for `{$or: [{a: 3}, {b: 5}], c: {$lt:
+    3}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1` (each branch through its
+    own index or the compound one with `c` pushed down), so it caches an
+    entry; this server planned one and cached none. The rejected plans of
+    the other two queries are counted too (measured 2026-11-28: `a_1` beside
+    `a_1_c_1` for the `$not` of two operators, which `b_1` and `b_1_c_1`
+    cannot serve; and none for an `$elemMatch` of two predicates, read
+    through `d.e_1` alone)."""
+    q = {"$or": [{"a": 3}, {"b": 5}], "c": {"$lt": 3}}
+
+    def plans(client: Any) -> tuple:
+        client.drop_database("rm826")
+        col = client.rm826.c
+        col.insert_many(
+            [
+                {"_id": i, "a": i % 100, "b": (i // 20) % 100, "c": i % 7, "d": [{"e": i % 5}]}
+                for i in range(2000)
+            ]
+        )
+        for keys in ("a", "b", [("a", 1), ("c", 1)], [("b", 1), ("c", 1)], "d.e"):
+            col.create_index(keys)
+        out = []
+        for filt in (
+            q,
+            {"a": {"$lt": 5}, "b": {"$not": {"$gt": 3, "$lt": 9}}},
+            {"d": {"$elemMatch": {"e": {"$lt": 2}, "f": None}}},
+        ):
+            reply = client.rm826.command(
+                "explain", {"find": "c", "filter": filt}, verbosity="queryPlanner"
+            )["queryPlanner"]
+            out.append(len(reply.get("rejectedPlans", [])))
+        for _ in range(2):
+            list(col.find(q))
+        out.append(len(list(col.aggregate([{"$planCacheStats": {}}]))))
+        return tuple(out)
+
+    assert plans(mongod) == (3, 1, 0, 1)
+    assert plans(rust_mongo) == plans(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_or_entry_with_or_pushdown_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sizes the entry for `{$or: [{a: 3}, {b: 5}], c: {$lt:
+    3}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1` at 9729 on macOS arm64;
+    this server left `estimatedSizeBytes` out (an `OrPushdownTag`)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"$or": [{"a": 3}, {"b": 5}], "c": {"$lt": 3}}
+
+    def sizes(client: Any) -> list:
+        client.drop_database("rm341_found")
+        col = client.rm341_found.c
+        col.insert_many(
+            [{"_id": i, "a": i % 100, "b": (i // 20) % 100, "c": i % 7} for i in range(2000)]
+        )
+        for keys in ("a", "b", [("a", 1), ("c", 1)], [("b", 1), ("c", 1)]):
+            col.create_index(keys)
+        for _ in range(2):
+            list(col.find(q))
+        return [e.get("estimatedSizeBytes") for e in col.aggregate([{"$planCacheStats": {}}])]
+
+    assert sizes(mongod) == [9729]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_a_not_of_several_predicates_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sizes the entry for `{a: {$lt: 5}, c: {$lt: 3}, b:
+    {$not: {$gt: 1, $lt: 90}}}` over `a_1` and `c_1` at 3618 on macOS
+    arm64; this server left `estimatedSizeBytes` out (a `$not` over several
+    predicates, canonically a `$nor` over an `$and`) until it built that tree."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"a": {"$lt": 5}, "c": {"$lt": 3}, "b": {"$not": {"$gt": 1, "$lt": 90}}}
+
+    def sizes(client: Any) -> list:
+        entries = _entries(client, ["a", "c"], lambda col: col.find(q))
+        return [e.get("estimatedSizeBytes") for e in entries]
+
+    assert sizes(mongod) == [3618]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_object_elem_match_of_two_predicates_read_from_its_index_reports_its_size(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 sizes the entry for `{a: {$lt: 50}, d: {$elemMatch: {e:
+    {$lt: 1}, f: null}}}` read from `d.e_1` at 4331 on macOS arm64 (the
+    predicate on `e` tagged, and the `AND` and `ELEM_MATCH_OBJECT` above
+    it); this server left `estimatedSizeBytes` out."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"a": {"$lt": 50}, "d": {"$elemMatch": {"e": {"$lt": 1}, "f": None}}}
+
+    def sizes(client: Any) -> list:
+        got = _with_d(client, lambda col: col.find(q))
+        return [
+            (e.get("estimatedSizeBytes"), _stages(e["cachedPlan"])[-1].get("indexName"))
+            for e in got
+        ]
+
+    assert sizes(mongod) == [(4331, "d.e_1")]
+    assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_a_clause_pushed_onto_a_branchs_leading_field_reports_its_size(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 sizes the entry for `{$or: [{a: 3}, {c: 5}], c: {$lt:
+    3}}` over `a_1`, `a_1_c_1` and `c_1` at 7061 on macOS arm64, `c` pushed
+    into both branches, onto `c_1`'s leading field as well; this server
+    left `estimatedSizeBytes` out (a pushed clause on a leading field)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"$or": [{"a": 3}, {"c": 5}], "c": {"$lt": 3}}
+
+    def sizes(client: Any) -> list:
+        entries = _entries(client, ["a", [("a", 1), ("c", 1)], "c"], lambda col: col.find(q))
+        return [e.get("estimatedSizeBytes") for e in entries]
+
+    assert sizes(mongod) == [7061]
+    assert sizes(rust_mongo) == sizes(mongod)

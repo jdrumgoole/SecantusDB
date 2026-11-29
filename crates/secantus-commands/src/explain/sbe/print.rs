@@ -27,7 +27,22 @@ impl Out {
         }
     }
 
+    /// Text whose lines start `level` indents in, as a stage at that depth
+    /// of a plan prints its expressions.
+    fn at(level: usize) -> Self {
+        Out {
+            text: String::new(),
+            indent: level,
+            fresh: false,
+        }
+    }
+
     fn push(&mut self, s: &str) {
+        // A `,` or `)` that starts a line takes back the last column of the
+        // indent, where the printer removes the space before it.
+        if self.fresh && s.starts_with([',', ')']) && self.text.ends_with(' ') {
+            self.text.pop();
+        }
         self.text.push_str(s);
         self.fresh = false;
     }
@@ -39,8 +54,17 @@ impl Out {
         }
     }
 
+    /// A new line; on a line that is still fresh, that line re-indented
+    /// instead, as mongod prints a nested `if` (`else if ...` ends both
+    /// blocks on one line; RM-693).
     fn newline(&mut self) {
-        self.text.push('\n');
+        let here = self.text.len() - self.text.rfind('\n').map_or(0, |i| i + 1);
+        if self.fresh && here != self.indent * 4 {
+            let start = self.text.rfind('\n').map_or(0, |i| i + 1);
+            self.text.truncate(start);
+        } else {
+            self.text.push('\n');
+        }
         for _ in 0..self.indent {
             self.text.push_str("    ");
         }
@@ -56,6 +80,7 @@ fn constant(v: &Option<Bson>) -> String {
         Some(Bson::Boolean(b)) => b.to_string(),
         Some(Bson::Int32(n)) => n.to_string(),
         Some(Bson::Int64(n)) => format!("{n}ll"),
+        Some(Bson::Undefined) => "undefined".to_string(),
         Some(Bson::Double(d)) => format!("{}L", g17(*d)),
         // Written as it is, with no escaping (`value_printer.cpp`).
         Some(Bson::String(s)) => format!("\"{s}\""),
@@ -152,10 +177,31 @@ fn expr(e: &Expr, out: &mut Out) {
             out.indent -= 1;
             out.newline();
         }
+        Expr::Let { frame, bind, body } => {
+            out.indent += 1;
+            out.newline();
+            out.push("let [");
+            out.indent += 1;
+            out.newline();
+            out.push(&format!("l{frame}.0 = "));
+            expr(bind, out);
+            out.space();
+            out.indent -= 1;
+            out.newline();
+            out.push("]");
+            out.space();
+            out.newline();
+            out.push("in ");
+            expr(body, out);
+            out.space();
+            out.indent -= 1;
+            out.newline();
+        }
         Expr::Lambda { frame, body } => {
             out.push(&format!("lambda(l{frame}.0) {{ "));
             expr(body, out);
-            out.push(" }");
+            out.space();
+            out.push("}");
         }
         Expr::TypeMatch(e, mask) => {
             out.push("typeMatch(");
@@ -168,16 +214,13 @@ fn expr(e: &Expr, out: &mut Out) {
             out.push(", int32)");
         }
         Expr::InList(s, _) => out.push(&format!("s{s}")),
-        Expr::ObjSpec { fields, open } => {
-            let (shape, ret) = if *open {
-                ("Open", "RetInput")
+        Expr::ObjSpec { fields, open, top } => {
+            let spec = obj_spec(fields, *open);
+            if *top {
+                out.push(&format!("MakeObjSpec({spec}, 0)"));
             } else {
-                ("Closed", "RetNothing")
-            };
-            out.push(&format!(
-                "MakeObjSpec([{}], {shape}, {ret}, 0)",
-                fields.join(", ")
-            ));
+                out.push(&format!("MakeObjSpec({spec})"));
+            }
         }
         Expr::SetSpec(names) => {
             let sets: Vec<String> = names
@@ -208,6 +251,7 @@ pub(super) fn in_list(values: &[Bson]) -> Option<String> {
 /// an int64 with no suffix, a double with a point or an exponent).
 pub(super) fn list_value(v: &Bson) -> Option<String> {
     Some(match v {
+        Bson::Null => "null".to_string(),
         Bson::Boolean(b) => b.to_string(),
         Bson::Int32(n) => n.to_string(),
         Bson::Int64(n) => n.to_string(),
@@ -249,19 +293,31 @@ fn op_text(op: BinOp) -> &'static str {
         BinOp::Div => "/",
         BinOp::LogicOr => "||",
         BinOp::LogicAnd => "&&",
+        BinOp::Cmp3w => "<=>",
+        BinOp::Add => "+",
     }
 }
 
-/// An expression's text, as a stage line prints it.
+/// An expression's text, as a stage line prints it at the top.
+#[cfg(test)]
 pub(super) fn expression(e: &Expr) -> String {
-    let mut out = Out::new();
+    expression_at(e, 0)
+}
+
+/// An expression's text in a stage line `level` indents deep: its lines
+/// start there, and a closing line sits one column short of the indent.
+fn expression_at(e: &Expr, level: usize) -> String {
+    let mut out = Out::at(level);
     expr(e, &mut out);
+    if out.fresh && level > 0 {
+        out.text.pop();
+    }
     out.text
 }
 
 /// An expression's text as `executionStats` lists it: with the separator
 /// after its last token, unless that ended a line.
-fn listed(e: &Expr) -> String {
+pub(super) fn listed(e: &Expr) -> String {
     let mut out = Out::new();
     expr(e, &mut out);
     out.space();
@@ -275,8 +331,13 @@ fn slots(list: &[u32]) -> String {
         .join(", ")
 }
 
+/// One line of a stage at `level` indents.
+fn push(lines: &mut Vec<String>, level: usize, text: String) {
+    lines.push(format!("{}{text}", "    ".repeat(level)));
+}
+
 /// One stage's line, then the lines of the stages under it.
-fn stage(st: &Stage, lines: &mut Vec<String>) {
+fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
     match st {
         Stage::IxSeek {
             node,
@@ -285,12 +346,61 @@ fn stage(st: &Stage, lines: &mut Vec<String>) {
             high,
             index,
             uuid,
+            fetch,
             ..
         } => {
-            lines.push(format!(
-                "[{node}] ixseek {} {} none s{record_id} none none [] @\"{uuid}\" @\"{index}\" true ",
-                key_string(low),
-                key_string(high)
+            let opt = |s: Option<u32>| s.map_or("none".to_string(), |s| format!("s{s}"));
+            push(
+                lines,
+                level,
+                format!(
+                    "[{node}] ixseek {} {} {} s{record_id} {} {} [] @\"{uuid}\" @\"{index}\" true ",
+                    key_string(low),
+                    key_string(high),
+                    opt(fetch.map(|f| f.0)),
+                    opt(fetch.map(|f| f.1)),
+                    opt(fetch.map(|f| f.2)),
+                ),
+            );
+        }
+        Stage::IxSeekBounds {
+            node,
+            low,
+            high,
+            record_id,
+            ident,
+            key,
+            snapshot,
+            index,
+            uuid,
+            ..
+        } => push(
+            lines,
+            level,
+            format!(
+                "[{node}] ixseek s{low} s{high} s{key} s{record_id} s{snapshot} s{ident} [] @\"{uuid}\" @\"{index}\" true "
+            ),
+        ),
+        Stage::UniqueRoaring { node, slot, input } => {
+            push(lines, level, format!("[{node}] unique_roaring s{slot} "));
+            stage(input, level, lines);
+        }
+        Stage::Seek {
+            node,
+            seek_record_id,
+            record,
+            record_id,
+            snapshot,
+            ident,
+            key,
+            key_pattern,
+            fields,
+            uuid,
+        } => {
+            let fields: Vec<String> = fields.iter().map(|(n, s)| format!("s{s} = {n}")).collect();
+            push(lines, level, format!(
+                "[{node}] seek s{seek_record_id} s{record} s{record_id} s{snapshot} s{ident} s{key} s{key_pattern} none none [{}] @\"{uuid}\" true false ",
+                fields.join(", ")
             ));
         }
         Stage::Scan {
@@ -299,10 +409,15 @@ fn stage(st: &Stage, lines: &mut Vec<String>) {
             record_id,
             fields,
             uuid,
+            range,
         } => {
             let fields: Vec<String> = fields.iter().map(|(n, s)| format!("s{s} = {n}")).collect();
-            lines.push(format!(
-                "[{node}] scan s{record} s{record_id} none none none none none none [{}] @\"{uuid}\" true false ",
+            let ends = match range {
+                Some((lo, hi, _)) => format!("s{lo} s{hi}"),
+                None => "none none".to_string(),
+            };
+            push(lines, level, format!(
+                "[{node}] scan s{record} s{record_id} none none none none {ends} [{}] @\"{uuid}\" true false ",
                 fields.join(", ")
             ));
         }
@@ -311,8 +426,12 @@ fn stage(st: &Stage, lines: &mut Vec<String>) {
             predicate,
             input,
         } => {
-            lines.push(format!("[{node}] filter {{{}}} ", expression(predicate)));
-            stage(input, lines);
+            push(
+                lines,
+                level,
+                format!("[{node}] filter {{{}}} ", expression_at(predicate, level)),
+            );
+            stage(input, level, lines);
         }
         Stage::LimitSkip {
             node,
@@ -323,22 +442,53 @@ fn stage(st: &Stage, lines: &mut Vec<String>) {
             let slot =
                 |a: &Option<(u32, i64)>| a.map_or("none".to_string(), |(s, _)| format!("s{s}"));
             match skip {
-                None => lines.push(format!("[{node}] limit {} ", slot(limit))),
-                Some(_) => lines.push(format!(
-                    "[{node}] limitskip {} {} ",
-                    slot(limit),
-                    slot(skip)
-                )),
+                None => push(lines, level, format!("[{node}] limit {} ", slot(limit))),
+                Some(_) => push(
+                    lines,
+                    level,
+                    format!("[{node}] limitskip {} {} ", slot(limit), slot(skip)),
+                ),
             }
-            stage(input, lines);
+            stage(input, level, lines);
         }
         Stage::Project { node, binds, input } => {
             let binds: Vec<String> = binds
                 .iter()
-                .map(|(s, e)| format!("s{s} = {}", expression(e)))
+                .map(|(s, e)| format!("s{s} = {}", expression_at(e, level)))
                 .collect();
-            lines.push(format!("[{node}] project [{}] ", binds.join(", ")));
-            stage(input, lines);
+            push(
+                lines,
+                level,
+                format!("[{node}] project [{}] ", binds.join(", ")),
+            );
+            stage(input, level, lines);
+        }
+        Stage::Sort {
+            node,
+            keys,
+            outputs,
+            limit,
+            limit_expr,
+            input,
+        } => {
+            let slots_of: Vec<u32> = keys.iter().map(|(s, _)| *s).collect();
+            let dirs: Vec<&str> = keys
+                .iter()
+                .map(|(_, d)| if *d { "desc" } else { "asc" })
+                .collect();
+            let mut line = format!(
+                "[{node}] sort [{}] [{}] [{}] ",
+                slots(&slots_of),
+                dirs.join(", "),
+                slots(outputs)
+            );
+            if let Some(e) = limit_expr {
+                line.push_str(&expression_at(e, level));
+            } else if let Some((s, _)) = limit {
+                line.push_str(&format!("s{s} "));
+            }
+            push(lines, level, line);
+            stage(input, level, lines);
         }
         Stage::Group {
             node,
@@ -349,37 +499,259 @@ fn stage(st: &Stage, lines: &mut Vec<String>) {
             let mut line = format!("[{node}] group [{}] [", slots(keys));
             let accs: Vec<String> = aggs
                 .iter()
-                .map(|a| format!("s{} = {}", a.slot, expression(&a.call())))
+                .map(|a| format!("s{} = {}", a.slot, expression_at(&a.call(), level)))
                 .collect();
             line.push_str(&accs.join(", "));
             line.push_str("] ");
             if !aggs.is_empty() {
                 let spills: Vec<u32> = aggs.iter().map(|a| a.spill).collect();
-                let merging: Vec<String> = aggs.iter().map(|a| expression(&a.merging)).collect();
+                let merging: Vec<String> = aggs
+                    .iter()
+                    .map(|a| expression_at(&a.merging, level))
+                    .collect();
                 line.push_str(&format!(
                     "spillSlots[{}] mergingExprs[{}] ",
                     slots(&spills),
                     merging.join(", ")
                 ));
             }
-            lines.push(line);
-            stage(input, lines);
+            push(lines, level, line);
+            stage(input, level, lines);
+        }
+        Stage::Coscan { node } => push(lines, level, format!("[{node}] coscan ")),
+        Stage::LimitLit { node, limit, input } => {
+            push(lines, level, format!("[{node}] limit {limit}ll "));
+            stage(input, level, lines);
+        }
+        Stage::Unwind {
+            node,
+            input_slot,
+            out,
+            index,
+            preserve,
+            input,
+        } => {
+            push(
+                lines,
+                level,
+                format!("[{node}] unwind s{out} s{index} s{input_slot} {preserve} "),
+            );
+            stage(input, level, lines);
+        }
+        Stage::Branch {
+            node,
+            predicate,
+            then_slots,
+            else_slots,
+            outputs,
+            then_,
+            else_,
+        } => {
+            push(
+                lines,
+                level,
+                format!(
+                    "[{node}] branch {{{}}} [{}] ",
+                    expression_at(predicate, level),
+                    slots(outputs)
+                ),
+            );
+            let mark = lines.len();
+            stage(then_, level, lines);
+            if let Some(first) = lines.get_mut(mark) {
+                let (pad, rest) = first.split_at(level * 4);
+                *first = format!("{pad}[{}] {rest}", slots(then_slots));
+            }
+            lines.push(" ".repeat(level * 4));
+            let mark = lines.len();
+            stage(else_, level, lines);
+            if let Some(first) = lines.get_mut(mark) {
+                let (pad, rest) = first.split_at(level * 4);
+                *first = format!("{pad}[{}] {rest}", slots(else_slots));
+            }
+        }
+        Stage::Union {
+            node,
+            inputs,
+            outputs,
+        } => {
+            push(
+                lines,
+                level,
+                format!("[{node}] union [{}] ", slots(outputs)),
+            );
+            for (i, (slots_of, input)) in inputs.iter().enumerate() {
+                push(
+                    lines,
+                    level + 1,
+                    format!("branch{i} [{}] ", slots(slots_of)),
+                );
+                stage(input, level + 2, lines);
+            }
+        }
+        Stage::Nlj {
+            node,
+            projects,
+            correlated,
+            outer,
+            inner,
+        }
+        | Stage::IndexJoin {
+            node,
+            projects,
+            correlated,
+            outer,
+            inner,
+            ..
+        } => {
+            push(
+                lines,
+                level,
+                format!(
+                    "[{node}] nlj inner [{}] [{}] ",
+                    slots(projects),
+                    slots(correlated)
+                ),
+            );
+            push(lines, level + 1, "left ".to_string());
+            stage(outer, level + 2, lines);
+            push(lines, level + 1, "right ".to_string());
+            stage(inner, level + 2, lines);
+        }
+        Stage::HashLookup {
+            node,
+            outer_key,
+            inner_key,
+            inner_value,
+            out,
+            outer,
+            inner,
+            collator,
+            ..
+        } => {
+            let collator = collator.map_or(String::new(), |c| format!("s{c} "));
+            push(
+                lines,
+                level,
+                format!("[{node}] hash_lookup [s{out} = addToArray(s{inner_value})] {collator}"),
+            );
+            push(lines, level + 1, format!("outer s{outer_key} "));
+            stage(outer, level + 2, lines);
+            push(
+                lines,
+                level + 1,
+                format!("inner s{inner_key} s{inner_value} "),
+            );
+            stage(inner, level + 2, lines);
         }
     }
 }
 
 /// A seek key as `debugPrint` prints a KeyString: `KS(` and its bytes in
 /// upper-case hex.
+/// The environment's array of the seek intervals of an index scan
+/// (RM-831): `[{"l" : KS(..), "h" : KS(..)}, ...]`.
+pub(super) fn seek_intervals(intervals: &[(Vec<u8>, Vec<u8>)]) -> String {
+    let parts: Vec<String> = intervals
+        .iter()
+        .map(|(l, h)| format!("{{\"l\" : {}, \"h\" : {}}}", key_string(l), key_string(h)))
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
 fn key_string(bytes: &[u8]) -> String {
     let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
     format!("KS({hex})")
 }
 
+/// A clustered collection's RecordId constant as the environment prints
+/// it: `RecordId(` and the KeyString of the `_id` (no TypeBits, no end
+/// byte) in lower-case hex (measured, mongod 8.2.11). `None` for an end a
+/// scan leaves open, whose printing was not measured.
+pub(super) fn record_id(v: &Bson) -> Option<String> {
+    use secantus_core::keystring::{Builder, Ordering, Version};
+    if matches!(v, Bson::MinKey | Bson::MaxKey) {
+        return None;
+    }
+    let mut b = Builder::new(Version::V1, Ordering::all_ascending());
+    b.append_bson_element(v).ok()?;
+    let hex: String = b.buffer().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("RecordId({hex})"))
+}
+
+/// Whether a stage in the tree prints its inputs as indented blocks.
+fn has_blocks(st: &Stage) -> bool {
+    matches!(
+        st,
+        Stage::HashLookup { .. }
+            | Stage::Nlj { .. }
+            | Stage::IndexJoin { .. }
+            | Stage::Branch { .. }
+            | Stage::Union { .. }
+    ) || st.inputs().into_iter().any(has_blocks)
+}
+
 /// `slotBasedPlan.stages`.
 pub(super) fn stages(root: &Stage) -> String {
     let mut lines = Vec::new();
-    stage(root, &mut lines);
-    lines.join("\n")
+    stage(root, 0, &mut lines);
+    // A stage with blocks under it (a join, a branch, a union) ends the
+    // text with the new line that closes the last block.
+    let mut text = lines.join("\n");
+    if has_blocks(root) {
+        text.push('\n');
+    }
+    text
+}
+
+/// What the scans and seeks under a join read: its `totalDocsExamined`,
+/// `totalKeysExamined`, `collectionScans`, `collectionSeeks`,
+/// `indexSeeks` and `indexesUsed`.
+#[derive(Default)]
+struct Tally {
+    docs: i64,
+    keys: i64,
+    scans: i64,
+    seeks: i64,
+    index_seeks: i64,
+    indexes: Vec<String>,
+}
+
+fn tally(stage: &Stage, counted: &Counted, t: &mut Tally) {
+    match stage {
+        Stage::Scan { .. } => {
+            t.docs += counted.reads;
+            t.scans += counted.opens.unwrap_or(1);
+        }
+        // A seek of each fetched document (RM-695).
+        Stage::Seek { .. } => {
+            t.docs += counted.reads;
+            t.seeks += counted.reads;
+        }
+        Stage::IxSeek { index, .. } | Stage::IxSeekBounds { index, .. } => {
+            t.keys += counted.keys;
+            t.index_seeks += counted.seeks;
+            t.indexes.push(index.clone());
+        }
+        _ => {}
+    }
+    for (input, below) in stage.inputs().into_iter().zip(counted.children()) {
+        tally(input, below, t);
+    }
+}
+
+/// The scan statistics a join stage lists first.
+fn join_stats(stage: &Stage, counted: &Counted, out: &mut Document) {
+    let mut t = Tally::default();
+    tally(stage, counted, &mut t);
+    out.insert("totalDocsExamined", super::number(t.docs));
+    out.insert("totalKeysExamined", super::number(t.keys));
+    out.insert("collectionScans", super::number(t.scans));
+    out.insert("collectionSeeks", super::number(t.seeks));
+    out.insert("indexScans", 0_i32);
+    out.insert("indexSeeks", super::number(t.index_seeks));
+    let used: Vec<Bson> = t.indexes.into_iter().map(Bson::String).collect();
+    out.insert("indexesUsed", used);
 }
 
 /// The fields `executionStats` adds for each kind of stage.
@@ -390,13 +762,21 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             low,
             high,
             index,
+            fetch,
             ..
         } => {
             out.insert("indexName", index.clone());
             out.insert("keysExamined", super::number(counted.keys));
             out.insert("seeks", super::number(counted.seeks));
             out.insert("numReads", super::number(counted.reads));
+            if let Some((key, _, _)) = fetch {
+                out.insert("indexKeySlot", super::number(*key as i64));
+            }
             out.insert("recordIdSlot", super::number(*record_id as i64));
+            if let Some((_, snapshot, ident)) = fetch {
+                out.insert("snapshotIdSlot", super::number(*snapshot as i64));
+                out.insert("indexIdentSlot", super::number(*ident as i64));
+            }
             out.insert("outputSlots", Bson::Array(vec![]));
             // `indexKeysToInclude`: a bitset of the key fields read into
             // slots, none here.
@@ -404,15 +784,75 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             out.insert("seekKeyLow", format!("{} ", key_string(low)));
             out.insert("seekKeyHigh", format!("{} ", key_string(high)));
         }
-        Stage::Scan {
+        Stage::IxSeekBounds {
+            low,
+            high,
+            record_id,
+            ident,
+            key,
+            snapshot,
+            index,
+            ..
+        } => {
+            out.insert("indexName", index.clone());
+            out.insert("keysExamined", super::number(counted.keys));
+            out.insert("seeks", super::number(counted.seeks));
+            out.insert("numReads", super::number(counted.reads));
+            out.insert("indexKeySlot", super::number(*key as i64));
+            out.insert("recordIdSlot", super::number(*record_id as i64));
+            out.insert("snapshotIdSlot", super::number(*snapshot as i64));
+            out.insert("indexIdentSlot", super::number(*ident as i64));
+            out.insert("outputSlots", Bson::Array(vec![]));
+            out.insert("indexKeysToInclude", "0".repeat(32));
+            out.insert("seekKeyLow", format!("s{low} "));
+            out.insert("seekKeyHigh", format!("s{high} "));
+        }
+        Stage::UniqueRoaring { slot, .. } => {
+            out.insert("dupsTested", super::number(counted.dups_tested));
+            out.insert("dupsDropped", super::number(counted.dups_dropped));
+            out.insert("keySlot", super::number(*slot as i64));
+        }
+        Stage::Seek {
+            seek_record_id,
             record,
             record_id,
+            snapshot,
+            ident,
+            key,
+            key_pattern,
             fields,
             ..
         } => {
             out.insert("numReads", super::number(counted.reads));
             out.insert("recordSlot", super::number(*record as i64));
             out.insert("recordIdSlot", super::number(*record_id as i64));
+            out.insert("seekRecordIdSlot", super::number(*seek_record_id as i64));
+            out.insert("snapshotIdSlot", super::number(*snapshot as i64));
+            out.insert("indexIdentSlot", super::number(*ident as i64));
+            out.insert("indexKeySlot", super::number(*key as i64));
+            out.insert("indexKeyPatternSlot", super::number(*key_pattern as i64));
+            let names: Vec<Bson> = fields
+                .iter()
+                .map(|(n, _)| Bson::String(n.clone()))
+                .collect();
+            let slots: Vec<Bson> = fields.iter().map(|(_, s)| Bson::Int64(*s as i64)).collect();
+            out.insert("scanFieldNames", names);
+            out.insert("scanFieldSlots", slots);
+        }
+        Stage::Scan {
+            record,
+            record_id,
+            fields,
+            range,
+            ..
+        } => {
+            out.insert("numReads", super::number(counted.reads));
+            out.insert("recordSlot", super::number(*record as i64));
+            out.insert("recordIdSlot", super::number(*record_id as i64));
+            if let Some((lo, hi, _)) = range {
+                out.insert("minRecordIdSlot", super::number(*lo as i64));
+                out.insert("maxRecordIdSlot", super::number(*hi as i64));
+            }
             let names: Vec<Bson> = fields
                 .iter()
                 .map(|(n, _)| Bson::String(n.clone()))
@@ -440,6 +880,100 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             }
             out.insert("projections", p);
         }
+        Stage::Sort { keys, outputs, .. } => {
+            // `SortStats`: the in-memory sort mongod runs under its default
+            // 100 MiB limit, never spilling here.
+            out.insert("memLimit", 104_857_600_i32);
+            out.insert("totalDataSizeSorted", 0_i32);
+            out.insert("usedDisk", false);
+            out.insert("spills", 0_i32);
+            out.insert("spilledDataStorageSize", 0_i32);
+            out.insert("spilledBytes", 0_i32);
+            out.insert("spilledRecords", 0_i32);
+            let mut order = Document::new();
+            for (s, d) in keys {
+                order.insert(s.to_string(), if *d { "desc" } else { "asc" });
+            }
+            out.insert("orderBySlots", order);
+            let outs: Vec<Bson> = outputs.iter().map(|s| Bson::Int64(*s as i64)).collect();
+            out.insert("outputSlots", outs);
+        }
+        Stage::Coscan { .. } => {}
+        Stage::LimitLit { limit, .. } => {
+            // A limit that was never opened reports no amount.
+            if counted.opens != Some(0) {
+                out.insert("limit", super::number(*limit));
+            }
+        }
+        Stage::Unwind {
+            input_slot,
+            out: out_slot,
+            index,
+            preserve,
+            ..
+        } => {
+            out.insert("inputSlot", super::number(*input_slot as i64));
+            out.insert("outSlot", super::number(*out_slot as i64));
+            out.insert("outIndexSlot", super::number(*index as i64));
+            out.insert("preserveNullAndEmptyArrays", i32::from(*preserve));
+        }
+        Stage::Branch {
+            predicate,
+            then_slots,
+            else_slots,
+            outputs,
+            ..
+        } => {
+            let list =
+                |v: &[u32]| -> Vec<Bson> { v.iter().map(|s| Bson::Int64(*s as i64)).collect() };
+            out.insert("numTested", super::number(counted.tested));
+            out.insert("thenBranchOpens", super::number(counted.then_opens));
+            let closes = |i: usize| counted.kids.get(i).and_then(|k| k.closes).unwrap_or(0);
+            out.insert("thenBranchCloses", super::number(closes(0)));
+            out.insert("elseBranchOpens", super::number(counted.else_opens));
+            out.insert("elseBranchCloses", super::number(closes(1)));
+            out.insert("filter", listed(predicate));
+            out.insert("thenSlots", list(then_slots));
+            out.insert("elseSlots", list(else_slots));
+            out.insert("outputSlots", list(outputs));
+        }
+        Stage::Union {
+            inputs, outputs, ..
+        } => {
+            let list =
+                |v: Vec<u32>| -> Vec<Bson> { v.iter().map(|s| Bson::Int64(*s as i64)).collect() };
+            out.insert(
+                "inputSlots",
+                list(inputs.iter().flat_map(|(s, _)| s.iter().copied()).collect()),
+            );
+            out.insert("outputSlots", list(outputs.clone()));
+        }
+        Stage::Nlj {
+            projects,
+            correlated,
+            ..
+        }
+        | Stage::IndexJoin {
+            projects,
+            correlated,
+            ..
+        } => {
+            let list =
+                |v: &[u32]| -> Vec<Bson> { v.iter().map(|s| Bson::Int64(*s as i64)).collect() };
+            join_stats(st, counted, out);
+            out.insert("innerOpens", super::number(counted.inner_opens));
+            out.insert("innerCloses", super::number(counted.inner_closes));
+            out.insert("outerProjects", list(projects));
+            out.insert("outerCorrelated", list(correlated));
+        }
+        Stage::HashLookup { .. } => {
+            join_stats(st, counted, out);
+            out.insert("usedDisk", false);
+            out.insert("spills", 0_i32);
+            out.insert("spilledRecords", 0_i32);
+            out.insert("spilledBytes", 0_i32);
+            out.insert("spilledDataStorageSize", 0_i32);
+        }
         Stage::Group { keys, aggs, .. } => {
             let keys: Vec<Bson> = keys.iter().map(|s| Bson::Int64(*s as i64)).collect();
             out.insert("groupBySlots", keys);
@@ -463,6 +997,24 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             out.insert("spilledDataStorageSize", 0_i32);
         }
     }
+}
+
+/// A `MakeObjSpec`'s fields and shape, `[d = MakeObj([e], Closed,
+/// RetNothing), y], Closed, RetNothing`, a path's inner levels nested.
+fn obj_spec(fields: &[super::expr::SpecField], open: bool) -> String {
+    let (shape, ret) = if open {
+        ("Open", "RetInput")
+    } else {
+        ("Closed", "RetNothing")
+    };
+    let names: Vec<String> = fields
+        .iter()
+        .map(|f| match &f.sub {
+            None => f.name.clone(),
+            Some(sub) => format!("{} = MakeObj({})", f.name, obj_spec(sub, open)),
+        })
+        .collect();
+    format!("[{}], {shape}, {ret}", names.join(", "))
 }
 
 #[cfg(test)]

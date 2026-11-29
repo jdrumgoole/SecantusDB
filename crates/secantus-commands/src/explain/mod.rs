@@ -222,7 +222,7 @@ fn resolve_hint(hint: Option<&Bson>, catalog: &[Arc<IndexInfo>]) -> Result<Hint,
         None | Some(Bson::Null) => Ok(Hint::None),
         Some(given @ Bson::String(name)) => catalog
             .iter()
-            .find(|ix| &ix.name == name)
+            .find(|ix| ix.clustered.as_ref().unwrap_or(&ix.name) == name)
             .map(|ix| Hint::Index(ix.name.clone()))
             .ok_or_else(|| bad_hint(given)),
         Some(Bson::Document(d)) if d.is_empty() => Ok(Hint::None),
@@ -257,7 +257,9 @@ pub(crate) enum TableScan {
 /// Whether `plan` reads the collection rather than an index.
 fn scans_collection(plan: &Node) -> bool {
     match plan {
-        Node::CollScan { .. } => true,
+        // A scan between two `_id`s of a clustered collection reads no more
+        // than an index scan would (`collscanIsBounded`).
+        Node::CollScan { range, .. } => range.is_none(),
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
         | Node::Skip(_, input)
@@ -326,6 +328,7 @@ pub(crate) fn plans_table_scan(
         hint: hint.clone(),
         collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -336,6 +339,277 @@ pub(crate) fn plans_table_scan(
         trial: None,
     };
     Ok(table_scan(&plan::plan(&q, &catalog), &hint))
+}
+
+/// The access mongod's planner takes to the buckets of a time-series
+/// collection for a read (RM-701).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BucketAccess {
+    /// The buckets in order, a collection scan.
+    Scan,
+    /// One index over the buckets, by name: FETCH over its IXSCAN, with
+    /// its bounds where it is a plain ascending scan they can be read in.
+    Index(String, Option<crate::ts_buckets::UnionScan>),
+    /// An `OR` of index scans over the buckets, each child read to its end
+    /// in turn (an `$or` every branch of which an index answers).
+    Union(Vec<crate::ts_buckets::UnionScan>),
+    /// A plan this planner cannot tell from mongod's without a trial run of
+    /// several candidates, or one that is not a plain index scan.
+    Unsure,
+}
+
+/// How mongod's planner reads the buckets for a read, and what its trial
+/// left buffered.
+#[derive(Debug)]
+pub(crate) struct BucketPlan {
+    pub access: BucketAccess,
+    /// The buckets the winner of a trial between several plans handed over
+    /// in it (`MultiPlanStage`): the cursor stage's first buffer holds them
+    /// all (measured 8.2.11, 2026-11-28: 20, 40, 100 and 101 buckets for
+    /// 20, 40, 100 and 300 that match, against 32 with one plan). 0 when no
+    /// trial ran.
+    pub buffered: usize,
+}
+
+/// The plan for `bucket_filter`, a read's bucket-level predicates, over
+/// the indexes of `system.buckets.<coll>` named in `only` and its clustered
+/// `_id` (a filter on the time field bounds it), planned with `hint` (an
+/// index by name) and `collation`. Where several plans could answer it,
+/// mongod's trial runs them over the buckets (RM-701, RM-810).
+pub(crate) fn bucket_access(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    buckets: &str,
+    bucket_filter: &Document,
+    only: &[String],
+    hint: Option<&str>,
+    collation: Option<&Collation>,
+) -> Result<BucketPlan, CommandError> {
+    let unsure = BucketPlan {
+        access: BucketAccess::Unsure,
+        buffered: 0,
+    };
+    let catalog: Vec<_> = catalog(storage, db, buckets, None)
+        .map_err(command_error)?
+        .into_iter()
+        .filter(|ix| ix.clustered.is_some() || only.contains(&ix.name))
+        .collect();
+    let hint = match hint {
+        Some(name) if catalog.iter().any(|ix| ix.name == name) => Hint::Index(name.to_string()),
+        Some(_) => return Ok(unsure),
+        None => Hint::None,
+    };
+    let canonical = parsed::parsed_query(bucket_filter);
+    // mongod proves a bucket filter's `$_internalExpr` comparisons against a
+    // partial index's as the comparisons they say (measured 8.2.11,
+    // 2026-11-26: `v < 3000, v > 5` is an index scan beside a partial
+    // filter of `v > 5`).
+    let as_query = as_comparisons(bucket_filter);
+    let implies =
+        |partial: &Document| storage.query_implies_partial(&as_query, &as_comparisons(partial));
+    let q = Query {
+        canonical: &canonical,
+        sort: None,
+        projection: None,
+        skip: 0,
+        limit: 0,
+        hint: hint.clone(),
+        collation,
+        min_max: false,
+        clustered_ends: None,
+        return_key: false,
+        show_record_id: false,
+        batch_size: false,
+        keys_only: false,
+        wanted: None,
+        sbe: false,
+        implies: &implies,
+        trial: None,
+    };
+    // An `$or` is planned under a SUBPLAN (measured 8.2.11, 2026-11-26):
+    // `v < 100 or v > 3900` beside `{v: 1}` has a branch no index bounds, so
+    // one scan of the buckets (63 after the delete, as with no index), and
+    // `v < 100 or v < 50` is one index scan. One that is the whole read is
+    // its SUBPLAN's `OR` of its branches' scans (`v < 100 or w < 100` beside
+    // `{v: 1}` and `{w: 1}`, 112 after the delete); beside another clause
+    // the `OR` is one candidate of several.
+    let alone = bucket_filter.len() == 1 && bucket_filter.contains_key("$or");
+    // Several candidates, the clustered scan among them where the filter
+    // bounds the bucket `_id`, are a trial between them.
+    if hint == Hint::None && plan::contested(&q, &catalog) {
+        let vars = secantus_core::vars::Vars::new();
+        let ask = order::Ask {
+            db,
+            coll: buckets,
+            filter: bucket_filter,
+            sort: None,
+            hint: None,
+            collation,
+            vars: &vars,
+            limit: 0,
+            asked: crate::near::Asked {
+                cached: true,
+                ..Default::default()
+            },
+        };
+        let Some((node, buffer)) =
+            order::tried(storage, &ask, &q, &catalog, &canonical, true).map_err(command_error)?
+        else {
+            return Ok(unsure);
+        };
+        let access = match node {
+            Node::Subplan(inner) => access_of(*inner, alone),
+            node => access_of(node, true),
+        };
+        return Ok(BucketPlan {
+            access,
+            buffered: buffer.map_or(0, |b| b.results),
+        });
+    }
+    let access = match plan::plan(&q, &catalog) {
+        Node::Subplan(inner) => access_of(*inner, alone),
+        node => access_of(node, false),
+    };
+    Ok(BucketPlan {
+        access,
+        buffered: 0,
+    })
+}
+
+/// The children of an `OR` of index scans (under a FETCH that may recheck),
+/// as a bucket read goes through them; `None` when a child is anything but
+/// an ascending, bounded scan of a plain index whose keys are its values.
+fn union_of(node: &Node) -> Option<Vec<crate::ts_buckets::UnionScan>> {
+    let (top, or) = match node {
+        Node::Fetch { filter, input } => (filter.clone(), &**input),
+        other => (None, other),
+    };
+    let Node::Or(children) = or else { return None };
+    children
+        .iter()
+        .map(|child| bounded_scan(child, top.clone()))
+        .collect()
+}
+
+/// One ascending, bounded scan of a plain index whose keys are its values
+/// (under a FETCH that may recheck), as a bucket read goes through it, with
+/// `top` rechecked on what it returns too.
+fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets::UnionScan> {
+    use crate::ts_buckets::{EncodedInterval, UnionScan};
+    let (own, scan) = match child {
+        Node::Fetch { filter, input } => (filter.clone(), &**input),
+        other => (None, other),
+    };
+    let Node::IxScan(ix) = scan else { return None };
+    let index = &ix.index;
+    if ix.backward
+        || ix.no_bounds
+        || !index.plain
+        || index.collation.is_some()
+        || index.is_multikey()
+        || index.fields().iter().any(|(_, dir)| *dir < 0)
+    {
+        return None;
+    }
+    let bounds = ix
+        .bounds
+        .iter()
+        .map(|list| {
+            list.iter()
+                .map(|i| EncodedInterval {
+                    lo: bounds::sort_key(&i.lo),
+                    lo_incl: i.lo_incl,
+                    hi: bounds::sort_key(&i.hi),
+                    hi_incl: i.hi_incl,
+                })
+                .collect()
+        })
+        .collect();
+    Some(UnionScan {
+        index: index.name.clone(),
+        bounds,
+        filters: [ix.filter.clone(), own, top]
+            .into_iter()
+            .flatten()
+            .collect(),
+    })
+}
+
+/// How a bucket read goes through the plan `node`.
+fn access_of(node: Node, union: bool) -> BucketAccess {
+    if union {
+        if let Some(children) = union_of(&node) {
+            return BucketAccess::Union(children);
+        }
+    }
+    match node {
+        Node::CollScan { .. } => BucketAccess::Scan,
+        Node::Fetch { ref input, .. } => match &**input {
+            Node::IxScan(scan) => {
+                BucketAccess::Index(scan.index.name.clone(), bounded_scan(&node, None))
+            }
+            _ => BucketAccess::Unsure,
+        },
+        _ => BucketAccess::Unsure,
+    }
+}
+
+/// `filter` with its `$_internalExpr` comparisons as the plain ones, and a
+/// top-level `$and` of distinct fields flattened into one document, so the
+/// implication test of the partial index reads either.
+fn as_comparisons(filter: &Document) -> Document {
+    fn rename(v: &Bson) -> Bson {
+        match v {
+            Bson::Document(d) => Bson::Document(
+                d.iter()
+                    .map(|(k, v)| {
+                        let k = match k.as_str() {
+                            "$_internalExprEq" => "$eq",
+                            "$_internalExprGt" => "$gt",
+                            "$_internalExprGte" => "$gte",
+                            "$_internalExprLt" => "$lt",
+                            "$_internalExprLte" => "$lte",
+                            other => other,
+                        };
+                        (k.to_string(), rename(v))
+                    })
+                    .collect(),
+            ),
+            Bson::Array(a) => Bson::Array(a.iter().map(rename).collect()),
+            other => other.clone(),
+        }
+    }
+    let Bson::Document(renamed) = rename(&Bson::Document(filter.clone())) else {
+        return filter.clone();
+    };
+    let mut out = Document::new();
+    for (k, v) in renamed {
+        match (k.as_str(), &v) {
+            ("$and", Bson::Array(items))
+                if items.iter().all(|i| {
+                    i.as_document()
+                        .is_some_and(|d| d.keys().all(|k| !k.starts_with('$')))
+                }) =>
+            {
+                let mut merged = Document::new();
+                let mut distinct = true;
+                for item in items.iter().filter_map(Bson::as_document) {
+                    for (ik, iv) in item {
+                        distinct &= merged.insert(ik.clone(), iv.clone()).is_none();
+                    }
+                }
+                if distinct {
+                    out.extend(merged);
+                } else {
+                    out.insert(k, v);
+                }
+            }
+            _ => {
+                out.insert(k, v);
+            }
+        }
+    }
+    out
 }
 
 /// The filter and sort of the query an aggregate's leading stages make, as
@@ -669,7 +943,18 @@ fn catalog(
                 })
             });
         let is_wildcard = wildcard.is_some();
+        // The `_id` index of a clustered collection is the table itself: a
+        // hint names it as the collection was created with.
+        let clustered = (name == "_id_")
+            .then(|| storage.get_collection_options(db, coll).ok())
+            .flatten()
+            .and_then(|options| match options.get("clusteredIndex") {
+                Some(Bson::Document(c)) => Some(c.get_str("name").unwrap_or("_id_").to_string()),
+                Some(_) => Some("_id_".to_string()),
+                None => None,
+            });
         catalog.push(Arc::new(IndexInfo {
+            clustered,
             wildcard,
             unique: name == "_id_" || spec.get_bool("unique").unwrap_or(false),
             sparse: secantus_core::index_keys::spec_flag(spec, "sparse"),
@@ -873,6 +1158,11 @@ fn plan_for(
         hint,
         collation,
         min_max: s.min_max.is_some(),
+        // `min` / `max` of a hinted clustered key bound its scan by `_id`.
+        clustered_ends: s.min_max.map(|_| {
+            let end = |f: &str| s.options.get_document(f).ok().and_then(|d| d.get("_id"));
+            (end("min"), end("max"))
+        }),
         return_key: s.return_key,
         show_record_id: s.show_record_id,
         batch_size: s.batch_size,
@@ -1035,7 +1325,14 @@ fn cache_key_of(
     let full = catalog(storage, db, &s.coll, None).ok()?;
     let implies = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
     let sbe = front_runs_in_sbe(storage, db, s, collation, pipeline);
+    let group = s.distinct_group.as_ref();
     let (projection, distinct) = match &s.kind {
+        // A `$group` read by a DISTINCT_SCAN is keyed with the fields it
+        // reads and its key (RM-697).
+        Kind::Find if group.is_some() => (
+            group.map(|g| &g.projection),
+            group.map(|g| g.field.as_str()),
+        ),
         Kind::Find => (s.projection.as_ref(), None),
         // A `distinct` SBE runs is keyed as the `find` of its query
         // (measured 8.2.11, 2026-11-14: `eqx||||fs`; RM-542).
@@ -1043,11 +1340,16 @@ fn cache_key_of(
         Kind::Distinct(key) => (None, Some(key.as_str())),
         _ => (None, None),
     };
+    let sort = match group {
+        Some(g) => g.sort.as_ref(),
+        None => s.sort.as_ref(),
+    };
     let parts = cache_key::Parts {
-        sort: s.sort.as_ref().filter(|d| !d.is_empty()),
+        sort: sort.filter(|d| !d.is_empty()),
         projection,
         collation,
         distinct,
+        distinct_backward: group.is_some_and(|g| g.last),
         sbe,
         subplanner: false,
     };
@@ -1250,6 +1552,7 @@ pub(crate) fn distinct_group_read(
             hint,
             collation,
             min_max: false,
+            clustered_ends: None,
             return_key: false,
             show_record_id: false,
             batch_size: false,
@@ -1359,6 +1662,19 @@ fn distinct_group_with(
         root.insert(name.clone(), arg.clone());
     }
     let last = last.unwrap_or(false);
+    let mut group_projection = Document::new();
+    for f in &reads {
+        group_projection.insert(f.clone(), 1_i32);
+    }
+    if !reads.iter().any(|r| r == "_id") {
+        group_projection.insert("_id", 0_i32);
+    }
+    let group_key = shape::DistinctGroupKey {
+        field: field.clone(),
+        sort: s.sort.clone(),
+        projection: group_projection,
+        last,
+    };
     let mut asked = s.clone();
     asked.kind = Kind::Distinct(field.clone());
     asked.sort = None;
@@ -1536,6 +1852,7 @@ fn distinct_group_with(
                 shape.sort = None;
                 shape.projection = None;
                 shape.rest[0] = doc! { "$groupByDistinctScan": { "newRoot": root } };
+                shape.distinct_group = Some(group_key);
                 return Ok(Some((shape, plans[at].clone(), ranked)));
             }
         }
@@ -1576,6 +1893,7 @@ fn distinct_group_with(
     shape.sort = None;
     shape.projection = None;
     shape.rest[0] = doc! { "$groupByDistinctScan": { "newRoot": root } };
+    shape.distinct_group = Some(group_key);
     Ok(Some((shape, plan, ranked)))
 }
 
@@ -1621,18 +1939,25 @@ fn set_aside(st: &mut Stats) {
     }
 }
 
-/// Raise each counter of `run` to what `trial` counted in the same stage.
 /// A `$cursor`'s plan, saved when the cursor is prepared and after each
 /// batch it loads, restored before each (`DocumentSourceCursor::loadBatch`).
-/// The plan here ran to its end; where the stages after the cursor stopped
-/// pulling first, mongod's stopped with them, and the run's work counts are
-/// not its: they are left out (RM-692).
-fn cursor_yields(run: &mut Stats, pulled: Option<i64>) {
-    if pulled.is_some_and(|p| p < run.n_returned) {
-        strip_work(run);
-        return;
+/// Where the stages after the cursor stopped pulling at `pulled`, the
+/// cursor loaded only the batches that reached it, and its plan stopped
+/// there: the run is replayed to that point (RM-692). Where the plan holds
+/// a stage that replay does not step, its work counts are left out.
+fn cursor_yields(run: &mut Stats, pulled: Option<i64>, plan: &Node, env: &exec::Env) {
+    let demand = pulled.filter(|p| *p < run.n_returned);
+    if let Some(p) = demand {
+        let (loaded, _, _) = sbe::batches(run.n_returned, Some(p));
+        match trial::worked_until(plan, env, loaded) {
+            Some(stopped) => *run = stopped,
+            None => {
+                strip_work(run);
+                return;
+            }
+        }
     }
-    let (_, loads, _) = sbe::batches(run.n_returned, None);
+    let (_, loads, _) = sbe::batches(run.n_returned, demand);
     stream::yielded(
         run,
         stream::Yields {
@@ -1649,6 +1974,7 @@ fn strip_work(stats: &mut Stats) {
     }
 }
 
+/// Raise each counter of `run` to what `trial` counted in the same stage.
 fn at_least(run: &mut Stats, trial: &Stats) {
     run.n_returned = run.n_returned.max(trial.n_returned);
     run.keys = run.keys.max(trial.keys);
@@ -1693,6 +2019,83 @@ fn tried_plans(s: &Shape, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
         .collect()
 }
 
+/// mongod builds an executed explain's `winningPlan` from the stages that
+/// ran, so a GEO_NEAR stage lists there the FETCH over IXSCAN of each ring
+/// it searched, without their counts (measured 8.2.11, RM-780); the
+/// `queryPlanner` verbosity, which runs nothing, lists none.
+fn near_stages_into_plan(planner: &mut Document, executed: &Document) {
+    fn walk(plan: &mut Document, ran: &Document) {
+        let near = matches!(
+            plan.get_str("stage"),
+            Ok("GEO_NEAR_2D" | "GEO_NEAR_2DSPHERE")
+        );
+        if near && ran.get_str("stage") == plan.get_str("stage") {
+            if let Ok(rings) = ran.get_array("inputStages") {
+                let listed: Vec<Bson> = rings
+                    .iter()
+                    .filter_map(Bson::as_document)
+                    .map(|r| Bson::Document(without_counts(r)))
+                    .collect();
+                plan.insert("inputStages", listed);
+            }
+            return;
+        }
+        if let (Ok(p), Ok(r)) = (
+            plan.get_document_mut("inputStage"),
+            ran.get_document("inputStage"),
+        ) {
+            walk(p, r);
+        }
+        if let (Ok(ps), Ok(rs)) = (
+            plan.get_array_mut("inputStages"),
+            ran.get_array("inputStages"),
+        ) {
+            for (p, r) in ps.iter_mut().zip(rs) {
+                if let (Bson::Document(p), Bson::Document(r)) = (p, r) {
+                    walk(p, r);
+                }
+            }
+        }
+    }
+    fn without_counts(stage: &Document) -> Document {
+        const COUNTS: [&str; 15] = [
+            "nReturned",
+            "executionTimeMillisEstimate",
+            "works",
+            "advanced",
+            "needTime",
+            "needYield",
+            "saveState",
+            "restoreState",
+            "isEOF",
+            "keysExamined",
+            "seeks",
+            "dupsTested",
+            "dupsDropped",
+            "docsExamined",
+            "alreadyHasObj",
+        ];
+        let mut out = Document::new();
+        for (k, v) in stage {
+            if COUNTS.contains(&k.as_str()) {
+                continue;
+            }
+            let v = match v {
+                Bson::Document(d) if k == "inputStage" => Bson::Document(without_counts(d)),
+                other => other.clone(),
+            };
+            out.insert(k.clone(), v);
+        }
+        out
+    }
+    if let (Ok(plan), Ok(ran)) = (
+        planner.get_document_mut("winningPlan"),
+        executed.get_document("executionStages"),
+    ) {
+        walk(plan, ran);
+    }
+}
+
 fn execution_stats(
     plan: &Node,
     stats: &Stats,
@@ -1713,40 +2116,50 @@ fn execution_stats(
         "executionStages": stages,
     };
     if verbosity == Verbosity::AllPlans {
-        let entries: Vec<Bson> = tried
-            .iter()
-            .enumerate()
-            .map(|(at, (node, score, st))| {
-                // mongod's write stage is one object, shared by every plan:
-                // the plans it rejected show the counts of the run that
-                // followed, the winner the counts it had during the trial.
-                let mut st = st.clone();
-                if at > 0 && matches!(node, Node::Update(_) | Node::Delete { .. }) {
-                    st.extra = stats.extra.clone();
-                    st.n_returned = stats.n_returned;
-                }
-                // A plan the trial rejected is saved once more when it is
-                // set aside (measured 8.2.11: `saveState` 1 on each of its
-                // stages, the winner's 0).
-                if at > 0 {
-                    set_aside(&mut st);
-                }
-                let (keys, docs) = st.totals();
-                let mut stages = doc! { "isCached": cached(node) };
-                stages.extend(node.to_doc(Some(&st)));
-                Bson::Document(doc! {
-                    "nReturned": num(st.n_returned),
-                    "executionTimeMillisEstimate": 0_i32,
-                    "totalKeysExamined": num(keys),
-                    "totalDocsExamined": num(docs),
-                    "score": *score,
-                    "executionStages": stages,
-                })
-            })
-            .collect();
+        let entries = all_plans_entries(tried, stats, &cached);
         out.insert("allPlansExecution", entries);
     }
     out
+}
+
+/// `allPlansExecution`: each plan the trial ran, with the counts it had
+/// during the trial (`stats`: the winner's run, for a write stage).
+fn all_plans_entries(
+    tried: &[(Node, f64, Stats)],
+    stats: &Stats,
+    cached: &dyn Fn(&Node) -> bool,
+) -> Vec<Bson> {
+    tried
+        .iter()
+        .enumerate()
+        .map(|(at, (node, score, st))| {
+            // mongod's write stage is one object, shared by every plan:
+            // the plans it rejected show the counts of the run that
+            // followed, the winner the counts it had during the trial.
+            let mut st = st.clone();
+            if at > 0 && matches!(node, Node::Update(_) | Node::Delete { .. }) {
+                st.extra = stats.extra.clone();
+                st.n_returned = stats.n_returned;
+            }
+            // A plan the trial rejected is saved once more when it is
+            // set aside (measured 8.2.11: `saveState` 1 on each of its
+            // stages, the winner's 0).
+            if at > 0 {
+                set_aside(&mut st);
+            }
+            let (keys, docs) = st.totals();
+            let mut stages = doc! { "isCached": cached(node) };
+            stages.extend(node.to_doc(Some(&st)));
+            Bson::Document(doc! {
+                "nReturned": num(st.n_returned),
+                "executionTimeMillisEstimate": 0_i32,
+                "totalKeysExamined": num(keys),
+                "totalDocsExamined": num(docs),
+                "score": *score,
+                "executionStages": stages,
+            })
+        })
+        .collect()
 }
 
 fn server_info(ctx: &CommandContext) -> Document {
@@ -1789,10 +2202,30 @@ pub(crate) fn server_parameters(own: bool) -> Document {
     }
 }
 
+/// `pipeline` as far as stage `i`, run to measure that stage: a `$sort`
+/// takes the `$limit` behind it (`extractLimitForPushdown`) and keeps only
+/// that many, as in the whole run, or its counters are those of a sort of
+/// everything (mongod 8.2.11: 490 bytes for the top two of three
+/// `$documents` documents, not 735; RM-516, RM-689).
+pub(crate) fn run_through(pipeline: &[Document], i: usize) -> Vec<Document> {
+    let mut prefix = pipeline[..=i].to_vec();
+    if pipeline[i].contains_key("$sort") {
+        let after: Vec<Bson> = pipeline[i + 1..]
+            .iter()
+            .cloned()
+            .map(Bson::Document)
+            .collect();
+        if let Some(k) = secantus_core::aggregate::limit_for_pushdown(&after) {
+            prefix.push(doc! { "$limit": i64::try_from(k).unwrap_or(i64::MAX) });
+        }
+    }
+    prefix
+}
+
 /// A blocking stage's memory and spill counters in an explain, as mongod
 /// 8.2.11 lists them: a `$sort`'s, a `$group`'s, and a
 /// `$_internalSetWindowFields`'s (RM-328).
-fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlimit::SpillReport) {
+pub(super) fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlimit::SpillReport) {
     match stage.keys().next().map(String::as_str) {
         Some("$sort") => {
             stage.insert(
@@ -1862,7 +2295,7 @@ fn count_through(
 }
 
 /// [`count_through`], and what the run spilled (RM-315).
-fn count_and_spills(
+pub(super) fn count_and_spills(
     ctx: &mut CommandContext,
     target: &Bson,
     pipeline: &[Document],
@@ -1879,6 +2312,17 @@ fn count_inline(
     pipeline: &[Document],
     options: &Document,
 ) -> i64 {
+    documents_through(ctx, target, pipeline, options).len() as i64
+}
+
+/// The documents that come out of `pipeline` over `target`, run as
+/// [`count_through`] runs it (a `$lookup`'s outer documents, RM-682).
+fn documents_through(
+    ctx: &mut CommandContext,
+    target: &Bson,
+    pipeline: &[Document],
+    options: &Document,
+) -> Vec<Bson> {
     // The window's `$sort` runs as the `$sort` it is, a `$match` moved
     // ahead of a `$replaceRoot` as the `$match` it is, and a `$count` as
     // the `$group` and `$project` mongod runs, whose `$group` reports its
@@ -1937,17 +2381,17 @@ fn count_inline(
         run()
     };
     let Ok(reply) = reply else {
-        return 0;
+        return Vec::new();
     };
     let Ok(cursor) = reply.get_document("cursor") else {
-        return 0;
+        return Vec::new();
     };
     if let Some(id) = cursor.get("id").and_then(as_i64).filter(|id| *id != 0) {
         if let Ok(cursors) = ctx.cursors() {
             cursors.kill(&[id]);
         }
     }
-    cursor.get_array("firstBatch").map_or(0, |b| b.len() as i64)
+    cursor.get_array("firstBatch").cloned().unwrap_or_default()
 }
 
 /// Whether a stage hands each document on as it reads it.
@@ -2049,6 +2493,10 @@ struct Request {
     echo: Document,
     /// The whole pipeline when the command is one, for per-stage counts.
     pipeline: Vec<Document>,
+    /// The `parsedQuery` of a leading `$geoNear`, which mongod lists as a
+    /// `$geoNearCursor` stage planning the stage's query and near leaf
+    /// (RM-787).
+    geo_near: Option<Document>,
 }
 
 /// Plan and, above `queryPlanner`, run one request; assemble the reply.
@@ -2194,6 +2642,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         planner.insert("rejectedPlans", rejected);
     }
     if let Some(front) = pushed_down {
+        // The plan fetches from an index scan (RM-695).
+        let mut fetched = false;
         let built = if t.exists {
             // The plan the trial chose is a forward collection scan: the
             // query in front of the group is that scan's filter and paging.
@@ -2201,40 +2651,102 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 plan.without_paging(),
                 Node::CollScan {
                     backward: false,
+                    range: None,
                     ..
                 }
             );
-            let parsed = parsed::parsed_query(&s.filter);
+            // A forward scan of a clustered collection between two `_id`s
+            // (RM-820): the scan is bounded, and its filter is what the
+            // range left of the query.
+            let range = match plan.without_paging() {
+                Node::CollScan {
+                    backward: false,
+                    range: Some(r),
+                    filter,
+                } if front.lookups.is_empty() => Some((r.clone(), filter.clone())),
+                _ => None,
+            };
+            let parsed = match &range {
+                Some((_, left)) => left.clone().unwrap_or_default(),
+                None => parsed::parsed_query(&s.filter),
+            };
             // The one plan is an index scan whose documents need no fetch:
             // a group that reads no field counts its keys (RM-072).
-            let seek = (tried.len() <= 1 && s.skip == 0 && s.limit == 0)
-                .then(|| count_seek(&plan))
+            // A fetch with a filter of its own is planned the same way
+            // whether or not other plans were tried (RM-695).
+            let seek = (front.lookups.is_empty() && s.skip == 0 && s.limit == 0)
+                .then(|| {
+                    (tried.len() <= 1)
+                        .then(|| count_seek(&plan))
+                        .flatten()
+                        .or_else(|| fetch_seek(&plan))
+                })
                 .flatten();
-            let filter = if seek.is_some() {
-                None
-            } else {
-                sbe::Filter::parse_find(&parsed, &s.filter)
+            // A fetch's filter is what the index left of the query (RM-695).
+            let filter = match &seek {
+                Some(sk) => sk
+                    .fetch_filter
+                    .as_ref()
+                    .and_then(|f| sbe::Filter::parse_find(&parsed::parsed_query(f), f)),
+                None => match &range {
+                    Some((_, None)) => None,
+                    Some((_, Some(left))) => sbe::Filter::parse_find(&parsed, left),
+                    None => sbe::Filter::parse_find(&parsed, &s.filter),
+                },
             };
+            fetched = seek.as_ref().is_some_and(|sk| sk.fetched);
+            let left_empty = matches!(&range, Some((_, None)));
             let on = sbe::Front {
                 parsed,
                 filter,
                 skip: s.skip,
                 limit: s.limit,
                 seek,
+                range: range.map(|(r, _)| r),
             };
-            let filtered = s.filter.is_empty() || on.filter.is_some();
+            let filtered = s.filter.is_empty() || left_empty || on.filter.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             let last = front.tail.is_empty() && s.rest.len() == front.pushed;
-            front
-                .group
-                .as_ref()
-                .filter(|_| (forward_scan && filtered) || on.seek.is_some())
-                .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
+            if front.lookups.is_empty() {
+                front
+                    .group
+                    .as_ref()
+                    .filter(|_| {
+                        ((forward_scan || on.range.is_some()) && filtered) || on.seek.is_some()
+                    })
+                    .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
+            } else if (forward_scan || sorted_scan(s, &plan).is_some()) && filtered {
+                let sort = sorted_scan(s, &plan);
+                t.docs(storage)
+                    .ok()
+                    .and_then(|local| {
+                        let disk =
+                            !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
+                        lookup_joins(ctx, &front.lookups, local, disk, collation.as_ref())
+                    })
+                    .and_then(|joins| {
+                        sbe::lookup_plan(
+                            &uuid,
+                            &on,
+                            &joins,
+                            last,
+                            collation.as_ref(),
+                            sort.as_deref(),
+                        )
+                    })
+            } else {
+                None
+            }
         } else {
             Some(sbe::eof_plan())
         };
         if let Some(built) = built {
-            let is_cached = cache.as_ref().is_some_and(|c| c.cached(&plan));
+            // An SBE plan chosen by the classic multi-planner is not in the
+            // SBE plan cache, whatever the classic cache holds; the trial's
+            // plans are listed as the classic ones ran (measured 8.2.11).
+            let is_cached = !fetched && cache.as_ref().is_some_and(|c| c.cached(&plan));
+            let trials = (fetched && tried.len() > 1)
+                .then(|| all_plans_entries(&tried, &tried[0].2, &|_: &Node| false));
             let sbe = Pushed {
                 plan: &built,
                 pushed: front.pushed,
@@ -2244,6 +2756,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 stage_counts: &stage_counts,
                 cursor_pulled,
                 stage_spills: &stage_spills,
+                trials,
             };
             return sbe_reply(r, planner, &sbe, verbosity, ctx);
         }
@@ -2268,29 +2781,73 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 plan.without_paging(),
                 Node::CollScan {
                     backward: false,
+                    range: None,
                     ..
                 }
             );
-            let simple = s.sort.as_ref().is_none_or(Document::is_empty)
+            // A sort on top-level fields over a forward collection scan,
+            // a simple projection under or over it (RM-543): `sort` over a
+            // `project` of its keys.
+            let sorted = s
+                .sort
+                .as_ref()
+                .filter(|d| !d.is_empty() && own_read)
+                .and_then(sort_keys);
+            let sort_scan = sorted.is_some()
+                && matches!(
+                    plan.without_paging(),
+                    Node::Sort {
+                        on_keys: false,
+                        keeps_metadata: false,
+                        input,
+                        ..
+                    } if matches!(
+                        input.without_paging(),
+                        Node::CollScan { backward: false, .. }
+                    )
+                );
+            let scan = scan || sort_scan;
+            let simple = (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan)
                 && s.hint.is_none()
                 && collation.is_none()
                 && s.min_max.is_none()
                 && !s.return_key
                 && !s.show_record_id;
+            // An index-served `find` with no sort or projection (RM-543):
+            // the `nlj` of a `FETCH` over an `IXSCAN`, its filter what the
+            // index left of the query, under its skip and limit.
+            let seek = (own_read
+                && sorted.is_none()
+                && s.projection.as_ref().is_none_or(Document::is_empty))
+            .then(|| find_fetch_seek(&plan))
+            .flatten();
+            let scan = scan || seek.is_some();
             let parsed = parsed::parsed_query(&s.filter);
-            let filter = sbe::Filter::parse_find(&parsed, &s.filter);
+            let left = match &seek {
+                Some(sk) => sk.fetch_filter.clone(),
+                None => Some(s.filter.clone()),
+            };
+            let filter = match &left {
+                Some(f) if seek.is_some() => sbe::Filter::parse_find(&parsed::parsed_query(f), f),
+                Some(f) => sbe::Filter::parse_find(&parsed, f),
+                None => None,
+            };
+            let filtered = s.filter.is_empty() || left.is_none() || filter.is_some();
             let on = sbe::Front {
+                range: None,
                 parsed,
                 filter,
                 skip: s.skip,
                 limit: s.limit,
-                seek: None,
+                seek,
             };
-            let filtered = s.filter.is_empty() || on.filter.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             // An `aggregate`'s projection is not built here.
             let projected = s.projection.as_ref().is_some_and(|p| !p.is_empty());
             let built = |()| match added.as_slice() {
+                [] if sort_scan => {
+                    sbe::sorted_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
+                }
                 [] if own_read => sbe::find_plan(&uuid, &on, s.projection.as_ref()),
                 _ if projected => None,
                 [] => sbe::find_plan(&uuid, &on, None),
@@ -2309,6 +2866,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 stage_counts: &stage_counts,
                 cursor_pulled,
                 stage_spills: &stage_spills,
+                trials: None,
             };
             return sbe_reply(r, planner, &sbe, verbosity, ctx);
         }
@@ -2344,35 +2902,45 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             at_least(&mut run, trial);
         }
         if !s.rest.is_empty() || union::nested() {
-            cursor_yields(&mut run, cursor_pulled);
+            cursor_yields(&mut run, cursor_pulled, &plan, &env);
         }
         run
     });
+    let mut planner = planner;
+    let executed = stats
+        .as_ref()
+        .map(|st| execution_stats(&plan, st, verbosity, &tried, cache.as_ref()));
+    if let Some(e) = &executed {
+        near_stages_into_plan(&mut planner, e);
+    }
     let mut reply = doc! { "explainVersion": "1" };
-    if s.rest.is_empty() && !union::nested() {
+    if s.rest.is_empty() && !union::nested() && r.geo_near.is_none() {
         reply.insert("queryPlanner", planner);
-        if let Some(st) = &stats {
-            reply.insert(
-                "executionStats",
-                execution_stats(&plan, st, verbosity, &tried, cache.as_ref()),
-            );
+        if let Some(e) = executed {
+            reply.insert("executionStats", e);
         }
         reply.insert("command", r.echo.clone());
         reply.insert("serverInfo", server_info(ctx));
         reply.insert("serverParameters", server_parameters(true));
     } else {
         let mut cursor = doc! { "queryPlanner": planner };
-        if let Some(st) = &stats {
-            cursor.insert(
-                "executionStats",
-                execution_stats(&plan, st, verbosity, &tried, cache.as_ref()),
-            );
+        if let Some(e) = executed {
+            cursor.insert("executionStats", e);
         }
         let counted = |stage: &mut Document, n: i64| {
             stage.insert("nReturned", Bson::Int64(n));
             stage.insert("executionTimeMillisEstimate", Bson::Int64(0));
         };
-        let mut first = doc! { "$cursor": cursor };
+        let name = match &r.geo_near {
+            Some(parsed) => {
+                if let Ok(qp) = cursor.get_document_mut("queryPlanner") {
+                    qp.insert("parsedQuery", parsed.clone());
+                }
+                "$geoNearCursor"
+            }
+            None => "$cursor",
+        };
+        let mut first = doc! { name: cursor };
         if let Some(st) = &stats {
             counted(&mut first, cursor_pulled.unwrap_or(st.n_returned));
         }
@@ -2478,7 +3046,7 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
         return None;
     };
     let index = &ix.index;
-    let [(field, dir)] = index.fields()[..] else {
+    let [(field, _)] = index.fields()[..] else {
         return None;
     };
     // A count plans with `IS_COUNT`, under which an equality to null over
@@ -2493,7 +3061,20 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     if !null_only {
         return None;
     }
-    if ix.filter.is_some()
+    if !seekable(ix) {
+        return None;
+    }
+    let mut described = Node::CountScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    index_seek(ix, described, None, false)
+}
+
+/// A single-field index's eligibility for an `ixseek`: a forward scan of
+/// one interval of a plain index on a top-level field that is not
+/// multikey, sparse or partial and has no collation or index filter.
+fn seekable(ix: &node::IxScan) -> bool {
+    let index = &ix.index;
+    !(ix.filter.is_some()
         || ix.backward
         || ix.no_bounds
         || !index.plain
@@ -2501,11 +3082,88 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
         || index.sparse
         || index.partial.is_some()
         || index.collation.is_some()
-        || field.contains('.')
-    {
+        || index.fields().len() != 1
+        || index.fields()[0].0.contains('.'))
+}
+
+/// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a group that
+/// reads no field when the fetch has a filter of its own (RM-695): an
+/// `nlj` of an `ixseek` and a `limit 1` `seek` of each document, under a
+/// `filter` of what the index left. Built for the indexes
+/// [`count_seek`] serves.
+fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
+    let Node::Fetch {
+        filter: Some(filter),
+        input,
+    } = plan
+    else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !seekable(ix) {
         return None;
     }
-    let (start, start_incl, end, end_incl) = ix.single_range()?;
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    index_seek(ix, described, Some(filter.clone()), true)
+}
+
+/// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
+/// `queryFramework: "sbe"` (RM-543), with or without a filter of its own:
+/// the `nlj` of [`fetch_seek`], over the indexes [`count_seek`] serves.
+///
+/// A skip with no filter over it is planned under the `FETCH`, over the
+/// `IXSCAN` (`skip_under`); a limit, and a skip under a filtered `FETCH`,
+/// stay over it.
+fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
+    let Node::Fetch { filter, input } = plan.without_paging() else {
+        return None;
+    };
+    let (ix, skip_under) = match &**input {
+        Node::IxScan(ix) => (ix, false),
+        Node::Skip(_, inner) if filter.is_none() => match &**inner {
+            Node::IxScan(ix) => (ix, true),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !seekable(ix) {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    let mut seek = index_seek(ix, described, filter.clone(), true)?;
+    seek.skip_under = Some(skip_under);
+    Some(seek)
+}
+
+/// The seek keys of the intervals of `ix`, in the index's order: one for
+/// a `COUNT_SCAN`, one or more under a `FETCH` (RM-831).
+fn index_seek(
+    ix: &node::IxScan,
+    described: Document,
+    fetch_filter: Option<Document>,
+    fetched: bool,
+) -> Option<sbe::Seek> {
+    let index = &ix.index;
+    let [(field, dir)] = index.fields()[..] else {
+        return None;
+    };
+    let [list] = &ix.bounds[..] else {
+        return None;
+    };
+    if list.is_empty() || (!fetched && list.len() != 1) {
+        return None;
+    }
+    // Several intervals are seeked one by one only when each is a point
+    // (`{$in: [1, 2]}`); one that is a range (`$ne`, `$nin`, an `$or` of
+    // `$gt` and an equality) makes mongod 8.2.11 build an
+    // `ixscan_generic` over the bounds instead, not built here (RM-831).
+    if list.len() > 1 && !list.iter().all(|i| i.lo_incl && i.hi_incl && i.lo == i.hi) {
+        return None;
+    }
     let descending = dir < 0;
     // A seek key is the bound's KeyString with a discriminator for its
     // `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with that
@@ -2516,17 +3174,36 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
         key.push(if before { 1 } else { 254 });
         Some(key)
     };
-    let low = seek_key(start.get(field)?, start_incl)?;
-    let high = seek_key(end.get(field)?, !end_incl)?;
-    let mut described = Node::CountScan(ix.clone()).to_doc(None);
-    described.remove("stage");
+    // The bounds are ascending whatever the direction: a descending
+    // index reads them last first, each from its high end.
+    let mut intervals = Vec::with_capacity(list.len());
+    let ordered: Vec<_> = if descending {
+        list.iter().rev().collect()
+    } else {
+        list.iter().collect()
+    };
+    for one in ordered {
+        let (lo, lo_incl, hi, hi_incl) = if descending {
+            (&one.hi, one.hi_incl, &one.lo, one.lo_incl)
+        } else {
+            (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
+        };
+        intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
+    }
+    let (low, high) = intervals[0].clone();
     Some(sbe::Seek {
         low,
         high,
         path: field.to_string(),
         descending,
         index: index.name.clone(),
+        // The key pattern as the environment prints it.
+        key_pattern: format!("{{\"{field}\" : {dir}}}"),
         described,
+        fetch_filter,
+        fetched,
+        skip_under: None,
+        intervals,
     })
 }
 
@@ -2538,6 +3215,9 @@ struct SbeFront {
     /// The `$group` among them that is built here (RM-071), the one a
     /// `$count` is included (RM-072).
     group: Option<Document>,
+    /// The `$lookup` specs among them, when every stage pushed is one that
+    /// is built here (RM-683).
+    lookups: Vec<Document>,
     /// The classic stages a pushed stage leaves after the plan: a
     /// `$count`'s `$project`.
     tail: Vec<Document>,
@@ -2577,17 +3257,243 @@ fn sbe_front(
         ),
         _ => (None, vec![]),
     };
-    let plain = group.is_some()
-        && pushed == 1
-        && s.sort.is_none()
+    // A `$lookup` on join fields, or several in a row, over a plain query.
+    let lookups: Vec<Document> = s.rest[..pushed]
+        .iter()
+        .map_while(|st| st.get_document("$lookup").ok().cloned())
+        .collect();
+    // What follows must hand on whole documents: mongod puts a projection
+    // of the fields a later stage reads under the pushed stages otherwise,
+    // and moves a `$match` that does not read a joined array ahead of the
+    // `$lookup` into the query; neither is built here.
+    let joined: Vec<&str> = lookups
+        .iter()
+        .filter_map(|l| l.get_str("as").ok())
+        .collect();
+    let reads_joined = |filter: &Document| {
+        !filter.is_empty()
+            && filter.keys().all(|k| {
+                joined
+                    .iter()
+                    .any(|j| k == j || k.strip_prefix(j).is_some_and(|r| r.starts_with('.')))
+            })
+    };
+    let whole = s.rest[pushed..]
+        .iter()
+        .all(|st| match st.keys().next().map(String::as_str) {
+            Some("$addFields" | "$set") => true,
+            Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
+            _ => false,
+        });
+    let lookups = if lookups.len() == pushed && whole {
+        lookups
+    } else {
+        vec![]
+    };
+    // A `$lookup` is built under a collation (RM-839); a `$group` is not.
+    // A `$lookup` sorts under it as a `find` does (RM-827).
+    let plain = ((group.is_some() && pushed == 1 && collation.is_none() && s.sort.is_none())
+        || !lookups.is_empty())
         && s.projection_stage.is_none()
-        && s.hint.is_none()
-        && collation.is_none();
+        && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
         pushed,
         group,
+        lookups,
         tail,
     })
+}
+
+/// The `$lookup` stages as mongod joins them, each with the foreign
+/// collection it reads (RM-683): by an indexed loop join when an index
+/// qualifies, else by hash, else by a nested loop (a collection past
+/// 10,000 documents or 100 MiB, `internalQueryCollectionMaxNoOfDocumentsToChooseHashJoin`
+/// and `...MaxDataSizeBytesToChooseHashJoin`, or a command with
+/// `allowDiskUse: false`), or by a dynamic indexed loop join when the only
+/// index is collated otherwise than the query (RM-840); `None` for one this
+/// server has not built: a dynamic join under a query collation, or a spec
+/// whose names are not plain strings.
+/// `collation` is the query's: an index is seeked only when its collation
+/// is the query's (RM-839).
+fn lookup_joins(
+    ctx: &CommandContext,
+    specs: &[Document],
+    local_docs: &[Document],
+    allow_disk_use: bool,
+    collation: Option<&Collation>,
+) -> Option<Vec<sbe::Join>> {
+    let storage = ctx.storage().ok()?;
+    let db = &ctx.db_name;
+    let mut joins = Vec::new();
+    for spec in specs {
+        let from = spec.get_str("from").ok()?;
+        let local = spec.get_str("localField").ok()?;
+        let foreign = spec.get_str("foreignField").ok()?;
+        let as_field = spec.get_str("as").ok()?;
+        if spec.len() != 4 + usize::from(spec.contains_key("let")) {
+            return None;
+        }
+        let namespace = format!("{db}.{from}");
+        if !storage.collection_exists(db, from).unwrap_or(false) {
+            joins.push(sbe::Join {
+                namespace,
+                local_field: local.to_string(),
+                foreign_field: foreign.to_string(),
+                as_field: as_field.to_string(),
+                foreign: None,
+                index: None,
+                nested: false,
+                dynamic: false,
+            });
+            continue;
+        }
+        let options = storage.get_collection_options(db, from).unwrap_or_default();
+        // A foreign collection's default collation is its indexes': the
+        // query's collation decides which of them can be seeked.
+        if options.contains_key("clusteredIndex") {
+            return None;
+        }
+        let t = target(ctx, from).ok()?;
+        // An index whose first field is a path above or below the foreign
+        // field is not one mongod's rules (`determineLookupStrategy`) were
+        // measured against here.
+        let related = t.catalog.iter().any(|ix| {
+            ix.key.keys().next().is_some_and(|first| {
+                first
+                    .strip_prefix(foreign)
+                    .is_some_and(|r| r.starts_with('.'))
+                    || foreign
+                        .strip_prefix(first.as_str())
+                        .is_some_and(|r| r.starts_with('.'))
+            })
+        }) || foreign.starts_with("_id.");
+        if related {
+            return None;
+        }
+        let index = lookup_index(&t.catalog, foreign, collation);
+        // The seeks are made of KeyStrings: a local key the encoder cannot
+        // write (a decimal) is out of what is built here, as is a local
+        // field an earlier join's `as` has written.
+        let hashed = index
+            .as_ref()
+            .is_some_and(|ix| ix.key.values().next().and_then(Bson::as_str) == Some("hashed"));
+        if index.as_ref().is_some_and(|ix| ix.seekable)
+            && (!hashed && !sbe::seekable_keys(local_docs, local)
+                || specs.iter().take_while(|s| *s != spec).any(|s| {
+                    s.get_str("as").is_ok_and(|a| {
+                        local == a || local.strip_prefix(a).is_some_and(|r| r.starts_with('.'))
+                    })
+                }))
+        {
+            return None;
+        }
+        let docs = t.docs(storage).ok()?;
+        // Without an index to seek, mongod joins by hash when the command
+        // allows disk and the collection is small (10,000 documents,
+        // 100 MiB), else by a nested loop over a scan, or by a dynamic
+        // indexed loop when a collated index qualifies (not built here).
+        let mut nested = false;
+        let mut dynamic = false;
+        if !index.as_ref().is_some_and(|ix| ix.seekable) {
+            let bytes: usize = docs
+                .iter()
+                .map(|d| secantus_core::bsondoc::to_vec(d).map_or(usize::MAX / 2, |v| v.len()))
+                .sum();
+            if !allow_disk_use || docs.len() > 10_000 || bytes >= 100 * 1024 * 1024 {
+                // The dynamic join's seeks are uncollated KeyStrings, under
+                // a query collation too: its branch seeks only a key set no
+                // collation changes. A hashed index, and local keys the
+                // encoder cannot write (a decimal), were not measured.
+                let hashed_ix = index
+                    .as_ref()
+                    .is_some_and(|ix| ix.key.values().any(|v| v.as_str() == Some("hashed")));
+                match &index {
+                    Some(_) if hashed_ix => return None,
+                    Some(_) if !sbe::seekable_keys(local_docs, local) => return None,
+                    Some(_) => dynamic = true,
+                    None => nested = true,
+                }
+            }
+        }
+        joins.push(sbe::Join {
+            index,
+            nested,
+            dynamic,
+            namespace,
+            local_field: local.to_string(),
+            foreign_field: foreign.to_string(),
+            as_field: as_field.to_string(),
+            foreign: Some((
+                crate::admin::collection_uuid_text(storage, db, from),
+                docs.to_vec(),
+            )),
+        });
+    }
+    Some(joins)
+}
+
+/// The index an indexed loop join of a `$lookup` on `foreign` seeks, as
+/// mongod picks it (`determineForeignIndexForRightSideOfLookupPushdown`):
+/// of the indexes that lead with the field and are btree or hashed, not
+/// sparse and not partial (a hidden one is not in the catalog), those
+/// whose collation is the query's first, then with the fewest fields, a
+/// btree before a hashed one, then the lesser key pattern. One whose
+/// collation is not the query's is named by the plan but not seeked: a hash
+/// join. `None` when no index qualifies.
+fn lookup_index(
+    catalog: &[Arc<IndexInfo>],
+    foreign: &str,
+    collation: Option<&Collation>,
+) -> Option<sbe::ForeignIndex> {
+    let mut eligible: Vec<&Arc<IndexInfo>> = catalog
+        .iter()
+        .filter(|ix| {
+            ix.key.keys().next().is_some_and(|first| first == foreign)
+                && !ix.sparse
+                && ix.partial.is_none()
+                && ix.wildcard.is_none()
+                && ix.geo.is_none()
+                && ix.clustered.is_none()
+                && ix.key.values().all(|v| {
+                    crate::util::as_i64(v).is_some()
+                        || matches!(v, Bson::Double(_))
+                        || v.as_str() == Some("hashed")
+                })
+        })
+        .collect();
+    let hashed = |ix: &IndexInfo| ix.key.values().any(|v| v.as_str() == Some("hashed"));
+    let matches = |ix: &IndexInfo| match (ix.collation.as_ref(), collation) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    };
+    eligible.sort_by(|a, b| {
+        // An index whose collation is the query's comes first.
+        matches(b)
+            .cmp(&matches(a))
+            .then(a.key.len().cmp(&b.key.len()))
+            .then(hashed(a).cmp(&hashed(b)))
+            .then_with(|| key_pattern_order(&a.key, &b.key))
+    });
+    let ix = eligible.first()?;
+    Some(sbe::ForeignIndex {
+        name: ix.name.clone(),
+        key: ix.key.clone(),
+        multikey: ix.is_multikey(),
+        unique: ix.unique,
+        seekable: matches(ix),
+    })
+}
+
+/// `BSONObj::woCompare` of two key patterns, by value and then field name.
+fn key_pattern_order(a: &Document, b: &Document) -> std::cmp::Ordering {
+    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+        let o = secantus_core::order::cmp(va, vb).then_with(|| ka.cmp(kb));
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Under `queryFramework: "sbe"`, the `$addFields` / `$set` specs of a
@@ -2634,6 +3540,8 @@ struct Pushed<'a> {
     /// `$limit`; read only when no stage is pushed after the query.
     cursor_pulled: Option<i64>,
     stage_spills: &'a [secantus_core::memlimit::SpillReport],
+    /// `allPlansExecution`, when a trial of more than one plan chose it.
+    trials: Option<Vec<Bson>>,
 }
 
 /// The reply for a pipeline mongod runs in SBE: `explainVersion` "2", the
@@ -2671,7 +3579,10 @@ fn sbe_reply(
             } else {
                 sbe::Pull::Whole
             };
-            let (stats, _) = p.plan.execution_stats(p.docs, pull, all_plans);
+            let (mut stats, _) = p.plan.execution_stats(p.docs, pull, all_plans);
+            if let Some(trials) = p.trials.as_ref().filter(|_| all_plans) {
+                stats.insert("allPlansExecution", trials.clone());
+            }
             reply.insert("executionStats", stats);
         }
         reply.insert("command", r.echo.clone());
@@ -2703,6 +3614,10 @@ fn sbe_reply(
         let (stats, produced) =
             p.plan
                 .execution_stats(p.docs, sbe::Pull::Batches { limit, handed }, all_plans);
+        let mut stats = stats;
+        if let Some(trials) = p.trials.as_ref().filter(|_| all_plans) {
+            stats.insert("allPlansExecution", trials.clone());
+        }
         // A plan that ran to the end handed over everything it produced.
         pulled = Some(handed.min(produced));
         cursor.insert("executionStats", stats);
@@ -2823,6 +3738,7 @@ fn through_view(
         shape,
         echo,
         pipeline,
+        geo_near: None,
     })
 }
 
@@ -3040,6 +3956,11 @@ fn unexplainable(name: &str) -> CommandError {
 }
 
 fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    // The explained command's `let` (and `$$NOW`), which mongod folds into
+    // its `$expr` before it plans (RM-813).
+    let let_field = doc.get_document("explain").ok().and_then(|i| i.get("let"));
+    let vars = crate::util::command_let_vars(let_field, ctx);
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&vars);
     let _budgets = secantus_core::memlimit::with_budgets(crate::aggregate::budgets_of(ctx));
     let _spill =
         secantus_core::spill_table::with_tables(ctx.storage().ok().and_then(|s| s.spill_tables()));
@@ -3092,7 +4013,7 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         "aggregate" => {
             let reply = aggregate(&inner, echo, inline, verbosity, ctx)?;
-            return Ok(union::explain_unions(reply, verbosity, ctx));
+            return Ok(union::explain_unions(reply, &inner, verbosity, ctx));
         }
         "update" | "delete" => {
             let coll = collection(&inner, &name, &db)?;
@@ -3138,6 +4059,7 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             shape,
             echo,
             pipeline: vec![],
+            geo_near: None,
         }
     };
     reply_for(&request, verbosity, ctx)
@@ -3209,6 +4131,15 @@ fn aggregate(
     let plan_cache_stats = pipeline
         .first()
         .is_some_and(|s| s.contains_key("$planCacheStats"));
+    // mongod refuses a `$sampleRate` it cannot parse when it parses the
+    // pipeline; the dry run reads no document for the matcher to meet it
+    // with (measured 8.2.11, RM-663).
+    for filter in pipeline
+        .iter()
+        .filter_map(|s| s.get_document("$match").ok())
+    {
+        secantus_core::query::check_sample_rates(filter).map_err(crate::ts_store::match_error)?;
+    }
     match validate(crate::aggregate::aggregate, &checked, ctx) {
         // The dry run's namespace is not there, which is all a `$collStats`
         // stage is saying when it cannot read its count or its sizes.
@@ -3236,10 +4167,15 @@ fn aggregate(
     }
     // mongod runs the pipeline for `executionStats`, and a window
     // function's run-time error is the executor's, not an explain
-    // document (measured 8.2.11: codes 2, 5423900, 5624903; RM-617).
+    // document (measured 8.2.11: codes 2, 5423900, 5624903; RM-617), as is
+    // a new root that is not a document (40228, RM-659).
     if verbosity != Verbosity::QueryPlanner
         && target_coll.is_some()
-        && pipeline.iter().any(|s| s.contains_key("$setWindowFields"))
+        && pipeline.iter().any(|s| {
+            s.contains_key("$setWindowFields")
+                || s.contains_key("$replaceRoot")
+                || s.contains_key("$replaceWith")
+        })
     {
         let mut run = checked.clone();
         run.insert(
@@ -3247,7 +4183,21 @@ fn aggregate(
             inner.get("aggregate").cloned().unwrap_or(Bson::Null),
         );
         run.insert("cursor", doc! { "batchSize": i32::MAX });
-        let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&run, ctx))?;
+        // The error is the executor's own, without the aggregate's
+        // "Executor error during aggregate command" wrapper (measured
+        // 8.2.11).
+        let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&run, ctx)).map_err(
+            |mut e| {
+                if let Some((_, cause)) = e
+                    .errmsg
+                    .strip_prefix("Executor error during aggregate command on namespace: ")
+                    .and_then(|rest| rest.split_once(" :: caused by :: "))
+                {
+                    e.errmsg = cause.to_string();
+                }
+                e
+            },
+        )?;
         if let Some(id) = reply
             .get_document("cursor")
             .ok()
@@ -3303,11 +4253,29 @@ fn aggregate(
                 _ => None,
             })
             .collect();
-        shape::absorb(&mut s, &pipeline);
+        // A leading `$geoNear` is the query layer's: mongod plans its
+        // query and near leaf as a `$geoNearCursor`, and the stages after
+        // it run in the pipeline (measured 8.2.11, RM-787).
+        let geo_near = pipeline
+            .first()
+            .and_then(|st| st.get_document("$geoNear").ok())
+            .and_then(|spec| crate::aggregate::geo_near_cursor_query(spec, &db, &coll, storage));
+        let geo_near = match geo_near {
+            Some((filter, parsed)) => {
+                s.filter = filter;
+                s.rest = pipeline[1..].to_vec();
+                Some(parsed)
+            }
+            None => {
+                shape::absorb(&mut s, &pipeline);
+                None
+            }
+        };
         Request {
             shape: s,
             echo,
             pipeline,
+            geo_near,
         }
     };
     reply_for(&request, verbosity, ctx)
@@ -3418,7 +4386,8 @@ fn own_source_reply(
         let options = Document::new();
         let mut before = secantus_core::memlimit::SpillReport::default();
         for i in 1..run.len() {
-            let (n, report) = count_and_spills(ctx, target, &run[..=i], &options);
+            let through = run_through(&run, i);
+            let (n, report) = count_and_spills(ctx, target, &through, &options);
             spills.push(report.less(&before));
             before = report;
             counts.push(n);
@@ -3513,6 +4482,43 @@ fn listed_local_sessions(spec: &Document, caller: &[(String, String)]) -> Docume
             .collect()
     };
     doc! { "allUsers": false, "users": users }
+}
+
+/// A sort's keys, each `true` when descending; `None` for a key that is
+/// not 1 or -1.
+fn sort_keys(d: &Document) -> Option<Vec<(String, bool)>> {
+    d.iter()
+        .map(|(k, v)| match v {
+            Bson::Int32(1) | Bson::Int64(1) => Some((k.to_string(), false)),
+            Bson::Double(d) if *d == 1.0 => Some((k.to_string(), false)),
+            Bson::Int32(-1) | Bson::Int64(-1) => Some((k.to_string(), true)),
+            Bson::Double(d) if *d == -1.0 => Some((k.to_string(), true)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys of the query's sort when the plan is a blocking `SORT` over a
+/// forward collection scan, as a `$lookup` in SBE sorts under it (RM-827).
+fn sorted_scan(s: &Shape, plan: &Node) -> Option<Vec<(String, bool)>> {
+    let keys = s
+        .sort
+        .as_ref()
+        .filter(|d| !d.is_empty())
+        .and_then(sort_keys)?;
+    matches!(
+        plan.without_paging(),
+        Node::Sort {
+            on_keys: false,
+            keeps_metadata: false,
+            input,
+            ..
+        } if matches!(
+            input.without_paging(),
+            Node::CollScan { backward: false, range: None, .. }
+        )
+    )
+    .then_some(keys)
 }
 
 #[cfg(test)]
@@ -3619,5 +4625,26 @@ mod tests {
             true
         ));
         assert!(!reads(vec![m, group()], None, false));
+    }
+}
+
+#[cfg(test)]
+mod bucket_access_tests {
+    use super::*;
+
+    #[test]
+    fn internal_comparisons_read_as_the_plain_ones() {
+        assert_eq!(
+            as_comparisons(&doc! {
+                "$and": [
+                    { "control.max.v": { "$_internalExprGt": 5 } },
+                    { "control.min.v": { "$_internalExprLt": 3000 } }
+                ]
+            }),
+            doc! {
+                "control.max.v": { "$gt": 5 },
+                "control.min.v": { "$lt": 3000 }
+            }
+        );
     }
 }

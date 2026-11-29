@@ -18,9 +18,11 @@
 //! object of those; accumulator arguments that are field paths or `$$ROOT`
 //! (and numeric constants for `$sum`); at most one distinct dotted path,
 //! since with two mongod orders their slots by a hash table salted per
-//! process. A skip or limit only where the group reads no field (with
-//! one, mongod puts a dependency projection among them that is not built
-//! here). Anything else returns `None`.
+//! process. Under a limit, a group that reads top-level fields has its
+//! dependency projection between the skip and the limit (not one that
+//! reads a dotted path, whose projection is a `PROJECTION_DEFAULT`). Also an `_id` part that is `$mod` of a field by a number, and a
+//! `$push` / `$addToSet` of an object of fields (RM-693). Anything else
+//! returns `None`.
 
 use super::expr::{BinOp, Expr, Slot, NULLISH_MASK};
 use super::filter::Filter;
@@ -43,6 +45,43 @@ pub(super) enum Arg {
     Path(Vec<String>),
     /// A constant.
     Const(Bson),
+    /// `{$mod: [<field>, <numeric constant>]}` in the `_id` (RM-693).
+    Mod(String, Bson),
+    /// An object of top-level fields, as a `$push` / `$addToSet` argument:
+    /// `newObj` over their scan slots (RM-693).
+    Obj(Vec<(String, String)>),
+}
+
+/// An `_id` part: [`arg_of`], or a `$mod` of a field by a number.
+fn id_arg_of(v: &Bson) -> Option<Arg> {
+    if let Bson::Document(d) = v {
+        if let (1, Some(Bson::Array(a))) = (d.len(), d.get("$mod")) {
+            return match (a.as_slice(), a.first().and_then(arg_of)) {
+                ([_, Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)], Some(Arg::Field(f))) => {
+                    Some(Arg::Mod(f, a[1].clone()))
+                }
+                _ => None,
+            };
+        }
+    }
+    arg_of(v)
+}
+
+/// A `$push` / `$addToSet` argument: [`arg_of`], or an object of fields.
+fn collect_arg_of(v: &Bson) -> Option<Arg> {
+    match v {
+        Bson::Document(d) if !d.is_empty() && !d.keys().any(|k| k.starts_with('$')) => {
+            let children: Option<Vec<(String, String)>> = d
+                .iter()
+                .map(|(k, v)| match arg_of(v)? {
+                    Arg::Field(f) => Some((k.clone(), f)),
+                    _ => None,
+                })
+                .collect();
+            Some(Arg::Obj(children?))
+        }
+        other => arg_of(other),
+    }
 }
 
 pub(super) fn arg_of(v: &Bson) -> Option<Arg> {
@@ -100,7 +139,7 @@ fn parse(group: &Document) -> Option<(Id, Vec<Acc>)> {
             }
             let children: Option<Vec<(String, Arg)>> = d
                 .iter()
-                .map(|(k, v)| Some((k.clone(), arg_of(v)?)))
+                .map(|(k, v)| Some((k.clone(), id_arg_of(v)?)))
                 .collect();
             let children = children?;
             // An object of constants is folded into one constant before
@@ -110,7 +149,7 @@ fn parse(group: &Document) -> Option<(Id, Vec<Acc>)> {
             }
             Id::Object(children)
         }
-        other => Id::One(arg_of(other)?),
+        other => Id::One(id_arg_of(other)?),
     };
     let mut accs = Vec::new();
     for (name, spec) in group {
@@ -127,7 +166,11 @@ fn parse(group: &Document) -> Option<(Id, Vec<Acc>)> {
                 _ => return None,
             },
             "$sum" | "$avg" | "$first" | "$last" | "$min" | "$max" | "$push" | "$addToSet" => {
-                let a = arg_of(value)?;
+                let a = if matches!(op.as_str(), "$push" | "$addToSet") {
+                    collect_arg_of(value)?
+                } else {
+                    arg_of(value)?
+                };
                 let numeric = matches!(
                     &a,
                     Arg::Const(Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_))
@@ -174,6 +217,10 @@ pub(crate) struct Front {
     /// scan (RM-072): a group that reads no field over an index scan whose
     /// documents need no fetch.
     pub seek: Option<Seek>,
+    /// The query is a `CLUSTERED_IXSCAN` of a clustered collection between
+    /// two `_id`s (RM-820): `buildCollScan` bounds the scan by the two
+    /// RecordIds, and `parsed` / `filter` are what the range left.
+    pub range: Option<crate::explain::node::RidRange>,
 }
 
 /// A `COUNT_SCAN` as `buildCountScan` builds it: an `ixseek` between two
@@ -186,15 +233,32 @@ pub(crate) struct Seek {
     pub path: String,
     pub descending: bool,
     pub index: String,
-    /// The `COUNT_SCAN` node of `queryPlan`, less its stage and node id.
+    /// The index's key pattern, as the plan's environment prints it.
+    pub key_pattern: String,
+    /// The `COUNT_SCAN` (or, under a fetch, `IXSCAN`) node of `queryPlan`,
+    /// less its stage and node id.
     pub described: Document,
+    /// The filter of the `FETCH` over the index scan, when the documents
+    /// are fetched (RM-695): `None` for a `COUNT_SCAN`.
+    pub fetch_filter: Option<Document>,
+    /// The documents are fetched (a `FETCH` over the `IXSCAN`, with or
+    /// without a filter of its own): `false` for a `COUNT_SCAN`.
+    pub fetched: bool,
+    /// For a `find` (RM-543), whether its skip is planned under the
+    /// `FETCH`, over the `IXSCAN` (a `FETCH` with no filter); `None` for
+    /// a group's query, whose paging is not built over a fetch.
+    pub skip_under: Option<bool>,
+    /// Every interval's low and high seek keys, in the index's order:
+    /// `low` / `high` alone, or more than one under a fetch (RM-831).
+    pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Front {
     /// How many query solution nodes the query makes: the scan, then a
     /// SKIP and a LIMIT when it has them.
     pub(super) fn nodes(&self) -> u32 {
-        1 + u32::from(self.skip > 0) + u32::from(self.limit > 0)
+        let fetched = self.seek.as_ref().is_some_and(|s| s.fetched);
+        1 + u32::from(fetched) + u32::from(self.skip > 0) + u32::from(self.limit > 0)
     }
 }
 
@@ -225,6 +289,9 @@ pub(super) fn scan(
     slots: &mut Slots,
 ) -> Option<Scanned> {
     let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    if let Some(seek) = front.seek.as_ref().filter(|s| s.fetched) {
+        return fetch_scan(front, seek, uuid, fields, slots);
+    }
     if let Some(seek) = &front.seek {
         if front.filter.is_some() || skip > 0 || limit > 0 || !fields.is_empty() {
             return None;
@@ -242,6 +309,7 @@ pub(super) fn scan(
                 descending: seek.descending,
                 index: seek.index.clone(),
                 uuid: uuid.to_string(),
+                fetch: None,
             },
             // No record is read: nothing may ask for `$$ROOT`.
             record: 0,
@@ -251,11 +319,21 @@ pub(super) fn scan(
         });
     }
     let front_nodes = front.nodes();
+    // A clustered range's two RecordId constants take the first slots
+    // (measured, mongod 8.2.11, a lone `$skip` too); a skip and a limit
+    // together were not measured.
+    let bounded = match &front.range {
+        Some(r) if skip == 0 || limit == 0 => Some((slots.next(), slots.next(), r)),
+        Some(_) => return None,
+        None => None,
+    };
     let merged_skip = (skip > 0 && limit > 0).then(|| slots.next());
     let record = slots.next();
     let record_id = slots.next();
     let mut names: Vec<String> = fields.into_iter().collect();
-    if let Some(f) = &front.filter {
+    // A ranged scan's filter reads its fields from the record (measured,
+    // mongod 8.2.11: `getField(s3, "x")`, no scan field).
+    if let Some(f) = front.filter.as_ref().filter(|_| bounded.is_none()) {
         for name in f.fields() {
             if !names.contains(&name) {
                 names.push(name);
@@ -270,10 +348,19 @@ pub(super) fn scan(
         record_id,
         fields: scan_fields.clone(),
         uuid: uuid.to_string(),
+        range: bounded.map(|(lo, hi, r)| (lo, hi, r.clone())),
     };
     let mut env: Vec<(Slot, String)> = Vec::new();
+    if let Some((lo, hi, r)) = bounded {
+        env.push((lo, super::print::record_id(&r.min)?));
+        env.push((hi, super::print::record_id(&r.max)?));
+    }
     if let Some(f) = &front.filter {
-        let predicate = f.program(&field_slot, &mut || slots.next())?;
+        let predicate = if bounded.is_some() {
+            f.program_from_record(record, &mut || slots.next())?
+        } else {
+            f.program(Some(record), &field_slot, &mut || slots.next())?
+        };
         for (slot, values) in predicate.in_lists() {
             env.push((slot, super::print::in_list(&values)?));
         }
@@ -284,11 +371,15 @@ pub(super) fn scan(
         };
     }
     let mut query_plan = doc! {
-        "stage": "COLLSCAN",
+        "stage": if bounded.is_some() { "CLUSTERED_IXSCAN" } else { "COLLSCAN" },
         "planNodeId": 1,
         "filter": front.parsed.clone(),
         "direction": "forward",
     };
+    if let Some((_, _, r)) = bounded {
+        query_plan.insert("minRecord", r.min.clone());
+        query_plan.insert("maxRecord", r.max.clone());
+    }
     if skip > 0 {
         query_plan = doc! {
             "stage": "SKIP",
@@ -329,6 +420,296 @@ pub(super) fn scan(
     })
 }
 
+/// A `FETCH` with a filter over an `IXSCAN`, as `buildFetch` over
+/// `buildIndexScan` builds it for a group that reads no field (RM-695):
+/// an `nlj` whose outer `ixseek` reads each entry's record id, key,
+/// snapshot id and index ident into slots, correlated into a `limit 1`
+/// `seek` of the document that reads the filter's fields, under the
+/// `filter`. Slots in the builder's order: record id, index ident, key,
+/// snapshot id, the key pattern (an environment constant), then the
+/// seek's record and record id and its fields.
+fn fetch_scan(
+    front: &Front,
+    seek: &Seek,
+    uuid: &str,
+    fields: BTreeSet<String>,
+    slots: &mut Slots,
+) -> Option<Scanned> {
+    // A `FETCH` with no filter of its own (an index-served `find`,
+    // RM-543) has no `filter` stage over its `nlj`.
+    let f = front.filter.as_ref();
+    if f.is_none() && seek.fetch_filter.is_some() {
+        return None;
+    }
+    if !fields.is_empty() {
+        return None;
+    }
+    // A skip and a limit (RM-543), as `buildLimitSkip` builds them: a skip
+    // under the `FETCH` is a `limitskip none` over the index scan, its
+    // constant taken after the key pattern's; over it, a skip with a limit
+    // directly over it takes the first slot, and a limit or a lone skip the
+    // last (measured 8.2.11, 2026-11-29).
+    let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    if (skip > 0 || limit > 0) && seek.skip_under.is_none() {
+        return None;
+    }
+    let under = seek.skip_under == Some(true) && skip > 0;
+    let merged = !under && skip > 0 && limit > 0;
+    if merged && seek.intervals.len() > 1 {
+        // Not measured.
+        return None;
+    }
+    let merged_skip = merged.then(|| slots.next());
+    // Several intervals (RM-831): `buildIndexScan` puts their seek keys in
+    // an environment array that an `unwind` of a `limit 1` `coscan` reads
+    // one at a time, the `ixseek` taking each one's ends from slots. The
+    // array and the unwind's slots come first.
+    let several = (seek.intervals.len() > 1).then(|| {
+        let (array, out, index) = (slots.next(), slots.next(), slots.next());
+        let (low, high) = (slots.next(), slots.next());
+        (array, out, index, low, high)
+    });
+    let record_id = slots.next();
+    let ident = slots.next();
+    let key = slots.next();
+    let snapshot = slots.next();
+    let key_pattern = slots.next();
+    let under_skip = under.then(|| slots.next());
+    let record = slots.next();
+    let fetched_id = slots.next();
+    let scan_fields: Vec<(String, Slot)> = f
+        .map(|f| f.fields())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| (n, slots.next()))
+        .collect();
+    let field_slot = |n: &str| scan_fields.iter().find(|(m, _)| m == n).map(|(_, s)| *s);
+    let predicate = match f {
+        Some(f) => Some(f.program(None, &field_slot, &mut || slots.next())?),
+        None => None,
+    };
+    let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
+    for (slot, values) in predicate.iter().flat_map(|p| p.in_lists()) {
+        env.push((slot, super::print::in_list(&values)?));
+    }
+    let outer = match several {
+        None => Stage::IxSeek {
+            node: 1,
+            record_id,
+            low: seek.low.clone(),
+            high: seek.high.clone(),
+            path: seek.path.clone(),
+            descending: seek.descending,
+            index: seek.index.clone(),
+            uuid: uuid.to_string(),
+            fetch: Some((key, snapshot, ident)),
+        },
+        Some((array, out, index, low, high)) => {
+            env.push((array, super::print::seek_intervals(&seek.intervals)));
+            let get = |name: &str| {
+                Expr::func(
+                    "getField",
+                    vec![
+                        Expr::Slot(out),
+                        Expr::Const(Some(Bson::String(name.into()))),
+                    ],
+                )
+            };
+            let bounds = Stage::Project {
+                node: 1,
+                binds: vec![(low, get("l")), (high, get("h"))],
+                input: Box::new(Stage::Unwind {
+                    node: 1,
+                    input_slot: array,
+                    out,
+                    index,
+                    preserve: false,
+                    input: Box::new(Stage::LimitLit {
+                        node: 1,
+                        limit: 1,
+                        input: Box::new(Stage::Coscan { node: 1 }),
+                    }),
+                }),
+            };
+            Stage::Nlj {
+                node: 1,
+                projects: vec![],
+                correlated: vec![low, high],
+                outer: Box::new(bounds),
+                inner: Box::new(Stage::IxSeekBounds {
+                    node: 1,
+                    low,
+                    high,
+                    record_id,
+                    ident,
+                    key,
+                    snapshot,
+                    index: seek.index.clone(),
+                    uuid: uuid.to_string(),
+                    local: Some(std::sync::Arc::new(super::stage::LocalSeeks {
+                        path: seek.path.clone(),
+                        descending: seek.descending,
+                        intervals: seek.intervals.clone(),
+                    })),
+                }),
+            }
+        }
+    };
+    let outer = match under_skip {
+        Some(slot) => {
+            env.push((slot, skip.to_string()));
+            Stage::LimitSkip {
+                node: 2,
+                limit: None,
+                skip: Some((slot, skip)),
+                input: Box::new(outer),
+            }
+        }
+        None => outer,
+    };
+    let fetch_node = if under { 3 } else { 2 };
+    let inner = Stage::LimitLit {
+        node: fetch_node,
+        limit: 1,
+        input: Box::new(Stage::Seek {
+            node: fetch_node,
+            seek_record_id: record_id,
+            record,
+            record_id: fetched_id,
+            snapshot,
+            ident,
+            key,
+            key_pattern,
+            fields: scan_fields.clone(),
+            uuid: uuid.to_string(),
+        }),
+    };
+    let nlj = Stage::Nlj {
+        node: fetch_node,
+        projects: vec![],
+        correlated: vec![record_id, snapshot, ident, key, key_pattern],
+        outer: Box::new(outer),
+        inner: Box::new(inner),
+    };
+    let mut root = match predicate {
+        Some(predicate) => Stage::Filter {
+            node: fetch_node,
+            predicate,
+            input: Box::new(nlj),
+        },
+        None => nlj,
+    };
+    let over_skip = (skip > 0 && !under).then(|| merged_skip.unwrap_or_else(|| slots.next()));
+    let over_limit = (limit > 0).then(|| slots.next());
+    let skip_at = over_skip.map(|s| (s, skip));
+    let limit_at = over_limit.map(|s| (s, limit));
+    env.extend(skip_at.map(|(s, n)| (s, n.to_string())));
+    env.extend(limit_at.map(|(s, n)| (s, n.to_string())));
+    env.sort();
+    if skip_at.is_some() || limit_at.is_some() {
+        root = Stage::LimitSkip {
+            node: front.nodes(),
+            limit: limit_at,
+            skip: skip_at,
+            input: Box::new(root),
+        };
+    }
+    let mut ixscan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
+    ixscan.extend(seek.described.clone());
+    if under {
+        ixscan = doc! {
+            "stage": "SKIP",
+            "planNodeId": 2,
+            "skipAmount": super::number(skip),
+            "inputStage": ixscan,
+        };
+    }
+    let mut query_plan = doc! { "stage": "FETCH", "planNodeId": fetch_node as i32 };
+    if let Some(filter) = &seek.fetch_filter {
+        query_plan.insert("filter", filter.clone());
+    }
+    query_plan.insert("inputStage", ixscan);
+    if skip > 0 && !under {
+        query_plan = doc! {
+            "stage": "SKIP",
+            "planNodeId": fetch_node as i32 + 1,
+            "skipAmount": super::number(skip),
+            "inputStage": query_plan,
+        };
+    }
+    if limit > 0 {
+        query_plan = doc! {
+            "stage": "LIMIT",
+            "planNodeId": front.nodes() as i32,
+            "limitAmount": super::number(limit),
+            "inputStage": query_plan,
+        };
+    }
+    Some(Scanned {
+        root,
+        record,
+        fields: scan_fields,
+        env,
+        query_plan,
+    })
+}
+
+/// The scan under a limit with the group's dependency projection between
+/// them (`PROJECTION_SIMPLE` of `fields`, sorted, `_id` excluded): the
+/// projection sits over the scan and its skip, and the limit over the
+/// projection, so the skip and the limit are two stages, `limitskip none`
+/// and `limit`, their constants taken in that order after the scan's field
+/// slots. The projection builds no SBE stage: the scan's field slots are
+/// what it keeps (measured 8.2.11).
+fn projected_scan(
+    front: &Front,
+    uuid: &str,
+    fields: BTreeSet<String>,
+    slots: &mut Slots,
+) -> Option<Scanned> {
+    if front.seek.is_some() || fields.contains("_id") {
+        return None;
+    }
+    let under = Front {
+        range: None,
+        parsed: front.parsed.clone(),
+        filter: front.filter.clone(),
+        skip: front.skip,
+        limit: 0,
+        seek: None,
+    };
+    let mut transform = Document::new();
+    for f in &fields {
+        transform.insert(f.clone(), true);
+    }
+    transform.insert("_id", false);
+    let mut scanned = scan(&under, uuid, fields, slots)?;
+    let projection_node = under.nodes() + 1;
+    let limit_node = projection_node + 1;
+    let limit = front.limit;
+    let limit_slot = slots.next();
+    scanned.env.push((limit_slot, limit.to_string()));
+    scanned.env.sort();
+    scanned.root = Stage::LimitSkip {
+        node: limit_node,
+        limit: Some((limit_slot, limit)),
+        skip: None,
+        input: Box::new(scanned.root),
+    };
+    scanned.query_plan = doc! {
+        "stage": "LIMIT",
+        "planNodeId": limit_node as i32,
+        "limitAmount": super::number(limit),
+        "inputStage": {
+            "stage": "PROJECTION_SIMPLE",
+            "planNodeId": projection_node as i32,
+            "transformBy": transform,
+            "inputStage": scanned.query_plan,
+        },
+    };
+    Some(scanned)
+}
+
 pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> Option<Plan> {
     let (id, accs) = parse(group)?;
     let mut args: Vec<&Arg> = match &id {
@@ -352,10 +733,11 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
     }
     let fields: BTreeSet<String> = args
         .iter()
-        .filter_map(|a| match a {
-            Arg::Field(f) => Some(f.clone()),
-            Arg::Path(p) => Some(p[0].clone()),
-            _ => None,
+        .flat_map(|a| match a {
+            Arg::Field(f) | Arg::Mod(f, _) => vec![f.clone()],
+            Arg::Path(p) => vec![p[0].clone()],
+            Arg::Obj(children) => children.iter().map(|(_, f)| f.clone()).collect(),
+            _ => vec![],
         })
         .collect();
     let whole_document = args.iter().any(|a| matches!(a, Arg::Root));
@@ -363,13 +745,15 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         return None;
     }
     let projected = !fields.is_empty() && !whole_document;
-    if projected && (front.skip > 0 || front.limit > 0) {
+    // Under paging, a dotted path's projection is a `PROJECTION_DEFAULT`
+    // that builds a `makeBsonObj` stage, not built here.
+    if projected && (front.skip > 0 || front.limit > 0) && !paths.is_empty() {
         return None;
     }
-    // The query's nodes: the scan, then a SKIP and a LIMIT. Node 2 is the
-    // dependency projection pushdown puts under the group when it needs a
-    // finite set of fields; it builds no SBE stage.
-    let node: u32 = if projected { 3 } else { front.nodes() + 1 };
+    // The query's nodes: the scan, then a SKIP, the dependency projection
+    // pushdown puts under the group when it needs a finite set of fields,
+    // and a LIMIT. The projection of top-level fields builds no SBE stage.
+    let node: u32 = front.nodes() + 1 + u32::from(projected);
 
     let mut slots = Slots(0);
     let Scanned {
@@ -378,7 +762,11 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         fields: scan_fields,
         env,
         query_plan,
-    } = scan(front, uuid, fields, &mut slots)?;
+    } = if projected && front.limit > 0 {
+        projected_scan(front, uuid, fields, &mut slots)?
+    } else {
+        scan(front, uuid, fields, &mut slots)?
+    };
     let field_slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
 
     // The dotted path: `traverseP` over its top-level field, one lambda per
@@ -402,6 +790,38 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
             Arg::Field(f) => Expr::Slot(field_slot(f)?),
             Arg::Path(_) => Expr::Slot(path_slot?),
             Arg::Const(c) => Expr::Const(Some(c.clone())),
+            // `$mod`'s program (`ExpressionMod` in `sbe_stage_builder_expression.cpp`).
+            Arg::Mod(f, divisor) => {
+                let x = Expr::Slot(field_slot(f)?);
+                Expr::if_(
+                    Expr::fill_empty(
+                        Expr::TypeMatch(Box::new(x.clone()), NULLISH_MASK),
+                        Expr::Const(Some(Bson::Boolean(true))),
+                    ),
+                    Expr::null(),
+                    Expr::if_(
+                        Expr::func("isNumber", vec![x.clone()]),
+                        Expr::func("mod", vec![x, Expr::Const(Some(divisor.clone()))]),
+                        Expr::func(
+                            "fail",
+                            vec![
+                                Expr::Const(Some(Bson::Int32(7157718))),
+                                Expr::Const(Some(Bson::String(
+                                    "$mod only supports numeric types".into(),
+                                ))),
+                            ],
+                        ),
+                    ),
+                )
+            }
+            Arg::Obj(children) => {
+                let mut args = Vec::new();
+                for (name, f) in children {
+                    args.push(Expr::Const(Some(Bson::String(name.clone()))));
+                    args.push(Expr::Slot(field_slot(f)?));
+                }
+                Expr::func("newObj", args)
+            }
         })
     };
 
@@ -676,6 +1096,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
             "inputStage": query_plan,
         },
         eof: false,
+        collation: None,
     })
 }
 

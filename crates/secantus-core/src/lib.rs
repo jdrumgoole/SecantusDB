@@ -65,7 +65,7 @@ pub mod wildcard;
 // part of the crate's public surface (kept crate-private so their deliberate
 // `Result<_, ()>` "defer" signals stay internal rather than public API).
 mod decimal;
-pub use decimal::{decimal_to_i64_exact, decimal_to_i64_saturating};
+pub use decimal::{decimal_as_exact_double, decimal_to_i64_exact, decimal_to_i64_saturating};
 mod densify;
 mod explain;
 pub mod expr_rewrite;
@@ -97,7 +97,9 @@ pub use paths::{
 // mongod's two double renderings, needed by the command layer's stage
 // echo as well as by this crate's value messages. The module stays
 // private; only the two formatters are public.
-pub use explain::{build_stage_tree, canonical_match, clause_rank, match_as_written, residual_key};
+pub use explain::{
+    build_stage_tree, canonical_match, clause_rank, is_dbref, match_as_written, residual_key,
+};
 pub use numeric::{format_double_g, format_double_spec};
 
 // Re-export the `$group` field-reference pushdown (only) so the command layer

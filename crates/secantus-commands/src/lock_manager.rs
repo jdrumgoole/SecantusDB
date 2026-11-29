@@ -317,6 +317,19 @@ impl LockManager {
     /// until it lets the global lock go. X takes none. An error that ends
     /// the ticket's wait other than the deadline is kept for
     /// [`take_ticket_error`].
+    /// Whether `owner` already holds `resource` in a mode that covers
+    /// `mode`: the same mode, any mode over an intent shared request, or
+    /// exclusive. A transaction re-uses such a lock, held by its unit of
+    /// work to its end, without a new acquisition (RM-715).
+    pub fn holds_covering(&self, owner: Owner, resource: &Resource, mode: Mode) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.heads.get(resource).is_some_and(|h| {
+            h.holders
+                .iter()
+                .any(|(o, m)| *o == owner && (*m == mode || *m == Mode::X || mode == Mode::Is))
+        })
+    }
+
     pub fn acquire(
         &self,
         owner: Owner,
@@ -1109,9 +1122,11 @@ pub fn statement_rounds(
         // collection in X twice, the second nested in the first, so one
         // flow control ticket (measured 8.2.11, 2026-11-16: transition w 1,
         // global r 1 w 1, database w 1, collection W 2). A collection that
-        // is not there is not measured: it keeps the plain chain.
+        // is not there takes the same rounds, and its entry point then
+        // reads the latest optime as for any write that logged nothing
+        // (measured 8.2.11, 2026-11-28: transition w 2, global r 2 w 1).
         "collMod" => {
-            let c = coll.filter(|c| exists(c))?;
+            let c = coll?;
             let mut x = write_round(None);
             x.push((Resource::Collection(format!("{db}.{c}")), X));
             x.push((Resource::Collection(format!("{db}.{c}")), X));
@@ -1443,9 +1458,8 @@ thread_local! {
 /// Whether `owner`'s request for `mode` on `resource` takes a flow control
 /// ticket, as mongod's `Locker::getFlowControlTicket` decides: the global
 /// lock in IX, by an owner not holding it already (a nested acquisition
-/// takes none), outside a multi-document transaction (which does not
-/// take part in flow control: a transaction's statement counts `{}`,
-/// measured 8.2.11). This server is always a replica set's primary, and
+/// takes none), outside a multi-document transaction (whose one ticket its
+/// first statement counts: `note_transaction_begun`). This server is always a replica set's primary, and
 /// mongod's flow control is on there by default. Its lag is a single
 /// member's, never past the threshold, so a ticket is always free: each
 /// one is counted and none is waited for.
@@ -1489,6 +1503,141 @@ fn note_operation_lock(kind: &'static str, mode: Mode, waited: bool) {
             None => l.push((kind, mode, 1, u64::from(waited))),
         }
     });
+}
+
+/// What an operation has counted of its locks and flow control tickets,
+/// kept by a multi-document transaction between its statements: mongod's
+/// statements of a transaction run on its stashed locker, whose statistics
+/// add up from its first statement (RM-715).
+#[derive(Clone, Debug, Default)]
+pub struct OperationLockStats {
+    rows: Vec<(&'static str, Mode, u64, u64)>,
+    flow_control: i64,
+}
+
+/// What the operation running on this thread has counted so far.
+pub fn operation_lock_stats() -> OperationLockStats {
+    OperationLockStats {
+        rows: OP_LOCKS.with(|l| l.borrow().clone()),
+        flow_control: flow_control_tickets(),
+    }
+}
+
+/// The operation running on this thread goes on from `stats`: a
+/// transaction's statement counts on from its transaction's earlier ones.
+pub fn resume_operation_lock_stats(stats: &OperationLockStats) {
+    OP_LOCKS.with(|l| *l.borrow_mut() = stats.rows.clone());
+    FLOW_CONTROL.with(|n| n.set(stats.flow_control));
+}
+
+/// A transaction's command resumes from `stats`, as
+/// `resume_operation_lock_stats`, and its profile entries count from them.
+pub fn resume_transaction_lock_stats(stats: &OperationLockStats) {
+    resume_operation_lock_stats(stats);
+    begin_txn_command();
+}
+
+type LockRows = Vec<(&'static str, Mode, u64, u64)>;
+
+thread_local! {
+    /// A multi-document transaction's command on this thread: its
+    /// transaction's counts when it began, and when its last statement's
+    /// profile entry was taken. mongod's profiler reports a statement of a
+    /// transaction by the counts its stashed locker gained meanwhile.
+    static TXN_BASELINE: std::cell::RefCell<Option<(LockRows, LockRows)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn begin_txn_command() {
+    let rows = OP_LOCKS.with(|l| l.borrow().clone());
+    TXN_BASELINE.with(|b| *b.borrow_mut() = Some((rows.clone(), rows)));
+}
+
+/// Whether the command on this thread is a statement of a multi-document
+/// transaction (one whose locks the transaction keeps).
+pub fn in_transaction_command() -> bool {
+    TXN_BASELINE.with(|b| b.borrow().is_some())
+}
+
+fn rows_since(base: &LockRows, keep: impl Fn(&str) -> bool) -> LockRows {
+    OP_LOCKS.with(|l| {
+        l.borrow()
+            .iter()
+            .filter(|r| keep(r.0))
+            .filter_map(|&(k, m, n, w)| {
+                let (bn, bw) = base
+                    .iter()
+                    .find(|r| r.0 == k && r.1 == m)
+                    .map_or((0, 0), |r| (r.2, r.3));
+                (n > bn).then_some((k, m, n - bn, w.saturating_sub(bw)))
+            })
+            .collect()
+    })
+}
+
+/// A transaction command's profile entry's `locks`: what its transaction
+/// took since the command began, the transaction's own locks for its first
+/// (measured 8.2.11 2026-11-28, RM-357: a transaction's first `insert`
+/// counts `MultiDocumentTransactionsBarrier`, `ReplicationStateTransition`
+/// and the global, database and collection IX; a second `insert` of the
+/// same collection `{}`, of another `Collection: {w: 1}`). `None` outside
+/// a transaction.
+pub fn transaction_command_locks() -> Option<bson::Document> {
+    TXN_BASELINE.with(|b| {
+        b.borrow()
+            .as_ref()
+            .map(|(command, _)| render_locks(rows_since(command, |_| true)))
+    })
+}
+
+/// A transaction's update or delete statement's profile entry's `locks`:
+/// the database and collection locks its transaction took since the
+/// command's previous statement (or its start). mongod takes the
+/// transaction's barrier, transition and global locks at the command, and
+/// a statement re-uses what its transaction holds (measured 8.2.11
+/// 2026-11-28, RM-357: a transaction's first `update`'s statement counts
+/// `Database: {w: 1}, Collection: {w: 1}`; one after a `find` of its
+/// collection `{}`). `None` outside a transaction.
+pub fn transaction_statement_locks() -> Option<bson::Document> {
+    TXN_BASELINE.with(|b| {
+        let mut b = b.borrow_mut();
+        let (_, statement) = b.as_mut()?;
+        let rows = rows_since(statement, |k| {
+            !matches!(
+                k,
+                "MultiDocumentTransactionsBarrier" | "ReplicationStateTransition" | "Global"
+            )
+        });
+        *statement = OP_LOCKS.with(|l| l.borrow().clone());
+        Some(render_locks(rows))
+    })
+}
+
+/// A transaction's next statement's entry counts from here: mongod's
+/// profiler writes a statement's entry after its line, and that write's
+/// locks are the line's of the statements after it, not the entry's.
+pub fn rebase_transaction_statement() {
+    TXN_BASELINE.with(|b| {
+        if let Some((_, statement)) = b.borrow_mut().as_mut() {
+            *statement = OP_LOCKS.with(|l| l.borrow().clone());
+        }
+    });
+}
+
+/// What a multi-document transaction's first statement counts beside its
+/// own locks: the `MultiDocumentTransactionsBarrier` in IX, the
+/// replication state transition lock in IX three times, and one flow
+/// control ticket (measured 8.2.11, 2026-11-27, RM-715: a transaction's
+/// first `update` counts `MultiDocumentTransactionsBarrier: {w: 1}`,
+/// `ReplicationStateTransition: {w: 3}` and `flowControl: {acquireCount:
+/// 1}`, and its later statements none of them again).
+pub fn note_transaction_begun() {
+    begin_txn_command();
+    note_operation_lock("MultiDocumentTransactionsBarrier", Mode::Ix, false);
+    for _ in 0..3 {
+        note_operation_lock("ReplicationStateTransition", Mode::Ix, false);
+    }
+    note_flow_control_ticket();
 }
 
 /// The locks mongod's profiler takes to write a write statement's own
@@ -1539,6 +1688,10 @@ pub fn operation_locks(extra_global_is: bool) -> bson::Document {
             None => rows.push(("Global", Mode::Is, 1, 0)),
         }
     }
+    render_locks(rows)
+}
+
+fn render_locks(rows: LockRows) -> bson::Document {
     let mut kinds: Vec<&'static str> = rows.iter().map(|r| r.0).collect();
     kinds.sort_by_key(|k| {
         KIND_ORDER
@@ -1579,6 +1732,7 @@ pub fn begin_operation() {
     TICKET_ERROR.with(|t| *t.borrow_mut() = None);
     OP_LOCKS.with(|l| l.borrow_mut().clear());
     FLOW_CONTROL.with(|n| n.set(0));
+    TXN_BASELINE.with(|b| *b.borrow_mut() = None);
 }
 
 /// Whether the operation this thread runs has taken the global lock.
@@ -1604,8 +1758,37 @@ pub fn log_lock(lm: &LockManager) {
     // Refused only by a spent deadline behind a conflicting holder; mongod
     // likewise gives up on this lock (after 500 ms) and writes the line
     // without the statistics, so there is nothing to report.
+    // A statement of a transaction does not count it among the locks the
+    // transaction keeps (measured 8.2.11 2026-11-27, RM-715: a second
+    // `update`'s line counts no global IS for the first's); outside one,
+    // the command's line counts its statements' (RM-357).
+    let counted = IN_TXN_STATEMENT
+        .with(std::cell::Cell::get)
+        .then(operation_lock_stats);
     if lm.acquire(owner, &Resource::Global, Mode::Is).is_ok() {
         lm.release(owner);
+    }
+    if let Some(counted) = counted {
+        resume_operation_lock_stats(&counted);
+    }
+}
+
+thread_local! {
+    static IN_TXN_STATEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A statement of a multi-document transaction runs on this thread until
+/// dropped: its lines' global IS is not counted (`log_lock`).
+pub struct TxnStatementScope(bool);
+
+pub fn txn_statement() -> TxnStatementScope {
+    TxnStatementScope(IN_TXN_STATEMENT.with(|f| f.replace(true)))
+}
+
+impl Drop for TxnStatementScope {
+    fn drop(&mut self) {
+        let previous = self.0;
+        IN_TXN_STATEMENT.with(|f| f.set(previous));
     }
 }
 
@@ -1714,6 +1897,27 @@ pub fn write_rounds(db: &str, coll: &str, n: usize) -> Option<Guard> {
         previous_running: RUNNING.with(|r| r.borrow().clone()),
         chain: round,
     })
+}
+
+/// One read round on `db.coll` from the running statement's lock manager,
+/// taken and let go: the transition lock in IX, and the global, database
+/// and collection locks in IS, as mongod's `acquireCollection(MODE_IS)`.
+/// Nothing when no statement is running; an error when the deadline
+/// spends while it waits.
+pub fn read_round(db: &str, coll: &str) -> Result<(), MaxTimeMsExpired> {
+    let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
+        return Ok(());
+    };
+    let round = [
+        (Resource::ReplicationStateTransition, Mode::Ix),
+        (Resource::Global, Mode::Is),
+        (Resource::Database(db.to_string()), Mode::Is),
+        (Resource::Collection(format!("{db}.{coll}")), Mode::Is),
+    ];
+    let owner = lm.statement_owner();
+    acquire_chain(&lm, owner, &round)?;
+    lm.release(owner);
+    Ok(())
 }
 
 /// Take a chain in order; a link that fails (the deadline spent mid-chain)
@@ -2300,6 +2504,22 @@ mod tests {
         assert_eq!(row.acquire_count, [("W", 2)]);
         assert_eq!(row.acquire_wait_count, [("W", 1)]);
         assert_eq!(row.time_acquiring_micros.len(), 1);
+    }
+
+    #[test]
+    fn a_held_lock_covers_what_it_includes() {
+        // RM-715: a transaction re-uses a lock it holds in a covering mode.
+        let lm = LockManager::new();
+        let a = lm.statement_owner();
+        let res = Resource::Collection("db.c".into());
+        assert!(!lm.holds_covering(a, &res, Mode::Is));
+        lm.acquire(a, &res, Mode::Ix).unwrap();
+        assert!(lm.holds_covering(a, &res, Mode::Ix));
+        assert!(lm.holds_covering(a, &res, Mode::Is));
+        assert!(!lm.holds_covering(a, &res, Mode::S));
+        assert!(!lm.holds_covering(a, &res, Mode::X));
+        assert!(!lm.holds_covering(lm.statement_owner(), &res, Mode::Is));
+        lm.release(a);
     }
 
     #[test]

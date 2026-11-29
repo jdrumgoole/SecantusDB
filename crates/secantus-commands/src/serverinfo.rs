@@ -707,6 +707,18 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int32(1000),
         ),
+        // The FTDC switches that add to the sample (RM-690), off as on
+        // mongod 8.2.11.
+        (
+            "diagnosticDataCollectionEnableLatencyHistograms",
+            true,
+            Bson::Boolean(false),
+        ),
+        (
+            "diagnosticDataCollectionVerboseTCMalloc",
+            true,
+            Bson::Boolean(false),
+        ),
         // The FTDC archive (`crate::ftdc_file`, RM-417); the directory is
         // the dbpath's, answered by `ftdc_directory`.
         (
@@ -885,6 +897,20 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             "scramSHA256IterationCount",
             true,
             Bson::Int32(secantus_auth::DEFAULT_ITERATIONS as i32),
+        ),
+        // The idle bucket expiry of the time-series bucket catalog
+        // (`bucket_catalog::expire_idle`): the threshold takes a percentage
+        // of the machine's memory up to 100 and bytes above, and is a
+        // long; the count per attempt is startup only (mongod 8.2.11).
+        (
+            "timeseriesIdleBucketExpiryMaxCountPerAttempt",
+            true,
+            Bson::Int32(3),
+        ),
+        (
+            "timeseriesIdleBucketExpiryMemoryUsageThreshold",
+            true,
+            Bson::Int64(5),
         ),
         ("transactionLifetimeLimitSeconds", true, Bson::Int32(60)),
         ("ttlMonitorEnabled", true, Bson::Boolean(true)),

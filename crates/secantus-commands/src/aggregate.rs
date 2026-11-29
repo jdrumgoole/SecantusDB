@@ -681,6 +681,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Command `let` → resolved query vars ($$NOW seeded, values evaluated),
     // visible to `$expr` in `$match` and to pipeline expressions.
     let vars = crate::util::command_let_vars(doc.get("let"), ctx);
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&vars);
     // The collation the command names, else the default of the namespace it
     // names -- a VIEW's own, never its base collection's.
     let collation = match &coll {
@@ -707,7 +708,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // ran through its cursor stage: a `$sort` after a `$group`, or the
     // `$sort` or `$project` of a `$bucket`, `$sortByCount` or `$count`
     // (RM-360).
-    let mut sorted_after_sbe: Option<usize> = None;
+    let mut sorted_after_sbe: Option<AfterCursorStage> = None;
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
         Some(c) => {
@@ -924,6 +925,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // (RM-360), as a `find`'s.
                 if !storage.collection_exists(&ctx.db_name, c).unwrap_or(false) {
                     crate::explain::plans_nothing();
+                } else if let Some(e) = pushed_meta_sort_projection_problem(c, &read_pipeline) {
+                    return Err(e);
                 }
                 if geonear_candidate_none || leads_geo_near {
                     let ask = crate::agg_stream::Ask {
@@ -1071,12 +1074,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 sort,
                                 projection: front.projection.as_ref(),
                                 // A front SBE runs is tried through the
-                                // plan cache too (RM-363), but one that
-                                // takes a skip or a limit keeps its read:
-                                // its entry's reads are the trial's to
-                                // that limit, which this read does not
-                                // bound (RM-340).
-                                cached: !sbe_read || (front.skip == 0 && front.limit == 0),
+                                // plan cache too (RM-363), its trial bounded
+                                // by the front's skip and limit.
+                                cached: true,
                                 distinct: None,
                                 sbe: sbe_read,
                             },
@@ -1121,6 +1121,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     // A sort or filter the read refuses is the pipeline's
                     // to report: read as if neither had been moved.
                     Some(sort) => read(Some(sort), lead.limit).or_else(|_| read(None, 0)),
+                    // A front that limits what an unsorted read hands on
+                    // bounds the read, as mongod's plan stops at its LIMIT
+                    // (RM-363); the pipeline's own stages still skip and
+                    // limit what it returns.
+                    None if front.sort.is_none() && front.limit > 0 => {
+                        read(None, front.skip.saturating_add(front.limit))
+                    }
                     None => read(None, 0),
                 }
                 .map_err(|e| {
@@ -1311,9 +1318,22 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let _engine = secantus_core::sbe::enter(false);
     // Whatever an earlier run on this thread left unread.
     secantus_core::memlimit::take_cursor_read();
+    let input_len = input.len();
+    // The stages after a closing `$group` tick by how many groups it
+    // passes on (RM-360): run them on their own, and count what it passed
+    // them.
+    let tail_len = sorted_after_sbe
+        .as_ref()
+        .and_then(|a| a.after_group)
+        .unwrap_or(0)
+        .min(working_pipeline.len());
+    let (head_pipeline, tail_pipeline) =
+        working_pipeline.split_at(working_pipeline.len() - tail_len);
+    let mut group_count = 0;
+    let mut masks = Vec::new();
     let result = run_segmented(
         input,
-        &working_pipeline,
+        head_pipeline,
         &ctx.db_name,
         index_stats_base.as_deref().or(coll.as_deref()),
         &vars,
@@ -1322,6 +1342,52 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         doc,
         client_metadata.as_ref(),
     )
+    .and_then(|head| {
+        group_count = head.len();
+        if tail_pipeline.is_empty() {
+            return Ok(head);
+        }
+        // Which of the documents each `$match` after the `$group` takes
+        // pass it, in the order it takes them: those that reach it, and
+        // those it passes on, a run of the stages before it apart.
+        for &j in sorted_after_sbe
+            .as_ref()
+            .map_or(&[][..], |a| &a.matches[..])
+        {
+            let run = |stages: &[Bson]| {
+                run_segmented(
+                    head.clone(),
+                    stages,
+                    &ctx.db_name,
+                    index_stats_base.as_deref().or(coll.as_deref()),
+                    &vars,
+                    storage,
+                    collation.as_ref(),
+                    doc,
+                    client_metadata.as_ref(),
+                )
+            };
+            let taken = run(&tail_pipeline[..j])?;
+            let passed = run(&tail_pipeline[..=j])?;
+            let mut passing = passed.iter().peekable();
+            let mask = taken
+                .iter()
+                .map(|d| passing.next_if(|p| *p == d).is_some())
+                .collect();
+            masks.push(mask);
+        }
+        run_segmented(
+            head,
+            tail_pipeline,
+            &ctx.db_name,
+            index_stats_base.as_deref().or(coll.as_deref()),
+            &vars,
+            storage,
+            collation.as_ref(),
+            doc,
+            client_metadata.as_ref(),
+        )
+    })
     .map_err(|mut e| {
         // A `$out` / `$merge` refused by a user write block is the
         // executor's error, as on mongod (8.2.11).
@@ -1388,9 +1454,39 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // more for the end, as the cursor stage is (measured 2026-11-18:
     // `[{$addFields}, {$sort}]` over 300 documents ticks 703 times).
     let mut ticks_left = None;
-    if let Some(between) = sorted_after_sbe
+    let mut tail: Option<crate::cursors::TickTail> = None;
+    if let Some(AfterCursorStage {
+        between,
+        limited,
+        held,
+        passing,
+        ..
+    }) = sorted_after_sbe
+        .clone()
         .filter(|_| !crate::explain::order::is_uncounted() && !doc.contains_key("autocommit"))
     {
+        // A `$sort` that took in a `$limit` pulls every document it is
+        // given, however few it passes on.
+        // The stages after a `$group` pull its every group, whatever a
+        // `$sort` that took in a `$limit`, or a `$skip` or `$limit` after
+        // them, passes on.
+        let groups = if sorted_after_sbe
+            .as_ref()
+            .is_some_and(|a| a.after_group.is_some())
+        {
+            group_count
+        } else {
+            total
+        };
+        tail = sorted_after_sbe
+            .as_ref()
+            .and_then(|a| a.tail.clone())
+            .map(|stages| crate::cursors::TickTail {
+                stages,
+                left: groups,
+                masks: std::mem::take(&mut masks),
+            });
+        let total = if limited { input_len } else { total };
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
         loop {
             crate::lock_manager::let_statement_ticket_go();
@@ -1407,9 +1503,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             batch_size as usize
         };
         let found_end = first_batch.len() < wanted;
+        // A `$skip` or `$limit` after them ticks as it pulls: the stages
+        // under it are asked for more, or fewer, than the batch returns.
+        let passed = match tail.as_mut() {
+            Some(t) => t.batch(Some(wanted)).0 as usize,
+            None => (passing + 1) * (first_batch.len() + usize::from(found_end)),
+        };
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
         secantus_core::deadline::tick_stages(
-            ((between + 1) * (total + 1) + first_batch.len() + usize::from(found_end)) as u64,
+            ((between + 1) * (total + 1) + held * (groups + 1) + passed) as u64,
         )?;
         secantus_core::deadline::pipeline_counted();
         ticks_left = Some(secantus_core::deadline::ticks_to_check());
@@ -1425,6 +1527,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             c.has_sort_stage = has_sort_stage;
             c.loads = loads;
             c.ticks = ticks_left;
+            c.tick_streams = sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1);
+            c.tail = tail;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and
         // take no lock of their own (RM-360).
@@ -2048,6 +2152,51 @@ fn pushed_project_sort_key_problem(pipeline: &[Bson]) -> Option<CommandError> {
              :: caused by :: cannot use sortKey $meta projection without a sort",
         )
     })
+}
+
+/// mongod 8.2.11's query layer, given a `$sort` with a `$meta` key and no
+/// `$limit`, computes the key as a field `$computed1` and, when the stages
+/// it leaves read only some fields, adds that name (`$computed<n>`, n the
+/// key's place in the sort) to the projection it
+/// pushes down -- which its `FieldPath` refuses with 16410 (RM-691,
+/// measured 2026-11-27: `[{$sort: {a: 1, s: {$meta: "randVal"}}},
+/// {$project: {a: 1}}]`, and a `$group` on a field, an `$unset`, an
+/// `$unwind` or a `$replaceRoot` behind it). A `$limit` taken with the
+/// sort, a projection that itself reads metadata, stages needing the whole
+/// document or none of its fields, and a missing collection all answer.
+fn pushed_meta_sort_projection_problem(coll: &str, pipeline: &[Bson]) -> Option<CommandError> {
+    let q = crate::explain::pipeline_canonical(coll, pipeline);
+    let sort = q.sort.as_ref()?;
+    // The field is named for the key's place in the sort: `$computed0` when
+    // the `$meta` key leads it.
+    let at = sort
+        .values()
+        .position(|v| v.as_document().is_some_and(|d| d.contains_key("$meta")))?;
+    if q.limit > 0 {
+        return None;
+    }
+    let reads_meta = q.projection_stage.iter().chain(&q.rest).any(mentions_meta);
+    let projected = q.projection.is_some() && !reads_meta;
+    projected.then(|| {
+        CommandError::new(
+            16410,
+            "Location16410",
+            format!(
+                "Consider using $getField or $setField for a field path with '.' or '$'. :: \
+                 caused by :: FieldPath field names may not start with '$', given \
+                 '$computed{at}'."
+            ),
+        )
+    })
+}
+
+/// Whether a stage reads any `$meta` value.
+fn mentions_meta(v: &Bson) -> bool {
+    match v {
+        Bson::Document(d) => d.iter().any(|(k, x)| k == "$meta" || mentions_meta(x)),
+        Bson::Array(a) => a.iter().any(mentions_meta),
+        _ => false,
+    }
 }
 
 fn validate_stage_expr_args(pipeline: &[Bson]) -> Result<(), CommandError> {
@@ -3059,6 +3208,7 @@ pub(crate) fn run_segmented(
     let ns = COMMAND_NS
         .with(|n| n.borrow().clone())
         .unwrap_or_else(|| format!("{db}.{}", coll.unwrap_or("")));
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(vars);
     let mut docs = input;
     let mut buffer: Vec<Bson> = Vec::new();
     for (at, stage) in pipeline.iter().enumerate() {
@@ -3073,7 +3223,24 @@ pub(crate) fn run_segmented(
                 buffer.clear();
             }
             let spec = stage.as_document().and_then(|d| d.get(name));
-            docs = documents_stage(spec, vars, coll, at)?;
+            // The checks and their errors are `documents_stage`'s; the
+            // documents themselves come from the stages mongod desugars
+            // `$documents` into, run with what follows, so each is counted
+            // as the storage its expression object built, not as read BSON
+            // (`totalBytesSorted`, and the memory budget, RM-686, 8.2.11).
+            documents_stage(spec, vars, coll, at)?;
+            docs = vec![Document::new()];
+            if let Some(spec) = spec {
+                buffer.push(Bson::Document(
+                    bson::doc! {"$addFields": {"_tempDocumentsField": spec.clone()}},
+                ));
+                buffer.push(Bson::Document(
+                    bson::doc! {"$unwind": "$_tempDocumentsField"},
+                ));
+                buffer.push(Bson::Document(
+                    bson::doc! {"$replaceRoot": {"newRoot": "$_tempDocumentsField"}},
+                ));
+            }
         } else if name == crate::list_catalog::STAGE {
             if !buffer.is_empty() {
                 let _ = core_run(docs, &buffer, vars, collation, Some(&ns))?;
@@ -3547,7 +3714,7 @@ fn unlocked_foreign_read() -> Result<(), CommandError> {
 
 /// Whether `stage` refers to one of the `let` variables (`$$name`,
 /// `$$name.path`).
-fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
+pub(crate) fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
     let Some(names) = let_spec else {
         return false;
     };
@@ -4420,7 +4587,7 @@ pub(crate) fn set_field_path(doc: &mut Document, path: &str, value: Bson) {
 /// missing, or it is an empty array -- it matches null instead, so `[]` joins
 /// the foreign documents whose `foreignField` is missing, null or `[null]`
 /// (measured on 8.2.11, RM-529).
-fn lookup_local_value(doc: &Document, local_field: &str) -> Option<Bson> {
+pub(crate) fn lookup_local_value(doc: &Document, local_field: &str) -> Option<Bson> {
     match secantus_core::get_path(doc, local_field) {
         Some(Bson::Array(a)) if a.is_empty() => Some(Bson::Null),
         other => other.cloned(),
@@ -5269,9 +5436,156 @@ pub(crate) fn check_geo_near_plan(
     }
 }
 
+/// The query a leading `$geoNear` plans, as mongod's `$geoNearCursor`
+/// does: the stage's `query` and a near leaf on its key (`$nearSphere`
+/// under `spherical: true`, `$near` otherwise; the stage's `minDistance`
+/// and `maxDistance` as doubles beside the point). The first document is
+/// the filter this server's planner reads (a GeoJSON point under
+/// `$geometry`), the second the `parsedQuery` mongod lists (measured
+/// 8.2.11, RM-787). `None`: a stage that is not well formed, which says so
+/// where it runs.
+pub(crate) fn geo_near_cursor_query(
+    spec: &Document,
+    db: &str,
+    coll: &str,
+    storage: &dyn crate::storage::Storage,
+) -> Option<(Document, Document)> {
+    let stage = geo_near_stage(spec).ok()?;
+    let key = match stage.key {
+        Some(k) => k.to_string(),
+        None => infer_geo_near_key(db, Some(coll), storage).ok()?,
+    };
+    let near = spec.get("near")?.clone();
+    let op = if stage.asked_spherical {
+        "$nearSphere"
+    } else {
+        "$near"
+    };
+    let mut bounds = Document::new();
+    for (name, op_name) in [
+        ("minDistance", "$minDistance"),
+        ("maxDistance", "$maxDistance"),
+    ] {
+        if let Some(n) = spec.get(name).and_then(bson_f64) {
+            bounds.insert(op_name, n);
+        }
+    }
+    let mut listed = doc! { op: near.clone() };
+    listed.extend(bounds.clone());
+    let planned = match &near {
+        Bson::Document(_) => {
+            let mut g = doc! { "$geometry": near };
+            g.extend(bounds);
+            doc! { op: g }
+        }
+        _ => listed.clone(),
+    };
+    let empty = Document::new();
+    let query = stage.query.unwrap_or(&empty);
+    let mut clauses: Vec<Bson> = Vec::new();
+    let canonical = crate::explain::parsed_query(query);
+    match canonical.get_array("$and") {
+        Ok(items) if canonical.len() == 1 => clauses.extend(items.iter().cloned()),
+        _ => clauses.extend(
+            canonical
+                .iter()
+                .map(|(k, v)| Bson::Document(doc! { k.clone(): v.clone() })),
+        ),
+    }
+    let leaf = doc! { key.clone(): listed };
+    let parsed = if clauses.is_empty() {
+        leaf
+    } else {
+        clauses.push(Bson::Document(leaf));
+        doc! { "$and": clauses }
+    };
+    let leaf = Bson::Document(doc! { key: planned });
+    let filter = if query.is_empty() {
+        leaf.as_document()?.clone()
+    } else {
+        doc! { "$and": [Bson::Document(query.clone()), leaf] }
+    };
+    Some((filter, parsed))
+}
+
 /// mongod's refusals of a leading `$geoNear` under the command's `hint`
 /// (measured, 8.2.11): a `$natural` hint is 2, a hint naming no index is 2
 /// with the query, a hint to an index that cannot answer the stage 291.
+/// A `$geoNear` hinted to a geo index it reads, whose `query` bounds no
+/// field ahead of the geo one, is planned by mongod as a scan of the hinted
+/// index, not a near search: the first document that scan returns carries no
+/// distance, and the aggregate fails on it with 9911902 (measured 8.2.11,
+/// 2026-11-29, RM-786). No document matching: the empty answer.
+fn check_hinted_whole_index_scan(
+    stage: &GeoNearStage<'_>,
+    key: &str,
+    hint: &Bson,
+    db: &str,
+    coll: &str,
+    storage: &dyn crate::storage::Storage,
+) -> Result<(), CommandError> {
+    if stage
+        .query
+        .and_then(secantus_core::query::unknown_top_level_refusal)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let catalog =
+        crate::explain::catalog_of_collection(storage, db, coll).map_err(command_error)?;
+    let empty = Document::new();
+    let query = stage.query.unwrap_or(&empty);
+    let canonical = crate::explain::parsed_query(query);
+    let implies = |partial: &Document| storage.query_implies_partial(query, partial);
+    if crate::explain::near_refusal(&canonical, key, &stage.near, &catalog, &implies, None)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let Some(index) =
+        crate::explain::geo::hinted_geo(storage, db, coll, Some(hint)).map_err(command_error)?
+    else {
+        return Ok(());
+    };
+    let Some(matched) = storage
+        .matching_rows(db, coll, query, None, None, &Vars::new())
+        .map_err(command_error)?
+    else {
+        return Ok(());
+    };
+    let mut rows = matched.rows;
+    rows.sort_unstable_by_key(|(recordid, _)| recordid.clone());
+    let scan = crate::explain::geo::scan(storage, db, coll, query, Some(index), true)
+        .map_err(command_error)?;
+    let first = match scan.and_then(|scan| scan.order(rows.clone())) {
+        Some(ordered) => ordered.into_iter().next(),
+        None => rows.into_iter().next(),
+    };
+    let Some((_, blob)) = first else {
+        return Ok(());
+    };
+    let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(|e| {
+        CommandError::new(
+            1,
+            "InternalError",
+            format!("failed to decode document: {e}"),
+        )
+    })?;
+    Err(CommandError::new(
+        9911902,
+        crate::util::error_code_name(9911902),
+        wrap_pipeline_error(
+            format!(
+                "Query returned a document that is unexpectedly missing the geoNear \
+                 distance: {}",
+                secantus_core::aggregate::render_value_compact(&Bson::Document(doc))
+            ),
+            false,
+            Some(&format!("{db}.{coll}")),
+        ),
+    ))
+}
+
 fn check_geo_near_hint(
     spec: &Bson,
     hint: &Bson,
@@ -5327,7 +5641,7 @@ fn check_geo_near_hint(
             _ => false,
         });
     if readable {
-        return Ok(());
+        return check_hinted_whole_index_scan(&stage, &key, hint, db, coll, storage);
     }
     Err(CommandError::new(
         291,
@@ -7674,6 +7988,99 @@ mod documents_argument_tests {
     }
 }
 
+/// Fold the `$skip`s and `$limit`s side by side as mongod's optimizer
+/// does: two `$skip`s add up (`DocumentSourceSkip::doOptimizeAt`), two
+/// `$limit`s keep the smaller (`DocumentSourceLimit::doOptimizeAt`); a
+/// `$skip` and a `$limit` stay as written, in either order (measured
+/// 8.2.11 2026-11-29 by explain: `[{$group}, {$skip: 3}, {$limit: 100},
+/// {$skip: 4}]` keeps its three stages) (RM-360).
+fn fold_skips_and_limits(tail: &mut Vec<crate::cursors::TailStage>) {
+    use crate::cursors::TailStage::{Limit, Skip};
+    let mut i = 0;
+    while i + 1 < tail.len() {
+        match (tail[i], tail[i + 1]) {
+            (Skip(a), Skip(b)) => {
+                tail[i] = Skip(a.saturating_add(b));
+                tail.remove(i + 1);
+                i = i.saturating_sub(1);
+            }
+            (Limit(a), Limit(b)) => {
+                tail[i] = Limit(a.min(b));
+                tail.remove(i + 1);
+                i = i.saturating_sub(1);
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_skips_and_limits_tests {
+    use super::fold_skips_and_limits;
+    use crate::cursors::TailStage::{Limit, One, Skip};
+
+    #[test]
+    fn folds_as_mongods_optimizer_does() {
+        let mut t = vec![Skip(7), Skip(5)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Skip(12)]);
+        let mut t = vec![Limit(50), Limit(20)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Limit(20)]);
+        let mut t = vec![Skip(7), Limit(50)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Skip(7), Limit(50)]);
+        let mut t = vec![Skip(3), Limit(100), Skip(4)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Skip(3), Limit(100), Skip(4)]);
+        let mut t = vec![Limit(9), One, Skip(1), Skip(2), Limit(4), Limit(3)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Limit(9), One, Skip(3), Limit(3)]);
+    }
+}
+
+/// The classic stages around the blocking stage a pipeline read through
+/// mongod's cursor stage ends in (RM-360).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AfterCursorStage {
+    /// The stages between the cursor stage and the blocking stage, each
+    /// pulled once per document and once more for the end.
+    between: usize,
+    /// The blocking stage pulls every document, however few the pipeline
+    /// returns (a `$sort` that took in a `$limit`, a `$group`).
+    limited: bool,
+    /// The stages after a `$group` up to and including the last `$sort`
+    /// after it, each pulled once per group and once more for the end.
+    held: usize,
+    /// The stages after those, each pulled once per document returned.
+    passing: usize,
+    /// The stages after those when one drops or stops (`$skip`,
+    /// `$limit`), which tick as they pull instead.
+    tail: Option<Vec<crate::cursors::TailStage>>,
+    /// The stages after a closing `$group` or `$count`, as written, when
+    /// one ends the stages read through the cursor stage: the stages
+    /// after it are counted by the groups it passes on.
+    after_group: Option<usize>,
+    /// The `$match`es among those stages, by their place after the
+    /// `$group`: each pulls until a group passes, so its ticks turn on
+    /// which do.
+    matches: Vec<usize>,
+}
+
+impl AfterCursorStage {
+    fn sorted(between: usize, limited: bool) -> Self {
+        Self {
+            between,
+            limited,
+            held: 0,
+            passing: 0,
+            tail: None,
+            after_group: None,
+            matches: Vec::new(),
+        }
+    }
+}
+
 /// The documents mongod's cursor stage loads into its first buffer.
 const CURSOR_STAGE_FIRST_BUFFER: usize = 32;
 
@@ -7683,7 +8090,9 @@ const CURSOR_STAGE_FIRST_BUFFER: usize = 32;
 /// before a closing `$sort` when each passes on one document for each it
 /// takes (measured 8.2.11 2026-11-18: `[{$addFields}, {$sort}]` of 300
 /// documents 14 and a `getMore` of 4; `[{$project}, {$sort}]`, the
-/// `$project` in the plan, 12 and 3).
+/// `$project` in the plan, 12 and 3). The second value says a `$limit`
+/// after the `$sort` was folded into it, so the `$sort` pulled more
+/// documents than the pipeline returned.
 fn sort_after_cursor_stage(
     storage: &dyn crate::storage::Storage,
     db: &str,
@@ -7691,27 +8100,162 @@ fn sort_after_cursor_stage(
     pipeline: &[Bson],
     hint: Option<&Bson>,
     collation: Option<&secantus_core::collation::Collation>,
-) -> Option<usize> {
+) -> Option<AfterCursorStage> {
     if sort_after_sbe_group(storage, db, coll, pipeline, hint, collation) {
-        return Some(0);
+        return Some(AfterCursorStage::sorted(0, false));
     }
     let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
     if crate::explain::sbe_pushdown(storage, db, coll, &hoisted, hint, collation).is_some() {
         return None;
     }
     let query = crate::explain::pipeline_canonical(coll, pipeline);
-    let (sort, between) = query.rest.split_last()?;
     let name = |s: &Bson| {
         s.as_document()
             .and_then(|d| d.keys().next())
             .map_or(String::new(), String::clone)
     };
+    // A `$limit` after the `$sort` folds into it (a top-k sort), which
+    // still pulls every document through the stages before it (measured
+    // 8.2.11 2026-11-27: `[{$addFields}, {$sort}, {$limit: 5}]` of 300
+    // documents 12).
+    let mut rest = query.rest.as_slice();
+    let mut limited = false;
+    if let Some((last, front)) = rest.split_last() {
+        let positive = last
+            .as_document()
+            .and_then(|d| d.get("$limit"))
+            .and_then(|l| match l {
+                Bson::Int32(n) => Some(i64::from(*n)),
+                Bson::Int64(n) => Some(*n),
+                _ => None,
+            })
+            .is_some_and(|n| n > 0);
+        if positive && front.last().is_some_and(|s| name(s) == "$sort") {
+            rest = front;
+            limited = true;
+        }
+    }
+    // A `$group` or `$count` closing such stages, run classic, pulls every
+    // document through them as a limited `$sort` does, and passes on its
+    // groups (measured 8.2.11 2026-11-28: `[{$addFields}, {$group}]` of
+    // 300 documents in 3 groups 12, in 300 groups 14 and a `getMore` of 4;
+    // `[{$addFields}, {$count}]` 12).
     let one_for_one = |s: &Bson| {
         matches!(
             name(s).as_str(),
             "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
         ) && !crate::agg_stream::mentions_meta(s)
     };
+    // So does one with stages after it that pass one document on for
+    // each, or a `$sort` (measured 8.2.11 2026-11-28: `[{$addFields},
+    // {$group}, {$project}]` of 300 documents in 300 groups 15 and a
+    // `getMore` of 5; with a `$sort` after the `$group` 16 and 4).
+    // A `$limit` a `$sort` after the `$group` took in is as a limited
+    // `$sort` alone (measured 8.2.11 2026-11-29: `[{$addFields}, {$group},
+    // {$sort}, {$limit: 50}]` of 300 groups 15).
+    let at = rest
+        .iter()
+        .position(|s| matches!(name(s).as_str(), "$group" | "$count"));
+    if let Some(at) = at {
+        let (front, last, after) = (&rest[..at], &rest[at], &rest[at + 1..]);
+        if !crate::agg_stream::mentions_meta(last)
+            && !front.is_empty()
+            && front.iter().all(one_for_one)
+            && query.skip == 0
+            && query.limit == 0
+        {
+            // The stages before the last `$sort` after it pull every group
+            // and one more for the end; the rest pass on the batch's.
+            let last_sort = after.iter().rposition(|s| name(s) == "$sort");
+            let (held, rest) = match last_sort {
+                Some(i) => (i + 1, &after[i + 1..]),
+                None => (0, after),
+            };
+            let sortable = |s: &Bson| {
+                name(s) == "$sort"
+                    && !crate::agg_meta::reads_sort_key(s)
+                    && !crate::agg_stream::mentions_meta(s)
+            };
+            if after[..held].iter().all(|s| one_for_one(s) || sortable(s)) {
+                // After them, a `$skip` or `$limit` (not one a `$sort`
+                // takes in, nor one beside another, which mongod's
+                // optimizer folds) drops or stops, and is pulled as it
+                // pulls (measured 8.2.11 2026-11-29: `[{$addFields},
+                // {$group}, {$limit: 50}]` of 300 groups 13).
+                let mut tail = Vec::new();
+                use crate::cursors::TailStage;
+                let mut ok = true;
+                let mut matches = Vec::new();
+                for (j, s) in rest.iter().enumerate() {
+                    match name(s).as_str() {
+                        // A `$match` after a `$skip` or `$limit` stays
+                        // where it is written (mongod's optimizer moves
+                        // one before a `$sort` or a stage it does not
+                        // depend on, and into the `$group` on its `_id`),
+                        // and pulls until a group passes (measured 8.2.11
+                        // 2026-11-29: `[{$addFields}, {$group}, {$skip:
+                        // 3}, {$match}]` of 300 groups, 99 passing, 18).
+                        "$match"
+                            if j > 0
+                                && matches!(name(&rest[j - 1]).as_str(), "$skip" | "$limit")
+                                && !crate::agg_stream::mentions_meta(s) =>
+                        {
+                            tail.push(TailStage::Match(matches.len()));
+                            matches.push(held + j);
+                        }
+                        "$skip" | "$limit" => {
+                            let n = s
+                                .as_document()
+                                .and_then(|d| d.values().next())
+                                .and_then(|v| match v {
+                                    Bson::Int32(n) if *n >= 0 => Some(*n as usize),
+                                    Bson::Int64(n) if *n >= 0 => Some(*n as usize),
+                                    _ => None,
+                                });
+                            match n {
+                                Some(n) if name(s) == "$skip" => tail.push(TailStage::Skip(n)),
+                                Some(n) => tail.push(TailStage::Limit(n)),
+                                None => ok = false,
+                            }
+                        }
+                        _ if one_for_one(s) => tail.push(TailStage::One),
+                        _ => ok = false,
+                    }
+                }
+                // mongod's optimizer folds a `$skip` or `$limit` beside
+                // another before it runs (measured 8.2.11 2026-11-29:
+                // `[{$addFields}, {$group}, {$skip: 7}, {$skip: 5}]` of
+                // 300 groups 15, as one `$skip: 12`).
+                fold_skips_and_limits(&mut tail);
+                // A `$limit` the `$sort` before it takes in (through the
+                // `$skip`s between them, which mongod's optimizer moves
+                // after it) is not pulled: the `$sort` keeps that many
+                // more and the `$skip`s drop from them (measured 8.2.11
+                // 2026-11-29: `[{$addFields}, {$group}, {$sort}, {$skip:
+                // 5}, {$limit: 60}]` of 300 groups 16, batches of 20).
+                if last_sort.is_some() {
+                    if let Some(i) = tail.iter().position(|t| !matches!(t, TailStage::Skip(_))) {
+                        if matches!(tail[i], TailStage::Limit(_)) {
+                            tail.remove(i);
+                        }
+                    }
+                }
+                let stops = tail.iter().any(|t| *t != crate::cursors::TailStage::One);
+                if ok {
+                    return Some(AfterCursorStage {
+                        between: front.len(),
+                        limited: true,
+                        held,
+                        passing: tail.len(),
+                        tail: stops.then_some(tail),
+                        after_group: Some(after.len()),
+                        matches,
+                    });
+                }
+            }
+        }
+    }
+    let (sort, between) = rest.split_last()?;
     (query.skip == 0
         && query.limit == 0
         && (!between.is_empty() || query.projection_stage.is_some())
@@ -7719,7 +8263,7 @@ fn sort_after_cursor_stage(
         && !crate::agg_meta::reads_sort_key(sort)
         && !crate::agg_stream::mentions_meta(sort)
         && between.iter().all(one_for_one))
-    .then_some(between.len())
+    .then_some(AfterCursorStage::sorted(between.len(), limited))
 }
 
 /// Whether `pipeline` ends in a stage the classic engine runs over

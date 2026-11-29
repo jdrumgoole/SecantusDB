@@ -24,7 +24,7 @@ import pymongo
 import pytest
 
 from tests.backlog.conftest import RS_BINARY, mongo_answer, rust_mongo_server
-from tests.mongod_reference import MONGOD
+from tests.mongod_reference import MONGOD, _LostPortRace, _wait_owned
 
 
 def _specs(client: Any, db: str, coll: str) -> dict[str, list[tuple[str, Any]]]:
@@ -193,12 +193,32 @@ def _free_port() -> int:
 @contextlib.contextmanager
 def _standalone_mongod(dbpath: Path) -> Iterator[Any]:
     assert MONGOD, "no mongod on PATH: the reference server is required"
-    port = _free_port()
-    proc = subprocess.Popen(
-        [MONGOD, "--dbpath", str(dbpath), "--port", str(port), "--bind_ip", "127.0.0.1", "--quiet"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    for attempt in range(4):
+        port = _free_port()
+        proc = subprocess.Popen(
+            [
+                MONGOD,
+                "--dbpath",
+                str(dbpath),
+                "--port",
+                str(port),
+                "--bind_ip",
+                "127.0.0.1",
+                "--quiet",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Not "something answers the ping": another worker's mongod can
+            # take the port `_free_port()` handed out while ours is still
+            # opening WiredTiger. Four lost in a row is still an error.
+            _wait_owned(proc, port, 60)
+            break
+        except _LostPortRace:
+            proc.wait(timeout=60)
+            if attempt == 3:
+                raise
     client = pymongo.MongoClient(
         f"mongodb://127.0.0.1:{port}/?directConnection=true", serverSelectionTimeoutMS=30_000
     )
@@ -336,7 +356,7 @@ def _tied(client: Any, label: str, moved: list[str]) -> list[Any]:
     return _winner(client, label)
 
 
-@pytest.mark.backlog("RM-790")
+@pytest.mark.backlog_fixed("RM-790")
 def test_a_planner_tie_goes_by_the_in_memory_index_order(rust_mongo: Any, mongod: Any) -> None:
     """Three single-field indexes cost the same for `{a: 3, b: 3, c: 3}`, so
     the first candidate wins, and candidates come in the collection's
@@ -350,6 +370,92 @@ def test_a_planner_tie_goes_by_the_in_memory_index_order(rust_mongo: Any, mongod
         if ours != theirs:
             differences[label] = {"secantusd-mdb": ours, "mongod": theirs}
     assert not differences, differences
+
+
+@pytest.mark.backlog_fixed("RM-790")
+def test_every_collmod_that_moves_an_index_moves_it_in_the_planner(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """Probed on mongod 8.2.11 (2026-11-25): `prepareUnique` on and off, `hidden`
+    set and cleared, and a TTL `expireAfterSeconds` (even to the value it had)
+    move the index to the end of the in-memory catalog the planner tries
+    candidates from; a `collMod` that changes nothing does not."""
+
+    def run(client: Any, label: str) -> list[Any]:
+        db = client["ties"]
+        steps = {
+            "ttl-changed": ({"a": 1000}, [("a_1", {"expireAfterSeconds": 2000})]),
+            "ttl-same": ({"a": 1000}, [("a_1", {"expireAfterSeconds": 1000})]),
+            "ttl-on-b": ({"b": 1000}, [("b_1", {"expireAfterSeconds": 2000})]),
+            "hide-unhide": ({}, [("a_1", {"hidden": True}), ("a_1", {"hidden": False})]),
+            "unhide-nothing": ({}, [("a_1", {"hidden": False})]),
+            "unset-nothing": ({}, [("a_1", {"prepareUnique": False})]),
+            "set-twice": (
+                {},
+                [("a_1", {"prepareUnique": True}), ("b_1", {"prepareUnique": True})]
+                + [("a_1", {"prepareUnique": True})],
+            ),
+            "set-then-unset": (
+                {},
+                [("a_1", {"prepareUnique": True}), ("b_1", {"prepareUnique": True})]
+                + [("a_1", {"prepareUnique": False})],
+            ),
+        }
+        ttl, changes = steps[label]
+        name = f"coll_{label}".replace("-", "_")
+        db.drop_collection(name)
+        db[name].insert_many([{"a": i % 10, "b": i % 10, "c": i % 10} for i in range(200)])
+        for key in "abc":
+            spec = {"name": f"{key}_1", "key": {key: 1}}
+            if key in ttl:
+                spec["expireAfterSeconds"] = ttl[key]
+            db.command("createIndexes", name, indexes=[spec])
+        for index_name, change in changes:
+            db.command("collMod", name, index={"name": index_name, **change})
+        return _winner(client, name)
+
+    labels = [
+        "ttl-changed",
+        "ttl-same",
+        "ttl-on-b",
+        "hide-unhide",
+        "unhide-nothing",
+        "unset-nothing",
+        "set-twice",
+        "set-then-unset",
+    ]
+    differences = {}
+    for label in labels:
+        theirs = run(mongod, label)
+        ours = run(rust_mongo, label)
+        if ours != theirs:
+            differences[label] = {"secantusd-mdb": ours, "mongod": theirs}
+    assert not differences, differences
+
+
+def _moved_then_rebuilt(client: Any) -> dict:
+    db = client["ties"]
+    db.drop_collection("t")
+    db["t"].insert_many([{"a": i % 10, "b": i % 10, "c": i % 10} for i in range(200)])
+    for key in "abc":
+        db.command("createIndexes", "t", indexes=[{"name": f"{key}_1", "key": {key: 1}}])
+    db.command("collMod", "t", index={"name": "a_1", "prepareUnique": True})
+    moved = _winner(client, "t")
+    db.command("reIndex", "t")
+    return {"moved": moved, "reindexed": _winner(client, "t")}
+
+
+@pytest.mark.backlog_fixed("RM-790")
+def test_reindex_puts_the_planner_candidates_back_in_build_order(tmp_path: Path) -> None:
+    """`reIndex` drops and builds every index again, so the in-memory order a
+    `collMod` made is gone: the tie goes to `a_1` again (mongod 8.2.11,
+    2026-11-25)."""
+    (tmp_path / "mongod").mkdir()
+    with _standalone_mongod(tmp_path / "mongod") as client:
+        theirs = _moved_then_rebuilt(client)
+    assert theirs["moved"][0] == "b_1" and theirs["reindexed"][0] == "a_1", theirs
+    with rust_mongo_server(tmp_path / "ours", "--standalone") as client:
+        assert _moved_then_rebuilt(client) == theirs
 
 
 def _refusals(client: Any, key: dict, options_list: list[dict]) -> dict:
@@ -366,13 +472,14 @@ def _refusals(client: Any, key: dict, options_list: list[dict]) -> dict:
     return out
 
 
-@pytest.mark.backlog("RM-794")
+@pytest.mark.backlog_fixed("RM-794")
 def test_a_wildcard_projection_is_parsed_as_a_projection_is(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 (2026-11-24) parses a `wildcardProjection` as an
     inclusion or exclusion projection and refuses one that mixes them (31254,
     31253), computes a field (51271) or collides two paths (31250), each as
     "Failed to parse projection: wildcardProjection :: caused by :: ...".
-    This server accepts them all."""
+    This server accepted them all, until it parsed the projection as mongod
+    does."""
     projections = [
         {"wildcardProjection": p}
         for p in (
@@ -390,7 +497,7 @@ def test_a_wildcard_projection_is_parsed_as_a_projection_is(rust_mongo: Any, mon
     assert _refusals(rust_mongo, {"$**": 1}, projections) == theirs
 
 
-@pytest.mark.backlog("RM-795")
+@pytest.mark.backlog_fixed("RM-795")
 def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -398,8 +505,9 @@ def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     its own it is refused as 67 "The 'unique' field is required when
     'clustered' is specified", with `unique` as 6100900 ("Cannot implicitly
     create a new collection with createIndex 'clustered' option"), `false`
-    as 6492800 and a string as 14. This server refuses the field as
-    unknown (197)."""
+    as 6492800 and a string as 14; on a collection that exists and is not
+    clustered, a valid spec is 6243700. This server refused the field as
+    unknown (197), until it parsed it as mongod does."""
     options = [
         {"clustered": True},
         {"clustered": True, "unique": True},
@@ -409,3 +517,48 @@ def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     theirs = _refusals(mongod, {"a": 1}, options)
     assert theirs[repr({"clustered": True})][1] == 67, theirs
     assert _refusals(rust_mongo, {"a": 1}, options) == theirs
+
+    def on_existing(client: Any) -> Any:
+        db = client["spec_found"]
+        db.drop_collection("t")
+        db.create_collection("t")
+        return mongo_answer(
+            lambda: db.command(
+                "createIndexes",
+                "t",
+                indexes=[{"key": {"a": 1}, "name": "ix", "clustered": True, "unique": True}],
+            )
+        )
+
+    assert on_existing(rust_mongo) == on_existing(mongod)
+
+
+@pytest.mark.backlog("RM-858")
+def test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """On a clustered collection mongod 8.2.11 (2026-11-29) answers a
+    clustered spec matching its clustered index as a no-op ("all indexes
+    already exist"), and one with a different `v` as 6100908. This server
+    refuses the spec as unknown (197) there."""
+
+    def answers(client: Any) -> list:
+        db = client["spec_found"]
+        out = []
+        for extra in ({}, {"v": 1}):
+            db.drop_collection("t")
+            db.create_collection("t", clusteredIndex={"key": {"_id": 1}, "unique": True})
+            spec = {"key": {"_id": 1}, "name": "ix", "clustered": True, "unique": True, **extra}
+            ans = mongo_answer(lambda s=spec: db.command("createIndexes", "t", indexes=[s]))
+            if ans[0] == "ok":
+                reply = ans[1] if len(ans) > 1 else {}
+                ans = (
+                    "ok",
+                    {k: reply.get(k) for k in ("numIndexesBefore", "numIndexesAfter", "note")},
+                )
+            out.append(ans)
+        return out
+
+    theirs = answers(mongod)
+    assert theirs[0][0] == "ok", theirs
+    assert answers(rust_mongo) == theirs

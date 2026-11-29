@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import time
 import uuid
 from typing import Any
 
@@ -416,9 +417,29 @@ def _array_writes(client: Any) -> list:
     db.b.insert_many([{"a": 1}, {"a": [1, 2]}, {"a": 3}])
     ans = mongo_answer(lambda: db.b.create_index([("a", "hashed")], name="ah"))
     out.append((ans[0], ans[1], bool(_ARRAY_REFUSAL.search(ans[2]))))
-    out.append([i["name"] for i in db.b.list_indexes()])
+    out.append(_settled_index_names(db.b))
     client.drop_database("rm_hashed")
     return out
+
+
+def _settled_index_names(coll: Any) -> list:
+    """The collection's index names once a refused build has left them.
+
+    A replica-set mongod can answer `createIndexes` with the build's error
+    before the build it is aborting leaves `listIndexes`: on snapshot PR
+    #3217 (run 46248478216, mongod on Linux) it listed `ah` straight after
+    refusing it with 16766, and the rerun of the same commit listed only
+    `_id_`, as 370 local runs on 8.2.11 and 8.2.12 (idle, under write load
+    and on one CPU) all did. Waiting, a bounded while, for `ah` to go
+    compares the state mongod settles on; a server that keeps the index
+    still fails, with the list it kept.
+    """
+    deadline = time.monotonic() + 10
+    while True:
+        names = [i["name"] for i in coll.list_indexes()]
+        if "ah" not in names or time.monotonic() > deadline:
+            return names
+        time.sleep(0.05)
 
 
 @pytest.mark.backlog_fixed("RM-732")

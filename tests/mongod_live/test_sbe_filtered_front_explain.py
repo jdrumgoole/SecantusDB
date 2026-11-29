@@ -26,6 +26,7 @@ DOCS = (
     [{"a": i, "b": i % 3, "s": str(i), "t": i % 2 == 0, "d": {"e": i}} for i in range(40)]
     + [{"a": [1, 7]}, {"a": [[5]]}, {"x": 1}, {"a": float("nan")}, {"a": "str"}]
     + [{"a": None}, {"d": [{"e": 3}, {"e": 50}]}]
+    + [{"d": 5}, {"d": {"e": None}}, {"d": [1, {"e": None}]}, {"d": {"e": {"f": None}}}]
 )
 
 COUNT = {"$count": "n"}
@@ -58,6 +59,78 @@ PIPELINES = [
     [{"$match": {"a": {"$in": [1, 2, "str"]}}}, COUNT],
     [{"$match": {"a": {"$ne": 2}}}, COUNT],
     [{"$match": {"a": {"$ne": 2}, "b": {"$gt": 0}}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-27): an `$in` holding null folds the value to null.
+    [{"$match": {"a": {"$in": [None, 1]}}}, COUNT],
+    [{"$match": {"a": {"$in": [2, None, "str"]}, "b": {"$gt": 0}}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-28): `$exists` on one field is `exists(s)` of its slot.
+    [{"$match": {"x": {"$exists": True}}}, COUNT],
+    [{"$match": {"x": {"$exists": False}}}, COUNT],
+    [{"$match": {"a": {"$in": [1, 2]}, "x": {"$exists": False}}}, COUNT],
+    [{"$match": {"a": {"$gt": 2}, "d": {"$exists": True}}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-28): a dotted null test guards each level.
+    [{"$match": {"d.e": None}}, COUNT],
+    [{"$match": {"d.e": {"$ne": None}}}, COUNT],
+    [{"$match": {"d.e.f": None}}, COUNT],
+    [{"$match": {"a": {"$gt": 1}, "d.e": None}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-28): a $nin is the $in negated.
+    [{"$match": {"a": {"$nin": [1, 2]}}}, COUNT],
+    [{"$match": {"a": {"$nin": [1, None]}}}, COUNT],
+    [{"$match": {"d.e": {"$nin": [1, 2]}}}, COUNT],
+    [{"$match": {"a": {"$nin": [1, 2]}, "b": {"$gt": 0}}}, COUNT],
+    # RM-071 (2026-11-28): a dotted $in holding null guards each level too.
+    [{"$match": {"d.e": {"$in": [None, 1]}}}, COUNT],
+    [{"$match": {"d.e.f": {"$in": [None, 2]}}}, COUNT],
+    [{"$match": {"a": {"$gt": 0}, "d.e": {"$in": [None, 1]}}}, COUNT],
+    # RM-071 (2026-11-28): a dotted `$exists` traverses the levels above.
+    [{"$match": {"d.e": {"$exists": True}}}, COUNT],
+    [{"$match": {"d.e": {"$exists": False}}}, COUNT],
+    [{"$match": {"d.e.f": {"$exists": True}}}, COUNT],
+    [{"$match": {"a": {"$gt": 1}, "d.e": {"$exists": True}}}, {"$group": {"_id": "$b"}}],
+    # RM-071 (2026-11-28): a group that reads fields behind paging: the
+    # dependency projection between the skip and the limit, and `mod`.
+    [{"$match": {"a": {"$gt": 1}}}, {"$limit": 2}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"a": {"$gt": 1}}}, {"$skip": 1}, {"$group": {"_id": "$b", "s": {"$avg": "$a"}}}],
+    [
+        {"$match": {"a": {"$gt": 1}}},
+        {"$skip": 1},
+        {"$limit": 2},
+        {"$group": {"_id": "$b", "s": {"$sum": "$a"}}},
+    ],
+    [{"$limit": 3}, {"$group": {"_id": {"x": "$b", "y": "$a"}, "p": {"$push": "$a"}}}],
+    [{"$limit": 4}, {"$group": {"_id": None, "f": {"$first": "$a"}, "l": {"$last": "$b"}}}],
+    [
+        {"$match": {"a": {"$in": [1, 2, 5]}}},
+        {"$limit": 2},
+        {"$group": {"_id": "$b", "s": {"$addToSet": "$a"}}},
+    ],
+    [
+        {"$match": {"b": {"$gte": 1}}},
+        {"$skip": 2},
+        {"$limit": 5},
+        {"$group": {"_id": {"$mod": ["$a", 2]}, "n": {"$sum": 1}}},
+    ],
+    [{"$match": {"b": {"$gte": 0}}}, {"$group": {"_id": {"$mod": ["$a", 3]}, "n": {"$sum": 1}}}],
+    # RM-071 (2026-11-29): a top-level `$or`, right-nested `||`s.
+    [{"$match": {"$or": [{"a": 2}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$or": [{"a": {"$gt": 30}}, {"d.e": 3}, {"s": "4"}]}}, COUNT],
+    [{"$match": {"$or": [{"a": None}, {"b": {"$ne": 1}}]}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"$or": [{"a": {"$exists": False}}, {"t": True}]}}, {"$limit": 3}, COUNT],
+    # RM-071 (2026-11-29): an `$or` holding an `$in` or a `$nin`.
+    [{"$match": {"$or": [{"a": {"$in": [1, 2, "str"]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$or": [{"a": {"$in": [None, 3]}}, {"d.e": {"$gt": 30}}]}}, COUNT],
+    [{"$match": {"$or": [{"a": {"$nin": [1, 2]}}, {"b": 0}]}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"$or": [{"a": {"$in": [5, 6]}}, {"s": {"$in": ["7", "8"]}}]}}, COUNT],
+    # RM-071 (2026-11-29): an `$and` and an `$or` nested in each other.
+    [{"$match": {"$or": [{"a": {"$gt": 30}}, {"b": 1, "s": "4"}]}}, COUNT],
+    [{"$match": {"a": {"$gt": 3}, "$or": [{"b": 1}, {"s": "4"}]}}, COUNT],
+    [
+        {"$match": {"$or": [{"a": 1}, {"$and": [{"s": "x"}, {"$or": [{"a": 3}, {"d.e": 4}]}]}]}},
+        COUNT,
+    ],
+    [
+        {"$match": {"$or": [{"b": 2}, {"a": {"$in": [1, 2]}, "s": {"$ne": "1"}}]}},
+        {"$group": {"_id": "$b"}},
+    ],
 ]
 
 

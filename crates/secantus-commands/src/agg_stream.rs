@@ -53,12 +53,14 @@ const STREAMING_STAGES: &[&str] = &[
 /// of mongod's `ExpressionContext` interrupt checker -- are counted here
 /// (RM-360): each passes on one document per call, or (`$skip`) drops some,
 /// or (`$unwind`) makes several of one, or (`$limit`) stops asking its
-/// source once it has passed its count. A pipeline with any other prints no
-/// count: a `$lookup` or `$unionWith` reads through
-/// pipelines of its own, and a `$match` or `$redact` left after the read
-/// is not always where mongod's optimizer leaves it (RM-538: a `$match` on
-/// a field an `$addFields` renames moves ahead of it onto the field).
+/// source once it has passed its count, or (`$match`, `$redact`) passes on
+/// some and pulls the next for each it drops. These are the stages mongod's
+/// `explain` leaves after its `$cursor` stage, which this one's matches. A
+/// pipeline with any other prints no count: a `$lookup` or `$unionWith`
+/// reads through pipelines of its own.
 const COUNTED_STAGES: &[&str] = &[
+    "$match",
+    "$redact",
     "$project",
     "$unset",
     "$addFields",
@@ -574,9 +576,9 @@ fn includes_only(spec: &Bson) -> bool {
 /// The cursor of a pipeline over a time-series collection: its buckets read
 /// through the cursor stage, each unpacked as the cursor reaches it
 /// (`ts_buckets::BucketScan`, RM-348). Read whole instead: under a hint to
-/// another index, a collation over a string bound, when the filter names the meta field or the collection has
-/// an index of its own (mongod could read an index over the buckets), and
-/// for any other stage.
+/// another index, a collation over a string bound, when the filter names
+/// the meta field or a field of an index of the collection's own (mongod
+/// could read that index over the buckets), and for any other stage.
 fn time_series(
     storage: &dyn Storage,
     ask: &Ask,
@@ -625,6 +627,31 @@ fn time_series(
         .get(lead)
         .is_some_and(|s| groups_on_meta(s, meta.as_deref()) || counts_stage(s))
         && ask.pipeline[lead + 1..].iter().all(fits);
+    // A `$group` after a `$match`, which mongod 8.2.11 runs in its
+    // slot-based engine over the buckets it read: those it scanned for a
+    // `$match` on measurement fields (measured 2026-11-27: five of five
+    // examined), and those its default index over the buckets gave it for
+    // one on the meta field (RM-363). A filter that names fields some other
+    // way is read whole.
+    let unsure = |m: &Document| {
+        let mut paths = Vec::new();
+        !filter_paths(m, &mut paths)
+    };
+    let matches = ask
+        .pipeline
+        .iter()
+        .take_while(|s| stage_name(s) == "$match")
+        .count();
+    let measurement_group = matches > 0
+        && ask.pipeline[..matches].iter().all(|s| {
+            matches!(s.as_document().and_then(|d| d.get("$match")), Some(Bson::Document(m)) if !unsure(m))
+        })
+        && ask
+            .pipeline
+            .get(matches)
+            .is_some_and(|s| stage_name(s) == "$group")
+        && ask.pipeline[matches + 1..].iter().all(fits);
+    let meta_group = meta_group || measurement_group;
     if !(per_bucket || only_projects || meta_group || ask.pipeline.iter().all(fits))
         || ask.pipeline.iter().any(mentions_meta)
     {
@@ -649,18 +676,66 @@ fn time_series(
         .iter()
         .filter_map(|spec| spec.get_str("name").ok())
         .collect();
-    let own_index = names.iter().any(|name| {
-        *name != "_id_" && Some(*name) != default_index.as_ref().map(|(n, _)| n.as_str())
-    });
-    // A dropped default index leaves its copy over the buckets: unused.
+    // The collection's own indexes (all but `_id_` and the default one),
+    // by whether the buckets keep a copy of each the planner reads
+    // (`ts_store::sync_bucket_indexes`, RM-701).
+    let on_buckets: Vec<String> = storage
+        .list_indexes(ask.db, &crate::ts_store::buckets_ns(ask.coll))
+        .map_err(read_error)?
+        .iter()
+        .filter_map(|spec| spec.get_str("name").ok().map(String::from))
+        .collect();
+    let own: Vec<&Document> = listed
+        .iter()
+        .filter(|spec| {
+            spec.get_str("name").is_ok_and(|name| {
+                name != "_id_" && Some(name) != default_index.as_ref().map(|(n, _)| n.as_str())
+            })
+        })
+        .collect();
+    let copied = |spec: &Document| {
+        crate::ts_store::built_on_buckets(spec)
+            && spec
+                .get_str("name")
+                .is_ok_and(|n| on_buckets.iter().any(|b| b == n))
+    };
+    // The roots of the fields of the indexes the planner cannot read over
+    // the buckets (a partial, collated or expiring one, a geo one).
+    let unread_roots: Vec<String> = own
+        .iter()
+        .filter(|spec| !copied(spec))
+        .flat_map(|spec| {
+            spec.get_document("key")
+                .map(|k| k.keys().map(|f| root(f).to_string()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect();
+    let planned_own = own.iter().any(|spec| copied(spec));
+    // A dropped default index leaves nothing over the buckets.
     let default_index = default_index.filter(|(d, _)| names.contains(&d.as_str()));
-    if own_index {
-        return Ok(None);
+    // An index of its own: a filter it cannot serve reads the buckets in
+    // order through the cursor stage (measured 8.2.11: 2,303 after the
+    // delete with `{v: 1}` beside an unindexed filter, and beside
+    // `{v: {$gte: 0}}`, which is a collection scan to its planner, RM-701).
+    // A filter that names the field of an index this server does not read
+    // over the buckets, or a filter whose fields are not plain paths, is
+    // read whole.
+    if !own.is_empty() {
+        let filter = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).filter;
+        let mut paths = Vec::new();
+        if !filter_paths(&filter, &mut paths)
+            || paths
+                .iter()
+                .any(|p| unread_roots.iter().any(|r| r == root(p)))
+        {
+            return Ok(None);
+        }
     }
-    // A hint to the default index, by name or by key, is mongod's scan of
-    // it over the buckets (measured 8.2.11: 1,279 after the delete, as the
-    // meta filter of RM-457, RM-701). Any other hint reads at the command.
-    // `{$natural: 1}` reads the buckets in order, as no hint does (2,303).
+    // A hint to an index over the buckets, by name or by key, is mongod's
+    // scan of it (measured 8.2.11: 1,279 after the delete for the default
+    // one, as the meta filter of RM-457). Any other hint reads at the
+    // command. `{$natural: 1}` reads the buckets in order, as no hint does
+    // (2,303).
     let natural = |h: &Bson| {
         h.as_document().is_some_and(|d| {
             d.len() == 1
@@ -674,12 +749,25 @@ fn time_series(
                     .is_some_and(|n| n == 1.0)
         })
     };
+    // The index a hint names, among those the buckets keep.
+    let hinted_index = |hint: &Bson| -> Option<String> {
+        if let Some((name, key)) = &default_index {
+            if hints_index(hint, name, key) {
+                return Some(name.clone());
+            }
+        }
+        own.iter().filter(|spec| copied(spec)).find_map(|spec| {
+            let name = spec.get_str("name").ok()?;
+            let key = spec.get_document("key").ok()?;
+            hints_index(hint, name, key).then(|| name.to_string())
+        })
+    };
     let hinted = match ask.hint {
-        None => false,
-        Some(hint) if natural(hint) => false,
-        Some(hint) => match &default_index {
-            Some((name, key)) if hints_index(hint, name, key) => true,
-            _ => return Ok(None),
+        None => None,
+        Some(hint) if natural(hint) => None,
+        Some(hint) => match hinted_index(hint) {
+            Some(name) => Some(name),
+            None => return Ok(None),
         },
     };
     let default_index = default_index.map(|(name, _)| name);
@@ -689,7 +777,7 @@ fn time_series(
     // each batch matched under it. A string bound would prune buckets on
     // `control.min` / `control.max`, which compare without the collation,
     // and an index over the buckets carries the simple one: read whole.
-    if ask.collation.is_some() && (hinted || has_string(&Bson::Document(filter.clone()))) {
+    if ask.collation.is_some() && has_string(&Bson::Document(filter.clone())) {
         return Ok(None);
     }
     let Some(scan) = crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &filter)?
@@ -698,19 +786,70 @@ fn time_series(
     };
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
-    if ask.collation.is_some() && scan.filters_meta() {
+    // (a hint to the index reads it all the same: RM-701).
+    if ask.collation.is_some() && hinted.is_none() && scan.filters_meta() {
         return Ok(None);
     }
-    let scan = if hinted || scan.filters_meta() {
-        match default_index {
-            Some(name) => match scan.through_index(storage, &name).map_err(read_error)? {
+    let through = |name: &str,
+                   bounds: Option<crate::ts_buckets::UnionScan>,
+                   scan: crate::ts_buckets::BucketScan| {
+        scan.through_index(storage, name, bounds)
+            .map_err(read_error)
+    };
+    // A filter on the meta field is the default index's scan, or, where
+    // the time field bounds the bucket `_id` too, mongod's trial between
+    // it and the clustered scan (RM-810): its planner's, as with indexes of
+    // its own.
+    let planned_default =
+        ask.hint.is_none() && default_index.is_some() && scan.filters_meta() && !planned_own;
+    let scan = if planned_own || planned_default {
+        // With indexes of its own the buckets' access is mongod's planner's:
+        // the index it takes, or a scan of the buckets (RM-701).
+        let mut readable: Vec<String> = own
+            .iter()
+            .filter(|spec| copied(spec))
+            .filter_map(|spec| spec.get_str("name").ok().map(String::from))
+            .collect();
+        readable.extend(default_index.clone());
+        let planned = crate::explain::bucket_access(
+            storage,
+            ask.db,
+            &crate::ts_store::buckets_ns(ask.coll),
+            scan.bucket_filter(),
+            &readable,
+            hinted.as_deref(),
+            ask.collation,
+        )?;
+        let mut scan = scan;
+        scan.buffer_trial(planned.buffered);
+        match planned.access {
+            crate::explain::BucketAccess::Scan => scan,
+            crate::explain::BucketAccess::Index(name, bounds) => {
+                match through(&name, bounds, scan)? {
+                    Some(scan) => scan,
+                    None => return Ok(None),
+                }
+            }
+            crate::explain::BucketAccess::Union(children) => {
+                match scan.through_union(storage, &children).map_err(read_error)? {
+                    Some(scan) => scan,
+                    None => return Ok(None),
+                }
+            }
+            crate::explain::BucketAccess::Unsure => return Ok(None),
+        }
+    } else {
+        // A filter on the meta field is the default index's scan, when the
+        // collection still has it; with it dropped, mongod reads the
+        // buckets in order (measured 8.2.11: 2,303 after the delete).
+        let by_meta = scan.filters_meta().then_some(default_index).flatten();
+        match hinted.or(by_meta) {
+            Some(name) => match through(&name, None, scan)? {
                 Some(scan) => scan,
                 None => return Ok(None),
             },
-            None => return Ok(None),
+            None => scan,
         }
-    } else {
-        scan
     };
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),
@@ -727,6 +866,45 @@ fn time_series(
         .iter()
         .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"));
     Ok(Some((cursor, Vec::new())))
+}
+
+/// The first segment of dotted path `p`.
+fn root(p: &str) -> &str {
+    p.split('.').next().unwrap_or(p)
+}
+
+/// Push the field paths `filter` names onto `out`, through `$and`, `$or`
+/// and `$nor`. False when it holds an operator that names fields some
+/// other way (`$expr`, `$where`, `$text`, ...), so no path list is sure.
+fn filter_paths(filter: &Document, out: &mut Vec<String>) -> bool {
+    for (k, v) in filter {
+        match k.as_str() {
+            "$and" | "$or" | "$nor" => {
+                let Bson::Array(a) = v else { return false };
+                for c in a {
+                    let Bson::Document(c) = c else { return false };
+                    if !filter_paths(c, out) {
+                        return false;
+                    }
+                }
+            }
+            "$comment" => {}
+            // An `$expr` that compares a field with a constant names that
+            // path, and derives bucket predicates as a plain filter on it
+            // does; one that derives none names no path (RM-701).
+            "$expr" => match v.as_document() {
+                Some(e) if crate::timeseries::expr_derives_nothing(e) => {}
+                Some(e) => match crate::timeseries::expr_comparison(e) {
+                    Some((path, _, _)) => out.push(path.to_string()),
+                    None => return false,
+                },
+                None => return false,
+            },
+            k if k.starts_with('$') => return false,
+            k => out.push(k.to_string()),
+        }
+    }
+    true
 }
 
 /// `v` is, or holds, a string (a symbol or a regex among them).
@@ -1209,15 +1387,16 @@ impl AggStream {
                 })
             }
             Feed::Buckets(scan) => {
-                let n = self.buffer.unwrap_or(FIRST_BUFFER);
-                if !self.per_bucket {
-                    self.buffer = Some(n * 2);
-                }
+                let n = if self.per_bucket {
+                    self.buffer.unwrap_or(FIRST_BUFFER)
+                } else {
+                    scan.refill_size()
+                };
                 let read = scan.next_buffer(storage, n, BUFFER_BYTES)?;
                 Ok(StreamedBatch {
                     docs: read.docs,
                     exhausted: read.exhausted,
-                    keys_examined: 0,
+                    keys_examined: read.keys,
                     docs_examined: read.examined,
                 })
             }
@@ -1240,15 +1419,22 @@ impl AggStream {
     ) -> Result<Vec<Document>, CommandError> {
         let mut docs = docs;
         let mut run: Vec<Bson> = Vec::new();
+        let mut from = self.start;
         for i in self.start..self.stages.len() {
             if stage_name(&self.stages[i]) == "$unionWith" {
+                if run.is_empty() {
+                    from = i + 1;
+                }
                 continue;
             }
             let Some(left) = self.counts[i] else {
+                if run.is_empty() {
+                    from = i;
+                }
                 run.push(self.stages[i].clone());
                 continue;
             };
-            docs = self.run_stages(storage, docs, &mut run)?;
+            docs = self.run_stages(storage, docs, &mut run, from)?;
             let skip = stage_name(&self.stages[i]) == "$skip";
             let n = (left.max(0) as usize).min(docs.len());
             if skip {
@@ -1258,7 +1444,7 @@ impl AggStream {
             }
             self.counts[i] = Some(left - n as i64);
         }
-        self.run_stages(storage, docs, &mut run)
+        self.run_stages(storage, docs, &mut run, from)
     }
 
     /// [`run`](Self::run), one stage at a time, with the `getNext` calls
@@ -1295,10 +1481,24 @@ impl AggStream {
                     self.counts[i] = Some(left - n as i64);
                     passed = items;
                 }
+                // A filter pulls from its source until a document passes:
+                // those it drops owe their calls to the next it passes on.
+                None if matches!(stage_name(&self.stages[i]), "$match" | "$redact") => {
+                    for (doc, t) in items {
+                        let mut one = vec![self.stages[i].clone()];
+                        let made = self.run_stages(storage, vec![doc], &mut one, i)?;
+                        owed += t;
+                        match <[Document; 1]>::try_from(made) {
+                            Ok([d]) => passed.push((d, std::mem::take(&mut owed))),
+                            Err(made) if made.is_empty() => {}
+                            Err(_) => self.counted = false,
+                        }
+                    }
+                }
                 None if stage_name(&self.stages[i]) == "$unwind" => {
                     for (doc, t) in items {
                         let mut one = vec![self.stages[i].clone()];
-                        let made = self.run_stages(storage, vec![doc], &mut one)?;
+                        let made = self.run_stages(storage, vec![doc], &mut one, i)?;
                         owed += t;
                         for d in made {
                             passed.push((d, std::mem::take(&mut owed)));
@@ -1309,7 +1509,7 @@ impl AggStream {
                     let ticks: Vec<u64> = items.iter().map(|(_, t)| *t).collect();
                     let docs = items.into_iter().map(|(d, _)| d).collect();
                     let mut one = vec![self.stages[i].clone()];
-                    let made = self.run_stages(storage, docs, &mut one)?;
+                    let made = self.run_stages(storage, docs, &mut one, i)?;
                     // The counted stages pass each document on.
                     if made.len() != ticks.len() {
                         self.counted = false;
@@ -1351,11 +1551,15 @@ impl AggStream {
         storage: &dyn Storage,
         docs: Vec<Document>,
         stages: &mut Vec<Bson>,
+        from: usize,
     ) -> Result<Vec<Document>, CommandError> {
         let stages = std::mem::take(stages);
         if docs.is_empty() || stages.is_empty() {
             return Ok(docs);
         }
+        // The stages run here are the pipeline's from `from`: what came
+        // before decides the document a run-time error names (RM-809).
+        let _behind = secantus_core::aggregate::behind_stages(&self.stages[..from]);
         let _command = crate::aggregate::InCommand::enter(&self.ns);
         // The engine markers switch to SBE and back.
         let _engine = secantus_core::sbe::enter(false);
@@ -1453,7 +1657,7 @@ impl StreamCursor for AggStream {
                     continue;
                 }
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
-                let ran = self.run_stages(storage, all, &mut self.stages.clone())?;
+                let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
                 self.out_calls.extend(std::iter::repeat_n(0, ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
                 continue;

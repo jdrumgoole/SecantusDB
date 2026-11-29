@@ -308,7 +308,9 @@ fn lookup_simple_form_joins_foreign_docs() {
                 doc! {"_id": 102, "fk": 20, "v": "c"},
             ],
         );
-        let reply = dispatch(
+        // The `$sort` runs ahead of the `$lookup` (RM-827), whose sorted
+        // front sends its batch as raw BSON: read it back as the wire does.
+        let reply = common::dispatch_full(
             &doc! {"aggregate": "c", "pipeline": [
                 {"$lookup": {"from": "o", "localField": "k", "foreignField": "fk", "as": "j"}},
                 {"$sort": {"_id": 1}}

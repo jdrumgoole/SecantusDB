@@ -405,6 +405,9 @@ pub struct SpillOpening {
     pub config: String,
     pub messages: Vec<String>,
     pub open: std::time::Duration,
+    /// How many tables an earlier run left in the engine, dropped as it
+    /// opened (`Dropping spill idents`, 10682200).
+    pub dropped_idents: i64,
 }
 
 /// The storage operations the command handlers depend on. Bytes at the seam:
@@ -902,6 +905,14 @@ pub trait Storage: Send + Sync {
     /// (the default, for test fakes) when there is no engine to ask.
     fn validate_wt_config(&self, _method: &str, _config: &str) -> Result<(), (i32, String)> {
         Ok(())
+    }
+
+    /// A table's creation configuration with its defaults filled in
+    /// (`collStats`' `creationString`), for the `table:<ident>` a
+    /// [`Storage::collection_ident`] or [`Storage::index_ident`] names, and
+    /// the engine's version string.
+    fn table_creation_string(&self, _uri: &str) -> Option<(String, String)> {
+        None
     }
 
     /// How many documents the collection holds, when no more than `cap`.
@@ -1403,6 +1414,14 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// `serverStatus.batchedDeletes`, `(batches, docs, stagedSizeBytes,
+    /// timeInBatchMillis, refetchesDueToYield)`: what the batched deleteMany
+    /// has done since the server started. Default: `None`, a backend with
+    /// no batched delete.
+    fn batched_deletes(&self) -> Option<[i64; 5]> {
+        None
+    }
+
     /// The spill engine's `serverStatus.spillWiredTiger` numbers: the bytes
     /// its tables hold on disk, its version and its statistics,
     /// `(description, value)` in its order. Default: `None`, a backend with
@@ -1550,6 +1569,19 @@ pub trait Storage: Send + Sync {
     /// outside a transaction, or when the store counts nothing.
     fn take_transaction_counts(&self) -> Option<OperationCounts> {
         None
+    }
+
+    /// The RecordId a clustered collection keys the document with this
+    /// `_id` by (its KeyString, as mongod's `keyForObj`): where a
+    /// `CLUSTERED_IXSCAN` between two `_id`s starts and stops. `None` when
+    /// the collection is not clustered, or the store cannot say.
+    fn cluster_key(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _id: &Bson,
+    ) -> Result<Option<RecordId>, StorageError> {
+        Ok(None)
     }
 
     /// Up to `max` documents after RecordId `after` (from the start when

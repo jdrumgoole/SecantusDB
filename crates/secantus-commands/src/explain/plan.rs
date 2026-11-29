@@ -11,7 +11,7 @@
 
 use super::bounds::{intersect, leaf_bounds, union, Ctx, Interval, Tight};
 use super::exec::Env;
-use super::node::{IndexInfo, IxScan, Node, Stats};
+use super::node::{IndexInfo, IxScan, Node, RidRange, Stats};
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
 use std::borrow::Cow;
@@ -191,6 +191,9 @@ pub(crate) struct Query<'a> {
     pub hint: Hint,
     pub collation: Option<&'a Collation>,
     pub min_max: bool,
+    /// The `_id` ends a `min` / `max` sets on a hinted clustered scan
+    /// (`min` inclusive, `max` exclusive), as `explain` plans it.
+    pub clustered_ends: Option<(Option<&'a Bson>, Option<&'a Bson>)>,
     pub return_key: bool,
     pub show_record_id: bool,
     pub batch_size: bool,
@@ -386,8 +389,15 @@ pub(crate) fn signature(node: &Node) -> String {
             | Node::Count(input)
             | Node::Update(input)
             | Node::Delete { input, .. } => return walk(input, out),
-            Node::CollScan { backward, .. } => {
-                out.push_str(if *backward { "COLLSCAN<" } else { "COLLSCAN>" });
+            Node::CollScan {
+                backward, range, ..
+            } => {
+                out.push_str(match (range.is_some(), *backward) {
+                    (false, true) => "COLLSCAN<",
+                    (false, false) => "COLLSCAN>",
+                    (true, true) => "CLUSTERED_IXSCAN<",
+                    (true, false) => "CLUSTERED_IXSCAN>",
+                });
                 vec![]
             }
             Node::IxScan(ix) => {
@@ -603,6 +613,48 @@ pub(crate) fn is_expr_twin(clause: &Document) -> bool {
     }
 }
 
+/// Whether an `$elemMatch` argument is the object form: a query on the
+/// array's elements' fields (its keys are paths, or `$and` of such).
+fn is_object_form(inner: &Document) -> bool {
+    inner.keys().all(|k| !k.starts_with('$') || k == "$and")
+}
+
+/// The leaves under an object-form `$elemMatch` on `path`. Its several
+/// predicates parse to an `$and` of their own, whose children are each
+/// tagged for the indexes of the paths below the array, as are the
+/// children of an `$elemMatch` nested in it (`QueryPlannerIXSelect`
+/// prefixes the path through `ELEM_MATCH_OBJECT`; measured 8.2.11,
+/// 2026-11-28: `{d: {$elemMatch: {e: {$lt: 2}, f: null}}}` over `d.e_1`
+/// reads the index).
+fn derive_under(path: &str, inner: &Document, clause: usize, out: &mut Vec<Leaf>) {
+    for (sub, value) in inner {
+        if sub == "$and" {
+            for child in value.as_array().into_iter().flatten() {
+                if let Some(child) = child.as_document() {
+                    derive_under(path, child, clause, out);
+                }
+            }
+            continue;
+        }
+        let Some(p) = value.as_document() else {
+            continue;
+        };
+        let below = format!("{path}.{sub}");
+        if let Ok(nested) = p.get_document("$elemMatch") {
+            if is_object_form(nested) {
+                derive_under(&below, nested, clause, out);
+                continue;
+            }
+        }
+        out.push(Leaf {
+            path: below,
+            pred: p.clone(),
+            clause,
+            derived: true,
+        });
+    }
+}
+
 fn leaves_of(parts: &[Document]) -> Vec<Leaf> {
     let mut out = Vec::new();
     for (i, clause) in parts.iter().enumerate() {
@@ -617,17 +669,8 @@ fn leaves_of(parts: &[Document]) -> Vec<Leaf> {
         };
         // An object-form `$elemMatch` bounds the paths under the array.
         if let Ok(inner) = pred.get_document("$elemMatch") {
-            if inner.keys().all(|k| !k.starts_with('$')) {
-                for (sub, sub_pred) in inner {
-                    if let Some(p) = sub_pred.as_document() {
-                        out.push(Leaf {
-                            path: format!("{path}.{sub}"),
-                            pred: p.clone(),
-                            clause: i,
-                            derived: true,
-                        });
-                    }
-                }
+            if is_object_form(inner) {
+                derive_under(path, inner, i, &mut out);
                 continue;
             }
         }
@@ -807,8 +850,7 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
 /// The index a plan reads and the clauses of `q.canonical` it assigned to
 /// that index -- mongod's index tags, from which it builds the cache
 /// entry's `PlanCacheIndexTree`. `None` unless the plan reads one index
-/// (a scan, or the scans of a merge over points of it) and every clause is
-/// one mongod tags as this planner does (no `$elemMatch`).
+/// (a scan, or the scans of a merge over points of it).
 pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BTreeSet<usize>)> {
     let index = match access_of_plan(winner)? {
         Node::IxScan(ix) => ix.index.clone(),
@@ -827,10 +869,17 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
     };
     let parts = clauses(q.canonical);
     let leaves = leaves_of(&parts);
-    if leaves.iter().any(|l| l.derived) {
-        return None;
+    // An object-form `$elemMatch` is tagged when the index reads one of
+    // its paths: `entry_size` puts the tag on the inner predicate and the
+    // `ELEM_MATCH_OBJECT` (measured 8.2.11: 3230 for `{a: {$lt: 5}, d:
+    // {$elemMatch: {e: 3}}}` read from `a_1`, 3656 read from `d.e_1`).
+    let mut tagged = use_index(&index, &leaves, &parts, q).tagged;
+    for l in &leaves {
+        if l.derived && index.key.contains_key(&l.path) {
+            tagged.insert(l.clause);
+        }
     }
-    Some((index.clone(), use_index(&index, &leaves, &parts, q).tagged))
+    Some((index.clone(), tagged))
 }
 
 /// For a plan that reads an `OR` of index scans beside other clauses
@@ -838,10 +887,12 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// clause of `q.canonical` is the `$or`, and the index each of its branches
 /// was assigned -- mongod's index tags under the `OR`. `None` unless the
 /// query is a conjunction holding one `$or`, every branch is one predicate
-/// on the leading field of exactly one scanned index, and no scanned index
-/// holds a field of another clause (mongod could push that clause into the
-/// branches, under an `OrPushdownTag`).
-pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<(usize, Vec<Arc<IndexInfo>>)> {
+/// (or a conjunction of them, exactly one of its paths in the index it reads)
+/// on the leading field of exactly one scanned index. Another clause whose
+/// path a branch's index holds is pushed into that branch (mongod's
+/// `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when such a clause is
+/// not one plain predicate.
+pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
     let inputs = loop {
         match node {
@@ -875,30 +926,78 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<(usize, Vec<Arc<IndexI
     if ors.next().is_some() {
         return None;
     }
-    let outer: BTreeSet<&str> = parts
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != at)
-        .flat_map(|(_, p)| p.keys().map(String::as_str))
-        .collect();
-    if scanned
-        .iter()
-        .any(|ix| ix.fields().iter().any(|(f, _)| outer.contains(*f)))
-    {
-        return None;
-    }
     let mut tags = Vec::new();
     for branch in or.get_array("$or").ok()? {
-        let branch = branch.as_document()?;
-        let (path, _) = branch.iter().next().filter(|_| branch.len() == 1)?;
-        let mut by = scanned.iter().filter(|ix| ix.fields()[0].0 == path);
+        // A branch of several predicates is an `AND`: the scanned index
+        // reads the one on its leading field, and holds no other of them.
+        let preds = clauses(branch.as_document()?);
+        let paths: Vec<&str> = preds
+            .iter()
+            .map(|p| p.keys().next().map(String::as_str).filter(|_| p.len() == 1))
+            .collect::<Option<_>>()?;
+        if paths.iter().any(|p| p.starts_with('$')) {
+            return None;
+        }
+        let mut by = scanned
+            .iter()
+            .filter(|ix| paths.contains(&ix.fields()[0].0));
         let one = by.next()?;
         if by.any(|ix| ix.name != one.name) {
             return None;
         }
+        let held = paths
+            .iter()
+            .filter(|p| one.fields().iter().any(|(f, _)| f == *p))
+            .count();
+        if held != 1 {
+            return None;
+        }
         tags.push(one.clone());
     }
-    Some((at, tags))
+    // A clause outside the `$or` on a path a branch's index holds after
+    // its leading field is pushed into that branch; any other overlap is a
+    // tag this does not model.
+    let mut pushdowns = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i == at {
+            continue;
+        }
+        let mut dests = Vec::new();
+        for ix in &tags {
+            let fields = ix.fields();
+            if !fields.iter().any(|(f, _)| p.contains_key(*f)) {
+                continue;
+            }
+            let simple = p.len() == 1 && !p.keys().any(|k| k.starts_with('$'));
+            // On a branch's leading field too: mongod still pushes the
+            // clause in, its bounds combined with the branch's own
+            // (measured 8.2.11: 7061 for `{$or: [{a: 3}, {c: 5}], c: {$lt:
+            // 3}}` over `a_1`, `a_1_c_1` and `c_1` on macOS arm64).
+            if !simple {
+                return None;
+            }
+            dests.push(ix.clone());
+        }
+        if !dests.is_empty() {
+            pushdowns.push((i, dests));
+        }
+    }
+    Some(OrTags {
+        at,
+        branches: tags,
+        pushdowns,
+    })
+}
+
+/// What [`or_tags`] reads off an `OR` plan.
+pub(crate) struct OrTags {
+    /// The clause of `q.canonical` that is the `$or`.
+    pub at: usize,
+    /// The index each branch reads, in branch order.
+    pub branches: Vec<Arc<IndexInfo>>,
+    /// Per clause pushed into the branches: the index of each branch it is
+    /// pushed into.
+    pub pushdowns: Vec<(usize, Vec<Arc<IndexInfo>>)>,
 }
 
 /// The access under what the rest of the query puts over it.
@@ -1055,6 +1154,7 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: &str) -> Arc<IndexInfo> {
     key.insert("$_path", 1);
     key.insert(path, dir);
     Arc::new(IndexInfo {
+        clustered: None,
         name: index.name.clone(),
         key,
         unique: false,
@@ -1132,8 +1232,33 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
         // bounds but the bounds do not decide, an inexact `$exists`) sorts
         // ahead of the untagged ones, which follow by path (RM-439).
         rest.sort_by_key(|(i, c)| (!u.tagged.contains(i), secantus_core::residual_key(c)));
+        // ... and recursively: the children of a logical node it rechecks
+        // sort by the same key, all untagged (RM-658, 8.2.11: the `$or` of
+        // `{x.a: 1}`, `{x: {$type: [4]}}`, `{x: {$not: ...}}` rechecks the
+        // `$not` first, then `x`, then `x.a`).
+        for (_, c) in &mut rest {
+            sort_by_tags(c);
+        }
     }
     assemble(rest.into_iter().map(|(_, c)| c).collect())
+}
+
+/// `sortUsingTags` below the top: every `$and` / `$or` / `$nor` a residual
+/// clause holds orders its children by path, then match type.
+fn sort_by_tags(clause: &mut Document) {
+    for (key, value) in clause.iter_mut() {
+        if let ("$and" | "$or" | "$nor", Bson::Array(children)) = (key.as_str(), value) {
+            for child in children.iter_mut() {
+                if let Bson::Document(d) = child {
+                    sort_by_tags(d);
+                }
+            }
+            children.sort_by_key(|c| match c {
+                Bson::Document(d) => secantus_core::residual_key(d),
+                _ => (String::new(), 0),
+            });
+        }
+    }
 }
 
 /// When the leading fields are a few points and the sort follows them, mongod
@@ -1371,6 +1496,95 @@ fn or_access(
     outer: &[Document],
     q: &Query,
     catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
+) -> Option<(Node, Option<Document>, Vec<bool>)> {
+    or_access_as(branches, outer, q, catalog, cluster, &mut OrChoice::Pick)
+}
+
+/// How [`or_access_as`] picks each branch's access.
+enum OrChoice<'a> {
+    /// The one each branch's own trial picks.
+    Pick,
+    /// Counts the accesses each branch could be read by, and picks the
+    /// first (the counts are what [`or_variants`] enumerates).
+    Count(&'a mut Vec<usize>),
+    /// The access at this position of each branch's candidates.
+    Variant(&'a [usize]),
+}
+
+/// mongod's cap on the plans it enumerates for the `$or`s of one query
+/// (`internalQueryEnumerationMaxOrSolutions`).
+const MAX_OR_SOLUTIONS: usize = 10;
+
+/// An `$or` beside other clauses, read branch by branch, in every
+/// combination of the accesses its branches could take: mongod's
+/// enumerator offers each branch's every index (a branch that names a
+/// compound index's leading field is read through it with the clauses
+/// beside the `$or` pushed down, or through a shorter index without them),
+/// and combines them with the first branch changing fastest, up to
+/// [`MAX_OR_SOLUTIONS`] (`PlanEnumerator::_nextMemoForOr` /
+/// `enumerateOr`; measured 8.2.11, 2026-11-28: `{$or: [{a: 3}, {b: 5}], c:
+/// {$lt: 3}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1` tries four plans).
+fn or_variants(
+    branches: &[Bson],
+    outer: &[Document],
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
+) -> Vec<(Node, Option<Document>, Vec<bool>)> {
+    let mut counts = Vec::new();
+    if or_access_as(
+        branches,
+        outer,
+        q,
+        catalog,
+        cluster,
+        &mut OrChoice::Count(&mut counts),
+    )
+    .is_none()
+    {
+        return Vec::new();
+    }
+    let mut at = vec![0usize; counts.len()];
+    let mut out = Vec::new();
+    loop {
+        if let Some(found) = or_access_as(
+            branches,
+            outer,
+            q,
+            catalog,
+            cluster,
+            &mut OrChoice::Variant(&at),
+        ) {
+            out.push(found);
+        }
+        if out.len() >= MAX_OR_SOLUTIONS {
+            break;
+        }
+        // The odometer: the first branch changes fastest.
+        let mut i = 0;
+        loop {
+            if i == at.len() {
+                return out;
+            }
+            at[i] += 1;
+            if at[i] < counts[i] {
+                break;
+            }
+            at[i] = 0;
+            i += 1;
+        }
+    }
+    out
+}
+
+fn or_access_as(
+    branches: &[Bson],
+    outer: &[Document],
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
+    choice: &mut OrChoice,
 ) -> Option<(Node, Option<Document>, Vec<bool>)> {
     // The subplanner plans each branch in the classic engine, whatever
     // runs the query (measured 8.2.11, 2026-11-08: a rooted `$or` behind a
@@ -1388,7 +1602,7 @@ fn or_access(
     let mut shared: Vec<(usize, Vec<Branch>)> = Vec::new();
     let mut own = Vec::new();
     let mut rechecked = vec![false; outer.len()];
-    for branch in branches {
+    for (branch_at, branch) in branches.iter().enumerate() {
         let doc = branch.as_document()?;
         let mut parts = clauses(doc);
         let own_parts = parts.len();
@@ -1411,6 +1625,11 @@ fn or_access(
                 .cloned()
                 .collect()
         };
+        // A branch that names `_id` may read the clustered collection
+        // between the `_id`s it names (measured 8.2.11, 2026-11-26:
+        // `{$or: [{_id: {$gt: 8}}, {_id: {$lt: 2}}]}` is an `OR` of two
+        // `CLUSTERED_IXSCAN`s).
+        let branch_cluster = cluster.filter(|_| named.contains("_id"));
         // mongod plans each branch on its own, with its multi-planner when
         // several plans could answer it (the subplanner, 8.2.11): the
         // branch's own trial, which `explain` does not list.
@@ -1420,15 +1639,52 @@ fn or_access(
             skip: 0,
             ..plain.clone()
         };
-        let tried_alone = plain.trial.and_then(|trial| {
-            let kept = trial.ranked.replace(Vec::new());
-            let found = tried(&parts, &alone, &usable, trial, assemble(parts.clone()));
-            *trial.ranked.borrow_mut() = kept;
-            found
-        });
-        let mut access = match tried_alone {
-            Some(found) => found,
-            None => index_access(&parts, &plain, &usable)?,
+        let alternatives = match choice {
+            OrChoice::Pick => None,
+            _ => {
+                let mut found = candidates(
+                    &parts,
+                    &alone,
+                    &usable,
+                    branch_cluster,
+                    assemble(parts.clone()),
+                );
+                if found.is_empty() {
+                    return None;
+                }
+                if let OrChoice::Count(counts) = choice {
+                    counts.push(found.len());
+                }
+                let at = match choice {
+                    OrChoice::Variant(v) => v.get(branch_at).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                (at < found.len()).then(|| found.swap_remove(at).0)
+            }
+        };
+        let tried_alone = plain
+            .trial
+            .filter(|_| alternatives.is_none())
+            .and_then(|trial| {
+                let kept = trial.ranked.replace(Vec::new());
+                let found = tried(
+                    &parts,
+                    &alone,
+                    &usable,
+                    branch_cluster,
+                    trial,
+                    assemble(parts.clone()),
+                );
+                *trial.ranked.borrow_mut() = kept;
+                found
+            });
+        let mut access = match (alternatives, tried_alone) {
+            (Some(found), _) | (None, Some(found)) => found,
+            (None, None) => index_access(&parts, &plain, &usable).or_else(|| {
+                branch_cluster
+                    .and_then(|c| clustered_scan(&parts, &plain, c, None))
+                    .filter(bounded)
+            })?,
         };
         // An outer clause this branch's bounds leave to a filter is
         // rechecked above the `OR`.
@@ -1566,7 +1822,7 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
     })
 }
 
-fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
+fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>>) -> Access {
     let always = q.canonical.len() == 1 && q.canonical.contains_key("$alwaysTrue");
     // Through `assemble`, which leaves out the twins `$expr` derives.
     let whole = || {
@@ -1578,6 +1834,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
         scan: Node::CollScan {
             filter: whole(),
             backward,
+            range: None,
         },
         fetch_filter: None,
         indexed: false,
@@ -1585,8 +1842,22 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
         sorted: false,
         subplan,
     };
+    // A clustered collection's scan, bounded by the `_id`s the query names
+    // and in the direction its sort asks (or the hint's).
+    let clustered = |backward: Option<bool>| {
+        cluster.map(|c| {
+            clustered_scan(&clauses(q.canonical), q, c, backward)
+                .unwrap_or_else(|| collscan(false, backward.unwrap_or(false)))
+        })
+    };
     if let Hint::Natural(backward) = q.hint {
-        return collscan(false, backward);
+        return clustered(Some(backward)).map_or_else(|| collscan(false, backward), unsorted);
+    }
+    // A hint of the clustered key is the same scan.
+    if let (Hint::Index(name), Some(c)) = (&q.hint, cluster) {
+        if *name == c.name {
+            return clustered(None).unwrap_or_else(|| collscan(false, false));
+        }
     }
     let parts = clauses(q.canonical);
     // A `$near` is the geo index's ring search (RM-578).
@@ -1598,12 +1869,16 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
     if let [only] = parts.as_slice() {
         if let Ok(parsed) = only.get_array("$or") {
             if q.hint == Hint::None {
-                if let Some((scan, fetch_filter, _)) = or_access(parsed, &[], q, catalog) {
+                if let Some((scan, fetch_filter, _)) = or_access(parsed, &[], q, catalog, cluster) {
                     let sorted = matches!(scan, Node::SortMerge { .. });
+                    // An `OR` of clustered scans returns documents: no
+                    // FETCH above it (mongod 8.2.11, RM-817).
+                    let indexed = !matches!(&scan, Node::Or(inputs)
+                        if inputs.iter().all(|n| matches!(n, Node::CollScan { .. })));
                     return Access {
                         scan,
                         fetch_filter,
-                        indexed: true,
+                        indexed,
                         index: None,
                         sorted,
                         subplan: true,
@@ -1616,8 +1891,18 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
     }
     // Several plans could answer it: mongod tries them against each other.
     if let Some(trial) = q.trial {
-        if let Some(found) = tried(&parts, q, catalog, trial, whole()) {
+        if let Some(found) = tried(&parts, q, catalog, cluster, trial, whole()) {
             return found;
+        }
+    }
+    // With no collection to try them on, the scan between the `_id`s the
+    // query names is taken over an index (a clustered collection's own
+    // order costs no more than a key's).
+    if q.hint == Hint::None && !only_or {
+        if let Some(c) = cluster {
+            if let Some(found) = clustered_scan(&parts, q, c, None).filter(bounded) {
+                return found;
+            }
         }
     }
     if let Some(found) = index_access(&parts, q, catalog) {
@@ -1634,7 +1919,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
             .filter(|(j, _)| *j != i)
             .map(|(_, c)| c.clone())
             .collect();
-        if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog) {
+        if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog, cluster) {
             let mut kept = kept.into_iter();
             rest.retain(|_| kept.next().unwrap_or(true));
             rest.extend(recheck);
@@ -1653,7 +1938,15 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>]) -> Access {
     if let Some(found) = sort_provider(q, catalog, whole(), only_or) {
         return found;
     }
-    collscan(only_or, false)
+    if !only_or {
+        if let Some(found) = clustered(None) {
+            return found;
+        }
+    }
+    // An aggregate front mongod runs in SBE scans an `$or` a branch of
+    // which has no index with no SUBPLAN above it (measured 8.2.11,
+    // 2026-11-29, RM-071); `find` keeps the SUBPLAN.
+    collscan(only_or && !q.sbe, false)
 }
 
 /// mongod's plan of a `$near` / `$nearSphere`: the ring search of a geo
@@ -1709,7 +2002,11 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                 let mut bounded = false;
                 for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
                     if let Some((_, tight)) = leaf_bounds(&leaf.pred, ctx) {
-                        bounded = true;
+                        // A negation does not bound a field ahead of the geo
+                        // one: hinted, mongod scans the whole index
+                        // (`near_refusal`; measured 8.2.11, RM-785).
+                        let negated = leaf.pred.keys().next().is_some_and(|k| k == "$not");
+                        bounded |= !(negated && pos < geo.geo_at);
                         if tight != Tight::FetchFilter {
                             absorbed.insert(leaf.clause);
                         }
@@ -1735,11 +2032,19 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     } else {
         assemble(rest)
     };
+    // A `2d` ring scans every key of the other fields and filters them by
+    // the predicates the index decides (a `2dsphere` ring bounds them).
+    let scan_filter = if sphere {
+        None
+    } else {
+        assemble(absorbed.iter().map(|i| parts[*i].clone()).collect())
+    };
     Some(Access {
         scan: Node::GeoNear {
             index: index.clone(),
             sphere,
             clause: parts[at].clone(),
+            scan_filter,
         },
         indexed: fetch_filter.is_some(),
         fetch_filter,
@@ -2120,9 +2425,38 @@ fn candidates(
     parts: &[Document],
     q: &Query,
     catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
     filter: Option<Document>,
 ) -> Vec<(Access, Option<Preference>)> {
-    if q.min_max || q.keys_only || q.wanted.is_some() {
+    let mut out = index_plans(parts, q, catalog, filter);
+    // A clustered collection's scan is one more plan to try where it is
+    // bounded by an `_id` the query names, or where it returns the sort
+    // (`collscanIsBounded`; measured 8.2.11, 2026-11-26).
+    if let Some(c) = cluster.filter(|_| {
+        q.hint == Hint::None
+            && !q.min_max
+            && !q.keys_only
+            && q.wanted.is_none()
+            && !parts.iter().any(|p| p.contains_key("$or"))
+    }) {
+        if let Some(scan) = clustered_scan(parts, q, c, None) {
+            if bounded(&scan) || (scan.sorted && !out.is_empty()) {
+                out.push((scan, None));
+            }
+        }
+    }
+    out
+}
+
+fn index_plans(
+    parts: &[Document],
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+    filter: Option<Document>,
+) -> Vec<(Access, Option<Preference>)> {
+    // A `count`'s read (`keys_only`) has its candidates tried only where a
+    // trial is to hand: the counted read of a contested `count` (RM-363).
+    if q.min_max || (q.keys_only && q.trial.is_none()) || q.wanted.is_some() {
         return Vec::new();
     }
     let hinted = match &q.hint {
@@ -2197,13 +2531,17 @@ fn candidates(
         }
         // No predicate has an index: the walks that return the sort are
         // the candidates, unless an `$or` is planned on its own.
-        if parts.iter().any(|p| p.contains_key("$or")) {
+        if !parts.iter().any(|p| p.contains_key("$or")) {
+            return sort_walks(q, catalog, filter, false)
+                .into_iter()
+                .map(|w| (w, None))
+                .collect();
+        }
+        // An `$or` beside other clauses is still read branch by branch,
+        // below.
+        if parts.len() == 1 {
             return out;
         }
-        return sort_walks(q, catalog, filter, false)
-            .into_iter()
-            .map(|w| (w, None))
-            .collect();
     }
     // Two scans that each return documents in RecordId order (every field
     // a point, the index holding a document once) are also intersected,
@@ -2311,19 +2649,20 @@ fn candidates(
     // `OR`, and mongod tries that plan against the others (measured 8.2.11:
     // `{$or: [{a: 3, b: 2}, {c: 5}, {d: 1, b: 3}], d: {$ne: 5}}` keeps the
     // branches' `a_1_b_1`, `d_1_b_1` and `c_1` over `d_1_b_1` alone).
-    // mongod offers every combination of the branches' indexes; this offers
-    // the one each branch's own trial picks.
+    // mongod offers every combination of the branches' indexes
+    // (`or_variants`).
     if parts.len() > 1 {
         if let Some(at) = parts.iter().position(|p| p.contains_key("$or")) {
             if let Ok(branches) = parts[at].get_array("$or") {
-                let mut rest: Vec<Document> = parts
+                let rest: Vec<Document> = parts
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != at)
                     .map(|(_, c)| c.clone())
                     .collect();
-                if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog) {
+                for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
                     let mut kept = kept.into_iter();
+                    let mut rest = rest.clone();
                     rest.retain(|_| kept.next().unwrap_or(true));
                     rest.extend(recheck);
                     let sorted = matches!(scan, Node::SortMerge { .. });
@@ -2361,11 +2700,13 @@ fn candidates(
 /// (a scan, or an OR of scans of a contained `$or`): no index
 /// intersection, and no rooted `$or`, whose branches are each tried apart.
 pub(crate) fn single_index_candidates(q: &Query, catalog: &[Arc<IndexInfo>]) -> bool {
+    let (cluster, catalog) = split_cluster(catalog);
+    let catalog: &[Arc<IndexInfo>] = &catalog;
     let parts = clauses(q.canonical);
     if matches!(parts.as_slice(), [only] if only.contains_key("$or")) {
         return false;
     }
-    candidates(&parts, q, catalog, None)
+    candidates(&parts, q, catalog, cluster.as_ref(), None)
         .iter()
         .all(|(a, _)| !matches!(a.scan, Node::AndSorted(_)))
 }
@@ -2373,6 +2714,8 @@ pub(crate) fn single_index_candidates(q: &Query, catalog: &[Arc<IndexInfo>]) -> 
 /// Whether mongod has more than one plan to try for the query, and so
 /// which it reads depends on its trial.
 pub(crate) fn contested(q: &Query, catalog: &[Arc<IndexInfo>]) -> bool {
+    let (cluster, catalog) = split_cluster(catalog);
+    let catalog: &[Arc<IndexInfo>] = &catalog;
     let parts = clauses(q.canonical);
     if let [only] = parts.as_slice() {
         // An `$or` is planned branch by branch, each with its own trial
@@ -2388,11 +2731,11 @@ pub(crate) fn contested(q: &Query, catalog: &[Arc<IndexInfo>]) -> bool {
                     hint: Hint::None,
                     ..q.clone()
                 };
-                candidates(&clauses(b), &alone, catalog, None).len() > 1
+                candidates(&clauses(b), &alone, catalog, None, None).len() > 1
             });
         }
     }
-    candidates(&parts, q, catalog, None).len() > 1
+    candidates(&parts, q, catalog, cluster.as_ref(), None).len() > 1
 }
 
 /// The plan mongod keeps for a conjunction after trying its candidates
@@ -2402,10 +2745,11 @@ fn tried(
     parts: &[Document],
     q: &Query,
     catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
     trial: &Trial,
     filter: Option<Document>,
 ) -> Option<Access> {
-    let mut found = candidates(parts, q, catalog, filter);
+    let mut found = candidates(parts, q, catalog, cluster, filter);
     if found.len() < 2 {
         return None;
     }
@@ -2756,7 +3100,7 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         keys_only: true,
         ..q.clone()
     };
-    let node = match unfetched(wrap(access(&bare, catalog), &bare)) {
+    let node = match unfetched(wrap(access(&bare, catalog, None), &bare)) {
         Node::IxScan(ix) if ix.filter.is_none() && ix.single_range().is_some() => {
             Node::CountScan(ix)
         }
@@ -2820,7 +3164,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     };
     let parts = clauses(q.canonical);
     if parts.is_empty() && asked {
-        return wrap(access(&bare, catalog), &bare);
+        return wrap(access(&bare, catalog, None), &bare);
     }
     if parts.is_empty() {
         let hinted = |ix: &&Arc<IndexInfo>| match &q.hint {
@@ -2835,7 +3179,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
         });
         return match led {
             Some(ix) => scan_of_key(IxScan::full(ix.clone()), 1),
-            None => wrap(access(&bare, catalog), &bare),
+            None => wrap(access(&bare, catalog, None), &bare),
         };
     }
     let distinct_of = |found: Access| {
@@ -2866,7 +3210,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
             }
         }
     }
-    distinct_of(access(&bare, catalog))
+    distinct_of(access(&bare, catalog, None))
 }
 
 /// The plan for an update or a delete. `returns`: findAndModify, which hands
@@ -2929,7 +3273,7 @@ fn write_plan(
     let input = if never(q) {
         Node::Eof("predicateEvalsToFalse")
     } else {
-        match wrap(access(&read, catalog), &read) {
+        match wrap(access(&read, catalog, None), &read) {
             // The one document a write sorts for: mongod labels it so.
             Node::Sort {
                 pattern,
@@ -2977,6 +3321,11 @@ fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     if never(q) {
         return Node::Eof("predicateEvalsToFalse");
     }
+    // The `_id` of a clustered collection is the table itself, not an index
+    // of the catalog: it is read as a scan of the collection between two
+    // `_id`s, or one `_id`'s lookup (`EXPRESS_CLUSTERED_IXSCAN`).
+    let (cluster, indexes) = split_cluster(catalog);
+    let catalog: &[Arc<IndexInfo>] = &indexes;
     // An `_id` point lookup under `returnKey` is an IDHACK at any batch
     // size, under a limit or a sort, which it does not run (measured
     // 8.2.11, RM-567: `RETURN_KEY <- IDHACK`, and `RETURN_KEY <-
@@ -3007,6 +3356,18 @@ fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     }
     let simple = q.hint == Hint::None && q.skip == 0 && !q.min_max && !q.return_key;
     if let (true, Some((path, value))) = (simple && !q.show_record_id, point_lookup(q.canonical)) {
+        // A clustered collection's `_id` lookup: not under a batch size or a
+        // collation of its own, which scan the one `_id` instead (measured
+        // 8.2.11, 2026-11-26).
+        if let Some(cluster) = cluster
+            .as_ref()
+            .filter(|c| path == "_id" && !q.batch_size && !collation_differs(c, q.collation))
+        {
+            return Node::Express {
+                index: cluster.clone(),
+                value: value.clone(),
+            };
+        }
         let index = catalog.iter().find(|ix| {
             ix.unique
                 && ix.plain
@@ -3028,7 +3389,231 @@ fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
             }
         }
     }
-    wrap(access(q, catalog), q)
+    wrap(access(q, catalog, cluster.as_ref()), q)
+}
+
+/// Whether the access scans a clustered collection between two `_id`s.
+fn bounded(a: &Access) -> bool {
+    matches!(a.scan, Node::CollScan { range: Some(_), .. })
+}
+
+/// The same access, its sort not provided.
+fn unsorted(mut a: Access) -> Access {
+    a.sorted = false;
+    a
+}
+
+/// The `_id` range one clause of a conjunction bounds a clustered
+/// collection's scan to, and whether the clause is decided by it (the scan
+/// then does not recheck it): mongod's `handleRIDRangeScan` reads a
+/// comparison of `_id` to a value as bounds, and an `$in` as the bounds of
+/// its first and last value, rechecked (measured 8.2.11, 2026-11-26).
+fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
+    let (path, pred) = clause.iter().next().filter(|_| clause.len() == 1)?;
+    if path != "_id" {
+        return None;
+    }
+    let pred = pred.as_document()?;
+    // A string, or what holds one, is ordered by the query's collation, not
+    // the table's: no range.
+    let stringy = |v: &Bson| {
+        collated
+            && matches!(
+                v,
+                Bson::String(_) | Bson::Document(_) | Bson::Array(_) | Bson::Symbol(_)
+            )
+    };
+    let mut range: Option<RidRange> = None;
+    let mut decided = true;
+    for (op, v) in pred {
+        let op = match op.as_str() {
+            "$_internalExprEq" => "$eq",
+            "$_internalExprGt" => "$gt",
+            "$_internalExprGte" => "$gte",
+            "$_internalExprLt" => "$lt",
+            "$_internalExprLte" => "$lte",
+            other => other,
+        };
+        let one = match (op, v) {
+            (_, Bson::RegularExpression(_)) => return None,
+            ("$eq", v) if !stringy(v) => RidRange {
+                min: v.clone(),
+                min_incl: true,
+                max: v.clone(),
+                max_incl: true,
+            },
+            ("$gt" | "$gte" | "$lt" | "$lte", Bson::Null) => RidRange {
+                min: Bson::Null,
+                min_incl: true,
+                max: Bson::Null,
+                max_incl: true,
+            },
+            ("$gt" | "$gte" | "$lt" | "$lte", v) if !matches!(v, Bson::Array(_)) && !stringy(v) => {
+                let one = doc! { op: v.clone() };
+                let (list, _) = leaf_bounds(&one, Ctx::default())?;
+                let (first, last) = (list.first()?, list.last()?);
+                let (lo, hi) = (first.lo.clone(), last.hi.clone());
+                // Numbers start at NaN, below minus infinity.
+                let below = matches!(&lo, Bson::Double(d) if *d == f64::NEG_INFINITY)
+                    && matches!(op, "$lt" | "$lte");
+                RidRange {
+                    min: if below { Bson::Double(f64::NAN) } else { lo },
+                    min_incl: first.lo_incl,
+                    max: hi,
+                    max_incl: last.hi_incl,
+                }
+            }
+            ("$in", Bson::Array(items)) => {
+                if items
+                    .iter()
+                    .any(|i| matches!(i, Bson::RegularExpression(_)) || stringy(i))
+                {
+                    return None;
+                }
+                let mut sorted: Vec<&Bson> = items.iter().collect();
+                sorted.sort_by(|a, b| super::bounds::cmp(a, b));
+                let (first, last) = (sorted.first()?, sorted.last()?);
+                decided = false;
+                RidRange {
+                    min: (*first).clone(),
+                    min_incl: true,
+                    max: (*last).clone(),
+                    max_incl: true,
+                }
+            }
+            _ => return None,
+        };
+        // A comparison under a collation of the query's own is still
+        // rechecked.
+        decided &= !collated;
+        range = Some(match range {
+            None => one,
+            Some(r) => tighten(r, one),
+        });
+    }
+    range.map(|r| (r, decided))
+}
+
+/// The range both ranges hold: the higher start, the lower end, the
+/// exclusive one where they meet.
+fn tighten(a: RidRange, b: RidRange) -> RidRange {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (min, min_incl) = match super::bounds::cmp(&a.min, &b.min) {
+        Greater => (a.min, a.min_incl),
+        Less => (b.min, b.min_incl),
+        Equal => (a.min, a.min_incl && b.min_incl),
+    };
+    let (max, max_incl) = match super::bounds::cmp(&a.max, &b.max) {
+        Less => (a.max, a.max_incl),
+        Greater => (b.max, b.max_incl),
+        Equal => (a.max, a.max_incl && b.max_incl),
+    };
+    RidRange {
+        min,
+        min_incl,
+        max,
+        max_incl,
+    }
+}
+
+/// A scan of the clustered collection `cluster` for a conjunction: between
+/// the `_id`s it names, when it names any, with the rest of the conjunction
+/// as its filter (an `$and` of what is left, as mongod prints it when the
+/// bounds took some clause away), in the direction of the sort on `_id` it
+/// returns, or `backward` where that is given. `None`: no `_id` bounds the
+/// scan, and no sort on it asks for it.
+fn clustered_scan(
+    parts: &[Document],
+    q: &Query,
+    cluster: &Arc<IndexInfo>,
+    backward: Option<bool>,
+) -> Option<Access> {
+    let collated = collation_differs(cluster, q.collation);
+    let mut range: Option<RidRange> = None;
+    let mut kept: Vec<Document> = Vec::new();
+    for part in parts {
+        match rid_clause(part, collated) {
+            Some((one, decided)) => {
+                range = Some(match range {
+                    None => one,
+                    Some(r) => tighten(r, one),
+                });
+                if !decided {
+                    kept.push(part.clone());
+                }
+            }
+            None => kept.push(part.clone()),
+        }
+    }
+    // `min` (inclusive) and `max` (exclusive) set the scan's ends where
+    // they are tighter than the filter's (mongod 8.2.11: `{_id: {$gt: 3}}`
+    // with `min({_id: 2})` is `minRecord: 3`); an end not given stays open.
+    if let Some((lo, hi)) = q.clustered_ends {
+        let given = RidRange {
+            min: lo.cloned().unwrap_or(Bson::MinKey),
+            min_incl: true,
+            max: hi.cloned().unwrap_or(Bson::MaxKey),
+            max_incl: false,
+        };
+        range = Some(match range {
+            None => given,
+            Some(r) => tighten(r, given),
+        });
+    }
+    // The sort on `_id` the scan returns, in the order it reads.
+    let sort_on_id = sort_of(q).and_then(|s| match s.iter().collect::<Vec<_>>().as_slice() {
+        [(path, dir)] if *path == "_id" => crate::util::as_i64(dir),
+        _ => None,
+    });
+    let backward_by_sort = sort_on_id.map(|d| d < 0);
+    if range.is_none() && sort_on_id.is_none() && backward.is_none() {
+        return None;
+    }
+    let filter = match range {
+        // Nothing bounds it: the whole of the filter, as any scan's.
+        None => assemble(parts.to_vec()),
+        Some(_) => {
+            let kept: Vec<Document> = kept.into_iter().filter(|c| !is_expr_twin(c)).collect();
+            if parts.len() == 1 {
+                kept.into_iter().next()
+            } else if kept.is_empty() {
+                None
+            } else {
+                Some(doc! { "$and": kept.into_iter().map(Bson::Document).collect::<Vec<_>>() })
+            }
+        }
+    };
+    Some(Access {
+        scan: Node::CollScan {
+            filter,
+            backward: backward.or(backward_by_sort).unwrap_or(false),
+            range,
+        },
+        fetch_filter: None,
+        indexed: false,
+        index: None,
+        sorted: sort_on_id.is_some() && backward.is_none(),
+        subplan: false,
+    })
+}
+
+/// The clustered key of a catalog, and the indexes beside it.
+fn split_cluster(
+    catalog: &[Arc<IndexInfo>],
+) -> (
+    Option<Arc<IndexInfo>>,
+    std::borrow::Cow<'_, [Arc<IndexInfo>]>,
+) {
+    let Some(at) = catalog.iter().position(|ix| ix.clustered.is_some()) else {
+        return (None, std::borrow::Cow::Borrowed(catalog));
+    };
+    let rest = catalog
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != at)
+        .map(|(_, ix)| ix.clone())
+        .collect();
+    (Some(catalog[at].clone()), std::borrow::Cow::Owned(rest))
 }
 
 /// Whether mongod's planner runs `projection` below a blocking sort by

@@ -198,14 +198,16 @@ def test_a_near_over_a_compound_2dsphere_index_without_a_single_interval_is_refu
             assert got[0] == "ok", (q, got)
 
 
-@pytest.mark.backlog("RM-780")
+@pytest.mark.backlog_fixed("RM-780")
 def test_a_near_stage_reports_its_inner_scans_and_counts_their_keys(
     mongod: Any, rust_mongo: Any
 ) -> None:
-    """mongod's `executionStats` for `{flat: {$near: [3, 4]}, t: 1}` show the
-    GEO_NEAR_2D stage's `inputStages` (one FETCH over IXSCAN per ring it
-    searched, the equality on `t` as the scan's filter) and 87 keys examined;
-    `secantusd-mdb` shows no `inputStages` and 79 keys."""
+    """mongod's `executionStats` for `{flat: {$near: [3, 4]}, t: 1}` list
+    in the winning plan the GEO_NEAR_2D stage's `inputStages` (one FETCH
+    over IXSCAN per ring it searched) and examine 87 keys; `secantusd-mdb`
+    listed none and examined 79: its density estimate scanned the centre's
+    neighbouring cells unsorted, missed the entry at level 7 and began
+    with a ring twice mongod's."""
     flt = {"flat": {"$near": [3, 4]}, "t": 1}
     answers = []
     for client in (mongod, rust_mongo):
@@ -218,6 +220,52 @@ def test_a_near_stage_reports_its_inner_scans_and_counts_their_keys(
                 reply["executionStats"]["totalKeysExamined"],
             )
         )
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog_fixed("RM-780")
+def test_an_executed_flat_near_plan_lists_each_rings_scan_as_mongod_does(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11's executed `winningPlan` of a `$near` over `{flat:
+    "2d", t: 1}` lists every ring's FETCH over IXSCAN without counts, the
+    predicates on `t` as each IXSCAN's `filter`; the `queryPlanner`
+    verbosity lists none. Each plan, whole, is mongod's."""
+    queries = [
+        {"flat": {"$near": [3, 4]}},
+        {"flat": {"$near": [3, 4]}, "t": 1},
+        {"flat": {"$near": [3, 4]}, "t": {"$gt": 0, "$lt": 3}},
+        {"flat": {"$near": [3, 4]}, "t": {"$gt": 0}, "z": 1},
+    ]
+    answers = []
+    for client in (mongod, rust_mongo):
+        coll = _load(client)
+        answers.append(
+            [
+                _winning(coll, q, v)["queryPlanner"]["winningPlan"]
+                for q in queries
+                for v in ("queryPlanner", "executionStats")
+            ]
+        )
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-857")
+def test_a_sphere_near_rings_scan_lists_the_other_fields_bounds(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11's ring IXSCANs under a GEO_NEAR_2DSPHERE over `{t: 1,
+    pts: "2dsphere"}` for `{pts: {$near: ...}, t: 2}` list `t`'s bounds as
+    `["[2, 2]"]`; `secantusd-mdb` lists `["[MinKey, MaxKey]"]` (its scans
+    are bounded; only the rendering is wrong)."""
+    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": 2}
+    answers = []
+    for client in (mongod, rust_mongo):
+        stages = _winning(_load(client), flt, "executionStats")["executionStats"]
+        near = stages["executionStages"]
+        while near["stage"] != "GEO_NEAR_2DSPHERE":
+            near = near["inputStage"]
+        answers.append([r["inputStage"]["indexBounds"]["t"] for r in near["inputStages"]])
     assert answers[1] == answers[0]
 
 
@@ -278,7 +326,7 @@ def test_a_hint_to_a_wildcard_index_no_predicate_can_use_is_refused(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-785")
+@pytest.mark.backlog_fixed("RM-785")
 def test_a_hinted_near_over_an_unbounded_leading_field_scans_the_whole_index(
     mongod: Any, rust_mongo: Any
 ) -> None:
@@ -286,8 +334,8 @@ def test_a_hinted_near_over_an_unbounded_leading_field_scans_the_whole_index(
     mongod 8.2.11 plans a FETCH over a whole-index IXSCAN (bounds
     `[MinKey, MaxKey]` on both fields) with the `$near` as the fetch's
     filter, and returns the documents in the index's key order; for `{z: 3}`
-    `[12, 48, 21, 57, 30, 3, 39]`. `secantusd-mdb` returns them nearest
-    first, and plans GEO_NEAR_2DSPHERE for `t: {$ne: 2}`."""
+    `[12, 48, 21, 57, 30, 3, 39]`. `secantusd-mdb` returned them nearest
+    first, and planned GEO_NEAR_2DSPHERE for `t: {$ne: 2}`."""
     near = {"pts": {"$near": {"$geometry": NEAR_PT}}}
     answers = []
     for client in (mongod, rust_mongo):
@@ -301,7 +349,7 @@ def test_a_hinted_near_over_an_unbounded_leading_field_scans_the_whole_index(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-786")
+@pytest.mark.backlog_fixed("RM-786")
 def test_a_hinted_geo_near_stage_over_an_unbounded_leading_field_fails_in_the_executor(
     mongod: Any, rust_mongo: Any
 ) -> None:
@@ -309,7 +357,7 @@ def test_a_hinted_geo_near_stage_over_an_unbounded_leading_field_fails_in_the_ex
     no leading field (`{z: 3}`, `{t: {$ne: 2}}`) fails on mongod 8.2.11 with
     9911902, "Query returned a document that is unexpectedly missing the
     geoNear distance: {...}": the hint's whole-index scan returns documents
-    the stage never measured. `secantusd-mdb` answers the documents."""
+    the stage never measured. `secantusd-mdb` answered the documents."""
     answers = []
     for client in (mongod, rust_mongo):
         coll = _load(client)
@@ -338,7 +386,7 @@ def test_a_hinted_geo_near_stage_over_an_unbounded_leading_field_fails_in_the_ex
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-787")
+@pytest.mark.backlog_fixed("RM-787")
 def test_an_explain_of_a_geo_near_stage_is_the_geo_near_cursor_with_its_query(
     mongod: Any, rust_mongo: Any
 ) -> None:
@@ -346,35 +394,74 @@ def test_an_explain_of_a_geo_near_stage_is_the_geo_near_cursor_with_its_query(
     over `{t: 1, pts: "2dsphere"}` lists a `$geoNearCursor` stage whose
     `parsedQuery` is the `query` and the near leaf
     (`{$and: [{t: {$eq: 2}}, {pts: {$nearSphere: ...}}]}`) over a
-    GEO_NEAR_2DSPHERE winning plan; `secantusd-mdb` lists a `$cursor` with
-    an empty `parsedQuery`."""
+    GEO_NEAR_2DSPHERE winning plan, and the stages after it as the
+    pipeline's; `secantusd-mdb` listed a `$cursor` with an empty
+    `parsedQuery` over a COLLSCAN. `$near` when not spherical, the
+    distances as doubles beside the point, a legacy point as given."""
+    specs = [
+        {"query": {"t": 2}, "spherical": True},
+        {"query": {"t": {"$gt": 1}}},
+        {"query": {"t": 2}, "spherical": True, "maxDistance": 1000, "minDistance": 5},
+        {"query": {"t": 2, "z": 3}, "spherical": True},
+        {"query": {"t": 2}, "spherical": True, "near": [5, 5]},
+    ]
     answers = []
     for client in (mongod, rust_mongo):
         coll = _load(client)
-        reply = coll.database.command(
-            {
-                "explain": {
-                    "aggregate": coll.name,
-                    "pipeline": [
-                        {
-                            "$geoNear": {
-                                "near": NEAR_PT,
-                                "key": "pts",
-                                "spherical": True,
-                                "distanceField": "d",
-                                "query": {"t": 2},
-                            }
-                        }
-                    ],
-                    "cursor": {},
-                },
-                "verbosity": "queryPlanner",
-            }
-        )
-        stage = reply["stages"][0]
-        name = next(iter(stage))
-        planner = stage[name]["queryPlanner"]
-        answers.append((name, planner["parsedQuery"], planner["winningPlan"]["stage"]))
+        one = []
+        for extra in specs:
+            spec = {"near": NEAR_PT, "key": "pts", "distanceField": "d", **extra}
+            for verbosity in ("queryPlanner", "executionStats"):
+                reply = coll.database.command(
+                    {
+                        "explain": {
+                            "aggregate": coll.name,
+                            "pipeline": [{"$geoNear": spec}, {"$limit": 3}],
+                            "cursor": {},
+                        },
+                        "verbosity": verbosity,
+                    }
+                )
+                stage = reply["stages"][0]
+                name = next(iter(stage))
+                planner = stage[name]["queryPlanner"]
+                one.append(
+                    (
+                        name,
+                        planner["parsedQuery"],
+                        planner["winningPlan"]["stage"],
+                        [next(iter(s)) for s in reply["stages"][1:]],
+                    )
+                )
+        answers.append(one)
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-847")
+def test_a_near_sphere_on_a_bare_geojson_point_is_a_near_query(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11 reads `{pts: {$nearSphere: {type: "Point",
+    coordinates: [5, 5]}}}` (a GeoJSON point with no `$geometry`) as a
+    near query and plans it as GEO_NEAR_2DSPHERE over `{t: 1, pts:
+    "2dsphere"}`, listing the leaf as given; `secantusd-mdb` refuses it
+    with 2, "invalid argument in geo near query: 0"."""
+    flt = {"t": 2, "pts": {"$nearSphere": NEAR_PT}}
+
+    def answer(coll: Any) -> tuple:
+        def planned() -> tuple:
+            r = coll.database.command(
+                {"explain": {"find": coll.name, "filter": flt}, "verbosity": "queryPlanner"}
+            )
+            qp = r["queryPlanner"]
+            return (qp["parsedQuery"], qp["winningPlan"]["stage"])
+
+        def found() -> int:
+            return len(list(coll.find(flt)))
+
+        return (mongo_answer(planned), mongo_answer(found))
+
+    answers = [answer(_load(client)) for client in (mongod, rust_mongo)]
     assert answers[1] == answers[0]
 
 

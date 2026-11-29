@@ -99,7 +99,7 @@ impl Ftdc {
         }
         let Some(w) = writer.as_mut() else { return };
         let limits = crate::ftdc_file::Limits::from_params(ctx.server_params.as_deref());
-        if let Err(e) = w.write(sample, limits, || metadata(ctx)) {
+        if let Err(e) = w.write(sample, limits, || (metadata(ctx), periodic_metadata(ctx))) {
             log::error!(
                 "FTDC: writing diagnostic.data failed, no further samples are written: {e}"
             );
@@ -132,6 +132,25 @@ fn metadata(ctx: &mut CommandContext) -> Document {
     let start = DateTime::now();
     let host = crate::diagnostics::host_info(&doc! {"hostInfo": 1}, ctx);
     out.insert("hostInfo", stamped(start, host));
+    out.insert("end", DateTime::now());
+    out
+}
+
+/// The periodic metadata after every archive file's metadata (mongod's
+/// `registerServerParameterCollectors`, 8.2.11): `getParameter` of every
+/// parameter settable at runtime, and every cluster parameter.
+fn periodic_metadata(ctx: &mut CommandContext) -> Document {
+    let mut out = doc! {"start": DateTime::now()};
+    let start = DateTime::now();
+    let params = crate::serverinfo::get_parameter(
+        &doc! {"getParameter": {"allParameters": true, "setAt": "runtime"}},
+        ctx,
+    );
+    out.insert("getParameter", stamped(start, params));
+    let start = DateTime::now();
+    let cluster =
+        crate::cluster_params::get_cluster_parameter(&doc! {"getClusterParameter": "*"}, ctx);
+    out.insert("getClusterParameter", stamped(start, cluster));
     out.insert("end", DateTime::now());
     out
 }
@@ -203,9 +222,15 @@ fn transport_layer_stats(ctx: &CommandContext) -> Document {
     }
 }
 
-/// The request mongod's FTDC sends `serverStatus` (`ftdc_server.cpp`).
-fn server_status_request() -> Document {
-    doc! {
+/// The parameter that asks the sample's `serverStatus` for latency
+/// histograms.
+pub const LATENCY_HISTOGRAMS_PARAMETER: &str = "diagnosticDataCollectionEnableLatencyHistograms";
+
+/// The request mongod's FTDC sends `serverStatus` (`ftdc_server.cpp`):
+/// with `diagnosticDataCollectionEnableLatencyHistograms` on, it also asks
+/// for `opLatencies` histograms, slow buckets included.
+fn server_status_request(params: Option<&crate::params::ServerParams>) -> Document {
+    let mut request = doc! {
         "serverStatus": 1,
         "sharding": false,
         "timing": false,
@@ -213,7 +238,14 @@ fn server_status_request() -> Document {
         "transactions": {"includeLastCommitted": false},
         "mirroredReads": true,
         "oplog": true,
+    };
+    if params.is_some_and(|p| p.flag(LATENCY_HISTOGRAMS_PARAMETER, false)) {
+        request.insert(
+            "opLatencies",
+            doc! {"histograms": true, "slowBuckets": true},
+        );
     }
+    request
 }
 
 /// One FTDC sample, in mongod's collector order.
@@ -242,7 +274,8 @@ fn sample(ctx: &mut CommandContext) -> Document {
         }
     }
     let start = DateTime::now();
-    let status = crate::admin::server_status(&server_status_request(), ctx);
+    let status =
+        crate::admin::server_status(&server_status_request(ctx.server_params.as_deref()), ctx);
     out.insert("serverStatus", stamped(start, status));
     let start = DateTime::now();
     out.insert(
@@ -325,6 +358,17 @@ mod tests {
         params.set_startup(ENABLED_PARAMETER, Bson::Boolean(false));
         params.set_startup(PERIOD_PARAMETER, Bson::Int32(250));
         assert_eq!(schedule(&params), (false, Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn the_latency_histogram_switch_asks_server_status_for_them() {
+        let params = crate::params::ServerParams::new();
+        assert!(!server_status_request(Some(&params)).contains_key("opLatencies"));
+        params.set_startup(LATENCY_HISTOGRAMS_PARAMETER, Bson::Boolean(true));
+        assert_eq!(
+            server_status_request(Some(&params)).get_document("opLatencies"),
+            Ok(&doc! {"histograms": true, "slowBuckets": true})
+        );
     }
 
     #[test]

@@ -794,6 +794,37 @@ pub fn decimal_to_i64_saturating(b: &Bson) -> Option<i64> {
 
 /// A Decimal128 that is a whole number in the int64 range, as that integer;
 /// `None` for anything else.
+/// The double a `Decimal128` equals exactly, if one does: a NaN, an
+/// infinity, a zero (`-0` as `0.0`), or a finite value whose exact binary
+/// expansion is the decimal's value (`1.50` is `1.5`; `0.1` is `None`).
+/// mongod's KeyString writes such a decimal as that double
+/// (`kDCMEqualToDouble`, `_appendNumberDecimal`).
+pub fn decimal_as_exact_double(b: &Bson) -> Option<f64> {
+    let d = from_bson(b)?;
+    match &d {
+        Dec::Nan => Some(f64::NAN),
+        Dec::Inf(s) => Some(if *s < 0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }),
+        _ if d.is_zero() => Some(0.0),
+        Dec::Fin { sign, coeff, exp } => {
+            let bin: f64 = to_string(&d).parse().ok()?;
+            if !bin.is_finite() || bin == 0.0 || (bin < 0.0) != (*sign < 0) {
+                return None;
+            }
+            let exact = parse(&format!("{:.800e}", bin.abs()))?;
+            let abs = Dec::Fin {
+                sign: 1,
+                coeff: coeff.clone(),
+                exp: *exp,
+            };
+            (cmp_abs(&abs, &exact)? == std::cmp::Ordering::Equal).then_some(bin)
+        }
+    }
+}
+
 pub fn decimal_to_i64_exact(b: &Bson) -> Option<i64> {
     let d = from_bson(b)?;
     if d.is_zero() {

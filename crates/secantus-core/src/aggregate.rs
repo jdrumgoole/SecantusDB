@@ -48,6 +48,10 @@ pub fn apply_pipeline(
     // key, `$sortArray` -- reads the active collation. A pipeline with none
     // leaves whatever its caller set.
     let _active = coll.map(|c| crate::collation::activate(Some(c)));
+    // The stages a caller ran before this slice (`behind_stages`), taken so
+    // a pipeline nested inside this one (a `$lookup`'s) starts afresh.
+    let behind = BEHIND.with(std::cell::Cell::take);
+    let _behind = BehindStages(behind);
     // A leading `$sort` the caller's query layer runs (RM-315).
     let leading = LEADING_SORT.with(|l| l.take());
     // What mongod's scan keeps of each document: the fields the whole
@@ -110,6 +114,24 @@ pub fn apply_pipeline(
         // point every stage passes through, including those (a `$sort`) that
         // are a single call with no per-document loop to poll from.
         deadline::check_now()?;
+        if name == "$unwind"
+            && !pipeline[..i]
+                .iter()
+                .any(|st| stage_name_of(st) == "$unwind")
+        {
+            // A window `$sort` mongod hoists ahead of this `$unwind` sorts
+            // the documents it takes, each then unwound in place (RM-640).
+            if let Some(order) = hoisted_window_order(&docs, pipeline, i, vars)? {
+                let mut taken: Vec<Option<Document>> = docs.into_iter().map(Some).collect();
+                docs = order
+                    .iter()
+                    .map(|&j| taken[j].take().expect("each place once"))
+                    .collect();
+                if let Some(st) = stores.take() {
+                    stores = Some(order.iter().map(|&j| st[j].clone()).collect());
+                }
+            }
+        }
         if name == "$setWindowFields" {
             // mongod runs the stage behind a `$sort` on its partition and
             // `sortBy`, which its budget holds like any other (RM-315).
@@ -147,7 +169,8 @@ pub fn apply_pipeline(
             );
             // A sort mongod hoists ahead of an `$unwind` orders the
             // documents the `$unwind` took, which are not the ones here:
-            // those keep the order they came in (RM-640).
+            // those were sorted there (`hoisted_window_order`) and keep
+            // the order they came in (RM-640).
             let hoisted_past_unwind = !computed
                 && before.iter().any(|st| stage_name_of(st) == "$unwind")
                 && spec.as_document().is_some_and(|s| {
@@ -460,13 +483,26 @@ pub fn apply_pipeline(
         ) || name == crate::sbe::ENGINE_STAGE
             || name == INHIBIT_OPTIMIZATION
             || (name == "$project"
-                && spec
-                    .as_document()
-                    .and_then(docstore::Inclusion::parse)
-                    .is_some());
+                && spec.as_document().is_some_and(|d| {
+                    docstore::Inclusion::parse(d).is_some() || exclusion_paths(d).is_some()
+                }));
         let changes = matches!(name.as_str(), "$unwind" | "$addFields" | "$set");
         if stores.is_none() && changes && counts_storage(&pipeline[i + 1..]) {
             stores = Some(read_stores(&docs));
+        }
+        // The groups an SBE `$group` hands back are built field by field
+        // (`docstore::sbe_built`): a modelled stage behind it changes that
+        // storage, not BSON read (RM-638). A `$sort` right behind it sizes
+        // them itself (`after_sbe_group`).
+        if stores.is_none()
+            && name == crate::sbe::ENGINE_STAGE
+            && after_sbe_group(&pipeline[..=i])
+            && pipeline
+                .get(i + 1)
+                .is_some_and(|st| !counts_storage(std::slice::from_ref(st)))
+            && counts_storage(&pipeline[i + 1..])
+        {
+            stores = Some(docs.iter().map(docstore::sbe_built).collect());
         }
         if !modelled {
             stores = None;
@@ -479,6 +515,7 @@ pub fn apply_pipeline(
             i += 1;
             continue;
         }
+        let _shape = InputShape::set(shape_behind(behind, input_shape_at(&pipeline[..i])));
         docs = if matches!(name.as_str(), "$match" | "$unwind" | "$redact")
             && memlimit::tracks_reads(i)
         {
@@ -743,6 +780,86 @@ fn window_sort_budget(
     crate::sorter::blocking_sort_order(items, &cmp, &sizing).map(Some)
 }
 
+/// The order of `docs`, about to reach the first `$unwind` (at `at`), once
+/// sorted by the `$setWindowFields` behind it whose `$sort` mongod 8.2.11
+/// hoists ahead of that `$unwind` (`hoists_to_front`): ties in the build's
+/// `std::sort` order. `None` when no such window follows.
+///
+/// The window's own sort, run on the unwound documents, still holds the
+/// sort budget; a sort that spills merges its runs in an order this one
+/// does not model.
+fn hoisted_window_order(
+    docs: &[Document],
+    pipeline: &[Bson],
+    at: usize,
+    vars: &Vars,
+) -> R<Option<Vec<usize>>> {
+    let Some(k) = pipeline[at..].iter().position(|st| {
+        !matches!(
+            stage_name_of(st),
+            "$match" | "$sort" | "$unwind" | crate::sbe::ENGINE_STAGE
+        )
+    }) else {
+        return Ok(None);
+    };
+    let k = at + k;
+    if stage_name_of(&pipeline[k]) != "$setWindowFields" {
+        return Ok(None);
+    }
+    let Some(spec) = pipeline[k]
+        .as_document()
+        .and_then(|d| d.get_document("$setWindowFields").ok())
+    else {
+        return Ok(None);
+    };
+    let by = spec
+        .get("partitionBy")
+        .filter(|by| !is_constant_expression(by, &[]));
+    if by.is_some_and(
+        |by| !matches!(by, Bson::String(p) if p.starts_with('$') && !p.starts_with("$$")),
+    ) {
+        return Ok(None); // a computed partition: its `$addFields` stays in front
+    }
+    if !hoists_to_front(&pipeline[..k], by, spec.get_document("sortBy").ok()) {
+        return Ok(None);
+    }
+    let sort = match spec.get("sortBy") {
+        Some(Bson::Document(d)) => sort_fields(&Bson::Document(d.clone()))?,
+        _ => Vec::new(),
+    };
+    if by.is_none() && sort.is_empty() {
+        return Ok(None);
+    }
+    let mut keys: Vec<Vec<Bson>> = Vec::with_capacity(docs.len());
+    for d in docs {
+        let mut key = Vec::with_capacity(sort.len() + 1);
+        if let Some(by) = by {
+            key.push(crate::expressions::evaluate(d, by, vars).unwrap_or(Bson::Null));
+        }
+        key.extend(sort_key_values(d, &sort)?);
+        keys.push(key);
+    }
+    let offset = usize::from(by.is_some());
+    let cmp = |a: usize, b: usize| {
+        let (ka, kb) = (&keys[a], &keys[b]);
+        if offset == 1 {
+            let c = order::cmp(&ka[0], &kb[0]);
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        for (i, (_, rev)) in sort.iter().enumerate() {
+            let c = order::cmp(&ka[i + offset], &kb[i + offset]);
+            let c = if *rev { c.reverse() } else { c };
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        Ordering::Equal
+    };
+    Ok(Some(crate::sorter::std_sort_order(docs.len(), &cmp)))
+}
+
 /// The temporary field a computed `partitionBy` is evaluated into
 /// (`$setWindowFields`' own `$addFields`).
 /// `$_internalInhibitOptimization`: a stage that passes each document on,
@@ -914,6 +1031,10 @@ fn stored_stage(
         "$project" => spec.as_document().and_then(docstore::Inclusion::parse),
         _ => None,
     };
+    let exclusion = match (name, &inclusion) {
+        ("$project", None) => spec.as_document().and_then(exclusion_paths),
+        _ => None,
+    };
     let mut out = Vec::with_capacity(docs.len());
     let mut kept = Vec::with_capacity(docs.len());
     let mut reads = Vec::new();
@@ -929,14 +1050,14 @@ fn stored_stage(
             }
             "$unset" => {
                 if let [o] = one.as_slice() {
-                    kept.push(unset_storage(spec, s, o)?);
+                    kept.push(excluded_storage(&unset_paths(spec)?, &d, s, o));
                 }
             }
-            "$project" => {
-                if let ([o], Some(inc)) = (one.as_slice(), &inclusion) {
-                    kept.push(inc.apply(&d, &s, o, vars));
-                }
-            }
+            "$project" => match (one.as_slice(), &inclusion, &exclusion) {
+                ([o], Some(inc), _) => kept.push(inc.apply(&d, &s, o, vars)),
+                ([o], None, Some(paths)) => kept.push(excluded_storage(paths, &d, s, o)),
+                _ => {}
+            },
             "$replaceRoot" | "$replaceWith" => {
                 if let [o] = one.as_slice() {
                     kept.push(replaced_storage(name, spec, &d, s, o));
@@ -1083,12 +1204,74 @@ fn added_storage(
 /// The storage of what `$unset` makes of a document a stage before it
 /// changed: each field it names written as missing
 /// (`MutableDocument::remove`), the BSON beneath still holding it.
-fn unset_storage(spec: &Bson, mut s: docstore::Stored, out: &Document) -> R<docstore::Stored> {
-    for path in unset_paths(spec)? {
-        let top = path.split('.').next().unwrap_or_default();
-        s.set_field(top, field_held(out, top));
+/// The storage of what an exclusion projection (`$unset`, or a `$project`
+/// that only excludes) makes of `input` (`ExclusionNode::applyProjection`,
+/// 8.2): a copy of the input's storage with each excluded top-level field
+/// removed (written empty), and a sub-document a path goes through
+/// projected into a copy of its own storage with the field below removed
+/// (RM-637).
+fn excluded_storage(
+    paths: &[String],
+    input: &Document,
+    mut s: docstore::Stored,
+    out: &Document,
+) -> docstore::Stored {
+    // The fields removed at the top level first (`_projectedFields`), then
+    // each child projection. The first write copies the input's storage,
+    // so a child read of the input after a top-level removal caches its
+    // field in the input's storage and not in the output's.
+    let mut written = false;
+    for path in paths.iter().filter(|p| !p.contains('.')) {
+        s.set_field(path, field_held(out, path));
+        written = true;
     }
-    Ok(s)
+    for path in paths.iter().filter(|p| p.contains('.')) {
+        let top = path.split('.').next().unwrap_or_default();
+        if written {
+            s.cache_unread(input, top);
+        }
+        s.set_path(Some(input), out, path, docstore::REMOVED);
+        written = true;
+    }
+    s
+}
+
+/// The paths an exclusion `$project` removes, flattened from its nested
+/// form (`{e: {y: 0}}` is `e.y`); `None` unless every leaf is a false or a
+/// zero (an inclusion, an expression or an operator is another projection).
+pub(crate) fn exclusion_paths(spec: &Document) -> Option<Vec<String>> {
+    fn walk(prefix: &str, d: &Document, out: &mut Vec<String>) -> bool {
+        for (k, v) in d {
+            if k.starts_with('$') {
+                return false;
+            }
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            let excluded = match v {
+                Bson::Boolean(b) => !*b,
+                Bson::Int32(n) => *n == 0,
+                Bson::Int64(n) => *n == 0,
+                Bson::Double(n) => *n == 0.0,
+                Bson::Document(sub) if !sub.is_empty() => {
+                    if !walk(&path, sub, out) {
+                        return false;
+                    }
+                    continue;
+                }
+                _ => return false,
+            };
+            if !excluded {
+                return false;
+            }
+            out.push(path);
+        }
+        true
+    }
+    let mut out = Vec::new();
+    (walk("", spec, &mut out) && !out.is_empty()).then_some(out)
 }
 
 thread_local! {
@@ -2599,6 +2782,80 @@ fn replace_root_one(doc: &Document, expr: &Bson, vars: &Vars, subject: &str) -> 
     ))
 }
 
+/// What the documents a stage receives are, for the `Input document:` a
+/// `$replaceRoot` error names (RM-809, measured 8.2.11).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The collection's documents, behind only `$match`es: mongod's
+    /// dependency analysis projects them to the paths the stage reads,
+    /// `$x.b` over `{_id: 1, x: {a: 1, b: 1}}` naming `{x: {b: 1}}`.
+    Source,
+    /// A root an earlier `$replaceRoot` / `$replaceWith` built: no
+    /// projection reaches it, so the whole of it is named.
+    Built,
+    /// Anything else: pruned to the top-level fields the stage reads.
+    Other,
+}
+
+fn input_shape_at(before: &[Bson]) -> Shape {
+    if before.iter().all(|st| stage_name_of(st) == "$match") {
+        Shape::Source
+    } else if before
+        .iter()
+        .any(|st| matches!(stage_name_of(st), "$replaceRoot" | "$replaceWith"))
+    {
+        Shape::Built
+    } else {
+        Shape::Other
+    }
+}
+
+/// Run the next pipeline(s) on this thread as the part of a pipeline that
+/// comes behind `before`, for a caller that runs a pipeline a few stages
+/// at a time (the streaming cursor): the [`Shape`] its stages see is the
+/// whole pipeline's, not the slice's.
+pub fn behind_stages(before: &[Bson]) -> impl Drop {
+    BehindStages(BEHIND.with(|b| b.replace(Some(input_shape_at(before)))))
+}
+
+struct BehindStages(Option<Shape>);
+
+impl Drop for BehindStages {
+    fn drop(&mut self) {
+        BEHIND.with(|b| b.set(self.0));
+    }
+}
+
+/// The shape of the stages [`behind_stages`] names, combined with those
+/// before the stage in its own slice.
+fn shape_behind(behind: Option<Shape>, local: Shape) -> Shape {
+    match (behind, local) {
+        (None | Some(Shape::Source), local) => local,
+        (_, Shape::Built) | (Some(Shape::Built), _) => Shape::Built,
+        (Some(Shape::Other), _) => Shape::Other,
+    }
+}
+
+thread_local! {
+    static BEHIND: std::cell::Cell<Option<Shape>> = const { std::cell::Cell::new(None) };
+    static INPUT_SHAPE: std::cell::Cell<Shape> = const { std::cell::Cell::new(Shape::Other) };
+}
+
+/// Sets [`INPUT_SHAPE`] while alive, restoring the previous value on drop.
+struct InputShape(Shape);
+
+impl InputShape {
+    fn set(shape: Shape) -> Self {
+        InputShape(INPUT_SHAPE.with(|w| w.replace(shape)))
+    }
+}
+
+impl Drop for InputShape {
+    fn drop(&mut self) {
+        INPUT_SHAPE.with(|w| w.set(self.0));
+    }
+}
+
 thread_local! {
     /// Whether the pipeline running on this thread is an UPDATE's
     /// (`with_whole_input_documents`).
@@ -2654,7 +2911,8 @@ pub fn with_whole_input_documents<T>(f: impl FnOnce() -> T) -> T {
 /// absent path is omitted rather than rendered null, and a referenced parent
 /// subsumes a referenced child. Mirrors `aggregate._input_document`.
 fn input_document(doc: &Document, expr: &Bson) -> Document {
-    if WHOLE_INPUT.with(std::cell::Cell::get) {
+    let shape = INPUT_SHAPE.with(std::cell::Cell::get);
+    if WHOLE_INPUT.with(std::cell::Cell::get) || shape == Shape::Built {
         // The metadata this server keeps as hidden fields is not part of
         // the document mongod names.
         return doc
@@ -2677,6 +2935,10 @@ fn input_document(doc: &Document, expr: &Bson) -> Document {
                 .any(|other| *other != **p && p.starts_with(&format!("{other}.")))
         })
         .collect();
+    if shape == Shape::Source {
+        let roots: Vec<&str> = roots.iter().map(|p| p.as_str()).collect();
+        return project_paths(doc, &roots);
+    }
     let mut out = Document::new();
     for (key, value) in doc {
         if roots
@@ -2687,6 +2949,56 @@ fn input_document(doc: &Document, expr: &Bson) -> Document {
         }
     }
     out
+}
+
+/// `doc` narrowed to `paths` (none an ancestor of another), in the
+/// document's field order, as mongod's dependency projection builds it: a
+/// path through an array narrows each element that is a document, and an
+/// absent path is left out.
+fn project_paths(doc: &Document, paths: &[&str]) -> Document {
+    let mut out = Document::new();
+    for (key, value) in doc {
+        if key.starts_with("__secantus_meta_") {
+            continue;
+        }
+        let rests: Vec<&str> = paths
+            .iter()
+            .filter_map(|p| {
+                if *p == key {
+                    Some("")
+                } else {
+                    p.strip_prefix(key.as_str())?.strip_prefix('.')
+                }
+            })
+            .collect();
+        if rests.is_empty() {
+            continue;
+        }
+        if rests.contains(&"") {
+            out.insert(key.clone(), value.clone());
+            continue;
+        }
+        if let Some(v) = project_value(value, &rests) {
+            out.insert(key.clone(), v);
+        }
+    }
+    out
+}
+
+fn project_value(value: &Bson, rests: &[&str]) -> Option<Bson> {
+    match value {
+        Bson::Document(d) => Some(Bson::Document(project_paths(d, rests))),
+        Bson::Array(items) => Some(Bson::Array(
+            items
+                .iter()
+                .filter_map(|it| match it {
+                    Bson::Document(_) | Bson::Array(_) => project_value(it, rests),
+                    _ => None,
+                })
+                .collect(),
+        )),
+        _ => None,
+    }
 }
 
 /// Collect the field paths an expression reads. `None` means it reads the WHOLE
@@ -2864,8 +3176,8 @@ mod tests {
     /// A `$setWindowFields` takes its documents in the order of the
     /// `$sort` mongod runs it behind, whose `std::sort` reorders ties, not
     /// in the order they came: what `$sort` on the same key gives (RM-527).
-    /// Behind an `$unwind` that sort is mongod's before it, so the documents
-    /// here keep their order (RM-640).
+    /// Behind an `$unwind` mongod runs that sort before it, so each
+    /// document's unwound copies stay together in that order (RM-640).
     #[test]
     fn a_window_takes_ties_in_its_sorts_order() {
         let docs: Vec<Document> = (0..40).map(|i| doc! {"_id": i, "k": i % 3}).collect();
@@ -2901,12 +3213,9 @@ mod tests {
                 }}),
             ],
         ));
-        let mut expected: Vec<i32> = Vec::new();
-        for k in 0..3 {
-            for i in (0..40).filter(|i| i % 3 == k) {
-                expected.extend([i, i]);
-            }
-        }
+        // mongod sorts the documents the `$unwind` takes, each then
+        // unwound in place.
+        let expected: Vec<i32> = sorted.iter().flat_map(|&i| [i, i]).collect();
         assert_eq!(unwound, expected);
     }
 
@@ -3413,5 +3722,24 @@ mod project_id_only_tests {
         assert_eq!(project(bson!({"_id": true})), doc! {"_id": 1});
         assert_eq!(project(bson!({"_id": 1, "v": 0})), doc! {"_id": 1, "w": 2});
         assert_eq!(project(bson!({"_id": 0, "w": 1})), doc! {"w": 2});
+    }
+}
+
+#[cfg(test)]
+mod exclusion_paths_tests {
+    use super::exclusion_paths;
+    use bson::doc;
+
+    #[test]
+    fn an_exclusion_is_flattened_and_anything_else_is_not_one() {
+        assert_eq!(
+            exclusion_paths(&doc! {"b": 0, "e": {"z": {"k": false}}, "x.y": 0.0}),
+            Some(vec!["b".into(), "e.z.k".into(), "x.y".into()])
+        );
+        assert_eq!(exclusion_paths(&doc! {"_id": 0}), Some(vec!["_id".into()]));
+        assert_eq!(exclusion_paths(&doc! {"_id": 0, "a": 1}), None);
+        assert_eq!(exclusion_paths(&doc! {"a": {"$slice": 1}}), None);
+        assert_eq!(exclusion_paths(&doc! {"a": "$b"}), None);
+        assert_eq!(exclusion_paths(&doc! {}), None);
     }
 }

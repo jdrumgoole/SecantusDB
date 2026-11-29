@@ -16,9 +16,11 @@ use super::Verbosity;
 /// a collection listing its sub-pipeline explained.
 pub(super) fn explain_unions(
     mut reply: Document,
+    inner: &Document,
     verbosity: Verbosity,
     ctx: &mut CommandContext,
 ) -> Document {
+    let mut fusions = fusion_inputs(inner).into_iter();
     let Ok(stages) = reply.get_array_mut("stages") else {
         return reply;
     };
@@ -37,20 +39,119 @@ pub(super) fn explain_unions(
             },
             _ => continue,
         };
-        // The hidden stages a `$rankFusion` / `$scoreFusion` input runs in
-        // are listed as mongod desugars them (RM-200); they are not a
-        // pipeline the parser takes.
-        if super::hybrid::has_hybrid(&Bson::Array(pipeline.clone())) {
-            continue;
-        }
-        let Some(sub) = explained(&coll, &pipeline, verbosity, ctx) else {
-            continue;
+        // The `$unionWith` a `$rankFusion` / `$scoreFusion` input pipeline
+        // runs in (RM-696): mongod explains the input pipeline the user
+        // wrote under its `$cursor`, then the stages it desugars the
+        // fusion into, listed (RM-200), which are not a pipeline the
+        // parser takes.
+        let fusion = fusions.next().flatten();
+        let sub = match fusion {
+            Some((prefix, listed_len, runnable)) => {
+                let Some(mut sub) = explained(&coll, &prefix, verbosity, ctx) else {
+                    continue;
+                };
+                let mut rest: Vec<Bson> = pipeline.iter().skip(listed_len).cloned().collect();
+                if verbosity != Verbosity::QueryPlanner {
+                    count_fusion_stages(&coll, &runnable, prefix.len(), &mut rest, ctx);
+                }
+                sub.extend(rest);
+                sub
+            }
+            None => {
+                if super::hybrid::has_hybrid(&Bson::Array(pipeline.clone())) {
+                    continue;
+                }
+                match explained(&coll, &pipeline, verbosity, ctx) {
+                    Some(sub) => sub,
+                    None => continue,
+                }
+            }
         };
         let mut out = doc! { "coll": coll };
         out.insert("pipeline", sub);
         listed.insert("$unionWith", out);
     }
     reply
+}
+
+/// For each top-level `$unionWith` over a collection, in order: when it is
+/// one a fusion input pipeline runs in, the stages of that pipeline the
+/// user wrote (those before the first the fusion added) and how many
+/// stages they list as.
+/// A fusion input's user-written stages, how many stages they list as,
+/// and the whole pipeline its `$unionWith` runs.
+type FusionInput = (Vec<Bson>, usize, Vec<Document>);
+
+fn fusion_inputs(inner: &Document) -> Vec<Option<FusionInput>> {
+    let (Ok(coll), Ok(pipeline)) = (inner.get_str("aggregate"), inner.get_array("pipeline")) else {
+        return Vec::new();
+    };
+    if !crate::hybrid::mentions_hybrid(pipeline) {
+        return Vec::new();
+    }
+    let Ok(prepared) = crate::hybrid::prepare_for_explain(pipeline.clone(), Some(coll)) else {
+        return Vec::new();
+    };
+    prepared
+        .iter()
+        .filter_map(Bson::as_document)
+        .filter_map(|d| d.get_document("$unionWith").ok())
+        .filter(|spec| spec.contains_key("coll"))
+        .map(|spec| {
+            let sub = spec.get_array("pipeline").ok()?;
+            if !super::hybrid::has_hybrid(&Bson::Array(sub.clone())) {
+                return None;
+            }
+            let prefix: Vec<Bson> = sub
+                .iter()
+                .take_while(|s| s.as_document().is_some_and(super::hybrid::is_user_stage))
+                .cloned()
+                .collect();
+            let listed = prefix
+                .iter()
+                .filter_map(Bson::as_document)
+                .map(|d| super::shape::listed_stage(d, "").len())
+                .sum();
+            let runnable = sub.iter().filter_map(Bson::as_document).cloned().collect();
+            Some((prefix, listed, runnable))
+        })
+        .collect()
+}
+
+/// Stamps the listed stages a fusion input's `$unionWith` runs after its
+/// `$cursor` (`listed`, from `runnable[skip..]`) with what each returned
+/// and, for a blocking one, its memory and spill counters, as mongod
+/// 8.2.11 counts the stages of any pipeline it explains (RM-830).
+fn count_fusion_stages(
+    coll: &str,
+    runnable: &[Document],
+    skip: usize,
+    listed: &mut [Bson],
+    ctx: &mut CommandContext,
+) {
+    let target = Bson::String(coll.to_owned());
+    let options = Document::new();
+    let mut before = secantus_core::memlimit::SpillReport::default();
+    if skip > 0 {
+        let through = super::run_through(runnable, skip - 1);
+        before = super::count_and_spills(ctx, &target, &through, &options).1;
+    }
+    let mut at = 0;
+    for i in skip..runnable.len() {
+        let through = super::run_through(runnable, i);
+        let (n, report) = super::count_and_spills(ctx, &target, &through, &options);
+        let spilled = report.less(&before);
+        before = report;
+        for _ in 0..super::shape::listed_stage(&runnable[i], "").len() {
+            let Some(stage) = listed.get_mut(at).and_then(Bson::as_document_mut) else {
+                return;
+            };
+            super::spill_fields(stage, &spilled);
+            stage.insert("nReturned", Bson::Int64(n));
+            stage.insert("executionTimeMillisEstimate", Bson::Int64(0));
+            at += 1;
+        }
+    }
 }
 
 /// The stages mongod lists for `pipeline` over `coll`: its explain's

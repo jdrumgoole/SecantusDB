@@ -59,6 +59,9 @@ pub(crate) struct Layout {
     pub merge_sort_stats: u64,
     /// `OrStats` (measured 8.2.11: an `OR` winner adds 32 bytes).
     pub or_stats: u64,
+    /// `PlanCacheIndexTree::OrPushdown`: an `IndexEntry::Identifier` (two
+    /// strings), `position`, `canCombineBounds` and the `route` deque.
+    pub or_pushdown: u64,
     /// `std::string::capacity()` of a string of this length, built by copy.
     pub string_capacity: fn(usize) -> u64,
 }
@@ -84,6 +87,7 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     and_sorted_stats: 32,
     merge_sort_stats: 40,
     or_stats: 32,
+    or_pushdown: 112,
     string_capacity: libcxx_string_capacity,
 };
 
@@ -140,6 +144,18 @@ pub(crate) enum ClauseTag {
     /// An `$or` whose every branch is one predicate that sets the bounds
     /// of the index given for it, in the order of the branches.
     Or(Vec<IndexCopy>),
+    /// A predicate mongod pushes into branches of the clause that is the
+    /// `$or` (an `OrPushdownTag`): the index each destination branch reads.
+    Pushdown(Vec<IndexCopy>),
+}
+
+/// One `PlanCacheIndexTree::OrPushdown`: the index of the destination and
+/// the length of its `route`, the child positions from the node the
+/// predicate came from down to the branch.
+#[derive(Clone, Debug)]
+pub(crate) struct OrPushdown {
+    pub index: IndexCopy,
+    pub route: usize,
 }
 
 /// A node of the `PlanCacheIndexTree`: the match expression's node, and the
@@ -148,6 +164,7 @@ pub(crate) enum ClauseTag {
 pub(crate) struct TreeNode {
     pub entry: Option<IndexCopy>,
     pub children: Vec<TreeNode>,
+    pub or_pushdowns: Vec<OrPushdown>,
 }
 
 /// The capacity `push_back` leaves a vector of `n` elements with: doubled
@@ -190,6 +207,13 @@ fn index_tree(l: &Layout, node: &TreeNode) -> Option<u64> {
     }
     if let Some(e) = &node.entry {
         size += index_entry(l, e)?;
+    }
+    // `orPushdowns` counts each element, not the vector's capacity.
+    for p in &node.or_pushdowns {
+        size += p.route as u64 * 8
+            + (l.string_capacity)(p.index.name.len())
+            + (l.string_capacity)(0)
+            + l.or_pushdown;
     }
     Some(size + l.index_tree)
 }
@@ -280,8 +304,7 @@ pub(crate) fn estimate(
 /// `canonical` (its `parsedQuery`) when its plan assigned the clauses
 /// `tagged` to `index` (`QueryPlanner::cacheDataFromTaggedTree`, after
 /// `tagForSort`). `None` for an expression whose tree this does not build:
-/// an `$or` or `$nor` that is not tagged as [`ClauseTag::Or`] (an `OR` may
-/// take an `OrPushdownTag` of its own), an `$elemMatch` with a tag, a
+/// an `$or` that is not tagged as [`ClauseTag::Or`], a `$nor` other than a
 /// `$not` of several predicates, `$jsonSchema`.
 pub(crate) fn tagged_tree(
     canonical: &Document,
@@ -294,6 +317,17 @@ pub(crate) fn tagged_tree(
             ClauseTag::None => clause_node(clause, None)?,
             ClauseTag::One(ix) => clause_node(clause, Some(ix))?,
             ClauseTag::Or(branches) => or_node(clause, branches)?,
+            ClauseTag::Pushdown(dests) => {
+                let mut node = clause_node(clause, None)?;
+                node.or_pushdowns = dests
+                    .iter()
+                    .map(|ix| OrPushdown {
+                        index: ix.clone(),
+                        route: ROUTE,
+                    })
+                    .collect();
+                node
+            }
         });
     }
     let rooted_and = canonical.len() == 1 && canonical.contains_key("$and");
@@ -304,6 +338,7 @@ pub(crate) fn tagged_tree(
     Some(sort_tagged(TreeNode {
         entry: None,
         children,
+        ..Default::default()
     }))
 }
 
@@ -318,11 +353,40 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
     let leaf = || TreeNode {
         entry: tag.cloned(),
         children: vec![],
+        ..Default::default()
     };
     if path.starts_with('$') {
         return match path.as_str() {
             "$expr" | "$where" | "$alwaysTrue" | "$alwaysFalse" | "$text" | "$sampleRate" => {
                 Some(leaf())
+            }
+            // A `$not` over several predicates, canonically `{$nor: [{$and:
+            // [...]}]}`: a `NOR` over an `AND` of one node a predicate, none
+            // tagged, as an index cannot answer a negated conjunction
+            // (measured 8.2.11: 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b:
+            // {$not: {$gt: 1, $lt: 90}}}` over `a_1` and `c_1` on macOS arm64).
+            "$nor" if tag.is_none() => {
+                let [Bson::Document(only)] = value.as_array()?.as_slice() else {
+                    return None;
+                };
+                let preds = match only.get_array("$and") {
+                    Ok(list) if only.len() == 1 && list.len() >= 2 => list,
+                    _ => return None,
+                };
+                let children = preds
+                    .iter()
+                    .map(|p| clause_node(p.as_document()?, None))
+                    .collect::<Option<Vec<_>>>()?;
+                let and = TreeNode {
+                    entry: None,
+                    children,
+                    ..Default::default()
+                };
+                Some(TreeNode {
+                    entry: None,
+                    children: vec![and],
+                    ..Default::default()
+                })
             }
             _ => None,
         };
@@ -332,24 +396,34 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
     };
     let ops: Vec<&str> = pred.keys().map(String::as_str).collect();
     match ops.as_slice() {
-        // An `ELEM_MATCH_VALUE` holds one node per operator; nothing below
-        // it carries a tag unless the plan's index read it. The object form
-        // and a `$not` inside are left out: no measured figure.
-        ["$elemMatch"] if tag.is_none() => {
+        // An `ELEM_MATCH_VALUE` holds one node per operator; a `$not`
+        // inside is a `NOT` over its predicate. Nothing below it carries a
+        // tag: when the plan's index read it, mongod tags the
+        // `ELEM_MATCH_VALUE` itself (`Indexability::arrayUsesIndexOnOwnField`;
+        // measured 8.2.11: two copies of the index entry for `{a: {$lt: 5},
+        // b: {$elemMatch: {$not: {$gt: 3}}}}` read from `b_1`, by the
+        // name's length). The object form is an `ELEM_MATCH_OBJECT`
+        // ([`elem_match_object`]).
+        ["$elemMatch"] => {
             let inner = pred.get_document("$elemMatch").ok()?;
+            let object = inner.keys().next().is_some_and(|k| !k.starts_with('$'))
+                || (inner.len() == 1 && inner.contains_key("$and"));
+            if object {
+                return elem_match_object(path, inner, tag);
+            }
             let mut children = Vec::with_capacity(inner.len());
             for (op, v) in inner {
-                if !op.starts_with('$') || op == "$not" {
+                if !op.starts_with('$') {
                     return None;
                 }
                 children.push(clause_node(&bson::doc! { path: { op: v.clone() } }, None)?);
             }
             Some(TreeNode {
-                entry: None,
+                entry: tag.cloned(),
                 children,
+                ..Default::default()
             })
         }
-        ["$elemMatch"] => None,
         ["$not"] => {
             let one = match pred.get("$not")? {
                 Bson::Document(d) => d.len() == 1 && !d.contains_key("$elemMatch"),
@@ -362,11 +436,68 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
             Some(sort_tagged(TreeNode {
                 entry: None,
                 children: vec![leaf()],
+                ..Default::default()
             }))
         }
         [_] | ["$regex", "$options"] => Some(leaf()),
         _ => None,
     }
+}
+
+/// An `ELEM_MATCH_OBJECT` over `{path: {$elemMatch: inner}}`: one child,
+/// the inner predicate on its own relative path, which carries the tag
+/// when the plan read it from the index on `path.<field>`; `tagForSort`
+/// then tags the `ELEM_MATCH_OBJECT` with it too (measured 8.2.11: 3230
+/// for `{a: {$lt: 5}, d: {$elemMatch: {e: 3}}}` over `a_1`, `b_1` and
+/// `d.e_1` on macOS arm64). An inner conjunction of several predicates
+/// (canonically `{$and: [...]}`) is an `AND` over one node a predicate
+/// (measured 8.2.11: 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt:
+/// 2}, f: null}}}` read from `a_1`). Read from the index, the predicate on
+/// the index's leading field carries the tag, and `tagForSort` tags the
+/// `AND` and the `ELEM_MATCH_OBJECT` above it (measured 8.2.11: 4331 for
+/// `{a: {$lt: 50}, d: {$elemMatch: {e: {$lt: 1}, f: null}}}` read from
+/// `d.e_1`).
+fn elem_match_object(path: &str, inner: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
+    let preds = match inner.get_array("$and") {
+        Ok(list) if inner.len() == 1 => list
+            .iter()
+            .map(|b| b.as_document().cloned())
+            .collect::<Option<Vec<_>>>()?,
+        _ => inner
+            .iter()
+            .map(|(k, v)| bson::doc! { k: v.clone() })
+            .collect(),
+    };
+    let child = match preds.as_slice() {
+        [] => return None,
+        [one] => clause_node(one, tag)?,
+        _ => {
+            let leading = tag.and_then(|ix| ix.key.keys().next());
+            let mut nodes = Vec::with_capacity(preds.len());
+            let mut tagged = false;
+            for p in &preds {
+                let on_leading = !tagged
+                    && p.keys()
+                        .next()
+                        .is_some_and(|f| leading == Some(&format!("{path}.{f}")));
+                tagged |= on_leading;
+                nodes.push(clause_node(p, if on_leading { tag } else { None })?);
+            }
+            if tag.is_some() && !tagged {
+                return None;
+            }
+            sort_tagged(TreeNode {
+                entry: None,
+                children: nodes,
+                ..Default::default()
+            })
+        }
+    };
+    Some(sort_tagged(TreeNode {
+        entry: None,
+        children: vec![child],
+        ..Default::default()
+    }))
 }
 
 /// An `$or` whose branches are single predicates, each tagged with the
@@ -378,17 +509,40 @@ fn or_node(clause: &Document, branches: &[IndexCopy]) -> Option<TreeNode> {
     }
     let mut children = Vec::with_capacity(list.len());
     for (b, ix) in list.iter().zip(branches) {
-        let b = b.as_document()?;
-        if b.len() != 1 || b.keys().any(|k| k.starts_with('$')) {
-            return None;
+        // A branch of several predicates is an `AND` over them, the one on
+        // the index's leading field tagged; `tagForSort` tags the `AND`.
+        let preds = super::plan::clauses(b.as_document()?);
+        let lead = ix.key.keys().next()?;
+        let mut nodes = Vec::with_capacity(preds.len());
+        for p in &preds {
+            if p.len() != 1 || p.keys().any(|k| k.starts_with('$')) {
+                return None;
+            }
+            let tag = p.contains_key(lead).then_some(ix);
+            nodes.push(clause_node(p, tag)?);
         }
-        children.push(clause_node(b, Some(ix))?);
+        if nodes.len() == 1 {
+            children.extend(nodes);
+        } else {
+            children.push(sort_tagged(TreeNode {
+                entry: None,
+                children: nodes,
+                ..Default::default()
+            }));
+        }
     }
     Some(sort_tagged(TreeNode {
         entry: None,
         children,
+        ..Default::default()
     }))
 }
+
+/// The `route` of a pushed-down predicate's destination: one step, to the
+/// branch of the `OR` beside it (measured 8.2.11: 9729 for `{$or: [{a: 3},
+/// {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1` on
+/// macOS arm64, `c` pushed into both branches).
+const ROUTE: usize = 1;
 
 /// `tagForSort` for one internal node whose children are tagged already:
 /// it takes the tag of its lowest-numbered index.
@@ -499,6 +653,21 @@ mod tests {
     }
 
     #[test]
+    fn a_not_of_several_predicates_is_a_nor_over_an_and() {
+        // `{a: {$not: {$gt: 1, $lt: 5}}}` in canonical form.
+        let clause = doc! { "$nor": [{ "$and": [{ "a": { "$lt": 5 } }, { "a": { "$gt": 1 } }] }] };
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &[]).unwrap();
+        assert!(tree.entry.is_none());
+        assert_eq!(tree.children.len(), 1);
+        let and = &tree.children[0];
+        assert_eq!(and.children.len(), 2);
+        assert!(and
+            .children
+            .iter()
+            .all(|c| c.entry.is_none() && c.children.is_empty()));
+    }
+
+    #[test]
     fn trees_it_does_not_build() {
         for clause in [
             doc! { "$or": [{ "a": 1 }, { "b": 2 }] },
@@ -507,10 +676,63 @@ mod tests {
         ] {
             assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &[]).is_none());
         }
-        // An `$elemMatch` the plan's index read is not built.
-        let clause = doc! { "a": { "$elemMatch": { "b": 1 } } };
+    }
+
+    #[test]
+    fn an_object_elem_match_of_two_predicates_tags_the_indexed_one() {
+        // `{d: {$elemMatch: {e: {$lt: 1}, f: null}}}` read from `d.e_1`:
+        // `e` carries the tag, and the `AND` and `ELEM_MATCH_OBJECT` too.
+        let clause = doc! { "d": { "$elemMatch": { "$and": [
+            { "e": { "$lt": 1 } }, { "f": null },
+        ] } } };
+        let ix = IndexCopy {
+            key: doc! { "d.e": 1 },
+            ..a_1("d.e_1")
+        };
+        let tags = [ClauseTag::One(ix)];
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &tags).unwrap();
+        assert_eq!(tree.entry.as_ref().unwrap().name, "d.e_1");
+        let and = &tree.children[0];
+        assert_eq!(and.entry.as_ref().unwrap().name, "d.e_1");
+        assert_eq!(and.children[0].entry.as_ref().unwrap().name, "d.e_1");
+        assert!(and.children[1].entry.is_none());
+    }
+
+    #[test]
+    fn an_untagged_object_elem_match_of_two_predicates_is_an_and() {
+        // `{d: {$elemMatch: {e: {$lt: 2}, f: null}}}`, canonically an
+        // `$and` inside: `ELEM_MATCH_OBJECT` -> `AND` -> two predicates.
+        let clause = doc! { "d": { "$elemMatch": { "$and": [
+            { "e": { "$lt": 2 } }, { "f": null },
+        ] } } };
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &[]).unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].children.len(), 2);
+    }
+
+    #[test]
+    fn an_object_elem_match_tags_its_predicate_and_itself() {
+        // `{d: {$elemMatch: {e: 3}}}` read from `d.e_1`: the
+        // `ELEM_MATCH_OBJECT` and its one predicate both carry the tag.
+        let clause = doc! { "d": { "$elemMatch": { "e": 3 } } };
+        let tags = [ClauseTag::One(a_1("d.e_1"))];
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &tags).unwrap();
+        assert_eq!(tree.entry.as_ref().unwrap().name, "d.e_1");
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].entry.as_ref().unwrap().name, "d.e_1");
+    }
+
+    #[test]
+    fn a_tagged_elem_match_holds_the_tag_itself() {
+        // `{a: {$elemMatch: {$not: {$gt: 3}}}}` read from the index: the
+        // `ELEM_MATCH_VALUE` carries the tag, the `NOT` and `$gt` none.
+        let clause = doc! { "a": { "$elemMatch": { "$not": { "$gt": 3 } } } };
         let tags = [ClauseTag::One(a_1("a_1"))];
-        assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &tags).is_none());
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &tags).unwrap();
+        assert_eq!(tree.entry.as_ref().unwrap().name, "a_1");
+        let not = &tree.children[0];
+        assert!(not.entry.is_none());
+        assert!(not.children[0].entry.is_none());
     }
 
     #[test]
@@ -535,6 +757,61 @@ mod tests {
         // `tagForSort`: the lowest-numbered index below, at every level.
         assert_eq!(tree.entry.unwrap().name, "a_1");
         assert_eq!(tree.children[0].entry.as_ref().unwrap().name, "a_1");
+    }
+
+    #[test]
+    fn an_or_branch_of_several_predicates_is_a_tagged_and() {
+        // `{$or: [{a: 3, c: 2}, {b: 5}], c: {$lt: 3}}`, the first branch
+        // read from `a_1`: its `AND` holds `a` tagged and `c` untagged.
+        let mut b_1 = a_1("b_1");
+        b_1.key = doc! { "b": 1 };
+        b_1.number = 2;
+        let clauses = [
+            doc! { "$or": [{ "$and": [{ "a": 3 }, { "c": 2 }] }, { "b": 5 }] },
+            doc! { "c": { "$lt": 3 } },
+        ];
+        let canonical = doc! { "$and": clauses.to_vec() };
+        let tags = [ClauseTag::Or(vec![a_1("a_1"), b_1]), ClauseTag::None];
+        let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
+        let and = &tree.children[0].children[0];
+        assert_eq!(and.entry.as_ref().unwrap().name, "a_1");
+        assert_eq!(and.children[0].entry.as_ref().unwrap().name, "a_1");
+        assert!(and.children[1].entry.is_none());
+    }
+
+    #[test]
+    fn a_pushed_down_predicate_holds_its_destinations() {
+        // `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` read from `a_1_c_1` and
+        // `b_1_c_1`: `c` carries no index of its own, and one `OrPushdown`
+        // per branch, each the size of its identifier and its route.
+        let mut a_c = a_1("a_1_c_1");
+        a_c.key = doc! { "a": 1, "c": 1 };
+        let mut b_c = a_1("b_1_c_1");
+        b_c.key = doc! { "b": 1, "c": 1 };
+        b_c.number = 2;
+        let clauses = [
+            doc! { "$or": [{ "a": 3 }, { "b": 5 }] },
+            doc! { "c": { "$lt": 3 } },
+        ];
+        let canonical = doc! { "$and": clauses.to_vec() };
+        let tags = [
+            ClauseTag::Or(vec![a_c.clone(), b_c.clone()]),
+            ClauseTag::Pushdown(vec![a_c, b_c]),
+        ];
+        let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
+        let c = &tree.children[1];
+        assert!(c.entry.is_none());
+        assert_eq!(c.or_pushdowns.len(), 2);
+        let plain = TreeNode::default();
+        let with = TreeNode {
+            or_pushdowns: c.or_pushdowns[..1].to_vec(),
+            ..Default::default()
+        };
+        // 8 of route, two string capacities of 22, the 112-byte object.
+        assert_eq!(
+            index_tree(&LIBCXX_ARM64, &with).unwrap() - index_tree(&LIBCXX_ARM64, &plain).unwrap(),
+            8 + 22 + 22 + 112
+        );
     }
 
     #[test]

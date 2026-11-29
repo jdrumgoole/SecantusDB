@@ -40,7 +40,7 @@ DROPPED_OR_KEPT = {
 }
 
 
-@pytest.mark.backlog("RM-662")
+@pytest.mark.backlog_fixed("RM-662")
 def test_a_match_after_a_group_as_the_optimizer_leaves_it(
     rust_mongo: Any,
     mongod: Any,
@@ -48,7 +48,7 @@ def test_a_match_after_a_group_as_the_optimizer_leaves_it(
     """mongod 8.2.11 drops a `$match` of nothing behind a `$group` -- `{}`,
     or `{$sampleRate: 1}`, which it parses into nothing -- and the query
     then takes the whole pipeline; it leaves `{$alwaysTrue: 1}` behind the
-    `$group`. This server lists the empty `$match`, and moves the
+    `$group`. This server listed the empty `$match`, and moved the
     `$alwaysTrue` into the query."""
 
     def stage_names(client: Any) -> dict:
@@ -64,14 +64,14 @@ def test_a_match_after_a_group_as_the_optimizer_leaves_it(
 # ------------------------------------------------ a $$ROOT.x new root --
 
 
-@pytest.mark.backlog("RM-662")
+@pytest.mark.backlog_fixed("RM-662")
 def test_a_match_moves_ahead_of_a_root_variable_new_root(
     rust_mongo: Any,
     mongod: Any,
 ) -> None:
     """mongod 8.2.11 moves a `$match` behind `{$replaceRoot: {newRoot:
     "$$ROOT.x"}}` into the query, renamed onto `x`, as it does behind
-    `"$x"` (RM-536). This server leaves it behind the `$replaceRoot`."""
+    `"$x"` (RM-536). This server left it behind the `$replaceRoot`."""
     pipeline = [{"$replaceRoot": {"newRoot": "$$ROOT.x"}}, {"$match": {"a": 1}}]
     assert _listing(rust_mongo, pipeline) == _listing(mongod, pipeline)
 
@@ -79,12 +79,12 @@ def test_a_match_moves_ahead_of_a_root_variable_new_root(
 # ------------------------------------------- an invalid $sampleRate --
 
 
-@pytest.mark.backlog("RM-663")
+@pytest.mark.backlog_fixed("RM-663")
 def test_explain_refuses_a_sample_rate_the_run_refuses(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 refuses to explain `{$sampleRate: 2}` (BadValue,
     "numeric argument to $sampleRate must be in [0, 1]") and `{$sampleRate:
     "x"}` (BadValue, "argument to $sampleRate must be a numeric type"), as
-    it refuses to run them. This server runs neither, but explains both."""
+    it refuses to run them. This server ran neither, but explained both."""
 
     def answers(client: Any) -> list:
         return [
@@ -98,12 +98,13 @@ def test_explain_refuses_a_sample_rate_the_run_refuses(rust_mongo: Any, mongod: 
 # ------------------------------------------- what a top-k sort sizes --
 
 
-@pytest.mark.backlog("RM-689")
+@pytest.mark.backlog_fixed("RM-689")
 def test_a_top_k_sort_reports_the_documents_it_keeps(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's `$sort` that took a `$limit` reports the size of the
     documents it keeps -- 490 for two of three `$documents` documents, 0
-    for a `limit` of 1, in a `$facet` too. This server reports the size of
-    all three it sorted (735)."""
+    for a `limit` of 1, in a `$facet` too. This server reported the size of
+    all three it sorted (735) until its per-stage runs took the `$limit` a
+    `$sort` folds in after `$documents` and in a `$facet` as well."""
     docs = {"$documents": [{"a": 1}, {"a": 2}, {"a": 3}]}
     pipelines = {
         "limit_2": [docs, {"$sort": {"a": -1}}, {"$limit": 2}],

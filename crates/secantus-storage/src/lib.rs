@@ -219,6 +219,13 @@ pub struct StorageOptions {
     /// [`default_oplog_size`]). An existing store keeps the size its catalog
     /// entry holds, which `replSetResizeOplog` changes.
     pub oplog_size_bytes: Option<i64>,
+    /// Whether the server runs as a replica-set member (`Some(true)`) or as
+    /// a standalone (`Some(false)`), as mongod's `--replSet` decides at
+    /// startup. With it set (and `data_nonlogged` not), the data tables are
+    /// made to match as the store opens, as mongod's `setTableLogging`
+    /// does: unlogged for a member, logged for a standalone (RM-808). `None`
+    /// keeps the mode the store was made in.
+    pub replica_set: Option<bool>,
 }
 
 /// What opening the store did and how long it took, for the startup lines
@@ -934,6 +941,7 @@ fn place_new_collection(
     coll: &str,
     data_nonlogged: bool,
     clustered: bool,
+    index_defaults: &str,
 ) -> Result<mdb_catalog::Placement> {
     let mut placement = mdb_catalog::Placement {
         ident: mdb_catalog::new_collection_ident(),
@@ -954,10 +962,18 @@ fn place_new_collection(
     // no `_id` index, and a clustered collection's `_id` is its RecordId.
     if coll != PROFILE_COLLECTION && !clustered {
         let ident = mdb_catalog::new_index_ident();
-        session.create(
+        create_user_configured_table(
+            session,
             &mdb_catalog::table_uri(&ident),
-            &data_table_cfg(mdb_catalog::INDEX_TABLE_CFG, data_nonlogged),
+            &data_table_cfg(
+                &mdb_catalog::index_table_cfg(false, index_defaults, None, !data_nonlogged),
+                data_nonlogged,
+            ),
+            (!index_defaults.is_empty()).then_some(data_nonlogged),
+            "",
         )?;
+        // A failure leaves the collection's own table made and unlisted,
+        // which the next open drops (`reconcile_idents`), as a rollback's.
         placement.indexes.insert(ID_INDEX_NAME.to_string(), ident);
     }
     Ok(placement)
@@ -1042,19 +1058,157 @@ fn seek_ge(cur: &Cursor, seed: &[u8]) -> Result<bool> {
 /// transaction that commits the index), so a build that dies leaves a table
 /// no placement names, which the next open drops (`reconcile_idents`). A
 /// table is not part of any transaction.
-fn make_index_table(store: &Storage, session: &Session, unique: bool) -> Result<String> {
+fn make_index_table(
+    store: &Storage,
+    session: &Session,
+    db: &str,
+    coll: &str,
+    unique: bool,
+    spec: &Document,
+) -> Result<String> {
     let ident = mdb_catalog::new_index_ident();
-    let cfg = if unique {
-        mdb_catalog::UNIQUE_INDEX_TABLE_CFG
-    } else {
-        mdb_catalog::INDEX_TABLE_CFG
+    // The collection's `indexOptionDefaults`, then the index's own
+    // `storageEngine`, each a WiredTiger `configString` that overrides the
+    // defaults (measured 8.2.11, 2026-11-25; RM-796).
+    let defaults = match coll_options(session, db, coll)? {
+        Some(o) => o
+            .get_document("indexOptionDefaults")
+            .map(|d| mdb_catalog::wired_tiger_config_string(d.get("storageEngine")))
+            .unwrap_or_default(),
+        None => String::new(),
     };
-    session.create(
+    let own = mdb_catalog::wired_tiger_config_string(spec.get("storageEngine"));
+    let cfg = mdb_catalog::index_table_cfg(unique, &defaults, Some(&own), !store.data_nonlogged);
+    create_user_configured_table(
+        session,
         &mdb_catalog::table_uri(&ident),
-        &data_table_cfg(cfg, store.data_nonlogged),
+        &data_table_cfg(&cfg, store.data_nonlogged),
+        (!defaults.is_empty() || !own.is_empty()).then_some(store.data_nonlogged),
+        TABLE_CREATE_FAILED,
     )?;
     Ok(ident)
 }
+
+/// `session.create(uri, cfg)` of a table whose configuration holds a user's
+/// `configString` (`user_nonlogged` is `Some`, the store's logging mode, when
+/// it does). A failure of that is mongod's: `BadValue` for `EINVAL` and
+/// `UnknownError` for any other code, quoting WiredTiger's code, its text
+/// and its detail (measured 8.2.11, 2026-11-25), under `prefix`.
+fn create_user_configured_table(
+    session: &Session,
+    uri: &str,
+    cfg: &str,
+    user_nonlogged: Option<bool>,
+    prefix: &str,
+) -> Result<()> {
+    // A table type this server's WiredTiger could make and mongod's cannot
+    // (`type = lsm` with spaces round the `=` gets past mongod's own refusal
+    // of the string `type=lsm` and fails in its engine): `ENOTSUP`.
+    if user_nonlogged.is_some() && configured_table_type(cfg).is_some_and(|t| t != "file") {
+        return Err(StorageError::QueryError {
+            code: 8,
+            errmsg: format!("{prefix}{ENOTSUP}: {} - ", os_error_text(ENOTSUP)),
+            exec: false,
+        });
+    }
+    let Err((e, detail)) = session.create_with_detail(uri, cfg) else {
+        return Ok(());
+    };
+    let Some(nonlogged) = user_nonlogged.filter(|_| e.code > 0) else {
+        return Err(e.into());
+    };
+    let detail = wt_parse_error_detail(&detail, nonlogged);
+    Err(StorageError::QueryError {
+        code: if e.code == 22 { 2 } else { 8 },
+        errmsg: format!("{prefix}{}: {} - {detail}", e.code, e.message),
+        exec: false,
+    })
+}
+
+/// `ENOTSUP`, the code WiredTiger returns for a table type it cannot make:
+/// the platform's own, since mongod quotes the number its build was given
+/// (95 on Linux, the exemplar build; 45 on macOS).
+#[cfg(target_os = "macos")]
+const ENOTSUP: i32 = 45;
+#[cfg(not(target_os = "macos"))]
+const ENOTSUP: i32 = 95;
+
+/// The C library's text for an `errno`, as WiredTiger's `wiredtiger_strerror`
+/// gives it for a system error: Rust's own message without its
+/// " (os error N)" suffix.
+fn os_error_text(code: i32) -> String {
+    let text = std::io::Error::from_raw_os_error(code).to_string();
+    match text.rfind(" (os error ") {
+        Some(at) => text[..at].to_owned(),
+        None => text,
+    }
+}
+
+/// The last `type` a configuration string sets at its top level, however it
+/// spaces or quotes it.
+fn configured_table_type(cfg: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut item = String::new();
+    let mut items = Vec::new();
+    for ch in cfg.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                item.push(ch);
+            }
+            '(' | '[' | '{' if !quoted => {
+                depth += 1;
+                item.push(ch);
+            }
+            ')' | ']' | '}' if !quoted => {
+                depth = depth.saturating_sub(1);
+                item.push(ch);
+            }
+            ',' if !quoted && depth == 0 => items.push(std::mem::take(&mut item)),
+            _ => item.push(ch),
+        }
+    }
+    items.push(item);
+    items
+        .iter()
+        .filter_map(|i| i.split_once('='))
+        .filter(|(k, _)| k.trim() == "type")
+        .map(|(_, v)| v.trim().trim_matches('"').to_string())
+        .next_back()
+}
+
+/// The part of what WiredTiger reported that mongod quotes after a table
+/// creation's error: a configuration it could not parse (`Error parsing
+/// '...' at offset N: ...`), whose text names the string it was given, as
+/// mongod's own (a store that does not log its data tables says so at the
+/// end of it, where mongod's logs). WiredTiger's other reports, which
+/// mongod does not quote, are left out. `detail` is its JSON error lines.
+fn wt_parse_error_detail(detail: &str, nonlogged: bool) -> String {
+    for line in detail.lines() {
+        let Ok(report) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(msg) = report.get("msg").and_then(|m| m.as_str()) else {
+            continue;
+        };
+        let Some(at) = msg.find("Error parsing '") else {
+            continue;
+        };
+        let text = &msg[at..];
+        return if nonlogged {
+            text.replacen(",log=(enabled=false)", ",log=(enabled=true)", 1)
+        } else {
+            text.to_string()
+        };
+    }
+    String::new()
+}
+
+/// What an error message begins with when a table could not be made from a
+/// user's `configString`: the command layer reports it as the build's
+/// failure (`secantus-commands`' `INDEX_TABLE_FAILED`, which is this text).
+pub const TABLE_CREATE_FAILED: &str = "index table creation failed :: ";
 
 /// List index `name`'s table in `(db, coll)`'s placement (the transaction's
 /// own, for a collection it created and has not committed), in `session`'s
@@ -3089,7 +3243,15 @@ const BOOTSTRAP: &[(&str, &str)] = &[
     // writes made to its collection while it scans.
     (index_build::BUILDS_TABLE, "key_format=u,value_format=u"),
     (index_build::SIDE_TABLE, "key_format=u,value_format=u"),
+    // Where a standalone's crash replay starts (RM-805): written beside each
+    // unstable checkpoint, and as unlogged as the data tables are, so the
+    // checkpoint holds it atomically with the data it describes.
+    (REPLAY_FROM_TABLE, "key_format=u,value_format=u"),
 ];
+
+/// See [`BOOTSTRAP`]: the table of the one row, [`REPLAY_FROM_KEY`].
+const REPLAY_FROM_TABLE: &str = "table:secantus_replay_from";
+const REPLAY_FROM_KEY: &[u8] = b"replayFrom";
 
 /// Durable record of every prepared (two-phase) transaction: `gid -> BSON
 /// {gid, owner, database, prepared, xid, minted, ops}`. Written at `PREPARE
@@ -5532,6 +5694,42 @@ impl Default for TtlMonitor {
     }
 }
 
+/// `BatchedDeletesSSS` (`batched_delete_stage.cpp`): what the batched
+/// deleteMany has done since the server started.
+#[derive(Default)]
+struct BatchedDeletes {
+    batches: AtomicI64,
+    docs: AtomicI64,
+    staged_size_bytes: AtomicI64,
+    time_in_batch_millis: AtomicI64,
+    refetches_due_to_yield: AtomicI64,
+}
+
+/// `serverStatus.batchedDeletes`, as [`Storage::batched_deletes`] reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchedDeletesStatus {
+    /// Batches committed: one per `_deleteBatch` that had a document staged.
+    pub batches: i64,
+    /// Documents those batches deleted.
+    pub docs: i64,
+    /// What each staged document held in memory
+    /// (`WorkingSetMember::getMemUsage`): its BSON size and
+    /// [`STAGED_DOC_OVERHEAD_BYTES`].
+    pub staged_size_bytes: i64,
+    /// The milliseconds each batch took, a document's retest included.
+    pub time_in_batch_millis: i64,
+    /// Staged documents read and tested again because the statement had
+    /// yielded since it staged them (`ensureStillMatchesAndUpdateStats`).
+    pub refetches_due_to_yield: i64,
+}
+
+/// What a staged document's working set member takes beyond its BSON
+/// (`sizeof(RecordId)` and `sizeof(DocumentStorage)`): mongod 8.2.11 on
+/// Linux x86-64 and macOS arm64 both report each staged document as its
+/// BSON size plus 136, for one field and for 300 fields with a 2,000-element
+/// array alike (2026-11-28, RM-803).
+pub const STAGED_DOC_OVERHEAD_BYTES: i64 = 136;
+
 /// A snapshot of [`Storage::ttl_monitor`].
 #[derive(Clone, Copy, Debug)]
 pub struct TtlMonitorState {
@@ -5754,6 +5952,12 @@ pub struct Storage {
     /// [`Storage::syncs_every_commit`]. Read once, from the open's config.
     syncs_every_commit: bool,
     stable_seq: Arc<AtomicI64>,
+    /// The store holds a replica-set configuration (`local.system.replset`):
+    /// it is a set member's, and takes stable checkpoints and moves
+    /// `oplogTruncateAfterPoint`; without one it is a standalone's, as
+    /// mongod's, with neither (RM-805, RM-806). Refreshed by the checkpoint
+    /// thread, which sees the configuration `replSetInitiate` writes.
+    member: Arc<AtomicBool>,
     /// Periodic checkpoint thread (WT does not checkpoint on its own under
     /// our config). For a data-nonlogged store it is the durability cadence
     /// (unlogged tables are only as durable as their last checkpoint — the
@@ -5788,6 +5992,9 @@ pub struct Storage {
     /// Ids for the groups of inserts mongod logs as one `applyOps`
     /// (`local.oplog.rs` presents each group as that one entry).
     insert_groups: AtomicI64,
+    /// The counters of mongod's `serverStatus.batchedDeletes`, which the
+    /// batched deleteMany keeps (`BatchedDeleteStage`).
+    batched_deletes: BatchedDeletes,
     /// The replica set's election term (`local.replset.election`'s `term`),
     /// which every oplog entry carries as its `t`. mongod raises it at each
     /// election, one at every start of a one-member set (RM-735).
@@ -7340,13 +7547,30 @@ fn advance_timestamps(
     conn: &Connection,
     oplog: &Mutex<OplogState>,
     oplog_uri: &str,
+    member: bool,
 ) -> Result<i64> {
     let bound = {
         let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
         Storage::all_committed_ts_locked(&st)
     };
     let session = conn.open_session()?;
-    if let Some(stable) = newest_entry_at_or_below(&session, oplog_uri, bound)? {
+    let newest = newest_entry_at_or_below(&session, oplog_uri, bound)?;
+    if !member {
+        // A standalone, as mongod's, sets no stable timestamp (RM-805): its
+        // checkpoints take every committed write ([`unstable_checkpoint`])
+        // and a crash replays the oplog from the position they record. The
+        // oldest timestamp still trails the clock, so history is let go.
+        let Some(position) = newest else {
+            return Ok(0);
+        };
+        let floor = ((now_secs() - SNAPSHOT_HISTORY_SECONDS).max(0) as u64) << 32;
+        let oldest = floor.min(position);
+        if oldest > 0 {
+            conn.set_timestamp(&format!("oldest_timestamp={oldest:x}"))?;
+        }
+        return Ok(position as i64);
+    }
+    if let Some(stable) = newest {
         conn.set_timestamp(&format!("stable_timestamp={stable:x}"))?;
         let floor = ((now_secs() - SNAPSHOT_HISTORY_SECONDS).max(0) as u64) << 32;
         let oldest = floor.min(stable);
@@ -7363,6 +7587,98 @@ fn advance_timestamps(
         .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
         .unwrap_or(0);
     Ok(held as i64)
+}
+
+/// Read whether the store holds a replica-set configuration into `member`.
+fn refresh_member(conn: &Connection, member: &AtomicBool, point: &TruncatePoint) {
+    match conn
+        .open_session()
+        .map_err(Into::into)
+        .and_then(|s| replset_configured(&s))
+    {
+        Ok(now) => {
+            member.store(now, Ordering::Release);
+            point.standalone.store(!now, Ordering::Release);
+        }
+        Err(e) => {
+            eprintln!("secantus-storage: reading the replica-set configuration failed: {e:?}")
+        }
+    }
+}
+
+/// A standalone's checkpoint (RM-805): the replay position first, then a
+/// checkpoint of every committed write with no stable timestamp
+/// (`use_timestamp=false`), as mongod's checkpoint thread takes while it has
+/// none. Returns the position. `position` is what [`advance_timestamps`]
+/// gave: committed before this call, so before the checkpoint's snapshot.
+fn unstable_checkpoint(conn: &Connection, drop_pending: &DropPending, position: i64) -> Result<()> {
+    if position > 0 {
+        write_replay_from(conn, position as u64)?;
+    }
+    let session = conn.open_session()?;
+    drop_pending.checkpoint_with(&session, Some("use_timestamp=false"))?;
+    Ok(())
+}
+
+/// Whether the store holds a replica-set configuration
+/// (`local.system.replset`): a set member's, as against a standalone's.
+fn replset_configured(session: &Session) -> Result<bool> {
+    let cur = match open_doc_cursor(session, "local", "system.replset", None) {
+        Ok(c) => c,
+        Err(e) if e.is_missing_table() => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let more = cur.first()?;
+    if !more {
+        return Ok(false);
+    }
+    let (d, c, _rid) = cur.get_key_ssq()?;
+    Ok(d == "local" && c == "system.replset")
+}
+
+/// Record, in the unlogged [`REPLAY_FROM_TABLE`], the oplog position every
+/// entry at or below is in the data tables: the checkpoint that follows
+/// (taken with no stable timestamp, so holding every committed write) keeps
+/// the row with the data, and a crash replays the oplog after it. Written
+/// BEFORE the checkpoint starts, from a position that was already committed
+/// then, so the checkpoint's snapshot is never behind it.
+fn write_replay_from(conn: &Connection, position: u64) -> Result<()> {
+    let session = conn.open_session()?;
+    begin_untimestamped(&session, true)?;
+    let wrote = (|| -> Result<()> {
+        let cur = session.open_cursor(REPLAY_FROM_TABLE, None)?;
+        cur.set_key_u(REPLAY_FROM_KEY);
+        cur.set_value_u(&position.to_be_bytes());
+        cur.insert()?;
+        Ok(())
+    })();
+    match wrote {
+        Ok(()) => commit_untimestamped(&session),
+        Err(e) => {
+            let _ = session.rollback_transaction(None);
+            Err(e)
+        }
+    }
+}
+
+/// [`write_replay_from`]'s row, as the last checkpoint kept it.
+fn read_replay_from(session: &Session) -> Result<Option<u64>> {
+    let cur = match session.open_cursor(REPLAY_FROM_TABLE, None) {
+        Ok(c) => c,
+        Err(e) if e.is_not_found() || e.is_missing_table() => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    cur.set_key_u(REPLAY_FROM_KEY);
+    match cur.search() {
+        Ok(()) => {
+            let v = cur.get_value_u()?;
+            Ok(<[u8; 8]>::try_from(v.as_slice())
+                .ok()
+                .map(u64::from_be_bytes))
+        }
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The newest entry of the oplog at `oplog_uri` at or below `bound` (a
@@ -7398,6 +7714,10 @@ struct TruncatePoint {
     /// flusher neither moves the point nor syncs while it is set, and a
     /// journaled write waits for it, as on mongod.
     paused: AtomicBool,
+    /// The store is a standalone's: with no replica-set configuration it
+    /// moves no point, as a standalone mongod's journal flusher moves none
+    /// (RM-806).
+    standalone: AtomicBool,
     /// The session each refresh reads and writes with, kept between
     /// refreshes (they are serialised by `row`): opening one per journaled
     /// write was 40% of the refresh's cost (measured 2026-11-22). Closed by
@@ -7419,6 +7739,9 @@ fn refresh_truncate_point(
     oplog_uri: &str,
     point: &TruncatePoint,
 ) -> Result<()> {
+    if point.standalone.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let row = point.row.lock().unwrap_or_else(|e| e.into_inner());
     let Some((uri, rid)) = row.as_ref() else {
         return Ok(());
@@ -7699,6 +8022,92 @@ fn u64_ts(t: u64) -> bson::Timestamp {
         time: (t >> 32) as u32,
         increment: t as u32,
     }
+}
+
+/// mongod's `setTableLogging` (measured 8.2.11): started as a replica-set
+/// member, the user collections and their indexes are unlogged (`admin` and
+/// `config` included); started standalone, they are logged; the `local`
+/// collections, the oplog and the size storer are logged either way.
+/// Applied to a store at rest, before it is opened in the new mode.
+fn set_table_logging(home: &str, opts: &StorageOptions, nonlogged: bool) -> Result<()> {
+    let config = opts
+        .wt_config
+        .clone()
+        .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
+    let config = store_format::mongod_log_config(&config);
+    let conn = Connection::open(home, &config)?;
+    let session = conn.open_session()?;
+    // Tables mongod keeps in the journal in either mode.
+    let mut always_logged: std::collections::HashSet<String> = [
+        sizes::SIZE_STORER_TABLE,
+        sizes::PRIVATE_TABLE,
+        index_build::BUILDS_TABLE,
+    ]
+    .iter()
+    .map(|t| t.to_string())
+    .collect();
+    // The oplog is the one record a member recovers from: it is never
+    // unlogged here, whatever else changes.
+    if let Some(entry) = mdb_catalog::entry_of_ns(&session, OPLOG_NS)? {
+        if let Ok(ident) = entry.get_str("ident") {
+            always_logged.insert(mdb_catalog::table_uri(ident));
+        }
+    }
+    for (db, coll, placement) in mdb_catalog::all_placements(&session)? {
+        if table_logged_by_mongod(&db, &coll) {
+            always_logged.insert(placement.table());
+            for ident in placement.indexes.values() {
+                always_logged.insert(mdb_catalog::table_uri(ident));
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    {
+        // A table's logging is in its file's metadata row.
+        let cur = session.open_cursor("metadata:", None)?;
+        let mut tables = Vec::new();
+        let mut more = cur.next()?;
+        while more {
+            let key = cur.get_key_s()?;
+            if key.starts_with("table:") && !always_logged.contains(&key) {
+                tables.push(key);
+            }
+            more = cur.next()?;
+        }
+        for uri in tables {
+            cur.reset()?;
+            cur.set_key_s(&(uri.replacen("table:", "file:", 1) + ".wt"));
+            match cur.search() {
+                Ok(()) => {
+                    let now_nonlogged = cur.get_value_s()?.contains("log=(enabled=false)");
+                    if now_nonlogged != nonlogged {
+                        changes.push(uri);
+                    }
+                }
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    let cfg = if nonlogged {
+        "log=(enabled=false)"
+    } else {
+        "log=(enabled=true)"
+    };
+    eprintln!(
+        "secantus-storage: Changing table logging settings: {} tables become {}",
+        changes.len(),
+        if nonlogged { "unlogged" } else { "logged" }
+    );
+    for uri in &changes {
+        session.alter(uri, cfg)?;
+    }
+    // Every table is at its last close's state: checkpoint it, so the change
+    // and the data are on disk together.
+    session.checkpoint(None)?;
+    drop(session);
+    drop(conn);
+    Ok(())
 }
 
 /// Whether an existing store's data tables were created without logging, as
@@ -8241,7 +8650,24 @@ impl Storage {
                 // race). A checkpoint failure is logged, never silent: in a
                 // database a close-time write error is a durability signal.
                 if self.durable && !self.in_memory {
-                    if let Err(e) = self.drop_pending.checkpoint(&session) {
+                    // A store with no replica-set configuration is a
+                    // standalone's, and a standalone's clean shutdown takes
+                    // an unstable checkpoint (every update, no stable
+                    // timestamp), as mongod's does: the store then carries
+                    // no stable timestamp for mongod to find ahead of its
+                    // own first write (RM-797). The oplog this server keeps
+                    // beyond mongod's standalone is what the timestamp
+                    // named; nothing is left to replay after a clean stop.
+                    let standalone = self.timestamped
+                        && matches!(
+                            self.collection_count_at_most("local", "system.replset", 1),
+                            Ok(Some(0))
+                        );
+                    let config = standalone.then_some("use_timestamp=false");
+                    if standalone {
+                        self.conn.close_unstable();
+                    }
+                    if let Err(e) = self.drop_pending.checkpoint_with(&session, config) {
                         fail("the final checkpoint", e.into());
                     }
                 }
@@ -8327,6 +8753,26 @@ impl Storage {
     /// explicit `Some` wins over the environment. This is what the Python
     /// `RustServer(...)` kwargs and the `secantusd-mdb` flags thread through.
     pub fn open_with_options(home: &str, opts: &StorageOptions) -> Result<Storage> {
+        let storage = Self::open_once(home, opts)?;
+        let Some(member) = opts.replica_set.filter(|_| opts.data_nonlogged.is_none()) else {
+            return Ok(storage);
+        };
+        if storage.in_memory || storage.data_nonlogged == member {
+            return Ok(storage);
+        }
+        // The store was last open in the other mode. It has been recovered
+        // in the mode it was made in (a member's by replaying its oplog), and
+        // closing it cleanly leaves every table at rest: set the logging of
+        // its tables as mongod does at startup, then open it in the new mode.
+        storage.close().map_err(|e| {
+            StorageError::Internal(format!("closing the store to change its logging: {e:?}"))
+        })?;
+        drop(storage);
+        set_table_logging(home, opts, member)?;
+        Self::open_once(home, opts)
+    }
+
+    fn open_once(home: &str, opts: &StorageOptions) -> Result<Storage> {
         let started = Instant::now();
         let (lock_file, lock_record) = match &opts.lock_file {
             Some(name) => {
@@ -8347,7 +8793,10 @@ impl Storage {
         // CREATE-time table configs (fresh stores; creates on existing tables
         // are no-ops).
         let oplog_nonlogged = opts.oplog_nonlogged.unwrap_or_else(oplog_tables_nonlogged);
-        let data_create_mode = opts.data_nonlogged.unwrap_or_else(data_tables_nonlogged);
+        let data_create_mode = opts
+            .data_nonlogged
+            .or(opts.replica_set)
+            .unwrap_or_else(data_tables_nonlogged);
         let in_memory = config.contains("in_memory=true");
         let new_store = in_memory || !std::path::Path::new(home).join("WiredTiger.wt").exists();
         // A new store is refused before WiredTiger writes a file of it; an
@@ -8401,12 +8850,30 @@ impl Storage {
             )?;
             // mongod's recovery truncates the oplog after the point first,
             // in a store whose data is recovered by replaying it (RM-736).
-            let (replay_from, truncation) = if !in_memory && stored_mode.unwrap_or(data_create_mode)
-            {
-                truncate_oplog_after_point(&conn, &boot, &oplog.uri, recovery_timestamp)?
-            } else {
-                (recovery_timestamp, None)
-            };
+            let (mut replay_from, truncation) =
+                if !in_memory && stored_mode.unwrap_or(data_create_mode) {
+                    truncate_oplog_after_point(&conn, &boot, &oplog.uri, recovery_timestamp)?
+                } else {
+                    (recovery_timestamp, None)
+                };
+            // A checkpoint with no stable timestamp is the one a standalone's
+            // clean close takes (`Connection::close_unstable`): it holds
+            // every update, through the oplog position its marker names, so
+            // the replay starts there and not at the oplog's first entry.
+            if replay_from == 0 && !in_memory && stored_mode.unwrap_or(data_create_mode) {
+                if let Some(left) = sizes::SizeStorer::clean_close_marker(&boot)? {
+                    if let Some(through) = left.first().filter(|n| **n > 1) {
+                        replay_from = (*through - 1) as u64;
+                    }
+                } else if let Some(from) = read_replay_from(&boot)? {
+                    // A standalone that was killed: its last checkpoint
+                    // held every committed write, and the position it
+                    // recorded with them is where the oplog replays from
+                    // (RM-805). The replay is idempotent, so entries
+                    // after it that the checkpoint also holds are safe.
+                    replay_from = from;
+                }
+            }
             if let Some(t) = truncation {
                 eprintln!(
                     "secantus-storage: Removing unapplied oplog entries after \
@@ -8526,6 +8993,11 @@ impl Storage {
         } else {
             0
         }));
+        let member = Arc::new(AtomicBool::new(if in_memory {
+            true
+        } else {
+            replset_configured(&conn.open_session()?)?
+        }));
         let checkpoint_requested = Arc::new(AtomicBool::new(false));
         let sizes = Arc::new(sizes::SizeStorer::default());
         let prune_ctx = Arc::new(PruneCtx {
@@ -8590,6 +9062,7 @@ impl Storage {
             data_nonlogged,
             timestamped: data_nonlogged,
             stable_seq,
+            member,
             truncate_point: Arc::default(),
             syncs_every_commit: !in_memory && config.contains("transaction_sync=(enabled=true"),
             checkpoint_stop: Arc::new(AtomicBool::new(false)),
@@ -8601,6 +9074,7 @@ impl Storage {
             compaction: compact::Compaction::default(),
             user_write_block: std::sync::RwLock::new(None),
             insert_groups: AtomicI64::new(0),
+            batched_deletes: BatchedDeletes::default(),
             term: AtomicI64::new(1),
             initiated_now: AtomicBool::new(false),
             stepped_up: AtomicBool::new(false),
@@ -8622,6 +9096,10 @@ impl Storage {
         };
         // Before the store takes any write -- crash recovery's replay and the
         // catalog work below write documents, and each write moves the counts.
+        storage.truncate_point.standalone.store(
+            storage.timestamped && !storage.member.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         storage.open_size_storer(&size_fingerprint)?;
         // What the store writes as it opens -- its genesis, the catalog and
         // views brought in line, drops a crash interrupted -- logs no
@@ -9217,6 +9695,12 @@ impl Storage {
     /// Whether this store keeps the history a read at a past timestamp needs.
     pub fn is_timestamped(&self) -> bool {
         self.timestamped
+    }
+
+    /// WiredTiger's stable timestamp in hex, `"0"` when none is set: a
+    /// standalone's never is (RM-805).
+    pub fn stable_timestamp_hex(&self) -> Result<String> {
+        Ok(self.conn.query_timestamp("get=stable_timestamp")?)
     }
 
     /// WiredTiger's oldest timestamp: a read below it has no history to read
@@ -10195,12 +10679,26 @@ impl Storage {
     pub fn checkpoint(&self) -> Result<()> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.timestamped {
-            // A checkpoint keeps the data tables as of the stable timestamp.
-            advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri)?;
+            self.refresh_member();
+            // A checkpoint keeps the data tables as of the stable timestamp;
+            // a standalone's keeps every one and records where to replay from.
+            let member = self.member.load(Ordering::Acquire);
+            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, member)?;
+            if !member {
+                return unstable_checkpoint(&self.conn, &self.drop_pending, position);
+            }
         }
         let session = self.conn.open_session()?;
         self.drop_pending.checkpoint(&session)?;
         Ok(())
+    }
+
+    /// Whether the store is a replica-set member's now: read again from its
+    /// configuration, which `replSetInitiate` writes while the store runs.
+    fn refresh_member(&self) {
+        if self.timestamped {
+            refresh_member(&self.conn, &self.member, &self.truncate_point);
+        }
     }
 
     /// Phase A': set the stable timestamp to the all-committed point, then
@@ -10258,6 +10756,11 @@ impl Storage {
         self.wait_until_all_committed_through(through);
         // mongod's `waitUntilDurable` runs a journal flusher round, which
         // moves the truncate point first (RM-736).
+        if self.truncate_point.standalone.load(Ordering::Acquire) {
+            // A configuration written since (`replSetInitiate`) makes the
+            // store a member's, whose point this wait moves.
+            self.refresh_member();
+        }
         refresh_truncate_point(
             &self.conn,
             &self.oplog,
@@ -10365,6 +10868,7 @@ impl Storage {
         let oplog = self.oplog.clone();
         let oplog_uri = self.oplog_uri.clone();
         let point = self.truncate_point.clone();
+        let member = self.member.clone();
         let handle = thread::Builder::new()
             .name("secantus-journal".into())
             .spawn(move || {
@@ -10373,6 +10877,10 @@ impl Storage {
                     std::thread::sleep(interval);
                     if point.paused.load(Ordering::Acquire) {
                         continue;
+                    }
+                    if point.standalone.load(Ordering::Acquire) {
+                        // A configuration may have come (`replSetInitiate`).
+                        refresh_member(&conn, &member, &point);
                     }
                     // The truncate point first, then the sync that makes it
                     // durable with the entries it covers, as mongod's
@@ -10700,9 +11208,20 @@ impl Storage {
         // can leave a recovery point that the data does not match (the
         // checkpoint-then-marker row of an earlier format could be crashed
         // between, and had to be written second).
+        self.refresh_member();
+        if self.timestamped && !self.member.load(Ordering::Acquire) {
+            // A standalone (RM-805): no stable timestamp and no truncate
+            // point; the checkpoint takes every write and the replay
+            // position goes with it.
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, false)?;
+            unstable_checkpoint(&self.conn, &self.drop_pending, position)?;
+            self.stable_seq.store(position, Ordering::Release);
+            return Ok(());
+        }
         self.refresh_oplog_truncate_after_point()?;
         let stable = if self.timestamped {
-            advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri)?
+            advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, true)?
         } else {
             self.oplog_visible_tail_seq()
         };
@@ -10869,16 +11388,9 @@ impl Storage {
         // `local` writes have no entry anyway; the guard makes it so for the
         // helpers that might not know.
         let unlogged = unreplicated();
-        let first =
-            if created && scan_max_oplog_seq(&self.conn.open_session()?, &self.oplog_uri) == 0 {
-                Some(self.write_initiating_entry()?)
-            } else {
-                None
-            };
-        let tail = {
-            let st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
-            Self::all_committed_ts_locked(&st)
-        };
+        if created && scan_max_oplog_seq(&self.conn.open_session()?, &self.oplog_uri) == 0 {
+            self.write_initiating_entry()?;
+        }
         self.put_local_singleton(
             "replset.minvalid",
             bson::doc! {
@@ -10891,7 +11403,11 @@ impl Storage {
             "replset.oplogTruncateAfterPoint",
             bson::doc! {
                 "_id": "oplogTruncateAfterPoint",
-                "oplogTruncateAfterPoint": Bson::Timestamp(u64_ts(first.map_or(tail, |f| f as u64))),
+                // Null: a store is a standalone's until a replica-set
+                // configuration is written, and a standalone mongod keeps
+                // no point (RM-806). A member's journal flusher moves it
+                // from its first round.
+                "oplogTruncateAfterPoint": Bson::Timestamp(u64_ts(0)),
             },
         )?;
         self.put_local_singleton(
@@ -11531,6 +12047,8 @@ impl Storage {
         let gate = self.checkpoint_gate.clone();
         let timestamped = self.timestamped;
         let drop_pending = self.drop_pending.clone();
+        let member = self.member.clone();
+        let point = self.truncate_point.clone();
         let handle = thread::Builder::new()
             .name(
                 if stable {
@@ -11552,9 +12070,16 @@ impl Storage {
                     waited += tick;
                     reap_drop_pending(&conn, &drop_pending);
                     if timestamped {
+                        // Whether a configuration came (`replSetInitiate`).
+                        refresh_member(&conn, &member, &point);
                         // The oldest timestamp trails the clock by the
                         // snapshot window, not by a checkpoint interval.
-                        if let Err(e) = advance_timestamps(&conn, &oplog, &oplog_uri) {
+                        if let Err(e) = advance_timestamps(
+                            &conn,
+                            &oplog,
+                            &oplog_uri,
+                            member.load(Ordering::Acquire),
+                        ) {
                             eprintln!(
                                 "secantus-storage: moving the stable timestamp failed: {e:?}"
                             );
@@ -11579,8 +12104,9 @@ impl Storage {
                     }
                     // The stable timestamp first, then the checkpoint that
                     // keeps it (see `stable_checkpoint`).
+                    let standalone = timestamped && !member.load(Ordering::Acquire);
                     let stable = if timestamped {
-                        match advance_timestamps(&conn, &oplog, &oplog_uri) {
+                        match advance_timestamps(&conn, &oplog, &oplog_uri, !standalone) {
                             Ok(seq) => seq,
                             Err(e) => {
                                 eprintln!("secantus-storage: stable checkpoint failed: {e:?}");
@@ -11595,7 +12121,13 @@ impl Storage {
                         let session = conn.open_session()?;
                         {
                             let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            drop_pending.checkpoint(&session)?;
+                            if standalone {
+                                // Every committed write, and where a crash
+                                // replays from (RM-805).
+                                unstable_checkpoint(&conn, &drop_pending, stable)?;
+                            } else {
+                                drop_pending.checkpoint(&session)?;
+                            }
                         }
                         Ok(())
                     })();
@@ -11632,8 +12164,13 @@ impl Storage {
         // Sync mode: waits out any in-flight mint window (usually a no-op).
         // The drainers never take `self.lock`, so waiting here cannot deadlock.
         self.flush_oplog();
+        self.refresh_member();
         if self.timestamped {
-            advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri)?;
+            let member = self.member.load(Ordering::Acquire);
+            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, member)?;
+            if !member {
+                unstable_checkpoint(&self.conn, &self.drop_pending, position)?;
+            }
         }
         let session = self.conn.open_session()?;
         // Durable, consistent snapshot first; the backup cursor enumerates the
@@ -12096,7 +12633,7 @@ impl Storage {
         }
         let (db, coll) = (PRE_IMAGES_DB, PRE_IMAGES_COLL);
         if !collection_registered(session, db, coll)? {
-            ensure_collection_as(self, session, db, coll, true)?;
+            ensure_collection_as(self, session, db, coll, true, "")?;
             write_coll_options(session, db, coll, &bson::doc! {"clusteredIndex": true})?;
         }
         let doc_cur = open_doc_cursor(session, db, coll, Some("overwrite=false"))?;
@@ -15565,6 +16102,18 @@ impl Storage {
         }
     }
 
+    /// What `serverStatus.batchedDeletes` reports (RM-803).
+    pub fn batched_deletes(&self) -> BatchedDeletesStatus {
+        let c = &self.batched_deletes;
+        BatchedDeletesStatus {
+            batches: c.batches.load(Ordering::Relaxed),
+            docs: c.docs.load(Ordering::Relaxed),
+            staged_size_bytes: c.staged_size_bytes.load(Ordering::Relaxed),
+            time_in_batch_millis: c.time_in_batch_millis.load(Ordering::Relaxed),
+            refetches_due_to_yield: c.refetches_due_to_yield.load(Ordering::Relaxed),
+        }
+    }
+
     /// The TTL monitor's settings and counters, as `serverStatus` and
     /// `getParameter` report them.
     pub fn ttl_monitor(&self) -> TtlMonitorState {
@@ -15753,6 +16302,12 @@ impl Storage {
                     db,
                     coll,
                     options.contains_key("clusteredIndex"),
+                    // The `_id_` index is made with the collection, from
+                    // its `indexOptionDefaults` (RM-796).
+                    &options
+                        .get_document("indexOptionDefaults")
+                        .map(|d| mdb_catalog::wired_tiger_config_string(d.get("storageEngine")))
+                        .unwrap_or_default(),
                 )?;
                 if !options.is_empty() {
                     // Persist before minting the UUID below — collection_uuid re-reads and
@@ -17068,7 +17623,14 @@ impl Storage {
         // a build that dies part-way leaves one the next open drops.
         let ident = {
             let session = self.op_session()?;
-            make_index_table(self, &session, options.get_bool("unique").unwrap_or(false))?
+            make_index_table(
+                self,
+                &session,
+                db,
+                coll,
+                options.get_bool("unique").unwrap_or(false),
+                options,
+            )?
         };
         let built = (|| -> Result<()> {
             for chunk in index_build_chunks(&plan.entries) {
@@ -17124,7 +17686,14 @@ impl Storage {
         let Some(plan) = self.plan_index(session, db, coll, name, key_spec, options)? else {
             return Ok(false);
         };
-        let ident = make_index_table(self, session, options.get_bool("unique").unwrap_or(false))?;
+        let ident = make_index_table(
+            self,
+            session,
+            db,
+            coll,
+            options.get_bool("unique").unwrap_or(false),
+            options,
+        )?;
         let mut listed = false;
         let made = (|| -> Result<()> {
             self.insert_built_entries(session, &ident, db, coll, name, &plan.entries)?;
@@ -18359,6 +18928,23 @@ impl Storage {
     /// [`Self::visible_indexes`]).
     fn planner_descs(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<IndexDesc>> {
         let mut descs = self.index_descs(session, db, coll)?;
+        // In mongod's in-memory catalog order (RM-790).
+        let moved_any = !self
+            .index_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if let Some(uuid) = moved_any
+            .then(|| collection_uuid(session, db, coll).ok())
+            .flatten()
+        {
+            let map = self.index_order.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(held) = map.get(&uuid) {
+                let names = descs.iter().map(|d| d.name.clone()).collect();
+                let order = Self::in_memory_order(Some(held), names);
+                descs.sort_by_key(|d| order.iter().position(|n| *n == d.name));
+            }
+        }
         let order = order::bindata_order();
         descs.retain(|d| !d.hidden && d.collation.is_none() && d.key_order == order);
         Ok(descs)
@@ -20414,14 +21000,27 @@ impl Storage {
     /// Whether a read of `db.coll` can stream: an ordinary collection's
     /// documents in RecordId order and its indexes' entries, the rows
     /// `records_after` / `index_entries_from` read. Not the oplog, a table a
-    /// read overlay covers, a time-series or a clustered collection -- the
-    /// ones [`Self::matching_rows`] does not offer either.
+    /// read overlay covers or a time-series collection. A clustered
+    /// collection streams by its `_id` KeyString RecordIds (RM-819).
     pub fn can_stream(&self, db: &str, coll: &str) -> Result<bool> {
         if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
             return Ok(false);
         }
         let session = self.op_session()?;
-        Ok(!self.is_timeseries(&session, db, coll)? && !is_clustered(&session, db, coll)?)
+        Ok(!self.is_timeseries(&session, db, coll)?)
+    }
+
+    /// The RecordId a clustered `db.coll` keys the document with this `_id`
+    /// by, whether or not there is one: where a scan between two `_id`s
+    /// starts and stops. `None` when the collection is not clustered.
+    pub fn cluster_key(&self, db: &str, coll: &str, id: &Bson) -> Result<Option<RecordId>> {
+        let session = self.op_session()?;
+        if !is_clustered(&session, db, coll)? {
+            return Ok(None);
+        }
+        self.id_index(&session, db, coll, None)?
+            .cluster_key(id)
+            .map(Some)
     }
 
     /// Up to `max` documents of `db.coll` after RecordId `after` (from the
@@ -21641,6 +22240,21 @@ impl Storage {
         secantus_wt::validate_config(method, config)
     }
 
+    /// A table's full creation configuration, defaults filled in, as
+    /// WiredTiger's `metadata:create` cursor gives it: what mongod's
+    /// `collStats` lists as `creationString` for `uri` (`table:<ident>`).
+    /// With WiredTiger's version string. `None` when the table is not there.
+    pub fn table_creation_string(&self, uri: &str) -> Result<Option<(String, String)>> {
+        let session = self.conn.open_session()?;
+        let cur = session.open_cursor("metadata:create", None)?;
+        cur.set_key_s(uri);
+        match cur.search() {
+            Ok(()) => Ok(Some((cur.get_value_s()?, secantus_wt::version_string()))),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// How many documents the collection holds, when no more than `cap`;
     /// `None` when it holds more. Reads keys only.
     pub fn collection_count_at_most(
@@ -21827,6 +22441,34 @@ impl Storage {
             };
             key(&a.0).cmp(&key(&b.0))
         });
+        // The planner reads mongod's IN-MEMORY catalog, where an index a
+        // `collMod` changed has moved to the end, and a cost tie goes to the
+        // first candidate (RM-790). `_id_` stays first.
+        let names: Vec<String> = out
+            .iter()
+            .map(|(d, _)| d.get_str("name").unwrap_or("").to_string())
+            .collect();
+        let moved_any = !self
+            .index_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if let Some(uuid) = moved_any
+            .then(|| collection_uuid(&session, db, coll).ok())
+            .flatten()
+        {
+            let map = self.index_order.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(held) = map.get(&uuid) {
+                let order = Self::in_memory_order(Some(held), names);
+                let rank = |d: &Document| {
+                    order
+                        .iter()
+                        .position(|n| Some(n.as_str()) == d.get_str("name").ok())
+                        .unwrap_or(0)
+                };
+                out.sort_by_key(|(d, _)| (d.get_str("name") != Ok(ID_INDEX_NAME), rank(d)));
+            }
+        }
         Ok(out)
     }
 
@@ -23447,6 +24089,17 @@ impl Storage {
         // before a later yield is tested again (RM-501).
         let mut delete_batch = |staged: Vec<(RecordId, Vec<u8>, i64)>| -> Result<()> {
             let now = deadline::yields();
+            if batched {
+                // Each staged document counts as the working set member
+                // mongod holds it in, whether or not it is deleted.
+                let bytes: i64 = staged
+                    .iter()
+                    .map(|(_, blob, _)| blob.len() as i64 + STAGED_DOC_OVERHEAD_BYTES)
+                    .sum();
+                self.batched_deletes
+                    .staged_size_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
             let mut batch: Vec<(RecordId, Vec<u8>, bool)> = staged
                 .into_iter()
                 .map(|(rid, blob, at)| (rid, blob, batched && at != now))
@@ -23470,6 +24123,7 @@ impl Storage {
                 if idx > 0 && batched {
                     deadline::yield_point().map_err(|_| StorageError::MaxTimeExpired)?;
                 }
+                let chunk_began = std::time::Instant::now();
                 let (consumed, d, stopped) =
                     self.retry_write_conflicts("delete_matching_chunk", || {
                         let session = self.op_session()?;
@@ -23486,6 +24140,13 @@ impl Storage {
                             )
                         })
                     })?;
+                if batched {
+                    let c = &self.batched_deletes;
+                    c.batches.fetch_add(1, Ordering::Relaxed);
+                    c.docs.fetch_add(d as i64, Ordering::Relaxed);
+                    c.time_in_batch_millis
+                        .fetch_add(chunk_began.elapsed().as_millis() as i64, Ordering::Relaxed);
+                }
                 if let Some(e) = stopped {
                     return Err(e);
                 }
@@ -23661,6 +24322,13 @@ impl Storage {
                 break;
             }
             consumed += 1;
+            if *yielded {
+                // `ensureStillMatchesAndUpdateStats`: the snapshot it was
+                // staged at is gone, whether or not the document is.
+                self.batched_deletes
+                    .refetches_due_to_yield
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             cur.reset()?;
             cur.set_key_ssq(db, coll, &recordid);
             let blob = match cur.search() {
@@ -24006,9 +24674,17 @@ impl Storage {
         // `Natural` is the right answer rather than an error: a scan of a
         // missing collection yields nothing, which is exactly the empty result
         // mongod produces.
-        if coll_options(session, db, coll)?.is_none() {
+        let Some(options) = coll_options(session, db, coll)? else {
             return Ok(ResolvedHint::Natural);
-        }
+        };
+        // A clustered collection's `_id` index is hinted by the name it was
+        // created with, and `"_id_"` is then no index (mongod 8.2.11,
+        // 2026-11-26: `clusteredIndex: {.., name: "ci"}` takes `hint("ci")`
+        // and refuses `hint("_id_")` as BadValue). RM-821.
+        let id_name = match options.get("clusteredIndex") {
+            Some(Bson::Document(c)) => c.get_str("name").unwrap_or(ID_INDEX_NAME).to_string(),
+            _ => ID_INDEX_NAME.to_string(),
+        };
         match hint {
             Hint::Name(s) => {
                 // NOT `"$natural"`. mongod takes only the DOCUMENT form
@@ -24019,7 +24695,7 @@ impl Storage {
                 // server. `ResolvedHint::Natural` is still the resolved value
                 // of the document form; only user input of the string is
                 // refused. Mirrors `storage._resolve_hint`.
-                if s == ID_INDEX_NAME {
+                if *s == id_name {
                     return Ok(ResolvedHint::IdIndex);
                 }
                 for (name, _k, _o) in self.visible_indexes(session, db, coll)? {
@@ -26107,8 +26783,17 @@ impl DropPending {
     /// Take a checkpoint on `session`, counted: what releases drop-pending
     /// idents.
     fn checkpoint(&self, session: &Session) -> std::result::Result<(), WtError> {
+        self.checkpoint_with(session, None)
+    }
+
+    /// [`Self::checkpoint`] with a WiredTiger configuration.
+    fn checkpoint_with(
+        &self,
+        session: &Session,
+        config: Option<&str>,
+    ) -> std::result::Result<(), WtError> {
         let n = self.started.fetch_add(1, Ordering::SeqCst) + 1;
-        session.checkpoint(None)?;
+        session.checkpoint(config)?;
         self.completed.fetch_max(n, Ordering::SeqCst);
         Ok(())
     }
@@ -26476,7 +27161,7 @@ fn spec_order_of(payload: &Document, name: &str) -> Vec<Bson> {
 /// Register the collection if it is not registered, answering whether it was
 /// created here.
 fn ensure_collection(store: &Storage, session: &Session, db: &str, coll: &str) -> Result<bool> {
-    ensure_collection_as(store, session, db, coll, false)
+    ensure_collection_as(store, session, db, coll, false, "")
 }
 
 /// [`ensure_collection`] for a collection that is `clustered` when it has to
@@ -26488,6 +27173,7 @@ fn ensure_collection_as(
     db: &str,
     coll: &str,
     clustered: bool,
+    index_defaults: &str,
 ) -> Result<bool> {
     // mongod logs the tables of its unreplicated `local` collections whatever
     // the rest are (measured 8.2.11), `local.replset.minvalid` excepted.
@@ -26512,7 +27198,8 @@ fn ensure_collection_as(
             handle.wrote_registry = true;
             // Its documents' table is made now (a table is not part of any
             // transaction); the commit records where it is.
-            let placement = place_new_collection(session, coll, data_nonlogged, clustered)?;
+            let placement =
+                place_new_collection(session, coll, data_nonlogged, clustered, index_defaults)?;
             handle
                 .deferred_placements
                 .insert((db.to_string(), coll.to_string()), placement);
@@ -26531,7 +27218,8 @@ fn ensure_collection_as(
             note_coll_table_write(db, coll);
             // The collection's own documents table, as mongod makes it, and
             // its `_mdb_catalog` row, in this transaction.
-            let placement = place_new_collection(session, coll, data_nonlogged, clustered)?;
+            let placement =
+                place_new_collection(session, coll, data_nonlogged, clustered, index_defaults)?;
             mdb_catalog::write_placement(session, db, coll, &placement)?;
             // Its tables are not part of the transaction: one that rolls back
             // leaves them unlisted, and they go once nothing reads them.

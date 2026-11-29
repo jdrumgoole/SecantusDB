@@ -222,13 +222,31 @@ def test_rust_binary_restores_server_data(tmp_path: pathlib.Path) -> None:
 def test_rust_binary_restore_to_timestamp(tmp_path: pathlib.Path) -> None:
     data = tmp_path / "data"
     with _rust_server(data) as client:
-        # Two statements, each its own oplog entry: a restore to the
-        # timestamp of a batched insert's single `applyOps` entry applies
-        # only its first document (RM-727).
+        # Two statements, each its own oplog entry (the batched form is
+        # test_rust_binary_restore_to_a_batched_insert_applies_it_whole).
         client["app"]["c"].insert_one({"_id": 1})
         client["app"]["c"].insert_one({"_id": 2})
         # The timestamp of the inserts: the last oplog entry carrying them.
         ts = [e for e in client["local"]["oplog.rs"].find() if _app_c_ops(e)][-1]["ts"]
+
+    out = tmp_path / "restored"
+    res = _restore(data, out, "--to-timestamp", f"{ts.time},{ts.inc}")
+    assert res.returncode == 0, res.stderr
+    assert _docs(out, "app", "c") == [{"_id": 1}, {"_id": 2}]
+
+
+def test_rust_binary_restore_to_a_batched_insert_applies_it_whole(tmp_path: pathlib.Path) -> None:
+    """A restore to the timestamp of a batched insert's one `applyOps` entry
+    applies the whole batch, as mongod applies an entry at its one timestamp
+    (RM-727: it applied only the first document)."""
+    data = tmp_path / "data"
+    with _rust_server(data) as client:
+        client["app"]["c"].insert_many([{"_id": 1}, {"_id": 2}])
+        entries = [e for e in client["local"]["oplog.rs"].find() if _app_c_ops(e)]
+        # One entry carrying both documents, so the cut cannot fall between them.
+        assert len(entries) == 1, entries
+        assert len(entries[0]["o"]["applyOps"]) == 2, entries[0]
+        ts = entries[0]["ts"]
 
     out = tmp_path / "restored"
     res = _restore(data, out, "--to-timestamp", f"{ts.time},{ts.inc}")

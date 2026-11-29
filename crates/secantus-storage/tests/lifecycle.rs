@@ -314,6 +314,15 @@ fn the_stable_checkpoint_position_is_the_recovery_timestamp() {
     let anchored;
     {
         let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+        // A replica-set member's clean close keeps its stable checkpoint; a
+        // standalone's does not (RM-797, the tests below).
+        st.insert(
+            "local",
+            "system.replset",
+            vec![enc(&bson::doc! {"_id": "rs0"})],
+            true,
+        )
+        .unwrap();
         st.insert_one("app", "c", &enc(&bson::doc! {"_id": 1}))
             .unwrap();
         st.stable_checkpoint().unwrap();
@@ -333,6 +342,146 @@ fn the_stable_checkpoint_position_is_the_recovery_timestamp() {
         assert!(st.stable_checkpoint_seq() >= st.oplog_tail_seq());
     } // close BEFORE deleting the home — a live connection's close checkpoint
       // over a removed directory is a guaranteed WT panic.
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// RM-797: a standalone's clean close (a store with no replica-set
+/// configuration) takes its checkpoint of every update and records no stable
+/// timestamp, as mongod's standalone shutdown does, so a store opened by
+/// mongod finds no stable timestamp ahead of its own first write (its
+/// `replSetInitiate` commits at the wall clock's second, which a stable
+/// timestamp at the newest oplog entry can be ahead of). The data and the
+/// oplog survive, and are not replayed from the oplog's first entry.
+#[test]
+fn a_standalone_close_records_no_stable_timestamp() {
+    let home = temp_home();
+    let options = secantus_storage::StorageOptions {
+        data_nonlogged: Some(true),
+        oplog_nonlogged: Some(false),
+        ..secantus_storage::StorageOptions::default()
+    };
+    let tail;
+    {
+        let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+        for i in 0..5 {
+            st.insert_one("app", "c", &enc(&bson::doc! {"_id": i}))
+                .unwrap();
+        }
+        st.delete_by_id("app", "c", &Bson::Int32(0)).unwrap();
+        tail = st.oplog_tail_seq();
+    }
+    for _ in 0..2 {
+        let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+        assert_eq!(st.open_record().recovery_timestamp, 0);
+        assert_eq!(st.stable_checkpoint_seq(), tail, "replayed from the marker");
+        assert_eq!(
+            st.collection_count_at_most("app", "c", 100).unwrap(),
+            Some(4)
+        );
+        assert_eq!(st.oplog_tail_seq(), tail);
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// RM-805: a standalone's periodic (stable) checkpoint records where a crash
+/// replays from and no stable timestamp, so a hand-off to mongod finds none
+/// ahead of its first write. Only a replica-set member's checkpoint keeps one.
+#[test]
+fn a_standalone_checkpoint_anchors_a_replay_position_not_a_stable_timestamp() {
+    let options = secantus_storage::StorageOptions {
+        data_nonlogged: Some(true),
+        oplog_nonlogged: Some(false),
+        ..secantus_storage::StorageOptions::default()
+    };
+    let standalone = temp_home();
+    let member = temp_home();
+    let st = Storage::open_with_options(standalone.to_str().unwrap(), &options).unwrap();
+    let ms = Storage::open_with_options(member.to_str().unwrap(), &options).unwrap();
+    ms.insert(
+        "local",
+        "system.replset",
+        vec![enc(&bson::doc! {"_id": "rs0"})],
+        true,
+    )
+    .unwrap();
+    for store in [&st, &ms] {
+        for i in 0..5 {
+            store
+                .insert_one("app", "c", &enc(&bson::doc! {"_id": i}))
+                .unwrap();
+        }
+        store.stable_checkpoint().unwrap();
+        assert_eq!(store.stable_checkpoint_seq(), store.oplog_tail_seq());
+    }
+    // The standalone holds no stable timestamp for mongod to find; the
+    // member's holds the newest entry's.
+    assert_eq!(st.stable_timestamp_hex().unwrap(), "0");
+    assert_ne!(ms.stable_timestamp_hex().unwrap(), "0");
+    drop((st, ms));
+    let _ = std::fs::remove_dir_all(&standalone);
+    let _ = std::fs::remove_dir_all(&member);
+}
+
+/// RM-808: the mode a store is opened in sets its tables' logging as mongod's
+/// `setTableLogging` does: a member's unlogged (and timestamped), a
+/// standalone's logged, whichever mode the store was made in. Nothing is lost
+/// in either direction.
+#[test]
+fn the_tables_follow_the_mode_the_store_is_opened_in() {
+    let home = temp_home();
+    let options = |member: bool| secantus_storage::StorageOptions {
+        replica_set: Some(member),
+        oplog_nonlogged: Some(false),
+        ..secantus_storage::StorageOptions::default()
+    };
+    let mut expect = 0;
+    for member in [true, false, false, true, false, true] {
+        let st = Storage::open_with_options(home.to_str().unwrap(), &options(member)).unwrap();
+        assert_eq!(
+            st.is_timestamped(),
+            member,
+            "the tables are unlogged only for a member"
+        );
+        assert_eq!(
+            st.collection_count_at_most("app", "c", 1000).unwrap(),
+            Some(expect)
+        );
+        for _ in 0..5 {
+            st.insert_one("app", "c", &enc(&bson::doc! {"_id": expect as i32}))
+                .unwrap();
+            expect += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// RM-797: a replica-set member's clean close keeps its stable checkpoint:
+/// mongod opens the store as that set's member and resumes its clock from
+/// the oplog.
+#[test]
+fn a_replica_set_members_close_keeps_its_stable_timestamp() {
+    let home = temp_home();
+    let options = secantus_storage::StorageOptions {
+        data_nonlogged: Some(true),
+        oplog_nonlogged: Some(false),
+        ..secantus_storage::StorageOptions::default()
+    };
+    {
+        let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+        st.insert(
+            "local",
+            "system.replset",
+            vec![enc(&bson::doc! {"_id": "rs0"})],
+            true,
+        )
+        .unwrap();
+        st.insert_one("app", "c", &enc(&bson::doc! {"_id": 1}))
+            .unwrap();
+    }
+    {
+        let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+        assert_ne!(st.open_record().recovery_timestamp, 0);
+    }
     let _ = std::fs::remove_dir_all(&home);
 }
 

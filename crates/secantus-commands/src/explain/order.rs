@@ -755,6 +755,7 @@ fn consult<'a>(
         hint: plan::Hint::None,
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -858,6 +859,7 @@ impl plan::CacheHook for ReadCache<'_> {
             projection: self.ask.asked.projection,
             collation: q.collation,
             distinct: if top { self.ask.asked.distinct } else { None },
+            distinct_backward: false,
             // The subplanner plans a branch in the classic engine (so `q.sbe`
             // is false for it), but keys it by whether the query runs in SBE.
             sbe: if branch { self.ask.asked.sbe } else { q.sbe },
@@ -1040,12 +1042,20 @@ fn estimated_size(
             *tags.get_mut(i)? = ClauseTag::One(one.clone());
         }
     } else {
-        let (at, branches) = plan::or_tags(q, winner)?;
-        let branches = branches
+        let or = plan::or_tags(q, winner)?;
+        let branches = or
+            .branches
             .iter()
             .map(|ix| copy(ix))
             .collect::<Option<Vec<_>>>()?;
-        *tags.get_mut(at)? = ClauseTag::Or(branches);
+        *tags.get_mut(or.at)? = ClauseTag::Or(branches);
+        for (clause, dests) in &or.pushdowns {
+            let dests = dests
+                .iter()
+                .map(|ix| copy(ix))
+                .collect::<Option<Vec<_>>>()?;
+            *tags.get_mut(*clause)? = ClauseTag::Pushdown(dests);
+        }
     }
     let tree = super::entry_size::tagged_tree(q.canonical, &clauses, &tags)?;
     let size = super::entry_size::estimate(&layout, created_from, creation, &tree)?;
@@ -1077,6 +1087,7 @@ pub(crate) fn through_cache(
         hint: plan::Hint::None,
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -1270,6 +1281,7 @@ fn planned_stream(
         hint,
         collation: ask.collation,
         min_max: flags.min_max,
+        clustered_ends: None,
         return_key: flags.return_key,
         show_record_id: flags.show_record_id,
         batch_size,
@@ -1289,7 +1301,7 @@ fn planned_stream(
         if !tries || !sorts || mentions_geo(ask.filter) {
             return Ok(None);
         }
-        match tried(storage, ask, &query, &catalog, &canonical)? {
+        match tried(storage, ask, &query, &catalog, &canonical, false)? {
             Some(tried) => tried,
             None => return Ok(None),
         }
@@ -1323,16 +1335,19 @@ fn planned_stream(
 /// documents the query matches now and through the plan cache, with what
 /// the trial left buffered. `None`: the store does not offer the matched
 /// set, or the trial cannot run over it.
-fn tried(
+pub(super) fn tried(
     storage: &dyn Storage,
     ask: &Ask,
     query: &Query,
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
+    lazy: bool,
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     // A trial that can run the filters itself reads only what its plans
     // reach, as mongod's does (RM-610); otherwise it is given every match.
-    let lazy = trial_runs_filters(ask, query, catalog);
+    // (`lazy`: the collection offers no matched set, as a time-series
+    // collection's buckets, and its trial runs the filters itself.)
+    let lazy = lazy || trial_runs_filters(ask, query, catalog);
     let rows = if lazy {
         None
     } else {
@@ -1443,6 +1458,10 @@ pub(crate) fn near_stream(
     if !storage.can_stream(ask.db, ask.coll)? || ask.sort.is_some_and(|s| !s.is_empty()) {
         return Ok(None);
     }
+    // A hinted scan of the whole index is no near search: read in full.
+    if hinted.is_some() && hinted_near_scans_whole_index(storage, ask, &near)? {
+        return Ok(None);
+    }
     let index = match hinted {
         Some(ix) => Some(ix),
         None => geo::near_index(storage, ask.db, ask.coll, &near.field, &near.near)?,
@@ -1498,7 +1517,10 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         Some(_) => None,
         None => geo::hinted_geo(storage, ask.db, ask.coll, ask.hint)?,
     };
-    let store_hint = if near_index.is_some() || hinted_geo.is_some() {
+    let store_hint = if near_index.is_some()
+        || hinted_geo.is_some()
+        || (near.is_none() && geo::hinted_whole_hashed(storage, ask.db, ask.coll, ask.hint)?)
+    {
         None
     } else {
         ask.hint
@@ -1522,6 +1544,27 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     if let Some(near) = &near {
         if via.take().is_some() {
             rows.sort_unstable_by_key(|(recordid, _)| recordid.clone());
+        }
+        // Hinted to a geo index whose leading field no predicate bounds,
+        // mongod plans no near search but a FETCH over a scan of the whole
+        // index, the `$near` its filter: the documents come in the index's
+        // key order, not nearest first (measured 8.2.11, 2026-11-29, RM-785).
+        if let Some(ix) = &near_index {
+            if hinted_near_scans_whole_index(storage, ask, near)? {
+                // Its bounds are `[MinKey, MaxKey]` on every field, whatever
+                // the query: the scan is asked with no predicate.
+                let scan = geo::scan(
+                    storage,
+                    ask.db,
+                    ask.coll,
+                    &Document::new(),
+                    Some(ix.clone()),
+                    true,
+                )?;
+                if let Some(ordered) = scan.and_then(|scan| scan.order(rows.clone())) {
+                    return Ok(Some(sorted_over(storage, ordered, ask)?));
+                }
+            }
         }
         let index = match near_index {
             Some(ix) => Some(ix),
@@ -1586,6 +1629,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         hint: hint.clone(),
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -1907,6 +1951,7 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         hint,
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -2116,6 +2161,7 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
         hint,
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -2571,6 +2617,7 @@ pub(crate) fn counted_plan(
         hint,
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -2581,7 +2628,7 @@ pub(crate) fn counted_plan(
         trial: None,
     };
     let contested = plan::contested(&query, &catalog);
-    if contested && !tries_write(ask, planned, &query, &catalog) {
+    if contested && !tries_write(ask, planned) {
         return Ok(None);
     }
     let plan = match planned {
@@ -2590,15 +2637,42 @@ pub(crate) fn counted_plan(
             multi,
             upsert,
             returns,
-        } if contested => tried_write(
-            storage,
-            ask,
-            &query,
-            &catalog,
-            &canonical,
-            (delete, multi, upsert, returns),
-        )?,
+        } if contested => {
+            let Some(plan) = tried_write(
+                storage,
+                ask,
+                &query,
+                &catalog,
+                &canonical,
+                (delete, multi, upsert, returns),
+            )?
+            else {
+                return Ok(None);
+            };
+            plan
+        }
+        Planned::Count { .. } if contested => {
+            let Some(plan) =
+                tried_by_cache(storage, ask, &query, &catalog, &canonical, false, |q| {
+                    plan::count(q, &catalog)
+                })?
+            else {
+                return Ok(None);
+            };
+            plan
+        }
         Planned::Count { .. } => plan::count(&query, &catalog),
+        Planned::Distinct(key) if contested => {
+            let asked = !ask.filter.is_empty();
+            let Some(plan) =
+                tried_by_cache(storage, ask, &query, &catalog, &canonical, false, |q| {
+                    plan::distinct(q, &catalog, key, asked)
+                })?
+            else {
+                return Ok(None);
+            };
+            plan
+        }
         Planned::Distinct(key) => plan::distinct(&query, &catalog, key, !ask.filter.is_empty()),
         Planned::Write {
             delete,
@@ -2629,16 +2703,17 @@ pub(crate) fn counted_plan(
 /// read: a write, which mongod tries over what its candidate plans reach
 /// and then writes each document the winner returns, so that a write of
 /// many out of time part-way has written some (RM-390) and a write of one
-/// reads only as far as its document (RM-610). Not when the trial cannot
-/// run the filters itself ([`trial_runs_filters`]), which would leave the
-/// write to plan through the cache a second time.
-fn tries_write(
-    ask: &Ask,
-    planned: Planned,
-    query: &Query,
-    catalog: &[Arc<super::IndexInfo>],
-) -> bool {
-    matches!(planned, Planned::Write { .. }) && trial_runs_filters(ask, query, catalog)
+/// reads only as far as its document (RM-610); or a `distinct` or a
+/// `count`, whose line
+/// counts what the winner examined (RM-363). A write's trial runs the
+/// filters itself ([`trial_can_run_filters`]), an index intersection among
+/// its candidates included (RM-363): it is not given every match first,
+/// which would read them all before the first write.
+fn tries_write(ask: &Ask, planned: Planned) -> bool {
+    match planned {
+        Planned::Write { .. } => trial_can_run_filters(ask),
+        Planned::Distinct(_) | Planned::Count { .. } => !mentions_geo(ask.filter),
+    }
 }
 
 /// Whether mongod's trial of a contested read can be run here over only
@@ -2648,11 +2723,16 @@ fn tries_write(
 /// variables the trial's filters are not given, and candidates that each
 /// read through one index (no index intersection, no rooted `$or`).
 fn trial_runs_filters(ask: &Ask, query: &Query, catalog: &[Arc<super::IndexInfo>]) -> bool {
+    trial_can_run_filters(ask) && plan::single_index_candidates(query, catalog)
+}
+
+/// Whether a trial can run `ask`'s filters itself, whatever its candidates:
+/// no hint, no sort, no geo predicate, no `$expr`.
+fn trial_can_run_filters(ask: &Ask) -> bool {
     ask.hint.is_none()
         && ask.sort.is_none_or(|s| s.is_empty())
         && !mentions_geo(ask.filter)
         && !mentions_expr(ask.filter)
-        && plan::single_index_candidates(query, catalog)
 }
 
 /// Whether `filter` holds an `$expr` anywhere.
@@ -2679,7 +2759,25 @@ fn tried_write(
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
     (delete, multi, upsert, returns): (bool, bool, bool, bool),
-) -> Result<Node, StorageError> {
+) -> Result<Option<Node>, StorageError> {
+    tried_by_cache(storage, ask, query, catalog, canonical, true, |q| {
+        plan::write(q, catalog, delete, multi, upsert, returns)
+    })
+}
+
+/// A contested read's plan chosen by mongod's trial through the plan
+/// cache, over only what each candidate's scan reaches: a write's
+/// ([`tried_write`]) or a `distinct`'s, whose line then counts what the
+/// winner examined (RM-363).
+fn tried_by_cache(
+    storage: &dyn Storage,
+    ask: &Ask,
+    query: &Query,
+    catalog: &[Arc<super::IndexInfo>],
+    canonical: &Document,
+    write: bool,
+    build: impl FnOnce(&Query) -> Node,
+) -> Result<Option<Node>, StorageError> {
     let ask = Ask {
         db: ask.db,
         coll: ask.coll,
@@ -2694,27 +2792,39 @@ fn tried_write(
             ..ask.asked
         },
     };
+    // A trial that cannot run the filters itself (an index intersection
+    // among the candidates, an `$expr`) is given every match, as a
+    // `find`'s is ([`tried`]); a write's runs them, an intersection
+    // included ([`tries_write`]).
+    let rows = if trial_runs_filters(&ask, query, catalog) || write {
+        None
+    } else {
+        match storage.matching_rows(
+            ask.db,
+            ask.coll,
+            ask.filter,
+            ask.hint,
+            ask.collation,
+            ask.vars,
+        )? {
+            Some(matched) => Some(matched.rows),
+            None => return Ok(None),
+        }
+    };
     let hook = ReadCache::new(storage, &ask, canonical.clone(), catalog_of(storage, &ask)?)?;
-    let whole = Lazy::new(storage, &ask, None, catalog, canonical);
+    let whole = Lazy::new(storage, &ask, rows.as_ref(), catalog, canonical);
     let trial = plan::Trial {
         total: None,
-        matched: None,
+        matched: rows.as_ref().map(|r| r.len()),
         whole: &whole,
         ranked: Default::default(),
         cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
         cached_ran: Default::default(),
     };
-    let plan = plan::write(
-        &Query {
-            trial: Some(&trial),
-            ..query.clone()
-        },
-        catalog,
-        delete,
-        multi,
-        upsert,
-        returns,
-    );
+    let plan = build(&Query {
+        trial: Some(&trial),
+        ..query.clone()
+    });
     // The write ran the plan cache's active plan, or a trial's winner.
     if hook.is_some() {
         let from_plan_cache = trial.cached_ran.get();
@@ -2723,7 +2833,7 @@ fn tried_write(
             from_plan_cache,
         });
     }
-    Ok(plan)
+    Ok(Some(plan))
 }
 
 /// What a write's read of its documents found, run as mongod's plan runs
@@ -3075,4 +3185,26 @@ pub(crate) fn find_counted(
         docs_examined: all.docs_examined,
         sort_input: stream.take_sort_input(),
     }))
+}
+
+/// Whether a `$near` hinted to a geo index is planned by mongod as a scan of
+/// the whole index: no predicate bounds a field ahead of the geo one, the
+/// case it refuses unhinted (`plan::near_refusal`; RM-783, RM-785).
+fn hinted_near_scans_whole_index(
+    storage: &dyn Storage,
+    ask: &Ask<'_>,
+    near: &crate::near::Found,
+) -> Result<bool, StorageError> {
+    let catalog = crate::explain::catalog_of_collection(storage, ask.db, ask.coll)?;
+    let canonical = crate::explain::parsed_query(ask.filter);
+    let implies = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    Ok(crate::explain::near_refusal(
+        &canonical,
+        &near.field,
+        &near.near,
+        &catalog,
+        &implies,
+        ask.collation,
+    )
+    .is_some())
 }

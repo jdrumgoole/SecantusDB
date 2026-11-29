@@ -3,7 +3,8 @@
 The batch entries a one-member replica set's primary writes for an index:
 the MD5 of each batch's KeyString-encoded keys, where batches start and
 end, and the last key checked, over every BSON type an index key can hold
-(Decimal128 aside: see the backlog), compound, descending, multikey,
+(a Decimal128 no double holds exactly by each of mongod's paths, RM-838),
+compound, descending, multikey,
 nested, sparse, partial and collated indexes, and `start` / `end` /
 `maxCount`; and the health-log warning for a missing index.
 """
@@ -15,7 +16,18 @@ import time
 from typing import Any
 
 import pytest
-from bson import Binary, Code, CodecOptions, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from bson import (
+    Binary,
+    Code,
+    CodecOptions,
+    Decimal128,
+    Int64,
+    MaxKey,
+    MinKey,
+    ObjectId,
+    Regex,
+    Timestamp,
+)
 
 from tests.mongod_live.conftest import mongod_rs, rust_mongo, same  # noqa: F401
 
@@ -63,6 +75,32 @@ _TYPES = [
     -65536,
 ]
 
+# A decimal no double holds, by each of `_appendNumberDecimal`'s paths:
+# 15 digits or fewer, a continuation above or below the 15-digit double,
+# past 2**53 (2**55 for a fraction: below it, RM-892) and 2**63, under
+# 2**-255, subnormal, below every double, past every double (RM-838).
+_DECIMALS = [
+    "0.1",
+    "-0.1",
+    "1.23456789012345",
+    "1.234567890123450000",
+    "0.1000000000000000000000000000000001",
+    "-3.141592653589793238462643383279503",
+    "0.09999999999999999999999999999999999",
+    "-123456789012345678",
+    "36028797018963969.25",
+    "1E+25",
+    "-1.000000000000000000000000000000001E+30",
+    "1E-80",
+    "1E-310",
+    "-2.5E-315",
+    "1E-400",
+    "-7E-6176",
+    "1E+300",
+    "1E+400",
+    "-9.999999999999999999999999999999999E+6144",
+]
+
 # (name, documents, key pattern, index options, command options)
 _CASES: list[tuple[str, list[dict], Any, dict, dict]] = [
     ("a", [{"_id": i, "x": i % 3} for i in range(5)], "x", {}, {"maxDocsPerBatch": 2}),
@@ -79,6 +117,20 @@ _CASES: list[tuple[str, list[dict], Any, dict, dict]] = [
         [("y", 1), ("x", -1)],
         {},
         {"maxDocsPerBatch": 4},
+    ),
+    (
+        "decimals",
+        [{"_id": i, "x": Decimal128(v)} for i, v in enumerate(_DECIMALS)],
+        "x",
+        {},
+        {"maxDocsPerBatch": 1},
+    ),
+    (
+        "decimalsdesc",
+        [{"_id": i, "x": Decimal128(v)} for i, v in enumerate(_DECIMALS)],
+        [("x", -1)],
+        {},
+        {"maxDocsPerBatch": 1},
     ),
     ("desc", [{"_id": 1, "x": 1}], [("x", -1)], {}, {}),
     (

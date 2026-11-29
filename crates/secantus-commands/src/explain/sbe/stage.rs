@@ -3,6 +3,7 @@
 //! each one keeps (`PlanStageStats` / `SpecificStats`), and printed as
 //! mongod's `debugPrint` prints them.
 
+use super::corr;
 use super::expr::{compare, Env, Expr, Slot, Value};
 use bson::{Bson, Document};
 use std::cmp::Ordering;
@@ -27,6 +28,13 @@ pub(crate) enum AggFn {
     /// `addToArrayCapped(e, cap)` / `addToSetCapped(e, cap)`.
     AddToArray(i32),
     AddToSet(i32),
+    /// `addToSet(e)`: a `$lookup`'s foreign key set (`aggSetUnion` merges
+    /// its spills).
+    AddToSetUncapped,
+    /// `collAddToSet(collator, e)`: the same under the collator in the
+    /// slot (`aggCollSetUnion` merges its spills); the active collation
+    /// is the collator's.
+    CollAddToSet(Slot),
 }
 
 impl AggFn {
@@ -41,11 +49,13 @@ impl AggFn {
             AggFn::Max => "max",
             AggFn::AddToArray(_) => "addToArrayCapped",
             AggFn::AddToSet(_) => "addToSetCapped",
+            AggFn::AddToSetUncapped => "addToSet",
+            AggFn::CollAddToSet(_) => "collAddToSet",
         }
     }
 
     /// The accumulator's state after one more row whose argument is `v`.
-    fn step(&self, state: Value, v: Value) -> Value {
+    pub(super) fn step(&self, state: Value, v: Value) -> Value {
         match self {
             AggFn::Count => Some(Bson::Int64(match state {
                 Some(Bson::Int64(n)) => n + 1,
@@ -91,6 +101,21 @@ impl AggFn {
                     }
                 }
             },
+            AggFn::AddToSetUncapped | AggFn::CollAddToSet(_) => {
+                let mut items = match state {
+                    Some(Bson::Array(a)) => a,
+                    _ => vec![],
+                };
+                if let Some(x) = v {
+                    if !items
+                        .iter()
+                        .any(|y| secantus_core::order::cmp(y, &x) == Ordering::Equal)
+                    {
+                        items.push(x);
+                    }
+                }
+                Some(Bson::Array(items))
+            }
             AggFn::AddToArray(_) | AggFn::AddToSet(_) => {
                 let mut items = match state {
                     Some(Bson::Array(mut s)) => match s.first_mut() {
@@ -138,6 +163,9 @@ pub(crate) enum Stage {
         record_id: Slot,
         fields: Vec<(String, Slot)>,
         uuid: String,
+        /// A clustered collection's scan between two `_id`s (RM-820): the
+        /// slots of its min and max RecordIds, and the range they bound.
+        range: Option<(Slot, Slot, crate::explain::node::RidRange)>,
     },
     /// `FilterStage`: the rows its predicate holds of.
     Filter {
@@ -173,6 +201,74 @@ pub(crate) enum Stage {
         descending: bool,
         index: String,
         uuid: String,
+        /// Under a fetch (RM-695): the key, snapshot id and index ident
+        /// slots it also reads each entry into.
+        fetch: Option<(Slot, Slot, Slot)>,
+    },
+    /// `ScanStage` as a `seek` of the record whose id is in
+    /// `seek_record_id`, checked against the index entry (snapshot, ident,
+    /// key and key pattern slots), reading top-level `fields`: the inner
+    /// side of the `nlj` a `FETCH` over an index scan builds (RM-695).
+    Seek {
+        node: u32,
+        seek_record_id: Slot,
+        record: Slot,
+        record_id: Slot,
+        snapshot: Slot,
+        ident: Slot,
+        key: Slot,
+        key_pattern: Slot,
+        fields: Vec<(String, Slot)>,
+        uuid: String,
+    },
+    /// `SimpleIndexScanStage` (`ixseek`) over the intervals a `$lookup`'s
+    /// indexed loop join seeks, each one's low and high KeyString in the
+    /// slots `low` and `high` of the row it is correlated with (RM-683).
+    IxSeekBounds {
+        node: u32,
+        low: Slot,
+        high: Slot,
+        record_id: Slot,
+        ident: Slot,
+        key: Slot,
+        snapshot: Slot,
+        index: String,
+        uuid: String,
+        /// The intervals of an index scan of the collection itself
+        /// (RM-831), which the seek runs over in turn; `None` under a
+        /// `$lookup`, whose join runs it.
+        local: Option<std::sync::Arc<LocalSeeks>>,
+    },
+    /// `UniqueRoaringStage`: each record id once (a multikey index returns a
+    /// document once for each of its keys the seeks reach).
+    UniqueRoaring {
+        node: u32,
+        slot: Slot,
+        input: Box<Stage>,
+    },
+    /// `LoopJoinStage` of a `$lookup`'s indexed loop join: the local rows,
+    /// and for each the foreign side `inner`, which seeks the foreign
+    /// index (`index_join.rs`).
+    IndexJoin {
+        node: u32,
+        projects: Vec<Slot>,
+        correlated: Vec<Slot>,
+        outer: Box<Stage>,
+        inner: Box<Stage>,
+        foreign: std::sync::Arc<super::index_join::Foreign>,
+    },
+    /// `SortStage`: the key slots and each one's direction (`true`:
+    /// descending), the slots it outputs, and a top-k limit's slot and
+    /// amount. `limit_expr`, when set, is the expression the plan prints
+    /// for the limit instead of its slot (a skip and a limit both: a `let`
+    /// of their sum).
+    Sort {
+        node: u32,
+        keys: Vec<(Slot, bool)>,
+        outputs: Vec<Slot>,
+        limit: Option<(Slot, i64)>,
+        limit_expr: Option<Expr>,
+        input: Box<Stage>,
     },
     /// `HashAggStage`.
     Group {
@@ -180,6 +276,69 @@ pub(crate) enum Stage {
         keys: Vec<Slot>,
         aggs: Vec<Agg>,
         input: Box<Stage>,
+    },
+    /// `CoScanStage`: one empty row per pull, never at EOF.
+    Coscan { node: u32 },
+    /// `LimitSkipStage` with a literal limit (`limit 1ll`).
+    LimitLit {
+        node: u32,
+        limit: i64,
+        input: Box<Stage>,
+    },
+    /// `UnwindStage`: each element of the array in `input_slot` into
+    /// `out`, its position into `index`; a value that is no array, or an
+    /// empty one, passes once when `preserve`.
+    Unwind {
+        node: u32,
+        input_slot: Slot,
+        out: Slot,
+        index: Slot,
+        preserve: bool,
+        input: Box<Stage>,
+    },
+    /// `BranchStage`: `then_` where the predicate holds of the correlated
+    /// row, else `else_`; each branch's output slots become `outputs`.
+    Branch {
+        node: u32,
+        predicate: Expr,
+        then_slots: Vec<Slot>,
+        else_slots: Vec<Slot>,
+        outputs: Vec<Slot>,
+        then_: Box<Stage>,
+        else_: Box<Stage>,
+    },
+    /// `UnionStage`: each input's rows in turn, an input's slots read into
+    /// `outputs`.
+    Union {
+        node: u32,
+        inputs: Vec<(Vec<Slot>, Stage)>,
+        outputs: Vec<Slot>,
+    },
+    /// `LoopJoinStage` (`nlj inner`): the inner side runs once per outer
+    /// row, reading `correlated` from it.
+    Nlj {
+        node: u32,
+        projects: Vec<Slot>,
+        correlated: Vec<Slot>,
+        outer: Box<Stage>,
+        inner: Box<Stage>,
+    },
+    /// `HashLookupStage`: `inner` yields each foreign record (`inner_value`)
+    /// with its set of join keys (`inner_key`); each `outer` row, with its
+    /// own keys in `outer_key`, gets the array of the records it matches in
+    /// `out` (`addToArray`).
+    HashLookup {
+        node: u32,
+        outer_key: Slot,
+        inner_key: Slot,
+        inner_value: Slot,
+        out: Slot,
+        outer: Box<Stage>,
+        inner: Box<Stage>,
+        /// The foreign collection's documents in record order.
+        foreign: Vec<Document>,
+        /// The slot of the collator the keys are compared under.
+        collator: Option<Slot>,
     },
 }
 
@@ -196,9 +355,27 @@ pub(crate) struct Counted {
     /// The stage was asked for a row after its last one.
     pub eof: bool,
     pub input: Option<Box<Counted>>,
+    /// The counts of a stage with several inputs, or of one run again for
+    /// each row of the stage it is correlated with (`corr.rs`), in order.
+    pub kids: Vec<Counted>,
+    /// How often the stage was opened and closed, where it is not once.
+    pub opens: Option<i64>,
+    pub closes: Option<i64>,
+    /// A `nlj`'s inner side opens and closes; a `branch`'s opens of each
+    /// side.
+    pub inner_opens: i64,
+    pub inner_closes: i64,
+    pub then_opens: i64,
+    pub else_opens: i64,
+    /// A `branch`'s side that is open now, which stays open while it is
+    /// re-opened on the same side.
+    pub side: Option<usize>,
+    /// A `unique_roaring`'s `dupsTested` and `dupsDropped`.
+    pub dups_tested: i64,
+    pub dups_dropped: i64,
 }
 
-type Row = HashMap<Slot, Value>;
+pub(super) type Row = HashMap<Slot, Value>;
 
 /// A group key: the key slots' values under BSON comparison.
 #[derive(Clone, Debug)]
@@ -236,6 +413,15 @@ fn eval(e: &Expr, row: &Row) -> Value {
     e.eval(&mut env)
 }
 
+/// Whether a document's `_id` is within a clustered scan's range.
+fn in_range(d: &Document, r: &crate::explain::node::RidRange) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let id = d.get("_id").cloned().unwrap_or(Bson::Null);
+    let lo = crate::explain::bounds::cmp(&id, &r.min);
+    let hi = crate::explain::bounds::cmp(&id, &r.max);
+    (lo == Greater || (lo == Equal && r.min_incl)) && (hi == Less || (hi == Equal && r.max_incl))
+}
+
 impl Stage {
     pub fn node(&self) -> u32 {
         match self {
@@ -244,6 +430,18 @@ impl Stage {
             | Stage::LimitSkip { node, .. }
             | Stage::Project { node, .. }
             | Stage::IxSeek { node, .. }
+            | Stage::Sort { node, .. }
+            | Stage::Coscan { node }
+            | Stage::LimitLit { node, .. }
+            | Stage::Unwind { node, .. }
+            | Stage::Branch { node, .. }
+            | Stage::Union { node, .. }
+            | Stage::Nlj { node, .. }
+            | Stage::Seek { node, .. }
+            | Stage::IxSeekBounds { node, .. }
+            | Stage::UniqueRoaring { node, .. }
+            | Stage::IndexJoin { node, .. }
+            | Stage::HashLookup { node, .. }
             | Stage::Group { node, .. } => *node,
         }
     }
@@ -258,8 +456,15 @@ impl Stage {
                 record,
                 record_id,
                 fields,
+                range,
                 ..
             } => {
+                // A ranged scan reads only the documents between its ends.
+                let held: Vec<&Document> = docs
+                    .iter()
+                    .filter(|d| range.as_ref().is_none_or(|(_, _, r)| in_range(d, r)))
+                    .collect();
+                let docs = &held[..];
                 let take = demand.map_or(docs.len(), |d| d.min(docs.len()));
                 let eof = demand.is_none_or(|d| docs.len() < d);
                 let rows: Vec<Row> = docs[..take]
@@ -267,7 +472,7 @@ impl Stage {
                     .enumerate()
                     .map(|(i, d)| {
                         let mut row = Row::new();
-                        row.insert(*record, Some(Bson::Document(d.clone())));
+                        row.insert(*record, Some(Bson::Document((*d).clone())));
                         row.insert(*record_id, Some(Bson::Int64(i as i64 + 1)));
                         for (name, slot) in fields {
                             row.insert(*slot, d.get(name).cloned());
@@ -358,7 +563,14 @@ impl Stage {
                 }
                 let exhausted = tested == below.returned;
                 let eof = exhausted && demand.is_none_or(|d| out.len() < d);
-                below.trim(tested, eof);
+                if exhausted {
+                    below.trim(tested, eof);
+                } else {
+                    // Stopped part-way: what is under it counts only the
+                    // rows it was asked for, down to its own inputs (an
+                    // index seek under a fetch, RM-543).
+                    below = input.run(docs, Some(tested as usize)).1;
+                }
                 let n = out.len() as i64;
                 (
                     out,
@@ -418,6 +630,37 @@ impl Stage {
                     },
                 )
             }
+            Stage::Sort {
+                keys, limit, input, ..
+            } => {
+                // A blocking stage: it reads everything under it, then
+                // returns its rows in key order (ties in input order).
+                let (mut rows, below) = input.run(docs, None);
+                rows.sort_by(|a, b| {
+                    for (slot, desc) in keys {
+                        let x = a.get(slot).cloned().flatten();
+                        let y = b.get(slot).cloned().flatten();
+                        let o = compare(&x, &y);
+                        let o = if *desc { o.reverse() } else { o };
+                        if o != Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    Ordering::Equal
+                });
+                let cap = limit.map_or(usize::MAX, |(_, n)| n.max(0) as usize);
+                rows.truncate(cap.min(demand.unwrap_or(usize::MAX)));
+                let n = rows.len() as i64;
+                (
+                    rows,
+                    Counted {
+                        returned: n,
+                        eof: true,
+                        input: Some(Box::new(below)),
+                        ..Counted::default()
+                    },
+                )
+            }
             Stage::Group {
                 keys, aggs, input, ..
             } => {
@@ -462,11 +705,290 @@ impl Stage {
                     },
                 )
             }
+            Stage::HashLookup { .. } => corr::hash_lookup(self, docs, demand),
+            Stage::Nlj { inner, .. } if local_seeks(inner).is_some() => {
+                interval_seeks(self, docs, demand)
+            }
+            Stage::Nlj { outer, inner, .. } if fetch_of(inner).is_some() => {
+                fetch_join(outer, inner, docs, demand)
+            }
+            Stage::IndexJoin { .. } => super::index_join::run(self, docs, demand),
+            Stage::Seek { .. } | Stage::IxSeekBounds { .. } | Stage::UniqueRoaring { .. } => {
+                unreachable!("a seek runs under its join")
+            }
+            Stage::Coscan { .. }
+            | Stage::LimitLit { .. }
+            | Stage::Unwind { .. }
+            | Stage::Branch { .. }
+            | Stage::Union { .. }
+            | Stage::Nlj { .. } => {
+                // Only run inside a `hash_lookup`, once per outer row.
+                let mut counted = Counted::default();
+                let rows = corr::exec(self, &Row::new(), &[], &mut counted);
+                (rows, counted)
+            }
         }
     }
 }
 
+/// The seeks of an index scan of several intervals of the collection
+/// (RM-831).
+#[derive(Debug, PartialEq)]
+pub struct LocalSeeks {
+    /// The index's (top-level) key field and its direction.
+    pub path: String,
+    pub descending: bool,
+    /// Each interval's low and high seek key, in the index's order.
+    pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn local_seeks(inner: &Stage) -> Option<(&Stage, &LocalSeeks)> {
+    match inner {
+        Stage::IxSeekBounds { local: Some(l), .. } => Some((inner, l)),
+        _ => None,
+    }
+}
+
+/// An `nlj` of the intervals an `unwind` of the environment's array yields
+/// (a `project` of each one's ends over the `unwind` of a `limit 1`
+/// `coscan`) and the `ixseek` between each pair (RM-831). The seek lands
+/// on the first entry after the low key and reads on until one is past
+/// the high key: one read more than it returns, for each interval.
+fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec<Row>, Counted) {
+    let Stage::Nlj { inner, .. } = nlj else {
+        unreachable!("checked by the caller")
+    };
+    let Some((
+        Stage::IxSeekBounds {
+            low: low_slot,
+            high: high_slot,
+            record_id,
+            ..
+        },
+        local,
+    )) = local_seeks(inner)
+    else {
+        unreachable!("checked by the caller")
+    };
+    let mut entries: Vec<(Vec<u8>, i64)> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let v = d.get(&local.path).cloned().unwrap_or(Bson::Null);
+        let Ok(key) = crate::key_string::encode_key(&[(&v, local.descending)], None) else {
+            continue;
+        };
+        entries.push((key, i as i64 + 1));
+    }
+    entries.sort();
+    let mut out = Vec::new();
+    let (mut opened, mut reads) = (0_i64, 0_i64);
+    let mut stopped = false;
+    // A reopened seek keeps the EOF an earlier interval reached.
+    let mut any_ended = false;
+    for (low, high) in &local.intervals {
+        if demand.is_some_and(|d| out.len() >= d) {
+            stopped = true;
+            break;
+        }
+        opened += 1;
+        let mut ended = true;
+        for (_, id) in entries
+            .iter()
+            .filter(|(k, _)| k.as_slice() > low.as_slice() && k.as_slice() < high.as_slice())
+        {
+            if demand.is_some_and(|d| out.len() >= d) {
+                ended = false;
+                break;
+            }
+            let mut row = Row::new();
+            row.insert(
+                *low_slot,
+                Some(Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Generic,
+                    bytes: low.clone(),
+                })),
+            );
+            row.insert(
+                *high_slot,
+                Some(Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Generic,
+                    bytes: high.clone(),
+                })),
+            );
+            row.insert(*record_id, Some(Bson::Int64(*id)));
+            out.push(row);
+            reads += 1;
+            // A consumer that has its rows asks the seek no further: it
+            // never reads past the last one (RM-543, a limit).
+            if demand.is_some_and(|d| out.len() >= d) {
+                ended = false;
+                break;
+            }
+        }
+        if ended {
+            reads += 1;
+            any_ended = true;
+        } else {
+            stopped = true;
+            break;
+        }
+    }
+    let n = out.len() as i64;
+    let bounds_eof = !stopped;
+    let coscan = Counted {
+        returned: 1,
+        eof: false,
+        ..Counted::default()
+    };
+    // The `limit 1` is asked again only when the `unwind` runs out of
+    // intervals: a consumer that stopped part-way leaves it short of EOF.
+    let limit = Counted {
+        returned: 1,
+        eof: bounds_eof,
+        input: Some(Box::new(coscan)),
+        ..Counted::default()
+    };
+    let unwind = Counted {
+        returned: opened,
+        eof: bounds_eof,
+        input: Some(Box::new(limit)),
+        ..Counted::default()
+    };
+    let project = Counted {
+        returned: opened,
+        eof: bounds_eof,
+        input: Some(Box::new(unwind)),
+        ..Counted::default()
+    };
+    let seek = Counted {
+        returned: n,
+        reads,
+        keys: n,
+        seeks: opened,
+        opens: Some(opened),
+        closes: Some(opened.min(1)),
+        eof: bounds_eof || any_ended,
+        ..Counted::default()
+    };
+    (
+        out,
+        Counted {
+            returned: n,
+            eof: bounds_eof,
+            kids: vec![project, seek],
+            inner_opens: opened,
+            inner_closes: opened.min(1),
+            ..Counted::default()
+        },
+    )
+}
+
+/// The `seek` under the `limit 1` an `nlj`'s inner side is when it
+/// fetches the documents of an index seek (RM-695).
+fn fetch_of(inner: &Stage) -> Option<&Stage> {
+    let Stage::LimitLit { input, .. } = inner else {
+        return None;
+    };
+    matches!(**input, Stage::Seek { .. }).then_some(&**input)
+}
+
+/// An `nlj` of an index seek and a `limit 1` `seek` of each entry's
+/// document: each outer entry opens the inner side once, whose limit
+/// returns the one document the seek reads and stops it before it is
+/// asked past it; both are closed once, if opened at all.
+fn fetch_join(
+    outer: &Stage,
+    inner: &Stage,
+    docs: &[Document],
+    demand: Option<usize>,
+) -> (Vec<Row>, Counted) {
+    // Each key fetches its one document, so the index scan is pulled only
+    // as far as the consumer asks (RM-543: a limit over the fetch).
+    let (keys, below) = outer.run(docs, demand);
+    let Some(Stage::Seek {
+        seek_record_id,
+        record,
+        record_id,
+        fields,
+        ..
+    }) = fetch_of(inner)
+    else {
+        unreachable!("checked by the caller")
+    };
+    let mut out = Vec::new();
+    for mut row in keys {
+        if demand.is_some_and(|d| out.len() >= d) {
+            break;
+        }
+        let Some(Some(Bson::Int64(id))) = row.get(seek_record_id).cloned() else {
+            continue;
+        };
+        let Some(d) = usize::try_from(id - 1).ok().and_then(|i| docs.get(i)) else {
+            continue;
+        };
+        row.insert(*record, Some(Bson::Document(d.clone())));
+        row.insert(*record_id, Some(Bson::Int64(id)));
+        for (name, slot) in fields {
+            row.insert(*slot, d.get(name).cloned());
+        }
+        out.push(row);
+    }
+    let n = out.len() as i64;
+    let closes = n.min(1);
+    let seek = Counted {
+        returned: n,
+        reads: n,
+        opens: Some(n),
+        closes: Some(closes),
+        ..Counted::default()
+    };
+    // The `limit 1` reaches EOF when the `nlj` asks it past its document,
+    // and keeps it when reopened; a consumer that stopped at the last
+    // document never asked the last opening past it (RM-543).
+    let stopped = demand.is_some_and(|d| out.len() >= d);
+    let limit = Counted {
+        returned: n,
+        opens: Some(n),
+        closes: Some(closes),
+        eof: if stopped { n > 1 } else { n > 0 },
+        input: Some(Box::new(seek)),
+        ..Counted::default()
+    };
+    let eof = below.eof && demand.is_none_or(|d| out.len() < d);
+    (
+        out,
+        Counted {
+            returned: n,
+            eof,
+            kids: vec![below, limit],
+            inner_opens: n,
+            inner_closes: closes,
+            ..Counted::default()
+        },
+    )
+}
+
 impl Counted {
+    /// What a stage that was never opened counted: nothing, down to its
+    /// inputs.
+    pub fn blank(stage: &Stage) -> Counted {
+        Counted {
+            opens: Some(0),
+            closes: Some(0),
+            kids: stage.inputs().into_iter().map(Counted::blank).collect(),
+            ..Counted::default()
+        }
+    }
+
+    /// What the stages under this one counted, in the order its stage
+    /// lists its inputs.
+    pub fn children(&self) -> Vec<&Counted> {
+        if self.kids.is_empty() {
+            self.input.as_deref().into_iter().collect()
+        } else {
+            self.kids.iter().collect()
+        }
+    }
+
     /// What a scan counted when its consumer read only its first `n` rows:
     /// it produced those, and is at EOF only if it was asked past them.
     fn trim(&mut self, n: i64, eof: bool) {
@@ -488,16 +1010,55 @@ impl Stage {
             Stage::LimitSkip { skip: None, .. } => "limit",
             Stage::LimitSkip { .. } => "limitskip",
             Stage::Project { .. } => "project",
+            Stage::Sort { .. } => "sort",
             Stage::Group { .. } => "group",
+            Stage::Coscan { .. } => "coscan",
+            Stage::LimitLit { .. } => "limit",
+            Stage::Unwind { .. } => "unwind",
+            Stage::Branch { .. } => "branch",
+            Stage::Union { .. } => "union",
+            Stage::Nlj { .. } => "nlj",
+            Stage::Seek { .. } => "seek",
+            Stage::IxSeekBounds { .. } => "ixseek",
+            Stage::UniqueRoaring { .. } => "unique_roaring",
+            Stage::IndexJoin { .. } => "nlj",
+            Stage::HashLookup { .. } => "hash_lookup",
+        }
+    }
+
+    /// The stage's inputs, in the order its statistics list them.
+    pub fn inputs(&self) -> Vec<&Stage> {
+        match self {
+            Stage::Branch { then_, else_, .. } => vec![then_, else_],
+            Stage::Union { inputs, .. } => inputs.iter().map(|(_, s)| s).collect(),
+            Stage::Nlj { outer, inner, .. }
+            | Stage::IndexJoin { outer, inner, .. }
+            | Stage::HashLookup { outer, inner, .. } => {
+                vec![outer, inner]
+            }
+            other => other.input().into_iter().collect(),
         }
     }
 
     pub fn input(&self) -> Option<&Stage> {
         match self {
-            Stage::Scan { .. } | Stage::IxSeek { .. } => None,
+            Stage::Scan { .. }
+            | Stage::IxSeek { .. }
+            | Stage::Coscan { .. }
+            | Stage::Branch { .. }
+            | Stage::Union { .. }
+            | Stage::Nlj { .. }
+            | Stage::Seek { .. }
+            | Stage::IxSeekBounds { .. }
+            | Stage::IndexJoin { .. }
+            | Stage::HashLookup { .. } => None,
+            Stage::LimitLit { input, .. }
+            | Stage::Unwind { input, .. }
+            | Stage::UniqueRoaring { input, .. } => Some(input),
             Stage::Filter { input, .. }
             | Stage::LimitSkip { input, .. }
             | Stage::Project { input, .. }
+            | Stage::Sort { input, .. }
             | Stage::Group { input, .. } => Some(input),
         }
     }
@@ -506,7 +1067,11 @@ impl Stage {
 impl Agg {
     /// The accumulator as `group` prints it: `fn(arg)`.
     pub fn call(&self) -> Expr {
-        let mut args: Vec<Expr> = self.arg.iter().cloned().collect();
+        let mut args: Vec<Expr> = match self.func {
+            AggFn::CollAddToSet(c) => vec![Expr::Slot(c)],
+            _ => vec![],
+        };
+        args.extend(self.arg.iter().cloned());
         if let AggFn::AddToArray(cap) | AggFn::AddToSet(cap) = self.func {
             args.push(Expr::Const(Some(Bson::Int32(cap))));
         }
@@ -528,6 +1093,7 @@ mod tests {
     fn a_limit_stops_what_is_under_it() {
         let docs: Vec<_> = (0..5).map(|i| doc! { "a": i }).collect();
         let scan = Stage::Scan {
+            range: None,
             node: 1,
             record: 1,
             record_id: 2,
