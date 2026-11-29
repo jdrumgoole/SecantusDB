@@ -1966,7 +1966,11 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                 let mut bounded = false;
                 for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
                     if let Some((_, tight)) = leaf_bounds(&leaf.pred, ctx) {
-                        bounded = true;
+                        // A negation does not bound a field ahead of the geo
+                        // one: hinted, mongod scans the whole index
+                        // (`near_refusal`; measured 8.2.11, RM-785).
+                        let negated = leaf.pred.keys().next().is_some_and(|k| k == "$not");
+                        bounded |= !(negated && pos < geo.geo_at);
                         if tight != Tight::FetchFilter {
                             absorbed.insert(leaf.clause);
                         }
