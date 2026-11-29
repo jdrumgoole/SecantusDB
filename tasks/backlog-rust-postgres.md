@@ -2223,17 +2223,20 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into a bitmap heap scan]
       Backlog-ID: RP-1149
 
-- [ ] **A WHERE equality written twice on a join's class key is costed
-      twice.** `explain select e.b, k.b from e join k on e.a = k.a where
-      e.a = 3 and e.a = 3` (and the LEFT JOIN form) prices `Seq Scan on e
-      (cost=0.00..20.00 ...)` under a `28.30` Nested Loop here, printing
-      one `Filter: (a = 3)`; a private PostgreSQL 15.20 cluster prices it
-      `17.50` under `25.80`, the two clauses one member of the class
-      (`process_equivalence`) and one qual on the scan. A lone scan, `select
-      b from e where a = 3 and a = 3`, is already `17.50`. Found while
-      working RP-1103.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant written twice is costed once]
-      Backlog-ID: RP-1150
+- [ ] **A join's ON equality written twice is two hash clauses.**
+      `explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a`
+      (`e`, `k` analysed, 1000 rows) prints `Hash Cond: ((e.a = k.a) AND
+      (e.a = k.a))` and `rows=1` here; a private PostgreSQL 15.20 cluster
+      prints `Hash Join (cost=27.50..45.14 rows=1000 width=6)`, `Hash
+      Cond: (e.a = k.a)`, the two clauses one equivalence class
+      (`process_equivalence`) and one join clause. With `where e.a = 3`
+      it is the unpriced Hash Join over the doubled condition here, where
+      PostgreSQL prints the single ON's Nested Loop into `Index Scan using
+      k_pkey`, `Index Cond: (a = 3)`. A repeated WHERE equality is folded
+      on the narrow path (RP-1150, `fold_repeated_equalities`); the ON's
+      keys are collected apart from it. Found while working RP-1150.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join's on equality written twice], tests/backlog/test_rp_explain_costs.py::test_plan[a join's on equality written twice beside a class constant]
+      Backlog-ID: RP-1314
 
 - [ ] **A comma chain whose class a WHERE constant fixes stays Hash
       Joins beside a conjunct over two tables that is not an equality.**

@@ -4355,6 +4355,103 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 3)",
         ],
     ),
+    # Measured likewise: the LEFT join's outer key, the constant written
+    # twice beside the inner key's, and a column outside the join's class
+    # are each one member of their class (`process_equivalence`), costed
+    # and selected once (RP-1150).
+    "a left join's class constant written twice is costed once": (
+        "RP-1150",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 and e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant written twice beside the other key's": (
+        "RP-1150",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 and k.a = 3 and e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's outer equality off the key written twice": (
+        "RP-1150",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a"
+        " where e.a = 3 and e.b = 'v3' and e.b = 'v3'",
+        [
+            "Nested Loop Left Join  (cost=0.28..28.30 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a hash join side's equality written twice": (
+        "RP-1150",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.b = 'v3' and e.b = 'v3'",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v3'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: an ON equality
+    # written twice is one class, one join clause (RP-1314).
+    "a join's on equality written twice": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice beside a class constant": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise: a repeated range is two quals, as
+    # `distribute_qual_to_rels` keeps any clause no class takes.
+    "a range written twice is costed twice": (
+        "RP-1150",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a > 3 and e.a > 3",
+        [
+            "Hash Join  (cost=27.50..50.13 rows=997 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=997 width=7)",
+            "        Filter: ((a > 3) AND (a > 3))",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     "an aggregate over a join's class constant": (
         "RP-1104",
         _ANALYSED,
@@ -12952,6 +13049,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1150",
         "RP-1307",
         "RP-1308",
         "RP-1147",

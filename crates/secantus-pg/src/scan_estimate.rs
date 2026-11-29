@@ -4004,7 +4004,7 @@ impl PgHandler {
         // redundant clause, whose selectivity is 1 (`norm_selec` above 1).
         let (implied, by) = self.narrow_with_implied(j)?;
         let (filters, redundant) = match by {
-            crate::NarrowImplied::Nothing => (j.filter.clone(), false),
+            crate::NarrowImplied::Nothing => (implied.filter.clone(), false),
             crate::NarrowImplied::InnerKey => (implied.filter.clone(), true),
             crate::NarrowImplied::NoJoinClause => return None,
         };
@@ -4200,8 +4200,12 @@ impl PgHandler {
         if !matches!(by, crate::NarrowImplied::InnerKey) {
             return None;
         }
-        let added = implied.filter[j.filter.len()..]
+        // The class's equalities on a key the WHERE did not fix (its
+        // repeats are folded, RP-1150, so they are not a suffix of it).
+        let added = implied
+            .filter
             .iter()
+            .filter(|p| !j.filter.contains(p))
             .map(|p| (p.alias.clone(), p.col.clone()))
             .collect();
         // The outer key the WHERE fixed.
@@ -4305,8 +4309,12 @@ impl PgHandler {
         let (sb, b_above, ib) = side(&j.right)?;
         let plan = secantus_pgplan::joincost::cheapest_nest_loop(sa, sb, 0.0);
         let rows = costsize::clamp_row_est(sa.2 * sb.2);
-        let added = implied.filter[j.filter.len()..]
+        // The class's equalities on a key the WHERE did not fix (its
+        // repeats are folded, RP-1150, so they are not a suffix of it).
+        let added = implied
+            .filter
             .iter()
+            .filter(|p| !j.filter.contains(p))
             .map(|p| (p.alias.clone(), p.col.clone()))
             .collect();
         Some((
