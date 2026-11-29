@@ -1,8 +1,8 @@
 """Gap tests of the divergences found while working RP-1095 (`pg_get_viewdef`
 did not relabel a user domain operand to its base type; fixed): a view
 calling `num_nulls` printed as written and an untyped NULL at an `"any"`
-parameter printed bare (both fixed), an untyped literal at a
-`VARIADIC "any"` parameter is cast to text, an `= ANY` sublink is not
+parameter printed bare, an untyped literal at an `"any"` parameter was
+cast to text (all fixed), an `= ANY` sublink is not
 printed as `IN`, and an `ARRAY[...]` of one domain is typed by its base.
 
 The expected answers were measured on a private, freshly initdb'd
@@ -79,11 +79,49 @@ def test_pg_get_viewdef_labels_an_untyped_null_at_an_any_parameter(dsn: str) -> 
     assert got == (expected, expected)
 
 
-# `"any"` takes an `unknown` constant as it is: printed bare.
-@pytest.mark.backlog("RP-1224")
+# `"any"` takes an `unknown` constant as it is: printed bare. It was cast to
+# text, the rule for a polymorphic `max('x')`.
+@pytest.mark.backlog_fixed("RP-1224")
 def test_pg_get_viewdef_keeps_an_untyped_literal_at_an_any_parameter(dsn: str) -> None:
     got = _viewdefs(dsn, "select concat(t, 'x') as x from p1095")
     expected = " SELECT concat(p1095.t, 'x') AS x\n   FROM p1095;"
+    assert got == (expected, expected)
+
+
+# Every `"any"` parameter: `concat_ws`'s and `format`'s first is text and
+# casts, the rest keep an untyped string bare and label a NULL `unknown`;
+# `pg_typeof("any")` the same.
+@pytest.mark.backlog_fixed("RP-1224")
+def test_pg_get_viewdef_keeps_untyped_literals_at_each_any_parameter(dsn: str) -> None:
+    got = _viewdefs(
+        dsn,
+        "select concat(t, null) as b, concat_ws(',', t, 'y') as c,"
+        " format('%s %s', t, null) as d, pg_typeof('x') as e,"
+        " pg_typeof(null) as f, concat('a', 1) as g, concat_ws(null, t) as h"
+        " from p1095",
+    )
+    expected = (
+        " SELECT concat(p1095.t, NULL::unknown) AS b,\n"
+        "    concat_ws(','::text, p1095.t, 'y') AS c,\n"
+        "    format('%s %s'::text, p1095.t, NULL::unknown) AS d,\n"
+        "    pg_typeof('x') AS e,\n"
+        "    pg_typeof(NULL::unknown) AS f,\n"
+        "    concat('a', 1) AS g,\n"
+        "    concat_ws(NULL::text, p1095.t) AS h\n"
+        "   FROM p1095;"
+    )
+    assert got == (expected, expected)
+
+
+# `count("any")` keeps an untyped literal; `max(anyelement)` resolves it to
+# text.
+@pytest.mark.backlog_fixed("RP-1224")
+def test_pg_get_viewdef_keeps_an_untyped_literal_counted(dsn: str) -> None:
+    got = _viewdefs(dsn, "select count('x') as g, max('x') as h, count(null) as m from p1095")
+    expected = (
+        " SELECT count('x') AS g,\n    max('x'::text) AS h,\n"
+        "    count(NULL::unknown) AS m\n   FROM p1095;"
+    )
     assert got == (expected, expected)
 
 
