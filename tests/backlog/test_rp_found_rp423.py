@@ -258,3 +258,27 @@ def test_an_invalid_regex_in_a_where_is_refused_at_plan_time(dsn: str) -> None:
         ("2201B", "invalid regular expression: parentheses () not balanced"),
         ("2201B", "invalid regular expression: brackets [] not balanced"),
     ]
+
+
+# A regex whose NFA outgrows `REG_MAX_COMPILE_SPACE` is `REG_ETOOBIG`
+# (15.20, found while porting the NFA for RP-423): `(?:a{100}){100}`
+# compiles, `(?:a{255}){255}` does not.
+TOO_COMPLEX = {
+    "select 'a' ~ '^(?:a{255}){255}' as m": (
+        "2201B",
+        "invalid regular expression: regular expression is too complex",
+        None,
+    ),
+    "select regexp_replace('a', '(?:a{255}){255}', 'x') as r": (
+        "2201B",
+        "invalid regular expression: regular expression is too complex",
+        None,
+    ),
+    "select 'a' ~ '(?:a{100}){100}' as m": ([(False,)], ["m"]),
+}
+
+
+@pytest.mark.backlog("RP-1305")
+@pytest.mark.parametrize("query", list(TOO_COMPLEX))
+def test_a_regex_too_complex_to_compile(query: str, dsn: str) -> None:
+    assert answer(dsn, query) == TOO_COMPLEX[query]
