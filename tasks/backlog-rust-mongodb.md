@@ -1171,16 +1171,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A run-time error names the stored document, not the one the read
-      projected.** mongod 8.2.11 reads only the fields a pipeline depends
-      on, and an expression's error names that projection:
-      `{$replaceRoot: {newRoot: "$x.b"}}` over `{_id: 1, x: {a: 1, b: 1}}`
-      is 40228 "... Input document: {x: {b: 1}}", in `aggregate` and in
-      `explain`; behind `{$replaceRoot: {newRoot: "$x"}}` it is the whole
-      new root. This server names the whole stored document. Found
-      2026-11-26 working RM-659.
-      Verify: tests/backlog/test_rm_found_2026_11_14_rm536.py::test_a_run_time_error_names_the_document_the_read_projected
-      Backlog-ID: RM-809
 - [ ] **A `$lookup` that mongod joins by a dynamic indexed loop is
       explained as a classic stage.** mongod 8.2.11 explains a `$lookup` on
       `localField` / `foreignField` as SBE whatever the strategy; this

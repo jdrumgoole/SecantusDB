@@ -48,6 +48,10 @@ pub fn apply_pipeline(
     // key, `$sortArray` -- reads the active collation. A pipeline with none
     // leaves whatever its caller set.
     let _active = coll.map(|c| crate::collation::activate(Some(c)));
+    // The stages a caller ran before this slice (`behind_stages`), taken so
+    // a pipeline nested inside this one (a `$lookup`'s) starts afresh.
+    let behind = BEHIND.with(std::cell::Cell::take);
+    let _behind = BehindStages(behind);
     // A leading `$sort` the caller's query layer runs (RM-315).
     let leading = LEADING_SORT.with(|l| l.take());
     // What mongod's scan keeps of each document: the fields the whole
@@ -511,6 +515,7 @@ pub fn apply_pipeline(
             i += 1;
             continue;
         }
+        let _shape = InputShape::set(shape_behind(behind, input_shape_at(&pipeline[..i])));
         docs = if matches!(name.as_str(), "$match" | "$unwind" | "$redact")
             && memlimit::tracks_reads(i)
         {
@@ -2777,6 +2782,80 @@ fn replace_root_one(doc: &Document, expr: &Bson, vars: &Vars, subject: &str) -> 
     ))
 }
 
+/// What the documents a stage receives are, for the `Input document:` a
+/// `$replaceRoot` error names (RM-809, measured 8.2.11).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The collection's documents, behind only `$match`es: mongod's
+    /// dependency analysis projects them to the paths the stage reads,
+    /// `$x.b` over `{_id: 1, x: {a: 1, b: 1}}` naming `{x: {b: 1}}`.
+    Source,
+    /// A root an earlier `$replaceRoot` / `$replaceWith` built: no
+    /// projection reaches it, so the whole of it is named.
+    Built,
+    /// Anything else: pruned to the top-level fields the stage reads.
+    Other,
+}
+
+fn input_shape_at(before: &[Bson]) -> Shape {
+    if before.iter().all(|st| stage_name_of(st) == "$match") {
+        Shape::Source
+    } else if before
+        .iter()
+        .any(|st| matches!(stage_name_of(st), "$replaceRoot" | "$replaceWith"))
+    {
+        Shape::Built
+    } else {
+        Shape::Other
+    }
+}
+
+/// Run the next pipeline(s) on this thread as the part of a pipeline that
+/// comes behind `before`, for a caller that runs a pipeline a few stages
+/// at a time (the streaming cursor): the [`Shape`] its stages see is the
+/// whole pipeline's, not the slice's.
+pub fn behind_stages(before: &[Bson]) -> impl Drop {
+    BehindStages(BEHIND.with(|b| b.replace(Some(input_shape_at(before)))))
+}
+
+struct BehindStages(Option<Shape>);
+
+impl Drop for BehindStages {
+    fn drop(&mut self) {
+        BEHIND.with(|b| b.set(self.0));
+    }
+}
+
+/// The shape of the stages [`behind_stages`] names, combined with those
+/// before the stage in its own slice.
+fn shape_behind(behind: Option<Shape>, local: Shape) -> Shape {
+    match (behind, local) {
+        (None | Some(Shape::Source), local) => local,
+        (_, Shape::Built) | (Some(Shape::Built), _) => Shape::Built,
+        (Some(Shape::Other), _) => Shape::Other,
+    }
+}
+
+thread_local! {
+    static BEHIND: std::cell::Cell<Option<Shape>> = const { std::cell::Cell::new(None) };
+    static INPUT_SHAPE: std::cell::Cell<Shape> = const { std::cell::Cell::new(Shape::Other) };
+}
+
+/// Sets [`INPUT_SHAPE`] while alive, restoring the previous value on drop.
+struct InputShape(Shape);
+
+impl InputShape {
+    fn set(shape: Shape) -> Self {
+        InputShape(INPUT_SHAPE.with(|w| w.replace(shape)))
+    }
+}
+
+impl Drop for InputShape {
+    fn drop(&mut self) {
+        INPUT_SHAPE.with(|w| w.set(self.0));
+    }
+}
+
 thread_local! {
     /// Whether the pipeline running on this thread is an UPDATE's
     /// (`with_whole_input_documents`).
@@ -2832,7 +2911,8 @@ pub fn with_whole_input_documents<T>(f: impl FnOnce() -> T) -> T {
 /// absent path is omitted rather than rendered null, and a referenced parent
 /// subsumes a referenced child. Mirrors `aggregate._input_document`.
 fn input_document(doc: &Document, expr: &Bson) -> Document {
-    if WHOLE_INPUT.with(std::cell::Cell::get) {
+    let shape = INPUT_SHAPE.with(std::cell::Cell::get);
+    if WHOLE_INPUT.with(std::cell::Cell::get) || shape == Shape::Built {
         // The metadata this server keeps as hidden fields is not part of
         // the document mongod names.
         return doc
@@ -2855,6 +2935,10 @@ fn input_document(doc: &Document, expr: &Bson) -> Document {
                 .any(|other| *other != **p && p.starts_with(&format!("{other}.")))
         })
         .collect();
+    if shape == Shape::Source {
+        let roots: Vec<&str> = roots.iter().map(|p| p.as_str()).collect();
+        return project_paths(doc, &roots);
+    }
     let mut out = Document::new();
     for (key, value) in doc {
         if roots
@@ -2865,6 +2949,56 @@ fn input_document(doc: &Document, expr: &Bson) -> Document {
         }
     }
     out
+}
+
+/// `doc` narrowed to `paths` (none an ancestor of another), in the
+/// document's field order, as mongod's dependency projection builds it: a
+/// path through an array narrows each element that is a document, and an
+/// absent path is left out.
+fn project_paths(doc: &Document, paths: &[&str]) -> Document {
+    let mut out = Document::new();
+    for (key, value) in doc {
+        if key.starts_with("__secantus_meta_") {
+            continue;
+        }
+        let rests: Vec<&str> = paths
+            .iter()
+            .filter_map(|p| {
+                if *p == key {
+                    Some("")
+                } else {
+                    p.strip_prefix(key.as_str())?.strip_prefix('.')
+                }
+            })
+            .collect();
+        if rests.is_empty() {
+            continue;
+        }
+        if rests.contains(&"") {
+            out.insert(key.clone(), value.clone());
+            continue;
+        }
+        if let Some(v) = project_value(value, &rests) {
+            out.insert(key.clone(), v);
+        }
+    }
+    out
+}
+
+fn project_value(value: &Bson, rests: &[&str]) -> Option<Bson> {
+    match value {
+        Bson::Document(d) => Some(Bson::Document(project_paths(d, rests))),
+        Bson::Array(items) => Some(Bson::Array(
+            items
+                .iter()
+                .filter_map(|it| match it {
+                    Bson::Document(_) | Bson::Array(_) => project_value(it, rests),
+                    _ => None,
+                })
+                .collect(),
+        )),
+        _ => None,
+    }
 }
 
 /// Collect the field paths an expression reads. `None` means it reads the WHOLE

@@ -1419,15 +1419,22 @@ impl AggStream {
     ) -> Result<Vec<Document>, CommandError> {
         let mut docs = docs;
         let mut run: Vec<Bson> = Vec::new();
+        let mut from = self.start;
         for i in self.start..self.stages.len() {
             if stage_name(&self.stages[i]) == "$unionWith" {
+                if run.is_empty() {
+                    from = i + 1;
+                }
                 continue;
             }
             let Some(left) = self.counts[i] else {
+                if run.is_empty() {
+                    from = i;
+                }
                 run.push(self.stages[i].clone());
                 continue;
             };
-            docs = self.run_stages(storage, docs, &mut run)?;
+            docs = self.run_stages(storage, docs, &mut run, from)?;
             let skip = stage_name(&self.stages[i]) == "$skip";
             let n = (left.max(0) as usize).min(docs.len());
             if skip {
@@ -1437,7 +1444,7 @@ impl AggStream {
             }
             self.counts[i] = Some(left - n as i64);
         }
-        self.run_stages(storage, docs, &mut run)
+        self.run_stages(storage, docs, &mut run, from)
     }
 
     /// [`run`](Self::run), one stage at a time, with the `getNext` calls
@@ -1479,7 +1486,7 @@ impl AggStream {
                 None if matches!(stage_name(&self.stages[i]), "$match" | "$redact") => {
                     for (doc, t) in items {
                         let mut one = vec![self.stages[i].clone()];
-                        let made = self.run_stages(storage, vec![doc], &mut one)?;
+                        let made = self.run_stages(storage, vec![doc], &mut one, i)?;
                         owed += t;
                         match <[Document; 1]>::try_from(made) {
                             Ok([d]) => passed.push((d, std::mem::take(&mut owed))),
@@ -1491,7 +1498,7 @@ impl AggStream {
                 None if stage_name(&self.stages[i]) == "$unwind" => {
                     for (doc, t) in items {
                         let mut one = vec![self.stages[i].clone()];
-                        let made = self.run_stages(storage, vec![doc], &mut one)?;
+                        let made = self.run_stages(storage, vec![doc], &mut one, i)?;
                         owed += t;
                         for d in made {
                             passed.push((d, std::mem::take(&mut owed)));
@@ -1502,7 +1509,7 @@ impl AggStream {
                     let ticks: Vec<u64> = items.iter().map(|(_, t)| *t).collect();
                     let docs = items.into_iter().map(|(d, _)| d).collect();
                     let mut one = vec![self.stages[i].clone()];
-                    let made = self.run_stages(storage, docs, &mut one)?;
+                    let made = self.run_stages(storage, docs, &mut one, i)?;
                     // The counted stages pass each document on.
                     if made.len() != ticks.len() {
                         self.counted = false;
@@ -1544,11 +1551,15 @@ impl AggStream {
         storage: &dyn Storage,
         docs: Vec<Document>,
         stages: &mut Vec<Bson>,
+        from: usize,
     ) -> Result<Vec<Document>, CommandError> {
         let stages = std::mem::take(stages);
         if docs.is_empty() || stages.is_empty() {
             return Ok(docs);
         }
+        // The stages run here are the pipeline's from `from`: what came
+        // before decides the document a run-time error names (RM-809).
+        let _behind = secantus_core::aggregate::behind_stages(&self.stages[..from]);
         let _command = crate::aggregate::InCommand::enter(&self.ns);
         // The engine markers switch to SBE and back.
         let _engine = secantus_core::sbe::enter(false);
@@ -1646,7 +1657,7 @@ impl StreamCursor for AggStream {
                     continue;
                 }
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
-                let ran = self.run_stages(storage, all, &mut self.stages.clone())?;
+                let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
                 self.out_calls.extend(std::iter::repeat_n(0, ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
                 continue;
