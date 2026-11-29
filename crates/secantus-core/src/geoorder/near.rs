@@ -689,11 +689,15 @@ impl FlatSearch {
         let mut level = conv.bits.saturating_sub(1);
         let mut cut = false;
         let estimate = loop {
-            let ranges = centre_cell
+            // mongod sorts the cells (`std::sort(neighbors)`): the scan
+            // reads its intervals in order, so an unsorted list skips
+            // entries (RM-780).
+            let mut ranges: Vec<(u64, u64)> = centre_cell
                 .vertex_neighbors(level)
                 .iter()
                 .map(|c| (c.hash_min(), c.hash_max()))
                 .collect();
+            ranges.sort_unstable();
             if any_entry(&FieldBounds::Hashes(ranges)) {
                 break conv.size_edge(level);
             }

@@ -1992,11 +1992,19 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     } else {
         assemble(rest)
     };
+    // A `2d` ring scans every key of the other fields and filters them by
+    // the predicates the index decides (a `2dsphere` ring bounds them).
+    let scan_filter = if sphere {
+        None
+    } else {
+        assemble(absorbed.iter().map(|i| parts[*i].clone()).collect())
+    };
     Some(Access {
         scan: Node::GeoNear {
             index: index.clone(),
             sphere,
             clause: parts[at].clone(),
+            scan_filter,
         },
         indexed: fetch_filter.is_some(),
         fetch_filter,

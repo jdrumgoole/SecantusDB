@@ -272,6 +272,9 @@ pub(crate) enum Node {
         sphere: bool,
         /// The `$near` clause, which the search answers.
         clause: Document,
+        /// The predicates a `2d` ring's IXSCAN decides on its keys, as
+        /// mongod lists them as the scan's `filter` (RM-780).
+        scan_filter: Option<Document>,
     },
     Eof(&'static str),
     /// A point lookup through a unique index: `path == value`.

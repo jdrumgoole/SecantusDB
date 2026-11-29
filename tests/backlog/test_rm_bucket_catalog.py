@@ -557,12 +557,14 @@ def _split(client: Any) -> list:
     ]
 
 
-@pytest.mark.backlog("RM-798")
+@pytest.mark.backlog_fixed("RM-798")
 def test_open_and_archived_buckets_split_as_mongod_counts_them(tmp_path: pathlib.Path) -> None:
     """mongod 8.2.11 (measured 2026-11-25): a measurement for metadata 0 at
     `t`, after that series' bucket rolled forward to `t + 2 days`, leaves
     `numBuckets` 5 as here, but `numOpenBuckets` 3 and `numArchivedBuckets`
-    2 (`bucketsManaged` 4); this server counts 4 open and 1 archived."""
+    2 (`bucketsManaged` 4): `numOpenBuckets` is `openBucketsByKey`'s size,
+    so the series' new bucket and the time-backward one it rolls over from
+    count once. This server counted buckets, 4 open and 1 archived."""
     t = dt.datetime(2026, 1, 1)
 
     def probe(client: Any) -> list:
