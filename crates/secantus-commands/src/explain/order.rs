@@ -2651,6 +2651,15 @@ pub(crate) fn counted_plan(
             };
             plan
         }
+        Planned::Count { .. } if contested => {
+            let Some(plan) = tried_by_cache(storage, ask, &query, &catalog, &canonical, |q| {
+                plan::count(q, &catalog)
+            })?
+            else {
+                return Ok(None);
+            };
+            plan
+        }
         Planned::Count { .. } => plan::count(&query, &catalog),
         Planned::Distinct(key) if contested => {
             let asked = !ask.filter.is_empty();
@@ -2692,7 +2701,8 @@ pub(crate) fn counted_plan(
 /// read: a write, which mongod tries over what its candidate plans reach
 /// and then writes each document the winner returns, so that a write of
 /// many out of time part-way has written some (RM-390) and a write of one
-/// reads only as far as its document (RM-610); or a `distinct`, whose line
+/// reads only as far as its document (RM-610); or a `distinct` or a
+/// `count`, whose line
 /// counts what the winner examined (RM-363). Not when the trial cannot
 /// run the filters itself ([`trial_runs_filters`]), which would leave the
 /// write to plan through the cache a second time.
@@ -2704,8 +2714,7 @@ fn tries_write(
 ) -> bool {
     match planned {
         Planned::Write { .. } => trial_runs_filters(ask, query, catalog),
-        Planned::Distinct(_) => !mentions_geo(ask.filter),
-        Planned::Count { .. } => false,
+        Planned::Distinct(_) | Planned::Count { .. } => !mentions_geo(ask.filter),
     }
 }
 

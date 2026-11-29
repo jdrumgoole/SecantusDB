@@ -2450,7 +2450,9 @@ fn index_plans(
     catalog: &[Arc<IndexInfo>],
     filter: Option<Document>,
 ) -> Vec<(Access, Option<Preference>)> {
-    if q.min_max || q.keys_only || q.wanted.is_some() {
+    // A `count`'s read (`keys_only`) has its candidates tried only where a
+    // trial is to hand: the counted read of a contested `count` (RM-363).
+    if q.min_max || (q.keys_only && q.trial.is_none()) || q.wanted.is_some() {
         return Vec::new();
     }
     let hinted = match &q.hint {
