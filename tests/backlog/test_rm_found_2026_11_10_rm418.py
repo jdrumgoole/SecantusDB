@@ -242,11 +242,22 @@ INDEXED_FINDS = [
     _find(filter={"x": 1, "y": 1}),
     _find(filter={"x": {"$gte": 1, "$lt": 3}}),
     _find(filter={"x": {"$in": [1, 3]}, "y": 0}),
+    _find(filter={"x": {"$gte": 1}}, limit=2),
+    _find(filter={"x": {"$gte": 1}}, skip=1),
+    _find(filter={"x": {"$gte": 1}}, skip=1, limit=2),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, skip=1),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, limit=2),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$in": [1, 3]}}, limit=1),
+    _find(filter={"x": {"$in": [1, 3]}}, skip=1),
+    _find(filter={"x": {"$in": [1, 3]}}, skip=1, limit=1),
 ]
 
 
 @pytest.mark.backlog_fixed("RM-543")
-@pytest.mark.parametrize("cmd", INDEXED_FINDS, ids=lambda c: str(c["filter"]))
+@pytest.mark.parametrize(
+    "cmd", INDEXED_FINDS, ids=lambda c: str({k: v for k, v in c.items() if k != "find"})
+)
 def test_sbe_indexed_find_is_mongods(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
@@ -255,7 +266,8 @@ def test_sbe_indexed_find_is_mongods(
     """An index-served `find` under `queryFramework: "sbe"` was explained
     in the classic shape; it now prints and runs as mongod's `nlj` of an
     `ixseek` and a `limit 1` `seek` of each document, under a `filter` of
-    what the index left of the query."""
+    what the index left of the query, and under its skip and limit (a skip
+    with no filter over it planned over the `ixseek`)."""
     assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)
 
 

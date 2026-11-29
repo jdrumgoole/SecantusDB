@@ -10,9 +10,9 @@
 //! or the projected one. A sort on top-level fields is built, with a
 //! simple projection under or over it (`build_sorted`, RM-543). A
 //! projection of paths is a `PROJECTION_DEFAULT`, its levels nested
-//! `MakeObj` specs. An index-served `find` with no sort, paging or
-//! projection is the `nlj` of a `FETCH` over an `IXSCAN` (`group.rs`'s
-//! `fetch_scan`, RM-543); with any of them it is not built (`None`), nor a
+//! `MakeObj` specs. An index-served `find` with no sort or projection is
+//! the `nlj` of a `FETCH` over an `IXSCAN` (`group.rs`'s `fetch_scan`,
+//! RM-543), under its skip and limit; with either it is not built (`None`), nor a
 //! sort on a path, nor a projection of a computed field or a `$` operator.
 //!
 //! The same plan is what mongod runs for a `distinct`, and for an

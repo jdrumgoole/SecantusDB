@@ -2815,13 +2815,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 && s.min_max.is_none()
                 && !s.return_key
                 && !s.show_record_id;
-            // An index-served `find` with no sort, paging or projection
-            // (RM-543): the `nlj` of a `FETCH` over an `IXSCAN`, its filter
-            // what the index left of the query.
+            // An index-served `find` with no sort or projection (RM-543):
+            // the `nlj` of a `FETCH` over an `IXSCAN`, its filter what the
+            // index left of the query, under its skip and limit.
             let seek = (own_read
                 && sorted.is_none()
-                && s.skip == 0
-                && s.limit == 0
                 && s.projection.as_ref().is_none_or(Document::is_empty))
             .then(|| find_fetch_seek(&plan))
             .flatten();
@@ -3117,19 +3115,30 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
 /// `queryFramework: "sbe"` (RM-543), with or without a filter of its own:
 /// the `nlj` of [`fetch_seek`], over the indexes [`count_seek`] serves.
+///
+/// A skip with no filter over it is planned under the `FETCH`, over the
+/// `IXSCAN` (`skip_under`); a limit, and a skip under a filtered `FETCH`,
+/// stay over it.
 fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
-    let Node::Fetch { filter, input } = plan else {
+    let Node::Fetch { filter, input } = plan.without_paging() else {
         return None;
     };
-    let Node::IxScan(ix) = &**input else {
-        return None;
+    let (ix, skip_under) = match &**input {
+        Node::IxScan(ix) => (ix, false),
+        Node::Skip(_, inner) if filter.is_none() => match &**inner {
+            Node::IxScan(ix) => (ix, true),
+            _ => return None,
+        },
+        _ => return None,
     };
     if !seekable(ix) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, filter.clone(), true)
+    let mut seek = index_seek(ix, described, filter.clone(), true)?;
+    seek.skip_under = Some(skip_under);
+    Some(seek)
 }
 
 /// The seek keys of the intervals of `ix`, in the index's order: one for
@@ -3195,6 +3204,7 @@ fn index_seek(
         described,
         fetch_filter,
         fetched,
+        skip_under: None,
         intervals,
     })
 }
