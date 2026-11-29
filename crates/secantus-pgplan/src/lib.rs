@@ -54760,16 +54760,10 @@ fn plan_create_rule(r: &pg_query::protobuf::RuleStmt) -> Result<Statement> {
         Ok(CmdType::CmdInsert) => "INSERT",
         Ok(CmdType::CmdUpdate) => "UPDATE",
         Ok(CmdType::CmdDelete) => "DELETE",
-        Ok(CmdType::CmdSelect) => {
-            // An ON SELECT rule turns a table into a view: `_RETURN` only.
-            if r.rulename != "_RETURN" {
-                return Err(Error::Sqlstate(
-                    "42P17",
-                    format!("view rule for \"{table}\" must be named \"_RETURN\""),
-                ));
-            }
-            "SELECT"
-        }
+        // An ON SELECT rule turns a table into a view; its `_RETURN` name
+        // is checked once the relation is found and the action analysed,
+        // as `DefineQueryRewrite` does (RP-1217).
+        Ok(CmdType::CmdSelect) => "SELECT",
         _ => return Err(Error::Unsupported("this rule event".into())),
     };
     let condition = r.where_clause.as_deref().map(deparse_expr).transpose()?;

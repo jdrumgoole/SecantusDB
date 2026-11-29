@@ -3,7 +3,8 @@ operation's unmatched column types were not refused by a statement that only
 analyses its query; fixed): a set operation's untyped literal was read as
 the other side's type only when the set operation ran (RP-1216, fixed), and
 after a later column's type mismatch (RP-1357, fixed), and `CREATE RULE`
-on a missing relation reports a position PostgreSQL does not.
+on a missing relation reported a position PostgreSQL does not (RP-1217,
+fixed).
 
 An answer is `(sqlstate, message, position)` for an error, or the command
 tag. The expected answers were measured on PostgreSQL 15.20, and none needs
@@ -86,10 +87,21 @@ def test_set_op_readable_literal_still_explains(dsn: str) -> None:
     assert answer(dsn, "explain select '5' union select 1") == "EXPLAIN"
 
 
-@pytest.mark.backlog("RP-1217")
-def test_create_rule_missing_relation_unpositioned(dsn: str) -> None:
-    """`DefineRule` opens the relation by name: no position."""
-    assert answer(dsn, "create rule r1089 as on insert to nosuch1089 do instead nothing") == (
+# `DefineRule` opens the relation by name (`RangeVarGetRelid`) before
+# anything else, an ON SELECT rule's `_RETURN` name included.
+MISSING_RULE_RELATION = [
+    "create rule r1089 as on insert to nosuch1089 do instead nothing",
+    "create rule r1089 as on insert to nosuch1089 where new.x > 0 do instead nothing",
+    'create rule "_RETURN" as on select to nosuch1089 do instead select 1',
+]
+
+
+@pytest.mark.backlog_fixed("RP-1217")
+@pytest.mark.parametrize("query", MISSING_RULE_RELATION)
+def test_create_rule_missing_relation_unpositioned(dsn: str, query: str) -> None:
+    """`DefineRule` opens the relation by name: the 42P01 had a position
+    (the relation's name); it has none."""
+    assert answer(dsn, query) == (
         "42P01",
         'relation "nosuch1089" does not exist',
         None,

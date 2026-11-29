@@ -85,6 +85,12 @@ impl PgHandler {
 
     pub(crate) fn create_rule(&self, rule: Rule, replace: bool) -> PgWireResult<Vec<Response>> {
         let is_view = self.views()?.iter().any(|(n, _)| *n == rule.table);
+        // `DefineRule` finds the relation first, by name (`RangeVarGetRelid`,
+        // outside any expression): before the actions are analysed, and
+        // with no position (RP-1217).
+        if !is_view && self.lookup(&rule.table).is_none() {
+            return Err(self.rule_relation_missing(&rule));
+        }
         // transformRuleStmt and DefineQueryRewrite's checks come before the
         // rule's name is looked up (RP-282).
         let relid = if is_view {
@@ -99,8 +105,8 @@ impl PgHandler {
         if rule.event == "SELECT" && !is_view {
             return self.convert_table_to_view(&rule);
         }
-        if self.lookup(&rule.table).is_none() && !is_view {
-            return Err(Self::relation_missing(&rule.table));
+        if rule.event == "SELECT" {
+            Self::require_return_rule_name(&rule)?;
         }
         let key = rule_key(&rule.table, &rule.name);
         let exists = self
@@ -153,6 +159,65 @@ impl PgHandler {
         Ok(vec![Response::Execution(Tag::new("CREATE RULE"))])
     }
 
+    /// `DefineQueryRewrite`: an ON SELECT rule is named `_RETURN`, checked
+    /// after the action's shape and target list, before the table's
+    /// conversion is (RP-1217).
+    fn require_return_rule_name(rule: &Rule) -> PgWireResult<()> {
+        if rule.name == "_RETURN" {
+            return Ok(());
+        }
+        let bare = rule.table.rsplit('.').next().unwrap_or(&rule.table);
+        Err(Self::user_error(
+            "42P17",
+            format!("view rule for \"{bare}\" must be named \"_RETURN\""),
+        ))
+    }
+
+    /// `RangeVarGetRelid`'s error for the rule's own relation, which it
+    /// raises by name with no position: 3F000 for a schema that does not
+    /// exist, else 42P01 naming the relation as the statement wrote it
+    /// (`public.t` keeps its schema, which the catalog key drops).
+    fn rule_relation_missing(&self, rule: &Rule) -> PgWireError {
+        secantus_pgplan::set_error_unpositioned();
+        let (schema, relname) = self.rule_relation_as_written(rule).unwrap_or_else(|| {
+            match rule.table.rsplit_once('.') {
+                Some((s, r)) => (s.to_string(), r.to_string()),
+                None => (String::new(), rule.table.clone()),
+            }
+        });
+        if schema.is_empty() {
+            return Self::relation_missing(&relname);
+        }
+        if !self.namespaces().iter().any(|(n, _)| *n == schema) {
+            return Self::user_error("3F000", format!("schema \"{schema}\" does not exist"));
+        }
+        Self::relation_missing(&format!("{schema}.{relname}"))
+    }
+
+    /// The rule's `RangeVar` in the running statement's text: `(schema,
+    /// relation)`, the schema empty when the name is bare. `None` when the
+    /// statement is not in its query string (a PL/pgSQL statement).
+    fn rule_relation_as_written(&self, rule: &Rule) -> Option<(String, String)> {
+        use pg_query::protobuf::node::Node as N;
+        let (source, _) = self
+            .statement_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let parsed = pg_query::parse(&source).ok()?;
+        let bare = rule.table.rsplit('.').next().unwrap_or(&rule.table);
+        parsed.protobuf.stmts.iter().find_map(|raw| {
+            match raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                Some(N::RuleStmt(r)) if r.rulename == rule.name => r
+                    .relation
+                    .as_ref()
+                    .filter(|rv| rv.relname == bare)
+                    .map(|rv| (rv.schemaname.clone(), rv.relname.clone())),
+                _ => None,
+            }
+        })
+    }
+
     /// `CREATE RULE "_RETURN" AS ON SELECT TO t DO INSTEAD SELECT ...`:
     /// PostgreSQL 15 turns an EMPTY table with no triggers, indexes or
     /// children into a view, when the SELECT's target list matches its
@@ -177,6 +242,7 @@ impl PgHandler {
                 "event qualifications are not implemented for rules on SELECT".into(),
             ));
         }
+        Self::require_return_rule_name(rule)?;
         let quoted = secantus_pgplan::scalar::quote_identifier(table);
         let not_convertible = |why: &str, hint: Option<&str>| {
             let mut info = ErrorInfo::new(
