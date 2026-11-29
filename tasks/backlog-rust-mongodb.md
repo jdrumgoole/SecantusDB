@@ -2834,26 +2834,22 @@ wrote and stopped (the forward direction of RM-723).
       Verify: tests/backlog/test_rm_index_spec_fidelity.py::test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op
       Backlog-ID: RM-858
 
-- [ ] **A collection's `storageEngine.wiredTiger.configString` is checked
-      and kept, but not applied to the collection's table.** Found closing
-      RM-796 (2026-11-25, mongod 8.2.11), which applied an index's own and a
-      collection's `indexOptionDefaults` one. mongod builds a collection's
-      table from `type=file,memory_page_max=10m,split_pct=90,
-      leaf_value_max=64MB,checksum=on,block_compressor=snappy`, then the
-      collection's `configString`, then `exclusive=true,key_format=q,
-      app_metadata=(formatVersion=1),log=(enabled=true)` (read off
-      WiredTiger's own parse error for `==`, which `create` answers as 2
-      with "22: Invalid argument - Error parsing '...' at offset N"): the
-      string overrides the defaults, `key_format`, `app_metadata`, `log` and
-      `exclusive` it cannot change, and `value_format=S` it can (measured
-      against `collStats`' `wiredTiger.creationString`). `secantusd-mdb`
-      makes the table from its defaults whatever the string says, and
-      accepts `==`. The shared `create_user_configured_table` and
-      `wt_parse_error_detail` in `crates/secantus-storage/src/lib.rs` are
-      the building blocks. Out of reach and left alone: mongod's server-wide
-      defaults (`--wiredTigerCollectionConfigString`).
-      Verify: tests/backlog/test_rm_collection_config_string.py::test_a_collection_table_is_made_from_its_config_string
-      Backlog-ID: 
+- [ ] **Decision needed: a collection's `configString` cannot set
+      `value_format`.** The rest of the string is applied as mongod 8.2.11
+      applies it (RM-802's first slice, 2026-11-29): the defaults, the
+      string, then `exclusive=true,key_format=q,
+      app_metadata=(formatVersion=1)` and the logging mode (with
+      `value_format=u` after `key_format` when the string names
+      `value_format`). mongod leaves
+      `value_format` to the string, so `value_format=S` makes a string-valued
+      table; mongod then stores a BSON document there as a C string and
+      reads `{a: 1}` back as `{}` (measured 2026-11-29). `secantusd-mdb`
+      writes raw items, and a `value_format=S` table made it drop the
+      inserting connection, so `value_format=u` follows such a string. Joe's
+      call: copy mongod's mechanism (the table made as asked, documents
+      written as WiredTiger strings, losing what follows a NUL), or refuse
+      the option by name, or keep the table `u` as now.
+      Verify: tests/backlog/test_rm_collection_config_string.py::test_a_collection_config_string_sets_its_value_format
       Backlog-ID: RM-802
 
 ## Found working RM-746 (storage-model phase 7b, 2026-11-22)
