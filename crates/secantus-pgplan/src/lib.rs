@@ -52401,7 +52401,18 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             }
         }
         // The `record_image` operators compare two record values by their
-        // fields' binary images (RP-650).
+        // fields' binary images (RP-650). Between two ROW constructors the
+        // operator is each pair's (`make_row_comparison_op`; RP-1174).
+        if record_image::is_image_operator(&op) {
+            let is_row_ctor = |n: Option<&pg_query::protobuf::Node>| {
+                matches!(n.and_then(|n| n.node.as_ref()), Some(N::RowExpr(_)))
+            };
+            if is_row_ctor(e.lexpr.as_deref()) && is_row_ctor(e.rexpr.as_deref()) {
+                if let (Some(a), Some(b)) = (record_fields(&lhs), record_fields(&rhs)) {
+                    return record_image::compare_rows(&op, a, b);
+                }
+            }
+        }
         if record_image::is_image_operator(&op)
             && (record_fields(&lhs).is_some() || record_fields(&rhs).is_some())
         {

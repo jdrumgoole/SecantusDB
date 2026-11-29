@@ -1392,17 +1392,24 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
         }
     }
     // Between two ROW constructors a `record_image` operator is each
-    // pair's (`make_row_comparison_op`): `row(1) *= row(1)` looks for
-    // `integer *= integer`, which does not exist (RP-650).
+    // pair's (`make_row_comparison_op`, which calls `make_op` per pair, in
+    // order): `row(1) *= row(1)` looks for `integer *= integer`, which does
+    // not exist (RP-650), while a pair of row-typed fields (a composite
+    // column, a whole-row reference) resolves to `record *< record`, since
+    // a composite coerces to `record` (RP-1174).
     if kind == Some(K::AexprOp) && crate::record_image::is_image_operator(&op) {
         if let (Some(N::RowExpr(lr)), Some(N::RowExpr(rr))) = (
             e.lexpr.as_deref().and_then(|n| n.node.as_ref()),
             e.rexpr.as_deref().and_then(|n| n.node.as_ref()),
         ) {
-            if lr.args.len() == rr.args.len() {
-                if let (Some(a), Some(b)) = (lr.args.first(), rr.args.first()) {
-                    let ty = |n| operand_type(n, scope).unwrap_or_else(|| "unknown".into());
-                    return Err(mismatch(&op, &ty(a), &ty(b), e.location));
+            if let (Some(lp), Some(rp)) = (
+                image_row_parts(&lr.args, scope),
+                image_row_parts(&rr.args, scope),
+            ) {
+                if lp.len() == rp.len() {
+                    for (a, b) in lp.iter().zip(&rp) {
+                        image_pair_resolves(&op, a, b, e.location)?;
+                    }
                 }
             }
         }
@@ -3577,6 +3584,82 @@ fn row_operand_type(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<Strin
     row_part_type(n, scope).or_else(|| {
         operand_type_declared(n, scope).filter(|t| t == "record" || user_composite(t).is_some())
     })
+}
+
+/// One field of a ROW constructor, as `make_row_comparison_op` sees it
+/// for a `record_image` operator's per-pair lookup.
+enum ImagePart {
+    /// A row-typed field: a composite value, a whole-row reference, a
+    /// nested `ROW(...)`, by its type. It coerces to `record`.
+    Row(String),
+    /// An untyped NULL, which coerces to anything.
+    Null,
+    /// An untyped string literal, read by `record_in` at `location` when
+    /// it is coerced to `record`.
+    Literal(i32),
+    /// Anything else, by its type (`unknown` when this cannot type it).
+    Other(String),
+}
+
+/// A ROW constructor's fields, a `t.*` among them expanded to its live
+/// columns (`transformRowExpr`). `None` when a `*` cannot be expanded.
+fn image_row_parts(args: &[pg_query::protobuf::Node], scope: &Scope) -> Option<Vec<ImagePart>> {
+    use pg_query::protobuf::a_const::Val;
+    let kind = |t: String| {
+        if t == "record" || user_composite(&t).is_some() {
+            ImagePart::Row(t)
+        } else {
+            ImagePart::Other(t)
+        }
+    };
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        match a.node.as_ref() {
+            Some(N::ColumnRef(c))
+                if c.fields.iter().any(|f| matches!(f.node, Some(N::AStar(_)))) =>
+            {
+                for col in star_columns(c, scope, &[])? {
+                    let t = crate::domains::domain_base(&col.pg_type).unwrap_or(col.pg_type);
+                    out.push(kind(t));
+                }
+            }
+            Some(N::AConst(c)) if c.isnull => out.push(ImagePart::Null),
+            Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_))) => {
+                out.push(ImagePart::Literal(c.location));
+            }
+            _ => out.push(match row_operand_type(a, scope) {
+                Some(t) => ImagePart::Row(t),
+                None => kind(operand_type(a, scope).unwrap_or_else(|| "unknown".into())),
+            }),
+        }
+    }
+    Some(out)
+}
+
+/// `make_op` for one pair of a row comparison by a `record_image`
+/// operator, whose only candidates are `record op record`: a pair of rows
+/// and untyped NULLs and literals resolves (two NULLs too, the one
+/// candidate taking two unknowns); an untyped literal is then read as
+/// `record`, which `record_in` refuses (0A000, at the left one first); any
+/// other pair has no operator (42883).
+fn image_pair_resolves(op: &str, a: &ImagePart, b: &ImagePart, location: i32) -> Result<()> {
+    use ImagePart::{Literal, Null, Other, Row};
+    match (a, b) {
+        (Row(_) | Null, Row(_) | Null) => Ok(()),
+        (Literal(at), Row(_) | Null | Literal(_)) | (Row(_) | Null, Literal(at)) => {
+            set_error_location(*at);
+            Err(Error::FeatureNotSupported(
+                "input of anonymous composite types is not implemented".into(),
+            ))
+        }
+        _ => {
+            let ty = |p: &ImagePart| match p {
+                Row(t) | Other(t) => t.clone(),
+                Null | Literal(_) => "unknown".to_string(),
+            };
+            Err(mismatch(op, &ty(a), &ty(b), location))
+        }
+    }
 }
 
 /// A row beside a typed operand that is not a row has no operator. The

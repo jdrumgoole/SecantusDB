@@ -3059,21 +3059,6 @@ Measured on a private PostgreSQL 15.19 cluster with the `_SETUP` in
       order by blessing order).
       Verify: tests/backlog/test_rp_found_rp590.py::test_record_image_over_still_refused_field_types
       Backlog-ID: RP-976
-- [ ] **A row-constructor comparison with a `record_image` operator over a
-      composite field is 42883.** `select row(v) *< row(v) from tca` (`v` of
-      composite type `ca`) is `operator does not exist: ca *< ca` here, and
-      `row(t1) *< row(t2)` over two whole-row references of one table is
-      `unknown *< unknown`; PostgreSQL 15.20 answers both (false, and the
-      images' order). `make_row_comparison_op` looks the operator up per
-      column, and `ca *< ca` resolves to `record *< record` because a
-      composite coerces to `record`; here the per-column lookup does not
-      try that coercion, and a whole-row reference inside a row
-      constructor is typed `unknown`. The `(select row(...))` form, which
-      is one record operand rather than a row constructor, already
-      answers. A row constructor over scalar fields (`row(1, 'a'::text) *<
-      row(2, 'a'::text)`) is 42883 on PostgreSQL too, as here.
-      Verify: tests/backlog/test_rp_found_rp590.py::test_record_image_row_compare_over_a_composite_field
-      Backlog-ID: RP-1174
 
 ## Found while working RP-569 (2026-11-08)
 
