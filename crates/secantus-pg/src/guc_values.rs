@@ -310,7 +310,7 @@ fn show_real(v: f64, unit: &str) -> String {
 
 /// `parse_bool_with_len`: a prefix of `true` / `false` / `yes` / `no`,
 /// `on` / `off` (two letters at least), `1` / `0`, in any case.
-fn parse_bool(value: &str) -> Option<bool> {
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
     let v = value.to_ascii_lowercase();
     let prefix_of = |word: &str, least: usize| v.len() >= least && word.starts_with(&v);
     match v.chars().next()? {

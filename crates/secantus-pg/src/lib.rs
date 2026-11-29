@@ -37,6 +37,7 @@ mod alter_system;
 mod am_ssi;
 mod array_selfuncs;
 mod autovacuum;
+mod background;
 mod binary_recv;
 mod btree;
 mod btree_model;
@@ -28159,46 +28160,88 @@ impl PgHandler {
                     .collect();
                 let field = |name: &str| def.field_of(name).expect("column");
                 let opt_time = |t: Option<bson::DateTime>| t.map_or(Bson::Null, Bson::DateTime);
-                backends
+                // The server's background processes (RP-1141), in their
+                // status slots: the two launchers before every client, the
+                // auxiliary processes after.
+                let (aux, launchers): (Vec<_>, Vec<_>) = background::running(&self.storage)
                     .into_iter()
-                    .map(|(pid, a)| {
-                        let mut d = Document::new();
-                        d.insert(field("datid"), Bson::Int64(0));
-                        d.insert(field("datname"), a.datname);
-                        d.insert(field("pid"), Bson::Int32(pid));
-                        d.insert(field("leader_pid"), Bson::Null);
-                        d.insert(field("usesysid"), Bson::Int64(10));
-                        d.insert(field("usename"), a.usename);
-                        d.insert(field("application_name"), a.application_name);
-                        d.insert(field("client_addr"), Bson::Null);
-                        d.insert(field("client_hostname"), Bson::Null);
-                        d.insert(field("client_port"), Bson::Null);
-                        d.insert(field("backend_start"), Bson::DateTime(a.backend_start));
-                        d.insert(field("xact_start"), Bson::Null);
-                        d.insert(field("query_start"), opt_time(a.query_start));
-                        d.insert(field("state_change"), opt_time(a.state_change));
-                        // A backend in a lock wait reports it, as
-                        // PostgreSQL's `pg_stat_activity` does: type `Lock`,
-                        // the wait's kind (RP-047).
-                        match lock_manager::wait_kind(pid) {
-                            Some(kind) => {
-                                d.insert(field("wait_event_type"), "Lock");
-                                d.insert(field("wait_event"), kind.wait_event());
-                            }
-                            None => {
-                                d.insert(field("wait_event_type"), Bson::Null);
-                                d.insert(field("wait_event"), Bson::Null);
-                            }
+                    .partition(|p| p.kind.auxiliary());
+                let bootstrap = || Bson::String(Self::bootstrap_role_name());
+                let background_row = |p: background::Process| {
+                    let mut d = Document::new();
+                    // No database; only a background worker has a user,
+                    // the one it connects as (the bootstrap superuser).
+                    let worker = p.kind == background::Kind::LogicalLauncher;
+                    d.insert(field("datid"), Bson::Null);
+                    d.insert(field("datname"), Bson::Null);
+                    d.insert(field("pid"), Bson::Int32(p.pid));
+                    d.insert(field("leader_pid"), Bson::Null);
+                    d.insert(
+                        field("usesysid"),
+                        if worker { Bson::Int64(10) } else { Bson::Null },
+                    );
+                    d.insert(
+                        field("usename"),
+                        if worker { bootstrap() } else { Bson::Null },
+                    );
+                    d.insert(field("application_name"), "");
+                    d.insert(field("client_addr"), Bson::Null);
+                    d.insert(field("client_hostname"), Bson::Null);
+                    d.insert(field("client_port"), Bson::Null);
+                    d.insert(field("backend_start"), Bson::DateTime(p.start));
+                    d.insert(field("xact_start"), Bson::Null);
+                    d.insert(field("query_start"), Bson::Null);
+                    d.insert(field("state_change"), Bson::Null);
+                    d.insert(field("wait_event_type"), "Activity");
+                    d.insert(field("wait_event"), p.kind.wait_event());
+                    d.insert(field("state"), Bson::Null);
+                    d.insert(field("backend_xid"), Bson::Null);
+                    d.insert(field("backend_xmin"), Bson::Null);
+                    d.insert(field("query_id"), Bson::Null);
+                    d.insert(field("query"), "");
+                    d.insert(field("backend_type"), p.kind.backend_type());
+                    d
+                };
+                let mut rows: Vec<Document> = launchers.into_iter().map(background_row).collect();
+                rows.extend(backends.into_iter().map(|(pid, a)| {
+                    let mut d = Document::new();
+                    d.insert(field("datid"), Bson::Int64(0));
+                    d.insert(field("datname"), a.datname);
+                    d.insert(field("pid"), Bson::Int32(pid));
+                    d.insert(field("leader_pid"), Bson::Null);
+                    d.insert(field("usesysid"), Bson::Int64(10));
+                    d.insert(field("usename"), a.usename);
+                    d.insert(field("application_name"), a.application_name);
+                    d.insert(field("client_addr"), Bson::Null);
+                    d.insert(field("client_hostname"), Bson::Null);
+                    d.insert(field("client_port"), Bson::Null);
+                    d.insert(field("backend_start"), Bson::DateTime(a.backend_start));
+                    d.insert(field("xact_start"), Bson::Null);
+                    d.insert(field("query_start"), opt_time(a.query_start));
+                    d.insert(field("state_change"), opt_time(a.state_change));
+                    // A backend in a lock wait reports it, as
+                    // PostgreSQL's `pg_stat_activity` does: type `Lock`,
+                    // the wait's kind (RP-047).
+                    match lock_manager::wait_kind(pid) {
+                        Some(kind) => {
+                            d.insert(field("wait_event_type"), "Lock");
+                            d.insert(field("wait_event"), kind.wait_event());
                         }
-                        d.insert(field("state"), a.state);
-                        d.insert(field("backend_xid"), Bson::Null);
-                        d.insert(field("backend_xmin"), Bson::Null);
-                        d.insert(field("query_id"), Bson::Null);
-                        d.insert(field("query"), a.query);
-                        d.insert(field("backend_type"), "client backend");
-                        d
-                    })
-                    .collect()
+                        None => {
+                            d.insert(field("wait_event_type"), Bson::Null);
+                            d.insert(field("wait_event"), Bson::Null);
+                        }
+                    }
+                    d.insert(field("state"), a.state);
+                    d.insert(field("backend_xid"), Bson::Null);
+                    d.insert(field("backend_xmin"), Bson::Null);
+                    d.insert(field("query_id"), Bson::Null);
+                    d.insert(field("query"), a.query);
+                    d.insert(field("backend_type"), "client backend");
+                    d
+                }));
+                rows.extend(aux.into_iter().map(background_row));
+                rows
             }
             "pg_tables" => {
                 let field = |name: &str| def.field_of(name).expect("column");
@@ -31158,6 +31201,11 @@ fn wire_type(pg_type: &str) -> Type {
 
 static PID_GENERATOR: std::sync::LazyLock<RandomPidSecretKeyGenerator> =
     std::sync::LazyLock::new(RandomPidSecretKeyGenerator::default);
+
+/// A pid no client backend has or will have: a background process's.
+pub(crate) fn next_backend_pid() -> i32 {
+    PID_GENERATOR.next_pid()
+}
 
 #[async_trait]
 impl StartupHandler for PgHandler {

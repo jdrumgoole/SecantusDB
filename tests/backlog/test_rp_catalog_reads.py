@@ -3388,8 +3388,11 @@ BACKGROUND_PROCESSES = [
 ]
 
 
-@pytest.mark.backlog("RP-1141")
+@pytest.mark.backlog_fixed("RP-1141")
 def test_pg_stat_activity_lists_the_background_processes(rust_pg: Any) -> None:
+    """Fixed: the server's five background processes, each registered as it
+    starts and before it accepts a client, had their status rows, and
+    `pg_stat_get_db_numbackends(0)` counted them."""
     with rust_pg.connect() as conn:
         rows = conn.execute(
             "select backend_type::text, datname::text, usename::text, wait_event::text "
@@ -3397,6 +3400,135 @@ def test_pg_stat_activity_lists_the_background_processes(rust_pg: Any) -> None:
         ).fetchall()
         numbackends = conn.execute("select pg_stat_get_db_numbackends(0)").fetchone()
     assert ([tuple(r) for r in rows], numbackends) == (BACKGROUND_PROCESSES, (5,))
+
+
+# Every column of the five rows, and where they come in an unordered read.
+# PostgreSQL 15.20 (port 5415, 2026-11-29): no database, no user but the
+# launcher's (a background worker's), an empty application name and query,
+# no state, and nothing else; the two launchers take backend status slots
+# ahead of the client's, the auxiliary processes the slots after every
+# backend's. (The reference cluster's bootstrap superuser has another name;
+# a fresh one's is `postgres`.)
+BACKGROUND_ROWS = [
+    (
+        kind,
+        None,
+        None,
+        10 if user else None,
+        user,
+        "",
+        None,
+        None,
+        None,
+        True,
+        None,
+        None,
+        None,
+        "Activity",
+        event,
+        None,
+        None,
+        None,
+        None,
+        "",
+        None,
+    )
+    for kind, _, user, event in BACKGROUND_PROCESSES
+]
+BACKGROUND_SLOTS = [
+    "autovacuum launcher",
+    "logical replication launcher",
+    "client backend",
+    "background writer",
+    "checkpointer",
+    "walwriter",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1141")
+def test_the_background_processes_rows_and_slots(rust_pg: Any) -> None:
+    with rust_pg.connect() as conn:
+        rows = conn.execute(
+            "select backend_type::text, datid, datname::text, usesysid, usename::text, "
+            "application_name, client_addr::text, client_hostname, client_port, "
+            "backend_start is not null, xact_start, query_start, state_change, "
+            "wait_event_type, wait_event, state, backend_xid::text, backend_xmin::text, "
+            "query_id, query, leader_pid "
+            "from pg_stat_activity where backend_type <> 'client backend' order by 1"
+        ).fetchall()
+        slots = conn.execute(
+            "select backend_type from pg_stat_activity "
+            "where backend_type <> 'client backend' or pid = pg_backend_pid()"
+        ).fetchall()
+    assert ([tuple(r) for r in rows], [s[0] for s in slots]) == (BACKGROUND_ROWS, BACKGROUND_SLOTS)
+
+
+# The autovacuum launcher runs while `AutoVacuumingActive()`: a reload that
+# turns `autovacuum` off ends it, and one that turns it back on has the
+# postmaster start it again. PostgreSQL 15.20, private cluster (2026-11-29):
+# after `alter system set autovacuum = off` and `pg_reload_conf()` four
+# background rows and `pg_stat_get_db_numbackends(0)` = 4; after the reset,
+# five again.
+@pytest.mark.backlog_fixed("RP-1141")
+def test_the_autovacuum_launcher_runs_while_autovacuum_is_on(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    kinds = (
+        "select backend_type::text from pg_stat_activity "
+        "where backend_type <> 'client backend' order by 1"
+    )
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        conn.execute("alter system set autovacuum = off")
+        conn.execute("select pg_reload_conf()")
+        off = [r[0] for r in conn.execute(kinds).fetchall()]
+        count = conn.execute("select pg_stat_get_db_numbackends(0)").fetchone()
+        conn.execute("alter system reset autovacuum")
+        conn.execute("select pg_reload_conf()")
+        on = [r[0] for r in conn.execute(kinds).fetchall()]
+    every = [k for k, *_ in BACKGROUND_PROCESSES]
+    assert (off, count, on) == ([k for k in every if k != "autovacuum launcher"], (4,), every)
+
+
+# Found while working RP-1141: the two launchers are in the proc array, so a
+# superuser signals them. PostgreSQL 15.20, private cluster (2026-11-29):
+# `pg_cancel_backend` of the autovacuum launcher is true and it runs on
+# under the same pid; `pg_terminate_backend` of it is true and the
+# postmaster starts another, under a new pid; `pg_cancel_backend` of the
+# logical replication launcher is true, it exits, and it is started again
+# `bgw_restart_time` (5 s) later under a new pid. Each answer is true with
+# no WARNING; the auxiliary processes' is false with "PID %d is not a
+# PostgreSQL backend process", as here.
+@pytest.mark.backlog("RP-1323")
+def test_a_superuser_signals_the_launchers(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    def pid_of(conn: Any, kind: str) -> Any:
+        row = conn.execute(
+            "select pid from pg_stat_activity where backend_type = %s", (kind,)
+        ).fetchone()
+        return row[0] if row else None
+
+    out = []
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        warnings: list[str] = []
+        conn.add_notice_handler(lambda d: warnings.append(d.message_primary or ""))
+        for kind, fn in (
+            ("autovacuum launcher", "pg_cancel_backend"),
+            ("autovacuum launcher", "pg_terminate_backend"),
+            ("logical replication launcher", "pg_cancel_backend"),
+        ):
+            before = pid_of(conn, kind)
+            got = conn.execute(f"select {fn}({int(before)})").fetchone()
+            time.sleep(0.5)
+            after = pid_of(conn, kind)
+            out.append((got, warnings[:], after == before, after is None))
+            warnings.clear()
+        time.sleep(6)
+        restarted = pid_of(conn, "logical replication launcher")
+    assert (out, restarted is not None) == (
+        [((True,), [], True, False), ((True,), [], False, False), ((True,), [], False, True)],
+        True,
+    )
 
 
 # A committed invalidation of a relation an init file holds removes the file

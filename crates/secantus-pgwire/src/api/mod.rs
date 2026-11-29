@@ -402,9 +402,18 @@ impl Default for RandomPidSecretKeyGenerator {
     }
 }
 
+impl RandomPidSecretKeyGenerator {
+    /// SecantusDB local patch: a pid from the same sequence with no
+    /// connection, for a server's own background processes, which a
+    /// client's pid must never equal.
+    pub fn next_pid(&self) -> i32 {
+        self.next_pid.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
 impl PidSecretKeyGenerator for RandomPidSecretKeyGenerator {
     fn generate(&self, client: &dyn ClientInfo) -> (i32, SecretKey) {
-        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let pid = self.next_pid();
         let secret_key = match client.protocol_version() {
             ProtocolVersion::PROTOCOL3_0 => SecretKey::I32(rand::random::<i32>()),
             ProtocolVersion::PROTOCOL3_2 => {
