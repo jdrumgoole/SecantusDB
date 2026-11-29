@@ -54,6 +54,38 @@ pub fn clustered_collection_table_cfg(buckets: bool) -> String {
     }
 }
 
+/// A collection's table made with the user's `configString` `user` (its
+/// `storageEngine.wiredTiger.configString`), laid out as mongod 8.2.11's
+/// `generateCreateString` lays it out (read off WiredTiger's own parse error,
+/// RM-802): the defaults, the server-wide slot (empty), the user's string,
+/// then what it cannot change -- `exclusive`, `key_format`, `app_metadata`
+/// and the logging mode. mongod leaves `value_format` to the string (its
+/// default `u`); here a string naming it is followed by `value_format=u`,
+/// as this server writes every document as a raw item, which a
+/// `value_format=S` table cannot hold (RM-802's remainder).
+pub fn user_collection_table_cfg(
+    clustered: bool,
+    buckets: bool,
+    user: &str,
+    logged: bool,
+) -> String {
+    let compressor = if buckets { "zstd" } else { "snappy" };
+    let key_format = if clustered { "u" } else { "q" };
+    let tail = if logged { ",log=(enabled=true)" } else { "" };
+    // Only a string that names `value_format` gets the override, so the
+    // layout (and WiredTiger's parse errors quoting it) is mongod's otherwise.
+    let value_format = if user.contains("value_format") {
+        "value_format=u,"
+    } else {
+        ""
+    };
+    format!(
+        "type=file,memory_page_max=10m,split_pct=90,leaf_value_max=64MB,checksum=on,\
+         block_compressor={compressor},,{user},,exclusive=true,key_format={key_format},\
+         {value_format}app_metadata=(formatVersion=1){tail}"
+    )
+}
+
 /// Whether `coll` is the bucket collection of a time-series collection:
 /// mongod's `isTimeseriesBucketsCollection`, a name that begins
 /// `system.buckets.`.

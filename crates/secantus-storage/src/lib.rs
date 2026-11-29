@@ -942,6 +942,7 @@ fn place_new_collection(
     data_nonlogged: bool,
     clustered: bool,
     index_defaults: &str,
+    coll_config: &str,
 ) -> Result<mdb_catalog::Placement> {
     let mut placement = mdb_catalog::Placement {
         ident: mdb_catalog::new_collection_ident(),
@@ -949,14 +950,32 @@ fn place_new_collection(
         indexes: BTreeMap::new(),
         clustered,
     };
-    let cfg = if clustered {
-        // Keyed by the KeyString of `_id`, zstd for a time-series
-        // collection's buckets (measured, mongod 8.2.11).
-        mdb_catalog::clustered_collection_table_cfg(mdb_catalog::is_buckets_collection(coll))
+    if coll_config.is_empty() {
+        let cfg = if clustered {
+            // Keyed by the KeyString of `_id`, zstd for a time-series
+            // collection's buckets (measured, mongod 8.2.11).
+            mdb_catalog::clustered_collection_table_cfg(mdb_catalog::is_buckets_collection(coll))
+        } else {
+            mdb_catalog::COLLECTION_TABLE_CFG.to_string()
+        };
+        session.create(&placement.table(), &data_table_cfg(&cfg, data_nonlogged))?;
     } else {
-        mdb_catalog::COLLECTION_TABLE_CFG.to_string()
-    };
-    session.create(&placement.table(), &data_table_cfg(&cfg, data_nonlogged))?;
+        // The collection's own `storageEngine.wiredTiger.configString`,
+        // which overrides the defaults (measured 8.2.11; RM-802).
+        let cfg = mdb_catalog::user_collection_table_cfg(
+            clustered,
+            mdb_catalog::is_buckets_collection(coll),
+            coll_config,
+            !data_nonlogged,
+        );
+        create_user_configured_table(
+            session,
+            &placement.table(),
+            &data_table_cfg(&cfg, data_nonlogged),
+            Some(data_nonlogged),
+            "",
+        )?;
+    }
     // The `_id_` index's table, made with the collection as mongod makes it
     // (`formatVersion=8`: the RecordId is the value). `system.profile` has
     // no `_id` index, and a clustered collection's `_id` is its RecordId.
@@ -12647,7 +12666,7 @@ impl Storage {
         }
         let (db, coll) = (PRE_IMAGES_DB, PRE_IMAGES_COLL);
         if !collection_registered(session, db, coll)? {
-            ensure_collection_as(self, session, db, coll, true, "")?;
+            ensure_collection_as(self, session, db, coll, true, "", "")?;
             write_coll_options(session, db, coll, &bson::doc! {"clusteredIndex": true})?;
         }
         let doc_cur = open_doc_cursor(session, db, coll, Some("overwrite=false"))?;
@@ -16325,6 +16344,8 @@ impl Storage {
                         .get_document("indexOptionDefaults")
                         .map(|d| mdb_catalog::wired_tiger_config_string(d.get("storageEngine")))
                         .unwrap_or_default(),
+                    // Its table is made from its own `configString` (RM-802).
+                    &mdb_catalog::wired_tiger_config_string(options.get("storageEngine")),
                 )?;
                 if !options.is_empty() {
                     // Persist before minting the UUID below — collection_uuid re-reads and
@@ -27186,7 +27207,7 @@ fn spec_order_of(payload: &Document, name: &str) -> Vec<Bson> {
 /// Register the collection if it is not registered, answering whether it was
 /// created here.
 fn ensure_collection(store: &Storage, session: &Session, db: &str, coll: &str) -> Result<bool> {
-    ensure_collection_as(store, session, db, coll, false, "")
+    ensure_collection_as(store, session, db, coll, false, "", "")
 }
 
 /// [`ensure_collection`] for a collection that is `clustered` when it has to
@@ -27199,6 +27220,7 @@ fn ensure_collection_as(
     coll: &str,
     clustered: bool,
     index_defaults: &str,
+    coll_config: &str,
 ) -> Result<bool> {
     // mongod logs the tables of its unreplicated `local` collections whatever
     // the rest are (measured 8.2.11), `local.replset.minvalid` excepted.
@@ -27223,8 +27245,14 @@ fn ensure_collection_as(
             handle.wrote_registry = true;
             // Its documents' table is made now (a table is not part of any
             // transaction); the commit records where it is.
-            let placement =
-                place_new_collection(session, coll, data_nonlogged, clustered, index_defaults)?;
+            let placement = place_new_collection(
+                session,
+                coll,
+                data_nonlogged,
+                clustered,
+                index_defaults,
+                coll_config,
+            )?;
             handle
                 .deferred_placements
                 .insert((db.to_string(), coll.to_string()), placement);
@@ -27243,8 +27271,14 @@ fn ensure_collection_as(
             note_coll_table_write(db, coll);
             // The collection's own documents table, as mongod makes it, and
             // its `_mdb_catalog` row, in this transaction.
-            let placement =
-                place_new_collection(session, coll, data_nonlogged, clustered, index_defaults)?;
+            let placement = place_new_collection(
+                session,
+                coll,
+                data_nonlogged,
+                clustered,
+                index_defaults,
+                coll_config,
+            )?;
             mdb_catalog::write_placement(session, db, coll, &placement)?;
             // Its tables are not part of the transaction: one that rolls back
             // leaves them unlisted, and they go once nothing reads them.
