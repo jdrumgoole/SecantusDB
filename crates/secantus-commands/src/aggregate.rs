@@ -1330,6 +1330,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let (head_pipeline, tail_pipeline) =
         working_pipeline.split_at(working_pipeline.len() - tail_len);
     let mut group_count = 0;
+    let mut masks = Vec::new();
     let result = run_segmented(
         input,
         head_pipeline,
@@ -1345,6 +1346,35 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         group_count = head.len();
         if tail_pipeline.is_empty() {
             return Ok(head);
+        }
+        // Which of the documents each `$match` after the `$group` takes
+        // pass it, in the order it takes them: those that reach it, and
+        // those it passes on, a run of the stages before it apart.
+        for &j in sorted_after_sbe
+            .as_ref()
+            .map_or(&[][..], |a| &a.matches[..])
+        {
+            let run = |stages: &[Bson]| {
+                run_segmented(
+                    head.clone(),
+                    stages,
+                    &ctx.db_name,
+                    index_stats_base.as_deref().or(coll.as_deref()),
+                    &vars,
+                    storage,
+                    collation.as_ref(),
+                    doc,
+                    client_metadata.as_ref(),
+                )
+            };
+            let taken = run(&tail_pipeline[..j])?;
+            let passed = run(&tail_pipeline[..=j])?;
+            let mut passing = passed.iter().peekable();
+            let mask = taken
+                .iter()
+                .map(|d| passing.next_if(|p| *p == d).is_some())
+                .collect();
+            masks.push(mask);
         }
         run_segmented(
             head,
@@ -1454,6 +1484,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             .map(|stages| crate::cursors::TickTail {
                 stages,
                 left: groups,
+                masks: std::mem::take(&mut masks),
             });
         let total = if limited { input_len } else { total };
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
@@ -8030,6 +8061,10 @@ struct AfterCursorStage {
     /// one ends the stages read through the cursor stage: the stages
     /// after it are counted by the groups it passes on.
     after_group: Option<usize>,
+    /// The `$match`es among those stages, by their place after the
+    /// `$group`: each pulls until a group passes, so its ticks turn on
+    /// which do.
+    matches: Vec<usize>,
 }
 
 impl AfterCursorStage {
@@ -8041,6 +8076,7 @@ impl AfterCursorStage {
             passing: 0,
             tail: None,
             after_group: None,
+            matches: Vec::new(),
         }
     }
 }
@@ -8149,8 +8185,24 @@ fn sort_after_cursor_stage(
                 let mut tail = Vec::new();
                 use crate::cursors::TailStage;
                 let mut ok = true;
-                for s in rest {
+                let mut matches = Vec::new();
+                for (j, s) in rest.iter().enumerate() {
                     match name(s).as_str() {
+                        // A `$match` after a `$skip` or `$limit` stays
+                        // where it is written (mongod's optimizer moves
+                        // one before a `$sort` or a stage it does not
+                        // depend on, and into the `$group` on its `_id`),
+                        // and pulls until a group passes (measured 8.2.11
+                        // 2026-11-29: `[{$addFields}, {$group}, {$skip:
+                        // 3}, {$match}]` of 300 groups, 99 passing, 18).
+                        "$match"
+                            if j > 0
+                                && matches!(name(&rest[j - 1]).as_str(), "$skip" | "$limit")
+                                && !crate::agg_stream::mentions_meta(s) =>
+                        {
+                            tail.push(TailStage::Match(matches.len()));
+                            matches.push(held + j);
+                        }
                         "$skip" | "$limit" => {
                             let n = s
                                 .as_document()
@@ -8197,6 +8249,7 @@ fn sort_after_cursor_stage(
                         passing: tail.len(),
                         tail: stops.then_some(tail),
                         after_group: Some(after.len()),
+                        matches,
                     });
                 }
             }

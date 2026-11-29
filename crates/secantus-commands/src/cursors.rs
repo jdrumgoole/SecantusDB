@@ -289,6 +289,9 @@ pub enum TailStage {
     Skip(usize),
     /// Passes on this many more, then answers the end without asking.
     Limit(usize),
+    /// A `$match`: pulls until a document passes, the document it takes
+    /// passing as the front of [`TickTail::masks`]'s entry says.
+    Match(usize),
 }
 
 /// The stages after the blocking stage, and the documents it has still to
@@ -298,6 +301,9 @@ pub enum TailStage {
 pub struct TickTail {
     pub stages: Vec<TailStage>,
     pub left: usize,
+    /// For each `$match` among the stages, whether each document it has
+    /// still to take passes, in the order it takes them.
+    pub masks: Vec<std::collections::VecDeque<bool>>,
 }
 
 impl TickTail {
@@ -321,6 +327,14 @@ impl TickTail {
                 match &mut self.stages[i - 1] {
                     TailStage::Skip(n) if *n > 0 => *n -= 1,
                     _ => return true,
+                }
+            },
+            TailStage::Match(m) => loop {
+                if !self.pull(i - 1, ticks) {
+                    return false;
+                }
+                if self.masks[m].pop_front().unwrap_or(false) {
+                    return true;
                 }
             },
             TailStage::Limit(0) => false,
@@ -2533,6 +2547,7 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Skip(7)],
             left: 300,
+            masks: Vec::new(),
         };
         assert_eq!(t.batch(None), (294 + 301, 293));
         // `[{$group}, {$limit: 2}]` of 3 groups: the limit is asked 3
@@ -2540,14 +2555,29 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Limit(2)],
             left: 3,
+            masks: Vec::new(),
         };
         assert_eq!(t.batch(None), (5, 2));
         // Batches go on where the last stopped.
         let mut t = TickTail {
             stages: vec![TailStage::Limit(5)],
             left: 10,
+            masks: Vec::new(),
         };
         assert_eq!(t.batch(Some(3)), (6, 3));
         assert_eq!(t.batch(None), (5, 2));
+    }
+
+    #[test]
+    fn a_match_pulls_until_one_passes() {
+        // `[{$group}, {$match}]` of 4 groups, the second and fourth
+        // passing: the `$match` is asked 3 times (twice to pass one on,
+        // once for the end) and asks the group 5 times.
+        let mut t = TickTail {
+            stages: vec![TailStage::Match(0)],
+            left: 4,
+            masks: vec![[false, true, false, true].into()],
+        };
+        assert_eq!(t.batch(None), (3 + 5, 2));
     }
 }

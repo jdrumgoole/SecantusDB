@@ -772,7 +772,8 @@ These are explicit non-goals. Don't add them without a reason.
         since 2026-11-28 a classic `$group` or `$count` after such
         stages, followed by nothing, by such stages or by a `$sort`, and
         since 2026-11-29 by `$skip`s and `$limit`s too, side by side
-        included, and a `$limit` a `$sort` before it takes in): a
+        included, a `$match` after one of them, and a `$limit` a `$sort`
+        before it takes in): a
         `$group` or `$count` with other stages after it, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
