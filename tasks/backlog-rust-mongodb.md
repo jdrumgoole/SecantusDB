@@ -1938,10 +1938,40 @@ What is left, all on the RUST MongoDB server:
       `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`) and
       `totalOutputDataSizeBytes`, and the `$sort` its
       `totalDataSizeSortedBytesEstimate`; this server reports them empty or
-      zero (the memory tracker records nothing for these desugared stages).
-      The counts match since 2026-11-29. Found 2026-11-26 working RM-696.
+      zero. The counts match since 2026-11-29. Found 2026-11-26 working
+      RM-696. Cause (measured 2026-11-29): the fusion does not run the
+      stages it lists. `hybrid::prepare` desugars it into
+      `$_secantusFusePrep` (per input) and `$_secantusFuse`
+      (`secantus-core/src/hybrid.rs`), which rank, group and sort in code
+      of their own and never call `memlimit::record_window` /
+      `record_group` / `record_sort`, so `count_fusion_stages`
+      (`explain/union.rs`) and the top-level listing get an empty
+      `SpillReport`. The faithful fix is to execute mongod's desugaring,
+      the stages the explain lists (`$replaceRoot {docs: "$$ROOT"}`,
+      `$_internalSetWindowFields` `$rank`, `$addFields`, the `$group` of
+      `$first` / `$max`, `$setMetadata`, the `$sort` on score and `_id`),
+      so the window, group and sort engines record themselves; the move
+      has to carry `$scoreFusion`'s normalisation and `scoreDetails`.
+      Those stages run as a plain pipeline on this server already give
+      mongod's keys (`a_rank: 344`; the group's `a_score` / `b_score`
+      720), but not its byte totals until RM-893 is fixed; the top-level
+      `$sort` also counts the score metadata (mongod 8208, 5046 without
+      `$setMetadata`).
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
       Backlog-ID: RM-830
+- [ ] **A document `$replaceRoot` builds around `$$ROOT` is sized at about
+      half what mongod gives it.** mongod 8.2.11, six `{_id, x}`
+      documents: after `{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}` a
+      `$sort` reports `totalDataSizeSortedBytesEstimate` 2220 (this server
+      864), and a `$_internalSetWindowFields` after a `$sort` and the wrap
+      `maxTotalMemoryUsageBytes` 2152 (1158; that `$sort` 5472 against
+      2490). Without the wrap the two agree (1136; 1566 after an
+      `$addFields`). Probably mongod counting the wrapped document's own
+      storage as well as the `$$ROOT` it holds; read the sizing from
+      `Document::getApproximateSize` before fixing it. It moves every
+      fusion's figures (RM-830). Found 2026-11-29 working RM-830.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
+      Backlog-ID: RM-893
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
