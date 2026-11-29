@@ -3307,8 +3307,11 @@ pub(crate) fn attach_join_conds(
 /// so on each side the key's equality takes the class's place among the
 /// scan's own class equalities (`class_ranks`, the order
 /// `root->eq_classes` holds them, RP-1101), after its other quals, all in
-/// one `Filter`; with no `class_ranks` it comes last. A filter that is not
-/// a plain AND of parenthesised conjuncts is left as it is.
+/// one `Filter`; with no `class_ranks` it comes last -- but before the
+/// last `costly(alias)` of them, the expression comparisons each costing
+/// more than the equality's one operator, which `order_qual_clauses`'
+/// sort by cost puts after it (RP-1147). A filter that is not a plain AND
+/// of parenthesised conjuncts is left as it is.
 /// `(own key column, (alias, key column) whose WHERE fixed the other
 /// key)`: a scan an equivalence class filters by a constant (RP-363).
 pub(crate) type ImpliedFilter = (String, (String, String));
@@ -3326,6 +3329,7 @@ pub(crate) fn apply_implied_filters(
     root: &mut PlanNode,
     index_columns: &dyn Fn(&str) -> Vec<String>,
     class_ranks: &[Vec<(String, String)>],
+    costly: &dyn Fn(&str) -> usize,
 ) {
     // The place of the class `alias.col` is a member of.
     let rank = |alias: &str, col: &str| {
@@ -3468,10 +3472,12 @@ pub(crate) fn apply_implied_filters(
             }
             continue;
         }
-        match place(&own, alias, own_col, None) {
-            Some(i) => own.insert(i, generated),
-            None => own.push(generated),
-        }
+        // The generated equality is appended after the scan's own quals,
+        // then sorted by cost, stably: it precedes each that costs more
+        // than its one operator, the costliest at the end (RP-1147).
+        let cheap = own.len().saturating_sub(costly(alias));
+        let at = place(&own, alias, own_col, None).map_or(cheap, |i| i.min(cheap));
+        own.insert(at, generated);
         texts.push((alias.clone(), render(&own)));
     }
     fn index_scan_reads(
@@ -3946,7 +3952,7 @@ mod join_type_tests {
             .push(scan("e", Some("(b = 'v2'::text)"), None));
         root.children
             .push(scan("k", Some("(a < 500)"), Some(("c", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[]);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
         assert_eq!(
             root.children[1].details,
             vec![(
@@ -3958,7 +3964,7 @@ mod join_type_tests {
         root.children
             .push(scan("e", Some("(b = 'v2'::text)"), None));
         root.children.push(scan("k", None, Some(("b", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[]);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
         assert_eq!(root.children[1].details[0].1, "(b = 'v2'::text)");
     }
 
@@ -3988,7 +3994,7 @@ mod join_type_tests {
         root.children
             .push(scan("e", Some("((b = 'v3'::text) AND (a = 3))"), None));
         root.children.push(scan("k", None, Some(("a", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0);
         assert_eq!(
             root.children[0].details[0].1,
             "((a = 3) AND (b = 'v3'::text))"
@@ -4002,7 +4008,7 @@ mod join_type_tests {
             Some("((b > 'a'::text) AND (b = 'v3'::text))"),
             Some(("a", "e")),
         ));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0);
         assert_eq!(
             root.children[1].details[0].1,
             "((b > 'a'::text) AND (a = 3) AND (b = 'v3'::text))"
@@ -4013,7 +4019,7 @@ mod join_type_tests {
         root.children
             .push(scan("e", Some("((a = 3) AND (b = 'v3'::text))"), None));
         root.children.push(scan("k", None, Some(("a", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0);
         assert_eq!(
             root.children[0].details[0].1,
             "((b = 'v3'::text) AND (a = 3))"
@@ -4044,6 +4050,7 @@ mod join_type_tests {
                 }
             },
             &[],
+            &|_| 0,
         );
         assert_eq!(
             root.children[1].details,
@@ -4051,6 +4058,36 @@ mod join_type_tests {
                 ("Index Cond".to_string(), "(a = 5)".to_string()),
                 ("Filter".to_string(), "(b <> 'x'::text)".to_string()),
             ]
+        );
+    }
+
+    /// The class's generated equality goes before the scan's costlier
+    /// expression comparisons, as `order_qual_clauses` sorts it, and after
+    /// its cheaper quals (RP-1147).
+    #[test]
+    fn implied_constant_before_a_costlier_expression() {
+        let mut k = PlanNode::new("Index Scan using k_pkey on k");
+        k.props.push(("Relation Name".into(), "k".into()));
+        k.details.push(("Index Cond".into(), "(a = 3)".into()));
+        let mut e = PlanNode::new("Seq Scan on e");
+        e.props.push(("Relation Name".into(), "e".into()));
+        e.details.push((
+            "Filter".into(),
+            "((b ~~ 'v%'::text) AND (length(b) > 1))".into(),
+        ));
+        e.implied_filter = Some(("a".into(), ("k".into(), "a".into())));
+        let mut root = PlanNode::new("Nested Loop");
+        root.children.push(e);
+        root.children.push(k);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|alias| {
+            usize::from(alias == "e")
+        });
+        assert_eq!(
+            root.children[0].details,
+            vec![(
+                "Filter".to_string(),
+                "((b ~~ 'v%'::text) AND (a = 3) AND (length(b) > 1))".to_string()
+            )]
         );
     }
 
@@ -4067,7 +4104,7 @@ mod join_type_tests {
         let mut root = PlanNode::new("Nested Loop");
         root.children.push(e);
         root.children.push(k);
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[]);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
         assert_eq!(
             root.children[0].details,
             vec![("Filter".to_string(), "(a = 3)".to_string())]
@@ -4124,6 +4161,7 @@ mod join_type_tests {
                 }
             },
             &[],
+            &|_| 0,
         );
         assert_eq!(top.name, "Nested Loop");
         assert!(top.skip_cond && top.children[0].skip_cond);

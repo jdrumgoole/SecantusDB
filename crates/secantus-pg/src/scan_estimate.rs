@@ -3519,13 +3519,7 @@ impl PgHandler {
         [Option<ScanIndex>; 2],
     )> {
         let (mut a, mut b, more, filter, left_join, target_width) = self.joined_sides(sel)?;
-        if !more.is_empty()
-            || a.table == b.table
-            || filter.count != 0
-            || left_join
-            || !a.exprs.is_empty()
-            || !b.exprs.is_empty()
-        {
+        if !more.is_empty() || a.table == b.table || filter.count != 0 || left_join {
             return None;
         }
         let column = |p: &JoinedSide| {
@@ -3587,8 +3581,20 @@ impl PgHandler {
                 bson::doc! { "$and": [bson::Bson::Document(own), eq] }
             });
         }
-        let (sa, ia) = self.cheapest_filtered_scan(&a.table, &a.filter, &a.read)?;
-        let (sb, ib) = self.cheapest_filtered_scan(&b.table, &b.filter, &b.read)?;
+        // A side its WHERE also filters by expression comparisons (RP-423)
+        // is its sequential scan running them per row, priced where no
+        // index path competes (RP-1147): the class's constant is on its
+        // key, so an index of its table would.
+        let scan = |p: &JoinedSide| {
+            if p.exprs.is_empty() {
+                return self.cheapest_filtered_scan(&p.table, &p.filter, &p.read);
+            }
+            let est =
+                self.residual_scan_beside(&p.table, &p.filter, &p.exprs, &p.read, &[], None)?;
+            Some((est, None))
+        };
+        let (sa, ia) = scan(&a)?;
+        let (sb, ib) = scan(&b)?;
         let width =
             |p: &JoinedSide| match self.scan_estimate(&p.table, &Document::new(), &p.above)? {
                 (w, None) => Some(w.3),

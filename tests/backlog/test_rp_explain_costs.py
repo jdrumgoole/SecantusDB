@@ -3898,8 +3898,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 3)",
         ],
     ),
-    # Found while working RP-1101, on the same cluster: an expression
-    # conjunct on the fixed side leaves the class-constant join a Hash Join.
+    # Found while working RP-1101, on the same cluster (fixed, RP-1147):
+    # an expression conjunct on the fixed side left the class-constant
+    # join a Hash Join. The side is its sequential scan running the
+    # expression per row, and `order_qual_clauses` puts the class's
+    # one-operator equality before the two-operator expression.
     "a class constant join beside an expression qual is a nested loop": (
         "RP-1147",
         _ANALYSED,
@@ -3911,6 +3914,120 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: ((a = 3) AND (length(b) > 1))",
             "  ->  Index Scan using k_pkey on k",
             "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside an expression qual is priced": (
+        "RP-1147",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 and lower(e.b) = 'v3'",
+        [
+            "Nested Loop  (cost=0.28..30.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (lower(b) = 'v3'::text))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # The constant on the other side: the class's equality generated on
+    # `e` goes before its costlier expression, not after it.
+    "a class constant from the other side beside an expression qual": (
+        "RP-1147",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where k.a = 3 and length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..30.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a comma join's class constant beside an expression qual": (
+        "RP-1147",
+        _ANALYSED,
+        "explain select e.b, k.b from e, k where e.a = k.a and k.a = 3"
+        " and e.b = 'v3' and length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..33.30 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..25.00 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text) AND (length(b) > 1))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Found while working RP-1147, on a private PostgreSQL 15.20 cluster:
+    # an IN list of three costs one and a half operators
+    # (`cost_qual_eval`'s ScalarArrayOpExpr), more than the class's
+    # equality, which `order_qual_clauses` puts first.
+    "a class equality goes before a costlier IN list": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a"
+        " where k.a = 3 and e.b in ('v1', 'v3', 'v5')",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Found likewise: the expression on the indexed side is its Index
+    # Scan's Filter beside the class's Index Cond.
+    "a class constant join beside an expression qual on the indexed side": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 and length(k.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+        ],
+    ),
+    # Found likewise: under a plain Aggregate the join beside an
+    # expression qual is drawn under a Subquery Scan with no name.
+    "a plain aggregate over a class constant join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.a = 3 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=30.80..30.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..30.80 rows=1 width=0)",
+            "        ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=4)",
+            "              Filter: ((a = 3) AND (length(b) > 1))",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    # Found likewise: the Nested Loop a class's constant leaves counts its
+    # scans under ANALYZE.
+    "analyze of a class constant join": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Found likewise: a lone filtered Seq Scan under ANALYZE counts the
+    # rows its Filter rejected (`nfiltered1`).
+    "analyze of a lone filtered seq scan": (
+        "RP-1304",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b from e where e.a = 3",
+        [
+            "Seq Scan on e (actual rows=1 loops=1)",
+            "  Filter: (a = 3)",
+            "  Rows Removed by Filter: 999",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster and on 15.19 (found
@@ -4086,6 +4203,21 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (k.b IS NULL)",
             "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
             "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Found while working RP-1147: an expression qual on the preserved
+    # side leaves it a Hash Left Join too.
+    "a left join's fixed outer key beside an expression qual": (
+        "RP-1149",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 and length(e.b) > 1",
+        [
+            "Nested Loop Left Join  (cost=0.28..30.80 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
             "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "        Index Cond: (a = 3)",
         ],
@@ -12489,6 +12621,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1147",
         "RP-1126",
         "RP-1292",
         "RP-1133",
