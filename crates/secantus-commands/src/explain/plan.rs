@@ -889,9 +889,9 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// query is a conjunction holding one `$or`, every branch is one predicate
 /// (or a conjunction of them, exactly one of its paths in the index it reads)
 /// on the leading field of exactly one scanned index. Another clause whose
-/// path a branch's index holds past its leading field is pushed into that
-/// branch (mongod's `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when a
-/// scanned index holds the path of another clause any other way.
+/// path a branch's index holds is pushed into that branch (mongod's
+/// `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when such a clause is
+/// not one plain predicate.
 pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
     let inputs = loop {
@@ -965,11 +965,15 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
         let mut dests = Vec::new();
         for ix in &tags {
             let fields = ix.fields();
-            let Some(pos) = fields.iter().position(|(f, _)| p.contains_key(*f)) else {
+            if !fields.iter().any(|(f, _)| p.contains_key(*f)) {
                 continue;
-            };
+            }
             let simple = p.len() == 1 && !p.keys().any(|k| k.starts_with('$'));
-            if pos == 0 || !simple {
+            // On a branch's leading field too: mongod still pushes the
+            // clause in, its bounds combined with the branch's own
+            // (measured 8.2.11: 7061 for `{$or: [{a: 3}, {c: 5}], c: {$lt:
+            // 3}}` over `a_1`, `a_1_c_1` and `c_1` on macOS arm64).
+            if !simple {
                 return None;
             }
             dests.push(ix.clone());

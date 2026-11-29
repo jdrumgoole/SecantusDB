@@ -440,3 +440,23 @@ def test_an_object_elem_match_of_two_predicates_read_from_its_index_reports_its_
 
     assert sizes(mongod) == [(4331, "d.e_1")]
     assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_a_clause_pushed_onto_a_branchs_leading_field_reports_its_size(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 sizes the entry for `{$or: [{a: 3}, {c: 5}], c: {$lt:
+    3}}` over `a_1`, `a_1_c_1` and `c_1` at 7061 on macOS arm64, `c` pushed
+    into both branches, onto `c_1`'s leading field as well; this server
+    left `estimatedSizeBytes` out (a pushed clause on a leading field)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"$or": [{"a": 3}, {"c": 5}], "c": {"$lt": 3}}
+
+    def sizes(client: Any) -> list:
+        entries = _entries(client, ["a", [("a", 1), ("c", 1)], "c"], lambda col: col.find(q))
+        return [e.get("estimatedSizeBytes") for e in entries]
+
+    assert sizes(mongod) == [7061]
+    assert sizes(rust_mongo) == sizes(mongod)
