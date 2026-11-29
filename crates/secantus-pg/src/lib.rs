@@ -16813,64 +16813,76 @@ impl PgHandler {
                     }
                     doc.insert("defaults", defaults);
                 }
-                A::Options(opts) => {
-                    let mut options = doc.get_document("options").cloned().unwrap_or_default();
-                    for (name, value) in opts {
-                        match name.as_str() {
-                            "check_option" => match value.as_deref().map(str::to_ascii_lowercase) {
-                                None => {
-                                    doc.insert("check_option", Bson::Null);
-                                }
-                                Some(v) if v == "local" || v == "cascaded" => {
-                                    doc.insert("check_option", v.to_ascii_uppercase());
-                                }
-                                Some(v) => {
-                                    let mut info = ErrorInfo::new(
-                                        "ERROR".into(),
-                                        "22023".into(),
-                                        format!(
-                                            "invalid value for enum option \"check_option\": {v}"
-                                        ),
-                                    );
-                                    info.detail =
-                                        Some("Valid values are \"local\" and \"cascaded\".".into());
-                                    return Err(PgWireError::UserError(Box::new(info)));
-                                }
-                            },
-                            "security_barrier" | "security_invoker" => match value {
-                                None => {
-                                    options.remove(&name);
-                                }
-                                Some(v) => {
-                                    let b = match v.to_ascii_lowercase().as_str() {
-                                        "true" | "on" | "yes" | "1" => "true",
-                                        "false" | "off" | "no" | "0" => "false",
-                                        _ => {
-                                            return Err(Self::user_error(
-                                                "22023",
-                                                format!(
-                                                "invalid value for boolean option \"{name}\": {v}"
-                                            ),
-                                            ))
-                                        }
-                                    };
-                                    options.insert(name, b);
-                                }
-                            },
-                            other => {
-                                return Err(Self::user_error(
-                                    "22023",
-                                    format!("unrecognized parameter \"{other}\""),
-                                ))
-                            }
-                        }
-                    }
-                    doc.insert("options", options);
-                }
+                A::Options(opts) => Self::apply_view_options(&mut doc, opts)?,
             }
         }
         self.replace_view_doc(view, doc)?;
         Ok(vec![Response::Execution(Tag::new(tag))])
+    }
+
+    /// Set (`Some`) or reset (`None`) a view's reloptions on its catalog
+    /// document, each validated as `heap_reloptions` validates a view's:
+    /// `check_option` an enum of `local` / `cascaded`, `security_barrier`
+    /// and `security_invoker` booleans, anything else unrecognized, and no
+    /// option set twice in one list.
+    fn apply_view_options(
+        doc: &mut Document,
+        opts: Vec<(String, Option<String>)>,
+    ) -> PgWireResult<()> {
+        let mut options = doc.get_document("options").cloned().unwrap_or_default();
+        let mut set: Vec<String> = Vec::new();
+        for (name, value) in opts {
+            if !matches!(
+                name.as_str(),
+                "check_option" | "security_barrier" | "security_invoker"
+            ) {
+                return Err(Self::user_error(
+                    "22023",
+                    format!("unrecognized parameter \"{name}\""),
+                ));
+            }
+            if value.is_some() {
+                if set.contains(&name) {
+                    return Err(Self::user_error(
+                        "22023",
+                        format!("parameter \"{name}\" specified more than once"),
+                    ));
+                }
+                set.push(name.clone());
+            }
+            match (name.as_str(), value) {
+                ("check_option", None) => {
+                    doc.insert("check_option", Bson::Null);
+                }
+                ("check_option", Some(v)) => {
+                    let lower = v.to_ascii_lowercase();
+                    if lower != "local" && lower != "cascaded" {
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "22023".into(),
+                            format!("invalid value for enum option \"check_option\": {v}"),
+                        );
+                        info.detail = Some("Valid values are \"local\" and \"cascaded\".".into());
+                        return Err(PgWireError::UserError(Box::new(info)));
+                    }
+                    doc.insert("check_option", lower.to_ascii_uppercase());
+                }
+                (_, None) => {
+                    options.remove(&name);
+                }
+                (_, Some(v)) => {
+                    let Some(b) = crate::guc_values::parse_bool(&v) else {
+                        return Err(Self::user_error(
+                            "22023",
+                            format!("invalid value for boolean option \"{name}\": {v}"),
+                        ));
+                    };
+                    options.insert(name, if b { "true" } else { "false" });
+                }
+            }
+        }
+        doc.insert("options", options);
+        Ok(())
     }
 
     fn rename_view(
@@ -20181,7 +20193,6 @@ impl PgHandler {
         };
         let definition = secantus_pgplan::view_deps::expand_stars(&cv.definition, &columns_of)
             .map_err(|e| Self::err(&e))?;
-        let check = cv.check_option.as_deref().map_or(Bson::Null, Bson::from);
         // The owner is whoever created it; `CREATE OR REPLACE` keeps it.
         let owner = self
             .view_owner(&name)
@@ -20200,7 +20211,7 @@ impl PgHandler {
             "_id": &name,
             "view": &name,
             "definition": &definition,
-            "check_option": check,
+            "check_option": Bson::Null,
             "owner": owner,
             "row_fields": Self::view_row_fields(&fields),
             "oid": relid,
@@ -20210,6 +20221,10 @@ impl PgHandler {
             // ruleutils (the text cannot say).
             "written_aliases": cv.written_aliases.clone(),
         };
+        // Its reloptions: the `WITH (...)` list and any `WITH CHECK
+        // OPTION`; `CREATE OR REPLACE` replaces them all
+        // (`AT_ReplaceRelOptions`).
+        Self::apply_view_options(&mut doc, cv.options.clone())?;
         // Its `_RETURN` rule's trees, analysed now as `DefineView` does
         // (RP-203).
         let bare = name.rsplit('.').next().unwrap_or(&name).to_string();
