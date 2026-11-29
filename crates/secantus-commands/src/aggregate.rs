@@ -7946,6 +7946,57 @@ mod documents_argument_tests {
     }
 }
 
+/// Fold the `$skip`s and `$limit`s side by side as mongod's optimizer
+/// does: two `$skip`s add up (`DocumentSourceSkip::doOptimizeAt`), two
+/// `$limit`s keep the smaller (`DocumentSourceLimit::doOptimizeAt`); a
+/// `$skip` and a `$limit` stay as written, in either order (measured
+/// 8.2.11 2026-11-29 by explain: `[{$group}, {$skip: 3}, {$limit: 100},
+/// {$skip: 4}]` keeps its three stages) (RM-360).
+fn fold_skips_and_limits(tail: &mut Vec<crate::cursors::TailStage>) {
+    use crate::cursors::TailStage::{Limit, Skip};
+    let mut i = 0;
+    while i + 1 < tail.len() {
+        match (tail[i], tail[i + 1]) {
+            (Skip(a), Skip(b)) => {
+                tail[i] = Skip(a.saturating_add(b));
+                tail.remove(i + 1);
+                i = i.saturating_sub(1);
+            }
+            (Limit(a), Limit(b)) => {
+                tail[i] = Limit(a.min(b));
+                tail.remove(i + 1);
+                i = i.saturating_sub(1);
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_skips_and_limits_tests {
+    use super::fold_skips_and_limits;
+    use crate::cursors::TailStage::{Limit, One, Skip};
+
+    #[test]
+    fn folds_as_mongods_optimizer_does() {
+        let mut t = vec![Skip(7), Skip(5)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Skip(12)]);
+        let mut t = vec![Limit(50), Limit(20)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Limit(20)]);
+        let mut t = vec![Skip(7), Limit(50)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Skip(7), Limit(50)]);
+        let mut t = vec![Skip(3), Limit(100), Skip(4)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Skip(3), Limit(100), Skip(4)]);
+        let mut t = vec![Limit(9), One, Skip(1), Skip(2), Limit(4), Limit(3)];
+        fold_skips_and_limits(&mut t);
+        assert_eq!(t, vec![Limit(9), One, Skip(3), Limit(3)]);
+    }
+}
+
 /// The classic stages around the blocking stage a pipeline read through
 /// mongod's cursor stage ends in (RM-360).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8080,11 +8131,10 @@ fn sort_after_cursor_stage(
                 // pulls (measured 8.2.11 2026-11-29: `[{$addFields},
                 // {$group}, {$limit: 50}]` of 300 groups 13).
                 let mut tail = Vec::new();
-                let mut prev_bound = false;
-                let mut prev_sort = last_sort.is_some();
+                use crate::cursors::TailStage;
                 let mut ok = true;
                 for s in rest {
-                    let bound = match name(s).as_str() {
+                    match name(s).as_str() {
                         "$skip" | "$limit" => {
                             let n = s
                                 .as_document()
@@ -8094,29 +8144,30 @@ fn sort_after_cursor_stage(
                                     Bson::Int64(n) if *n >= 0 => Some(*n as usize),
                                     _ => None,
                                 });
-                            match (n, prev_bound, prev_sort) {
-                                (Some(n), false, _) if name(s) == "$skip" => {
-                                    tail.push(crate::cursors::TailStage::Skip(n))
-                                }
-                                (Some(n), false, false) => {
-                                    tail.push(crate::cursors::TailStage::Limit(n))
-                                }
-                                _ => ok = false,
+                            match n {
+                                Some(n) if name(s) == "$skip" => tail.push(TailStage::Skip(n)),
+                                Some(n) => tail.push(TailStage::Limit(n)),
+                                None => ok = false,
                             }
-                            prev_sort = false;
-                            true
                         }
-                        _ if one_for_one(s) => {
-                            tail.push(crate::cursors::TailStage::One);
-                            prev_sort = false;
-                            false
-                        }
-                        _ => {
-                            ok = false;
-                            false
-                        }
-                    };
-                    prev_bound = bound;
+                        _ if one_for_one(s) => tail.push(TailStage::One),
+                        _ => ok = false,
+                    }
+                }
+                // mongod's optimizer folds a `$skip` or `$limit` beside
+                // another before it runs (measured 8.2.11 2026-11-29:
+                // `[{$addFields}, {$group}, {$skip: 7}, {$skip: 5}]` of
+                // 300 groups 15, as one `$skip: 12`).
+                fold_skips_and_limits(&mut tail);
+                // A `$limit` the `$sort` before it takes in (through the
+                // `$skip`s between them) is not pulled.
+                if last_sort.is_some()
+                    && matches!(
+                        tail.iter().find(|t| !matches!(t, TailStage::Skip(_))),
+                        Some(TailStage::Limit(_))
+                    )
+                {
+                    ok = false;
                 }
                 let stops = tail.iter().any(|t| *t != crate::cursors::TailStage::One);
                 if ok {
@@ -8124,7 +8175,7 @@ fn sort_after_cursor_stage(
                         between: front.len(),
                         limited: true,
                         held,
-                        passing: rest.len(),
+                        passing: tail.len(),
                         tail: stops.then_some(tail),
                     });
                 }
