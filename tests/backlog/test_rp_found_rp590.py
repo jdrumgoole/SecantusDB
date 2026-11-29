@@ -507,17 +507,96 @@ RECORD_IMAGE_DROPPED_ATTRIBUTE = {
 
 # Measured on a private PostgreSQL 15.20 cluster: a row constructor's
 # comparison looks `*<` up per column (`make_row_comparison_op`), and a
-# composite column's `ca *< ca` resolves to `record *< record`.
+# composite column's `ca *< ca` resolves to `record *< record`. `*=` is the
+# pairs' `record_image_eq` ANDed and `*<>` their `record_image_ne` ORed;
+# an ordering operator is a RowCompareExpr, NULL at the first pair holding
+# a NULL. An untyped NULL or literal also resolves to `record`, which
+# `record_in` then refuses at the literal; `record_image_eq` reads an
+# `unknown` field (attlen -2) where `record_image_cmp` has no case for one.
+_UNEQUAL = ("42601", "unequal number of entries in row expressions", None, "15")
+_ANONYMOUS = ("0A000", "input of anonymous composite types is not implemented", None)
 RECORD_IMAGE_ROW_COMPARE = {
     "select row(v) *< row(v), row(v) *= row(v) from tca where k = 1": [(False, True)],
     "select row(t1) *< row(t2), row(t2) *< row(t1) from tx t1, tx t2"
     " where t1.a is null and t2.a = 1": [(False, True)],
+    "select row(v) *< row(v), row(v) *= row(v), row(v) *<> row(v), row(v) *<= row(v)"
+    " from tca where k = 3": [(None, None, None, None)],
+    "select row(v) *> row(v), row(v) *>= row(v) from tca where k = 1": [(False, True)],
+    "select row(v, v) *< row(v, v), row(v,v) *<= row(v,v) from tca where k = 1": [(False, True)],
+    "select a.k, b.k, row(a.v, b.v) *< row(b.v, a.v), row(a.v, b.v) *= row(b.v, a.v),"
+    " row(a.v, b.v) *<> row(b.v, a.v) from tca a, tca b order by 1, 2": [
+        (1, 1, False, True, False),
+        (1, 2, True, False, True),
+        (1, 3, None, None, None),
+        (2, 1, False, False, True),
+        (2, 2, False, True, False),
+        (2, 3, None, None, None),
+        (3, 1, None, None, None),
+        (3, 2, None, None, None),
+        (3, 3, None, None, None),
+    ],
+    "select k from tca where row(v) *< row(row(2,'b')::ca) order by k": [(1,)],
+    "select k from tca where row(v) *= row(row(2,'b')::ca) order by k": [(2,)],
+    "select row(t1) *= row(t1), row(t1) *<> row(t2) from tx t1, tx t2"
+    " where t1.a is null and t2.a = 1": [(True, True)],
+    "select row(row(1,'a')::ca, null::ca) *< row(row(2,'a')::ca, null::ca)": [(True,)],
+    "select row(row(1,'a')::ca, null::ca) *< row(row(1,'a')::ca, null::ca)": [(None,)],
+    "select row(row(1,'a')::ca, null::ca) *= row(row(2,'a')::ca, null::ca)": [(False,)],
+    "select row(row(1,'a')::ca, row(1,2)::cb) *< row(row(2,'a')::ca, row(1,'a')::ca)": [(True,)],
+    "select row(row(1,'a')::ca, row(1,2)::cb) *< row(row(1,'a')::ca, row(1,'a')::ca)": (
+        "42804",
+        "cannot compare dissimilar column types integer and text at record column 2",
+        None,
+        None,
+    ),
+    "select row(v) *< row(row(1,'a')::cd) from tca where k = 1": [(False,)],
+    "select row(v) *< row(null) from tca where k = 1": [(None,)],
+    "select row(null) *< row(null)": [(None,)],
+    "select row(null, null) *<> row(null, null)": [(None,)],
+    "select row(row(1,'a')) *= row(row(1,'a'))": [(True,)],
+    "select row(row(1,'a')) *<> row(row(1,'b'))": [(True,)],
+    "select row(row(1,'a')) *< row(row(1,'a'))": ("XX000", "unexpected attlen: -2", None, None),
+    "select row(v) *< row('(1,a)') from tca where k = 1": (*_ANONYMOUS, "22"),
+    "select row(v, 'x') *< row(v, 'y') from tca where k = 1": (*_ANONYMOUS, "15"),
+    "select row(null) *< row('x')": (*_ANONYMOUS, "25"),
+    "select row(v, 1) *< row(v, 2) from tca where k = 1": (
+        "42883",
+        "operator does not exist: integer *< integer",
+        "No operator matches the given name and argument types."
+        " You might need to add explicit type casts.",
+        "18",
+    ),
+    "select row(t1.*) *< row(t2.*) from tx t1, tx t2 where t1.a is null and t2.a = 1": (
+        "42883",
+        "operator does not exist: integer *< integer",
+        "No operator matches the given name and argument types."
+        " You might need to add explicit type casts.",
+        "18",
+    ),
+    "select row(v) *< row(1) from tca where k = 1": (
+        "42883",
+        "operator does not exist: ca *< integer",
+        "No operator matches the given name and argument types."
+        " You might need to add explicit type casts.",
+        "15",
+    ),
+    "select row(null) *< row(1)": (
+        "42883",
+        "operator does not exist: unknown *< integer",
+        "No operator matches the given name and argument types."
+        " You might need to add explicit type casts.",
+        "18",
+    ),
+    "select row(v) *< row(v, v) from tca where k = 1": _UNEQUAL,
 }
 
 
-@pytest.mark.backlog("RP-1174")
+@pytest.mark.backlog_fixed("RP-1174")
 @pytest.mark.parametrize("query", list(RECORD_IMAGE_ROW_COMPARE))
 def test_record_image_row_compare_over_a_composite_field(query: str, dsn: str) -> None:
+    """A row constructor's `record_image` comparison over composite fields
+    was 42883 (`ca *< ca`, or `unknown *< unknown` for a whole-row
+    reference): each pair now resolves to `record op record`."""
     assert answer(dsn, query) == RECORD_IMAGE_ROW_COMPARE[query]
 
 

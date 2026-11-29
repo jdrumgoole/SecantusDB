@@ -42,6 +42,63 @@ pub(crate) fn compare(op: &str, a: &Bson, b: &Bson) -> Result<Bson> {
     if matches!(a, Bson::Null) || matches!(b, Bson::Null) {
         return Ok(Bson::Null);
     }
+    Ok(Bson::Boolean(decides(op, order(op, a, b)?)))
+}
+
+/// What `op` answers for two records `record_image_cmp` put in `order`.
+fn decides(op: &str, order: Ordering) -> bool {
+    use Ordering::{Equal, Greater, Less};
+    match op {
+        "*=" => order == Equal,
+        "*<>" => order != Equal,
+        "*<" => order == Less,
+        "*<=" => order != Greater,
+        "*>" => order == Greater,
+        _ => order != Less,
+    }
+}
+
+/// Two ROW constructors compared by `op`, as `make_row_comparison_op`
+/// builds it from each pair's `record op record`: `*=` is the pairs'
+/// `record_image_eq` ANDed, `*<>` their `record_image_ne` ORed, and the
+/// ordering operators a `RowCompareExpr`, which walks the pairs by
+/// `btrecordimagecmp` until one is unequal and is NULL at the first pair
+/// holding a NULL (the support function is strict). The typing has made
+/// every pair a row, or a row beside an untyped NULL (RP-1174).
+pub(crate) fn compare_rows(op: &str, a: &[Bson], b: &[Bson]) -> Result<Bson> {
+    let null = |x: &Bson, y: &Bson| matches!(x, Bson::Null) || matches!(y, Bson::Null);
+    if matches!(op, "*=" | "*<>") {
+        // AND stops at a false, OR at a true; a NULL pair leaves the
+        // answer NULL unless a later pair decides it.
+        let decisive = op == "*<>";
+        let mut unknown = false;
+        for (x, y) in a.iter().zip(b) {
+            if null(x, y) {
+                unknown = true;
+            } else if decides(op, order(op, x, y)?) == decisive {
+                return Ok(Bson::Boolean(decisive));
+            }
+        }
+        return Ok(if unknown {
+            Bson::Null
+        } else {
+            Bson::Boolean(!decisive)
+        });
+    }
+    for (x, y) in a.iter().zip(b) {
+        if null(x, y) {
+            return Ok(Bson::Null);
+        }
+        let o = order(op, x, y)?;
+        if o != Ordering::Equal {
+            return Ok(Bson::Boolean(decides(op, o)));
+        }
+    }
+    Ok(Bson::Boolean(matches!(op, "*<=" | "*>=")))
+}
+
+/// `record_image_cmp` of two non-NULL record values.
+fn order(op: &str, a: &Bson, b: &Bson) -> Result<Ordering> {
     let (Some(fa), Some(fb)) = (record_fields(a), record_fields(b)) else {
         return Err(Error::Unsupported(format!(
             "operator {op} on these operands"
@@ -72,6 +129,17 @@ pub(crate) fn compare(op: &str, a: &Bson, b: &Bson) -> Result<Bson> {
             (Bson::Null, Bson::Null) => Ordering::Equal,
             (Bson::Null, _) => Ordering::Greater,
             (_, Bson::Null) => Ordering::Less,
+            // `record_image_eq` compares a pair by `datum_image_eq`, which
+            // reads an `unknown` field (a bare literal in `row(1, 'a')`, a
+            // cstring of attlen -2) by its strlen; `record_image_cmp` has
+            // no case for one (RP-1174).
+            _ if t1 == "unknown" && matches!(op, "*=" | "*<>") => {
+                if crate::value_text(x) == crate::value_text(y) {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
             _ => match (image(x, &t1)?, image(y, &t2)?) {
                 (Image::ByValue(p), Image::ByValue(q)) => p.cmp(&q),
                 (Image::Bytes(p), Image::Bytes(q)) => {
@@ -90,15 +158,7 @@ pub(crate) fn compare(op: &str, a: &Bson, b: &Bson) -> Result<Bson> {
             "cannot compare record types with different numbers of columns".into(),
         ));
     }
-    use Ordering::{Greater, Less};
-    Ok(Bson::Boolean(match op {
-        "*=" => order == Ordering::Equal,
-        "*<>" => order != Ordering::Equal,
-        "*<" => order == Less,
-        "*<=" => order != Greater,
-        "*>" => order == Greater,
-        _ => order != Less,
-    }))
+    Ok(order)
 }
 
 /// 2000-01-01 00:00:00 UTC in microseconds since the Unix epoch.
@@ -1017,5 +1077,45 @@ mod tests {
         assert_eq!(null_a[19], 0b100);
         // So `row(null, 'a')::cx` images below `row(1, 'a')::cx`.
         assert!(null_a < full);
+    }
+
+    /// `make_row_comparison_op` over two ROW constructors whose fields are
+    /// records: `*=` ANDs the pairs' `record_image_eq` (a false decides
+    /// past a NULL), `*<>` ORs their `record_image_ne`, and an ordering
+    /// operator is a RowCompareExpr, NULL at the first pair holding a NULL
+    /// and decided by the first unequal pair before it (RP-1174).
+    #[test]
+    fn row_constructors_compare_pair_by_pair() {
+        use super::compare_rows;
+        use bson::{doc, Bson};
+        let rec = |x: i32| {
+            Bson::Document(doc! {
+                crate::RECORD_KEY: [Bson::Int32(x)],
+                crate::RECORD_TYPES_KEY: ["int4"],
+            })
+        };
+        let (one, two, null) = (rec(1), rec(2), Bson::Null);
+        let go = |op: &str, a: &[&Bson], b: &[&Bson]| {
+            let own = |v: &[&Bson]| v.iter().map(|x| (*x).clone()).collect::<Vec<_>>();
+            compare_rows(op, &own(a), &own(b)).unwrap()
+        };
+        assert_eq!(
+            go("*=", &[&null, &one], &[&one, &two]),
+            Bson::Boolean(false)
+        );
+        assert_eq!(go("*=", &[&null, &one], &[&one, &one]), Bson::Null);
+        assert_eq!(
+            go("*<>", &[&null, &one], &[&one, &two]),
+            Bson::Boolean(true)
+        );
+        assert_eq!(go("*<>", &[&one, &null], &[&one, &one]), Bson::Null);
+        assert_eq!(
+            go("*<", &[&one, &null], &[&two, &null]),
+            Bson::Boolean(true)
+        );
+        assert_eq!(go("*<", &[&one, &null], &[&one, &two]), Bson::Null);
+        assert_eq!(go("*<=", &[&one, &two], &[&one, &two]), Bson::Boolean(true));
+        assert_eq!(go("*<", &[&one, &two], &[&one, &two]), Bson::Boolean(false));
+        assert_eq!(go("*>=", &[&two], &[&one]), Bson::Boolean(true));
     }
 }
