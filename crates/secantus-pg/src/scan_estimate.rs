@@ -63,9 +63,9 @@ pub(crate) struct ScanIndex {
 }
 
 /// [`PgHandler::upper_scan`]'s answer: the scan's estimate, its index
-/// path (none for the Seq Scan) and the presorted index scans'
-/// `(startup, total)`.
-pub(crate) type UpperScan = (Estimate, Option<ScanIndex>, Vec<(f64, f64)>);
+/// path (none for the Seq Scan) and the presorted index scans, each its
+/// `(startup, total)` and its path.
+pub(crate) type UpperScan = (Estimate, Option<ScanIndex>, Vec<((f64, f64), ScanIndex)>);
 
 /// What a node over a user table's scan asks of it (RP-382).
 #[derive(Debug, Default)]
@@ -83,8 +83,10 @@ pub(crate) struct PathWant {
 pub(crate) struct UserPath {
     /// The path chosen; `None` from `user_paths` is the sequential scan.
     pub chosen: Option<ScanEstimate>,
-    /// Each index scan in the ORDER BY's order: `(startup, total)`.
-    pub ordered: Vec<(f64, f64)>,
+    /// Each index scan in the ORDER BY's order: `(startup, total)`, and
+    /// the path it is (forwards; the caller turns it backwards for a
+    /// descending ORDER BY).
+    pub ordered: Vec<((f64, f64), ScanIndex)>,
 }
 
 impl ScanIndex {
@@ -4857,9 +4859,9 @@ impl PgHandler {
     /// a table with no index, or none a WHERE reaches, its sequential scan
     /// ([`Self::scan_estimate`]); an indexed one with a WHERE, the path
     /// PostgreSQL keeps for `want` ([`Self::user_upper_path`]), and the
-    /// index scans already in an ORDER BY's order. `None` where that is
-    /// not modelled: an ORDER BY over an indexed table with no WHERE (a
-    /// whole-index scan may give its order).
+    /// index scans already in an ORDER BY's order, with or without a WHERE
+    /// (a whole-index scan gives its order, RP-1066). `None` where that is
+    /// not modelled.
     pub(crate) fn upper_scan(
         &self,
         table: &str,
@@ -5396,7 +5398,9 @@ impl PgHandler {
         reads: &[String],
         want: &PathWant,
     ) -> Option<UserPath> {
-        if filter.is_empty() {
+        // With no WHERE only an ORDER BY makes an index worth a path
+        // (`build_index_paths`' useful pathkeys, RP-1066).
+        if filter.is_empty() && want.order.is_empty() {
             return None;
         }
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
@@ -5443,7 +5447,7 @@ impl PgHandler {
         let mut index_only: Vec<bool> = Vec::new();
         // The indexes whose order is the ORDER BY's (`pathkeys_useful`):
         // each scanned whole or through its quals, for that order.
-        let mut presorted: Vec<costsize::Index> = Vec::new();
+        let mut presorted: Vec<(costsize::Index, ScanIndex)> = Vec::new();
         for ix in &mut indexes {
             if let Some(first) = want.order.first() {
                 match ix.columns.iter().position(|c| c == first) {
@@ -5465,9 +5469,9 @@ impl PgHandler {
                             .filter(|f| named.contains(f))
                             .map(|f| (f.clone(), index_sel(f).unwrap_or(1.0)))
                             .collect();
-                        if !self.setting_is("enable_indexonlyscan", "off")
-                            && read.iter().all(|f| ordered.columns.contains(f))
-                        {
+                        let only = !self.setting_is("enable_indexonlyscan", "off")
+                            && read.iter().all(|f| ordered.columns.contains(f));
+                        if only {
                             ordered.visible = pt.allvisfrac;
                         }
                         let lead = ordered.columns.first()?.clone();
@@ -5485,8 +5489,16 @@ impl PgHandler {
                                 ordered.height = height;
                             }
                         }
-                        if !presorted.iter().any(|p| p.columns == ordered.columns) {
-                            presorted.push(ordered);
+                        // The primary key is listed both as the SQL key and
+                        // as the storage's own `_id` index: one relation.
+                        if !presorted.iter().any(|(p, _)| p.columns == ordered.columns) {
+                            let path = ScanIndex {
+                                name: name_of(&ordered.columns)?,
+                                only,
+                                bitmap: None,
+                                or_arms: Vec::new(),
+                            };
+                            presorted.push((ordered, path));
                         }
                     }
                     // Past earlier columns an equality may fix
@@ -5725,9 +5737,12 @@ impl PgHandler {
             }
         }
         let (pick, (startup, total)) = best;
-        let ordered: Vec<(f64, f64)> = presorted
-            .iter()
-            .map(|ix| costsize::ordered_index_scan_with(&rel, ix, &quals, colsel(&ix.field)))
+        let ordered: Vec<((f64, f64), ScanIndex)> = presorted
+            .into_iter()
+            .map(|(ix, path)| {
+                let cost = costsize::ordered_index_scan_with(&rel, &ix, &quals, colsel(&ix.field));
+                (disable(cost, !off("enable_indexscan")), path)
+            })
             .collect();
         let index = match pick {
             Pick::Seq => {
