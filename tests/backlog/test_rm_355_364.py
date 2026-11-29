@@ -2500,11 +2500,13 @@ def test_a_near_read_counts_the_estimators_last_scan(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_contested_count_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 chooses a `count`'s plan by trial between two indexes,
-    and its line counts what the winner examined. This server declines a
-    contested plan for a `count`, and counts none."""
+    and its line counts what the winner examined (8 keys, 8 documents).
+    This server declined a contested plan for a `count`, and counted none;
+    it now tries the candidates through the plan cache, as a `distinct`
+    does, and counts the winner's read."""
     got = _both(
         rust_mongo,
         mongod_rs,
@@ -2512,5 +2514,30 @@ def test_a_contested_count_counts_what_it_examined(rust_mongo: Any, mongod_rs: A
         _two_indexes,
     )
     answers = {s: _counts(_line(lines, "count")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_limited_group_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses by trial between two indexes for an `aggregate`
+    that groups what a `$match` and a `$limit` read, and its line counts what
+    the winner examined. This server declines a contested plan there, and
+    counts otherwise."""
+    got = _both(
+        rust_mongo,
+        mongod_rs,
+        lambda d: list(
+            d.g.aggregate(
+                [
+                    {"$match": {"a": 1, "b": 2}},
+                    {"$limit": 3},
+                    {"$group": {"_id": "$a", "n": {"$sum": 1}}},
+                ]
+            )
+        ),
+        _two_indexes,
+    )
+    answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
     assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]
