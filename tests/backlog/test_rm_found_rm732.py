@@ -35,15 +35,16 @@ def _meta_array(client: Any) -> tuple:
     return made, errors, count
 
 
-@pytest.mark.backlog("RM-769")
+@pytest.mark.backlog_fixed("RM-769")
 def test_a_hashed_meta_index_refuses_an_array_meta_field(
     rust_mongo: Any,  # noqa: F811
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 refuses a measurement whose `metaField` is an array
+    """Fixed: mongod 8.2.11 refused a measurement whose `metaField` is an array
     when the collection has a hashed index on it, with the write error 16766
     ("Error: hashed indexes do not currently support array values. Found
-    array at path: meta") and stores nothing."""
+    array at path: meta") and stored nothing, and this server now does the
+    same: the hashed index is built over the buckets as `meta`."""
     theirs = _meta_array(mongod_rs)
     assert theirs[1][0][0] == 16766 and theirs[2] == 0, theirs
     assert _meta_array(rust_mongo) == theirs

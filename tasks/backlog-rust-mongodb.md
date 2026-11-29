@@ -3158,17 +3158,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 Each was measured against mongod 8.2.11 beside a hashed-index probe
 (`tests/backlog/test_rm_found_rm732.py`).
 
-- [ ] **A time-series collection with a hashed index on its `metaField`
-      accepts a measurement whose meta is an array.** mongod refuses it with
-      the write error 16766 ("Error: hashed indexes do not currently support
-      array values. Found array at path: meta") and stores nothing; this
-      server stores the measurement, its bucket holding `meta: [1, 2]`, under
-      an index that lists as built. The hashed index itself is built and
-      served on the buckets as `meta` (RM-732); the bucket write does not
-      check it.
-      Verify: tests/backlog/test_rm_found_rm732.py::test_a_hashed_meta_index_refuses_an_array_meta_field
-      Backlog-ID: RM-769
-
 - [ ] **A `sort` by the field of a hashed index the query is hinted to
       leaves documents that compare equal in the wrong order.** The plan is
       right (SORT over FETCH over IXSCAN, as mongod's), and so is every
