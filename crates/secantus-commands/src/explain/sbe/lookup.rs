@@ -52,6 +52,11 @@ pub(crate) struct Join {
     /// No index is seeked and no hash table built: the foreign collection
     /// is scanned for each local row (`NestedLoopJoin`).
     pub nested: bool,
+    /// The index's collation is not the query's and no hash join is
+    /// possible: the index is seeked for a row whose keys no collation
+    /// changes, the collection scanned for any other
+    /// (`DynamicIndexedLoopJoin`, RM-840).
+    pub dynamic: bool,
 }
 
 /// A frame id source: ids are taken in the order the program is built.
@@ -283,9 +288,15 @@ pub(super) fn build(
                     input: Box::new(root),
                 };
             }
-            Some((foreign_uuid, docs)) if join.index.as_ref().is_some_and(|ix| ix.seekable) => {
+            Some((foreign_uuid, docs))
+                if join.dynamic || join.index.as_ref().is_some_and(|ix| ix.seekable) =>
+            {
                 let index = join.index.as_ref()?;
-                strategy = "IndexedLoopJoin";
+                strategy = if join.dynamic {
+                    "DynamicIndexedLoopJoin"
+                } else {
+                    "IndexedLoopJoin"
+                };
                 let joined = index_join::build(
                     index_join::Inputs {
                         node,
@@ -301,6 +312,7 @@ pub(super) fn build(
                         collator,
                     },
                     index,
+                    join.dynamic,
                     &mut slots,
                     &mut env,
                 )?;

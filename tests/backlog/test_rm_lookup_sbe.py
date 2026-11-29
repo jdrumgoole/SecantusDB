@@ -177,7 +177,7 @@ def _dynamic(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-840")
+@pytest.mark.backlog_fixed("RM-840")
 def test_a_collated_index_without_a_hash_join_is_a_dynamic_indexed_loop_join(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -185,9 +185,39 @@ def test_a_collated_index_without_a_hash_join_is_a_dynamic_indexed_loop_join(
     """mongod 8.2.11 joins by `DynamicIndexedLoopJoin` when the only index
     that leads with the foreign field has a collation the query lacks and no
     hash join is possible (`allowDiskUse: false`, or a foreign collection
-    past 10,000 documents), explained as SBE; this server explains it as a
-    classic `$cursor` and `$lookup`."""
+    past 10,000 documents), explained as SBE; this server explained it as a
+    classic `$cursor` and `$lookup`, and now builds the dynamic join."""
     assert _dynamic(rust_mongo) == _dynamic(mongod_rs)
+
+
+def _dynamic_collated(client: Any) -> dict:
+    no_disk = {"allowDiskUse": False}
+    en = {"collation": {"locale": "en", "strength": 2}}
+    return {
+        "a command collation over a plain index": _top(
+            client, [_join()], _FOREIGN, [("b", 1)], options={**no_disk, **en}
+        ),
+        "a command collation over an index collated otherwise": _top(
+            client,
+            [_join()],
+            _FOREIGN,
+            [("b", 1)],
+            options={**no_disk, **en},
+            index_options={"collation": {"locale": "fr"}},
+        ),
+    }
+
+
+@pytest.mark.backlog("RM-840")
+def test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 joins by `DynamicIndexedLoopJoin` under the command's
+    collation when the only index has another collation (or none) and no
+    hash join is possible; this server builds the dynamic join only for a
+    query with no collation, and explains this one as a classic stage."""
+    assert _dynamic_collated(rust_mongo) == _dynamic_collated(mongod_rs)
 
 
 def _nested(client: Any) -> dict:

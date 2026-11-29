@@ -3261,8 +3261,10 @@ fn sbe_front(
 /// qualifies, else by hash, else by a nested loop (a collection past
 /// 10,000 documents or 100 MiB, `internalQueryCollectionMaxNoOfDocumentsToChooseHashJoin`
 /// and `...MaxDataSizeBytesToChooseHashJoin`, or a command with
-/// `allowDiskUse: false`); `None` for one this server has not built: a
-/// dynamic indexed loop join, or a spec whose names are not plain strings.
+/// `allowDiskUse: false`), or by a dynamic indexed loop join when the only
+/// index is collated otherwise than the query (RM-840); `None` for one this
+/// server has not built: a dynamic join under a query collation, or a spec
+/// whose names are not plain strings.
 /// `collation` is the query's: an index is seeked only when its collation
 /// is the query's (RM-839).
 fn lookup_joins(
@@ -3293,6 +3295,7 @@ fn lookup_joins(
                 foreign: None,
                 index: None,
                 nested: false,
+                dynamic: false,
             });
             continue;
         }
@@ -3342,21 +3345,31 @@ fn lookup_joins(
         // 100 MiB), else by a nested loop over a scan, or by a dynamic
         // indexed loop when a collated index qualifies (not built here).
         let mut nested = false;
+        let mut dynamic = false;
         if !index.as_ref().is_some_and(|ix| ix.seekable) {
             let bytes: usize = docs
                 .iter()
                 .map(|d| secantus_core::bsondoc::to_vec(d).map_or(usize::MAX / 2, |v| v.len()))
                 .sum();
             if !allow_disk_use || docs.len() > 10_000 || bytes >= 100 * 1024 * 1024 {
-                if index.is_some() {
-                    return None;
+                // The dynamic join's seeks are uncollated KeyStrings: one
+                // under a query collation, and local keys the encoder
+                // cannot write (a decimal), were not measured or built.
+                let hashed_ix = index
+                    .as_ref()
+                    .is_some_and(|ix| ix.key.values().any(|v| v.as_str() == Some("hashed")));
+                match &index {
+                    Some(_) if collation.is_some() || hashed_ix => return None,
+                    Some(_) if !sbe::seekable_keys(local_docs, local) => return None,
+                    Some(_) => dynamic = true,
+                    None => nested = true,
                 }
-                nested = true;
             }
         }
         joins.push(sbe::Join {
             index,
             nested,
+            dynamic,
             namespace,
             local_field: local.to_string(),
             foreign_field: foreign.to_string(),

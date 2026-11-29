@@ -1176,21 +1176,21 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` that mongod joins by a dynamic indexed loop is
-      explained as a classic stage.** mongod 8.2.11 explains a `$lookup` on
-      `localField` / `foreignField` as SBE whatever the strategy; this
-      server builds the hash join, the indexed loop join and the nested loop
-      join (`explain/sbe/lookup.rs`, `index_join.rs`; RM-683, closed
-      2026-11-27) and declines the one left: `DynamicIndexedLoopJoin`, which
-      mongod takes when the only index leading with the foreign field has a
-      collation the query lacks and no hash join is possible
-      (`allowDiskUse: false`, or a foreign collection past 10,000 documents
-      or 100 MiB). Its plan decides at run time, for each local key, whether
-      to seek the index or scan the collection
-      (`buildDynamicIndexedLoopJoinLookupStage`, `gen_lookup.cpp`).
-      `lookup_joins` (`explain/mod.rs`) declines it on purpose: a stand-in
-      `queryPlan` alone would be wrong. Found 2026-11-27 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_collated_index_without_a_hash_join_is_a_dynamic_indexed_loop_join
+- [ ] **A `$lookup` that mongod joins by a dynamic indexed loop under a
+      query collation is explained as a classic stage.** mongod 8.2.11 takes
+      `DynamicIndexedLoopJoin` when the only index leading with the foreign
+      field has a collation other than the query's and no hash join is
+      possible (`allowDiskUse: false`, or a foreign collection past 10,000
+      documents or 100 MiB): its plan seeks the index (under a `branch`) for
+      a local key set with no string, object or array, and scans the
+      collection for any other (`buildDynamicIndexedLoopJoinLookupStage`,
+      `gen_lookup.cpp`). This server builds it for a query with no collation
+      (`index_join::build`, `dynamic`; 2026-11-29), and `lookup_joins`
+      (`explain/mod.rs`) still declines it under a command collation (or a
+      local collection's default), over a hashed index, and over local keys
+      the KeyString encoder cannot write (RM-838): whether the seeks become
+      `collKs` there was not measured. Found 2026-11-27 working RM-683.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe
       Backlog-ID: RM-840
 - [ ] **An indexed loop join over an inexact decimal key is explained as a
       classic stage.** mongod 8.2.11 seeks a `Decimal128` key as it seeks any
