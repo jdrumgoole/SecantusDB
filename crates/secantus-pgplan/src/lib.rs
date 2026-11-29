@@ -4084,8 +4084,9 @@ pub struct CreateView {
     /// The declared column list, empty when none was written.
     pub columns: Vec<String>,
     pub replace: bool,
-    /// `LOCAL` / `CASCADED` for `WITH CHECK OPTION`.
-    pub check_option: Option<String>,
+    /// Its reloptions in the order written: the `WITH (...)` list, then
+    /// `check_option` for a `WITH [LOCAL | CASCADED] CHECK OPTION`.
+    pub options: Vec<(String, Option<String>)>,
     /// Whether each `RangeVar` of the definition, in `nodes()` order, had
     /// its alias written (`schemas::written_aliases`): the text cannot say
     /// which aliases qualification added, and ruleutils prints only the
@@ -9486,6 +9487,35 @@ mod declared_type_syntax_tests {
 }
 
 #[cfg(test)]
+mod create_view_options_tests {
+    use super::*;
+
+    fn options(sql: &str) -> Vec<(String, Option<String>)> {
+        match plan(sql, &|_| None) {
+            Ok(Statement::CreateView(cv)) => cv.options,
+            other => panic!("not a CREATE VIEW: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_with_list_is_kept_in_order_and_check_option_follows_it() {
+        // RP-1155: the `WITH (...)` list was dropped.
+        assert_eq!(
+            options(
+                "create view v with (security_barrier, check_option = local) \
+                 as select 1 as a with cascaded check option"
+            ),
+            vec![
+                ("security_barrier".to_string(), Some("true".to_string())),
+                ("check_option".to_string(), Some("local".to_string())),
+                ("check_option".to_string(), Some("cascaded".to_string())),
+            ]
+        );
+        assert!(options("create view v as select 1 as a").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod plpgsql_assigns_via_io_tests {
     use super::plpgsql_assigns_via_io as io;
 
@@ -9577,29 +9607,7 @@ fn plan_alter_view(a: &pg_query::protobuf::AlterTableStmt, view: &str) -> Result
                 let Some(N::List(l)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else {
                     return Err(Error::Parse("ALTER VIEW options without a list".into()));
                 };
-                let mut opts = Vec::new();
-                for item in &l.items {
-                    let Some(N::DefElem(e)) = item.node.as_ref() else {
-                        continue;
-                    };
-                    let value = if sub == AT::AtResetRelOptions {
-                        None
-                    } else {
-                        Some(match e.arg.as_ref().and_then(|x| x.node.as_ref()) {
-                            Some(N::String(s)) => s.sval.clone(),
-                            Some(N::Boolean(b)) => b.boolval.to_string(),
-                            Some(N::Integer(i)) => i.ival.to_string(),
-                            Some(N::TypeName(t)) => type_name_of(t),
-                            // A bare option (`security_barrier`) is true.
-                            None => "true".to_string(),
-                            Some(other) => deparse_expr(&pg_query::protobuf::Node {
-                                node: Some(other.clone()),
-                            })?,
-                        })
-                    };
-                    opts.push((e.defname.to_ascii_lowercase(), value));
-                }
-                AlterViewAction::Options(opts)
+                AlterViewAction::Options(rel_options(&l.items, sub == AT::AtResetRelOptions)?)
             }
             Ok(other) => {
                 return Err(Error::Unsupported(format!(
@@ -13262,20 +13270,25 @@ fn plan_create_view(v: &pg_query::protobuf::ViewStmt) -> Result<Statement> {
             quoted.join(", ")
         )
     };
-    let check_option = match pg_query::protobuf::ViewCheckOption::try_from(v.with_check_option) {
-        Ok(pg_query::protobuf::ViewCheckOption::LocalCheckOption) => Some("LOCAL".to_string()),
-        Ok(pg_query::protobuf::ViewCheckOption::CascadedCheckOption) => {
-            Some("CASCADED".to_string())
+    // `WITH CHECK OPTION` is one more reloption, appended after the
+    // `WITH (...)` list as `DefineView` appends it.
+    let mut options = rel_options(&v.options, false)?;
+    match pg_query::protobuf::ViewCheckOption::try_from(v.with_check_option) {
+        Ok(pg_query::protobuf::ViewCheckOption::LocalCheckOption) => {
+            options.push(("check_option".into(), Some("local".into())))
         }
-        _ => None,
-    };
+        Ok(pg_query::protobuf::ViewCheckOption::CascadedCheckOption) => {
+            options.push(("check_option".into(), Some("cascaded".into())))
+        }
+        _ => {}
+    }
     Ok(Statement::CreateView(CreateView {
         name,
         body,
         definition,
         columns,
         replace: v.replace,
-        check_option,
+        options,
         written_aliases: query
             .node
             .as_ref()
@@ -13283,6 +13296,38 @@ fn plan_create_view(v: &pg_query::protobuf::ViewStmt) -> Result<Statement> {
             .unwrap_or_default(),
         source: None,
     }))
+}
+
+/// A relation's `WITH (option = value, ...)` / `RESET (option, ...)` list as
+/// `(name, value)` pairs in the order written, the text `transformRelOptions`
+/// makes of each (`None` for a RESET).
+fn rel_options(
+    items: &[pg_query::protobuf::Node],
+    reset: bool,
+) -> Result<Vec<(String, Option<String>)>> {
+    let mut opts = Vec::new();
+    for item in items {
+        let Some(N::DefElem(e)) = item.node.as_ref() else {
+            continue;
+        };
+        let value = if reset {
+            None
+        } else {
+            Some(match e.arg.as_ref().and_then(|x| x.node.as_ref()) {
+                Some(N::String(s)) => s.sval.clone(),
+                Some(N::Boolean(b)) => b.boolval.to_string(),
+                Some(N::Integer(i)) => i.ival.to_string(),
+                Some(N::TypeName(t)) => type_name_of(t),
+                // A bare option (`security_barrier`) is true.
+                None => "true".to_string(),
+                Some(other) => deparse_expr(&pg_query::protobuf::Node {
+                    node: Some(other.clone()),
+                })?,
+            })
+        };
+        opts.push((e.defname.to_ascii_lowercase(), value));
+    }
+    Ok(opts)
 }
 
 thread_local! {

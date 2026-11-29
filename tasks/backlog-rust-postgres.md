@@ -2358,19 +2358,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct subquery nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a natural left join nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on true to a one-row subquery the query reads is removed]
       Backlog-ID: RP-1106
 
-- [ ] **CREATE VIEW drops its WITH options.** `create view v with
-      (check_option = local) as select * from t where a > 0` then `insert
-      into v values (-1)` inserts the row here; PostgreSQL 15.20 refuses it
-      (`44000`, `new row violates check option for view "v"`). The
-      `ViewStmt`'s `options` are never read by `plan_create_view`, so
-      `security_barrier` and `security_invoker` given there are dropped too
-      (`ALTER VIEW ... SET` records all three). A security barrier view
-      created that way is then pulled up into a join that reads it, and a
-      LEFT JOIN to it removed, where PostgreSQL keeps it a subquery.
-      Found while working RP-1106.
-      Verify: tests/backlog/test_rp_found_rp1106.py::test_create_view_with_check_option_refuses_a_row_it_cannot_show
-      Backlog-ID: RP-1155
-
 - [ ] **`pg_class.reloptions` is NULL for every user view.** After `alter
       view w set (security_barrier)`, `select reloptions from pg_class where
       relname = 'w'` is NULL here; PostgreSQL 15.20 prints
