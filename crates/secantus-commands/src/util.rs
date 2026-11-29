@@ -320,10 +320,23 @@ pub(crate) fn hint_is_known(
             // document form and rejects the string (probed 8.2.11,
             // 2026-08-31). The `Bson::Document` arm below still accepts
             // `{$natural: ...}`.
-            s == "_id_"
-                || indexes
-                    .iter()
-                    .any(|i| i.get_str("name").map(|n| n == s).unwrap_or(false))
+            // A clustered collection's `_id` index answers to the name it
+            // was created with, not `_id_` (mongod 8.2.11, RM-821).
+            let id_name = match storage
+                .get_collection_options(db, coll)
+                .ok()
+                .and_then(|o| o.get("clusteredIndex").cloned())
+            {
+                Some(Bson::Document(c)) => c.get_str("name").unwrap_or("_id_").to_string(),
+                _ => "_id_".to_string(),
+            };
+            // The storage layer lists that index as `_id_` whatever it is
+            // called, so `_id_` is no other index's name either.
+            *s == id_name
+                || (s != "_id_"
+                    && indexes
+                        .iter()
+                        .any(|i| i.get_str("name").map(|n| n == s).unwrap_or(false)))
         }
         Bson::Document(spec) => {
             (spec.len() == 1 && (spec.contains_key("$natural") || spec.contains_key("_id")))

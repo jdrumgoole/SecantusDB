@@ -3040,17 +3040,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_group_over_an_id_range_scans_the_clustered_range
       Backlog-ID: RM-820
 
-- [ ] **A `find` hinted with a clustered key's own name is refused, and with
-      `_id_` is accepted.** On mongod 8.2.11 (2026-11-26) a collection made
-      with `clusteredIndex: {key: {_id: 1}, unique: true, name: "ci"}` is
-      hinted `"ci"` (or `{_id: 1}`), and `"_id_"` is BadValue ("hint
-      provided does not correspond to an existing index"); `explain` here
-      says the same since RM-739, but the commands that run the hint
-      (`storage::resolve_hint`, `util::hint_is_known`) know the `_id` index
-      as `_id_` alone, so `find().hint("ci")` fails and `hint("_id_")` runs.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_clustered_key_is_hinted_by_its_own_name
-      Backlog-ID: RM-821
-
 - [ ] **`{_id: {$gt: NaN}}` on a clustered collection is a plain
       `COLLSCAN`, where mongod bounds it (2026-11-26).** mongod 8.2.11
       explains it as `CLUSTERED_IXSCAN` with `minRecord` NaN and
