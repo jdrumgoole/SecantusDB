@@ -127,6 +127,25 @@ item_is_open() {
     grep -qE "Backlog-ID: ${id}([^0-9]|\$)" <<<"$text"
 }
 
+# Whether a listed item waits on Joe: its entry (from its `- [ ]` line to
+# its `Backlog-ID:` line) holds a `**Decision needed` paragraph. fix-one
+# skips those (they are Joe's), lands nothing, and so stopped the batch:
+# RP-1074 stopped batch 5 at item 16 of 66 (2026-11-29). A decision once
+# made is rewritten `**Decided`, which this does not match.
+item_awaits_decision() {
+    local id=$1 ref=$2 file=
+    case "$backlog" in
+        mongo* | rm) file=tasks/backlog-rust-mongodb.md ;;
+        postgres | pg | rp) file=tasks/backlog-rust-postgres.md ;;
+        *) return 1 ;;
+    esac
+    git show "origin/$ref:$file" 2>/dev/null | awk -v id="$id" '
+        /^- \[ \]/ { entry = "" }
+        { entry = entry "\n" $0 }
+        /Backlog-ID: / && $NF == id { found = 1; exit }
+        END { exit !(found && entry ~ /\*\*Decision needed/) }'
+}
+
 lane() {
     local k=$1 wt=
     # Stagger the lanes so the second does not pick while the first is
@@ -194,6 +213,10 @@ lane() {
         [[ -n $list ]] && id=$(grep -vE '^[[:space:]]*(#|$)' "$list" | sed -n "${n}p" | awk '{print $1}')
         if [[ -n $id ]] && ! item_is_open "$id" "${into:-main}"; then
             echo "$(date '+%F %T') item $n (lane $k) skipped: $id is already closed on ${into:-main}" >>"$out/summary.txt"
+            continue
+        fi
+        if [[ -n $id ]] && item_awaits_decision "$id" "${into:-main}"; then
+            echo "$(date '+%F %T') item $n (lane $k) skipped: $id is marked Decision needed on ${into:-main}" >>"$out/summary.txt"
             continue
         fi
         scripts/fix_one.sh -p "$backlog" $id ${into:+into "$into"} ${wt:+lane "$wt"} >"$out/$n.log" 2>&1

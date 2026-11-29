@@ -2351,6 +2351,26 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Merge Join under a LIMIT returns the ORDER BY's resjunk key, its
     # index-ordered side its physical target list and its sorted side only
     # what the join needs.
+    # A private PostgreSQL 15.20 cluster: RP-1103's Nested Loop Left Join
+    # under VERBOSE.
+    "explain verbose of a left join whose where fixes its outer key": (
+        "RP-966",
+        _ANALYSED,
+        "explain (costs off, verbose) select e.b, k.b from e left join k on e.a = k.a "
+        "where e.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Output: e.b, k.b",
+            "  Inner Unique: true",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on public.e",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
     "explain verbose of a merge join under a limit": (
         "RP-966",
         _ANALYSED,
@@ -3801,6 +3821,117 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 3)",
         ],
     ),
+    # Measured likewise (RP-1137): the class's other key fixed from the
+    # left, the class equality placed after the scan's other quals, a
+    # LEFT join's outer key (a class of two, its clause kept as written),
+    # an index clause commuted to put its key on the left while a bitmap
+    # scan rechecks it as written, and VERBOSE's loop and chain.
+    "a class constant on the left of the inner key's equality": (
+        "RP-1137",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where 3 = k.a",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant on the left goes after the scan's other quals": (
+        "RP-1137",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
+        "where 3 = e.a and e.b <> 'x'",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b <> 'x'::text) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's outer key fixed from the left keeps its clause": (
+        "RP-1137",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where 3 = e.a",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (3 = a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a constant on the left of a scan's class equality": (
+        "RP-1137",
+        _ANALYSED,
+        "explain (costs off) select * from e where 3 = a and b <> 'x'",
+        [
+            "Seq Scan on e",
+            "  Filter: ((b <> 'x'::text) AND (3 = a))",
+        ],
+    ),
+    "an index clause written with its constant on the left": (
+        "RP-1137",
+        _ANALYSED,
+        "explain (costs off) select * from k where 3 > a",
+        [
+            "Index Scan using k_pkey on k",
+            "  Index Cond: (a < 3)",
+        ],
+    ),
+    "a bitmap arm's clause with its constant on the left": (
+        "RP-1137",
+        _ANALYSED,
+        "explain (costs off) select * from k where 3 = a or a = 5",
+        [
+            "Bitmap Heap Scan on k",
+            "  Recheck Cond: ((3 = a) OR (a = 5))",
+            "  ->  BitmapOr",
+            "        ->  Bitmap Index Scan on k_pkey",
+            "              Index Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on k_pkey",
+            "              Index Cond: (a = 5)",
+        ],
+    ),
+    "explain verbose of a class constant on the left": (
+        "RP-1137",
+        _ANALYSED,
+        "explain (costs off, verbose) select e.b, k.b from e join k on e.a = k.a where 3 = e.a",
+        [
+            "Nested Loop",
+            "  Output: e.b, k.b",
+            "  ->  Seq Scan on public.e",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    "explain verbose of a chain's class constant on the left": (
+        "RP-1137",
+        _ANALYSED,
+        "explain (costs off, verbose) select e.b from e join k on e.a = k.a "
+        "join e e2 on e2.a = k.a where 3 = e.a",
+        [
+            "Nested Loop",
+            "  Output: e.b",
+            "  ->  Nested Loop",
+            "        Output: e.b, k.a",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.a, e.b",
+            "              Filter: (e.a = 3)",
+            "        ->  Index Only Scan using k_pkey on public.k",
+            "              Output: k.a",
+            "              Index Cond: (k.a = 3)",
+            "  ->  Seq Scan on public.e e2",
+            "        Output: e2.a, e2.b",
+            "        Filter: (e2.a = 3)",
+        ],
+    ),
     # Measured likewise: an ORDER BY and LIMIT, or a second ON equality,
     # keep the Nested Loop a class constant leaves.
     "a class constant join under a limit is a nested loop": (
@@ -4236,6 +4367,37 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: ((a = 3) AND (length(b) > 1))",
             "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise: a plain comparison of the preserved side beside
+    # the key's constant, planned as joined rows (the narrow path takes no
+    # `<>`).
+    "a left join's fixed outer key beside a comparison of the preserved side": (
+        "RP-1149",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 and e.b <> 'x'",
+        [
+            "Nested Loop Left Join  (cost=0.28..28.30 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((b <> 'x'::text) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # A private PostgreSQL 15.20 cluster: a preserved side a range cuts to
+    # two rows is the outer of a nested loop into the nullable side's
+    # primary key, parameterised by the outer key.
+    "a left join's preserved side cut to a few rows probes the nullable index": (
+        "RP-1317",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
         ],
     ),
     "a left join's fixed outer key into an unindexed inner": (
@@ -13240,6 +13402,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1137",
         "RP-1150",
         "RP-1307",
         "RP-1308",

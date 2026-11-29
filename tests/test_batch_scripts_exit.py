@@ -92,6 +92,56 @@ def test_a_listed_item_already_closed_is_skipped_not_run(tmp_path: Path) -> None
     ], proc.stdout + proc.stderr
 
 
+def _item_awaits_decision_fn() -> str:
+    text = (ROOT / "scripts/fix_many.sh").read_text()
+    start = text.index("item_awaits_decision() {")
+    return text[start : text.index("\n}\n", start) + 3]
+
+
+def test_a_listed_item_awaiting_a_decision_is_skipped_not_run(tmp_path: Path) -> None:
+    """fix_many skips a listed ID whose entry holds a `**Decision needed`
+    paragraph: fix-one leaves those to Joe, lands nothing, and so stopped
+    the batch (RP-1074, batch 5 item 16, 2026-11-29). A decision made, or
+    one only quoted, does not hold an item back."""
+    origin = tmp_path / "origin"
+    work = tmp_path / "work"
+    git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q", "-b", "pg-batch", str(origin)], check=True)
+    (origin / "tasks").mkdir()
+    (origin / "tasks/backlog-rust-postgres.md").write_text(
+        "- [ ] **waits**\n  **Decided (Joe):** part one.\n"
+        "  **Decision needed (2026-11-26):** where it goes.\n  Backlog-ID: RP-001\n"
+        "- [ ] **decided**\n  **Decided (Joe, replacing the 'Decision needed'):** (a).\n"
+        "  Backlog-ID: RP-002\n"
+        "- [ ] **plain**\n  Backlog-ID: RP-0011\n"
+    )
+    subprocess.run([*git, "-C", str(origin), "add", "-A"], check=True)
+    subprocess.run([*git, "-C", str(origin), "commit", "-qm", "x"], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True)
+    script = tmp_path / "check.sh"
+    script.write_text(
+        f"backlog=postgres\n{_item_awaits_decision_fn()}"
+        "for id in RP-001 RP-002 RP-0011 RP-01; do\n"
+        '  item_awaits_decision "$id" pg-batch && echo "$id skip" || echo "$id run"\n'
+        "done\n"
+    )
+    proc = subprocess.run(
+        ["bash", str(script)], cwd=work, capture_output=True, text=True, timeout=60
+    )
+    assert proc.stdout.split("\n")[:4] == [
+        "RP-001 skip",
+        "RP-002 run",
+        "RP-0011 run",
+        "RP-01 run",
+    ], proc.stdout + proc.stderr
+
+
+def test_fix_many_skips_an_item_awaiting_a_decision_before_its_session() -> None:
+    text = (ROOT / "scripts/fix_many.sh").read_text()
+    check = text.index('item_awaits_decision "$id"')
+    assert check < text.index("scripts/fix_one.sh -p", check)
+
+
 def test_fix_many_skips_a_closed_item_before_its_session() -> None:
     text = (ROOT / "scripts/fix_many.sh").read_text()
     check = text.index('! item_is_open "$id"')
