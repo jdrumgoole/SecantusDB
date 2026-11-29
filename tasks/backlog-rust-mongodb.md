@@ -1290,11 +1290,14 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       only at the next start (mongod's op observer reloads it).
       Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
       Backlog-ID: RM-418
-- [ ] **A `find` under `queryFramework: "sbe"` that is index-served, or
-      sorted on a path or with a skip, is explained in the classic
-      shape.** mongod 8.2.11 runs it in SBE and explains it so (`nlj` over
-      an `ixseek` and a `seek` for an index); this server builds the slot
-      program only for a forward collection scan, its filter (comparisons
+- [ ] **A `find` under `queryFramework: "sbe"` that is sorted on a path,
+      or index-served with a sort, paging or projection, is explained in
+      the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
+      this server builds the slot program for a forward collection scan,
+      and since 2026-11-29 for an index-served `find` with none of those
+      (`nlj` of an `ixseek` and a `limit 1` `seek`, under a `filter` of
+      what the index left; a single-field index, one interval or several
+      points), its filter (comparisons
       and `$in`s), skip, limit, a simple projection of top-level fields,
       since 2026-11-26 a sort on one top-level field with or without a
       limit, and since 2026-11-28 on several, with mongod's parallel-arrays
