@@ -2381,18 +2381,57 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp1106.py::test_a_views_options_are_its_reloptions
       Backlog-ID: RP-1156
 
-- [ ] **A join to a view, or to a subquery of a join, prints its ON in the
-      wrong place.** `explain (costs off) select e.b, kv.b from e left join
-      kv on kv.a = e.a` (`kv` the view `select * from k`) prints `Hash Left
-      Join` with no `Hash Cond` over `Subquery Scan on kv`; PostgreSQL (a
-      private 15.20 cluster) pulls the view up and prints `Hash Cond: (e.a =
-      k.a)` over `Seq Scan on k`. `select e.b from e left join (select k.a
-      from k join u on u.a = k.a) s on s.a = e.a` prints the outer ON,
-      `Hash Cond: (s.a = e.a)`, on the subquery's own join of `k` and `u`,
-      whose cond is `(k.a = u.a)` there. The rows are right; the plan is
-      not. Found while working RP-1106.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a view a query reads hashes on its on], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a subquery of a join keeps each on in its join]
-      Backlog-ID: RP-1157
+- [ ] **An inner join nested in another is planned in its written
+      order.** `explain (costs off) select e.b, k.b from e join (k join u
+      on u.a = k.a) on k.a = e.a` (setup in the gap test) hashes `e` with
+      the pair `k`, `u` on `(e.a = u.a)`; a private PostgreSQL 15.20
+      cluster joins `e` and `k` first, on `(e.a = k.a)`, then hashes `u`
+      on `(k.a = u.a)`: `deconstruct_jointree` flattens nested inner
+      joins into one join problem (up to `join_collapse_limit`), which the
+      server's join search runs only for a chain written `a join b join
+      c`. A subquery of a join pulled up into a join side (RP-1157) comes
+      out as this nested shape. The rows are right. Found while working
+      RP-1157.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join nested in another is joined in the cheapest order]
+      Backlog-ID: RP-1325
+
+- [ ] **A join to a security barrier view keeps its Subquery Scan.**
+      `explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a
+      = e.a` (`kvs` the view `select * from k` marked `security_barrier`)
+      prints `Hash Left Join` with no `Hash Cond` over `Subquery Scan on
+      kvs`; a private PostgreSQL 15.20 cluster prints `Hash Right Join`,
+      `Hash Cond: (k.a = e.a)`, over `Seq Scan on k` and a hashed `e`.
+      The view is not pulled up (`is_simple_subquery`), but its Subquery
+      Scan, whose target list only passes `k`'s columns through, is
+      removed by `set_plan_references` (`trivial_subqueryscan`), and the
+      subquery's own path is costed as `k`'s. The rows are right. Found
+      while working RP-1157.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a security barrier view scans its table]
+      Backlog-ID: RP-1326
+
+- [ ] **An outer join's ON constant on its nullable side is never an
+      index condition.** `explain (costs off) select e.b, u.b from e left
+      join u on u.a = e.a and u.a = 3` (`u` unique on `a`) prints `Seq
+      Scan on u` with `Filter: (a = 3)` under the Hash; a private
+      PostgreSQL 15.20 cluster prints `Index Scan using u_a on u` with
+      `Index Cond: (a = 3)`. The same holds for the view `uv` (`select *
+      from u where a = 3`), which RP-1157 pulls up into that ON. Found
+      while working RP-1157.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's constant on its nullable side is an index condition]
+      Backlog-ID: RP-1327
+
+- [ ] **A FULL join to a filtered subquery prints no Filter.** `explain
+      (costs off) select e.b, k.x from e full join (select a as x from k
+      where b = 'v1') k on k.x = e.a` prints `Hash Cond: (e.a = k.x)`
+      over `Seq Scan on k` with no Filter; a private PostgreSQL 15.20
+      cluster pulls the subquery up (`pull_up_simple_subquery`, its
+      columns wrapped in PlaceHolderVars) and prints `Hash Cond: (e.a =
+      k.a)` over `Seq Scan on k` with `Filter: (b = 'v1'::text)`. A
+      FULL join's side cannot take its WHERE into the ON, so RP-1157's
+      rewrite leaves it as written. The rows are right. Found while
+      working RP-1157.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a filtered subquery filters its table]
+      Backlog-ID: RP-1328
 
 - [ ] **A MATERIALIZED CTE is planned as a subquery.** `explain (costs
       off) with c as materialized (select 1 as a) select e.b from e left
@@ -4460,15 +4499,15 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-1104 (2026-11-27)
 
-- [ ] **A GROUP BY over a join prints a joined-row key.** `explain (costs
-      off) select count(*) from e join k on e.a = k.a group by e.b` (`e`,
-      `k` analysed, 1000 rows) prints `Group Key: e\x1Fb`, the internal
-      `alias<U+001F>column` key, over the `Hash Join`; a private
-      PostgreSQL 15.20 cluster prints `Group Key: e.b`. With `where e.a = 3`
-      PostgreSQL also draws a `GroupAggregate` over a `Sort` (`Sort Key:
-      e.b`) over RP-1065's Nested Loop, where this server keeps the
-      `HashAggregate` over the `Hash Join`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a join prints its key]
+- [ ] **A GROUP BY over a join a WHERE constant fixes keeps its
+      HashAggregate.** `explain (costs off) select count(*) from e join k on
+      e.a = k.a where e.a = 3 group by e.b` (`e`, `k` analysed, 1000 rows)
+      prints `HashAggregate` over a `Hash Join`; a private PostgreSQL 15.20
+      cluster draws a `GroupAggregate` over a `Sort` (`Sort Key: e.b`) over
+      RP-1065's Nested Loop (`Index Only Scan using k_pkey on k`, `Index
+      Cond: (a = 3)`). (The joined-row key `e<U+001F>b` the Group Key
+      printed was fixed with RP-1157.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a join a constant fixes is a sorted group aggregate]
       Backlog-ID: RP-1151
 
 - [ ] **EXPLAIN VERBOSE of an Aggregate prints no `Output` lists.**

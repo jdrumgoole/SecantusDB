@@ -12921,6 +12921,12 @@ fn plan_explain(
     join_alias::flatten_join_aliases(&mut query, lookup)?;
     // A simple FROM-subquery is merged into its parent (RP-422).
     subquery_pullup::pull_up_simple_subquery(&mut query, lookup)?;
+    // So is a view, a CTE or a subquery that is a JOIN's side, before any
+    // join is planned or removed (RP-1157). Under ANALYZE the statement
+    // runs as written.
+    if !options.analyze {
+        subquery_pullup::pull_up_join_sides(&mut query, lookup);
+    }
     // A NOT EXISTS sublink is pulled up into an anti join (RP-980).
     if !options.analyze {
         if let Some(anti) = sublink_join::anti_join_of(&query, lookup) {

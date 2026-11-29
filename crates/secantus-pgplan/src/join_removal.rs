@@ -246,14 +246,14 @@ fn outer_rels(
     }
 }
 
-fn shown_name(rv: &pg_query::protobuf::RangeVar) -> String {
+pub(crate) fn shown_name(rv: &pg_query::protobuf::RangeVar) -> String {
     rv.alias
         .as_ref()
         .map(|a| a.aliasname.clone())
         .unwrap_or_else(|| rv.relname.clone())
 }
 
-fn string_names(list: &[Node]) -> Vec<String> {
+pub(crate) fn string_names(list: &[Node]) -> Vec<String> {
     list.iter()
         .filter_map(|n| match n.node.as_ref() {
             Some(N::String(s)) => Some(s.sval.clone()),
@@ -265,7 +265,7 @@ fn string_names(list: &[Node]) -> Vec<String> {
 /// The statement's CTEs, each with how many references to its name the
 /// statement holds (`cterefcount`): any relation of that name, anywhere in
 /// it, so an over-count only keeps a CTE whole.
-fn statement_ctes(s: &SelectStmt) -> Vec<(&CommonTableExpr, usize)> {
+pub(crate) fn statement_ctes(s: &SelectStmt) -> Vec<(&CommonTableExpr, usize)> {
     let Some(with) = s.with_clause.as_ref() else {
         return Vec::new();
     };
@@ -468,7 +468,11 @@ fn pulled_item(n: &Node, scope: &Scope<'_>, depth: usize) -> Option<(String, Pul
 /// The body of a CTE `inline_cte` inlines: not recursive, not
 /// MATERIALIZED, read once (or NOT MATERIALIZED), a SELECT with no
 /// volatile call anywhere in it.
-fn inlined_cte(cte: &CommonTableExpr, refs: usize, recursive: bool) -> Option<&SelectStmt> {
+pub(crate) fn inlined_cte(
+    cte: &CommonTableExpr,
+    refs: usize,
+    recursive: bool,
+) -> Option<&SelectStmt> {
     use pg_query::protobuf::CteMaterialize;
     let m = cte.ctematerialized;
     if recursive

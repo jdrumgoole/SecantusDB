@@ -399,6 +399,17 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                     .iter()
                     .map(|k| match &k.explain {
                         Some((alone, _)) => alone.clone(),
+                        // A joined row's column, `alias<US>column`, is
+                        // `alias.column`, as the Sort above prints it.
+                        None if k.expr.is_none()
+                            && k.field.contains(secantus_pgplan::joins::SEP) =>
+                        {
+                            k.field
+                                .split(secantus_pgplan::joins::SEP)
+                                .map(secantus_pgplan::scalar::quote_identifier)
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        }
                         None => k.name.clone(),
                     })
                     .collect();
