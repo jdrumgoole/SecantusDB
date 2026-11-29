@@ -3892,19 +3892,22 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       the loop's 60.16).
       Verify: none -- no shape measured reaches it: PostgreSQL hashes every join of an expression key against a unique column built so far, up to 100,000 rows a side and at the smallest work_mem
       Backlog-ID: RP-1128
-- [ ] **EXPLAIN ANALYZE of a Sort prints no `Sort Method`, and no
-      counts below it.** `explain (analyze, costs off, timing off, summary
-      off) select * from e order by b` (`e` 1,000 rows, analysed) prints
-      `Sort (actual rows=1000 loops=1)` over a bare `Seq Scan on e`; a
-      private PostgreSQL 15.20 cluster prints `Sort Method: quicksort
-      Memory: 71kB` under the Sort Key and `actual rows=1000` on the scan.
-      Since 2026-11-28 a Merge Join's Sorts print both
-      (`join_analyze::tuplesort_space`, a transcription of `tuplesort.c`'s
-      memory accounting); a plain Sort needs its input's target list (the
-      ORDER BY's expressions after the columns read), a bounded sort under
-      a LIMIT (`top-N heapsort`, its tuples in an aset.c context), and a
-      Sort over a join or an aggregate. Found while working RP-1033.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort prints its method and counts its scan]
+- [ ] **EXPLAIN ANALYZE of a Sort on an expression, past `work_mem`, or
+      over a join or an aggregate prints no `Sort Method`, and no counts
+      below it.** Since RP-1296 a Sort over one table's Seq Scan (bare or
+      with its Filter), on column keys, at the top of the plan or under
+      its Limit, prints them as a private PostgreSQL 15.20 cluster does
+      (`join_analyze::analyze_plain_sort`: the quicksort, the bounded
+      heap under a LIMIT, WITH TIES' extra row). Still bare: an ORDER BY
+      expression (`select * from w order by a % 7 limit 3`, PostgreSQL
+      `top-N heapsort  Memory: 25kB`), which the scan's target list
+      computes as a column of its own (the `computed` argument of
+      `heap::minimal_tuple_len_with`, its type the expression's); a select
+      list with a computed column; a sort past `work_mem` (`set work_mem
+      = '64kB'`, 5,000 rows: `Sort Method: external merge  Disk: 328kB`,
+      the tapes not modelled); and a Sort over a join or an aggregate.
+      Found while working RP-1033.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort on an expression key]
       Backlog-ID: RP-1296
 
 - [ ] **A FULL JOIN on an expression key is a Nested Loop.** `explain

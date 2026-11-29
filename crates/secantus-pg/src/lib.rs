@@ -50418,6 +50418,10 @@ impl PgHandler {
                         // An ORDER BY a WHERE constant fixes printed no
                         // Sort (RP-1172): the join counted as the select
                         // without it.
+                        // A Sort over one table's scan (RP-1296).
+                        if sel.join.is_none() && joined_sort.is_none() {
+                            self.analyze_plain_sort(&mut tree, sel, rows);
+                        }
                         let redundant = self.joined_redundant_order_select(sel);
                         self.analyze_join_children(
                             &mut tree,
