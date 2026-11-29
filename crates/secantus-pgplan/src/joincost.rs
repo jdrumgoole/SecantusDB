@@ -948,9 +948,11 @@ pub struct MergePlan {
 }
 
 /// `initial_cost_mergejoin` + `final_cost_mergejoin` for `outer` merged with
-/// `inner` on one clause, both sorted from their scans, `scansel` being
-/// `mergejoinscansel`'s fractions (outer start, outer end, inner start,
-/// inner end) and `tuples` the clause's `approx_tuple_count`.
+/// `inner` on one clause or several (`extra`, each side's `key_ops` its
+/// operators in all of them), both sorted from their scans on every key,
+/// `scansel` being `mergejoinscansel`'s fractions of the first clause (outer
+/// start, outer end, inner start, inner end) and `tuples` the clauses'
+/// `approx_tuple_count`.
 pub fn merge_join_sorted(
     outer: &JoinSide,
     inner: &JoinSide,
@@ -997,7 +999,9 @@ pub fn merge_join_sorted(
     let spills = relation_byte_size(inner_path_rows, inner.width.unwrap_or(0)) > WORK_MEM_BYTES;
     let materialize = mat < bare || spills;
     run += if materialize { mat } else { bare };
-    let qual = CPU_OPERATOR_COST * (1.0 + outer.key_ops + inner.key_ops);
+    // `cost_qual_eval` over every merge clause: each one's `=` and each
+    // side's operators in them (RP-1239).
+    let qual = clause_cost(outer, inner);
     startup += qual * (outer_skip_rows + inner_skip_rows * rescanratio);
     run += qual * ((outer_rows - outer_skip_rows) + (inner_rows - inner_skip_rows) * rescanratio);
     run = CPU_TUPLE_COST.mul_add(tuples, run);

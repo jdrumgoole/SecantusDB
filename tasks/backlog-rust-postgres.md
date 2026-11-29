@@ -4049,23 +4049,19 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-1131 (2026-11-28)
 
-- [ ] **A join on several equalities, one an expression of each side, is
-      unpriced.** `explain select * from e join e e2 on e.a + 1 = e2.a + 2
-      and e.b = e2.b` is in PostgreSQL 15.20 (a private cluster, the gap
-      tests' analysed `e`) `Merge Join (cost=129.66..159.66 rows=500
-      width=14)`, `Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND (e.b =
-      e2.b))`, each side a Sort on both keys (`Sort Key: ((e.a + 1)),
-      e.b`); two expression pairs (`... and e.b || 'y' = e2.b || 'x'`) are
-      `Merge Join (cost=129.66..164.91 rows=25 ...)`. Here the first is an
-      unpriced `Hash Join` on both clauses, the second an unpriced `Nested
-      Loop` with the ON its `Join Filter`: `hash_join_of`
-      does not compare a merge on several clauses (its `mergejoinscansel`
-      and its Sort on every key are not modelled), and with an expression
-      on each side of a clause that merge is the cheaper path, so
-      `joined_sides` declines such a clause beside another rather than
-      price the Hash Join (cost=30.00..555.00 for the first) it would pick.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression of each side beside a column pair is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on two expression pairs is a merge join]
-      Backlog-ID: RP-1239
+- [ ] **An ORDER BY a column of a merge's second clause sorts the join.**
+      `explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b =
+      e2.b order by e.b` is in PostgreSQL 15.20 (a private cluster, the gap
+      tests' analysed `e`) the `Merge Join (cost=129.66..159.66 rows=500
+      width=14)` with no Sort over it: `select_outer_pathkeys_for_merge`
+      adopts the query's pathkeys, so the merge leads with the ordered
+      clause, `Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))`
+      and `Sort Key: e.b, ((e.a + 1))`. Here an unpriced Sort over an
+      unpriced Hash Join: `joined_merge_order_select` clears the ORDER BY
+      only for a join on one clause, and the merge on several draws its
+      clauses in the ON's order (found while working RP-1239).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair ordered by the column]
+      Backlog-ID: RP-1367
 - [ ] **A join on an expression key beside an ON inequality is unpriced.**
       `explain select * from e join e e2 on e.b = e2.b || 'x' and e.a <
       e2.a` is in PostgreSQL 15.20 (a private cluster, the gap tests'
@@ -4083,8 +4079,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Join (cost=27.50..357.50 rows=1667 width=14)`, `Hash Cond: (e.b =
       (e2.b || 'x'::text))` and `Join Filter: (e.a < e2.a)` (a merge full
       join takes no join filter), here an unpriced `Nested Loop Full Join`
-      (found while working RP-1297).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key beside an inequality is a hash full join]
+      (found while working RP-1297). A merge on several clauses too: `e
+      join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b and e.a < e2.a` is
+      `Merge Join (cost=129.66..160.91 rows=167 width=14)` with `Join
+      Filter: (e.a < e2.a)`; here an unpriced Hash Join: the drawing takes
+      a merge's keys from the whole ON, the inequality with them (found
+      while working RP-1239).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key beside an inequality is a hash full join]
       Backlog-ID: RP-1240
 - [ ] **A join on a cast of an expression is unpriced.** `explain select
       * from e join e e2 on (e.a + 1)::bigint = e2.a` is in PostgreSQL

@@ -9485,8 +9485,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1131): a merge on several clauses, one an expression of each side,
-    # sorted on every key.
+    # RP-1131, fixed by RP-1239): a merge on several clauses, one an
+    # expression of each side, sorted on every key.
     "a join on an expression of each side beside a column pair is a merge join": (
         "RP-1239",
         _ANALYSED,
@@ -9515,6 +9515,44 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
             "        Sort Key: ((e2.a + 2)), ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1239): an ORDER BY a bare column of the second clause leads the
+    # merge with that clause (`select_outer_pathkeys_for_merge` adopts the
+    # query's pathkeys), so no Sort is drawn over the join.
+    "a join on an expression pair and a column pair ordered by the column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.b",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1239): a merge on several clauses with an ON inequality its join
+    # filter.
+    "a join on an expression pair and a column pair beside an inequality is a merge join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b and e.a < e2.a",
+        [
+            "Merge Join  (cost=129.66..160.91 rows=167 width=14)",
+            "  Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.a + 1)), e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.a + 2)), e2.b",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
@@ -14846,6 +14884,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1238",
+        "RP-1239",
         "RP-1297",
         "RP-1354",
         "RP-1355",

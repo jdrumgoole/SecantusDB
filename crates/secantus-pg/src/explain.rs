@@ -1166,9 +1166,13 @@ pub(crate) fn apply_join_pick(
         crate::scan_estimate::JoinPick::Merge { b_outer, plan } => {
             // On an expression key, the texts
             // of its one ON equality (RP-1032).
-            let keys = if crate::scan_estimate::has_expr_join_key(sel) {
+            // On several clauses, each clause's keys in the ON's order, as
+            // `sort_inner_and_outer` sorts each input on all of them
+            // (RP-1239).
+            let several = matches!(join_conds, [cond] if split_conjuncts(cond).len() > 1);
+            let keys = if several || crate::scan_estimate::has_expr_join_key(sel) {
                 match join_conds {
-                    [cond] => expr_merge_key_texts(&tree.children[0], cond),
+                    [cond] => merge_keys_texts(&tree.children[0], cond),
                     _ => None,
                 }
             } else {
@@ -1655,6 +1659,20 @@ pub(crate) fn expr_merge_key_texts(left: &PlanNode, cond: &str) -> Option<(Strin
     }
 }
 
+/// [`expr_merge_key_texts`] over each equality of an ON of one or several
+/// (`((e.a + 1) = (e2.a + 2)) AND (e.b = e2.b)`): each side's keys in the
+/// clauses' order, joined as a Sort Key lists them, `((e.a + 1)), e.b`
+/// (RP-1239). `None` where any conjunct is not an equality of the two.
+fn merge_keys_texts(left: &PlanNode, cond: &str) -> Option<(String, String)> {
+    let (mut ls, mut rs) = (Vec::new(), Vec::new());
+    for c in split_conjuncts(cond) {
+        let (l, r) = expr_merge_key_texts(left, &c)?;
+        ls.push(l);
+        rs.push(r);
+    }
+    Some((ls.join(", "), rs.join(", ")))
+}
+
 /// Append `suffix` (` DESC`, ` NULLS FIRST`) to the Sort Key of each
 /// Sort under merge join `root`, through a Materialize over the inner
 /// one: the direction of an ORDER BY the merge's pathkeys adopt
@@ -1681,8 +1699,15 @@ pub(crate) fn merge_sorts_direction(root: &mut PlanNode, suffix: &str) {
 }
 
 /// A `Merge Cond` equality with each expression operand as the Sort's
-/// projected value it compares, `(e.b = ((e2.b || 'x'::text)))` (RP-1032).
+/// projected value it compares, `(e.b = ((e2.b || 'x'::text)))` (RP-1032);
+/// several, each so, `((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))`
+/// (RP-1239).
 fn merge_cond_text(c: &str) -> String {
+    let parts = split_conjuncts(c);
+    if parts.len() > 1 {
+        let parts: Vec<String> = parts.iter().map(|p| merge_cond_text(p)).collect();
+        return format!("({})", parts.join(" AND "));
+    }
     let Some((a, b)) = c
         .strip_prefix('(')
         .and_then(|t| t.strip_suffix(')'))
@@ -4074,6 +4099,34 @@ mod index_key_left_tests {
         assert_eq!(index_key_left("(a = 3)", "a"), "(a = 3)");
         assert_eq!(index_key_left("(a < 'x = a')", "a"), "(a < 'x = a')");
         assert_eq!(index_key_left("(b = a)", "a"), "(b = a)");
+    }
+}
+
+#[cfg(test)]
+mod merge_cond_text_tests {
+    use super::{merge_cond_text, merge_keys_texts, PlanNode};
+
+    /// Each clause of a merge on several prints its expression operands as
+    /// the Sorts' projected values, and each Sort keys on every clause in
+    /// the ON's order (RP-1239).
+    #[test]
+    fn several_clauses() {
+        let cond = "(((e.a + 1) = (e2.a + 2)) AND (e.b = e2.b))";
+        assert_eq!(
+            merge_cond_text(cond),
+            "((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))"
+        );
+        assert_eq!(merge_cond_text("(e.b = e2.b)"), "(e.b = e2.b)");
+        let mut left = PlanNode::new("Seq Scan on e");
+        left.props.push(("Alias".into(), "e".into()));
+        assert_eq!(
+            merge_keys_texts(&left, cond),
+            Some(("((e.a + 1)), e.b".into(), "((e2.a + 2)), e2.b".into()))
+        );
+        assert_eq!(
+            merge_keys_texts(&left, "((e.a = e2.a) AND (e.a < e2.a))"),
+            None
+        );
     }
 }
 
