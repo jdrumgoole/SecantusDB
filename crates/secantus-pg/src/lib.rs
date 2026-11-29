@@ -48535,14 +48535,14 @@ impl PgHandler {
                 // `generate_base_implied_equalities_const` replaces by each
                 // member's equality to the constant: no join prints them
                 // (RP-1105).
-                let mut class_replaces_where_joins = false;
+                let mut class_replaces_where_joins: Option<Vec<String>> = None;
                 if let Statement::Select(sel) = inner.as_ref() {
                     if tree.name == "Hash Join" && !options.analyze {
                         if let Some(c) = self.chain_class_constant(sel) {
                             explain::class_constant_chain(
                                 &mut tree, &c.implied, &c.from, &c.indexes,
                             );
-                            class_replaces_where_joins = c.comma;
+                            class_replaces_where_joins = c.comma.then(|| c.equality_texts());
                         }
                     }
                 }
@@ -49796,16 +49796,21 @@ impl PgHandler {
                     }
                 }
                 explain::attach_join_conds(&mut tree, &join_conds, &options.join_cond_splits);
-                if class_replaces_where_joins {
-                    // Each conjunct over more than one table is one of
-                    // them (`chain_class_constant` refuses any other).
-                    let one_table: Vec<_> = options
+                if let Some(class) = &class_replaces_where_joins {
+                    // The class's equalities print nowhere; any other
+                    // conjunct over more than one table, never an `=`
+                    // (`chain_class_constant` refuses one), is the Join
+                    // Filter of the lowest join holding its tables
+                    // (RP-1153).
+                    let kept: Vec<_> = options
                         .join_where
                         .iter()
-                        .filter(|(_, home, _, rels)| home.is_some() || rels.len() < 2)
+                        .filter(|(text, home, _, rels)| {
+                            home.is_some() || rels.len() < 2 || !class.contains(text)
+                        })
                         .cloned()
                         .collect();
-                    explain::attach_join_where(&mut tree, &one_table, &index_columns);
+                    explain::attach_join_where(&mut tree, &kept, &index_columns);
                 } else {
                     explain::attach_join_where(&mut tree, &options.join_where, &index_columns);
                 }

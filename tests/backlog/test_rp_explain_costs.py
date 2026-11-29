@@ -4647,10 +4647,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1105): a comma chain's conjunct over two tables that is not one of
     # the class's equalities stays the lowest join's Join Filter over the
-    # same Nested Loops; here Hash Joins print every WHERE equality as a
-    # Join Filter beside it.
+    # same Nested Loops; Hash Joins printed every WHERE equality as a Join
+    # Filter beside it (fixed, RP-1153).
     "a three-way comma join's class constant beside a join filter": (
-        "RP-1153",
+        "RP-1153:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e, k, k k2 "
         "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b <> k.b",
@@ -4658,6 +4658,101 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "Nested Loop",
             "  ->  Nested Loop",
             "        Join Filter: (e.b <> k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1153): a filter over the first and last tables is the
+    # top join's, and only the tables it reads leave their index-only scan.
+    "a three-way comma join's class constant beside a top join filter": (
+        "RP-1153:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 "
+        "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b <> k2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b <> k2.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1153): each filter on the lowest join holding its tables.
+    "a three-way comma join's class constant beside two join filters": (
+        "RP-1153:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 "
+        "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b <> k.b and k.b <> k2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (k.b <> k2.b)",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b <> k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1153): a `<` over two tables is a Join Filter alike.
+    "a three-way comma join's class constant beside an inequality join filter": (
+        "RP-1153:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 "
+        "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b < k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b < k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1153): an ON chain's WHERE filter over two tables.
+    "an on chain's class constant beside a where join filter": (
+        "RP-1153:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a join k k2 on k2.a = e.a "
+        "where e.a = 3 and e.b <> k2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b <> k2.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (found while working RP-1153): an `=`
+    # over two tables that is not a column pair is an equivalence class of
+    # its own, here the lower join's Join Filter over the same Nested
+    # Loops; Hash Joins over Seq Scans print here.
+    "a three-way comma join's class constant beside an expression equality": (
+        "RP-1316",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, k, k k2 "
+        "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
             "        ->  Seq Scan on e",
             "              Filter: (a = 3)",
             "        ->  Index Scan using k_pkey on k",

@@ -46,6 +46,28 @@ pub(crate) struct ChainConstant {
     /// conjuncts (RP-1105): the class replaces them, so none prints as a
     /// join's Join Filter.
     pub comma: bool,
+    /// Those equalities, each as its two joined keys.
+    pub equalities: Vec<(String, String)>,
+}
+
+impl ChainConstant {
+    /// The comma joins' equalities as EXPLAIN prints a WHERE conjunct,
+    /// in either order: the texts the class replaces (RP-1153).
+    pub(crate) fn equality_texts(&self) -> Vec<String> {
+        use secantus_pgplan::scalar::quote_identifier as q;
+        let key = |k: &str| {
+            let alias = crate::join_search::alias_of(k);
+            let column = crate::join_search::column_of(k).unwrap_or_default();
+            format!("{}.{}", q(alias), q(column))
+        };
+        self.equalities
+            .iter()
+            .flat_map(|(l, r)| {
+                let (l, r) = (key(l), key(r));
+                [format!("({l} = {r})"), format!("({r} = {l})")]
+            })
+            .collect()
+    }
 }
 
 /// The index an index scan reads, and whether the scan is index-only (the
@@ -3308,14 +3330,24 @@ impl PgHandler {
         }
         // Every join is a comma's or every one an ON's (a chain of both is
         // RP-1154), and the WHERE's conjuncts over more than one table are
-        // exactly the comma joins' equalities, each one join's clause. The
-        // executor re-checks them above the join as the select's residual.
+        // the comma joins' equalities, each one join's clause, and any that
+        // is no `=` at all: no equivalence class takes it, so it stays a
+        // clause of its own, the Join Filter of the lowest join holding
+        // its tables (`distribute_qual_to_rels`, RP-1153). An `=` over an
+        // expression would make a class of its own, a join clause. The
+        // executor re-checks them all above the join as the select's
+        // residual.
         let same_pair = |(l, r): &(String, String), (x, y): &(String, String)| {
             (l, r) == (x, y) || (l, r) == (y, x)
         };
+        let extra = j
+            .where_filters
+            .iter()
+            .filter(|f| !is_equality_operator(&f.expr))
+            .count();
         if (!comma.is_empty() && comma.len() != pairs.len())
-            || j.where_filters.len() != comma.len()
-            || j.where_span_aliases.len() != comma.len()
+            || j.where_filters.len() != comma.len() + extra
+            || j.where_span_aliases.len() != j.where_filters.len()
             || j.where_equalities.len() != comma.len()
             || j.where_spans_equality == comma.is_empty()
             || !comma
@@ -3330,7 +3362,7 @@ impl PgHandler {
         }
         match &sel.residual {
             None => {}
-            Some(r) if !comma.is_empty() && is_key_equality(r, &comma, 0) => {}
+            Some(r) if comma.len() + extra > 0 && is_key_equality(r, &comma, extra) => {}
             Some(_) => return None,
         }
         // One class: every clause's keys, each table's one member.
@@ -3413,9 +3445,20 @@ impl PgHandler {
                     held += 1;
                 }
             }
+            // What the query reads above the join, and what a Join Filter
+            // reads there (`build_joinrel_tlist` keeps a join clause's
+            // columns too, RP-1153).
+            let filtered = |k: &String| {
+                j.where_filters.iter().any(|f| match &f.expr {
+                    secantus_pgplan::ColumnExpr::Row { fields, .. } => {
+                        fields.iter().any(|(fk, _, _)| fk == k)
+                    }
+                    _ => false,
+                })
+            };
             let mut read: Vec<String> = columns
                 .iter()
-                .filter(|(k, _)| j.needed.contains(k) || j.project.is_none())
+                .filter(|(k, _)| j.needed.contains(k) || j.project.is_none() || filtered(k))
                 .map(|(_, o)| stored(o))
                 .collect::<Option<_>>()?;
             if !read.contains(&field) {
@@ -3494,6 +3537,7 @@ impl PgHandler {
             from,
             indexes,
             comma: !comma.is_empty(),
+            equalities: comma,
         })
     }
 
@@ -10889,6 +10933,20 @@ fn residual_conjuncts(residual: &secantus_pgplan::ColumnExpr) -> Option<usize> {
 /// join's clause (RP-372).
 /// `extra`: how many of the residual's conjuncts are the join's filter
 /// (RP-375), which may read further keys.
+/// Is `e`, a WHERE conjunct over joined keys, an `=` operator expression,
+/// whatever its operands? Such a clause between two tables is one an
+/// equivalence class can take (`process_equivalence`); any other is not.
+fn is_equality_operator(e: &secantus_pgplan::ColumnExpr) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    let secantus_pgplan::ColumnExpr::Row { expr, .. } = e else {
+        return false;
+    };
+    matches!(expr.node.as_ref(), Some(N::AExpr(a))
+        if a.kind == pg_query::protobuf::AExprKind::AexprOp as i32
+            && matches!(a.name.as_slice(), [.., op]
+                if matches!(op.node.as_ref(), Some(N::String(s)) if s.sval == "=")))
+}
+
 fn is_key_equality(
     residual: &secantus_pgplan::ColumnExpr,
     pairs: &[(String, String)],
