@@ -92,16 +92,37 @@ def _decimal(client: Any) -> dict:
     return {"a decimal local key": _top(client, [_join()], foreign, [("b", 1)], local=local)}
 
 
-@pytest.mark.backlog("RM-838")
+@pytest.mark.backlog_fixed("RM-838")
 def test_an_indexed_loop_join_over_decimal_keys_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 seeks a decimal as it seeks any number (a decimal and
     an int or double that are equal share a KeyString); this server's
-    KeyString encoder does not write a `Decimal128`, so it explains the
-    `$lookup` as a classic `$cursor` and `$lookup`."""
+    KeyString encoder did not write a `Decimal128`, so it explained the
+    `$lookup` as a classic `$cursor` and `$lookup`. It now writes a decimal
+    a double holds exactly as that double."""
     assert _decimal(rust_mongo) == _decimal(mongod_rs)
+
+
+def _inexact_decimal(client: Any) -> dict:
+    local = [{"_id": 1, "a": Decimal128("0.1")}, {"_id": 2, "a": 3}]
+    foreign = [{"_id": 1, "b": Decimal128("0.1")}, {"_id": 2, "b": 0.1}]
+    return {
+        "an inexact decimal local key": _top(client, [_join()], foreign, [("b", 1)], local=local)
+    }
+
+
+@pytest.mark.backlog("RM-838")
+def test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` whose keys hold a decimal no
+    double holds exactly (`0.1`) as an `IndexedLoopJoin`; this server's
+    KeyString encoder refuses such a decimal (its continuation bytes are not
+    written), so it explains the `$lookup` as a classic stage."""
+    assert _inexact_decimal(rust_mongo) == _inexact_decimal(mongod_rs)
 
 
 def _collated(client: Any) -> dict:
