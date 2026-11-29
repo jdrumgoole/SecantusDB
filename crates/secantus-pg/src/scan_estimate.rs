@@ -3828,7 +3828,7 @@ impl PgHandler {
                 } else {
                     secantus_pgplan::Nulls::First
                 };
-                if k.expr.is_some() || k.jsonb || k.bpchar || k.nulls != default_nulls {
+                if k.expr.is_some() || k.jsonb || k.bpchar {
                     return None;
                 }
                 let mut named = j
@@ -3840,19 +3840,30 @@ impl PgHandler {
                 if named.next().is_some() || j.exprs.get(i).is_some_and(Option::is_some) {
                     return None;
                 }
+                // A key the WHERE fixes is redundant in any direction.
+                if k.nulls != default_nulls && !self.narrow_order_fixed(j, alias, column) {
+                    return None;
+                }
                 (alias, column)
             }
             _ => return None,
         };
+        // A WHERE equality fixing the column -- or, in an inner join, the
+        // ON key it is equal to -- puts a constant in its equivalence
+        // class, which makes the pathkey redundant (`pathkey_is_redundant`):
+        // PostgreSQL sorts nothing, and the column is only a resjunk entry
+        // of the join's target list (RP-1172). The caller drops the Sort
+        // ([`Self::narrow_order_redundant`]).
+        if self.narrow_order_fixed(j, alias, column) {
+            return Some(Some((alias.as_str(), column.as_str())));
+        }
         if j.on
             .as_ref()
             .is_some_and(|(x, y)| [x, y].iter().any(|(a, c)| a == alias && c == column))
         {
             return None;
         }
-        // A WHERE equality fixing the column puts a constant in its
-        // equivalence class, which makes the pathkey redundant
-        // (`pathkey_is_redundant`): PostgreSQL sorts nothing (RP-1119).
+        // Any other equality on it (to NULL, say) stays unpriced.
         if j.filter
             .iter()
             .any(|p| p.alias == *alias && p.col == *column && p.op == secantus_pgplan::JoinOp::Eq)
@@ -3875,6 +3886,144 @@ impl PgHandler {
             return None;
         }
         Some(Some((alias.as_str(), column.as_str())))
+    }
+
+    /// Whether a narrow-path join's WHERE fixes `alias.column` to a
+    /// constant: an equality to a non-NULL value of its type's operator
+    /// family on the column itself (on a LEFT join, only on its preserved
+    /// side), or, in an inner join, on the ON key the ON equates it with --
+    /// either way the constant is in the column's equivalence class
+    /// (`generate_base_implied_equalities_const`, RP-1172).
+    fn narrow_order_fixed(
+        &self,
+        j: &secantus_pgplan::JoinSelect,
+        alias: &str,
+        column: &str,
+    ) -> bool {
+        let fixes = |a: &str, c: &str| {
+            let table = if j.left.1 == a {
+                &j.left.0
+            } else if j.right.1 == a {
+                &j.right.0
+            } else {
+                return false;
+            };
+            let Some(def) = self.lookup(table) else {
+                return false;
+            };
+            let Some(col) = def.columns.iter().find(|x| x.name == c) else {
+                return false;
+            };
+            (!j.left_join || a == j.left.1)
+                && j.filter.iter().any(|p| {
+                    p.alias == a
+                        && p.col == c
+                        && p.op == secantus_pgplan::JoinOp::Eq
+                        && constant_in_class(&col.pg_type, &p.value)
+                })
+        };
+        if fixes(alias, column) {
+            return true;
+        }
+        !j.left_join
+            && j.on.as_ref().is_some_and(|(x, y)| {
+                let other = if x.0 == alias && x.1 == column {
+                    y
+                } else if y.0 == alias && y.1 == column {
+                    x
+                } else {
+                    return false;
+                };
+                fixes(&other.0, &other.1)
+            })
+    }
+
+    /// Whether the narrow path's one ORDER BY column is one a WHERE
+    /// constant fixes (RP-1172): its pathkey is redundant
+    /// (`pathkey_is_redundant`), so PostgreSQL's plan is the join's
+    /// cheapest path with no Sort above it.
+    pub(crate) fn narrow_order_redundant(&self, sel: &secantus_pgplan::Select) -> bool {
+        let Some(j) = sel.join.as_ref() else {
+            return false;
+        };
+        matches!(
+            self.narrow_sort_column(sel),
+            Some(Some((alias, column))) if self.narrow_order_fixed(j, alias, column)
+        )
+    }
+
+    /// [`Self::narrow_order_redundant`] for a join planned as joined rows:
+    /// the select with its ORDER BY cleared where that ORDER BY is one bare
+    /// column a WHERE equality to a constant fixes -- written on it, or, in
+    /// an inner join, on a column a join clause equates it with -- so the
+    /// constant is in its equivalence class and the pathkey is redundant.
+    /// The column stays among the keys the rows above the join read
+    /// (`JoinRows::needed`), so the join's width counts it as PostgreSQL's
+    /// resjunk entry. `None` for any other ORDER BY.
+    pub(crate) fn joined_redundant_order_select(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<secantus_pgplan::Select> {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        use secantus_pgplan::Statement;
+        let sub = sel.sub.as_ref()?;
+        let Statement::JoinRows(j) = sub.plan.as_ref() else {
+            return None;
+        };
+        let [k] = sel.order.as_slice() else {
+            return None;
+        };
+        if sel.join.is_some()
+            || k.expr.is_some()
+            || k.jsonb
+            || k.bpchar
+            || !j.needed.contains(&k.field)
+        {
+            return None;
+        }
+        let JoinNode::Join {
+            kind,
+            left,
+            right,
+            equi,
+            ..
+        } = &j.tree
+        else {
+            return None;
+        };
+        // The type of the stored table's column a joined key reads.
+        let pg_type = |key: &str| {
+            [left.as_ref(), right.as_ref()].into_iter().find_map(|n| {
+                let JoinNode::Leaf { plan, columns, .. } = n else {
+                    return None;
+                };
+                let (_, out) = columns.iter().find(|(k, _)| k == key)?;
+                let Statement::Select(leaf) = plan.as_ref() else {
+                    return None;
+                };
+                let (_, field) = leaf.columns.iter().find(|(o, _)| o == out)?;
+                let def = self.lookup(&leaf.table)?;
+                let column = def.columns.iter().find(|c| c.field() == *field)?;
+                Some(column.pg_type.clone())
+            })
+        };
+        let fixed = |key: &str| match key_constant(&sel.filter, key) {
+            Some(Some(v)) => pg_type(key).is_some_and(|t| constant_in_class(&t, &v)),
+            _ => false,
+        };
+        let through_class = || {
+            *kind == JoinKind::Inner
+                && equi
+                    .iter()
+                    .chain(&j.where_equalities)
+                    .any(|(l, r)| (*l == k.field && fixed(r)) || (*r == k.field && fixed(l)))
+        };
+        if !fixed(&k.field) && !through_class() {
+            return None;
+        }
+        let mut cleared = sel.clone();
+        cleared.order.clear();
+        Some(cleared)
     }
 
     /// [`Self::narrow_sort_column`] for a join planned as joined rows
@@ -9347,6 +9496,25 @@ fn side_hash_key(sel: &secantus_pgplan::Select, s: &JoinedSide) -> Option<HashKe
     })
 }
 
+/// Whether a WHERE equality of a column of type `pg_type` to `value` puts
+/// the column itself in the constant's equivalence class (RP-1172): the
+/// constant's type is in the column type's btree operator family, so the
+/// operator compares the bare column (`int4 = int8`, `varchar = text`).
+/// One whose column is cast first -- `a = 5.0` over an integer is
+/// `(a)::numeric = 5.0` -- has the cast in the class, never the column.
+/// Any type not listed answers `false`.
+fn constant_in_class(pg_type: &str, value: &bson::Bson) -> bool {
+    use bson::Bson as B;
+    match pg_type {
+        "int2" | "int4" | "int8" => matches!(value, B::Int32(_) | B::Int64(_)),
+        "float4" | "float8" => matches!(value, B::Double(_) | B::Int32(_) | B::Int64(_)),
+        "numeric" => matches!(value, B::Decimal128(_) | B::Int32(_) | B::Int64(_)),
+        "text" | "varchar" => matches!(value, B::String(_)),
+        "bool" => matches!(value, B::Boolean(_)),
+        _ => false,
+    }
+}
+
 /// The constant `filter` sets stored field `field` equal to, at its top
 /// level or in a top-level `$and`: `None` where it sets none, `Some(None)`
 /// where it sets several, NULL or one only a non-equality reaches.
@@ -11522,5 +11690,32 @@ mod nest_loop_kept_tests {
         assert!(!nest_loop_kept((8.3, 25.805), &[(0.28, 25.8076)]));
         // It must displace every kept path.
         assert!(!nest_loop_kept((0.28, 25.0), &[(8.3, 25.1), (0.0, 20.0)]));
+    }
+}
+
+#[cfg(test)]
+mod constant_in_class_tests {
+    use super::constant_in_class;
+    use bson::Bson;
+
+    /// A constant of the column type's operator family is in the column's
+    /// equivalence class; one the column is cast to compare with is not
+    /// (`a = 5.0` over an integer is `(a)::numeric = 5.0`), nor NULL (RP-1172).
+    #[test]
+    fn family_not_cast() {
+        assert!(constant_in_class("int4", &Bson::Int32(5)));
+        assert!(constant_in_class("int4", &Bson::Int64(5)));
+        assert!(!constant_in_class(
+            "int4",
+            &Bson::Decimal128("5.0".parse().expect("decimal"))
+        ));
+        assert!(!constant_in_class("int4", &Bson::Double(5.0)));
+        assert!(!constant_in_class("numeric", &Bson::Double(5.0)));
+        assert!(constant_in_class("text", &Bson::String("v1".into())));
+        assert!(!constant_in_class("text", &Bson::Null));
+        assert!(!constant_in_class(
+            "date",
+            &Bson::String("2026-01-01".into())
+        ));
     }
 }
