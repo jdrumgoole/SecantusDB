@@ -1,6 +1,7 @@
 """Gap tests of the divergences found while working RP-1095 (`pg_get_viewdef`
 did not relabel a user domain operand to its base type; fixed): a view
-calling `num_nulls` prints as written, an untyped literal at a
+calling `num_nulls` printed as written and an untyped NULL at an `"any"`
+parameter printed bare (both fixed), an untyped literal at a
 `VARIADIC "any"` parameter is cast to text, an `= ANY` sublink is not
 printed as `IN`, and an `ARRAY[...]` of one domain is typed by its base.
 
@@ -44,11 +45,37 @@ def _viewdefs(dsn: str, query: str) -> tuple[str, str]:
     return row
 
 
-# `num_nulls(VARIADIC "any")` returns integer; the view prints as any other.
-@pytest.mark.backlog("RP-1223")
+# `num_nulls(VARIADIC "any")` returns integer; the view printed as written
+# until the printer knew its type.
+@pytest.mark.backlog_fixed("RP-1223")
 def test_pg_get_viewdef_of_a_num_nulls_call(dsn: str) -> None:
     got = _viewdefs(dsn, "select num_nulls(k) as x from p1095")
     expected = " SELECT num_nulls(p1095.k) AS x\n   FROM p1095;"
+    assert got == (expected, expected)
+
+
+# `num_nonnulls` is the same, an untyped literal at its `"any"` parameter
+# printed bare.
+@pytest.mark.backlog_fixed("RP-1223")
+def test_pg_get_viewdef_of_a_num_nonnulls_call(dsn: str) -> None:
+    got = _viewdefs(dsn, "select num_nonnulls(k, 'x', t) + 1 as x from p1095")
+    assert got == (
+        " SELECT (num_nonnulls(p1095.k, 'x', p1095.t) + 1) AS x\n   FROM p1095;",
+        " SELECT num_nonnulls(p1095.k, 'x', p1095.t) + 1 AS x\n   FROM p1095;",
+    )
+
+
+# `get_const_expr` labels a NULL constant with its type, `unknown` at an
+# `"any"` parameter; it was printed bare.
+@pytest.mark.backlog_fixed("RP-1345")
+def test_pg_get_viewdef_labels_an_untyped_null_at_an_any_parameter(dsn: str) -> None:
+    got = _viewdefs(
+        dsn, "select num_nulls(k, null) as x, jsonb_build_object('a', null) as y from p1095"
+    )
+    expected = (
+        " SELECT num_nulls(p1095.k, NULL::unknown) AS x,\n"
+        "    jsonb_build_object('a', NULL::unknown) AS y\n   FROM p1095;"
+    )
     assert got == (expected, expected)
 
 
