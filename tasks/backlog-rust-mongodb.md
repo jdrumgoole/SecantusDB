@@ -1147,14 +1147,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `explain` (a slow-query line's `locks` or `numYield`) was not swept.
       Verify: none -- intermittent test quality, no gap in the server
       Backlog-ID: RM-768
-- [ ] **A `{$meta: "sortKey"}` with no `$sort` is refused where the query
-      layer does not take it.** mongod 8.2.11 gives `[]` in a `$project`
-      behind a `$limit` or another `$project`, and in a `$replaceWith`, as
-      it does in `$addFields`; this server refuses each with code 2
-      "aggregation pipeline uses a stage or operator not supported by the
-      Rust server". Found 2026-11-23 (RM-634).
-      Verify: tests/backlog/test_rm_found_rm634.py::test_an_unpushed_sort_key_read_with_no_sort_is_empty
-      Backlog-ID: RM-766
 - **Scope decision — SBE's `$concatArrays` refusal names a count mongod
   never set.** Over its budget mongod 8.2.11 says "Concatentating array of
   2 elements and N bytes with array of 87684434848907256 elements and M
