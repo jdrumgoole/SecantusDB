@@ -3400,14 +3400,15 @@ fn lookup_joins(
                 .map(|d| secantus_core::bsondoc::to_vec(d).map_or(usize::MAX / 2, |v| v.len()))
                 .sum();
             if !allow_disk_use || docs.len() > 10_000 || bytes >= 100 * 1024 * 1024 {
-                // The dynamic join's seeks are uncollated KeyStrings: one
-                // under a query collation, and local keys the encoder
-                // cannot write (a decimal), were not measured or built.
+                // The dynamic join's seeks are uncollated KeyStrings, under
+                // a query collation too: its branch seeks only a key set no
+                // collation changes. A hashed index, and local keys the
+                // encoder cannot write (a decimal), were not measured.
                 let hashed_ix = index
                     .as_ref()
                     .is_some_and(|ix| ix.key.values().any(|v| v.as_str() == Some("hashed")));
                 match &index {
-                    Some(_) if collation.is_some() || hashed_ix => return None,
+                    Some(_) if hashed_ix => return None,
                     Some(_) if !sbe::seekable_keys(local_docs, local) => return None,
                     Some(_) => dynamic = true,
                     None => nested = true,
