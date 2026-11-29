@@ -676,6 +676,12 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .map_err(command_error)?;
         }
     }
+    // Its view document last, as mongod logs it (RM-740).
+    if ts_def.is_some() {
+        storage
+            .finish_time_series_create(&ctx.db_name, &coll)
+            .map_err(command_error)?;
+    }
     Ok(doc! { "ok": 1.0 })
 }
 

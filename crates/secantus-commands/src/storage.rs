@@ -596,6 +596,13 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// Finish creating time-series collection `db.coll`, once its buckets
+    /// and their default index exist: write its `system.views` document,
+    /// logged as mongod 8.2.11 logs it, last (RM-740). Default: nothing.
+    fn finish_time_series_create(&self, _db: &str, _coll: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Write this thread's writes without oplog entries while the returned
     /// guard lives: what mongod keeps beside the oplog rather than in it (a
     /// `findAndModify`'s retry image, a session's `config.transactions`

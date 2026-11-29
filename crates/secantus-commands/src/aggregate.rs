@@ -6157,6 +6157,11 @@ fn apply_out(
                 .create_index(&out_db, &tmp, &name, &key, &index)
                 .map_err(command_error)?;
         }
+        if time_series {
+            storage
+                .finish_time_series_create(&out_db, &tmp)
+                .map_err(command_error)?;
+        }
         Ok(())
     })();
     let time_series = options.contains_key("timeseries");

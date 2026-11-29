@@ -11520,6 +11520,20 @@ impl Storage {
 
     /// `plain`: `coll` is (or was) a plain view, whose document's write is
     /// logged as its DDL (RM-745).
+    /// Finish creating time-series collection `db.coll`, once its buckets
+    /// and their default index exist: write its `system.views` document,
+    /// logged (with `system.views`' own create when it makes it), as mongod
+    /// 8.2.11 logs a time-series create last (RM-740).
+    pub fn finish_time_series_create(&self, db: &str, coll: &str) -> Result<()> {
+        let _op = self.ddl_scope();
+        self.sync_system_views_logging(db, Some(coll))?;
+        let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
+        if self.collection_exists(db, &buckets)? {
+            self.catalog_write(|session| sync_catalog_entry(session, db, &buckets))?;
+        }
+        Ok(())
+    }
+
     fn after_view_ddl(&self, db: &str, coll: &str, plain: bool) -> Result<()> {
         self.sync_system_views_logging(db, plain.then_some(coll))?;
         let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
@@ -11544,9 +11558,9 @@ impl Storage {
 
     /// [`Self::sync_system_views`], logging the write of the plain view
     /// `logged`'s document (and the collection's create, when that write
-    /// makes it), as mongod logs a view's DDL (RM-745). Every other write
-    /// -- a time-series collection's document, a mend at open -- stays
-    /// unreplicated.
+    /// makes it), as mongod logs a view's DDL (RM-745) and a time-series
+    /// collection's create (RM-740). Every other write -- a mend at open --
+    /// stays unreplicated.
     fn sync_system_views_logging(&self, db: &str, logged: Option<&str>) -> Result<()> {
         let logged_id = logged.map(|name| Bson::String(format!("{db}.{name}")));
         let guard = |id: &Bson| (logged_id.as_ref() != Some(id)).then(unreplicated);
@@ -16266,8 +16280,11 @@ impl Storage {
             self.refuse_blocked_view_ddl(db)?;
         }
         let created = self.create_collection_with_options_inner(db, coll, options)?;
-        if created && defines_view(options) {
-            self.after_view_ddl(db, coll, is_plain_view(options))?;
+        // A time-series collection's `system.views` document is written once
+        // its buckets and their index are (`finish_time_series_create`), as
+        // mongod logs it last (RM-740).
+        if created && is_plain_view(options) {
+            self.after_view_ddl(db, coll, true)?;
         }
         Ok(created)
     }
@@ -16327,19 +16344,23 @@ impl Storage {
                     }
                 }
                 // A view's create is logged as its `system.views` insert
-                // (`after_view_ddl`; RM-745).
-                if self.enable_oplog && !is_plain_view(options) {
-                    self.emit_create_oplog(&session, db, coll, options)?;
+                // (`after_view_ddl`; RM-745), and a time-series collection's
+                // as its buckets' `create`, with the options mongod keeps for
+                // them, and its view document's insert (mongod 8.2.11 logs
+                // nothing naming the collection itself; RM-740).
+                if self.enable_oplog && !defines_view(options) {
+                    let ts_options =
+                        match coll.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX) {
+                            Some(name) => coll_options(&session, db, name)?,
+                            None => None,
+                        };
+                    let logged = ts_options.as_ref().and_then(|ts| {
+                        secantus_core::viewdefs::buckets_catalog_options(options, ts)
+                    });
+                    self.emit_create_oplog(&session, db, coll, logged.as_ref().unwrap_or(options))?;
                 }
                 Ok(true)
             })
-        })
-        .inspect(|&created| {
-            // A plain view's logged `system.views` insert counts its own
-            // key (RM-745); a time-series definition's is unreplicated.
-            if created && defines_view(options) && !is_plain_view(options) {
-                note_index_keys(Some(1), None);
-            }
         })
     }
 
@@ -18133,7 +18154,11 @@ impl Storage {
         // Oplog: a DDL `op: "c"` `createIndexes` entry so a `showExpandedEvents`
         // change stream surfaces a `createIndexes` event (the projector reads
         // `o.createIndexes` + `o.indexes[].{v,key,name}`).
-        if self.enable_oplog && logged {
+        // A time-series collection's own index is logged as its buckets'
+        // (mongod 8.2.11 logs nothing naming the collection; RM-740).
+        let time_series =
+            coll_options(session, db, coll)?.is_some_and(|o| o.contains_key("timeseries"));
+        if self.enable_oplog && logged && !time_series {
             let ui = collection_uuid(session, db, coll)?;
             // The spec as the catalog lists it: `v`, `unique`, `hidden`,
             // `prepareUnique`, `key`, `name`, then the rest (RM-734).

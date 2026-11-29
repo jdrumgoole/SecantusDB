@@ -70,10 +70,13 @@ fn a_views_definition_counts_its_key() {
 fn a_time_series_definition_counts_its_key() {
     with_db(|st| {
         let options = doc! { "timeseries": { "timeField": "t" } };
+        // The create command's whole run: the collection, then its view
+        // document, written last as mongod logs it (RM-740).
         let created = keys(|| {
             assert!(st
                 .create_collection_with_options("app", "ts", &options)
-                .unwrap())
+                .unwrap());
+            st.finish_time_series_create("app", "ts").unwrap();
         });
         assert_eq!(created, (Some(1), None));
         let dropped = keys(|| assert!(st.drop_collection("app", "ts").unwrap()));
