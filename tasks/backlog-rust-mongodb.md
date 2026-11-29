@@ -1684,12 +1684,11 @@ Still different, all 77:
       1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
       entry; this server leaves the field out for a pushed-down clause
       that is not one plain predicate or that also sets its own index's
-      bounds, an `$or` branch read through `AND_SORTED`, an `AND_SORTED` winner, and an object `$elemMatch` over several
-      predicates read from its index (untagged it is an `ELEM_MATCH_OBJECT`
-      over an `AND`, 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt: 2},
-      f: null}}}` read from `a_1`, sized 2026-11-28; no measured figure yet
-      says how the `AND` is tagged when `d.e_1` wins). Found 2026-11-14
-      (RM-436).
+      bounds, an `$or` branch read through `AND_SORTED`, and an `AND_SORTED`
+      winner. (An object `$elemMatch` over several predicates is sized
+      either way: 3486 read from `a_1`, 4331 read from `d.e_1`, the
+      predicate on the index's leading field tagged, 2026-11-29.) Found
+      2026-11-14 (RM-436).
       Verify: none -- the remaining shapes have no measured mongod figure yet; probe one, then pin it in a gap test
       Backlog-ID: RM-694
 
