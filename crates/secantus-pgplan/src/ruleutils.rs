@@ -476,6 +476,19 @@ fn polymorphic_arg(name: &str, i: usize) -> bool {
     }
 }
 
+/// Whether argument `i` of a [`function_sig`] function is `"any"`, which
+/// takes an `unknown` constant as it is, where a polymorphic
+/// `anyelement` resolves it to text: `concat(VARIADIC "any")`,
+/// `concat_ws(text, VARIADIC "any")`, `format(text, VARIADIC "any")`,
+/// `pg_typeof("any")`, `count("any")` (PostgreSQL 15.20's `pg_proc`).
+fn any_arg(name: &str, i: usize) -> bool {
+    match name {
+        "concat" | "pg_typeof" | "count" => true,
+        "concat_ws" | "format" => i > 0,
+        _ => false,
+    }
+}
+
 /// `information_schema`'s SQL helpers over a type's oid and typmod
 /// (`information_schema.sql`): `(argument types, result)`, read from
 /// PostgreSQL 15.19's `pg_proc` (`pronamespace = 'information_schema'`).
@@ -2680,21 +2693,9 @@ impl<'a> Printer<'a> {
                 if i > 0 {
                     self.buf.push_str(", ");
                 }
-                match a.node.as_ref() {
-                    Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_)) | None) => {
-                        match c.val.as_ref() {
-                            Some(Val::Sval(sv)) => {
-                                self.buf.push_str(&simple_quote_literal(&sv.sval))
-                            }
-                            // An untyped NULL is printed with its type,
-                            // `unknown` (`get_const_expr`).
-                            _ => self.buf.push_str("NULL::unknown"),
-                        }
-                    }
-                    _ => {
-                        self.typ(a)?;
-                        self.expr(a)?;
-                    }
+                if !self.untyped_const_as_unknown(a) {
+                    self.typ(a)?;
+                    self.expr(a)?;
                 }
             }
             self.buf.push(')');
@@ -2813,6 +2814,11 @@ impl<'a> Printer<'a> {
                     }
                 }
             };
+            // An untyped literal at an `"any"` parameter stays `unknown`:
+            // `concat(p.t, 'x')`, `pg_typeof(NULL::unknown)`.
+            if any_arg(&name, i) && self.untyped_const_as_unknown(a) {
+                continue;
+            }
             // A domain argument relabels to its base where the parameter
             // is a type of its own, not where it is polymorphic or "any"
             // (`count(u.dd)`, `array_agg(u.dd)`, `lag(u.dd)`, PostgreSQL
@@ -2839,6 +2845,21 @@ impl<'a> Printer<'a> {
             self.window_spec(over)?;
         }
         Some(())
+    }
+
+    /// Print `a` if it is an untyped literal taken as `unknown` (at an
+    /// `"any"` parameter): a string bare, a NULL with its type,
+    /// `NULL::unknown` (`get_const_expr`). Whether it was one.
+    fn untyped_const_as_unknown(&mut self, a: &Node) -> bool {
+        let Some(N::AConst(c)) = a.node.as_ref() else {
+            return false;
+        };
+        match c.val.as_ref() {
+            Some(Val::Sval(sv)) => self.buf.push_str(&simple_quote_literal(&sv.sval)),
+            None => self.buf.push_str("NULL::unknown"),
+            _ => return false,
+        }
+        true
     }
 
     /// The `information_schema` helper `f` calls: qualified by its schema,

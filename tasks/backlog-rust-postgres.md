@@ -3215,19 +3215,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 `create table p (k int, t text)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1095.py`.
 
-- [ ] **`pg_get_viewdef` casts an untyped literal at a `VARIADIC "any"`
-      parameter to text.** `create view v as select concat(t, 'x') as x
-      from p` prints `concat(p.t, 'x')` on PostgreSQL 15.20: `"any"` takes
-      an `unknown` constant as it is, which `get_const_expr` prints bare.
-      Here `concat(p.t, 'x'::text)`: `function_sig` gives `concat`,
-      `concat_ws` and `format` no parameter type, and an untyped literal
-      argument of such a call is printed as text (the rule for `max('x')`).
-      `format`'s and `concat_ws`'s first parameter is text, and casts.
-      `pg_typeof(any)` is the same (measured 2026-11-29): `pg_typeof('x')`
-      prints `pg_typeof('x')` there, `pg_typeof('x'::text)` here, and
-      `pg_typeof(NULL)` prints `NULL::unknown` there, `NULL::text` here.
-      Verify: tests/backlog/test_rp_found_rp1095.py::test_pg_get_viewdef_keeps_an_untyped_literal_at_an_any_parameter
-      Backlog-ID: RP-1224
 - [ ] **`pg_get_viewdef` prints `x = ANY (subquery)` as written, not as
       `IN`.** `get_sublink_expr` represents an `= ANY` sublink as `IN`,
       however it was written: `create view v as select k from p where k =
