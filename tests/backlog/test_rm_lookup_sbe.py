@@ -245,8 +245,6 @@ def test_a_lookup_on_a_large_foreign_collection_is_a_nested_loop_join(
 def _shapes(client: Any) -> dict:
     pipelines = {
         "project after": [_join(), {"$project": {"z": 1}}],
-        "limit after": [_join(), {"$limit": 1}],
-        "skip after": [_join(), {"$skip": 1}],
         "sort after": [_join(), {"$sort": {"a": 1}}],
         "match after on another field": [_join(), {"$match": {"a": 1}}],
         "group after": [_join(), {"$group": {"_id": "$a"}}],
@@ -269,12 +267,46 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 runs a `$lookup` in SBE beside a `$sort`, `$project`
-    or `$group` before it, a `$project`, `$group`, `$count`, `$limit`,
-    `$skip` or `$sort` after it (the last three move ahead of it into the
-    query; a `$project` after it puts a projection of the fields it reads
-    under it), over a query an index serves, and with a dotted `as`; this
-    server explains each as a classic `$cursor` and `$lookup`."""
+    or `$group` before it, a `$project`, `$group`, `$count` or `$sort`
+    after it (a `$sort` moves ahead of it into the query; a `$project`
+    after it puts a projection of the fields it reads under it), over a
+    query an index serves, and with a dotted `as`; this server explains
+    each as a classic `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
+
+
+def _paged(client: Any) -> dict:
+    pipelines = {
+        "limit after": [_join(), {"$limit": 1}],
+        "skip after": [_join(), {"$skip": 1}],
+        "skip and limit after": [_join(), {"$skip": 1}, {"$limit": 1}],
+        "limit after two": [_join(), _join(), {"$limit": 1}],
+        "limit after an $addFields after": [_join(), {"$addFields": {"q": 1}}, {"$limit": 1}],
+    }
+    shapes = {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
+    shapes["classic, then a limit"] = _classic(
+        client, [{"$lookup": {"from": "d", "let": {}, "pipeline": [], "as": "z"}}, {"$limit": 1}]
+    )
+    shapes["a limit, then an absorbed unwind"] = _classic(
+        client, [_join(), {"$limit": 2}, {"$unwind": "$z"}]
+    )
+    shapes["behind an $unwind, a limit stays"] = _classic(
+        client, [{"$unwind": "$a"}, _join(), {"$limit": 1}]
+    )
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_skip_or_limit_after_a_lookup_moves_into_the_query(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 moves a `$skip` or `$limit` behind a `$lookup` (and
+    the stages after it that hand on one document each) into the query, so
+    the `$lookup` runs in SBE over a limited scan; this server listed the
+    `$lookup` and the `$limit` as classic stages until RM-827. Found
+    2026-11-26 working RM-683."""
+    assert _paged(rust_mongo) == _paged(mongod_rs)
 
 
 def _classic(client: Any, pipeline: list) -> Any:

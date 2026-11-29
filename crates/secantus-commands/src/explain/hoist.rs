@@ -1313,6 +1313,40 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             || as_sort(s).is_some()
             || transforms_one_by_one(s)
     };
+    // A `$skip` or `$limit` moves into the query through the stages ahead
+    // of it when each of them hands on one document for each it reads: a
+    // `$lookup` or a stage that transforms one by one, after `$match`es
+    // (measured 8.2.11, RM-827: `[$lookup, {$limit: 1}]` and `[$lookup,
+    // $addFields, {$limit: 1}]` limit the query, and `[$lookup, {$limit:
+    // 2}, $unwind]` absorbs the `$unwind` into the `$lookup`; behind a
+    // `$group` or an `$unwind` the `$limit` stays where it is).
+    // A `$match` is part of that front only ahead of every `$skip` and
+    // `$limit`: one behind them stays classic.
+    let front = |ahead: &[Bson]| {
+        ahead.iter().enumerate().all(|(i, s)| {
+            limit_passes(s) || paging(s) || as_match(s).is_some() && !ahead[..i].iter().any(paging)
+        })
+    };
+    // Only a front that holds a `$lookup` moves: behind `$documents`'
+    // `$replaceRoot` alone a `$limit` stays where it is (measured 8.2.11,
+    // RM-414: `[$documents, {$limit: 2}]` lists the `$limit` last).
+    let is_lookup = |s: &Bson| {
+        s.as_document()
+            .is_some_and(|d| d.len() == 1 && d.contains_key("$lookup"))
+    };
+    let mut at = 1;
+    while at < out.len() {
+        if paging(&out[at])
+            && limit_passes(&out[at - 1])
+            && front(&out[..at - 1])
+            && out[..at].iter().any(is_lookup)
+        {
+            out.swap(at - 1, at);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
     let written_constant = |k: &str| {
         pipeline
             .iter()
