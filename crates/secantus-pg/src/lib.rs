@@ -48738,7 +48738,12 @@ impl PgHandler {
                 // An ORDER BY a merge join that is the join's cheapest path
                 // already yields is no Sort at all (RP-1131): the Sort is
                 // lifted off as for RP-1119, and not put back.
+                // An ORDER BY whose one column a WHERE constant fixes is
+                // no Sort either (RP-1172): its pathkey is redundant, so the
+                // Sort is lifted off and the join priced as it is without
+                // one, the column a resjunk entry of its target list.
                 let mut merge_ordered: Option<&str> = None;
+                let mut order_redundant = false;
                 let joined_sort = match stmt {
                     Statement::Select(sel)
                         if sel.limit.is_none()
@@ -48747,11 +48752,15 @@ impl PgHandler {
                             && tree.name == "Sort"
                             && tree.children.len() == 1 =>
                     {
-                        self.joined_sort_select(sel).or_else(|| {
-                            let (s, suffix) = self.joined_merge_order_select(sel)?;
-                            merge_ordered = Some(suffix);
-                            Some(s)
-                        })
+                        let redundant = self.joined_redundant_order_select(sel);
+                        order_redundant = redundant.is_some();
+                        redundant
+                            .or_else(|| self.joined_sort_select(sel))
+                            .or_else(|| {
+                                let (s, suffix) = self.joined_merge_order_select(sel)?;
+                                merge_ordered = Some(suffix);
+                                Some(s)
+                            })
                     }
                     _ => None,
                 };
@@ -48766,6 +48775,7 @@ impl PgHandler {
                             && tree.name == "Sort"
                             && tree.children.len() == 1 =>
                     {
+                        order_redundant |= self.narrow_order_redundant(sel);
                         let mut shell = std::mem::replace(&mut tree, explain::PlanNode::new(""));
                         tree = shell.children.pop().expect("one child");
                         Some(shell)
@@ -49111,7 +49121,8 @@ impl PgHandler {
                     // Each input sorted in the ORDER BY's direction.
                     explain::merge_sorts_direction(&mut tree, merge_ordered.unwrap_or(""));
                 }
-                if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order) {
+                if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order && !order_redundant)
+                {
                     if let Some(join) = tree.estimate.filter(|_| merge_ordered.is_none()) {
                         let (startup, total) =
                             secantus_pgplan::joincost::cost_sort(join.1, join.2, join.3, None);
@@ -50388,7 +50399,15 @@ impl PgHandler {
                         join.actual_rows = Some(rows);
                         self.analyze_join_children(join, joined_sort.as_ref().unwrap_or(sel), rows);
                     } else {
-                        self.analyze_join_children(&mut tree, sel, rows);
+                        // An ORDER BY a WHERE constant fixes printed no
+                        // Sort (RP-1172): the join counted as the select
+                        // without it.
+                        let redundant = self.joined_redundant_order_select(sel);
+                        self.analyze_join_children(
+                            &mut tree,
+                            redundant.as_ref().unwrap_or(sel),
+                            rows,
+                        );
                     }
                 }
                 // An UPDATE ... FROM / DELETE ... USING explained as its

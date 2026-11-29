@@ -2569,23 +2569,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key over a join prices its sort]
       Backlog-ID: RP-1119
 
-- [ ] **EXPLAIN prints a Sort for an ORDER BY whose column a WHERE
-      constant fixes.** `explain select e.b, k.b from e join k on e.a =
-      k.a where e.b = 'v1' order by e.b` (`e`, `k` analysed, 1000 rows,
-      `k.a` the primary key) prints an unpriced `Sort` (`Sort Key: e.b`)
-      over the Hash Join; PostgreSQL 15.20 prints the Hash Join alone
-      (cost=18.75..38.50 rows=100 width=6): the constant is in the
-      column's equivalence class, so the pathkey is redundant
-      (`pathkey_is_redundant`) and nothing is sorted. The same over an
-      alias (`order by x` for `e.b as x`), and with a join key the WHERE
-      fixes (`where k.a = 5 order by k.a`, PostgreSQL's Nested Loop into
-      `k_pkey`, width 10 with `k.a` resjunk). The rows come back in the
-      same order. `narrow_sort_column`, `joined_sort_select` and
-      `join_select_implied_estimate` decline such a column, so it is
-      unpriced rather than wrongly priced. Found while working RP-1119.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a column a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[an order by an alias a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key a where fixes sorts nothing]
-      Backlog-ID: RP-1172
-
 - [ ] **EXPLAIN ANALYZE of a join planned as joined rows prints its
       Hash's memory a kB short.** `explain (analyze, timing off, summary
       off, costs off) select e.b, k.b from e, k where e.a = k.a` (`e`,
@@ -2596,6 +2579,49 @@ a regression test.
       for `e.b as x`). Found while working RP-1119.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a comma join counts its hash table's memory]
       Backlog-ID: RP-1173
+
+- [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a
+      WHERE constant fixes over one table or beside another key.**
+      `explain select e.b from e where e.b = 'v1' order by e.b` (`e`, `k`
+      analysed, 1000 rows, `k.a` the primary key) prints a priced `Sort`
+      (`Sort Key: b`, cost=20.82..21.07) over the Seq Scan; PostgreSQL
+      15.20 prints the Seq Scan alone (cost=0.00..17.50 rows=100 width=3):
+      the constant is in the column's equivalence class, so the pathkey is
+      redundant (`pathkey_is_redundant`). `select * from k where a = 5
+      order by a` is an unpriced Sort over the Index Scan (PostgreSQL's
+      Index Scan alone, cost=0.28..8.29). A redundant key beside another
+      is printed too: `... e join k on e.a = k.a where e.b = 'v1' order by
+      e.b, k.b` is an unpriced `Sort Key: e.b, k.b` where PostgreSQL sorts
+      by `k.b` alone over the Hash Join (cost=41.82..42.07 rows=100
+      width=6), and `select a from e where b = 'v1' and a > 5 order by b,
+      a` prints `Sort Key: b, a` for PostgreSQL's `Sort Key: a` (the costs
+      already match). Since RP-1172 a two-table join whose ONE ORDER BY
+      column is fixed prints no Sort (`narrow_order_redundant`,
+      `joined_redundant_order_select`); one table's Sort is drawn by
+      `explain::plan_tree` from every `sel.order` key, and the scan's
+      width must keep the ORDER BY column as its resjunk entry when the
+      Sort goes (`select a from e where b = 'v1' order by b` is width 7).
+      The type check is `constant_in_class` (scan_estimate.rs): a cast
+      column (`a = 5.0` over an integer) keeps its Sort. Found while
+      working RP-1172.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a single table's order by a column a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[an index scan's order by the key a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[a join's sort keys only the order by columns no where fixes], tests/backlog/test_rp_explain_costs.py::test_plan[a single table's sort keys only the order by columns no where fixes]
+      Backlog-ID: RP-1348
+
+- [ ] **EXPLAIN ANALYZE of a two-table join whose WHERE filters one side
+      counts no rows below the join.** `explain (analyze, timing off,
+      summary off, costs off) select e.b, k.b from e join k on e.a = k.a
+      where k.b = 'v1'` (`e`, `k` analysed, 1000 rows) prints `Hash Join
+      (actual rows=100 loops=1)` over bare scans and a bare Hash;
+      PostgreSQL 15.20 prints each scan's `(actual rows=1000 loops=1)` /
+      `(actual rows=100 loops=1)`, the Hash's `Buckets: 1024  Batches: 1
+      Memory Usage: 12kB` and `Rows Removed by Filter: 900`. The same join
+      with no WHERE is counted. On the narrow path the filtered scan is
+      never matched: `join_leaf_scan_filter` (scan_estimate.rs) returns
+      `None` for any select with `sel.join`, so `scan_rows` gives up on a
+      scan with a Filter; the same over joined rows (`e.b as x ... where
+      e.b = 'v1'`) is not counted either. Found while working RP-1172.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join whose where filters one side counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join over an alias whose where filters one side counts its scans]
+      Backlog-ID: RP-1349
 
 - [ ] **An ORDER BY under a LIMIT over a two-table join of analysed
       tables is an unpriced Sort over the join method it would use
@@ -2630,8 +2656,16 @@ a regression test.
       declines a Memoize, a bitmap heap scan, a FULL join, an Incremental
       Sort, NULLS against the direction's default, a WHERE, and VERBOSE
       or ANALYZE (whose target lists and counts over the searched plan
-      are not modelled: those print the plan without the search). Found
-      while working RP-966.
+      are not modelled: those print the plan without the search). A
+      WHERE constant fixing the ORDER BY column leaves no pathkey at all
+      (RP-1172): `... e join k on e.a = k.a where e.b = 'v1' order by e.b
+      limit 5` is 15.20's `Limit` (cost=0.28..4.60 rows=5) over a Nested
+      Loop into `k_pkey` (`Index Cond: (a = e.a)`), the fractional
+      cheapest path, with no Sort; here `Limit` over an unpriced Sort
+      over a Hash Join. The same for a join key the class fixes: `...
+      where k.a = 5 order by k.a limit 3` (or `order by e.a`) is 15.20's
+      `Limit` (cost=0.28..25.80 rows=1) over the Nested Loop of RP-363.
+      Found while working RP-966.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over a join is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over an inequality join reads the index]
       Backlog-ID: RP-1099
 
