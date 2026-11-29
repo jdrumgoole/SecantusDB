@@ -1074,20 +1074,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       vendoring decision for Joe. Found 2026-11-13 working RM-325.
       Verify: tests/backlog/test_rm_found_2026_11_13_rm325.py::test_a_window_spill_the_engine_writes_out_is_mongods_size
       Backlog-ID: RM-611
-- [ ] **An upsert's field order sometimes repeats for all twelve
-      upserts.** `tests/backlog/test_rm_057_084.py::test_upsert_field_order_from_several_equalities`
-      (RM-059's regression test) failed in one RM-625 gate run on
-      2026-11-18 and once in about 60 reruns: this server gave
-      `('d', 'c', 'a', 'b', 'x')` for all twelve upserts of
-      `{d: 1, c: 2, b: 3, a: 4}`, where the test expects both orders of an
-      absl pair. The order comes from `secantus_core::absl_hash`'s
-      per-thread `NextSeed` (start at a thread-local's address, step
-      0xad53), so a run of identical orders depends on where a thread's seed
-      starts. Not yet known: whether mongod's own `NextSeed` can give a
-      twelve-long run too (then the test asks more than mongod guarantees)
-      or the model differs from absl (then the server is wrong). Found
-      2026-11-18 (RM-625).
-      Verify: none -- intermittent, about 1 run in 30; no deterministic gap test until the cause is known
+- [ ] **Decision needed: an upsert's field order alternates strictly on
+      this server, where mongod's repeats in runs.** RM-059's regression
+      test (`tests/backlog/test_rm_057_084.py::test_upsert_field_order_from_several_equalities`)
+      failed about 1 run in 30 at 12 samples (2026-11-18); it now samples 40
+      (fc107cda5) and passed 15 of 15 reruns on 2026-11-29. Measured
+      2026-11-29, 600 upserts of `{a: 1, b: 2, c: 3, d: 4}` on one
+      connection: mongod 8.2.11 (macOS arm64) gave both orders in 125 runs,
+      the longest 42, ten of them 12 or longer -- so mongod's own `NextSeed`
+      gives twelve-long (and forty-long) runs, and the test's
+      `len(seen) == 2` over 40 samples can fail against mongod itself. This
+      server gave 599 runs of 600, every one length 1 or 2 (twice): each
+      upsert draws exactly one per-table seed on its thread, so the seed's
+      low bit flips every time, while mongod's thread allocates a varying
+      number of other absl tables per operation between draws. Closing it
+      faithfully means drawing the seeds mongod's other per-operation absl
+      tables draw on that thread (not modelled anywhere); the test should
+      also stop asking for both orders from a sample mongod can fail. Both
+      are Joe's call. Found 2026-11-18 (RM-625).
+      Verify: none -- statistical: compare run-length distributions of the two servers over hundreds of upserts (probe in this item's text)
       Backlog-ID: RM-721
 - [ ] **Some explain tests still compare yield counters with a mongod that
       yields on time.** mongod yields once its executor has run
