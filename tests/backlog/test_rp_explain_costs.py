@@ -4174,9 +4174,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster: the same Nested Loop
     # Left Join where the inner side is not unique, the select list is `*`,
     # the WHERE also tests the nullable side, or the inner side has no
-    # index on its key.
+    # index on its key (the non-unique and the unindexed inner fixed,
+    # RP-1149).
     "a left join's fixed outer key over a non-unique inner index": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED
         + [
             "create table n (a int, b text)",
@@ -4237,7 +4238,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's fixed outer key into an unindexed inner": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED,
         "explain select e.b, k.b from k left join e on e.a = k.a where k.a = 3",
         [
@@ -4247,6 +4248,96 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 3)",
             "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
             "        Filter: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1149): the fixed
+    # outer key's Nested Loop Left Join over a nullable side the constant
+    # leaves many rows of, sequentially scanned, and over many outer rows a
+    # Materialize of a non-unique or unindexed inner.
+    "a left join's fixed outer key over many inner rows": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select e.b, m.b from e left join m on e.a = m.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..37.25 rows=100 width=7)",
+            "  Join Filter: (e.a = m.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key over many outer rows materializes a non-unique inner": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+            "create table n (a int, b text)",
+            "create index n_a on n (a)",
+            "insert into n select g, 'v' || g from generate_series(1, 1000) g",
+            "analyze n",
+        ],
+        "explain select m.b, n.b from m left join n on m.a = n.a where m.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..28.29 rows=100 width=8)",
+            "  Join Filter: (m.a = n.a)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Materialize  (cost=0.28..8.30 rows=1 width=8)",
+            "        ->  Index Scan using n_a on n  (cost=0.28..8.29 rows=1 width=8)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key over many outer rows materializes an unindexed inner": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+            "create table u (a int, b text)",
+            "insert into u select g, 'v' || g from generate_series(1, 1000) g",
+            "analyze u",
+        ],
+        "explain select m.b, u.b from m left join u on m.a = u.a where m.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..38.50 rows=100 width=8)",
+            "  Join Filter: (m.a = u.a)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Materialize  (cost=0.00..18.50 rows=1 width=8)",
+            "        ->  Seq Scan on u  (cost=0.00..18.50 rows=1 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    # Measured likewise: a nullable side the constant leaves ten rows of is
+    # read by a Bitmap Heap Scan under the loop.
+    "a left join's fixed outer key into a bitmap heap scan": (
+        "RP-1149",
+        _ANALYSED
+        + [
+            "create table t (a int, b text)",
+            "insert into t select g % 1000, 'v' || g from generate_series(1, 10000) g",
+            "create index t_a on t (a)",
+            "analyze t",
+        ],
+        "explain select e.b, t.b from e left join t on e.a = t.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=4.36..49.20 rows=10 width=8)",
+            "  Join Filter: (e.a = t.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on t  (cost=4.36..31.58 rows=10 width=9)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
+            "              Index Cond: (a = 3)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster: a WHERE equality

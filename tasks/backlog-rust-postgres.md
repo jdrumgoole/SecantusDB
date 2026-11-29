@@ -2185,26 +2185,42 @@ a regression test.
 
 
 - [ ] **A LEFT JOIN whose WHERE fixes the outer key is still an unpriced
-      Hash Left Join where the inner side is not unique, the select list
-      is `*`, the WHERE also tests the nullable side, or the inner side
-      has no index on its key.** Each of `explain select e.b, n.b from e
-      left join n on e.a = n.a where e.a = 3` (`n_a` a plain index), `...
-      select * from e left join k ...`, `... where e.a = 3 and k.b is
-      null` and `select e.b, k.b from k left join e on e.a = k.a where k.a
-      = 3` prints a `Hash Left Join` with every cost zero here; a private
-      PostgreSQL 15.20 cluster prints the `Nested Loop Left Join
-      (cost=0.28..25.80 rows=1 ...)` with the ON its `Join Filter` that
-      RP-1103 draws for a unique inner. That path (`hash_join_of`,
-      `left_one_row`) is taken only where the nullable side's own WHERE
-      fixes a unique key, because the merge paths over a redundant clause
-      are not weighed (`merges` is `None` there); the narrow path's
-      estimate refuses `*` and a WHERE on the nullable side; and over the
-      unindexed inner `hash_join_of`'s nested-loop check leaves the plan
-      unpriced. Found while working RP-1103. So does an expression
-      comparison on the preserved side (`... where e.a = 3 and
-      length(e.b) > 1`, PostgreSQL's loop `cost=0.28..30.80` over `Seq
-      Scan on e (cost=0.00..22.50 ...)`), found while working RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key over a non-unique inner index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into an unindexed inner], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual]
+      Hash Left Join where the select list is `*`, the WHERE also tests
+      the nullable side or runs an expression comparison on the preserved
+      side, or the nullable side is a Bitmap Heap Scan.** Each of
+      `explain select * from e left join k on e.a = k.a where e.a = 3`,
+      `... select e.b, k.b ... where e.a = 3 and k.b is null` and `...
+      where e.a = 3 and length(e.b) > 1` prints a `Hash Left Join` with
+      every cost zero here; a private PostgreSQL 15.20 cluster prints the
+      `Nested Loop Left Join (cost=0.28..25.80 rows=1 ...)` (`30.80` over
+      `Seq Scan on e (cost=0.00..22.50 ...)` for the expression) with the
+      ON its `Join Filter` and `Index Cond: (a = 3)` on `k`, that RP-1103
+      and RP-1149 draw on the narrow path. Those three are planned as
+      joined rows (`sel.sub`, a `JoinRows`), not on the narrow
+      `Select::join` path `join_select_hash_estimate` prices, and the
+      joined-rows path models no `reconsider_outer_join_clauses` at all:
+      `joined_sides` refuses a LEFT join's WHERE unless it is an anti
+      join's, a nullable side's `IS NULL` tests (RP-1130) or only
+      expression comparisons over the preserved side (RP-423), so the
+      first and third stop there; the second passes it but
+      `hash_join_estimate_over`'s `priced` refuses a side filter naming
+      the key, and calls `hash_join_of` with `redundant` false;
+      `joined_implied_estimate` refuses every LEFT join; and the plan
+      drawn never gives the nullable side the implied `Filter: (a = 3)`
+      (`mark_implied_filters` is reached only through
+      `join_select_left_implied`, which reads `sel.join`). The fix is that
+      path: the outer key's constant carried to the nullable side's scan,
+      the ON kept as a redundant join clause, and the loop drawn with the
+      WHERE's other conjuncts where PostgreSQL puts them. On the narrow
+      path, `explain select e.b, t.b from e left join t on e.a = t.a where
+      e.a = 3` (`t` 10000 rows, ten per key, `t_a` a plain index) is
+      15.20's loop `cost=4.36..49.20 rows=10` over a `Bitmap Heap Scan on
+      t (cost=4.36..31.58 ...)` and its `Bitmap Index Scan on t_a`; here
+      the unpriced Hash Left Join, its inner a bare `Seq Scan on t` with
+      no `Filter: (a = 3)`, as a bitmap path is not a join side
+      `hash_side` prices. Found while working RP-1103, RP-1147 and
+      RP-1149.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into a bitmap heap scan]
       Backlog-ID: RP-1149
 
 - [ ] **A WHERE equality written twice on a join's class key is costed

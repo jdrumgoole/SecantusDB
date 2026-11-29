@@ -10026,11 +10026,12 @@ fn hash_join_of(
     let unique_key = !multi && (a.unique || b.unique);
     // Over an expression key they are weighed too (RP-1032), the
     // column side's index probed by the expression.
-    // A LEFT join whose nullable side its own WHERE (the constant the
-    // outer key's class gave it) cuts to one row is weighed below
-    // (RP-1103); any other redundant clause over a unique key is not.
-    let left_one_row = left_join && redundant && b.one_row;
-    if unique_key && redundant && !left_one_row {
+    // A LEFT join whose nullable side is filtered by the constant the
+    // outer key's class gave it is weighed below (RP-1103), whether that
+    // constant fixes a unique key or not and whatever index the side has
+    // (RP-1149); any other redundant clause over a unique key is not.
+    let left_fixed = left_join && redundant;
+    if unique_key && redundant && !left_fixed {
         return None;
     }
     // A side its own WHERE cuts to one row is `inner_unique` as the inner
@@ -10215,19 +10216,21 @@ fn hash_join_of(
         (s.one_row || unique).then(|| (selectivity, s.scan.2.max(1.0)))
     };
     // A LEFT join whose outer key a WHERE constant fixes, its nullable
-    // side cut to one row by the constant that class gives it (RP-1103):
-    // `match_unsorted_outer` builds its nested loops -- the preserved side
-    // outer, the inner its cheapest path and then a Material of it, the
-    // redundant ON each pair's join filter -- before `hash_inner_and_outer`
-    // adds the hash paths, and `add_path` lets a hash path replace it only
-    // where that is better (`compare_path_costs_fuzzily`, then the
-    // 1.0000000001 fuzz). The merge over the inner's presorted index and
-    // the nested loop into its index parameterized by the outer key are
-    // not weighed: each reads the same one inner row, the merge after
-    // sorting the outer and the parameterized scan checking the ON as a
-    // second index qual where this one checks it as the join filter, so
-    // neither comes in under the plain nested loop.
-    if left_one_row {
+    // side filtered by the constant that class gives it (RP-1103; over a
+    // non-unique or unindexed key, RP-1149): `match_unsorted_outer` builds
+    // its nested loops -- the preserved side outer, the inner its cheapest
+    // path and then a Material of it, the redundant ON each pair's join
+    // filter -- before `hash_inner_and_outer` adds the hash paths, and
+    // `add_path` lets a hash path replace it only where that is better
+    // (`compare_path_costs_fuzzily`, then the 1.0000000001 fuzz). The
+    // merge over the inner's presorted index and the nested loop into its
+    // index parameterized by the outer key are not weighed: the thrown-back
+    // ON has no selectivity (`norm_selec` 2.0 in
+    // `reconsider_outer_join_clauses`), so each reads the same inner rows,
+    // the merge after sorting the outer and the parameterized scan checking
+    // the ON as a second index qual where this one checks it as the join
+    // filter, and neither comes in under the plain nested loop.
+    if left_fixed {
         let plan = joincost::cheapest_nest_loop_left_semi(
             a.scan,
             b.scan,
