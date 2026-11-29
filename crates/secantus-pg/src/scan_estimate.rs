@@ -509,6 +509,15 @@ impl PgHandler {
     /// and the `IS NULL` is no longer checked above it (RP-908). Beside it
     /// the WHERE may restrict the preserved side (RP-1027).
     pub(crate) fn left_anti_key(sel: &secantus_pgplan::Select) -> Option<String> {
+        Self::left_anti_tests(sel).map(|(k, _)| k)
+    }
+
+    /// [`Self::left_anti_key`], and every nullable-side key the WHERE
+    /// tests `IS NULL`: where the ON is strict in any one of them, the
+    /// join is the anti join and each test is gone with it, estimating
+    /// nothing (RP-1237: `where e2.a is null and e2.b is null` over `on
+    /// e.a = e2.a` prints the single test's plan).
+    pub(crate) fn left_anti_tests(sel: &secantus_pgplan::Select) -> Option<(String, Vec<String>)> {
         use secantus_pgplan::joins::{FilterKind, JoinKind, JoinNode};
         use secantus_pgplan::Statement;
         let Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
@@ -550,29 +559,41 @@ impl PgHandler {
         // into the left leaf's filter, which prices it there (RP-1027).
         let held_by_left = |c: &Document| held_by_leaf(left, c);
         let prefix = format!("{}{}", def.name, secantus_pgplan::joins::SEP);
-        let mut key = None;
+        let mut tested: Vec<String> = Vec::new();
         for c in top_conjuncts(&sel.filter)? {
             match c.iter().collect::<Vec<_>>().as_slice() {
-                [(k, bson::Bson::Null)] if k.starts_with(&prefix) && key.is_none() => {
-                    key = Some((*k).clone());
+                [(k, bson::Bson::Null)] if k.starts_with(&prefix) => {
+                    if !tested.contains(k) {
+                        tested.push((*k).clone());
+                    }
                 }
                 _ if held_by_left(&c) => {}
                 _ => return None,
             }
         }
-        let k = &key?;
         // An expression key is built of operators and casts over the one
         // column (`expr_equalities`), each strict: the ON is strict in
         // that column too (RP-981).
-        let strict = equi.iter().any(|(l, r)| l == k || r == k)
-            || (equi.is_empty()
-                && matches!(expr_keys.as_slice(), [e]
-                    if expr_key_pair(e).is_some_and(|(l, r, _)| r == *k && l != *k)))
-            || (on.is_some()
-                && on_filters
-                    .iter()
-                    .any(|f| matches!(&f.kind, FilterKind::NotEqual(l, r) if l == k || r == k)));
-        strict.then(|| k.clone())
+        // A column other than the key: the ON is strict in it where a
+        // conjunct over the nullable side alone, run in its scan, compares
+        // it (`e2.b = 'v1'`), or a join filter does -- a `<`, `<=`, `>` or
+        // `>=` with it, bare or cast, as an operand, or a `<>` between it
+        // and the other side (RP-1237).
+        let strict = |k: &String| {
+            equi.iter().any(|(l, r)| l == k || r == k)
+                || (equi.is_empty()
+                    && matches!(expr_keys.as_slice(), [e]
+                        if expr_key_pair(e).is_some_and(|(l, r, _)| r == *k && l != *k)))
+                || (on.is_some()
+                    && on_filters.iter().any(|f| match &f.kind {
+                        FilterKind::NotEqual(l, r) => l == k || r == k,
+                        FilterKind::Inequality => f.inequality_keys.contains(k),
+                        _ => false,
+                    }))
+                || j.nullable_strict.contains(k)
+        };
+        let key = tested.iter().find(|k| strict(k))?.clone();
+        Some((key, tested))
     }
 
     /// The nullable side's columns a LEFT join's WHERE tests `IS NULL`
@@ -1067,13 +1088,18 @@ impl PgHandler {
             if param.iter().any(Option::is_some) || qual_startup != 0.0 {
                 return None;
             }
+            // A `<`, `<=`, `>` or `>=` is `DEFAULT_INEQ_SEL` at JOIN_ANTI
+            // as at JOIN_INNER (`scalarltjoinsel`, RP-1237).
             let mut jselec = 1.0_f64;
             for f in &filters {
-                let FilterKind::NotEqual(l, _) = &f.kind else {
-                    return None;
+                jselec *= match &f.kind {
+                    FilterKind::NotEqual(l, _) => {
+                        let (_, table, field) = key_columns.iter().find(|(c, _, _)| c == l)?;
+                        1.0 - self.analysed_key(table, field)?.null_frac
+                    }
+                    FilterKind::Inequality => secantus_pgplan::colstats::DEFAULT_INEQ_SEL,
+                    _ => return None,
                 };
-                let (_, table, field) = key_columns.iter().find(|(c, _, _)| c == l)?;
-                jselec *= 1.0 - self.analysed_key(table, field)?.null_frac;
             }
             let match_count = if jselec > 0.0 {
                 (sel_factor * b.2 / jselec).max(1.0)
@@ -2562,10 +2588,13 @@ impl PgHandler {
             return Some(est);
         }
         if left_join && Self::left_anti_key(sel).is_some() {
-            if !more.is_empty() || filter.count != 0 {
+            // A join filter beside the hash clause is one more of the
+            // anti join's quals (RP-1237), priced where its JOIN_ANTI
+            // selectivity is.
+            if !more.is_empty() || filter.anti_selectivity.is_none() {
                 return None;
             }
-            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?)?;
+            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, filter)?;
             est.2 .3 += target_width;
             return Some(est);
         }
@@ -2687,7 +2716,12 @@ impl PgHandler {
         // One whose WHERE keeps only its NULL-extended rows is an anti
         // join, priced by the caller (RP-908); that WHERE is not pushed to
         // a scan.
-        let anti = left_join && Self::left_anti_key(sel).is_some();
+        let anti_tests = if left_join {
+            Self::left_anti_tests(sel)
+        } else {
+            None
+        };
+        let anti = anti_tests.is_some();
         // One whose WHERE only tests its nullable side's other columns
         // `IS NULL` stays a LEFT join, that WHERE its Filter (RP-1130).
         let null_filter = if left_join {
@@ -3131,11 +3165,29 @@ impl PgHandler {
             };
             let mut ordered: Vec<&(String, String)> = columns.iter().collect();
             ordered.sort_by_key(|(key, _)| rank(key));
+            // The columns of this side the join filter reads, which its
+            // scan carries to the join beside a WHERE too (RP-1171).
+            let mut filter_keys = std::collections::HashSet::new();
+            for f in &filters {
+                if !secantus_pgplan::joins::expr_reads(&f.expr, &mut filter_keys) {
+                    return None;
+                }
+            }
+            // An anti join's `IS NULL` tests are gone (`reduce_outer_joins`),
+            // so a column only they read is in no target list (RP-1237).
+            let absorbed = |key: &str| {
+                anti_tests
+                    .as_ref()
+                    .is_some_and(|(_, tested)| tested.iter().any(|t| t == key))
+                    && !j.needed.iter().any(|n| n == key)
+                    && !equi.iter().any(|(l, r)| l == key || r == key)
+                    && !filter_keys.contains(key)
+            };
             let carried = if above_filter.is_empty() {
                 Some(
                     ordered
                         .into_iter()
-                        .filter(|(key, _)| JoinRows::carries(project, key))
+                        .filter(|(key, _)| JoinRows::carries(project, key) && !absorbed(key))
                         .map(|(key, f)| Some((key, stored(leaf, f)?)))
                         .collect::<Option<Vec<_>>>()?
                         .into_iter()
@@ -3146,14 +3198,6 @@ impl PgHandler {
             } else {
                 None
             };
-            // The columns of this side the join filter reads, which its
-            // scan carries to the join beside a WHERE too (RP-1171).
-            let mut filter_keys = std::collections::HashSet::new();
-            for f in &filters {
-                if !secantus_pgplan::joins::expr_reads(&f.expr, &mut filter_keys) {
-                    return None;
-                }
-            }
             let for_filter: Vec<String> = columns
                 .iter()
                 .filter(|(key, _)| filter_keys.contains(key))
@@ -3222,7 +3266,18 @@ impl PgHandler {
         // statistics (`eqjoinsel_inner` for an inner or a LEFT join), and
         // stays unpriced where either column was never analysed.
         let mut selectivity = 1.0_f64;
+        // The same filters at JOIN_ANTI (RP-1237): `neqjoinsel` is then
+        // the share of its left operand not NULL; a cast `<>` is not
+        // modelled there.
+        let mut anti_selectivity = Some(1.0_f64);
         for f in &filters {
+            if !matches!(
+                f.kind,
+                secantus_pgplan::joins::FilterKind::NotEqual(..)
+                    | secantus_pgplan::joins::FilterKind::Inequality
+            ) {
+                anti_selectivity = None;
+            }
             selectivity *= match &f.kind {
                 secantus_pgplan::joins::FilterKind::NotEqual(l, r) => {
                     let stats = |k: &str| {
@@ -3239,6 +3294,7 @@ impl PgHandler {
                     if x.pg_type != y.pg_type {
                         return None;
                     }
+                    anti_selectivity = anti_selectivity.map(|s| s * (1.0 - x.stats.1));
                     fn key(s: &HashSide) -> secantus_pgplan::joincost::KeyStats<'_> {
                         secantus_pgplan::joincost::KeyStats {
                             ndistinct: s.stats.0,
@@ -3258,7 +3314,11 @@ impl PgHandler {
                     let key_columns = [column(&l.key)?, column(&r.key)?];
                     neqjoinsel_cast(self, &key_columns, l, r)?
                 }
-                _ => 1.0 / 3.0,
+                _ => {
+                    anti_selectivity =
+                        anti_selectivity.map(|s| s * secantus_pgplan::colstats::DEFAULT_INEQ_SEL);
+                    1.0 / 3.0
+                }
             };
         }
         // A LEFT join's `IS NULL` tests of its nullable side are quals
@@ -3276,6 +3336,7 @@ impl PgHandler {
             ops: filters.iter().map(|f| f.ops).sum(),
             selectivity,
             pushed_selectivity,
+            anti_selectivity,
         };
         Some((a, b, more, filter, left_join, target_width, full_join))
     }
@@ -10511,7 +10572,14 @@ fn hash_full_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     })
 }
 
-fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
+/// The anti join of `a`, the preserved side, to `b` hashed, its join
+/// filters `filter` (RP-1237): one more of its quals each, so
+/// `compute_semi_anti_join_factors` multiplies their JOIN_ANTI
+/// selectivity into the clause's, and their inner one into its inner
+/// selectivity (`clauselist_selectivity` over every joinqual), and
+/// `final_cost_hashjoin` charges their operators on each outer row that
+/// finds no match.
+fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
         return None;
@@ -10551,25 +10619,28 @@ fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
         mcv_freq: 0.0,
     };
     let (outer, inner) = (side(&a), side(&b));
-    let nselec = joincost::eqjoinsel_inner(&ka, &kb);
+    let clause_nselec = joincost::eqjoinsel_inner(&ka, &kb);
     // An expression key has no MCV list, so `eqjoinsel_semi` takes its
     // formula without lists whatever the other side has (RP-981).
-    let jselec = joincost::clamp_semi_selec(
+    let clause_jselec = joincost::clamp_semi_selec(
         if a.key_ops > 0.0 || b.key_ops > 0.0 {
             joincost::eqjoinsel_semi(&ka, &kb, inner.rows)
         } else {
             joincost::eqjoinsel_semi_no_mcv(&ka, &kb, inner.rows)?
         },
-        nselec,
+        clause_nselec,
         inner.rows,
     );
+    let nselec = clause_nselec * filter.selectivity;
+    let jselec = clause_jselec * filter.anti_selectivity?;
     let match_count = if jselec > 0.0 {
         (nselec * inner.rows / jselec).max(1.0)
     } else {
         1.0
     };
+    let qp = filter.ops * costsize::CPU_OPERATOR_COST;
     let (startup, total) =
-        joincost::hash_anti_join(&outer, &inner, nselec, (jselec, match_count), &[kb]);
+        joincost::hash_anti_join(&outer, &inner, nselec, (jselec, match_count), qp, &[kb]);
     // Over an expression key `mergejoinscansel` keeps its defaults, so a
     // merge reads both sorted inputs whole: their totals bound it (RP-981).
     let sort = |s: &HashSide| {
@@ -10611,10 +10682,15 @@ fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     }
     // The nested loops (`match_unsorted_outer`, the preserved side outer):
     // each pair pays the join clause, its `=` and each side's operators.
-    let qual = costsize::CPU_OPERATOR_COST * (1.0 + a.key_ops + b.key_ops);
+    let qual = costsize::CPU_OPERATOR_COST * (1.0 + a.key_ops + b.key_ops) + qp;
     let total_hash = total;
     let plain = joincost::cheapest_nest_loop_anti(a.scan, b.scan, qual, (jselec, match_count));
     if plain.total <= total_hash * 1.01 {
+        return None;
+    }
+    // A parameterized probe keeps the join filter as the loop's qual,
+    // which the probe's pricing does not charge.
+    if b.key_indexed && filter.count != 0 {
         return None;
     }
     if b.key_indexed {
@@ -11404,6 +11480,9 @@ pub(crate) struct JoinFilterCost {
     pub(crate) ops: f64,
     pub(crate) selectivity: f64,
     pub(crate) pushed_selectivity: f64,
+    /// Their selectivity at JOIN_ANTI, as `compute_semi_anti_join_factors`
+    /// takes it (RP-1237); `None` where one is not modelled there.
+    pub(crate) anti_selectivity: Option<f64>,
 }
 
 impl Default for JoinFilterCost {
@@ -11413,6 +11492,7 @@ impl Default for JoinFilterCost {
             ops: 0.0,
             selectivity: 1.0,
             pushed_selectivity: 1.0,
+            anti_selectivity: Some(1.0),
         }
     }
 }

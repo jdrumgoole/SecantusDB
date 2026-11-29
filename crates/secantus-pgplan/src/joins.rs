@@ -229,6 +229,13 @@ pub struct JoinRows {
     /// what is needed (`build_joinrel_tlist`, `attr_needed`). `None` when
     /// that cannot be told (a `*`, a whole-row reference): every key.
     pub project: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// The joined-row keys of an outer join's nullable side that an ON
+    /// conjunct run in that side's scan (RP-395) is strict in
+    /// (`find_nonnullable_vars` over the join's quals, which
+    /// `reduce_outer_joins` reads; RP-1237): a WHERE testing one `IS
+    /// NULL` keeps only the NULL-extended rows, an anti join. A view's or
+    /// a subquery's own WHERE is no ON conjunct, so is never here.
+    pub nullable_strict: Vec<String>,
 }
 
 impl JoinRows {
@@ -664,7 +671,14 @@ pub(crate) fn plan_join_source(
     };
     // A nested join (one inside a FROM subquery) plans with its own.
     let (mut pushdown, mut nonnullable, mut ec, placed, moved) = pushdown_filters(s, lookup);
+    let mut nullable_strict: Vec<String> = Vec::new();
     for (alias, _, c) in nullable_pushed {
+        for col in on_strict_columns(c, alias) {
+            let key = format!("{alias}{SEP}{col}");
+            if !nullable_strict.contains(&key) {
+                nullable_strict.push(key);
+            }
+        }
         let mut c = c.clone();
         strip_qualifier(&mut c);
         pushdown.push((alias.clone(), c));
@@ -679,6 +693,7 @@ pub(crate) fn plan_join_source(
     } else {
         nonnullable.clear();
         ec = None;
+        nullable_strict.clear();
         (Vec::new(), Vec::new(), vec![false; placed.len()])
     };
     let outer_shared = SHARED_NAMES.with(|p| p.replace(shared));
@@ -696,7 +711,7 @@ pub(crate) fn plan_join_source(
     WHOLE_ROW_REFS.with(|p| *p.borrow_mut() = outer_whole);
     let (tree, scope) = built?;
     if moved.is_empty() {
-        return finish_join_source(s, tree, scope, params, &placed);
+        return finish_join_source(s, tree, scope, params, &placed, nullable_strict);
     }
     // The moved conjuncts ran in their leaves; the WHERE keeps the rest,
     // and `placed` the rest's marks, in the same order. `moved` is in WHERE
@@ -730,7 +745,7 @@ pub(crate) fn plan_join_source(
         .filter(|(i, _)| moved.binary_search(i).is_err())
         .map(|(_, p)| *p)
         .collect();
-    finish_join_source(&rest, tree, scope, params, &placed)
+    finish_join_source(&rest, tree, scope, params, &placed, nullable_strict)
 }
 
 /// The names of `s`'s FROM that `checkNameSpaceConflicts` lets two items
@@ -1181,6 +1196,7 @@ fn finish_join_source(
     scope: Scope,
     params: &[Bson],
     placed: &[bool],
+    nullable_strict: Vec<String>,
 ) -> Result<pg_query::protobuf::SelectStmt> {
     let spanning: Vec<&pg_query::protobuf::Node> = match s.where_clause.as_deref() {
         Some(w) => {
@@ -1358,6 +1374,10 @@ fn finish_join_source(
                     where_modelled,
                     needed,
                     project,
+                    nullable_strict: nullable_strict
+                        .into_iter()
+                        .filter(|k| scope.cols.iter().any(|c| c.key == *k))
+                        .collect(),
                 }))),
                 def,
                 unread: Vec::new(),
@@ -5301,6 +5321,64 @@ pub(crate) fn hoist_inner_on_conjuncts(
     Some(out)
 }
 
+/// The columns, by name, of `alias` that the ON conjunct `c` is strict in
+/// as `find_nonnullable_vars` finds them (RP-1237): an operand, bare or
+/// cast, of a built-in comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`) or of
+/// an `IN` list -- each strict, so a NULL there makes the conjunct NULL
+/// and the row fails the ON -- or the column an `IS NOT NULL` tests. Any
+/// other conjunct proves nothing here.
+fn on_strict_columns(c: &pg_query::protobuf::Node, alias: &str) -> Vec<String> {
+    use pg_query::protobuf::{AExprKind, NullTestType};
+    let column = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+        let mut n = n?;
+        while let Some(N::TypeCast(t)) = n.node.as_ref() {
+            n = t.arg.as_deref()?;
+        }
+        let Some(N::ColumnRef(cr)) = n.node.as_ref() else {
+            return None;
+        };
+        let name = |f: &pg_query::protobuf::Node| match f.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.clone()),
+            _ => None,
+        };
+        match cr.fields.as_slice() {
+            [q, col] if name(q).as_deref() == Some(alias) => name(col),
+            _ => None,
+        }
+    };
+    if let Some(N::NullTest(t)) = c.node.as_ref() {
+        if t.nulltesttype == NullTestType::IsNotNull as i32 && !t.argisrow {
+            return column(t.arg.as_deref()).into_iter().collect();
+        }
+        return Vec::new();
+    }
+    let Some(N::AExpr(e)) = c.node.as_ref() else {
+        return Vec::new();
+    };
+    let builtin = match e.name.as_slice() {
+        [_] => true,
+        [schema, _] => {
+            matches!(schema.node.as_ref(), Some(N::String(s)) if s.sval == "pg_catalog")
+        }
+        _ => false,
+    };
+    let strict = builtin
+        && ((e.kind == AExprKind::AexprOp as i32
+            && matches!(
+                operator_name(e),
+                Ok("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
+            ))
+            || e.kind == AExprKind::AexprIn as i32);
+    if !strict {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = column(e.lexpr.as_deref()).into_iter().collect();
+    if e.kind == AExprKind::AexprOp as i32 {
+        out.extend(column(e.rexpr.as_deref()));
+    }
+    out
+}
+
 /// An ON conjunct an outer join's nullable side runs in its scan: the
 /// side's alias, its relation, and the conjunct as written (RP-395).
 pub(crate) type NullableSideQual = (
@@ -5825,10 +5903,7 @@ pub(crate) fn strict_aliases(
     let strict = match n.node.as_ref() {
         Some(N::AExpr(e))
             if e.kind == AExprKind::AexprOp as i32
-                && matches!(
-                    crate::operator_name(e),
-                    Ok("=" | "<>" | "<" | "<=" | ">" | ">=")
-                ) =>
+                && matches!(operator_name(e), Ok("=" | "<>" | "<" | "<=" | ">" | ">=")) =>
         {
             match (e.lexpr.as_deref(), e.rexpr.as_deref()) {
                 (Some(l), Some(r)) => column(l, owner, &mut out) && column(r, owner, &mut out),
@@ -6438,6 +6513,37 @@ mod tests {
             None
         );
         assert_eq!(prepared("select * from e e, e where e.a + 1 = e.a"), None);
+    }
+
+    /// RP-1237: the nullable side's columns an ON conjunct pushed to its
+    /// scan is strict in -- a comparison's or an IN list's bare or cast
+    /// operand, an IS NOT NULL's column -- and none for a conjunct that
+    /// lets a NULL through.
+    #[test]
+    fn on_conjuncts_strict_in_their_columns() {
+        let strict = |sql: &str| -> Vec<String> {
+            let mut parsed = pg_query::parse(sql).unwrap().protobuf;
+            let Some(N::SelectStmt(s)) =
+                parsed.stmts[0].stmt.as_mut().and_then(|n| n.node.as_mut())
+            else {
+                panic!("a SELECT");
+            };
+            let (_, pushed) =
+                nullable_side_on_conjuncts(s).unwrap_or_else(|| panic!("nothing pushed: {sql}"));
+            pushed
+                .iter()
+                .flat_map(|(alias, _, c)| on_strict_columns(c, alias))
+                .collect()
+        };
+        let on = |c: &str| format!("select * from s left join e on s.a = e.a and {c}");
+        assert_eq!(strict(&on("e.b = 'v3'")), ["b"]);
+        assert_eq!(strict(&on("'v3' < e.b")), ["b"]);
+        assert_eq!(strict(&on("e.b::text <> 'v3'")), ["b"]);
+        assert_eq!(strict(&on("e.b in ('v1', 'v2')")), ["b"]);
+        assert_eq!(strict(&on("e.b is not null")), ["b"]);
+        assert_eq!(strict(&on("e.a = e.c")), ["a", "c"]);
+        assert!(strict(&on("e.b is null")).is_empty());
+        assert!(strict(&on("e.b is distinct from 'v3'")).is_empty());
     }
 
     /// The ON conjuncts `nullable_side_on_conjuncts` takes from `sql`, as

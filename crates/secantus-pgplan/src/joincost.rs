@@ -536,18 +536,22 @@ pub fn hash_join_stats_filtered(
 /// JOIN_ANTI, each outer row's probe stopping at its first match, the
 /// join's tuples the outer rows that match none. `factors` are
 /// `compute_semi_anti_join_factors`' `(outer match fraction, match
-/// count)`; `sel` is the clause's inner-join selectivity.
+/// count)`; `sel` is the inner-join selectivity. Both are over every
+/// joinqual, its join filters included, whose operators cost `qp` a
+/// tuple, charged with `cpu_tuple_cost` on each of the join's tuples
+/// (RP-1237).
 pub fn hash_anti_join(
     outer: &JoinSide,
     inner: &JoinSide,
     sel: f64,
     factors: (f64, f64),
+    qp: f64,
     inner_keys: &[KeyStats<'_>],
 ) -> (f64, f64) {
     hash_join_core(
         outer,
         inner,
-        0.0,
+        qp,
         sel,
         1.0,
         inner_keys,

@@ -9014,9 +9014,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1237, found while
     # working RP-1130): an ON strict in the nullable column the WHERE tests
-    # IS NULL makes the join an anti join.
+    # IS NULL makes the join an anti join. Here it was an unpriced Hash
+    # Left Join filtered on the test: only a test of the join key itself
+    # was taken as one.
     "a left join whose on restricts the nullable column its where tests is an anti join": (
-        "RP-1237",
+        "RP-1237:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a and e2.b = 'v1' where e2.b is null",
         [
@@ -9029,7 +9031,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join whose join filter reads the nullable column its where tests is an anti join": (
-        "RP-1237",
+        "RP-1237:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a and e.b < e2.b where e2.b is null",
         [
@@ -9039,6 +9041,126 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): the same,
+    # the ON strict in the tested column through an IS NOT NULL
+    # (`find_nonnullable_vars` takes one), a `<>` join filter (whose
+    # `neqjoinsel` at JOIN_ANTI is its left operand's non-NULL share), and
+    # a `<` with no hash clause beside it, a nested loop. A column only the
+    # absorbed IS NULL reads is carried by no scan, and a second test
+    # beside it goes with it.
+    "a left join whose on tests the nullable column is not null is an anti join": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e2.b is not null"
+        " where e2.b is null",
+        [
+            "Hash Anti Join  (cost=27.50..46.25 rows=1 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Filter: (b IS NOT NULL)",
+        ],
+    ),
+    "a left join whose <> join filter reads the nullable column its where tests is an anti join": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b <> e2.b where e2.b is null",
+        [
+            "Hash Anti Join  (cost=27.50..46.25 rows=1 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Join Filter: (e.b <> e2.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on an inequality alone reading its tested column is an anti join": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b < e2.b where e2.b is null",
+        [
+            "Nested Loop Anti Join  (cost=0.00..10047.48 rows=667 width=14)",
+            "  Join Filter: (e.b < e2.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an anti join carries no column only its absorbed is null reads": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select e.a from e left join e e2 on e.a = e2.a and e2.b = 'v1' where e2.b is null",
+        [
+            "Hash Anti Join  (cost=18.75..45.49 rows=900 width=4)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=4)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=100 width=4)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join whose where tests two nullable columns is null is an anti join": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select e.a from e left join e e2 on e.a = e2.a"
+        " where e2.a is null and e2.b is null",
+        [
+            "Hash Anti Join  (cost=27.50..46.25 rows=1 width=4)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): on two
+    # hash clauses the anti join's selectivity is both clauses'
+    # `eqjoinsel_semi`, and each is paid a built and a probed row.
+    "a left join on two hash clauses whose where tests one is null is an anti join": (
+        "RP-1237",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b = e2.b where e2.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..52.50 rows=1 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, found
+    # while working RP-1237): a subquery's or a view's own WHERE is no
+    # ON qual, so it leaves the join a LEFT join, the IS NULL its Filter
+    # and the nullable side's scan filtered by that WHERE.
+    "a left join to a filtered subquery tested is null on that column is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select * from e left join (select * from e where b = 'v1') e2 on e.a = e2.a"
+        " where e2.b is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=14)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  Filter: (e_1.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join to a filtered view tested is null on that column is priced": (
+        "RP-1358",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select * from e left join ev e2 on e.a = e2.a where e2.b is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=14)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  Filter: (e_1.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1238, found while
