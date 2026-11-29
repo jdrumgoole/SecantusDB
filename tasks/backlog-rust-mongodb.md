@@ -2753,17 +2753,20 @@ wrote and stopped (the forward direction of RM-723).
 
 ## Found working RM-734 (index spec fidelity, 2026-11-24)
 
-- [ ] **The `clustered` field of an index spec is refused as unknown.** Found
-      closing RM-771 (2026-11-24, mongod 8.2.11). `clustered` is a field of
-      mongod's index spec: on its own it is 67 ("The 'unique' field is
-      required when 'clustered' is specified"), with `unique` it is 6100900
-      ("Cannot implicitly create a new collection with createIndex
-      'clustered' option"), `false` is 6492800 and a string 14.
-      `secantusd-mdb` answers 197 ("not valid for an index specification")
-      to each. Beside any other refused field mongod answers 197 for it too,
-      which is not measured further.
-      Verify: tests/backlog/test_rm_index_spec_fidelity.py::test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it
-      Backlog-ID: RM-795
+- [ ] **A clustered index spec on a clustered collection is refused as
+      unknown.** Found closing RM-795 (2026-11-29, mongod 8.2.11). On a
+      collection created with `clusteredIndex: {key: {_id: 1}, unique:
+      true}`, mongod answers `createIndexes` with `{key: {_id: 1}, name:
+      <any>, clustered: true, unique: true}` as a no-op (`numIndexesBefore:
+      0, numIndexesAfter: 0, note: "all indexes already exist"`), with `v: 1`
+      as 6100908 ("Cannot create an index with the same key pattern as the
+      collection's clusteredIndex but a different 'v' field"), and with
+      `key: {a: 1}, name: "_id_"` as 2 (the reserved name). `secantusd-mdb`
+      answers 197 ("not valid for an index specification") on a clustered
+      collection; elsewhere it reads the spec as mongod does. The branch is
+      `clustered_build_problem` in `crates/secantus-commands/src/admin.rs`.
+      Verify: tests/backlog/test_rm_index_spec_fidelity.py::test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op
+      Backlog-ID: RM-858
 
 - [ ] **A collection's `storageEngine.wiredTiger.configString` is checked
       and kept, but not applied to the collection's table.** Found closing
