@@ -878,15 +878,14 @@ These are explicit non-goals. Don't add them without a reason.
   TopologyVersionObserver` (40445, since 2026-11-28), the
   targeted-mirroring line `Defering computation of targeted mirroring host
   list` (10735900, since 2026-11-28), FTDC's `Initializing full-time
-  diagnostic data capture` (20625, since 2026-11-29) and, last, `mongod
+  diagnostic data capture` (20625, since 2026-11-29), `Clearing temp
+  directory` (5071100, emptying `<dbpath>/_tmp` but its `spilldb`, since
+  2026-11-29) and, last, `mongod
   startup complete` (8423403). mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the startup warning 22120 (no access control), FCV's `current
-  featureCompatibilityVersion value` (5853300) and `Clearing temp
-  directory` (5071100, which empties `<dbpath>/_tmp` -- keeping the spill
-  engine's `spilldb` -- so the line needs that mechanism in the storage
-  crate, not a log call), and FTDC lines (measured 2026-10-24,
+  featureCompatibilityVersion value` (5853300), and FTDC lines (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-16). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -898,7 +897,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_clears_the_temp_directory_before_dropping_spill_idents
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_reports_the_feature_compatibility_version
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
@@ -1694,7 +1693,10 @@ Still different, all 77:
       over an `AND`, 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt:
       1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
       entry; this server leaves the field out for a pushed-down clause
-      that is not one plain predicate (a nested `$and` / `$or`; a range,
+      that is not one plain predicate (a nested `$or` beside the `$or`
+      over the branches' indexes: mongod caches `OR(a_1, b_1)` there and
+      does not push it, 9682, while this server plans differently -- the
+      item after this one; a range,
       `$in` or `$not` on one path is sized, and a clause pushed onto a
       branch's leading field too: 7061 for `{$or: [{a: 3}, {c: 5}], c:
       {$lt: 3}}` over `a_1`, `a_1_c_1` and `c_1`, 2026-11-29), an `$or` branch read through `AND_SORTED`, and an `AND_SORTED`
@@ -1704,6 +1706,18 @@ Still different, all 77:
       2026-11-14 (RM-436).
       Verify: none -- the remaining shapes have no measured mongod figure yet; probe one, then pin it in a gap test
       Backlog-ID: RM-694
+- [ ] **Two `$or` clauses plan differently from mongod.** For
+      `{$and: [{$or: [{a: 3}, {b: 5}]}, {$or: [{c: 1}, {c: {$gt: 5}}]}]}`
+      over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`, mongod 8.2.11 caches
+      `FETCH(filter: second $or) <- OR(a_1, b_1)` (9682 bytes on macOS
+      arm64); this server caches an `OR` of `OR`s over the compound
+      indexes, the second `$or` pushed into each branch, and sizes none.
+      Over `a_1`, `b_1` and `c_1` mongod caches `OR(a_1, b_1)` (5188) and
+      this server caches no entry at all. Both are the enumeration of a
+      contained `$or` (mongod's `plan_enumerator` / `OrPushdownTag`), so
+      read `rust-mongodb-explain` first. Found 2026-11-29 working RM-694.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_cache_mongods_plan_over_compound_indexes, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_over_single_field_indexes_are_cached, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_entry_reports_mongods_size
+      Backlog-ID: RM-894
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
 

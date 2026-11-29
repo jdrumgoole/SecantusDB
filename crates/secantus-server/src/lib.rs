@@ -584,6 +584,13 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
+    // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
+    // after loading its catalog and before dropping the spill idents.
+    if let Some(dbpath) = storage.data_path().filter(|p| !p.is_empty()) {
+        clear_temp_directory(std::path::Path::new(&dbpath))
+            .map_err(|e| io::Error::other(format!("clearing the temp directory: {e}")))?;
+        logs.log(secantus_commands::diagnostics::clearing_temp_directory_line());
+    }
     if let Some(spill) = &spill_opening {
         logs.log(secantus_commands::diagnostics::spill_idents_line(
             spill.dropped_idents,
@@ -2153,5 +2160,54 @@ mod alloc_budget_tests {
         let b = AllocBudget::new(100);
         let _r = b.acquire(500);
         assert_eq!(*b.used.lock().unwrap(), 500);
+    }
+}
+
+/// Empty `<dbpath>/_tmp` as mongod 8.2 does at startup
+/// (`clearTempFilesExceptForResumableBuilds`, log line 5071100): everything
+/// in it goes except the spill engine's `spilldb`, which is open by then.
+/// This server keeps no resumable index builds, so nothing else is kept.
+fn clear_temp_directory(dbpath: &std::path::Path) -> io::Result<()> {
+    let tmp = dbpath.join("_tmp");
+    let entries = match std::fs::read_dir(&tmp) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == "spilldb" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod clear_temp_directory_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_spilldb_and_removes_the_rest() {
+        let dir = std::env::temp_dir().join(format!("secantus-rm305-{}", std::process::id()));
+        let tmp = dir.join("_tmp");
+        std::fs::create_dir_all(tmp.join("spilldb")).unwrap();
+        std::fs::create_dir_all(tmp.join("leftover-sorter")).unwrap();
+        std::fs::write(tmp.join("extsort-index.1"), b"x").unwrap();
+        clear_temp_directory(&dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("spilldb")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A store with no `_tmp` is left as it is.
+        clear_temp_directory(&dir).unwrap();
     }
 }
