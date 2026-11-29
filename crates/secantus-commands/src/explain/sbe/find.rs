@@ -294,6 +294,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
     // takes the first slot, the projection the next and the limit the
     // last (measured 8.2.11, 2026-11-28).
     let under = Front {
+        range: None,
         parsed: front.parsed.clone(),
         filter: front.filter.clone(),
         skip: front.skip,
@@ -376,6 +377,7 @@ pub(super) fn build_sorted(
         return None;
     }
     let under = Front {
+        range: None,
         parsed: front.parsed.clone(),
         filter: front.filter.clone(),
         skip: 0,
@@ -680,6 +682,7 @@ mod tests {
 
     fn front(parsed: Document, skip: i64, limit: i64) -> Front {
         Front {
+            range: None,
             filter: Filter::parse(&parsed),
             parsed,
             skip,
@@ -766,6 +769,7 @@ mod tests {
 
     fn find(raw: Document, parsed: Document, skip: i64, limit: i64) -> Front {
         Front {
+            range: None,
             filter: crate::explain::sbe::Filter::parse_find(&parsed, &raw),
             parsed,
             skip,

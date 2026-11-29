@@ -10,6 +10,7 @@ end is the type bracket's end, not null: `{_id: {$gt: 1}}` has
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -187,10 +188,10 @@ def test_a_contested_read_of_a_clustered_collection_is_cached(rust_mongo: Any) -
 # is `GROUP <- CLUSTERED_IXSCAN` (minRecord 1, maxRecord Infinity, the
 # filter empty) over a `scan` of the slot plan with `minRecordIdSlot` and
 # `maxRecordIdSlot`, reading 4 of the 5 documents for `$gt: 1`; this server
-# runs it as the `find`'s plan under a `$cursor` stage, `$group` apart.
+# ran it as the `find`'s plan under a `$cursor` stage, `$group` apart.
 
 
-@pytest.mark.backlog("RM-820")
+@pytest.mark.backlog_fixed("RM-820")
 def test_a_group_over_an_id_range_scans_the_clustered_range(rust_mongo: Any) -> None:
     db = _collection(rust_mongo)
     explained = db.command(
@@ -216,6 +217,56 @@ def test_a_group_over_an_id_range_scans_the_clustered_range(rust_mongo: Any) -> 
         float("inf"),
     )
     assert explained["executionStats"]["totalDocsExamined"] == 4
+
+
+# The slot plan of a ranged group, as mongod 8.2.11 prints it (2026-11-29):
+# the two RecordId constants take s1 and s2, the filter the range leaves
+# reads its field with `getField` from the record (no scan field), and a
+# lone `$skip`'s constant follows the record's slots.
+_RANGED = [
+    (
+        [{"$match": {"_id": {"$gt": 1}, "x": 3}}],
+        "$$RESULT=s9 env: { s1 = RecordId(2b02), s2 = RecordId(33ffffffffffffffff) }",
+        '[2] project [s9 = newBsonObj("_id", s7, "n", s8)] \n'
+        "[2] project [s7 = null, s8 = (convert ( s6, int32) ?: s6)] \n"
+        "[2] group [] [s6 = count()] spillSlots[s5] mergingExprs[sum(s5)] \n"
+        '[1] filter {traverseF(getField(s3, "x"), '
+        "lambda(l2.0) { ((move(l2.0) == 3) ?: false) }, false)} \n"
+        '[1] scan s3 s4 none none none none s1 s2 [] @"U" true false ',
+        4,
+        1,
+    ),
+    (
+        [{"$match": {"_id": {"$gte": 2}}}, {"$skip": 1}],
+        "$$RESULT=s10 env: { s1 = RecordId(2b04), s2 = RecordId(33ffffffffffffffff), s5 = 1 }",
+        '[3] project [s10 = newBsonObj("_id", s8, "n", s9)] \n'
+        "[3] project [s8 = null, s9 = (convert ( s7, int32) ?: s7)] \n"
+        "[3] group [] [s7 = count()] spillSlots[s6] mergingExprs[sum(s6)] \n"
+        "[2] limitskip none s5 \n"
+        '[1] scan s3 s4 none none none none s1 s2 [] @"U" true false ',
+        4,
+        3,
+    ),
+]
+
+
+@pytest.mark.backlog_fixed("RM-820")
+@pytest.mark.parametrize(("front", "slots", "stages", "examined", "n"), _RANGED)
+def test_a_ranged_group_prints_the_slot_plan_of_mongod(
+    rust_mongo: Any, front: list, slots: str, stages: str, examined: int, n: int
+) -> None:
+    db = _collection(rust_mongo)
+    pipeline = [*front, {"$group": {"_id": None, "n": {"$sum": 1}}}]
+    explained = db.command(
+        {
+            "explain": {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            "verbosity": "executionStats",
+        }
+    )
+    sbe = explained.get("queryPlanner", {}).get("winningPlan", {}).get("slotBasedPlan", {})
+    assert (sbe.get("slots"), re.sub(r'@"[^"]*"', '@"U"', sbe.get("stages", ""))) == (slots, stages)
+    assert explained["executionStats"]["totalDocsExamined"] == examined
+    assert [d["n"] for d in db.c.aggregate(pipeline)] == [n]
 
 
 # A hint names a clustered collection's key by the name it was created with

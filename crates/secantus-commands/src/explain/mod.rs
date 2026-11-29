@@ -2655,7 +2655,21 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     ..
                 }
             );
-            let parsed = parsed::parsed_query(&s.filter);
+            // A forward scan of a clustered collection between two `_id`s
+            // (RM-820): the scan is bounded, and its filter is what the
+            // range left of the query.
+            let range = match plan.without_paging() {
+                Node::CollScan {
+                    backward: false,
+                    range: Some(r),
+                    filter,
+                } if front.lookups.is_empty() => Some((r.clone(), filter.clone())),
+                _ => None,
+            };
+            let parsed = match &range {
+                Some((_, left)) => left.clone().unwrap_or_default(),
+                None => parsed::parsed_query(&s.filter),
+            };
             // The one plan is an index scan whose documents need no fetch:
             // a group that reads no field counts its keys (RM-072).
             // A fetch with a filter of its own is planned the same way
@@ -2674,24 +2688,32 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .fetch_filter
                     .as_ref()
                     .and_then(|f| sbe::Filter::parse_find(&parsed::parsed_query(f), f)),
-                None => sbe::Filter::parse_find(&parsed, &s.filter),
+                None => match &range {
+                    Some((_, None)) => None,
+                    Some((_, Some(left))) => sbe::Filter::parse_find(&parsed, left),
+                    None => sbe::Filter::parse_find(&parsed, &s.filter),
+                },
             };
             fetched = seek.as_ref().is_some_and(|sk| sk.fetch_filter.is_some());
+            let left_empty = matches!(&range, Some((_, None)));
             let on = sbe::Front {
                 parsed,
                 filter,
                 skip: s.skip,
                 limit: s.limit,
                 seek,
+                range: range.map(|(r, _)| r),
             };
-            let filtered = s.filter.is_empty() || on.filter.is_some();
+            let filtered = s.filter.is_empty() || left_empty || on.filter.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             let last = front.tail.is_empty() && s.rest.len() == front.pushed;
             if front.lookups.is_empty() {
                 front
                     .group
                     .as_ref()
-                    .filter(|_| (forward_scan && filtered) || on.seek.is_some())
+                    .filter(|_| {
+                        ((forward_scan || on.range.is_some()) && filtered) || on.seek.is_some()
+                    })
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
             } else if forward_scan && filtered {
                 t.docs(storage)
@@ -2796,6 +2818,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let parsed = parsed::parsed_query(&s.filter);
             let filter = sbe::Filter::parse_find(&parsed, &s.filter);
             let on = sbe::Front {
+                range: None,
                 parsed,
                 filter,
                 skip: s.skip,

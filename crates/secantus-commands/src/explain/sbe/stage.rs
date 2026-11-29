@@ -163,6 +163,9 @@ pub(crate) enum Stage {
         record_id: Slot,
         fields: Vec<(String, Slot)>,
         uuid: String,
+        /// A clustered collection's scan between two `_id`s (RM-820): the
+        /// slots of its min and max RecordIds, and the range they bound.
+        range: Option<(Slot, Slot, crate::explain::node::RidRange)>,
     },
     /// `FilterStage`: the rows its predicate holds of.
     Filter {
@@ -406,6 +409,15 @@ fn eval(e: &Expr, row: &Row) -> Value {
     e.eval(&mut env)
 }
 
+/// Whether a document's `_id` is within a clustered scan's range.
+fn in_range(d: &Document, r: &crate::explain::node::RidRange) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let id = d.get("_id").cloned().unwrap_or(Bson::Null);
+    let lo = crate::explain::bounds::cmp(&id, &r.min);
+    let hi = crate::explain::bounds::cmp(&id, &r.max);
+    (lo == Greater || (lo == Equal && r.min_incl)) && (hi == Less || (hi == Equal && r.max_incl))
+}
+
 impl Stage {
     pub fn node(&self) -> u32 {
         match self {
@@ -440,8 +452,15 @@ impl Stage {
                 record,
                 record_id,
                 fields,
+                range,
                 ..
             } => {
+                // A ranged scan reads only the documents between its ends.
+                let held: Vec<&Document> = docs
+                    .iter()
+                    .filter(|d| range.as_ref().is_none_or(|(_, _, r)| in_range(d, r)))
+                    .collect();
+                let docs = &held[..];
                 let take = demand.map_or(docs.len(), |d| d.min(docs.len()));
                 let eof = demand.is_none_or(|d| docs.len() < d);
                 let rows: Vec<Row> = docs[..take]
@@ -449,7 +468,7 @@ impl Stage {
                     .enumerate()
                     .map(|(i, d)| {
                         let mut row = Row::new();
-                        row.insert(*record, Some(Bson::Document(d.clone())));
+                        row.insert(*record, Some(Bson::Document((*d).clone())));
                         row.insert(*record_id, Some(Bson::Int64(i as i64 + 1)));
                         for (name, slot) in fields {
                             row.insert(*slot, d.get(name).cloned());
@@ -903,6 +922,7 @@ mod tests {
     fn a_limit_stops_what_is_under_it() {
         let docs: Vec<_> = (0..5).map(|i| doc! { "a": i }).collect();
         let scan = Stage::Scan {
+            range: None,
             node: 1,
             record: 1,
             record_id: 2,

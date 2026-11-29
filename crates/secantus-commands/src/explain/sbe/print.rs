@@ -408,10 +408,15 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             record_id,
             fields,
             uuid,
+            range,
         } => {
             let fields: Vec<String> = fields.iter().map(|(n, s)| format!("s{s} = {n}")).collect();
+            let ends = match range {
+                Some((lo, hi, _)) => format!("s{lo} s{hi}"),
+                None => "none none".to_string(),
+            };
             push(lines, level, format!(
-                "[{node}] scan s{record} s{record_id} none none none none none none [{}] @\"{uuid}\" true false ",
+                "[{node}] scan s{record} s{record_id} none none none none {ends} [{}] @\"{uuid}\" true false ",
                 fields.join(", ")
             ));
         }
@@ -648,6 +653,21 @@ fn key_string(bytes: &[u8]) -> String {
     format!("KS({hex})")
 }
 
+/// A clustered collection's RecordId constant as the environment prints
+/// it: `RecordId(` and the KeyString of the `_id` (no TypeBits, no end
+/// byte) in lower-case hex (measured, mongod 8.2.11). `None` for an end a
+/// scan leaves open, whose printing was not measured.
+pub(super) fn record_id(v: &Bson) -> Option<String> {
+    use secantus_core::keystring::{Builder, Ordering, Version};
+    if matches!(v, Bson::MinKey | Bson::MaxKey) {
+        return None;
+    }
+    let mut b = Builder::new(Version::V1, Ordering::all_ascending());
+    b.append_bson_element(v).ok()?;
+    let hex: String = b.buffer().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("RecordId({hex})"))
+}
+
 /// Whether a stage in the tree prints its inputs as indented blocks.
 fn has_blocks(st: &Stage) -> bool {
     matches!(
@@ -812,11 +832,16 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             record,
             record_id,
             fields,
+            range,
             ..
         } => {
             out.insert("numReads", super::number(counted.reads));
             out.insert("recordSlot", super::number(*record as i64));
             out.insert("recordIdSlot", super::number(*record_id as i64));
+            if let Some((lo, hi, _)) = range {
+                out.insert("minRecordIdSlot", super::number(*lo as i64));
+                out.insert("maxRecordIdSlot", super::number(*hi as i64));
+            }
             let names: Vec<Bson> = fields
                 .iter()
                 .map(|(n, _)| Bson::String(n.clone()))

@@ -2995,19 +2995,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_contested_read_of_a_clustered_collection_is_cached
       Backlog-ID: RM-819
 
-- [ ] **A `$group` over an `_id` range of a clustered collection is not
-      reported as the SBE's clustered scan.** mongod 8.2.11 (2026-11-26)
-      answers `[{$match: {_id: {$gt: 1}}}, {$group: {_id: null, n: {$sum:
-      1}}}]` over `_id`s 1..5 with one top-level `queryPlanner` whose
-      `winningPlan.queryPlan` is `GROUP <- CLUSTERED_IXSCAN` (`minRecord:
-      1`, `maxRecord: Infinity`, `filter: {}`) over a slot plan whose
-      `scan` has `minRecordIdSlot` and `maxRecordIdSlot`, reading 4
-      documents; this server explains it as the `find`'s plan under a
-      `$cursor` stage and a separate `$group`, as it does for an index scan
-      (`sbe_layer` takes only a forward `COLLSCAN` with no range).
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_group_over_an_id_range_scans_the_clustered_range
-      Backlog-ID: RM-820
-
 - [ ] **`{_id: {$gt: NaN}}` on a clustered collection is a plain
       `COLLSCAN`, where mongod bounds it (2026-11-26).** mongod 8.2.11
       explains it as `CLUSTERED_IXSCAN` with `minRecord` NaN and

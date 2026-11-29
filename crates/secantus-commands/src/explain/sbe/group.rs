@@ -217,6 +217,10 @@ pub(crate) struct Front {
     /// scan (RM-072): a group that reads no field over an index scan whose
     /// documents need no fetch.
     pub seek: Option<Seek>,
+    /// The query is a `CLUSTERED_IXSCAN` of a clustered collection between
+    /// two `_id`s (RM-820): `buildCollScan` bounds the scan by the two
+    /// RecordIds, and `parsed` / `filter` are what the range left.
+    pub range: Option<crate::explain::node::RidRange>,
 }
 
 /// A `COUNT_SCAN` as `buildCountScan` builds it: an `ixseek` between two
@@ -305,11 +309,21 @@ pub(super) fn scan(
         });
     }
     let front_nodes = front.nodes();
+    // A clustered range's two RecordId constants take the first slots
+    // (measured, mongod 8.2.11, a lone `$skip` too); a skip and a limit
+    // together were not measured.
+    let bounded = match &front.range {
+        Some(r) if skip == 0 || limit == 0 => Some((slots.next(), slots.next(), r)),
+        Some(_) => return None,
+        None => None,
+    };
     let merged_skip = (skip > 0 && limit > 0).then(|| slots.next());
     let record = slots.next();
     let record_id = slots.next();
     let mut names: Vec<String> = fields.into_iter().collect();
-    if let Some(f) = &front.filter {
+    // A ranged scan's filter reads its fields from the record (measured,
+    // mongod 8.2.11: `getField(s3, "x")`, no scan field).
+    if let Some(f) = front.filter.as_ref().filter(|_| bounded.is_none()) {
         for name in f.fields() {
             if !names.contains(&name) {
                 names.push(name);
@@ -324,10 +338,19 @@ pub(super) fn scan(
         record_id,
         fields: scan_fields.clone(),
         uuid: uuid.to_string(),
+        range: bounded.map(|(lo, hi, r)| (lo, hi, r.clone())),
     };
     let mut env: Vec<(Slot, String)> = Vec::new();
+    if let Some((lo, hi, r)) = bounded {
+        env.push((lo, super::print::record_id(&r.min)?));
+        env.push((hi, super::print::record_id(&r.max)?));
+    }
     if let Some(f) = &front.filter {
-        let predicate = f.program(Some(record), &field_slot, &mut || slots.next())?;
+        let predicate = if bounded.is_some() {
+            f.program_from_record(record, &mut || slots.next())?
+        } else {
+            f.program(Some(record), &field_slot, &mut || slots.next())?
+        };
         for (slot, values) in predicate.in_lists() {
             env.push((slot, super::print::in_list(&values)?));
         }
@@ -338,11 +361,15 @@ pub(super) fn scan(
         };
     }
     let mut query_plan = doc! {
-        "stage": "COLLSCAN",
+        "stage": if bounded.is_some() { "CLUSTERED_IXSCAN" } else { "COLLSCAN" },
         "planNodeId": 1,
         "filter": front.parsed.clone(),
         "direction": "forward",
     };
+    if let Some((_, _, r)) = bounded {
+        query_plan.insert("minRecord", r.min.clone());
+        query_plan.insert("maxRecord", r.max.clone());
+    }
     if skip > 0 {
         query_plan = doc! {
             "stage": "SKIP",
@@ -490,6 +517,7 @@ fn projected_scan(
         return None;
     }
     let under = Front {
+        range: None,
         parsed: front.parsed.clone(),
         filter: front.filter.clone(),
         skip: front.skip,

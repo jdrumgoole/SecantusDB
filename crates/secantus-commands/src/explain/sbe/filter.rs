@@ -270,10 +270,37 @@ impl Filter {
         slot_of: &dyn Fn(&str) -> Option<Slot>,
         slots: &mut dyn FnMut() -> Slot,
     ) -> Option<Expr> {
+        self.built(root, slot_of, slots, false)
+    }
+
+    /// The program reading each top-level field from the record in `root`
+    /// with `getField`, as the filter over a clustered collection's ranged
+    /// scan reads it (RM-820, measured mongod 8.2.11: `getField(s3, "x")`).
+    pub fn program_from_record(&self, root: Slot, slots: &mut dyn FnMut() -> Slot) -> Option<Expr> {
+        self.built(Some(root), &|_| None, slots, true)
+    }
+
+    fn built(
+        &self,
+        root: Option<Slot>,
+        slot_of: &dyn Fn(&str) -> Option<Slot>,
+        slots: &mut dyn FnMut() -> Slot,
+        from_record: bool,
+    ) -> Option<Expr> {
         let mut frame = self.lambdas();
         let mut built = Vec::new();
         for l in &self.leaves {
-            let top = Expr::Slot(slot_of(&l.path[0])?);
+            let top = if from_record {
+                Expr::func(
+                    "getField",
+                    vec![
+                        Expr::Slot(root?),
+                        Expr::Const(Some(Bson::String(l.path[0].clone()))),
+                    ],
+                )
+            } else {
+                Expr::Slot(slot_of(&l.path[0])?)
+            };
             if let Test::Exists = l.test {
                 // A frame id is taken for it all the same (measured
                 // 2026-11-28: beside one `$in`, the `$in`'s lambda is `l3.0`).
