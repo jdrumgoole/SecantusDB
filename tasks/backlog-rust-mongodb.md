@@ -1187,21 +1187,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` that mongod joins by a dynamic indexed loop under a
-      query collation is explained as a classic stage.** mongod 8.2.11 takes
+- [ ] **A `$lookup` mongod joins by a dynamic indexed loop over a hashed
+      index is explained as a classic stage.** mongod 8.2.11 takes
       `DynamicIndexedLoopJoin` when the only index leading with the foreign
-      field has a collation other than the query's and no hash join is
-      possible (`allowDiskUse: false`, or a foreign collection past 10,000
-      documents or 100 MiB): its plan seeks the index (under a `branch`) for
-      a local key set with no string, object or array, and scans the
-      collection for any other (`buildDynamicIndexedLoopJoinLookupStage`,
-      `gen_lookup.cpp`). This server builds it for a query with no collation
+      field is a hashed one with a collation other than the query's and no
+      hash join is possible (`allowDiskUse: false`, or a foreign collection
+      past 10,000 documents or 100 MiB). This server builds the dynamic join
+      over a btree index, with or without a query collation
       (`index_join::build`, `dynamic`; 2026-11-29), and `lookup_joins`
-      (`explain/mod.rs`) still declines it under a command collation (or a
-      local collection's default), over a hashed index, and over local keys
-      the KeyString encoder cannot write (RM-838): whether the seeks become
-      `collKs` there was not measured. Found 2026-11-27 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe
+      (`explain/mod.rs`) still declines it over a hashed index and over
+      local keys the KeyString encoder cannot write (RM-838): the plan text
+      of either was not measured. Found 2026-11-27 working RM-683.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_dynamic_indexed_loop_join_over_a_hashed_index_is_explained_as_sbe
       Backlog-ID: RM-840
 - [ ] **`dbCheck`'s `extraIndexKeysCheck` hashes a decimal key mongod's
       batch skips.** For a `Decimal128` between 2**53 and 2**55 with a

@@ -80,3 +80,35 @@ def test_a_large_foreign_collection_is_a_dynamic_indexed_loop_join(
         explained(rust_mongo, "big", "executionStats", case, {}),
         explained(mongod_rs_no_yield, "big", "executionStats", case, {}),
     )
+
+
+#: Under a query collation (RM-840's remainder) the plan is the same, its
+#: seeks uncollated KeyStrings: the branch only seeks a key set with no
+#: string, object or array, which no collation changes. Measured on 8.2.11,
+#: 2026-11-29.
+_EN2 = {"collation": {"locale": "en", "strength": 2}}
+_STRINGS = [*_NUMBERS, {"_id": 9, "b": "X"}, {"_id": 10, "b": "x"}]
+_LOCAL = [{"_id": 1, "a": 1}, {"_id": 2, "a": "x"}, {"_id": 4, "a": [2, "X"]}]
+
+COLLATED: dict[str, tuple[list[dict], list[dict] | None, list, list[dict]]] = {
+    "over_a_plain_index": (_LOCAL, _STRINGS, [([("b", 1)], {})], [_join()]),
+    "over_an_index_collated_otherwise": (
+        _LOCAL,
+        _STRINGS,
+        [([("b", 1)], {"collation": {"locale": "fr"}})],
+        [_join()],
+    ),
+    "seeks_only": ([{"_id": 1, "a": 1}], _STRINGS, [([("b", 1)], {})], [_join()]),
+}
+
+
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize("case", list(COLLATED))
+def test_a_dynamic_indexed_loop_join_under_a_query_collation(
+    rust_mongo: Any, mongod_rs_no_yield: Any, case: str, verbosity: str
+) -> None:
+    c = COLLATED[case]
+    options = {"allowDiskUse": False, **_EN2}
+    theirs = explained(mongod_rs_no_yield, case, verbosity, c, options)
+    assert "DynamicIndexedLoopJoin" in theirs
+    same(explained(rust_mongo, case, verbosity, c, options), theirs)

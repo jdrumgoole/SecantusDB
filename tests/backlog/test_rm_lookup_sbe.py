@@ -210,15 +210,15 @@ def _dynamic_collated(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-840")
+@pytest.mark.backlog_fixed("RM-840")
 def test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 joins by `DynamicIndexedLoopJoin` under the command's
     collation when the only index has another collation (or none) and no
-    hash join is possible; this server builds the dynamic join only for a
-    query with no collation, and explains this one as a classic stage."""
+    hash join is possible; this server built the dynamic join only for a
+    query with no collation, and explained this one as a classic stage."""
     assert _dynamic_collated(rust_mongo) == _dynamic_collated(mongod_rs)
 
 
@@ -456,3 +456,28 @@ def test_a_nested_loop_join_under_a_collation_is_explained_as_sbe(
     collation when no index serves and a hash join is not allowed, explained
     as SBE; this server explains it as a classic `$cursor` and `$lookup`."""
     assert _collated_nested(rust_mongo) == _collated_nested(mongod_rs)
+
+
+def _dynamic_hashed(client: Any) -> dict:
+    return {
+        "a collated hashed index without allowDiskUse": _top(
+            client,
+            [_join()],
+            _FOREIGN,
+            [("b", "hashed")],
+            options={"allowDiskUse": False},
+            index_options={"collation": {"locale": "en"}},
+        ),
+    }
+
+
+@pytest.mark.backlog("RM-840")
+def test_a_dynamic_indexed_loop_join_over_a_hashed_index_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's answer for a `$lookup` whose only index on the foreign
+    field is a collated hashed one, with no hash join possible; this server
+    declines the dynamic join over a hashed index and explains it as a
+    classic stage."""
+    assert _dynamic_hashed(rust_mongo) == _dynamic_hashed(mongod_rs)
