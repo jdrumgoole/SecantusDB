@@ -946,11 +946,11 @@ def test_a_pipeline_line_counts_mongods_interrupt_checks(
     getMore that fills none takes no lock (measured 8.2.11, 2026-11-12)."""
     scenario = PIPELINES[label]
     setup, op, commands = scenario
-    answers = {}
-    for name, client, is_mongod in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+
+    def answer(client: Any, is_mongod: bool) -> list:
         with no_timed_yields(client):
             lines, _ = logged(client, is_mongod, setup, op)
-        answers[name] = [
+        return [
             (
                 next(iter(attr["command"])),
                 attr.get("numInterruptChecks"),
@@ -960,10 +960,33 @@ def test_a_pipeline_line_counts_mongods_interrupt_checks(
             for _, attr in lines
             if next(iter(attr.get("command", {})), "") in commands
         ]
-    theirs, ours = answers["mongod"], answers["rust"]
-    assert theirs, f"{label}: mongod wrote no line"
-    assert all(n is not None for _, n, _, _ in theirs), theirs
-    assert ours == theirs, f"{label}: ours {ours}, mongod {theirs}"
+
+    ours = answer(rust_mongo, False)
+    # A classic `$group` hands its groups on in its hash table's order, and
+    # mongod's differs from run to run, within one process too (8.2.12 on
+    # Linux, 2026-11-29: the first twelve `_id`s of `[$addFields, $group by
+    # x, {$limit: 200}, {$match: {n: {$ne: 2}}}]` differed in most of twelve
+    # runs over four processes). Where a later `$match` drops groups, which
+    # batch each drop lands in follows that order: those twelve runs gave
+    # that pipeline's getMores 3, 4, ... ten times and 4, 3, ... twice
+    # (snapshot PR #3246 drew the second). So mongod is measured again, a
+    # bounded number of times, until it gives our answer: ours must be one
+    # mongod gives, and a pipeline whose order cannot move gives one answer
+    # every time, so it is held to that one.
+    drawn = []
+    for _ in range(_DRAWS):
+        theirs = answer(mongod_rs, True)
+        assert theirs, f"{label}: mongod wrote no line"
+        assert all(n is not None for _, n, _, _ in theirs), theirs
+        if theirs == ours:
+            return
+        drawn.append(theirs)
+    assert ours == drawn[0], f"{label}: ours {ours}, mongod in {_DRAWS} runs {drawn}"
+
+
+#: How many times a pipeline is run on mongod before ours is held not to be
+#: one of its answers (`test_a_pipeline_line_counts_mongods_interrupt_checks`).
+_DRAWS = 8
 
 
 @pytest.mark.parametrize("label", list(SCENARIOS))
