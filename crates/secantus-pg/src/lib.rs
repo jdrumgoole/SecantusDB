@@ -48384,6 +48384,57 @@ impl PgHandler {
                     // On the top plan node (`SS_attach_initplans`).
                     tree.init_plans = inits;
                 }
+                // A join a WHERE constant's class fixes, under a bare Limit
+                // (RP-1138): the join and any Sort below the Limit priced as
+                // the select with its LIMIT and OFFSET cleared, the Sort then
+                // bounded by the Limit's count past its offset (`cost_sort`'s
+                // `limit_tuples`) and the Limit `adjust_limit_rows_costs` over
+                // it. The class leaves an inner join no clause to hash or
+                // merge on, and a LEFT join only its own, so the plan is the
+                // one without the LIMIT wherever `get_cheapest_fractional_path`
+                // takes the cheapest total path: under a Sort, which sorts
+                // that path (`create_ordered_paths`), or where the Limit
+                // reads every row the join gives. Elsewhere the tree is left
+                // as it was.
+                let mut limit_lifted: Option<(explain::PlanNode, explain::PlanNode)> = None;
+                let limit_free: Option<Statement> = match inner.as_ref() {
+                    Statement::Select(sel)
+                        if !options.analyze
+                            && !options.verbose
+                            && tree.name == "Limit"
+                            && tree.details.is_empty()
+                            && tree.children.len() == 1
+                            && (sel.limit.is_some() || sel.offset != 0)
+                            && sel.limit.is_none_or(|n| n >= 0)
+                            && sel.offset >= 0
+                            && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+                            && !sel.with_ties =>
+                    {
+                        let mut cleared = sel.clone();
+                        cleared.limit = None;
+                        cleared.offset = 0;
+                        let joined = if cleared.order.is_empty() {
+                            Some(cleared.clone())
+                        } else {
+                            self.joined_sort_select(&cleared)
+                        };
+                        let fixed = self.join_select_implied_estimate(&cleared).is_some()
+                            || self.join_select_left_implied(&cleared).is_some()
+                            || joined
+                                .as_ref()
+                                .is_some_and(|s| self.joined_implied_estimate(s).is_some());
+                        fixed.then(|| {
+                            let saved = tree.clone();
+                            let mut shell =
+                                std::mem::replace(&mut tree, explain::PlanNode::new(""));
+                            tree = shell.children.pop().expect("one child");
+                            limit_lifted = Some((shell, saved));
+                            Statement::Select(cleared)
+                        })
+                    }
+                    _ => None,
+                };
+                let stmt: &Statement = limit_free.as_ref().unwrap_or(inner.as_ref());
                 // The narrow path's ORDER BY of one column with no path in
                 // its order is a Sort over the join's cheapest (RP-1056):
                 // the join is priced below as it is without one, the Sort
@@ -48395,7 +48446,7 @@ impl PgHandler {
                 // already yields is no Sort at all (RP-1131): the Sort is
                 // lifted off as for RP-1119, and not put back.
                 let mut merge_ordered: Option<&str> = None;
-                let joined_sort = match inner.as_ref() {
+                let joined_sort = match stmt {
                     Statement::Select(sel)
                         if sel.limit.is_none()
                             && sel.offset == 0
@@ -48411,7 +48462,7 @@ impl PgHandler {
                     }
                     _ => None,
                 };
-                let narrow_sort = match inner.as_ref() {
+                let narrow_sort = match stmt {
                     Statement::Select(sel)
                         if ((sel.join.is_some()
                             && self.narrow_sort_column(sel).is_some_and(|c| c.is_some()))
@@ -48431,7 +48482,7 @@ impl PgHandler {
                 // A narrow-path inner join whose WHERE fixes a join key
                 // (RP-363) is a Nested Loop of the two filtered scans: the
                 // equivalence class with the constant replaced its clause.
-                if let Statement::Select(sel) = inner.as_ref() {
+                if let Statement::Select(sel) = stmt {
                     if let Some(j) = &sel.join {
                         if tree.name == "Hash Join" {
                             if let Some((plan, a, b, join, implied, indexes)) =
@@ -48477,12 +48528,20 @@ impl PgHandler {
                 // of the two filtered scans, a side read through its index
                 // where `set_cheapest` keeps that path.
                 if tree.name == "Hash Join" {
-                    if let Statement::Select(sel) = inner.as_ref() {
+                    if let Statement::Select(sel) = stmt {
                         let sel = joined_sort.as_ref().unwrap_or(sel);
-                        if let Some((plan, a, b, join, implied, from, indexes)) =
-                            self.joined_implied_estimate(sel)
+                        // An ON's further equalities are its Join Filter
+                        // (RP-1138). Under VERBOSE their loop's lists and
+                        // `Inner Unique` are not modelled.
+                        if let Some((plan, a, b, join, implied, from, indexes, further)) = self
+                            .joined_implied_estimate(sel)
+                            .filter(|est| est.7.is_empty() || !options.verbose)
                         {
                             explain::implied_nest_loop(&mut tree, &implied, &from);
+                            if !further.is_empty() {
+                                let text = explain::class_join_filter(&further, plan.b_outer);
+                                tree.details.insert(0, ("Join Filter".into(), text));
+                            }
                             explain::price_nest_loop(&mut tree, &plan, a, b, join);
                             // Outer then inner, as the scans now sit.
                             let [a_index, b_index] = indexes;
@@ -48505,13 +48564,18 @@ impl PgHandler {
                     && tree.children.len() == 1
                     && tree.children[0].name == "Hash Join"
                 {
-                    if let Statement::Aggregate(agg) = inner.as_ref() {
-                        if let Some((plan, a, b, join, implied, from, indexes)) =
+                    if let Statement::Aggregate(agg) = stmt {
+                        if let Some((plan, a, b, join, implied, from, indexes, further)) =
                             PgHandler::aggregate_join_select(agg)
                                 .and_then(|sel| self.joined_implied_estimate(&sel))
+                                .filter(|est| est.7.is_empty() || !options.verbose)
                         {
                             let loop_ = &mut tree.children[0];
                             explain::implied_nest_loop(loop_, &implied, &from);
+                            if !further.is_empty() {
+                                let text = explain::class_join_filter(&further, plan.b_outer);
+                                loop_.details.insert(0, ("Join Filter".into(), text));
+                            }
                             explain::price_nest_loop(loop_, &plan, a, b, join);
                             let [a_index, b_index] = indexes;
                             let in_order = if plan.b_outer {
@@ -48536,7 +48600,7 @@ impl PgHandler {
                 // member's equality to the constant: no join prints them
                 // (RP-1105).
                 let mut class_replaces_where_joins: Option<Vec<String>> = None;
-                if let Statement::Select(sel) = inner.as_ref() {
+                if let Statement::Select(sel) = stmt {
                     if tree.name == "Hash Join" && !options.analyze {
                         if let Some(c) = self.chain_class_constant(sel) {
                             explain::class_constant_chain(
@@ -48555,7 +48619,7 @@ impl PgHandler {
                 // A LEFT join whose WHERE keeps only its NULL-extended rows
                 // is the anti join `reduce_outer_joins` makes of it, the
                 // `IS NULL` absorbed (RP-908).
-                if let Statement::Select(sel) = inner.as_ref() {
+                if let Statement::Select(sel) = stmt {
                     if PgHandler::left_anti_key(sel).is_some() {
                         match tree.name.as_str() {
                             "Hash Left Join" => tree.name = "Hash Anti Join".into(),
@@ -48582,7 +48646,7 @@ impl PgHandler {
                         node.children.push(explain::PlanNode::over("Hash", right));
                     }
                 }
-                if let Statement::Select(sel) = inner.as_ref() {
+                if let Statement::Select(sel) = stmt {
                     if scan_estimate::has_expr_join_key(sel)
                         && self
                             .hash_join_estimate(joined_sort.as_ref().unwrap_or(sel))
@@ -48618,7 +48682,7 @@ impl PgHandler {
                     && tree.estimate.is_none()
                     && tree.children.len() == 1
                 {
-                    if let Some(sel) = match inner.as_ref() {
+                    if let Some(sel) = match stmt {
                         Statement::Aggregate(agg) => PgHandler::aggregate_join_select(agg),
                         _ => None,
                     } {
@@ -48630,7 +48694,7 @@ impl PgHandler {
                             if hash_of_two_scans(join_node) {
                                 explain::apply_join_pick(join_node, &sel, est, &options.join_conds);
                                 if let (Some(join), Statement::Aggregate(agg)) =
-                                    (join_node.estimate, inner.as_ref())
+                                    (join_node.estimate, stmt)
                                 {
                                     tree.estimate =
                                         scan_estimate::plain_agg_estimate(join, &agg.items);
@@ -48665,7 +48729,7 @@ impl PgHandler {
                         .children
                         .iter()
                         .all(|c| c.name.starts_with("Seq Scan on "));
-                    if let (true, Statement::Aggregate(agg)) = (loop_of_two_scans, inner.as_ref()) {
+                    if let (true, Statement::Aggregate(agg)) = (loop_of_two_scans, stmt) {
                         if let Some(sel) = PgHandler::aggregate_join_select(agg) {
                             if let Some(est) = self.nest_loop_estimate(&sel).or_else(|| {
                                 self.join_select_nest_loop_estimate(&sel)
@@ -48685,7 +48749,7 @@ impl PgHandler {
                     }
                 }
                 if hash_of_two_scans(&tree) {
-                    if let Statement::Select(sel) = inner.as_ref() {
+                    if let Statement::Select(sel) = stmt {
                         let sel = joined_sort.as_ref().unwrap_or(sel);
                         if let Some((a, b, join, pick, indexes)) = self
                             .hash_join_estimate(sel)
@@ -48727,7 +48791,7 @@ impl PgHandler {
                         .children
                         .iter()
                         .all(|c| c.name.starts_with("Seq Scan on "));
-                    if let Statement::Select(sel) = inner.as_ref() {
+                    if let Statement::Select(sel) = stmt {
                         if let Some(est) = self.nest_loop_estimate(sel).or_else(|| {
                             self.join_select_nest_loop_estimate(sel)
                                 .filter(|_| seq_scans)
@@ -48741,7 +48805,7 @@ impl PgHandler {
                 // (RP-978): the pair priced as two tables are, then the
                 // join above it over the pair's cheapest path.
                 if tree.estimate.is_none() {
-                    if let Statement::Select(sel) = inner.as_ref() {
+                    if let Statement::Select(sel) = stmt {
                         self.price_nested_outer_join(sel, &mut tree, &options.join_conds);
                     }
                 }
@@ -48762,6 +48826,46 @@ impl PgHandler {
                     }
                     sort.children.push(tree);
                     tree = sort;
+                }
+                // The Limit lifted off a class-constant join (RP-1138) back
+                // over it, priced where the join is and where its fraction
+                // is the whole result; else the tree as it was.
+                if let Some((mut shell, saved)) = limit_lifted.take() {
+                    let (offset, count) = match inner.as_ref() {
+                        Statement::Select(sel) => (sel.offset, sel.limit.map_or(0, |n| n.max(1))),
+                        _ => (0, 0),
+                    };
+                    let sorted = tree.name == "Sort";
+                    let join = if sorted {
+                        tree.children.first().and_then(|c| c.estimate)
+                    } else {
+                        tree.estimate
+                    };
+                    let whole = |j: &scan_estimate::Estimate| {
+                        if sorted {
+                            tree.estimate.is_some()
+                        } else {
+                            count == 0 || (count + offset) as f64 >= j.2
+                        }
+                    };
+                    match join.filter(|j| merge_ordered.is_none() && whole(j)) {
+                        Some(join) => {
+                            let mut input = join;
+                            if sorted {
+                                let bound = (count > 0).then(|| (count + offset) as f64);
+                                let (startup, total) = secantus_pgplan::joincost::cost_sort(
+                                    join.1, join.2, join.3, bound,
+                                );
+                                input = (startup, total, join.2, join.3);
+                                tree.estimate = Some(input);
+                            }
+                            shell.estimate =
+                                Some(scan_estimate::limit_estimate(input, offset, count));
+                            shell.children.push(tree);
+                            tree = shell;
+                        }
+                        None => tree = saved,
+                    }
                 }
                 // A left-deep chain of Nested Loops over three or more
                 // tables' sequential scans (RP-354): PostgreSQL's search

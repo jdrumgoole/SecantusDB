@@ -3933,7 +3933,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured likewise: an ORDER BY and LIMIT, or a second ON equality,
-    # keep the Nested Loop a class constant leaves.
+    # kept the Nested Loop a class constant leaves (fixed).
     "a class constant join under a limit is a nested loop": (
         "RP-1138",
         _ANALYSED,
@@ -3961,6 +3961,154 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e",
             "        Filter: (a = 3)",
             "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise on a private PostgreSQL 15.20 cluster: what RP-1138
+    # left of a class-constant join -- a further equality that wins a hash
+    # join, orders the join, or holds a constant of its own, an Aggregate
+    # over one, and a LEFT join's ORDER BY under a LIMIT.
+    "a class constant join whose further equality hashes": (
+        "RP-1320",
+        [
+            "create table d1 (a int, b int)",
+            "insert into d1 select g % 2, g from generate_series(1, 1000) g",
+            "create table d2 (a int, b int)",
+            "insert into d2 select g % 2, g from generate_series(1, 1000) g",
+            "analyze d1",
+            "analyze d2",
+        ],
+        "explain (costs off) select d1.b from d1 join d2 on d1.a = d2.a "
+        "and d1.b = d2.b where d1.a = 1",
+        [
+            "Hash Join",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on d1",
+            "        Filter: (a = 1)",
+            "  ->  Hash",
+            "        ->  Seq Scan on d2",
+            "              Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join sorted by its further equality's key": (
+        "RP-1320",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
+        "and e.b = k.b where e.a = 3 order by e.b",
+        [
+            "Sort",
+            "  Sort Key: e.b",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join whose further equality holds a constant": (
+        "RP-1320",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
+        "and e.b = k.b where e.a = 3 and k.b = 'v3'",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "an aggregate over a class constant join with a further equality": (
+        "RP-1320",
+        _ANALYSED,
+        "explain (costs off) select count(*) from e join k on e.a = k.a "
+        "and e.b = k.b where e.a = 3",
+        [
+            "Aggregate",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant left join sorted under a limit": (
+        "RP-1320",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e left join k on e.a = k.a "
+        "where e.a = 3 order by e.b limit 5",
+        [
+            "Limit",
+            "  ->  Sort",
+            "        Sort Key: e.b",
+            "        ->  Nested Loop Left Join",
+            "              Join Filter: (e.a = k.a)",
+            "              ->  Seq Scan on e",
+            "                    Filter: (a = 3)",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (fixed, RP-1138): the plain LIMIT, an OFFSET, a
+    # LEFT join under a LIMIT, and the further equality written the other
+    # way round or repeated, each the Nested Loop the class leaves.
+    "a class constant join under a bare limit is a nested loop": (
+        "RP-1138",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 limit 2",
+        [
+            "Limit  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join under a sorted limit and offset is priced": (
+        "RP-1138",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 "
+        "order by e.b limit 2 offset 1",
+        [
+            "Limit  (cost=25.82..25.82 rows=1 width=6)",
+            "  ->  Sort  (cost=25.81..25.82 rows=1 width=6)",
+            "        Sort Key: e.b",
+            "        ->  Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "              ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "                    Filter: (a = 3)",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant left join under a limit is a nested loop": (
+        "RP-1138",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 limit 5",
+        [
+            "Limit  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=6)",
+            "        Join Filter: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join's further equality is priced in its join filter": (
+        "RP-1138",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and k.b = e.b "
+        "and e.b = k.b where k.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.b = k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "        Index Cond: (a = 3)",
         ],
     ),
@@ -4587,8 +4735,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
+    # Fixed in part (RP-1138 folds the repeat beside a class constant).
     "a join's on equality written twice beside a class constant": (
-        "RP-1314",
+        "RP-1314:fixed",
         _ANALYSED,
         "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a where e.a = 3",
         [
@@ -13402,6 +13551,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1138",
         "RP-1137",
         "RP-1150",
         "RP-1307",

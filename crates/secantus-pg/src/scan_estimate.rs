@@ -3551,6 +3551,15 @@ impl PgHandler {
     /// scans' and the join's estimates, the filters the class adds
     /// (`(alias, column)`), the outer key the WHERE fixed and the index
     /// each side reads (left, right).
+    ///
+    /// An ON with further equalities beside the fixed one keeps them as
+    /// join clauses (RP-1138): their classes hold no constant, so a hash
+    /// or merge join could use them, and the Nested Loop -- each pair
+    /// paying them as its join filter -- is the plan only where it is
+    /// cheaper beyond the fuzz factor than every hash and merge path
+    /// `add_path` keeps over the same two filtered scans. Then each further
+    /// equality's operands (`alias.column`, left then right) are returned
+    /// too, in ON order, for the loop's `Join Filter`; none without one.
     #[allow(clippy::type_complexity)]
     pub(crate) fn joined_implied_estimate(
         &self,
@@ -3563,10 +3572,31 @@ impl PgHandler {
         Vec<(String, String)>,
         (String, String),
         [Option<ScanIndex>; 2],
+        Vec<(String, String)>,
     )> {
-        let (mut a, mut b, more, filter, left_join, target_width) = self.joined_sides(sel)?;
-        if !more.is_empty() || a.table == b.table || filter.count != 0 || left_join {
+        let (mut a, mut b, mut more, filter, left_join, target_width) = self.joined_sides(sel)?;
+        // An equality the ON repeats is one more source of its class
+        // (`process_equivalence`), never a second clause: kept once.
+        let mut seen = std::collections::HashSet::new();
+        seen.insert((a.field.clone(), b.field.clone()));
+        more.retain(|(l, r)| seen.insert((l.field.clone(), r.field.clone())));
+        if more.len() > MORE_HASH_CLAUSES || a.table == b.table || filter.count != 0 || left_join {
             return None;
+        }
+        // Each further equality two plain columns of the two tables, in
+        // no class the fixed key's is in.
+        for (l, r) in &more {
+            if l.alias != a.alias
+                || r.alias != b.alias
+                || l.key_expr.is_some()
+                || r.key_expr.is_some()
+                || l.field == a.field
+                || r.field == b.field
+                || filter_names(&l.filter, &l.field)
+                || filter_names(&r.filter, &r.field)
+            {
+                return None;
+            }
         }
         let column = |p: &JoinedSide| {
             let def = self.lookup(&p.table)?;
@@ -3646,8 +3676,48 @@ impl PgHandler {
                 (w, None) => Some(w.3),
                 _ => None,
             };
-        let plan = secantus_pgplan::joincost::cheapest_nest_loop(sa, sb, 0.0);
-        let rows = costsize::clamp_row_est(sa.2 * sb.2);
+        // Each further equality one operator a pair (`cost_qual_eval`).
+        let qual = costsize::CPU_OPERATOR_COST * more.len() as f64;
+        let plan = secantus_pgplan::joincost::cheapest_nest_loop(sa, sb, qual);
+        let mut rows = costsize::clamp_row_est(sa.2 * sb.2);
+        let mut further = Vec::new();
+        if !more.is_empty() {
+            // The hash and merge paths over the further equalities, each
+            // side its scan under the class's constant.
+            let hashed = |p: &JoinedSide, side: &JoinedSide| {
+                self.hash_side_with(
+                    &side.table,
+                    &side.filter,
+                    &side.exprs,
+                    &p.field,
+                    &side.read,
+                    &side.above,
+                )
+            };
+            let mut sides = more
+                .iter()
+                .map(|(l, r)| Some((hashed(l, &a)?, hashed(r, &b)?)))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter();
+            let (ha, hb) = sides.next()?;
+            let rest: Vec<_> = sides.collect();
+            let mut kept = (Vec::new(), f64::NAN);
+            let _ = hash_join_of_with(ha, hb, &rest, false, false, filter, Some(&mut kept));
+            // Not priced where those paths were not.
+            if kept.0.is_empty() || !nest_loop_kept((plan.startup, plan.total), &kept.0) {
+                return None;
+            }
+            rows = kept.1;
+            let name = |p: &JoinedSide| {
+                let def = self.lookup(&p.table)?;
+                let c = def.columns.iter().find(|c| c.field() == p.field)?;
+                Some(format!("{}.{}", p.alias, c.name))
+            };
+            further = more
+                .iter()
+                .map(|(l, r)| Some((name(l)?, name(r)?)))
+                .collect::<Option<_>>()?;
+        }
         Some((
             plan,
             sa,
@@ -3661,6 +3731,7 @@ impl PgHandler {
             added,
             from,
             [ia, ib],
+            further,
         ))
     }
 
@@ -10096,6 +10167,33 @@ fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     ))
 }
 
+/// Whether a nested loop costing `nest` is the path `set_cheapest` takes
+/// beside the hash and merge paths `add_path` kept (`kept`, each
+/// `(startup, total)`; RP-1138): `compare_path_costs_fuzzily` with the
+/// 1.01 fuzz -- total first, the startup deciding between fuzzily equal
+/// totals -- and between fuzzily equal paths the 1.0000000001 fuzz, as
+/// [`hash_join_of`] weighs its own paths. The loop must displace every
+/// kept path, or one of them is the cheaper or the equal of it.
+fn nest_loop_kept(nest: (f64, f64), kept: &[(f64, f64)]) -> bool {
+    let better = |new: (f64, f64), old: (f64, f64), fuzz: f64| -> Option<bool> {
+        if new.1 > old.1 * fuzz {
+            Some(false)
+        } else if old.1 > new.1 * fuzz {
+            Some(true)
+        } else if new.0 > old.0 * fuzz {
+            Some(false)
+        } else if old.0 > new.0 * fuzz {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    kept.iter().all(|&old| match better(nest, old, 1.01) {
+        Some(w) => w,
+        None => better(nest, old, 1.000_000_000_1) == Some(true),
+    })
+}
+
 /// Whether a join clause over keys of these two types is one PostgreSQL
 /// hashes as priced here: one type, or two integer types (`e.a::bigint =
 /// e2.a`, RP-1032; `e.a = g.a` over an `int4` and an `int8` column,
@@ -10131,6 +10229,22 @@ fn hash_join_of(
     left_join: bool,
     redundant: bool,
     filter: JoinFilterCost,
+) -> Option<JoinEstimate> {
+    hash_join_of_with(a, b, more, left_join, redundant, filter, None)
+}
+
+/// [`hash_join_of`], also writing to `nest_kept` the cheapest total of the
+/// hash and merge paths `add_path` keeps and the join's rows, once they
+/// are priced: what a nested loop over the same two sides is weighed
+/// against (RP-1138).
+fn hash_join_of_with(
+    a: HashSide,
+    b: HashSide,
+    more: &[(HashSide, HashSide)],
+    left_join: bool,
+    redundant: bool,
+    filter: JoinFilterCost,
+    nest_kept: Option<&mut (Vec<(f64, f64)>, f64)>,
 ) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
     if (filter.count != 0 && redundant)
@@ -10371,6 +10485,9 @@ fn hash_join_of(
         if accept {
             kept.push((pick, cost));
         }
+    }
+    if let Some(out) = nest_kept {
+        *out = (kept.iter().map(|(_, cost)| *cost).collect(), rows);
     }
     let (pick, (s0, t0)) = kept.into_iter().reduce(|best, c| {
         if c.1 .1 < best.1 .1 || (c.1 .1 == best.1 .1 && c.1 .0 < best.1 .0) {
@@ -11211,5 +11328,27 @@ mod bounded_sort_tests {
             (format!("{s:.2}"), format!("{t:.2}"), r),
             ("19.16".into(), "19.41".into(), 100.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod nest_loop_kept_tests {
+    use super::nest_loop_kept;
+
+    /// The nested loop is the path kept where it is cheaper beyond the
+    /// 1.01 fuzz, or fuzzily as cheap and cheaper to start; a hash path
+    /// within the fuzz and cheaper to start keeps its place (RP-1138).
+    #[test]
+    fn fuzzy_total_then_startup() {
+        // Fuzzily equal totals, the loop far cheaper to start.
+        assert!(nest_loop_kept((0.28, 25.805), &[(8.3, 25.8076)]));
+        // Clearly cheaper in total.
+        assert!(nest_loop_kept((0.28, 20.0), &[(0.0, 25.0)]));
+        // Clearly dearer in total.
+        assert!(!nest_loop_kept((0.28, 30.0), &[(8.3, 25.0)]));
+        // Fuzzily equal totals, the hash path cheaper to start.
+        assert!(!nest_loop_kept((8.3, 25.805), &[(0.28, 25.8076)]));
+        // It must displace every kept path.
+        assert!(!nest_loop_kept((0.28, 25.0), &[(8.3, 25.1), (0.0, 20.0)]));
     }
 }
