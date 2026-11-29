@@ -1693,7 +1693,10 @@ Still different, all 77:
       over an `AND`, 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt:
       1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
       entry; this server leaves the field out for a pushed-down clause
-      that is not one plain predicate (a nested `$and` / `$or`; a range,
+      that is not one plain predicate (a nested `$or` beside the `$or`
+      over the branches' indexes: mongod caches `OR(a_1, b_1)` there and
+      does not push it, 9682, while this server plans differently -- the
+      item after this one; a range,
       `$in` or `$not` on one path is sized, and a clause pushed onto a
       branch's leading field too: 7061 for `{$or: [{a: 3}, {c: 5}], c:
       {$lt: 3}}` over `a_1`, `a_1_c_1` and `c_1`, 2026-11-29), an `$or` branch read through `AND_SORTED`, and an `AND_SORTED`
@@ -1703,6 +1706,18 @@ Still different, all 77:
       2026-11-14 (RM-436).
       Verify: none -- the remaining shapes have no measured mongod figure yet; probe one, then pin it in a gap test
       Backlog-ID: RM-694
+- [ ] **Two `$or` clauses plan differently from mongod.** For
+      `{$and: [{$or: [{a: 3}, {b: 5}]}, {$or: [{c: 1}, {c: {$gt: 5}}]}]}`
+      over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`, mongod 8.2.11 caches
+      `FETCH(filter: second $or) <- OR(a_1, b_1)` (9682 bytes on macOS
+      arm64); this server caches an `OR` of `OR`s over the compound
+      indexes, the second `$or` pushed into each branch, and sizes none.
+      Over `a_1`, `b_1` and `c_1` mongod caches `OR(a_1, b_1)` (5188) and
+      this server caches no entry at all. Both are the enumeration of a
+      contained `$or` (mongod's `plan_enumerator` / `OrPushdownTag`), so
+      read `rust-mongodb-explain` first. Found 2026-11-29 working RM-694.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_cache_mongods_plan_over_compound_indexes, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_over_single_field_indexes_are_cached, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_entry_reports_mongods_size
+      Backlog-ID: RM-894
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
 
