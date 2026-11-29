@@ -3274,16 +3274,36 @@ def test_no_launcher_runs_without_logical_replication_workers(tmp_path: Any) -> 
 # launcher has exited -- `initdb`'s scans, kept in the statistics file it
 # leaves -- with or without a launcher (`max_logical_replication_workers =
 # 0`), private clusters, 2026-11-26. No client backend reads pg_subscription,
-# so it is the one catalog whose count shows `initdb`'s alone.
-@pytest.mark.backlog("RP-1142")
+# so it is the one catalog whose count shows `initdb`'s alone. `initdb`'s
+# VACUUM FREEZE and ANALYZE are in the file too: once each for a shared
+# catalog, read from any database, and for template1's own catalogs, read
+# from template1 only (the postgres database's pg_class has no entry).
+# This server started a new store from nothing (fixed 2026-11-29: a new
+# store is seeded from `pg15_initdb_stats.txt`).
+@pytest.mark.backlog_fixed("RP-1142")
 def test_a_fresh_stores_statistics_hold_initdbs_scans(tmp_path: Any) -> None:
+    """Fixed: a new store's first start reads initdb's statistics."""
     from tests.test_rust_pgserver_slice import _Server
 
-    with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
-        got = conn.execute(
-            "select pg_stat_get_numscans('pg_subscription'::regclass::oid)"
-        ).fetchone()
+    counts = (
+        "select pg_stat_get_vacuum_count('{0}'::regclass::oid), "
+        "pg_stat_get_analyze_count('{0}'::regclass::oid), "
+        "pg_stat_get_last_vacuum_time('{0}'::regclass::oid) is not null, "
+        "pg_stat_get_autovacuum_count('{0}'::regclass::oid)"
+    )
+    with _Server(tmp_path) as server:
+        with _connect(_dsn(server), "fresh") as conn:
+            got = conn.execute(
+                "select pg_stat_get_numscans('pg_subscription'::regclass::oid)"
+            ).fetchone()
+            shared = conn.execute(counts.format("pg_subscription")).fetchone()
+            local = conn.execute(counts.format("pg_class")).fetchone()
+        with _connect(_dsn(server), "t1:template1") as conn:
+            template1 = conn.execute(counts.format("pg_class")).fetchone()
     assert got == (2,)
+    assert shared == (1, 1, True, 0)
+    assert local == (0, 0, False, 0)
+    assert template1 == (1, 1, True, 0)
 
 
 # Found while working RP-1096: PostgreSQL 15.20 (port 5415, 2026-11-26)

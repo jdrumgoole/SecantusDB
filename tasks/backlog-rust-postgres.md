@@ -1817,22 +1817,6 @@ a regression test.
       RP-1143).
       Verify: tests/backlog/test_rp_catalog_reads.py::test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin
       Backlog-ID: RP-1319
-- [ ] **A fresh store's statistics hold none of `initdb`'s counts.**
-      `initdb` leaves a statistics file, so a fresh PostgreSQL 15.20
-      cluster's first run already reads counts no session of its made:
-      `pg_stat_get_numscans('pg_subscription'::regclass)` is 2, with or
-      without a logical replication launcher (whose own scans are pending
-      until it exits, RP-1096), and no restart without a launcher moves it
-      (private clusters, 2026-11-26). Here a fresh store starts from
-      nothing: 0. pg_subscription is the clean measure, read by no client
-      backend; the busy catalogs (`pg_class`, `pg_database`, `pg_authid`)
-      read higher on PostgreSQL in a first session too, but a reading
-      holds that session's own scans, so `initdb`'s share of them is
-      still to be measured. The faithful fix seeds a new store's shared counts with
-      the statistics file `initdb` writes, as the catalogs' rows are
-      seeded with its heaps (found while working RP-1096).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_stores_statistics_hold_initdbs_scans
-      Backlog-ID: RP-1142
 - [ ] **`pg_stat_activity` lists no background process.** PostgreSQL
       15.20 (`autovacuum = on`) lists five, each with no database: the
       autovacuum launcher, background writer, checkpointer, walwriter and
