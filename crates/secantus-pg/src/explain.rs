@@ -281,6 +281,7 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             let mut node = if let Some(sub) = &sel.sub {
                 match sub.plan.as_ref() {
                     Statement::JoinRows(j) => join_tree(&j.tree, scan),
+                    Statement::CteScan(c) => cte_scan(c, &sub.alias, scan),
                     inner => {
                         let mut n = PlanNode::over(
                             format!("Subquery Scan on {}", display_alias(&sub.alias)),
@@ -380,6 +381,7 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             let source = if let Some(sub) = &agg.sub {
                 match sub.plan.as_ref() {
                     Statement::JoinRows(j) => join_tree(&j.tree, scan),
+                    Statement::CteScan(c) => cte_scan(c, &sub.alias, scan),
                     inner => PlanNode::over(
                         format!("Subquery Scan on {}", display_alias(&sub.alias)),
                         plan_tree(inner, scan),
@@ -747,6 +749,52 @@ pub(crate) fn window_stack(sel: &secantus_pgplan::Select) -> Option<Vec<WindowSt
     Some(steps)
 }
 
+thread_local! {
+    /// The CTEs the plan being drawn scans, each drawn once as the InitPlan
+    /// `CTE <name>` (RP-1158), by `CteScan::id`.
+    static CTE_PLANS: std::cell::RefCell<Vec<(u64, PlanNode)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A reference to a CTE PostgreSQL does not inline: `CTE Scan on c`, or
+/// `CTE Scan on c x` under another alias (`ExplainTargetRel`). Its body is
+/// drawn once, for [`take_cte_plans`].
+fn cte_scan(c: &secantus_pgplan::CteScan, alias: &str, scan: &ScanChooser<'_>) -> PlanNode {
+    let alias = display_alias(alias);
+    let mut n = if alias.is_empty() || alias == c.name {
+        PlanNode::new(format!("CTE Scan on {}", c.name))
+    } else {
+        PlanNode::new(format!("CTE Scan on {} {alias}", c.name))
+    };
+    n.props.push(("CTE Name".into(), c.name.clone()));
+    n.props.push((
+        "Alias".into(),
+        if alias.is_empty() {
+            c.name.clone()
+        } else {
+            alias
+        },
+    ));
+    if !CTE_PLANS.with(|p| p.borrow().iter().any(|(id, _)| *id == c.id)) {
+        let mut body = plan_tree(&c.plan, scan);
+        body.subplan_name = Some(format!("CTE {}", c.name));
+        CTE_PLANS.with(|p| p.borrow_mut().push((c.id, body)));
+    }
+    n
+}
+
+/// The CTE InitPlans the trees drawn since the last call scan, in the order
+/// first drawn, which is the query's: PostgreSQL attaches them to the
+/// plan's top node ahead of its other InitPlans (`SS_process_ctes` runs
+/// before any sublink is planned).
+pub(crate) fn take_cte_plans() -> Vec<PlanNode> {
+    CTE_PLANS
+        .with(|p| std::mem::take(&mut *p.borrow_mut()))
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect()
+}
+
 /// A join's key names are `alias<US>column`; a plan names only the alias.
 pub(crate) fn display_alias(name: &str) -> String {
     name.split(secantus_pgplan::joins::SEP)
@@ -826,6 +874,12 @@ fn side_uniqueness(
 fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
     match node {
         JoinNode::Lateral { .. } => PlanNode::new("Function Scan"),
+        JoinNode::Leaf { plan, def, .. } if matches!(plan.as_ref(), Statement::CteScan(_)) => {
+            let Statement::CteScan(c) = plan.as_ref() else {
+                unreachable!()
+            };
+            cte_scan(c, &def.name, scan)
+        }
         JoinNode::Leaf { plan, def, columns } => {
             let mut n = plan_tree(plan, scan);
             if n.name == "Result" && !def.name.is_empty() {
@@ -977,6 +1031,12 @@ pub(crate) fn unique_ify_semi_join(
 fn join_select_tree(j: &secantus_pgplan::JoinSelect, scan: &ScanChooser<'_>) -> PlanNode {
     let side = |(table, alias): &(String, String), sub: &Option<Box<Statement>>| {
         let mut n = match sub {
+            Some(plan) if matches!(plan.as_ref(), Statement::CteScan(_)) => {
+                let Statement::CteScan(c) = plan.as_ref() else {
+                    unreachable!()
+                };
+                return cte_scan(c, alias, scan);
+            }
             Some(plan) => {
                 let mut n = PlanNode::over(
                     format!("Subquery Scan on {}", display_alias(alias)),
@@ -6088,6 +6148,7 @@ pub(crate) fn attach_verbose_nested_join(
 
 fn is_scan_name(name: &str) -> bool {
     name.starts_with("Seq Scan on ")
+        || name.starts_with("CTE Scan on ")
         || name.starts_with("Bitmap Heap Scan on ")
         || name.starts_with("Index Scan using ")
         || name.starts_with("Index Only Scan using ")

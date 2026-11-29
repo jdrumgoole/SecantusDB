@@ -4291,6 +4291,22 @@ impl Printer<'_> {
         Some(())
     }
 
+    /// Put `s`'s own CTEs in scope by their columns, for printing a clause
+    /// of `s` outside a whole-query deparse.
+    fn push_statement_ctes(&mut self, s: &pg_query::protobuf::SelectStmt) -> Option<()> {
+        let Some(w) = &s.with_clause else {
+            return Some(());
+        };
+        for c in &w.ctes {
+            let Some(N::CommonTableExpr(cte)) = c.node.as_ref() else {
+                return None;
+            };
+            let cols = self.cte_columns(cte, w.recursive)?;
+            self.ctes.push((cte.ctename.clone(), cols));
+        }
+        Some(())
+    }
+
     fn with_clause(&mut self, w: &pg_query::protobuf::WithClause) -> Option<()> {
         self.indent += PRETTYINDENT_STD;
         self.buf.push(' ');
@@ -6142,6 +6158,9 @@ pub fn join_conditions_split(
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    // The statement's CTEs, which a join side's `CTE Scan` reads by
+    // their columns (RP-1158).
+    p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
     p.scopes.push(rtes);

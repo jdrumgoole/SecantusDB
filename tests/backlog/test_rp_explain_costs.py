@@ -3119,7 +3119,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1106): a view a query reads is pulled up and hashed on its ON, a
     # subquery's join keeps its own cond, and a MATERIALIZED CTE is a CTE
-    # Scan.
+    # Scan (RP-1158, fixed: it was a Subquery Scan with no Hash Cond).
     "a left join to a view a query reads hashes on its on": (
         "RP-1157",
         _REMOVABLE,
@@ -3303,7 +3303,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a materialized cte is a cte scan": (
-        "RP-1158",
+        "RP-1158:fixed",
         _REMOVABLE,
         "explain (costs off) with c as materialized (select 1 as a) select e.b from e "
         "left join c on c.a = e.a",

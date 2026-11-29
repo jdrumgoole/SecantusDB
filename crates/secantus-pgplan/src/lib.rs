@@ -631,6 +631,9 @@ pub enum Statement {
     /// The rows of a general JOIN, planned as a source: only ever the `plan`
     /// of a `SubSource`, never executed on its own.
     JoinRows(Box<joins::JoinRows>),
+    /// A reference to a CTE PostgreSQL does not inline (RP-1158): only ever
+    /// the `plan` of a `SubSource`.
+    CteScan(Box<CteScan>),
     /// `EXPLAIN [ANALYZE] [(options)] <statement>`.
     Explain {
         inner: Box<Statement>,
@@ -2722,6 +2725,94 @@ pub struct SubSource {
     /// `prune_outputs` replaced by NULL: the executor need not keep them in
     /// the rows it materialises (empty: none known).
     pub unread: Vec<bool>,
+}
+
+/// A reference to a CTE that `SS_process_ctes` does not inline
+/// (`inline_cte`'s test fails: MATERIALIZED, read more than once and not
+/// NOT MATERIALIZED, a volatile call in its body, or recursive), which
+/// PostgreSQL plans as an InitPlan `CTE <name>` and a `CTE Scan` at each
+/// reference: the body runs once per execution, into a tuplestore every
+/// reference reads (`ExecCteScan`), so a volatile call is evaluated once
+/// for all of them (RP-1158).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteScan {
+    /// The CTE's name, as `CTE c` and `CTE Scan on c` print it.
+    pub name: String,
+    /// Which CTE: every reference to one carries its id, and the executor
+    /// keeps the body's rows under it for the rest of the execution.
+    pub id: u64,
+    /// The planned body.
+    pub plan: Box<Statement>,
+}
+
+thread_local! {
+    /// The statement's CTEs `inline_ctes` substituted although PostgreSQL
+    /// does not inline them: `(name, body as substituted, id)`. A FROM
+    /// subquery whose body is one of these is that CTE's reference
+    /// (`plan_from_subquery`); the latest registration wins, as each
+    /// planning pass registers its WITH afresh. Cleared per statement.
+    static MATERIALIZED_CTES: std::cell::RefCell<Vec<(String, pg_query::protobuf::SelectStmt, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static NEXT_CTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Register which of `s`'s CTEs (`defs`, as `cte_defs` flattened them)
+/// PostgreSQL would not inline: each reference to one is a `CTE Scan` of
+/// rows its body produces once (RP-1158). A CTE nothing reads is dropped,
+/// as `SS_process_ctes` drops it. Called where the statement still holds
+/// every reference: `resolve_sublinks` replaces a subquery's before
+/// `inline_ctes` counts. One already registered keeps its id, so every
+/// planning pass over the statement reads the same rows.
+#[allow(clippy::type_complexity)]
+fn register_materialized_ctes(
+    s: &pg_query::protobuf::SelectStmt,
+    defs: &[(
+        String,
+        pg_query::protobuf::SelectStmt,
+        Vec<pg_query::protobuf::Node>,
+    )],
+) {
+    let recursive = s.with_clause.as_ref().is_some_and(|w| w.recursive);
+    for (cte, count) in join_removal::statement_ctes(s) {
+        if count == 0 || join_removal::inlined_cte(cte, count, recursive).is_some() {
+            continue;
+        }
+        let Some((name, body, _)) = defs.iter().find(|(n, _, _)| *n == cte.ctename) else {
+            continue;
+        };
+        MATERIALIZED_CTES.with(|m| {
+            let mut m = m.borrow_mut();
+            if !m.iter().any(|(n, b, _)| n == name && b == body) {
+                let id = NEXT_CTE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                m.push((name.clone(), body.clone(), id));
+            }
+        });
+    }
+}
+
+/// `plan`, the planned FROM subquery `body`, as the `CTE Scan` it is when
+/// `body` is a CTE PostgreSQL does not inline.
+fn as_cte_scan(body: &pg_query::protobuf::SelectStmt, plan: Statement) -> Statement {
+    match materialized_cte(body) {
+        Some((name, id)) => Statement::CteScan(Box::new(CteScan {
+            name,
+            id,
+            plan: Box::new(plan),
+        })),
+        None => plan,
+    }
+}
+
+/// The CTE whose substituted body `body` is, if PostgreSQL does not inline it.
+fn materialized_cte(body: &pg_query::protobuf::SelectStmt) -> Option<(String, u64)> {
+    MATERIALIZED_CTES.with(|m| {
+        m.borrow()
+            .iter()
+            .rev()
+            .find(|(_, b, _)| b == body)
+            .map(|(n, _, id)| (n.clone(), *id))
+    })
 }
 
 /// `generate_series(start, stop [, step])`, the only set-returning function
@@ -6365,6 +6456,7 @@ fn plan_query_node_inner(
     }
     if DEPTH.with(|d| d.replace(d.get() + 1)) == 0 {
         EXPANDED_VIEWS.with(|e| e.borrow_mut().clear());
+        MATERIALIZED_CTES.with(|e| e.borrow_mut().clear());
         EXPANDED_SYSTEM_VIEWS.with(|e| e.borrow_mut().clear());
         ALIASED_TABLES.with(|e| e.borrow_mut().clear());
     }
@@ -26060,6 +26152,12 @@ fn resolve_sublinks_in_select_scoped(
         // now, with their bodies RESOLVED, so a subquery that copies them in
         // never resolves them a second time.
         if !with.recursive {
+            if let Ok(defs) = cte_defs(with) {
+                register_materialized_ctes(s, &defs);
+            }
+            let Some(with) = s.with_clause.as_ref() else {
+                return Ok(());
+            };
             let ctes = with.ctes.clone();
             VISIBLE_CTES.with(|v| v.borrow_mut().extend(ctes));
         }
@@ -28877,6 +28975,7 @@ fn inline_ctes(s: &pg_query::protobuf::SelectStmt) -> Result<pg_query::protobuf:
     // reference the ones written before it -- and only those: PostgreSQL scopes
     // a non-recursive WITH that way too.
     let defs = cte_defs(with)?;
+    register_materialized_ctes(s, &defs);
     // Its own items are the ones substituted, so they hide nothing.
     let mut bare = s.clone();
     bare.with_clause = None;
@@ -31921,6 +32020,7 @@ fn plan_from_subquery(
     }
     let plan = plan_select(inner, lookup, params)?;
     let mut def = sub_plan_def(&plan, lookup)?;
+    let plan = as_cte_scan(inner, plan);
     // `(select ...) s(a, b)` renames the outputs POSITIONALLY. The executor
     // materialises rows positionally too, so the rename needs nothing else;
     // PostgreSQL answers 42P10 when more names are given than the subquery has
@@ -32601,7 +32701,7 @@ fn plan_join_select(
                     .as_ref()
                     .map(|a| a.aliasname.clone())
                     .ok_or_else(|| Error::Unsupported("a JOIN subquery without an alias".into()))?;
-                let stmt = plan_select(inner, lookup, params)?;
+                let stmt = as_cte_scan(inner, plan_select(inner, lookup, params)?);
                 Ok(((String::new(), alias), Some(Box::new(stmt))))
             }
             _ => Err(Error::Unsupported("this JOIN side".into())),
@@ -33043,6 +33143,7 @@ pub fn sub_plan_def(
 ) -> Result<TableDef> {
     match stmt {
         Statement::JoinRows(j) => Ok(j.def.clone()),
+        Statement::CteScan(c) => sub_plan_def(&c.plan, lookup),
         Statement::Aggregate(agg) => aggregate_output_def(agg),
         Statement::Select(sel) => select_output_def(sel, lookup),
         Statement::SetOp(set) => set_op_output_def(set, lookup),
@@ -56360,12 +56461,48 @@ fn explain_scan_quals(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<Vec<(String, Option<String>)>> {
     let (table, where_clause) = scan_where(query)?;
-    let mut def = lookup(&table)?;
+    let mut def = match scanned_cte_def(query, &table, lookup) {
+        Some(def) => def,
+        None => lookup(&table)?,
+    };
     // An aliased relation is in scope under its alias alone (RP-967).
     if let Some(alias) = scan_alias(query) {
         def.name = alias;
     }
     ruleutils::explain_conjuncts(where_clause, &def)
+}
+
+/// The output columns of `name`, when it is one of the SELECT's own CTEs
+/// that PostgreSQL does not inline: its `CTE Scan` filters by the WHERE
+/// over them (RP-1158). A CTE of the name hides a table of it.
+fn scanned_cte_def(
+    query: &N,
+    name: &str,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<TableDef> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    let with = s.with_clause.as_ref()?;
+    let (cte, count) = join_removal::statement_ctes(s)
+        .into_iter()
+        .find(|(c, _)| c.ctename == name)?;
+    if join_removal::inlined_cte(cte, count, with.recursive).is_some() {
+        return None;
+    }
+    let defs = cte_defs(with).ok()?;
+    let (_, body, colnames) = defs.iter().find(|(n, _, _)| n == name)?;
+    let planned = correlated::without_side_effects(|| plan_select(body, lookup, &[])).ok()?;
+    let mut def = sub_plan_def(&planned, lookup).ok()?;
+    for (c, n) in def
+        .columns
+        .iter_mut()
+        .zip(colnames.iter().filter_map(alias_colname))
+    {
+        c.name = n;
+    }
+    def.name = name.to_string();
+    Some(def)
 }
 
 /// A SELECT over one aliased relation: the alias its scan names after
