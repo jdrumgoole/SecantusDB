@@ -213,3 +213,81 @@ def test_explain_expression_index_with_a_filter(dsn: str) -> None:
         "  Index Cond: (lower(t) = 'x1'::text)",
         "  Filter: (b < 0)",
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1342")
+def test_an_excluded_bpchar_reports_the_exclusion(dsn: str) -> None:
+    """An all-`=` EXCLUDE over an unsized `bpchar` is enforced through the
+    trimmed expression index, and its violation is 23P01 on 15.20. Here it
+    was 23505, the unique constraint's message."""
+    table = f"ex_bp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {table} (a bpchar, n int, exclude using btree (a with =))")
+        try:
+            c.execute(f"insert into {table} values ('m', 1)")
+            with pytest.raises(psycopg.errors.ExclusionViolation) as e:
+                c.execute(f"insert into {table} values ('m', 2)")
+            assert e.value.diag.message_primary == (
+                f'conflicting key value violates exclusion constraint "{table}_a_excl"'
+            )
+            assert e.value.diag.message_detail == (
+                "Key (a)=(m) conflicts with existing key (a)=(m)."
+            )
+        finally:
+            c.execute(f"drop table {table}")
+
+
+@pytest.mark.backlog_fixed("RP-1343")
+def test_a_written_bpchar_key_violation_names_its_column(dsn: str) -> None:
+    """A duplicate unsized `bpchar` PRIMARY KEY's DETAIL names the column,
+    `Key (a)=(k) already exists.` on 15.20. Here it named the stored
+    field, `Key (_id)=(k)`, since the written-key layout keeps the key in
+    `_id` and the value under the column's name."""
+    table = f"pk_bp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {table} (a bpchar primary key)")
+        try:
+            c.execute(f"insert into {table} values ('k')")
+            with pytest.raises(psycopg.errors.UniqueViolation) as e:
+                c.execute(f"insert into {table} values ('k')")
+            assert e.value.diag.message_detail == "Key (a)=(k) already exists."
+        finally:
+            c.execute(f"drop table {table}")
+
+
+@pytest.mark.backlog("RP-1340")
+def test_a_unique_violation_shows_the_new_value_as_written(dsn: str) -> None:
+    """Over an unsized `bpchar` holding `'k'`, inserting `'k  '` is refused,
+    and 15.20's DETAIL shows the new row's value as written. Here it shows
+    the storage index's key, trimmed: `Key (a)=(k) already exists.`"""
+    table = f"uq_bp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {table} (a bpchar unique, p bpchar primary key)")
+        try:
+            c.execute(f"insert into {table} values ('k', 'k')")
+            with pytest.raises(psycopg.errors.UniqueViolation) as e:
+                c.execute(f"insert into {table} values ('k  ', 'q')")
+            assert e.value.diag.message_detail == "Key (a)=(k  ) already exists."
+            with pytest.raises(psycopg.errors.UniqueViolation) as e:
+                c.execute(f"insert into {table} values ('z', 'k  ')")
+            assert e.value.diag.message_detail == "Key (p)=(k  ) already exists."
+        finally:
+            c.execute(f"drop table {table}")
+
+
+@pytest.mark.backlog("RP-1341")
+def test_a_composite_key_member_keeps_its_blanks(dsn: str) -> None:
+    """A member of a composite PRIMARY KEY over an unsized `bpchar` keeps
+    its value as written on 15.20 (`octet_length` 2 for `'a '`), while the
+    key ignores the blanks. Here the member is stored trimmed inside `_id`."""
+    table = f"ck_bp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {table} (a bpchar, b bpchar, primary key (a, b))")
+        try:
+            c.execute(f"insert into {table} values ('k', 'a ')")
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                c.execute(f"insert into {table} values ('k  ', 'a')")
+            got = c.execute(f"select octet_length(a), octet_length(b) from {table}").fetchall()
+            assert got == [(1, 2)]
+        finally:
+            c.execute(f"drop table {table}")

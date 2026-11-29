@@ -1700,7 +1700,30 @@ fn row_id(d: &Document) -> Bson {
 /// through `$getField` (a composite key's `_id.a` is a real path, and is
 /// not); and the value goes in `$eq`, because a document value
 /// such as `{"$regex": ...}` beside a bare name is read as operators too.
+///
+/// A `bpchar` key is matched by `bpchareq`, which ignores trailing blanks
+/// (RP-693): the value is trimmed, and a column keeping its values as
+/// written (`Column::keeps_written_bpchar`) is matched with any run of
+/// trailing blanks after it.
 fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bson) {
+    let bpchar = def.columns.iter().find(|c| {
+        c.pg_type == "bpchar"
+            && (c.field() == field || (field == "_id" && c.is_written_bpchar_key()))
+    });
+    if let (Some(c), Bson::String(v)) = (bpchar, value) {
+        let trimmed = v.trim_end_matches(' ');
+        if c.keeps_written_bpchar()
+            && field != "_id"
+            && !secantus_pgplan::is_literal_only_column_field(def, field)
+        {
+            let pattern = format!("^{} *$", regex::escape(trimmed));
+            filter.insert(field, bson::doc! { "$regex": pattern });
+            return;
+        }
+        if trimmed.len() != v.len() {
+            return insert_key_eq(def, filter, field, &Bson::String(trimmed.to_string()));
+        }
+    }
     if secantus_pgplan::is_literal_only_column_field(def, field) {
         let clause = bson::doc! { "$expr": { "$eq": [
             { "$getField": { "field": { "$literal": field }, "input": "$$ROOT" } },
@@ -19418,25 +19441,42 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), &def.name, &Document::new())
             .map_err(|e| Self::storage_err("could not read", e))?;
+        // A `bpchar` key is compared by `bpchareq`, without the trailing
+        // blanks an unsized value keeps (RP-693); the DETAIL shows it as
+        // written.
+        let bpchar: Vec<bool> = u
+            .columns
+            .iter()
+            .map(|c| def.column(c).is_some_and(|c| c.pg_type == "bpchar"))
+            .collect();
         let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
         for raw in &rows {
             let row: Document =
                 decode_doc(raw).map_err(|e| Self::storage_err("could not decode", e))?;
             let mut key = Vec::with_capacity(fields.len());
+            let mut compared = Vec::with_capacity(fields.len());
             let mut has_null = false;
-            for f in &fields {
+            for (f, bp) in fields.iter().zip(&bpchar) {
                 match row.get(f) {
                     None | Some(Bson::Null) => {
                         has_null = true;
                         break;
                     }
-                    Some(v) => key.push(secantus_pgplan::value_text(v)),
+                    Some(v) => {
+                        let text = secantus_pgplan::value_text(v);
+                        compared.push(if *bp {
+                            text.trim_end_matches(' ').to_string()
+                        } else {
+                            text.clone()
+                        });
+                        key.push(text);
+                    }
                 }
             }
             if has_null {
                 continue;
             }
-            if !seen.insert(key.clone()) {
+            if !seen.insert(compared) {
                 return Err(Self::constraint_error(
                     "23505",
                     format!(
@@ -20026,6 +20066,17 @@ impl PgHandler {
             // unsized `bpchar` exactly where `bpcharcmp` ignores trailing
             // blanks (RP-693): the UNIQUE index is an expression index over
             // the columns' keys instead.
+            let mut ci = ci;
+            ci.expressions = ci.columns.iter().map(|(c, _)| quote_ident(c)).collect();
+            return self.create_expression_index(&def, &name, &ci);
+        }
+        if ci.columns.iter().any(|(c, _)| {
+            def.column(c)
+                .is_some_and(secantus_pgcatalog::Column::keeps_written_bpchar)
+        }) {
+            // A column keeping its `bpchar` value as written: a btree over
+            // `bpcharcmp` keys it with its trailing blanks trimmed, which
+            // the expression index's field holds (RP-693).
             let mut ci = ci;
             ci.expressions = ci.columns.iter().map(|(c, _)| quote_ident(c)).collect();
             return self.create_expression_index(&def, &name, &ci);
@@ -29385,8 +29436,19 @@ impl PgHandler {
                     continue;
                 }
             }
-            let (set, unset) = secantus_pgplan::on_conflict_row_sets(set_exprs, &env)
-                .map_err(|e| Self::err(&e))?;
+            // A column keeping its `bpchar` value as written keeps an
+            // assigned one's blanks, and a written key's `_id` follows it,
+            // trimmed (RP-693).
+            let as_written: Vec<String> = def
+                .columns
+                .iter()
+                .filter(|c| c.keeps_written_bpchar())
+                .map(|c| c.field())
+                .collect();
+            let (mut set, unset) =
+                secantus_pgplan::on_conflict_row_sets(set_exprs, &env, &as_written)
+                    .map_err(|e| Self::err(&e))?;
+            def.derive_bpchar_keys(&mut set);
             let mut after = existing.clone();
             for (k, v) in &set {
                 after.insert(k.clone(), v.clone());
@@ -29841,11 +29903,27 @@ impl PgHandler {
                     Some(v) => secantus_pgplan::value_text(v),
                     None => String::new(),
                 };
-                let mut info = ErrorInfo::new(
-                    "ERROR".into(),
-                    "23505".into(),
-                    format!("duplicate key value violates unique constraint \"{name}\""),
-                );
+                // An all-`=` EXCLUDE over a column keyed through an
+                // expression index (an unsized `bpchar`, RP-693) is reported
+                // as the exclusion constraint it is (23P01), as the plain
+                // index's violation is.
+                let exclusion = def
+                    .unique_constraints
+                    .iter()
+                    .any(|u| u.name == name && u.exclusion);
+                let mut info = if exclusion {
+                    ErrorInfo::new(
+                        "ERROR".into(),
+                        "23P01".into(),
+                        format!("conflicting key value violates exclusion constraint \"{name}\""),
+                    )
+                } else {
+                    ErrorInfo::new(
+                        "ERROR".into(),
+                        "23505".into(),
+                        format!("duplicate key value violates unique constraint \"{name}\""),
+                    )
+                };
                 // The key SQL is `pg_get_indexdef`'s, which wraps a bare
                 // expression in a second pair of parentheses; the error's
                 // key list shows it with one (`Key ((a + b))=...`).
@@ -29858,10 +29936,14 @@ impl PgHandler {
                             .unwrap_or(k)
                     })
                     .collect();
-                info.detail = Some(format!(
-                    "Key ({})=({shown}) already exists.",
-                    keys.join(", ")
-                ));
+                info.detail = Some(if exclusion {
+                    format!(
+                        "Key ({cols})=({shown}) conflicts with existing key ({cols})=({shown}).",
+                        cols = keys.join(", ")
+                    )
+                } else {
+                    format!("Key ({})=({shown}) already exists.", keys.join(", "))
+                });
                 info.schema = Some(Self::schema_of(def));
                 info.table = Some(table.split_once('.').map_or(table, |(_, n)| n).to_string());
                 info.constraint = Some(name);
@@ -29897,7 +29979,8 @@ impl PgHandler {
             .map(|f| {
                 def.columns
                     .iter()
-                    .find(|c| &c.field() == f)
+                    // A written-`bpchar` key is `_id`, trimmed (RP-693).
+                    .find(|c| &c.field() == f || (f == "_id" && c.is_written_bpchar_key()))
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| f.clone())
             })
@@ -35028,7 +35111,22 @@ impl PgHandler {
             let mut key = Document::new();
             let mut single = Bson::Null;
             for (col, field) in &old {
-                let v = d.remove(field).unwrap_or(Bson::Null);
+                // A written-`bpchar` key keeps its value as written in its
+                // field; every `bpchar` key is `_id` trimmed, the key
+                // `bpchareq` compares (RP-693). A column kept as written
+                // brings its blanks to a key that is not.
+                let column = def.column(col);
+                let v = if column.is_some_and(|c| c.is_written_bpchar_key()) {
+                    d.get(field).cloned().unwrap_or(Bson::Null)
+                } else {
+                    d.remove(field).unwrap_or(Bson::Null)
+                };
+                let v = match v {
+                    Bson::String(s) if column.is_some_and(|c| c.pg_type == "bpchar") => {
+                        Bson::String(s.trim_end_matches(' ').to_string())
+                    }
+                    v => v,
+                };
                 if composite {
                     key.insert(col.clone(), v);
                 } else {
@@ -54080,11 +54178,24 @@ impl PgHandler {
         values: &[Bson],
         pending: &[Document],
     ) -> PgWireResult<bool> {
+        // A `bpchar` key compares without its trailing blanks (RP-693).
+        let trim = |v: &Bson| match v {
+            Bson::String(s) => Bson::String(s.trim_end_matches(' ').to_string()),
+            v => v.clone(),
+        };
         let matches = |r: &Document| {
-            ref_fields
-                .iter()
-                .zip(values)
-                .all(|(f, v)| r.get(f).is_some_and(|x| key_values_equal(x, v)))
+            ref_fields.iter().zip(values).all(|(f, v)| {
+                r.get(f).is_some_and(|x| {
+                    key_values_equal(x, v)
+                        || (matches!((x, v), (Bson::String(_), Bson::String(_)))
+                            && key_values_equal(&trim(x), &trim(v))
+                            && parent.columns.iter().any(|c| {
+                                c.pg_type == "bpchar"
+                                    && (c.field() == *f
+                                        || (f == "_id" && c.is_written_bpchar_key()))
+                            }))
+                })
+            })
         };
         if pending.iter().any(matches) {
             return Ok(true);
@@ -54717,7 +54828,7 @@ impl PgHandler {
                     Some(expr) => {
                         self.eval_constant_sql(&format!("SELECT ({expr})::{}", column.pg_type))
                     }
-                    None => Ok(column.default.clone().unwrap_or(Bson::Null)),
+                    None => Ok(typed_default(column)?.unwrap_or(Bson::Null)),
                 }
             }),
             _ if self.deferred_now(&fk.name, fk.deferrable, fk.initially_deferred) => {
@@ -54773,6 +54884,24 @@ impl PgHandler {
                 for (f, v) in fields.iter().zip(&old) {
                     insert_key_eq(&child, &mut child_filter, f, v);
                 }
+                // A cascade writes the parent's new value, which a
+                // written-`bpchar` key keeps as written in its own field
+                // where `_id` holds it trimmed (RP-693).
+                let cascaded: Vec<Bson> = new
+                    .iter()
+                    .zip(&fk.ref_columns)
+                    .map(|(v, c)| match def.column(c) {
+                        Some(col) if col.is_written_bpchar_key() => {
+                            after.get(col.field()).cloned().unwrap_or_else(|| v.clone())
+                        }
+                        _ => v.clone(),
+                    })
+                    .collect();
+                let cascaded = if cascaded.len() == new.len() {
+                    cascaded
+                } else {
+                    new
+                };
                 self.apply_referential_action(
                     def,
                     &child,
@@ -54781,7 +54910,7 @@ impl PgHandler {
                     &fields,
                     &old,
                     &child_filter,
-                    Some(&new),
+                    Some(&cascaded),
                 )?;
             }
         }
@@ -54860,7 +54989,15 @@ fn typed_default(column: &Column) -> PgWireResult<Option<Bson>> {
     let Some(default) = column.default.as_ref() else {
         return Ok(None);
     };
-    secantus_pgplan::fit_assigned_length(default.clone(), &column.pg_type, column.typmod)
+    // An unsized `bpchar` DEFAULT keeps its blanks as written, but for a
+    // key column stored trimmed (RP-693).
+    let default = match default {
+        Bson::String(s) if column.pg_type == "bpchar" && !column.keeps_written_bpchar() => {
+            Bson::String(s.trim_end_matches(' ').to_string())
+        }
+        v => v.clone(),
+    };
+    secantus_pgplan::fit_assigned_length(default, &column.pg_type, column.typmod)
         .map(Some)
         .map_err(|e| PgHandler::err(&e))
 }
@@ -57572,12 +57709,22 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                 }
                 None => values,
             };
+            // `bpchar_smaller` / `bpchar_larger` compare by `bpcharcmp`,
+            // without the trailing blanks an unsized value keeps, and keep
+            // the value already held on a tie (RP-693).
+            let bpchar = item.source_type.as_deref() == Some("bpchar");
             let mut best: Option<&Bson> = None;
             for v in values {
                 best = Some(match best {
                     None => v,
                     Some(cur) => {
-                        let cmp = compare_values(v, cur);
+                        let cmp = match (v, cur) {
+                            (Bson::String(a), Bson::String(b)) if bpchar => compare_values(
+                                &Bson::String(a.trim_end_matches(' ').to_string()),
+                                &Bson::String(b.trim_end_matches(' ').to_string()),
+                            ),
+                            _ => compare_values(v, cur),
+                        };
                         let take = if item.func == AggFunc::Min {
                             cmp == Ordering::Less
                         } else {

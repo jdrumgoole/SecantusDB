@@ -1,6 +1,8 @@
 """A `bpchar` PRIMARY KEY on the Rust PostgreSQL server: keyed by the value
 with its trailing blanks trimmed, while the row keeps the value as written
-(RP-693, steps 1-3).
+(RP-693, steps 1-3); and since step 5 every unsized `bpchar` column keeps
+its value as written, its UNIQUE, CREATE INDEX, foreign keys, DISTINCT and
+grouping comparing it without the blanks.
 
 PostgreSQL compares `bpchar` with `bpchareq` / `bcTruelen`, which ignore
 trailing blanks, so `'k'` and `'k  '` are the same key; but an unsized
@@ -509,3 +511,167 @@ def test_a_char_n_column_is_estimated_from_its_statistics(
         ]
     finally:
         c.execute("drop table ck, cr")
+
+
+def test_an_unsized_bpchar_column_keeps_its_blanks(connection: psycopg.Connection) -> None:
+    """RP-693 step 5: a plain unsized `bpchar` column stores the value as
+    written, and every comparison, DISTINCT, grouping and join still ignores
+    the trailing blanks (`bpchareq`). This server had stored it trimmed."""
+    c = connection
+    c.execute("create table p (a bpchar, n int)")
+    c.execute("insert into p values ('xy ', 1), ('xy', 2), ('z', 3)")
+    _copy(c, "p", "xy  \t4\n")
+    assert _rows(c, "select n, octet_length(a) from p order by n") == [
+        (1, 3),
+        (2, 2),
+        (3, 1),
+        (4, 4),
+    ]
+    for where, want in (
+        ("a = 'xy'", [(1,), (2,), (4,)]),
+        ("a = 'xy  '", [(1,), (2,), (4,)]),
+        ("a in ('xy', 'q')", [(1,), (2,), (4,)]),
+        ("a::text = 'xy'", [(1,), (2,), (4,)]),
+        ("a < 'xz'", [(1,), (2,), (4,)]),
+        ("a = 'xy' and n > 1", [(2,), (4,)]),
+        ("a = any(array['xy', 'z']::bpchar[])", [(1,), (2,), (3,), (4,)]),
+    ):
+        assert _rows(c, f"select n from p where {where} order by n") == want, where
+    assert _rows(c, "select distinct a from p order by 1") == [("xy ",), ("z",)]
+    assert _rows(c, "select a, count(*)::int from p group by a order by 1") == [
+        ("xy ", 3),
+        ("z", 1),
+    ]
+    assert _rows(c, "select distinct on (a) a, n from p order by a, n desc") == [
+        ("xy  ", 4),
+        ("z", 3),
+    ]
+    assert _rows(c, "select p.n, q.n from p join p q on p.a = q.a where p.n = 1 order by 2") == [
+        (1, 1),
+        (1, 2),
+        (1, 4),
+    ]
+    # `bpchar_smaller` keeps the value it holds on a tie.
+    assert _rows(c, "select max(a), min(a), count(distinct a)::int from p") == [("z", "xy ", 2)]
+    assert _rows(c, "update p set a = a || '  ' where n = 3 returning octet_length(a)") == [(3,)]
+    c.execute("create table ct as select 'xy '::bpchar a, 'q '::varchar v")
+    assert _rows(c, "select octet_length(a), octet_length(v) from ct") == [(3, 2)]
+    c.execute("create table c3 (a char(3))")
+    c.execute("insert into c3 values ('ab ')")
+    assert _rows(c, "select octet_length(a), a = 'ab' from c3") == [(3, True)]
+
+
+def test_a_default_and_an_added_column_keep_their_blanks(connection: psycopg.Connection) -> None:
+    c = connection
+    c.execute("create table d (a bpchar default 'x  ', n int)")
+    c.execute("insert into d (n) values (1)")
+    c.execute("insert into d values (default, 2)")
+    c.execute("alter table d add column c bpchar default 'd  '")
+    assert _rows(c, "select n, octet_length(a), octet_length(c) from d order by n") == [
+        (1, 3, 3),
+        (2, 3, 3),
+    ]
+
+
+def test_every_unique_over_an_unsized_bpchar_ignores_the_blanks(
+    connection: psycopg.Connection,
+) -> None:
+    c = connection
+    for ddl in (
+        "create table u (a bpchar unique, n int)",
+        "create table u (a bpchar unique deferrable initially deferred, n int)",
+        "create table u (a bpchar unique deferrable, n int)",
+        "create table u (a bpchar, n int, unique nulls not distinct (a))",
+        "create table u (a bpchar, n int, unique (a, n))",
+    ):
+        c.execute(ddl)
+        c.execute("insert into u values ('m ', 1)")
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            c.execute("insert into u values ('m', 1)")
+        c.execute("drop table u")
+    c.execute("create table u (a bpchar, n int)")
+    c.execute("create unique index u_a on u (a) where n > 0")
+    c.execute("insert into u values ('m ', 1)")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        c.execute("insert into u values ('m', 2)")
+    c.execute("insert into u values ('m', -1)")
+    c.execute("create table oc (a bpchar unique, n int)")
+    c.execute("insert into oc values ('m ', 1)")
+    assert _rows(
+        c,
+        "insert into oc values ('m', 3) on conflict (a) do update set n = 30 "
+        "returning octet_length(a), n",
+    ) == [(2, 30)]
+    assert _rows(
+        c,
+        "insert into oc values ('m', 3) on conflict (a) do update set a = 'mm  ' "
+        "returning octet_length(a), n",
+    ) == [(4, 30)]
+
+
+def test_foreign_keys_over_columns_keeping_their_blanks(connection: psycopg.Connection) -> None:
+    c = connection
+    c.execute("create table fp (a bpchar primary key)")
+    c.execute("insert into fp values ('x  ')")
+    c.execute("create table fc (r bpchar references fp on delete cascade on update cascade, n int)")
+    c.execute("insert into fc values ('x', 1), ('x ', 2)")
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        c.execute("insert into fc values ('y ', 3)")
+    assert _rows(c, "select n, octet_length(r) from fc order by n") == [(1, 1), (2, 2)]
+    assert _rows(c, "update fp set a = 'w ' returning octet_length(a)") == [(2,)]
+    # The cascade writes the parent's new value as written.
+    assert _rows(c, "select n, r, octet_length(r) from fc order by n") == [
+        (1, "w ", 2),
+        (2, "w ", 2),
+    ]
+    c.execute("delete from fp where a = 'w'")
+    assert _rows(c, "select count(*)::int from fc") == [(0,)]
+    c.execute("create table fu (a bpchar unique, n int)")
+    c.execute("insert into fu values ('u  ', 1)")
+    c.execute("create table fuc (r bpchar references fu (a), n int)")
+    c.execute("insert into fuc values ('u', 1), ('u ', 2)")
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        c.execute("insert into fuc values ('v', 3)")
+
+
+def test_a_key_added_and_dropped_over_a_column_keeping_its_blanks(
+    connection: psycopg.Connection,
+) -> None:
+    c = connection
+    c.execute("create table ap (a bpchar, b int)")
+    c.execute("insert into ap values ('k  ', 1), ('j', 2)")
+    c.execute("alter table ap add primary key (a)")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        c.execute("insert into ap values ('k', 3)")
+    assert _rows(c, "select octet_length(a), b from ap order by b") == [(3, 1), (1, 2)]
+    assert _rows(c, "select b from ap where a = 'k'") == [(1,)]
+    c.execute("alter table ap drop constraint ap_pkey")
+    c.execute("insert into ap values ('k ', 4)")
+    assert _rows(c, "select b, octet_length(a) from ap where a = 'k' order by b") == [
+        (1, 3),
+        (4, 2),
+    ]
+
+
+def test_a_plain_index_on_an_unsized_bpchar_keys_it_trimmed(
+    connection: psycopg.Connection,
+) -> None:
+    """A CREATE INDEX on an unsized `bpchar` is a btree over `bpcharcmp`:
+    `a = 'k'` is an Index Scan that finds `'k  '` (15.19)."""
+    c = connection
+    c.execute("create table o (a bpchar, n int)")
+    c.execute("create index o_a on o (a)")
+    c.execute("insert into o values (E'xy\\t', 1), ('xy ', 2), ('xy', 3), ('xy!', 4)")
+    assert _rows(c, "select n from o where a = 'xy' order by n") == [(2,), (3,)]
+    assert _rows(c, "select n from o order by a, n") == [(2,), (3,), (1,), (4,)]
+    assert _rows(c, "select n from o where a > 'xy' order by n") == [(1,), (4,)]
+    c.execute("create table ix (a bpchar, b int)")
+    c.execute("insert into ix select 'k'||i, i from generate_series(1, 2000) i")
+    c.execute("insert into ix values ('k  ', -1)")
+    c.execute("create index ix_a on ix (a)")
+    c.execute("analyze ix")
+    assert [r[0] for r in c.execute("explain (costs off) select b from ix where a = 'k'")] == [
+        "Index Scan using ix_a on ix",
+        "  Index Cond: (a = 'k'::bpchar)",
+    ]
+    assert _rows(c, "select b from ix where a = 'k'") == [(-1,)]

@@ -4239,6 +4239,10 @@ pub struct Update {
     /// keeps its trailing blanks, and `_id` is derived from it trimmed
     /// (RP-693).
     pub bpchar_key: Option<String>,
+    /// The fields of the columns that keep an unsized `bpchar` value as
+    /// written (`Column::keeps_written_bpchar`), the key's among them: a
+    /// value a row expression assigns to one keeps its blanks (RP-693).
+    pub written_bpchar: Vec<String>,
 }
 
 /// A write's joined-row values for RETURNING: (hidden field, expression
@@ -10610,7 +10614,7 @@ fn plan_added_column(
                 column.set_default_sql(None);
                 match default_value_or_expr(raw, &ty, params)? {
                     DefaultSpec::Value(v) => {
-                        column.default = Some(v);
+                        column.default = Some(bpchar_default_as_written(&column, raw, v));
                         column.set_default_sql(ruleutils_default(raw));
                     }
                     DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
@@ -11208,9 +11212,19 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             // stored row's values to match.
             let composite = columns.len() > 1;
             for c in def.columns.iter_mut().filter(|c| columns.contains(&c.name)) {
+                // A column keeping its `bpchar` value as written takes the
+                // written-key layout, as a CREATE TABLE key does: the row
+                // keeps the value under the column's name and `_id` is it
+                // trimmed (RP-693). One stored trimmed moves into `_id`.
+                let written =
+                    !composite && c.keeps_written_bpchar() && c.takes_written_bpchar_key();
                 c.pk = true;
                 c.nullable = false;
-                c.field_override = composite.then(|| format!("_id.{}", c.name));
+                c.field_override = if composite {
+                    Some(format!("_id.{}", c.name))
+                } else {
+                    written.then(|| c.name.clone())
+                };
             }
         }
         AlterTableAction::AddForeignKey { fk, .. } => def.foreign_keys.push(fk.clone()),
@@ -14422,7 +14436,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
         column.extra.remove("default_from_domain");
         match cooked_default_value_or_expr(&raw, &underlying, &[])? {
             DefaultSpec::Value(v) => {
-                column.default = Some(v);
+                column.default = Some(bpchar_default_as_written(column, &raw, v));
                 column.set_default_sql(ruleutils_default(&raw));
             }
             DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
@@ -16311,9 +16325,9 @@ pub fn insert_row_typed(
         // the column back could not parse it as a date.
         let value = if already_stored {
             value
-        } else if column.is_written_bpchar_key() && matches!(value, Bson::String(_)) {
-            // An unsized `bpchar` key keeps the text as written: `bpcharin`
-            // at typmod -1 drops no blanks, and a text or varchar value
+        } else if column.keeps_written_bpchar() && matches!(value, Bson::String(_)) {
+            // An unsized `bpchar` keeps the text as written: `bpcharin` at
+            // typmod -1 drops no blanks, and a text or varchar value
             // assigned to it keeps its own (RP-693).
             value
         } else if let Some(cast) = types
@@ -48785,7 +48799,7 @@ fn plan_update(
         }
         let value = const_value(val, params)?;
         let source = static_type(val, &value);
-        let value = if column.is_written_bpchar_key() && matches!(value, Bson::String(_)) {
+        let value = if column.keeps_written_bpchar() && matches!(value, Bson::String(_)) {
             // Kept as written (`insert_row_typed`, RP-693).
             value
         } else {
@@ -48824,6 +48838,12 @@ fn plan_update(
             .iter()
             .find(|c| c.is_written_bpchar_key())
             .map(|c| c.field()),
+        written_bpchar: def
+            .columns
+            .iter()
+            .filter(|c| c.keeps_written_bpchar())
+            .map(|c| c.field())
+            .collect(),
     }))
 }
 
@@ -48937,15 +48957,25 @@ pub fn on_conflict_row(existing: &Document, proposed: &Document) -> Document {
 }
 
 /// `update_row_sets` for an `ON CONFLICT DO UPDATE` assignment list.
+///
+/// `written_bpchar` names the fields keeping an unsized `bpchar` value as
+/// written (`Column::keeps_written_bpchar`): a string assigned to one keeps
+/// its blanks (RP-693).
 pub fn on_conflict_row_sets(
     set_exprs: &[(String, String, i32, ColumnExpr)],
     row: &Document,
+    written_bpchar: &[String],
 ) -> Result<(Document, Vec<String>)> {
     let mut set = Document::new();
     let mut unset = Vec::new();
     for (field, pg_type, typmod, expr) in set_exprs {
+        let value = apply_row_expr(expr, row)?;
+        if written_bpchar.contains(field) && matches!(value, Bson::String(_)) {
+            set_stored_value(&mut set, &mut unset, field.clone(), value);
+            continue;
+        }
         let value = fit_assigned_length(
-            assign_value(apply_row_expr(expr, row)?, column_expr_type(expr), pg_type)?,
+            assign_value(value, column_expr_type(expr), pg_type)?,
             pg_type,
             *typmod,
         )?;
@@ -49019,7 +49049,7 @@ pub fn update_row_sets(upd: &Update, row: &Document) -> Result<(Document, Vec<St
                 column_expr_type(expr).to_string(),
             ),
         };
-        let value = if upd.bpchar_key.as_ref() == Some(field) && matches!(value, Bson::String(_)) {
+        let value = if upd.written_bpchar.contains(field) && matches!(value, Bson::String(_)) {
             // Kept as written (`insert_row_typed`, RP-693).
             value
         } else {
@@ -49226,6 +49256,24 @@ fn references_literal_only_column(node: &pg_query::protobuf::Node, def: &TableDe
     })
 }
 
+/// An unsized `bpchar` column's DEFAULT written as a string constant
+/// (`DEFAULT 'd  '`) keeps its trailing blanks, as `bpcharin` at typmod -1
+/// does; the constant cast to the column's type had dropped them (RP-693).
+/// `typed_default` trims it for a key column stored trimmed.
+fn bpchar_default_as_written(column: &Column, raw: &pg_query::protobuf::Node, v: Bson) -> Bson {
+    use pg_query::protobuf::a_const::Val;
+    if column.pg_type != "bpchar" || column.typmod > 4 || !matches!(v, Bson::String(_)) {
+        return v;
+    }
+    match raw.node.as_ref() {
+        Some(N::AConst(c)) if !c.isnull => match c.val.as_ref() {
+            Some(Val::Sval(s)) => Bson::String(s.sval.clone()),
+            _ => v,
+        },
+        _ => v,
+    }
+}
+
 /// Whether column `c` of `def` holds its `bpchar` values WITH their
 /// trailing blanks, which its comparisons must ignore.
 ///
@@ -49242,10 +49290,15 @@ fn references_literal_only_column(node: &pg_query::protobuf::Node, def: &TableDe
 /// source's does not.
 fn keeps_bpchar_blanks(def: &TableDef, c: &Column) -> bool {
     (def.system_columns.is_empty() && c.pg_type == "bpchar" && c.typmod <= 4)
-        // A stored unsized `bpchar` PRIMARY KEY keeps the value as written
-        // in its own field; `_id` holds the trimmed key (RP-693).
-        || c.is_written_bpchar_key()
+        // So does a stored one (RP-693): a PRIMARY KEY in its own field,
+        // `_id` holding the trimmed key; any other in its cell. Not the
+        // trimmed key field an index rewrite reads (`expr_where::rewrite`).
+        || (c.keeps_written_bpchar() && !c.extra.get_bool(TRIMMED_BPCHAR_KEY).unwrap_or(false))
 }
+
+/// `Column::extra`'s mark on a planning-only column that reads a `bpchar`
+/// key's trimmed field (`expr_where::rewrite`): its cells hold no blanks.
+pub(crate) const TRIMMED_BPCHAR_KEY: &str = "trimmed_bpchar_key";
 
 /// Whether `node` reads a column of `def` whose `bpchar` cells keep their
 /// trailing blanks (`keeps_bpchar_blanks`). Such a predicate is refused

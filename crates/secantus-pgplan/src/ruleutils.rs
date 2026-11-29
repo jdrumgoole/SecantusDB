@@ -529,6 +529,7 @@ fn variadic_any(name: &str) -> Option<&'static str> {
     Some(match name {
         "jsonb_build_object" | "jsonb_build_array" => "jsonb",
         "json_build_object" | "json_build_array" => "json",
+        "num_nulls" | "num_nonnulls" => "int4",
         _ => return None,
     })
 }
@@ -2685,7 +2686,9 @@ impl<'a> Printer<'a> {
                             Some(Val::Sval(sv)) => {
                                 self.buf.push_str(&simple_quote_literal(&sv.sval))
                             }
-                            _ => self.buf.push_str("NULL"),
+                            // An untyped NULL is printed with its type,
+                            // `unknown` (`get_const_expr`).
+                            _ => self.buf.push_str("NULL::unknown"),
                         }
                     }
                     _ => {
@@ -3041,7 +3044,9 @@ impl<'a> Printer<'a> {
                 };
                 match c.val.as_ref() {
                     Some(Val::Sval(sv)) => self.buf.push_str(&simple_quote_literal(&sv.sval)),
-                    None => self.buf.push_str("NULL"),
+                    // `get_const_expr` labels a NULL constant with its
+                    // type, even `unknown`.
+                    None => self.buf.push_str("NULL::unknown"),
                     _ => return None,
                 }
                 continue;
