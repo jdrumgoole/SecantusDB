@@ -33,6 +33,7 @@ use super::index_join::{self, ForeignIndex};
 use super::stage::{Agg, AggFn, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
+use secantus_core::collation::Collation;
 use std::collections::BTreeSet;
 
 /// One `$lookup` stage of the pushed pipeline.
@@ -115,7 +116,10 @@ fn path_below(read: Expr, rest: &[String], frames: &mut Frames) -> Expr {
 }
 
 /// The outer side's join keys: the field's value as a set of keys.
-pub(super) fn outer_keys(record: Slot, path: &[String], base: u32) -> Expr {
+///
+/// Under a collation the set is the collator's (`collArrayToSet`), its
+/// slot first.
+pub(super) fn outer_keys(record: Slot, path: &[String], base: u32, collator: Option<Slot>) -> Expr {
     let n = path.len() as u32;
     // `2n` frame ids are taken before the program's own, the let's the last.
     let frame = base + 2 * n;
@@ -139,25 +143,59 @@ pub(super) fn outer_keys(record: Slot, path: &[String], base: u32) -> Expr {
             mv(frame)
         }
     };
-    Expr::func(
-        "arrayToSet",
-        vec![Expr::let_(
-            frame,
-            value,
-            Expr::if_(
-                Expr::fill_empty(
-                    Expr::func("isArray", vec![Expr::local(frame, false)]),
-                    Expr::Const(Some(Bson::Boolean(false))),
-                ),
-                Expr::if_(
-                    Expr::func("isArrayEmpty", vec![Expr::local(frame, false)]),
-                    Expr::Const(Some(Bson::Array(vec![Bson::Null]))),
-                    take(own),
-                ),
-                Expr::func("newArray", vec![Expr::fill_empty(take(own), Expr::null())]),
+    let keys = Expr::let_(
+        frame,
+        value,
+        Expr::if_(
+            Expr::fill_empty(
+                Expr::func("isArray", vec![Expr::local(frame, false)]),
+                Expr::Const(Some(Bson::Boolean(false))),
             ),
-        )],
-    )
+            Expr::if_(
+                Expr::func("isArrayEmpty", vec![Expr::local(frame, false)]),
+                Expr::Const(Some(Bson::Array(vec![Bson::Null]))),
+                take(own),
+            ),
+            Expr::func("newArray", vec![Expr::fill_empty(take(own), Expr::null())]),
+        ),
+    );
+    match collator {
+        Some(c) => Expr::func("collArrayToSet", vec![Expr::Slot(c), keys]),
+        None => Expr::func("arrayToSet", vec![keys]),
+    }
+}
+
+/// The collator as the plan's environment prints it (`CollatorICU`'s
+/// `getSpec`, its fields in mongod's order) with its type tag.
+fn collator_text(c: &Collation) -> String {
+    let spec = c.spec();
+    let order = [
+        "locale",
+        "caseLevel",
+        "caseFirst",
+        "strength",
+        "numericOrdering",
+        "alternate",
+        "maxVariable",
+        "normalization",
+        "backwards",
+        "version",
+    ];
+    let parts: Vec<String> = order
+        .iter()
+        .filter_map(|k| {
+            let v = match spec.get(*k)? {
+                Bson::String(s) => format!("\"{s}\""),
+                Bson::Boolean(b) => b.to_string(),
+                Bson::Int32(n) => n.to_string(),
+                Bson::Int64(n) => n.to_string(),
+                Bson::Double(d) => format!("{d}"),
+                other => other.to_string(),
+            };
+            Some(format!("\"{k}\" : {v}"))
+        })
+        .collect();
+    format!("Collator({{{}}}) (collator)", parts.join(", "))
 }
 
 pub(super) fn limit_one(node: u32) -> Stage {
@@ -177,8 +215,21 @@ pub(super) fn frames_taken(n: usize) -> u32 {
 /// `uuid` with each of `joins` over it, in order; `last`: nothing classic
 /// follows, so the result is a BSON object. `None` when it is outside what
 /// is built here.
-pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Option<Plan> {
+///
+/// Under `collation` (the query's) the plan's environment holds its
+/// collator, in the slot taken after the scan's, and every key set and
+/// seek is the collator's; measured over a plain collection scan only.
+pub(super) fn build(
+    uuid: &str,
+    front: &Front,
+    joins: &[Join],
+    last: bool,
+    collation: Option<&Collation>,
+) -> Option<Plan> {
     if joins.is_empty() || front.seek.is_some() {
+        return None;
+    }
+    if collation.is_some() && (front.filter.is_some() || front.skip != 0 || front.limit != 0) {
         return None;
     }
     let mut slots = Slots(0);
@@ -189,6 +240,11 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
         mut query_plan,
         ..
     } = scan(front, uuid, BTreeSet::new(), &mut slots)?;
+    let collator = collation.map(|c| {
+        let slot = slots.next();
+        env.push((slot, collator_text(c)));
+        (slot, c)
+    });
     let mut frame_base = front.filter.as_ref().map_or(0, |f| f.frames());
     let mut node = front.nodes();
     let mut current = record;
@@ -242,6 +298,7 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
                         spec,
                         uuid: foreign_uuid,
                         docs,
+                        collator,
                     },
                     index,
                     &mut slots,
@@ -252,6 +309,8 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
                 frame_base += joined.frames;
                 index_fields = Some(index);
             }
+            // A nested loop join under a collation is not measured.
+            Some(_) if join.nested && collator.is_some() => return None,
             Some((foreign_uuid, docs)) if join.nested => {
                 strategy = "NestedLoopJoin";
                 index_fields = join.index.as_ref();
@@ -267,6 +326,7 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
                         spec,
                         uuid: foreign_uuid,
                         docs,
+                        collator: None,
                     },
                     &mut slots,
                 );
@@ -377,10 +437,19 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
                     keys: vec![],
                     aggs: vec![Agg {
                         slot: set,
-                        func: AggFn::AddToSetUncapped,
+                        func: match collator {
+                            Some((c, _)) => AggFn::CollAddToSet(c),
+                            None => AggFn::AddToSetUncapped,
+                        },
                         arg: Some(Expr::Slot(branch)),
                         spill,
-                        merging: Expr::func("aggSetUnion", vec![Expr::Slot(spill)]),
+                        merging: match collator {
+                            Some((c, _)) => Expr::func(
+                                "aggCollSetUnion",
+                                vec![Expr::Slot(c), Expr::Slot(spill)],
+                            ),
+                            None => Expr::func("aggSetUnion", vec![Expr::Slot(spill)]),
+                        },
                     }],
                     input: Box::new(Stage::Nlj {
                         node,
@@ -405,7 +474,10 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
                 };
                 let outer = Stage::Project {
                     node,
-                    binds: vec![(key, outer_keys(current, &local, frame_base))],
+                    binds: vec![(
+                        key,
+                        outer_keys(current, &local, frame_base, collator.map(|c| c.0)),
+                    )],
                     input: Box::new(root),
                 };
                 frame_base += frames_taken(local.len());
@@ -418,6 +490,7 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
                     outer: Box::new(outer),
                     inner: Box::new(inner),
                     foreign: docs.clone(),
+                    collator: collator.map(|c| c.0),
                 };
                 root = Stage::Project {
                     node,
@@ -458,9 +531,11 @@ pub(super) fn build(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Op
         eq.insert("inputStage", query_plan);
         query_plan = eq;
     }
+    env.sort();
     Some(Plan {
         root,
         result: current,
+        collation: collation.cloned(),
         env,
         query_plan,
         eof: false,
@@ -476,7 +551,7 @@ mod tests {
     /// (mongod 8.2.11, measured 2026-11-26).
     #[test]
     fn a_one_component_local_field_prints_as_mongod_does() {
-        let text = listed(&outer_keys(1, &["a".to_string()], 0));
+        let text = listed(&outer_keys(1, &["a".to_string()], 0, None));
         assert_eq!(
             text,
             "arrayToSet(\n    let [\n        l2.0 = getField(s1, \"a\") \n    ] \n    in \n        \
@@ -496,7 +571,7 @@ mod tests {
             [2, 7, 12],
             "frames taken by local fields of one, two and three components"
         );
-        let two = listed(&outer_keys(1, &["a".to_string(), "x".to_string()], 0));
+        let two = listed(&outer_keys(1, &["a".to_string(), "x".to_string()], 0, None));
         assert!(two.contains("l4.0 = \n"), "{two}");
         assert!(two.contains("lambda(l7.0)"), "{two}");
     }

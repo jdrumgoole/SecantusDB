@@ -31,6 +31,10 @@ pub(crate) enum AggFn {
     /// `addToSet(e)`: a `$lookup`'s foreign key set (`aggSetUnion` merges
     /// its spills).
     AddToSetUncapped,
+    /// `collAddToSet(collator, e)`: the same under the collator in the
+    /// slot (`aggCollSetUnion` merges its spills); the active collation
+    /// is the collator's.
+    CollAddToSet(Slot),
 }
 
 impl AggFn {
@@ -46,6 +50,7 @@ impl AggFn {
             AggFn::AddToArray(_) => "addToArrayCapped",
             AggFn::AddToSet(_) => "addToSetCapped",
             AggFn::AddToSetUncapped => "addToSet",
+            AggFn::CollAddToSet(_) => "collAddToSet",
         }
     }
 
@@ -96,7 +101,7 @@ impl AggFn {
                     }
                 }
             },
-            AggFn::AddToSetUncapped => {
+            AggFn::AddToSetUncapped | AggFn::CollAddToSet(_) => {
                 let mut items = match state {
                     Some(Bson::Array(a)) => a,
                     _ => vec![],
@@ -325,6 +330,8 @@ pub(crate) enum Stage {
         inner: Box<Stage>,
         /// The foreign collection's documents in record order.
         foreign: Vec<Document>,
+        /// The slot of the collator the keys are compared under.
+        collator: Option<Slot>,
     },
 }
 
@@ -870,7 +877,11 @@ impl Stage {
 impl Agg {
     /// The accumulator as `group` prints it: `fn(arg)`.
     pub fn call(&self) -> Expr {
-        let mut args: Vec<Expr> = self.arg.iter().cloned().collect();
+        let mut args: Vec<Expr> = match self.func {
+            AggFn::CollAddToSet(c) => vec![Expr::Slot(c)],
+            _ => vec![],
+        };
+        args.extend(self.arg.iter().cloned());
         if let AggFn::AddToArray(cap) | AggFn::AddToSet(cap) = self.func {
             args.push(Expr::Const(Some(Bson::Int32(cap))));
         }

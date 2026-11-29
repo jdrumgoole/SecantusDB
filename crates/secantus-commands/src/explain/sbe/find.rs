@@ -283,6 +283,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
             env,
             query_plan,
             eof: false,
+            collation: None,
         });
     };
     let p = projection(spec)?;
@@ -332,6 +333,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         env,
         query_plan,
         eof: false,
+        collation: None,
     })
 }
 
@@ -561,6 +563,7 @@ pub(super) fn build_sorted(
         env,
         query_plan,
         eof: false,
+        collation: None,
     })
 }
 
@@ -665,6 +668,7 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
         env,
         query_plan,
         eof: false,
+        collation: None,
     })
 }
 

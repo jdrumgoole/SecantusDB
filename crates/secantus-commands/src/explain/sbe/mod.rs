@@ -59,6 +59,8 @@ pub(crate) struct Plan {
     query_plan: Document,
     /// The collection does not exist: `limit 0` over `coscan`.
     eof: bool,
+    /// The query's collation, under which the stages compare values.
+    collation: Option<secantus_core::collation::Collation>,
 }
 
 /// The plan for `group` (a `$group` spec) over `front`, a collection scan
@@ -99,8 +101,14 @@ pub(crate) fn added_plan(uuid: &str, front: &Front, adds: &[Document]) -> Option
 /// in order) over `front`, a collection scan of the collection whose UUID
 /// is `uuid` (RM-683); `last`: nothing classic follows. `None` when it is
 /// outside what is built here.
-pub(crate) fn lookup_plan(uuid: &str, front: &Front, joins: &[Join], last: bool) -> Option<Plan> {
-    lookup::build(uuid, front, joins, last)
+pub(crate) fn lookup_plan(
+    uuid: &str,
+    front: &Front,
+    joins: &[Join],
+    last: bool,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Option<Plan> {
+    lookup::build(uuid, front, joins, last, collation)
 }
 
 /// The plan mongod builds over a collection that does not exist.
@@ -117,6 +125,7 @@ pub(crate) fn eof_plan() -> Plan {
         env: vec![],
         query_plan: doc! { "stage": "EOF", "planNodeId": 1, "type": "nonExistentNamespace" },
         eof: true,
+        collation: None,
     }
 }
 
@@ -203,6 +212,11 @@ impl Plan {
         pull: Pull,
         all_plans: bool,
     ) -> (Document, i64) {
+        // The stages compare values under the query's collation.
+        let _collated = self
+            .collation
+            .as_ref()
+            .map(|c| secantus_core::collation::activate(Some(c)));
         let (stages, produced, examined, keys) = if self.eof {
             // Under a `$cursor`, saved and restored around its one batch.
             let (saved, restored) = match pull {

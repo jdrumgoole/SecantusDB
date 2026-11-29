@@ -620,12 +620,14 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             out,
             outer,
             inner,
+            collator,
             ..
         } => {
+            let collator = collator.map_or(String::new(), |c| format!("s{c} "));
             push(
                 lines,
                 level,
-                format!("[{node}] hash_lookup [s{out} = addToArray(s{inner_value})] "),
+                format!("[{node}] hash_lookup [s{out} = addToArray(s{inner_value})] {collator}"),
             );
             push(lines, level + 1, format!("outer s{outer_key} "));
             stage(outer, level + 2, lines);
