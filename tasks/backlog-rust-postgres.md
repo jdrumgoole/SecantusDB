@@ -2511,19 +2511,6 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
       Backlog-ID: RP-1333
 
-- [ ] **A FULL USING join reduced to a LEFT JOIN nothing reads is not
-      removed.** `explain (costs off) select e.b from e full join k using
-      (a) where e.a > 0` (`e`, `k` analysed, `k.a` the primary key) is a
-      `Hash Left Join` here; PostgreSQL 15.20 removes it, `Seq Scan on e`
-      with `Filter: (a > 0)`. It keeps it when the query reads the merged
-      column (`select a ...`), which is `COALESCE(e.a, k.a)` and so reads
-      `k`. `joins::reduced_join_kinds` leaves every USING join's kind
-      alone (RP-1118), since a reduced FULL USING join's unqualified
-      merged column still reads the inner side, which `may_read` takes as
-      the outer side's for a LEFT one. Found while working RP-1118.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full using join a where reduces to a removable left join is removed]
-      Backlog-ID: RP-1168
-
 - [ ] **A join whose expression key shares a class with another clause
       is unpriced beside a WHERE, a join filter, an aggregate, or a
       restriction of both sides.** `e`, `k` analysed (1000

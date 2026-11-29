@@ -5070,9 +5070,12 @@ pub(crate) fn reduce_outer_joins(
 ///
 /// No sides are swapped (PostgreSQL flips the RIGHT joins it leaves into
 /// LEFT ones), so the tree keeps its shape and each join its place: the
-/// reduced kinds are read, never planned. An aliased, NATURAL or USING
-/// join keeps its kind, as in [`reduce_outer_joins`]; a FULL USING join's
-/// merged column reads both sides.
+/// reduced kinds are read, never planned. An aliased or NATURAL join
+/// keeps its kind, as in [`reduce_outer_joins`]. A USING join is reduced
+/// as PostgreSQL reduces it (RP-1168): the parser has already resolved
+/// its merged columns, so a FULL USING join's stays `COALESCE` of both
+/// sides whatever kind the join is reduced to, which a reader of the
+/// reduced kinds must take from the written one.
 pub(crate) fn reduced_join_kinds(
     s: &pg_query::protobuf::SelectStmt,
 ) -> pg_query::protobuf::SelectStmt {
@@ -5098,7 +5101,7 @@ pub(crate) fn reduced_join_kinds(
             }
             below.iter().any(|a| nonnull.contains(a))
         };
-        let fixed = j.alias.is_some() || j.is_natural || !j.using_clause.is_empty();
+        let fixed = j.alias.is_some() || j.is_natural;
         let (l, r) = (proven(j.larg.as_deref()), proven(j.rarg.as_deref()));
         let kind = match JoinType::try_from(j.jointype) {
             Ok(k) if fixed => k,
