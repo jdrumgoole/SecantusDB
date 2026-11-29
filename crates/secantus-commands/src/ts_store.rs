@@ -779,15 +779,19 @@ fn scalar(v: &Bson) -> bool {
 
 /// Whether collection index `ix` of a time-series collection is built over
 /// its buckets as well: an ascending or descending key on measurement
-/// and meta fields, with no expiry (a collation is kept), and a partial filter only
+/// and meta fields (a `hashed` one too, which only the meta field takes,
+/// `timeseries.rs`: mongod keeps it on the buckets as `meta`, so a bucket
+/// whose meta is an array is refused with 16766, RM-769), with no expiry (a collation is kept), and a partial filter only
 /// of the comparisons [`plain_partial`] reads (the ones the planner of this
 /// server reads over the buckets, RM-701).
 pub(crate) fn built_on_buckets(ix: &Document) -> bool {
     ix.get_str("name").is_ok_and(|n| n != "_id_")
         && ix.get_document("key").is_ok_and(|k| {
             !k.is_empty()
-                && k.values()
-                    .all(|d| matches!(crate::util::as_i64(d), Some(1 | -1)))
+                && k.values().all(|d| {
+                    matches!(crate::util::as_i64(d), Some(1 | -1))
+                        || secantus_core::hashed::is_hashed_spec(d)
+                })
         })
         && !ix.contains_key("expireAfterSeconds")
         && match ix.get("partialFilterExpression") {
@@ -899,6 +903,9 @@ mod tests {
         ));
         assert!(built_on_buckets(
             &doc! { "name": "c", "key": { "s": 1 }, "collation": { "locale": "en" } }
+        ));
+        assert!(built_on_buckets(
+            &doc! { "name": "mh", "key": { "m": "hashed" } }
         ));
         for spec in [
             doc! { "name": "_id_", "key": { "_id": 1 } },

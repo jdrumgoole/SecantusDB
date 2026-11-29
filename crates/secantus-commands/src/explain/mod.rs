@@ -3742,6 +3742,11 @@ fn unexplainable(name: &str) -> CommandError {
 }
 
 fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    // The explained command's `let` (and `$$NOW`), which mongod folds into
+    // its `$expr` before it plans (RM-813).
+    let let_field = doc.get_document("explain").ok().and_then(|i| i.get("let"));
+    let vars = crate::util::command_let_vars(let_field, ctx);
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&vars);
     let _budgets = secantus_core::memlimit::with_budgets(crate::aggregate::budgets_of(ctx));
     let _spill =
         secantus_core::spill_table::with_tables(ctx.storage().ok().and_then(|s| s.spill_tables()));

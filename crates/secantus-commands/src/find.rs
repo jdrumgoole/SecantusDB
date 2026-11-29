@@ -726,6 +726,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let _engine = secantus_core::sbe::enter(sbe);
     // Command `let` → vars visible to `$expr` in the filter.
     let let_vars = crate::util::checked_let_vars(doc.get("let"))?;
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     // `batchSize` is tri-state: absent ⇒ default, 0 ⇒ empty firstBatch + cursor,
     // explicit positive ⇒ that size. A present-but-non-numeric value (e.g. a
     // string) is a TypeMismatch — mongod rejects it, and the mongo-c-driver

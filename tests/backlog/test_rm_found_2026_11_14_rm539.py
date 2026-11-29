@@ -198,7 +198,7 @@ def _let_equality(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-813")
+@pytest.mark.backlog_fixed("RM-813")
 def test_an_expr_equality_on_a_let_variable_uses_an_index(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -206,7 +206,7 @@ def test_an_expr_equality_on_a_let_variable_uses_an_index(
     """mongod 8.2.11 plans an `$expr` `$eq` of a field and a `let` variable
     on the field's index, at the top level (1 document, 1 key) and in each
     run of a correlated `$lookup` (2 documents, 2 keys of `b_1`). This
-    server scans the collection."""
+    server scanned the collection until it folded the variables first."""
     assert _let_equality(rust_mongo) == _let_equality(mongod_rs)
 
 
