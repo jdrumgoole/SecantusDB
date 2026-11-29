@@ -578,7 +578,16 @@ impl PgHandler {
         if let Some(field) = name.strip_prefix("pg_stat_get_db_") {
             let e = s.db_entry(c, o).unwrap_or_default();
             return Ok(match field {
-                "numbackends" => Bson::Int32(s.numbackends(o)),
+                // Every status entry in the database, the background
+                // processes' (no database) included (RP-1141).
+                "numbackends" => Bson::Int32(
+                    s.numbackends(o)
+                        + if o == 0 {
+                            crate::background::running(&self.storage).len() as i32
+                        } else {
+                            0
+                        },
+                ),
                 "xact_commit" => int(e.xact_commit),
                 "xact_rollback" => int(e.xact_rollback),
                 "blocks_fetched" => int(e.blocks_fetched),

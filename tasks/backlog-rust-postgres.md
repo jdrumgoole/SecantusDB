@@ -1817,24 +1817,24 @@ a regression test.
       RP-1143).
       Verify: tests/backlog/test_rp_catalog_reads.py::test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin
       Backlog-ID: RP-1319
-- [ ] **`pg_stat_activity` lists no background process.** PostgreSQL
-      15.20 (`autovacuum = on`) lists five, each with no database: the
-      autovacuum launcher, background writer, checkpointer, walwriter and
-      the logical replication launcher (a background worker, so the only
-      one with a user, the bootstrap superuser), waiting on
-      `AutoVacuumMain`, `BgWriterHibernate`, `CheckpointerMain`,
-      `WalWriterMain` and `LogicalLauncherMain`; and
-      `pg_stat_get_db_numbackends(0)` counts the five (the
-      `pg_stat_database` row for datid 0 hard-codes 0). Here the view has
-      no such row, and since RP-1096 `pg_stat_get_db_numbackends(0)` counts
-      only the logical replication launcher, whose statistics entry is a
-      backend's: 1. The faithful fix gives each process this server runs
-      as a thread (the autovacuum launcher, the checkpointer, the logical
-      replication launcher) its `PgBackendStatus` row, and models the two
-      it has no thread for, or refuses the gap by name; found while working
-      RP-1096.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_pg_stat_activity_lists_the_background_processes
-      Backlog-ID: RP-1141
+- [ ] **A superuser cannot signal the two launchers.** PostgreSQL 15.20
+      (private cluster, 2026-11-29) has the autovacuum launcher and the
+      logical replication launcher in its proc array, so a superuser's
+      `pg_cancel_backend` / `pg_terminate_backend` of either is true with
+      no WARNING: a cancel leaves the autovacuum launcher running under
+      the same pid, a terminate ends it and the postmaster starts another
+      under a new pid (and a new `backend_start`), and a cancel of the
+      logical replication launcher ends it, the postmaster starting it
+      again `bgw_restart_time` (5 s) later under a new pid. Here (since
+      RP-1141 each has its `pg_stat_activity` row) both answer false with
+      "PID n is not a PostgreSQL backend process", which is right only for
+      the auxiliary processes. The faithful fix signals the launcher
+      threads: a terminate ends the launcher (the logical launcher's
+      pending counts flushed as it exits, `pgstat_shutdown_hook`) and the
+      server starts a new one, with a pid drawn then; found while working
+      RP-1141.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_superuser_signals_the_launchers
+      Backlog-ID: RP-1323
 - [ ] **A fresh server's `pg_class` shows another cluster's size for four
       catalogs.** `pg15_class_sizes.tsv`, from which `pg_class` takes each
       built-in catalog's `relpages`, `reltuples` and `relallvisible`, was

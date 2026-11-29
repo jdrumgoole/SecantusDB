@@ -1044,9 +1044,16 @@ impl Stats {
         });
     }
 
-    /// The live sessions connected to `dboid`.
+    /// The live sessions connected to `dboid`. The logical replication
+    /// launcher's pending counts are no session's: it is counted with the
+    /// server's other background processes (`background::running`).
     pub(crate) fn numbackends(&self, dboid: i64) -> i32 {
-        self.with(|s| s.backends.values().filter(|b| b.db == dboid).count() as i32)
+        self.with(|s| {
+            s.backends
+                .iter()
+                .filter(|(pid, b)| b.db == dboid && **pid != crate::logical_launcher::LAUNCHER_PID)
+                .count() as i32
+        })
     }
 
     /// The shared counts as one document, for the store at shutdown.
