@@ -1197,18 +1197,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `collKs` there was not measured. Found 2026-11-27 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe
       Backlog-ID: RM-840
-- [ ] **An indexed loop join over an inexact decimal key is explained as a
-      classic stage.** mongod 8.2.11 seeks a `Decimal128` key as it seeks any
-      number, and explains the `$lookup` as an `IndexedLoopJoin`. This
-      server's KeyString encoder (`key_string.rs`) writes a decimal a double
-      holds exactly (`4`, `1.5`) as that double, but refuses one no double
-      holds (`0.1`, `1E+300`): mongod writes those as the nearest double plus
-      a decimal-continuation marker and bytes (`_appendNumberDecimal`,
-      `_appendTinyDecimalWithoutTypeBits`, `_appendHugeDecimalWithoutTypeBits`),
-      not ported. So `lookup_joins` declines a join whose keys hold one, and
-      `dbCheck`'s key hashes refuse it. Found 2026-11-27 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe
-      Backlog-ID: RM-838
+- [ ] **`dbCheck`'s `extraIndexKeysCheck` hashes a decimal key mongod's
+      batch skips.** For a `Decimal128` between 2**53 and 2**55 with a
+      fraction (`9007199254740993.5`, in `maxDocsPerBatch: 1` batches among
+      other decimals), mongod 8.2.11 records the batch's
+      bounds as the lossy decoding of its key (`9007199254740992.5`, as this
+      server does) and hashes no key in it (the MD5 of nothing); this server
+      hashes the document's key. Whether mongod's decoder or its re-seek
+      from the decoded bound drops the key was not measured. Found
+      2026-11-29 working RM-838.
+      Verify: tests/backlog/test_rm_db_check_decimal_batch.py::test_a_fraction_past_two_to_the_53_hashes_as_mongod
+      Backlog-ID: RM-892
 - [ ] **A nested loop `$lookup` under a collation is explained as a classic
       stage.** mongod 8.2.11 joins by `NestedLoopJoin` under the command's
       collation (or a local collection's default) when no index serves and
@@ -1222,9 +1221,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$sort`,
       `$project` or `$group` in front, and with a `$project`, `$group`,
-      `$count`, `$limit`, `$skip` or `$sort` after it (the last three move
-      ahead of the `$lookup` into the query; a `$project` after it puts a
-      projection of the fields it reads, plus the local field, under it),
+      `$count` or `$sort` after it (a `$sort` moves ahead of the `$lookup`
+      into the query, as a `$skip` or `$limit` does since 2026-11-29; a
+      `$project` after it puts a projection of the fields it reads, plus
+      the local field, under it),
       over a query an index serves (`IXSCAN` and `FETCH` under the
       `EQ_LOOKUP`), and with a dotted `as`; this server explains each as a
       classic `$cursor` and `$lookup`. Found 2026-11-26 working RM-683, whose builder takes a
@@ -1938,10 +1938,40 @@ What is left, all on the RUST MongoDB server:
       `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`) and
       `totalOutputDataSizeBytes`, and the `$sort` its
       `totalDataSizeSortedBytesEstimate`; this server reports them empty or
-      zero (the memory tracker records nothing for these desugared stages).
-      The counts match since 2026-11-29. Found 2026-11-26 working RM-696.
+      zero. The counts match since 2026-11-29. Found 2026-11-26 working
+      RM-696. Cause (measured 2026-11-29): the fusion does not run the
+      stages it lists. `hybrid::prepare` desugars it into
+      `$_secantusFusePrep` (per input) and `$_secantusFuse`
+      (`secantus-core/src/hybrid.rs`), which rank, group and sort in code
+      of their own and never call `memlimit::record_window` /
+      `record_group` / `record_sort`, so `count_fusion_stages`
+      (`explain/union.rs`) and the top-level listing get an empty
+      `SpillReport`. The faithful fix is to execute mongod's desugaring,
+      the stages the explain lists (`$replaceRoot {docs: "$$ROOT"}`,
+      `$_internalSetWindowFields` `$rank`, `$addFields`, the `$group` of
+      `$first` / `$max`, `$setMetadata`, the `$sort` on score and `_id`),
+      so the window, group and sort engines record themselves; the move
+      has to carry `$scoreFusion`'s normalisation and `scoreDetails`.
+      Those stages run as a plain pipeline on this server already give
+      mongod's keys (`a_rank: 344`; the group's `a_score` / `b_score`
+      720), but not its byte totals until RM-893 is fixed; the top-level
+      `$sort` also counts the score metadata (mongod 8208, 5046 without
+      `$setMetadata`).
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
       Backlog-ID: RM-830
+- [ ] **A document `$replaceRoot` builds around `$$ROOT` is sized at about
+      half what mongod gives it.** mongod 8.2.11, six `{_id, x}`
+      documents: after `{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}` a
+      `$sort` reports `totalDataSizeSortedBytesEstimate` 2220 (this server
+      864), and a `$_internalSetWindowFields` after a `$sort` and the wrap
+      `maxTotalMemoryUsageBytes` 2152 (1158; that `$sort` 5472 against
+      2490). Without the wrap the two agree (1136; 1566 after an
+      `$addFields`). Probably mongod counting the wrapped document's own
+      storage as well as the `$$ROOT` it holds; read the sizing from
+      `Document::getApproximateSize` before fixing it. It moves every
+      fusion's figures (RM-830). Found 2026-11-29 working RM-830.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
+      Backlog-ID: RM-893
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
