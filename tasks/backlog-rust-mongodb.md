@@ -3071,17 +3071,19 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 Each was measured against mongod 8.2.11 beside a hashed-index probe
 (`tests/backlog/test_rm_found_rm732.py`).
 
-- [ ] **A `sort` by the field of a hashed index the query is hinted to
-      leaves documents that compare equal in the wrong order.** The plan is
-      right (SORT over FETCH over IXSCAN, as mongod's), and so is every
-      other order the hashed scan gives; over 41 values and a document
-      missing the field, mongod's sorter leaves the missing-field document
-      before the null one and the NaN Decimal128 before the NaN double
-      (`std::sort` over documents arriving in hash order), where this server
-      leaves them as it read them. Plain indexes sorted this way match, so it
-      is the hashed scan's arrival order or key reaching the sorter's
-      emulation (`explain/order.rs`, `std_sorted`), not a general sort bug.
-      Verify: tests/backlog/test_rm_found_rm732.py::test_a_sort_by_a_hashed_field_leaves_ties_as_mongods_sorter_does
-      Backlog-ID: RM-770
+- [ ] **A sort with a limit leaves documents that compare equal in
+      arrival order, where mongod's top-k sorter's heap reorders them.**
+      Over the hinted hashed-index sort of RM-770 with `limit(10)`, the
+      documents reach the SORT in the same order on both servers (the scan
+      matches), and mongod 8.2.11 answers the null (24) before the missing
+      field (1000) but the NaN Decimal128 (11) before the NaN double (6);
+      this server's `TopK` (`secantus-core/src/sorter.rs`) breaks ties by
+      arrival and answers 6, 11. The faithful fix models `TopKSorter`'s heap
+      (`make_heap` / `pop_heap` / `push_heap` and the final sort) as
+      libstdc++ runs them -- Linux mongod is the exemplar, and libc++'s heap
+      algorithms differ -- which moves every limited sort's tie order, so
+      it is measured across plain indexes and collection scans too.
+      Verify: tests/backlog/test_rm_found_rm732.py::test_a_limited_sort_leaves_ties_as_mongods_top_k_heap_does
+      Backlog-ID: RM-860
 
 

@@ -88,6 +88,27 @@ pub(crate) fn hinted_geo(
     Ok(hinted_spec(storage, db, coll, hint)?.and_then(|s| GeoIndex::from_spec(&s)))
 }
 
+/// A hint to a hashed index that holds an entry for every document (not
+/// sparse, not partial; a document missing the field is keyed on the hash
+/// of null). The store reads such an index its own way and declines it, so
+/// the matched set is asked for unhinted, which is the same set, and the
+/// plan's scan orders it (RM-770).
+pub(crate) fn hinted_whole_hashed(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+    hint: Option<&Bson>,
+) -> Result<bool, StorageError> {
+    let Some(hint) = hint else { return Ok(false) };
+    Ok(hinted_spec(storage, db, coll, hint)?.is_some_and(|s| {
+        s.get_document("key")
+            .is_ok_and(|k| k.values().any(secantus_core::hashed::is_hashed_spec))
+            && !secantus_core::index_keys::spec_flag(&s, "sparse")
+            && s.get_document("partialFilterExpression")
+                .map_or(true, |d| d.is_empty())
+    }))
+}
+
 /// mongod's refusals of a `$near` under a hint (measured, 8.2.11): a
 /// `$natural` hint is 2, a hint naming no index is 2 with the query, and a
 /// hint to an index that cannot answer the `$near` is 291.

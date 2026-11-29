@@ -56,6 +56,7 @@ def _hinted_sorts(client: Any) -> dict:
     db.t.insert_many([{"_id": i, "a": v} for i, v in enumerate(_every_type())] + [{"_id": 1000}])
     db.t.create_index([("a", "hashed")], name="ah")
     out = {
+        "scan": [d["_id"] for d in db.t.find().hint("ah")],
         "no limit": [d["_id"] for d in db.t.find().sort("a", 1).hint("ah")],
         "limit": [d["_id"] for d in db.t.find().sort("a", 1).hint("ah").limit(10)],
     }
@@ -63,21 +64,37 @@ def _hinted_sorts(client: Any) -> dict:
     return out
 
 
-@pytest.mark.backlog("RM-770")
+@pytest.mark.backlog_fixed("RM-770")
 def test_a_sort_by_a_hashed_field_leaves_ties_as_mongods_sorter_does(
     rust_mongo: Any,  # noqa: F811
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """A sort on the field of a hashed index the query is hinted to (the
-    index orders nothing, so the plan is SORT over FETCH over the scan)
-    reads the documents in the index's order, and mongod 8.2.11 leaves
-    documents that compare equal where its sorter does: over 41 values and a
-    document missing the field, with no limit the missing one (id 1000)
-    comes before the null (24) and the NaN Decimal128 (11) before the NaN
-    double (6); with a limit only the NaNs come so. This server leaves them
-    in the order it read them (24, 1000, 6, 11)."""
+    """Fixed: a sort on the field of a hashed index the query is hinted to
+    (SORT over FETCH over the scan, no limit) reads the documents in the
+    index's order, and mongod 8.2.11's `std::sort` leaves documents that
+    compare equal where it puts them: the missing-field one (id 1000) before
+    the null (24), the NaN Decimal128 (11) before the NaN double (6). The
+    store declined the hinted hashed index's matched set, so the sort was
+    the store's, over the documents as it read them; the set is now read
+    unhinted (a hashed index holds every document) and the plan orders it."""
     theirs = _hinted_sorts(mongod_rs)
-    assert _hinted_sorts(rust_mongo) == theirs
+    ours = _hinted_sorts(rust_mongo)
+    assert ours["scan"] == theirs["scan"]
+    assert ours["no limit"] == theirs["no limit"]
+
+
+@pytest.mark.backlog("RM-860")
+def test_a_limited_sort_leaves_ties_as_mongods_top_k_heap_does(
+    rust_mongo: Any,  # noqa: F811
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """The same hinted hashed sort with `limit(10)`: the documents reach the
+    sort in the same order on both servers, and mongod 8.2.11's top-k sorter
+    leaves the null (24) before the missing one (1000) but the NaN Decimal128
+    (11) before the NaN double (6), its heap reordering equal keys. This
+    server's `TopK` breaks ties by arrival (6, 11)."""
+    theirs = _hinted_sorts(mongod_rs)
+    assert _hinted_sorts(rust_mongo)["limit"] == theirs["limit"]
 
 
 def _wiredtiger_text(answer: tuple) -> tuple:
