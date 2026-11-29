@@ -608,7 +608,9 @@ impl Expr {
             "makeOwn" => args[0].eval(env),
             // `arrayToSet(a)`: the array's distinct values under BSON
             // comparison, in the order they first appear.
-            "arrayToSet" => match args[0].eval(env) {
+            // `collArrayToSet(collator, a)`: the same under the collator,
+            // which is the active collation while the plan runs.
+            "arrayToSet" | "collArrayToSet" => match args[args.len() - 1].eval(env) {
                 Some(Bson::Array(items)) => {
                     let mut out: Vec<Bson> = Vec::new();
                     for v in items {

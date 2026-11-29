@@ -143,7 +143,7 @@ def _collated(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-839")
+@pytest.mark.backlog_fixed("RM-839")
 def test_a_lookup_under_a_collation_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -151,8 +151,8 @@ def test_a_lookup_under_a_collation_is_explained_as_sbe(
     """mongod 8.2.11 explains a `$lookup` under the command's collation, or
     over a local collection with a default one, as SBE, joining by an index
     whose collation is the query's (`IndexedLoopJoin`, its seeks made with
-    `collKs`) and by hash or dynamic indexed loop otherwise; this server
-    explains each as a classic `$cursor` and `$lookup`."""
+    `collKs`) and by hash otherwise; this server explained each as a
+    classic `$cursor` and `$lookup`, and now builds the collated plan."""
     assert _collated(rust_mongo) == _collated(mongod_rs)
 
 
@@ -318,3 +318,23 @@ def test_an_unwind_after_a_lookup_is_listed_inside_it(
     false}`); this server listed the two stages until RM-829 folded them.
     Found 2026-11-26 working RM-683."""
     assert _unwound(rust_mongo) == _unwound(mongod_rs)
+
+
+def _collated_nested(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    return {
+        "without allowDiskUse": _top(
+            client, [_join()], _FOREIGN, options={"allowDiskUse": False, **en}
+        ),
+    }
+
+
+@pytest.mark.backlog("RM-859")
+def test_a_nested_loop_join_under_a_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 joins by `NestedLoopJoin` under the command's
+    collation when no index serves and a hash join is not allowed, explained
+    as SBE; this server explains it as a classic `$cursor` and `$lookup`."""
+    assert _collated_nested(rust_mongo) == _collated_nested(mongod_rs)

@@ -34,6 +34,7 @@ use super::group::Slots;
 use super::lookup::{frames_taken, limit_one, outer_keys};
 use super::stage::{Agg, AggFn, Counted, Row, Stage};
 use bson::{Bson, Document};
+use secantus_core::collation::Collation;
 use std::sync::Arc;
 
 /// The index a `$lookup` seeks: its name and key pattern, and whether it
@@ -63,6 +64,9 @@ pub(crate) struct Foreign {
     entries: Vec<(Vec<u8>, i64)>,
     first_desc: bool,
     first_hashed: bool,
+    /// The query's collation, which the index's is: its keys and seeks
+    /// are KeyStrings of the strings' collation keys.
+    collation: Option<Collation>,
     multikey: bool,
     unique_point: bool,
     set: Slot,
@@ -108,7 +112,11 @@ fn is_desc(v: &Bson) -> bool {
 /// The index's entries over `docs`: for each document the keys its fields
 /// give (a hashed field's is its hash), a combination of one per field,
 /// each once; sorted as the index is, by KeyString and then record id.
-fn index_entries(docs: &[Document], key: &Document) -> Option<Vec<(Vec<u8>, i64)>> {
+fn index_entries(
+    docs: &[Document],
+    key: &Document,
+    collation: Option<&Collation>,
+) -> Option<Vec<(Vec<u8>, i64)>> {
     let mut entries = Vec::new();
     for (i, d) in docs.iter().enumerate() {
         let per_field: Vec<Vec<Bson>> = key
@@ -116,7 +124,10 @@ fn index_entries(docs: &[Document], key: &Document) -> Option<Vec<(Vec<u8>, i64)
             .map(|(path, spec)| {
                 if secantus_core::hashed::is_hashed_spec(spec) {
                     let v = secantus_core::get_path_values(d, path).0;
-                    vec![secantus_core::hashed::index_key(v.first().copied(), None)]
+                    vec![secantus_core::hashed::index_key(
+                        v.first().copied(),
+                        collation,
+                    )]
                 } else {
                     secantus_core::index_keys::field_keys(d, path, false).mongod
                 }
@@ -144,7 +155,7 @@ fn index_entries(docs: &[Document], key: &Document) -> Option<Vec<(Vec<u8>, i64)
                 .collect();
             // A key the KeyString encoder cannot write (a decimal) is not
             // one this plan can seek.
-            let bytes = crate::key_string::encode_key(&values, None).ok()?;
+            let bytes = crate::key_string::encode_key(&values, collation).ok()?;
             if !seen.contains(&bytes) {
                 seen.push(bytes.clone());
                 entries.push((bytes, i as i64 + 1));
@@ -235,6 +246,8 @@ pub(super) struct Inputs<'a> {
     pub spec: Expr,
     pub uuid: &'a str,
     pub docs: &'a [Document],
+    /// The query's collation and the environment slot of its collator.
+    pub collator: Option<(Slot, &'a Collation)>,
 }
 
 /// The indexed loop join of one `$lookup` over `root`.
@@ -255,6 +268,7 @@ pub(super) fn build(
         spec,
         uuid,
         docs,
+        collator,
     } = i;
     let key = &index.key;
     let first_spec = key.values().next().cloned().unwrap_or(Bson::Int32(1));
@@ -267,7 +281,10 @@ pub(super) fn build(
     let local_frames = frames_taken(local.len());
     let outer = Stage::Project {
         node,
-        binds: vec![(set, outer_keys(current, local, frame_base))],
+        binds: vec![(
+            set,
+            outer_keys(current, local, frame_base, collator.map(|c| c.0)),
+        )],
         input: Box::new(root),
     };
     // The value stream: each key of the set, and the intervals it seeks.
@@ -324,16 +341,23 @@ pub(super) fn build(
         bound = hashed;
     }
     let (low, high) = (slots.next(), slots.next());
+    // Under a collation the strings are seeked by their collation keys
+    // (`collKs`, its collator last).
     let ks = |discriminator: i64| {
-        Expr::func(
-            "ks",
-            vec![
-                Expr::Int64(1),
-                Expr::Const(Some(Bson::Int32(bits))),
-                Expr::Slot(bound),
-                Expr::Int64(discriminator),
-            ],
-        )
+        let mut args = vec![
+            Expr::Int64(1),
+            Expr::Const(Some(Bson::Int32(bits))),
+            Expr::Slot(bound),
+            Expr::Int64(discriminator),
+        ];
+        let name = match collator {
+            Some((slot, _)) => {
+                args.push(Expr::Slot(slot));
+                "collKs"
+            }
+            None => "ks",
+        };
+        Expr::func(name, args)
     };
     let intervals = Stage::Project {
         node,
@@ -426,7 +450,8 @@ pub(super) fn build(
     let foreign_data = Arc::new(Foreign {
         scan: false,
         docs: docs.to_vec(),
-        entries: index_entries(docs, key)?,
+        entries: index_entries(docs, key, collator.map(|c| c.1))?,
+        collation: collator.map(|c| c.1.clone()),
         first_desc,
         first_hashed,
         multikey: index.multikey,
@@ -546,12 +571,16 @@ pub(super) fn build_nested(i: Inputs<'_>, slots: &mut Slots) -> Joined {
         spec,
         uuid,
         docs,
+        collator,
     } = i;
     let set = slots.next();
     let local_frames = frames_taken(local.len());
     let outer = Stage::Project {
         node,
-        binds: vec![(set, outer_keys(current, local, frame_base))],
+        binds: vec![(
+            set,
+            outer_keys(current, local, frame_base, collator.map(|c| c.0)),
+        )],
         input: Box::new(root),
     };
     let (record, record_id) = (slots.next(), slots.next());
@@ -572,6 +601,7 @@ pub(super) fn build_nested(i: Inputs<'_>, slots: &mut Slots) -> Joined {
         entries: Vec::new(),
         first_desc: false,
         first_hashed: false,
+        collation: None,
         multikey: false,
         unique_point: false,
         set,
@@ -871,11 +901,12 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
         for b in &bounds {
             t.seeks += 1;
             let value = if f.first_hashed {
-                secantus_core::hashed::index_key(Some(b), None)
+                secantus_core::hashed::index_key(Some(b), f.collation.as_ref())
             } else {
                 b.clone()
             };
-            let Ok(mut prefix) = crate::key_string::encode_key(&[(&value, f.first_desc)], None)
+            let Ok(mut prefix) =
+                crate::key_string::encode_key(&[(&value, f.first_desc)], f.collation.as_ref())
             else {
                 continue;
             };
@@ -985,7 +1016,7 @@ mod tests {
     #[test]
     fn the_index_holds_each_key_of_a_document_once() {
         let docs = vec![doc! { "b": [2, 2, 1] }, doc! { "b": 1 }, doc! {}];
-        let entries = index_entries(&docs, &doc! { "b": 1 }).expect("encodable");
+        let entries = index_entries(&docs, &doc! { "b": 1 }, None).expect("encodable");
         let ids: Vec<i64> = entries.iter().map(|(_, id)| *id).collect();
         // null (the third document), 1 (the first, then the second), 2.
         assert_eq!(ids, vec![3, 1, 2, 1]);

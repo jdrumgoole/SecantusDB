@@ -2699,9 +2699,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .and_then(|local| {
                         let disk =
                             !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
-                        lookup_joins(ctx, &front.lookups, local, disk)
+                        lookup_joins(ctx, &front.lookups, local, disk, collation.as_ref())
                     })
-                    .and_then(|joins| sbe::lookup_plan(&uuid, &on, &joins, last))
+                    .and_then(|joins| {
+                        sbe::lookup_plan(&uuid, &on, &joins, last, collation.as_ref())
+                    })
             } else {
                 None
             }
@@ -3189,11 +3191,11 @@ fn sbe_front(
     } else {
         vec![]
     };
-    let plain = ((group.is_some() && pushed == 1) || !lookups.is_empty())
+    // A `$lookup` is built under a collation (RM-839); a `$group` is not.
+    let plain = ((group.is_some() && pushed == 1 && collation.is_none()) || !lookups.is_empty())
         && s.sort.is_none()
         && s.projection_stage.is_none()
-        && s.hint.is_none()
-        && collation.is_none();
+        && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
         pushed,
         group,
@@ -3208,13 +3210,15 @@ fn sbe_front(
 /// 10,000 documents or 100 MiB, `internalQueryCollectionMaxNoOfDocumentsToChooseHashJoin`
 /// and `...MaxDataSizeBytesToChooseHashJoin`, or a command with
 /// `allowDiskUse: false`); `None` for one this server has not built: a
-/// dynamic indexed loop join, a collation, or a spec whose names are not
-/// plain strings.
+/// dynamic indexed loop join, or a spec whose names are not plain strings.
+/// `collation` is the query's: an index is seeked only when its collation
+/// is the query's (RM-839).
 fn lookup_joins(
     ctx: &CommandContext,
     specs: &[Document],
     local_docs: &[Document],
     allow_disk_use: bool,
+    collation: Option<&Collation>,
 ) -> Option<Vec<sbe::Join>> {
     let storage = ctx.storage().ok()?;
     let db = &ctx.db_name;
@@ -3241,7 +3245,9 @@ fn lookup_joins(
             continue;
         }
         let options = storage.get_collection_options(db, from).unwrap_or_default();
-        if options.contains_key("collation") || options.contains_key("clusteredIndex") {
+        // A foreign collection's default collation is its indexes': the
+        // query's collation decides which of them can be seeked.
+        if options.contains_key("clusteredIndex") {
             return None;
         }
         let t = target(ctx, from).ok()?;
@@ -3261,7 +3267,7 @@ fn lookup_joins(
         if related {
             return None;
         }
-        let index = lookup_index(&t.catalog, foreign);
+        let index = lookup_index(&t.catalog, foreign, collation);
         // The seeks are made of KeyStrings: a local key the encoder cannot
         // write (a decimal) is out of what is built here, as is a local
         // field an earlier join's `as` has written.
@@ -3316,11 +3322,15 @@ fn lookup_joins(
 /// mongod picks it (`determineForeignIndexForRightSideOfLookupPushdown`):
 /// of the indexes that lead with the field and are btree or hashed, not
 /// sparse and not partial (a hidden one is not in the catalog), those
-/// the one without a collation (the query has none), then with the fewest
-/// fields, a btree before a hashed one, then the lesser key pattern. One
-/// with a collation is named by the plan but not seeked: a hash join. `None`
-/// when no index qualifies.
-fn lookup_index(catalog: &[Arc<IndexInfo>], foreign: &str) -> Option<sbe::ForeignIndex> {
+/// whose collation is the query's first, then with the fewest fields, a
+/// btree before a hashed one, then the lesser key pattern. One whose
+/// collation is not the query's is named by the plan but not seeked: a hash
+/// join. `None` when no index qualifies.
+fn lookup_index(
+    catalog: &[Arc<IndexInfo>],
+    foreign: &str,
+    collation: Option<&Collation>,
+) -> Option<sbe::ForeignIndex> {
     let mut eligible: Vec<&Arc<IndexInfo>> = catalog
         .iter()
         .filter(|ix| {
@@ -3338,11 +3348,15 @@ fn lookup_index(catalog: &[Arc<IndexInfo>], foreign: &str) -> Option<sbe::Foreig
         })
         .collect();
     let hashed = |ix: &IndexInfo| ix.key.values().any(|v| v.as_str() == Some("hashed"));
+    let matches = |ix: &IndexInfo| match (ix.collation.as_ref(), collation) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    };
     eligible.sort_by(|a, b| {
-        // The query has no collation: an index without one comes first.
-        a.collation
-            .is_some()
-            .cmp(&b.collation.is_some())
+        // An index whose collation is the query's comes first.
+        matches(b)
+            .cmp(&matches(a))
             .then(a.key.len().cmp(&b.key.len()))
             .then(hashed(a).cmp(&hashed(b)))
             .then_with(|| key_pattern_order(&a.key, &b.key))
@@ -3353,7 +3367,7 @@ fn lookup_index(catalog: &[Arc<IndexInfo>], foreign: &str) -> Option<sbe::Foreig
         key: ix.key.clone(),
         multikey: ix.is_multikey(),
         unique: ix.unique,
-        seekable: ix.collation.is_none(),
+        seekable: matches(ix),
     })
 }
 

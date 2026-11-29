@@ -914,6 +914,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
             "inputStage": query_plan,
         },
         eof: false,
+        collation: None,
     })
 }
 

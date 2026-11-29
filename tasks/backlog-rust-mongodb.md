@@ -1199,18 +1199,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `dbCheck`'s key hashes refuse it. Found 2026-11-27 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe
       Backlog-ID: RM-838
-- [ ] **A `$lookup` under a collation is explained as a classic stage.**
-      mongod 8.2.11 explains a `$lookup` under the command's `collation`, or
-      over a local collection with a default one, as SBE: an
-      `IndexedLoopJoin` over an index whose collation is the query's (the
-      seeks made with `collKs`, the key sets with `collArrayToSet`), a hash
-      join or a `DynamicIndexedLoopJoin` otherwise; so is a `$lookup` over a
-      foreign collection with a default collation. This server explains each
-      as a classic `$cursor` and `$lookup` (`lookup_joins` declines a
-      foreign collection with a collation, and the query is not planned
-      into SBE under one). Found 2026-11-27 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_under_a_collation_is_explained_as_sbe
-      Backlog-ID: RM-839
+- [ ] **A nested loop `$lookup` under a collation is explained as a classic
+      stage.** mongod 8.2.11 joins by `NestedLoopJoin` under the command's
+      collation (or a local collection's default) when no index serves and
+      no hash join is possible (`allowDiskUse: false`, or a foreign
+      collection past 10,000 documents), explained as SBE; this server's
+      builder (`lookup.rs`) declines a nested loop join under a collator, as
+      its plan's text there was not measured (the hash and indexed loop joins
+      under one were built for RM-839). Found 2026-11-29 working RM-839.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
+      Backlog-ID: RM-859
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$sort`,
       `$project` or `$group` in front, and with a `$project`, `$group`,
