@@ -44101,12 +44101,14 @@ impl PgHandler {
                 r.datatype().clone()
             } else if flag(&right_strs, i) && !flag(&left_strs, i) {
                 if let Some(name) = Self::planner_type_name(l.datatype()) {
+                    self.read_set_op_literal(&set.right_untyped, i, &name)?;
                     retype.push((i, false, name));
                 }
                 located.push(lat);
                 l.datatype().clone()
             } else if flag(&left_strs, i) && !flag(&right_strs, i) {
                 if let Some(name) = Self::planner_type_name(r.datatype()) {
+                    self.read_set_op_literal(&set.left_untyped, i, &name)?;
                     retype.push((i, true, name));
                 }
                 located.push(rat);
@@ -44193,6 +44195,32 @@ impl PgHandler {
         };
         self.set_op_types(set, &left_schema, &left_at, &right_schema, &right_at)
             .map(Some)
+    }
+
+    /// Read a set-operation side's untyped string literal in column `i`
+    /// as the column's common type `name`, as `coerce_to_common_type`
+    /// does at parse analysis: the type's input function runs there, so
+    /// `explain`, `prepare` or `create view` of `select 'a' union select
+    /// 1` is 22P02 at the `'a'` (RP-1216), and it is refused before a
+    /// later column's 42804 (`transformSetOperationTree` coerces each
+    /// column in turn). Nothing to read when the parse tree does not have
+    /// the literal (a `*` side): the rows are read when the set operation
+    /// runs.
+    fn read_set_op_literal(
+        &self,
+        side: &secantus_pgplan::UntypedTargets,
+        i: usize,
+        name: &str,
+    ) -> PgWireResult<()> {
+        let Some(Some((text, location))) = side.literals.get(i) else {
+            return Ok(());
+        };
+        secantus_pgplan::cast_unknown_text_to(text, name, &self.session_timezone())
+            .map(|_| ())
+            .map_err(|e| {
+                secantus_pgplan::set_error_location(*location);
+                Self::err(&e)
+            })
     }
 
     /// Record where a set operation's 42804 points: the right side's
