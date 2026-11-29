@@ -9,8 +9,8 @@ keyed with its trailing blanks trimmed):
   CopyInResponse, before its rows loaded, so they took the next
   statement's.
 - EXPLAIN showed a Seq Scan for an indexed `=` ANDed with another filter
-  (RP-1070). A text key's unique `=` is fixed; a non-unique text index, a
-  `bpchar` key and an expression index remain.
+  (RP-1070). A text key's unique `=` and a `bpchar` key's are fixed; a
+  non-unique text index and an expression index remain.
 
 The expected answers were measured on PostgreSQL 15.19 (2026-11-18), on
 the same statements over a scratch table; the in-block command ids on a
@@ -165,10 +165,10 @@ def test_explain_non_unique_text_index_with_a_filter(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1070")
+@pytest.mark.backlog_fixed("RP-1070")
 def test_explain_bpchar_key_with_a_filter(dsn: str) -> None:
-    """A `char(5)` primary key: the WHERE's estimate reads no statistics
-    for a bpchar constant, so the scan is unpriced (`cost=0.00..0.00
+    """A `char(5)` primary key: the WHERE's estimate read no statistics
+    for a bpchar constant, so the scan was unpriced (`cost=0.00..0.00
     rows=0 width=0` for the `=` alone) and ANDed with a filter a Seq Scan."""
     t = f"ix_bp_{uuid.uuid4().hex[:8]}"
     plan = _plan(

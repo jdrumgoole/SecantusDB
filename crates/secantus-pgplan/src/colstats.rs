@@ -370,11 +370,24 @@ pub struct Column<'a> {
     /// The column's current least and greatest value, when a B-tree index
     /// leads with it (`get_actual_variable_range`).
     pub actual: Option<(Vec<u8>, Vec<u8>)>,
+    /// A `char(n)`'s declared length `n`, 0 for any other column. Its keys
+    /// are trimmed, as `bpcharcmp` compares, but `convert_string_datum`
+    /// reads a histogram bound's (and an index end's) datum, padded to `n`
+    /// with blanks; a constant is read as written.
+    pub pad: usize,
     /// `rel->tuples`.
     pub tuples: f64,
 }
 
 impl Column<'_> {
+    /// A stored key as its datum reads: blanks added up to `pad` characters.
+    fn padded(&self, key: &[u8]) -> Vec<u8> {
+        let mut out = key.to_vec();
+        let chars = String::from_utf8_lossy(key).chars().count();
+        out.resize(key.len() + self.pad.saturating_sub(chars), b' ');
+        out
+    }
+
     fn numdistinct(&self) -> f64 {
         match &self.stats {
             Some((s, _)) => crate::hashagg::analyzed_numdistinct(s, self.unique, self.tuples),
@@ -552,8 +565,9 @@ impl Column<'_> {
                 )
             } else if self.ordered && self.string {
                 // `convert_string_datum`: a bytewise collation's
-                // `strxfrm` is the string itself.
-                convert_string_to_scalar(key, &hv[i - 1], &hv[i])
+                // `strxfrm` is the string itself, a bound's padded to a
+                // `char(n)`'s length.
+                convert_string_to_scalar(key, &self.padded(&hv[i - 1]), &self.padded(&hv[i]))
             } else {
                 return None;
             };
@@ -1295,6 +1309,7 @@ mod tests {
             string: true,
             c_collation: true,
             actual: None,
+            pad: 0,
             tuples: 30.0,
         };
         let rows = |sel: f64| crate::costsize::clamp_row_est(sel * 30.0);
@@ -1660,6 +1675,7 @@ mod tests {
             string: false,
             c_collation: false,
             actual: Some((int_key(1), int_key(tuples as i64))),
+            pad: 0,
             tuples,
         };
         let k300 = k(k300, &k300_slots, 300.0);
@@ -1686,6 +1702,7 @@ mod tests {
             string: false,
             c_collation: false,
             actual: None,
+            pad: 0,
             tuples: 300.0,
         };
         assert_eq!(
@@ -1714,6 +1731,7 @@ mod tests {
                 string: false,
                 c_collation: false,
                 actual: None,
+                pad: 0,
                 tuples: 300.0,
             }
         }

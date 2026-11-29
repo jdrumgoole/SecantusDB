@@ -3177,33 +3177,62 @@ Measured on PostgreSQL 15.19 (port 5415) over a scratch table. The gap
 test is in `tests/backlog/test_rp_found_rp693.py`.
 
 - [ ] **OPEN -- EXPLAIN shows a Seq Scan for an indexed `=` ANDed with a
-      filter, for three kinds of index.** A text key's unique `=` is
+      filter, for two kinds of index.** A text key's unique `=` is
       fixed (2026-11-26: `cost_index` needs no correlation when one row
-      is fetched). What remains, each measured on a fresh 15.20 cluster
-      in C.UTF-8 against the gap test's 2,000 analysed rows:
+      is fetched), and a `char(n)` key's (2026-11-29: a bpchar constant
+      is keyed for the statistics, trimmed). What remains, each measured
+      on a fresh 15.20 cluster in C.UTF-8 against the gap test's 2,000
+      analysed rows:
       - **A non-unique text index** (`t = 'x1' and b < 0`, 20 rows per
         value): 15.20 is a `Bitmap Heap Scan` (`Recheck Cond`, `Filter:
         (b < 0)`, the Bitmap Index Scan's `Index Cond`); here a Seq Scan.
         The plain index scan's cost turns on the column's correlation,
-        which `stats_correlations` drops for text as "measured in an
-        order not modelled" -- yet the correlations ANALYZE stores here
+        which `stats_correlations` drops for text (and `bpchar`) as
+        "measured in an order not modelled" -- yet the correlations ANALYZE stores here
         equal 15.20's in C.UTF-8 (`-0.38968256`, `0.050268013`), the
         server's own collation. The distrust dates from the en_US.UTF-8
         shared reference on 5415; trusting text correlations moves every
         text index's cost, so pinned plans and corpora need re-checking.
-      - **A `char(5)` PRIMARY KEY**: 15.20 is `Index Scan using
-        <t>_pkey` with `Filter: (b < 0)`; here a Seq Scan. The WHERE's
-        estimate (`analyzed_where`) reads no statistics for a bpchar
-        constant, so even the `=` alone prints `cost=0.00..0.00 rows=0
-        width=0` (15.20: `cost=0.28..8.29 rows=1 width=4`).
+        The same correlation keeps a text or `char(n)` KEY's range or
+        `IN` list ANDed with a filter a Seq Scan (`c > 'x5' and b < 0`:
+        15.20 a Bitmap Heap Scan, `Recheck Cond`, `Filter: (b < 0)`).
       - **An expression index** on `lower(t)`: the `=` alone prints
         `Filter: (lower(t) = 'x1'::text)` under the Index Scan where
         15.20 prints `Index Cond:`, and ANDed with `b < 0` it is a Seq
         Scan, as ANALYZE keeps no statistics for an index expression
         (PostgreSQL's `compute_index_stats`).
       Only the plan text differs: the rows are right.
-      Verify: tests/backlog/test_rp_found_rp693.py::test_explain_non_unique_text_index_with_a_filter, tests/backlog/test_rp_found_rp693.py::test_explain_bpchar_key_with_a_filter, tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
+      Verify: tests/backlog/test_rp_found_rp693.py::test_explain_non_unique_text_index_with_a_filter, tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
       Backlog-ID: RP-1070
+
+## Found while working RP-1070 (2026-11-29)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
+`cr(c char(5), b int)`, 2,000 analysed rows `'x'||i`. The gap tests are
+in `tests/backlog/test_rp_found_rp1070.py`.
+
+- [ ] **OPEN -- EXPLAIN prints `= any(array['x1','x2']::bpchar[])`
+      unfolded.** 15.20 prints `Filter: (c = ANY ('{x1,x2}'::bpchar[]))`;
+      here `(c = ANY ((ARRAY['x1'::text, 'x2'::text])::bpchar[]))`.
+      `eval_const_expressions` folds the cast of an ARRAY of constants
+      to one array constant; `ruleutils`' `folded_array_literal` folds an
+      `IN` list's array but not an `ARRAY[...]` written with a cast. Only
+      the plan text differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_folds_an_array_cast_to_bpchar
+      Backlog-ID: RP-1312
+
+- [ ] **OPEN -- a `char(n)` range against a constant with trailing blanks
+      is estimated from the constant trimmed.** `c >= 'x19  '`: 15.20
+      estimates 982 rows, here 981. `convert_string_datum` reads the
+      constant's datum as written (an unsized `bpchar` keeps its blanks)
+      while the histogram's bounds are read padded to `char(5)`; here the
+      filter's constant was trimmed when the WHERE was lowered
+      (`bpchar_operand`), so `analyzed_where` never sees the blanks. The
+      fix carries the constant as written beside the trimmed key into
+      `colstats::Column::ineq_sel`. Only the estimate differs: the rows
+      are right.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_range_estimate_reads_the_constant_as_written
+      Backlog-ID: RP-1313
 
 ## Found while working RP-665 (2026-11-10)
 

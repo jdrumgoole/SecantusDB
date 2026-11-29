@@ -6859,7 +6859,9 @@ fn folded_array_literal(items: &[Node], elem: &str) -> Option<String> {
         let text = match (elem, c.val.as_ref()?) {
             ("int2" | "int4" | "int8" | "numeric", Val::Ival(v)) => v.ival.to_string(),
             ("int8", Val::Fval(f)) => f.fval.parse::<i64>().ok()?.to_string(),
-            ("text", Val::Sval(v)) => {
+            // An unsized `bpchar` constant keeps its blanks, which
+            // `array_out` quotes as it does a text's.
+            ("text" | "bpchar", Val::Sval(v)) => {
                 let s = &v.sval;
                 let quote = s.is_empty()
                     || s.eq_ignore_ascii_case("NULL")

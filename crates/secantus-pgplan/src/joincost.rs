@@ -3713,6 +3713,7 @@ mod tests {
             string: false,
             c_collation: false,
             actual: None,
+            pad: 0,
             tuples: 1000.0,
         };
         let (ls, le, rs, re) = mergejoinscansel(&col(&sl), &col(&sr)).expect("integers");
