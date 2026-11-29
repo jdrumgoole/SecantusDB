@@ -2695,29 +2695,15 @@ impl PgHandler {
         // puts them in one equivalence class, which PostgreSQL turns into
         // one join clause and a restriction of a side (`e.a = k.a - 1 and
         // e.a = k.a` hashes on `e.a = k.a` and filters `k` by `(a - 1) =
-        // a`, RP-1117): modelled for an inner join of two plain tables
-        // whose ON is only its equalities and that has no WHERE, which
-        // could add a constant to a class.
+        // a`, RP-1117): modelled where [`classes_modelled`] says.
         let classes = if merged.is_empty() && !expr_keys.is_empty() {
             join_classes(equi, equi_reversed, expr_keys)
         } else {
             None
         };
-        let unfiltered = |n: &JoinNode| match n {
-            JoinNode::Leaf { plan, .. } => matches!(
-                plan.as_ref(),
-                Statement::Select(l) if l.filter.is_empty() && l.residual.is_none()
-            ),
-            _ => false,
-        };
-        if classes.is_some()
-            && (*on_other
-                || left_join
-                || !sel.filter.is_empty()
-                || sel.residual.is_some()
-                || !j.where_filters.is_empty()
-                || !unfiltered(left)
-                || !unfiltered(right))
+        if classes
+            .as_ref()
+            .is_some_and(|c| !classes_modelled(sel, j, c))
         {
             return None;
         }
@@ -2968,6 +2954,8 @@ impl PgHandler {
             /// The scan's target list where no WHERE conjunct is above
             /// the join (`build_base_rel_tlists`).
             carried: Option<Vec<String>>,
+            /// The fields the join filter reads.
+            for_filter: Vec<String>,
         }
         // The leaf's output names, as the stored fields they are (a
         // primary key is stored as `_id`).
@@ -3085,6 +3073,19 @@ impl PgHandler {
             } else {
                 None
             };
+            // The columns of this side the join filter reads, which its
+            // scan carries to the join beside a WHERE too (RP-1171).
+            let mut filter_keys = std::collections::HashSet::new();
+            for f in &filters {
+                if !secantus_pgplan::joins::expr_reads(&f.expr, &mut filter_keys) {
+                    return None;
+                }
+            }
+            let for_filter: Vec<String> = columns
+                .iter()
+                .filter(|(key, _)| filter_keys.contains(key))
+                .map(|(_, f)| stored(leaf, f))
+                .collect::<Option<_>>()?;
             Some(SideScan {
                 leaf,
                 columns,
@@ -3092,6 +3093,7 @@ impl PgHandler {
                 filter: std::rc::Rc::new(filter),
                 above,
                 carried,
+                for_filter,
             })
         };
         // A side: its scan, its key's stored field and the fields the scan
@@ -3102,8 +3104,10 @@ impl PgHandler {
                 Some(carried) => carried.clone(),
                 None => {
                     let mut r = s.above.clone();
-                    if !r.contains(&field) {
-                        r.push(field.clone());
+                    for f in s.for_filter.iter().chain([&field]) {
+                        if !r.contains(f) {
+                            r.push(f.clone());
+                        }
                     }
                     r
                 }
@@ -6098,7 +6102,7 @@ impl PgHandler {
             read.extend(q.fields.iter().cloned());
         }
         for r in relations.iter().filter(|r| r.table.name == table) {
-            if !filter.is_empty() || r.keys.contains(&0) {
+            if r.keys.contains(&0) {
                 return None;
             }
             let leads_with_key = r
@@ -6107,8 +6111,12 @@ impl PgHandler {
                 .and_then(|k| usize::try_from(*k).ok()?.checked_sub(1))
                 .and_then(|i| r.table.columns.get(i))
                 .is_some_and(|c| key.is_some_and(|k| c.field() == k));
+            // Its paths beside the side's filter too (RP-1171).
             if leads_with_key {
                 continue;
+            }
+            if !filter.is_empty() {
+                return None;
             }
             let held: Vec<String> = r
                 .keys
@@ -9086,22 +9094,19 @@ pub(crate) fn join_classes<'j>(
 
 /// The equivalence classes of `sel`'s join where an expression key shares
 /// a member with another clause ([`join_classes`], RP-1117), and the two
-/// tables' aliases: an inner join of two plain tables whose ON is only
-/// its equalities, with no WHERE, which could add a constant to a class.
+/// tables' aliases, where [`classes_modelled`] says they are modelled.
 pub(crate) fn shared_join_classes(
     sel: &secantus_pgplan::Select,
 ) -> Option<(JoinClasses<'_>, &str, &str)> {
-    use secantus_pgplan::joins::{JoinKind, JoinNode};
+    use secantus_pgplan::joins::JoinNode;
     let sub = sel.sub.as_ref()?;
     let secantus_pgplan::Statement::JoinRows(j) = sub.plan.as_ref() else {
         return None;
     };
     let JoinNode::Join {
-        kind: JoinKind::Inner,
         left,
         right,
         on: Some(_),
-        on_other: false,
         equi,
         equi_reversed,
         merged,
@@ -9111,25 +9116,119 @@ pub(crate) fn shared_join_classes(
     else {
         return None;
     };
-    let unfiltered = |n: &JoinNode| match n {
-        JoinNode::Leaf { plan, .. } => matches!(
-            plan.as_ref(),
-            secantus_pgplan::Statement::Select(l) if l.filter.is_empty() && l.residual.is_none()
-        ),
-        _ => false,
-    };
-    if !merged.is_empty()
-        || expr_keys.is_empty()
-        || !sel.filter.is_empty()
-        || sel.residual.is_some()
-        || !j.where_filters.is_empty()
-        || !unfiltered(left)
-        || !unfiltered(right)
-    {
+    if !merged.is_empty() || expr_keys.is_empty() {
         return None;
     }
     let classes = join_classes(equi, equi_reversed, expr_keys)?;
+    if !classes_modelled(sel, j, &classes) {
+        return None;
+    }
     Some((classes, leaf_alias(left)?, leaf_alias(right)?))
+}
+
+/// Whether a join's [`JoinClasses`] are modelled: an inner join of two
+/// plain tables (RP-1117), beside its ON's other conjuncts, its join
+/// filter, and a WHERE whose conjuncts each read one table and no column
+/// of a class, each pushed to its table's scan (RP-1171). A WHERE
+/// conjunct over a class's column could add a constant to the class
+/// (`process_equivalence`), which is not modelled.
+pub(crate) fn classes_modelled(
+    sel: &secantus_pgplan::Select,
+    j: &secantus_pgplan::joins::JoinRows,
+    classes: &JoinClasses<'_>,
+) -> bool {
+    use secantus_pgplan::joins::{JoinKind, JoinNode};
+    let JoinNode::Join {
+        kind: JoinKind::Inner,
+        left,
+        right,
+        ..
+    } = &j.tree
+    else {
+        return false;
+    };
+    if sel.residual.is_some() || !j.where_filters.is_empty() {
+        return false;
+    }
+    // The joined keys the classes' members read.
+    let mut keys = std::collections::HashSet::new();
+    for m in &classes.members {
+        match (m.column, m.expr) {
+            (Some(k), _) => {
+                keys.insert(k.to_string());
+            }
+            (None, Some(e)) => {
+                if !secantus_pgplan::joins::expr_reads(e, &mut keys) {
+                    return false;
+                }
+            }
+            (None, None) => return false,
+        }
+    }
+    let Some(above) = joined_conjuncts(&sel.filter) else {
+        return false;
+    };
+    if above
+        .iter()
+        .any(|(k, v)| keys.contains(k) || !plain_comparison(v))
+    {
+        return false;
+    }
+    // Each side's own WHERE, over its stored fields.
+    let plain = |n: &JoinNode| {
+        let JoinNode::Leaf { plan, columns, .. } = n else {
+            return false;
+        };
+        let secantus_pgplan::Statement::Select(leaf) = plan.as_ref() else {
+            return false;
+        };
+        if leaf.residual.is_some() {
+            return false;
+        }
+        let mut read = Vec::new();
+        if crate::filter_fields(&leaf.filter, &mut read).is_none()
+            || !plain_comparisons(&leaf.filter)
+        {
+            return false;
+        }
+        !columns.iter().any(|(key, name)| {
+            keys.contains(key)
+                && leaf
+                    .columns
+                    .iter()
+                    .any(|(out, field)| out == name && read.contains(field))
+        })
+    };
+    plain(left) && plain(right)
+}
+
+/// Whether a lowered filter is an AND of [`plain_comparison`]s.
+fn plain_comparisons(filter: &Document) -> bool {
+    filter.iter().all(|(k, v)| match (k.as_str(), v) {
+        ("$and", bson::Bson::Array(items)) => items
+            .iter()
+            .all(|i| i.as_document().is_some_and(plain_comparisons)),
+        (k, _) if k.starts_with('$') => false,
+        (_, v) => plain_comparison(v),
+    })
+}
+
+/// Whether a field's condition is one comparison with a constant, the one
+/// operator `cost_qual_eval` charges a row: the equality a bare value
+/// makes, or one of `$eq`, `$ne`, `$gt`, `$gte`, `$lt` and `$lte`. Not an
+/// IN list or an OR, which charge more (RP-1171).
+fn plain_comparison(v: &bson::Bson) -> bool {
+    match v {
+        bson::Bson::Document(d) => {
+            d.len() == 1
+                && d.iter().all(|(op, c)| {
+                    matches!(op.as_str(), "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte")
+                        && !matches!(c, bson::Bson::Document(_) | bson::Bson::Array(_))
+                })
+        }
+        bson::Bson::Array(_) | bson::Bson::RegularExpression(_) => false,
+        _ => true,
+    }
 }
 
 /// Whether `sel` joins two relations on expression equalities and nothing
@@ -10505,6 +10604,11 @@ fn hash_join_of_with(
     if let Some(out) = nest_kept {
         *out = (kept.iter().map(|(_, cost)| *cost).collect(), rows);
     }
+    // Which kept paths are hash paths, and their costs (RP-1171).
+    let kept_costs: Vec<(bool, (f64, f64))> = kept
+        .iter()
+        .map(|(p, c)| (matches!(p, JoinPick::Hash { .. }), *c))
+        .collect();
     let (pick, (s0, t0)) = kept.into_iter().reduce(|best, c| {
         if c.1 .1 < best.1 .1 || (c.1 .1 == best.1 .1 && c.1 .0 < best.1 .0) {
             c
@@ -10577,7 +10681,43 @@ fn hash_join_of_with(
         [semi(&a, unique_a), semi(&b, unique_b)],
     );
     if nest.total <= t0 * 1.01 {
-        return None;
+        // An inner join's nested loops are `match_unsorted_outer`'s, each
+        // direction's added after its merge paths and before its hash
+        // paths: the nest is kept where it beats every merge `add_path`
+        // already holds and no hash path then replaces it
+        // (`compare_path_costs_fuzzily`, RP-1171). Over a unique key, its
+        // index's merge and parameterized loop are weighed first. Beside
+        // further clauses, a join filter or an expression key, not
+        // modelled.
+        if left_join || multi || filter.count != 0 || expr_key {
+            return None;
+        }
+        let n = (nest.startup, nest.total);
+        let wins = |new: (f64, f64), old: (f64, f64)| match better(new, old, 1.01) {
+            Some(w) => w,
+            None => better(new, old, 1.000_000_000_1) == Some(true),
+        };
+        let kept_nest = kept_costs
+            .iter()
+            .all(|&(hash, c)| if hash { !wins(c, n) } else { wins(n, c) });
+        if !kept_nest {
+            return None;
+        }
+        if unique_key {
+            let (other, merge, nest_param) =
+                unique_key_other_paths(&a, &b, &outer, &inner, rows, left_join, filter)?;
+            if merge.is_some() || nest_param.is_some() || other * 1.01 < nest.total {
+                return None;
+            }
+        }
+        let (first, second) = if nest.b_outer { (&b, &a) } else { (&a, &b) };
+        return Some((
+            a.scan,
+            b.scan,
+            (nest.startup, nest.total, rows, width),
+            JoinPick::Nest { plan: nest },
+            [first.index.clone(), second.index.clone()],
+        ));
     }
     if unique_key {
         let (other, merge, nest_param) =

@@ -50179,11 +50179,27 @@ impl PgHandler {
                 // side by the rest (RP-1117).
                 // Its restrictions are attached after VERBOSE's columns,
                 // which reads a scan's Filter as its WHERE's.
+                // Beside a join filter, the ON's equalities are its split's
+                // first part (RP-1171).
                 let mut join_conds = join_conds;
+                let mut join_cond_splits = options.join_cond_splits.clone();
                 let mut class_filters = Vec::new();
-                if let (Statement::Select(sel), [on]) = (inner.as_ref(), join_conds.as_mut_slice())
-                {
+                // A plain aggregate's join too (RP-1171).
+                let agg_join = match inner.as_ref() {
+                    Statement::Aggregate(agg) => Self::aggregate_join_select(agg),
+                    _ => None,
+                };
+                let class_sel = match (inner.as_ref(), &agg_join) {
+                    (Statement::Select(sel), _) => Some(sel),
+                    (_, Some(sel)) => Some(sel),
+                    _ => None,
+                };
+                if let (Some(sel), [on]) = (class_sel, join_conds.as_mut_slice()) {
                     if let Some((classes, l, r)) = scan_estimate::shared_join_classes(sel) {
+                        let on = match join_cond_splits.first_mut() {
+                            Some(Some((hash, _))) => hash,
+                            _ => on,
+                        };
                         if let Some((cond, filters)) =
                             explain::class_join_texts(on, &classes, (l, r))
                         {
@@ -50192,7 +50208,7 @@ impl PgHandler {
                         }
                     }
                 }
-                explain::attach_join_conds(&mut tree, &join_conds, &options.join_cond_splits);
+                explain::attach_join_conds(&mut tree, &join_conds, &join_cond_splits);
                 if let Some(class) = &class_replaces_where_joins {
                     // The class's equalities print nowhere; any other
                     // conjunct over more than one table, never an `=`
