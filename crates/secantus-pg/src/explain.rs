@@ -922,6 +922,7 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
             right,
             equi,
             merged,
+            expr_keys,
             on,
             ..
         } => {
@@ -941,15 +942,20 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
             // clauses fix, for `resolve_inner_unique` -- the right side's
             // for the join as drawn, the left one's for a plan that reads
             // it inner (RP-1030).
+            // A clause of an expression of one side and a bare column of
+            // the other fixes that column too (`relation_has_unique_index_for`
+            // matches `outer_expr = inner_var`; RP-1297).
             let right_keys: Vec<&str> = equi
                 .iter()
                 .map(|(_, r)| r.as_str())
                 .chain(merged.iter().map(|(_, _, r)| r.as_str()))
+                .chain(expr_keys.iter().filter_map(|e| e.right_column.as_deref()))
                 .collect();
             let left_keys: Vec<&str> = equi
                 .iter()
                 .map(|(l, _)| l.as_str())
                 .chain(merged.iter().map(|(_, l, _)| l.as_str()))
+                .chain(expr_keys.iter().filter_map(|e| e.left_column.as_deref()))
                 .collect();
             (n.inner_unique, n.unique_probe) = side_uniqueness(right, &right_keys, on.is_some());
             (n.outer_unique, n.outer_unique_probe) =
@@ -1715,6 +1721,8 @@ pub(crate) fn price_merge_join(
         "Hash Join" => "Merge Join",
         "Hash Left Join" if b_outer => "Merge Right Join",
         "Hash Left Join" => "Merge Left Join",
+        // Either side outer (RP-1297).
+        "Hash Full Join" => "Merge Full Join",
         _ => return,
     };
     if root.children.len() != 2
@@ -2006,7 +2014,7 @@ pub(crate) fn price_hash_join(
 ) {
     if !matches!(
         root.name.as_str(),
-        "Hash Join" | "Hash Left Join" | "Hash Anti Join"
+        "Hash Join" | "Hash Left Join" | "Hash Anti Join" | "Hash Full Join"
     ) || root.children.len() != 2
     {
         return;

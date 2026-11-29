@@ -45,7 +45,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server_pipes import drain
+from tests.server_pipes import drain, watch_server
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -186,6 +186,7 @@ def connection(tmp_path: Path) -> Iterator[psycopg.Connection]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(tmp_path / "home"))
     try:
         line = proc.stdout.readline() if proc.stdout else ""
         match = re.search(r"listening on \S+:(\d+)", line)

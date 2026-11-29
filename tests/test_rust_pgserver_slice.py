@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server_pipes import crash_report, drain
+from tests.server_pipes import crash_report, drain, watch_server
 
 psycopg = pytest.importorskip("psycopg")
 from psycopg.types.multirange import Multirange  # noqa: E402
@@ -118,6 +118,7 @@ class _Server:
             env=None if self.env is None else {**os.environ, **self.env},
             **_SPAWN_KWARGS,
         )
+        watch_server(self.proc, self.home)
         line = self._readline(timeout=30)
         match = re.search(r"listening on \S+:(\d+)", line)
         if not match:
@@ -21758,6 +21759,56 @@ def test_a_sequence_keeps_its_state_in_its_own_file(home: Path) -> None:
 
 
 @pytest.mark.skipif(_WINDOWS, reason="a live store's directory cannot be removed on Windows")
+@pytest.mark.skipif(_WINDOWS, reason="no reparenting on Windows: a job's children die with it")
+def test_a_killed_owner_takes_its_server_with_it(tmp_path: Path) -> None:
+    """A test process killed before its teardown used to leave its server
+    running, reparented to PID 1, until the temp sweep deleted its store
+    and it died of a WiredTiger panic (RP-1344). The watchdog `_Server`
+    starts stops it, and removes a store under the temp directory."""
+    home = tmp_path / "owned"
+    home.mkdir()
+    owner = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from tests.test_rust_pgserver_slice import _Server\n"
+            "server = _Server(Path(sys.argv[1])).__enter__()\n"
+            "print(server.proc.pid, flush=True)\n"
+            "time.sleep(600)\n",
+            str(home),
+        ],
+        cwd=REPO,
+        env={**os.environ, "PYTHONPATH": str(REPO)},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert owner.stdout is not None
+        server = int(owner.stdout.readline())
+        owner.kill()
+        owner.wait()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                os.kill(server, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.2)
+        else:
+            os.kill(server, signal.SIGKILL)
+            pytest.fail("the server outlived its owner by 60 s")
+        deadline = time.monotonic() + 10
+        while home.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert not home.exists(), "the dead owner's store under the temp directory was kept"
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait()
+
+
 def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
     """A WiredTiger panic leaves its message, and the error before it that
     names the failing file and errno, where someone can read them (RP-1344):

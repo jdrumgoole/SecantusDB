@@ -82,6 +82,72 @@ def test_a_stale_lock_does_not_protect_a_dead_run(tmp_path: Path) -> None:
     assert not stale.exists(), "a stale lock still blocked the sweep"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot delete an open store")
+def test_a_dead_run_whose_server_still_runs_is_not_swept(tmp_path: Path) -> None:
+    """A run that died without stopping its server leaves the server
+    running on the store; deleting the tree killed it on a WiredTiger panic
+    (RP-1344). A process naming the tree keeps it, and one with a live
+    parent is left running."""
+    import subprocess
+    import sys
+
+    root = tmp_path / f"pytest-of-{__import__('getpass').getuser()}"
+    root.mkdir()
+    for n in range(1, 4):
+        _make_run(root, n, lock_pid=None)
+    dead = _make_run(root, 0, lock_pid=999_999_999)
+    os.utime(dead, (1, 1))
+    store = dead / "test_something0"
+    server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(store)])
+    try:
+        python_tasks._sweep_stale_pytest_tmp(str(tmp_path))
+        assert dead.exists(), "swept a tree a running process still names"
+        assert server.poll() is None, "stopped a server whose parent is alive"
+    finally:
+        server.kill()
+        server.wait()
+    python_tasks._sweep_stale_pytest_tmp(str(tmp_path))
+    assert not dead.exists(), "the tree outlived its last process"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGTERM on Windows")
+def test_an_orphaned_server_is_stopped_and_its_tree_kept(tmp_path: Path) -> None:
+    """A process naming the tree whose parent is pid 1 is an orphan of a
+    dead run: it gets SIGTERM (a clean store shutdown) and the tree waits
+    for a later sweep. The table is built here, since whether an orphan
+    reparents to pid 1 or a subreaper depends on the machine."""
+    import signal
+    import subprocess
+    import sys
+
+    path = str(tmp_path / "pytest-7")
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(42))\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == "ready"
+        table = [(child.pid, 1, f"secantusd-pg {path}/popen-gw0/rust-pg0 127.0.0.1:0")]
+        assert python_tasks._held_by_a_process(path, table)
+        assert child.wait(timeout=10) == 42, "the orphan was not sent SIGTERM"
+        # A different tree's name is not this one's, nor is a longer number.
+        assert not python_tasks._held_by_a_process(path, [(1234, 1, f"x {path}0/store")])
+        # An unreadable table answers held, the safe direction.
+        assert python_tasks._held_by_a_process(path, None)
+    finally:
+        if child.poll() is None:
+            child.send_signal(signal.SIGKILL)
+            child.wait()
+
+
 def test_unreadable_lock_is_treated_as_alive(tmp_path: Path) -> None:
     """Ambiguous evidence must fail toward keeping the data."""
     root = tmp_path / f"pytest-of-{__import__('getpass').getuser()}"

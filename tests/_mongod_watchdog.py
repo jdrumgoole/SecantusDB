@@ -2,6 +2,9 @@
 
 ``python tests/_mongod_watchdog.py <owner pid> <mongod pid> <dbpath>``
 
+A ``dbpath`` of ``-`` stops the server and keeps its store: `secantusd-pg`'s
+test harness passes it for a store outside the temp directory (RP-1344).
+
 The fixtures in ``mongod_reference`` stop their mongod in a teardown, which
 never runs when the test process dies without unwinding: a SIGKILL, a
 supervisor that kills only pytest, a headless session that ends. The mongod
@@ -57,7 +60,8 @@ def watch(owner: int, mongod: int, dbpath: str) -> int:
             os.kill(mongod, signal.SIGKILL)
         while _alive(mongod):
             time.sleep(POLL_SECONDS)
-    shutil.rmtree(dbpath, ignore_errors=True)
+    if dbpath != "-":
+        shutil.rmtree(dbpath, ignore_errors=True)
     return 0
 
 

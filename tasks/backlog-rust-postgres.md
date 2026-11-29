@@ -3910,17 +3910,25 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort on an expression key]
       Backlog-ID: RP-1296
 
-- [ ] **A FULL JOIN on an expression key is a Nested Loop.** `explain
-      (costs off) select * from e full join e e2 on e.b = e2.b || 'x'` is
-      a `Nested Loop Full Join` with `Join Filter: (e.b = (e2.b ||
-      'x'::text))` here; a private PostgreSQL 15.20 cluster prints a `Merge
-      Full Join` of two Sorts, `Merge Cond: (e.b = ((e2.b ||
-      'x'::text)))`, and `... on e.a = e2.a + 1` a `Hash Full Join`. The
-      rows match. Inner, LEFT and anti joins on such a key are priced hash
-      and merge joins since RP-981; a FULL one is not. Found while working
-      RP-1033.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key is a merge join]
-      Backlog-ID: RP-1297
+
+## Found while working RP-1297 (2026-11-29)
+
+- [ ] **A FULL JOIN on a column key over analysed tables is unpriced.**
+      `explain select * from e full join e e2 on e.a = e2.a` is `Hash Full
+      Join (cost=27.50..56.25 rows=1000 width=14)` in PostgreSQL 15.20 (a
+      private cluster, the gap tests' analysed `e`); here the same plan
+      with every cost zero, and EXPLAIN ANALYZE prints no counts below it
+      (`count_hash_join` reads the hashed scan's estimate). Since RP-1297
+      a FULL join on an expression key is priced (`hash_full_join_of`,
+      over `JoinRel::add_full_paths_general`), but that path prices a
+      clause's selectivity by `join_selectivity`, without the keys' MCV
+      lists `eqjoinsel` matches, so a pair of columns is declined
+      (`joined_sides_of`). Over tables never analysed the same plans
+      print a Hash Full Join where PostgreSQL merges (`g1 full join g2 on
+      g1.a = g2.a`, 300 rows a side: `Merge Full Join
+      (cost=176.34..303.67 rows=8064 width=72)`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on a column key over analysed tables is priced]
+      Backlog-ID: RP-1356
 
 
 ## Found while working RP-1130 (2026-11-28)
@@ -3992,8 +4000,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       expression on each side, and where PostgreSQL hashes instead: `e
       join k on e.a = k.a - 1 and k.b > e.b` is `Hash Join
       (cost=27.50..60.00 rows=333 width=3)`, `Hash Cond: ((k.a - 1) =
-      e.a)`, `k` outer (found while working RP-1171).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join]
+      e.a)`, `k` outer (found while working RP-1171). A FULL join too:
+      `e full join e e2 on e.b = e2.b || 'x' and e.a < e2.a` is `Hash Full
+      Join (cost=27.50..357.50 rows=1667 width=14)`, `Hash Cond: (e.b =
+      (e2.b || 'x'::text))` and `Join Filter: (e.a < e2.a)` (a merge full
+      join takes no join filter), here an unpriced `Nested Loop Full Join`
+      (found while working RP-1297).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key beside an inequality is a hash full join]
       Backlog-ID: RP-1240
 - [ ] **A join on a cast of an expression is unpriced.** `explain select
       * from e join e e2 on (e.a + 1)::bigint = e2.a` is in PostgreSQL
@@ -4500,49 +4513,34 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 
 ## Found while working RP-1167 (2026-11-29)
 
-- [ ] **WiredTiger panics kill `secantusd-pg` during concurrent pg-batch
-      gates; the cause is not known.** In RP-1167's `gate_pg.sh --fast`
-      backlog step (4 workers, after a rebase; load average about 2.8,
-      lane 1 also running), all four module servers of
-      `tests/backlog/test_rp_explain_costs.py` died together at 13:39:41
-      on 2026-11-29: the next statements got `server closed the
-      connection unexpectedly`, then `Connection refused`, and verify
-      reported 136 `REGRESSED` and 12 `BROKEN`. The rerun of the same
-      step on the same commit was green. A pytest session of lane 1
-      started in that same second (its `pytest-1390`). The crash report
-      (`~/Library/Logs/DiagnosticReports/secantusd-pg-2026-11-29-133941.ips`)
-      is a SIGABRT on WiredTiger's log server thread: `__log_server` ->
-      `__wt_panic_func` -> `secantus_wt::handle_error`. 26 `secantusd-pg`
-      reports on this Mac between 2026-11-25 and 2026-11-29 are 24
-      incidents (macOS writes one report when several servers die in the
-      same second): 14 on the log (13 `__log_server`, 1
-      `__wt_log_slot_switch` under `__wt_log_force_write`), 9 on
-      `__wt_block_checkpoint_resolve` under `__wt_meta_track_off`, 1 on
-      `__wt_block_extlist_read`; about five a day, so most concurrent
-      gates are exposed. Some may come from tests that damage a store on
-      purpose; the reports do not say which.
-      Since 2026-11-29 the panic's message is readable (it was lost: the
-      handler printed it with `eprintln!`, which panicked on an unwritable
-      stderr, and the harness discarded server output). The handler writes
-      each WiredTiger error to stderr without panicking, and on a panic
-      appends the last 32 errors and the panic to `secantus-panic.log` in
-      the store's home; `_Server` fails its user with the end of the
-      output of a server that died of a crash signal. The next incident's
-      gate log, or the store's `secantus-panic.log`, names the failing
-      file and errno. Removing a live store's `journal/` (or the whole
-      home) reproduces the `__log_server` shape on demand: ENOENT on
-      `journal: directory-list: opendir` in `__log_remove_once`
-      (`tests/test_rust_pgserver_slice.py::test_a_wiredtiger_panic_names_its_cause`),
-      which fits a store's files removed under a live server.
-      Checked 2026-11-29, so not to be re-checked: the session-start
-      reaper (`tests/conftest.py::_reap_abandoned_pytest_tmp`) does not
-      reach a live run: `_pytest_tmp_owner_alive` reads the controller's
-      pid from `.lock`, and `os.kill(pid, 0)` from one lane sees the other
-      lane's processes; pytest's own exit janitor keeps a lock younger
-      than three days; no gate step passes `--basetemp`. A dry run of the
-      reaper, polled once a second through a rerun, named no live store,
-      but it did not cover the moment of the crash.
-      Verify: none -- an intermittent panic under concurrent gates, not reproduced on demand; the gate's backlog step, its crash report and the store's `secantus-panic.log` are the check
+- [ ] **The four servers of one live gate died of a WiredTiger panic,
+      unexplained.**
+      23 of the 24 `secantusd-pg` panics on this Mac (2026-11-25..29, in
+      `~/Library/Logs/DiagnosticReports/`) and 14 of the 20 `secantusd-mdb`
+      ones were ORPHANS (`parentProc` launchd): their test run had died
+      without stopping them, its pytest tree then read as dead, and the
+      temp sweep deleted the store under the running server, which
+      panicked in its log server or checkpoint. Fixed 2026-11-29: a sweep
+      leaves a tree any process names on its command line, and sends an
+      orphan SIGTERM (`tests/test_clean_pytest_tmp.py::test_a_dead_run_whose_server_still_runs_is_not_swept`,
+      `::test_an_orphaned_server_is_stopped_and_its_tree_kept`); a panic's
+      cause is kept in `secantus-panic.log` and the harness's report
+      (`tests/test_rust_pgserver_slice.py::test_a_wiredtiger_panic_names_its_cause`).
+      Since 2026-11-29 a server the PG tests start does not outlive its
+      test process either: `tests/server_pipes.py::watch_server` starts
+      RM-804's watchdog beside every `secantusd-pg` the harness spawns
+      (`_Server` and the six files that spawn it themselves), which stops it
+      and removes a temp store when the owner dies
+      (`tests/test_rust_pgserver_slice.py::test_a_killed_owner_takes_its_server_with_it`;
+      `secantusd-mdb`'s side is RM-897). What remains: at 13:39:41 on
+      2026-11-29 the four module servers of
+      `tests/backlog/test_rp_explain_costs.py` in RP-1167's gate died
+      together while their gate ran (verify: 136 `REGRESSED`, 12 `BROKEN`;
+      the rerun was green). The one report from that second is an
+      orphan's (launched 13:34:10, parent launchd), so whether the live
+      servers died of the same deletion is not shown; the next such gate
+      log or `secantus-panic.log` names the file and errno.
+      Verify: none -- intermittent, not reproduced on demand; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
 
 - [ ] **A USING join is planned unlike the same join written with ON.**

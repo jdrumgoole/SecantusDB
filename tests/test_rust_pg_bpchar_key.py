@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server_pipes import drain
+from tests.server_pipes import drain, watch_server
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -65,6 +65,7 @@ class _Server:
             stderr=subprocess.STDOUT,
             text=True,
         )
+        watch_server(self.proc, str(self.home))
         line = self.proc.stdout.readline() if self.proc.stdout else ""
         match = re.search(r"listening on \S+:(\d+)", line)
         assert match, f"secantusd-pg did not start: {line!r}"
