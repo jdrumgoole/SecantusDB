@@ -2195,22 +2195,6 @@ bucket documents in `system.buckets.<name>`, each data field mongod's
 compressed column, placed by mongod's bucket catalog
 (`crates/secantus-commands/src/bucket_catalog.rs`). What is left:
 
-- [ ] **RUST MongoDB server: `bucketCatalog.memoryUsage` releases a cleared
-      bucket at once, not when it is next touched.** Found with RM-710
-      (2026-11-27). Linux x86-64 mongod 8.2.11 keeps the buckets of a dropped
-      collection, and a bucket a direct write (a delete) cleared, in its
-      catalog until they are next touched, as the counts show (RM-799, fixed:
-      a drop now keeps its buckets by era, so the drop half may already hold):
-      with two collections written, dropping one takes `memoryUsage` from
-      14568 to 14304 (the collection's statistics only), a delete of one
-      series' documents leaves 14152 where it was, and the series' next write
-      moves it (14224, 14176). This server forgets a cleared bucket at once
-      (14568 to 11716; 14152 to 11660). The account itself follows the bytes;
-      the drop half now keeps the buckets (RM-799, unmeasured here: the
-      bytes are Linux's); a direct write's `clear_bucket` still forgets its
-      bucket at once.
-      Verify: tests/backlog/test_rm_bucket_catalog.py::test_memory_usage_keeps_cleared_buckets_until_they_are_touched
-      Backlog-ID: RM-833
 - **Scope decision — `listCollections` order around time-series buckets.**
   This server puts each bucket namespace after its collection and
   `system.views` last; mongod's order is not stable between two runs of the

@@ -500,15 +500,15 @@ def test_idle_bucket_expiry_parameters_answer_as_mongod_does(tmp_path: pathlib.P
     assert got == want
 
 
-@pytest.mark.backlog("RM-833")
+@pytest.mark.backlog_fixed("RM-833")
 def test_memory_usage_keeps_cleared_buckets_until_they_are_touched(tmp_path: pathlib.Path) -> None:
     """Linux x86-64 mongod 8.2.11 (measured 2026-11-27): a dropped
     collection's buckets and a bucket a direct write (a delete) cleared stay
     in the catalog's memory until they are next touched (the bucket state
-    registry clears them by era), so `memoryUsage` drops by the collection's
-    statistics only (14568 -> 14304 after a drop) and does not move at all
+    registry clears them by era), as they now do here, so `memoryUsage`
+    drops by the collection's statistics only (14568 -> 14304 after a drop) and does not move at all
     after a delete (14152 -> 14152); a bucket is released when its series is
-    written again. This server releases them at once (14568 -> 11716, 14152
+    written again. This server released them at once (14568 -> 11716, 14152
     -> 11660)."""
     only_on("linux", why="the counts are the exemplar's (Linux x86-64) bytes")
     t = dt.datetime(2026, 1, 1)
@@ -547,6 +547,47 @@ def test_memory_usage_keeps_cleared_buckets_until_they_are_touched(tmp_path: pat
         with _fresh_pair(tmp_path / name) as (rust, ref):
             got[name], want[name] = probe(rust), probe(ref)
     assert want == {"drops": [11604, 14568, 14304, 14376], "deletes": [14152, 14152, 14224, 14176]}
+    assert got == want
+
+
+@pytest.mark.backlog_fixed("RM-833")
+def test_direct_write_keeps_its_bucket_counted_in_a_new_era(tmp_path: pathlib.Path) -> None:
+    """mongod 8.2.11 (measured 2026-11-29, macOS arm64; the counts are not
+    allocator bytes): a delete moves the bucket state registry to a new era
+    without tracking a clear, its bucket stays counted and managed, a write
+    to the other series moves that bucket into the new era, and the deleted
+    series' next write releases the cleared bucket. This server dropped the
+    bucket from `numBuckets` at once and never moved an era."""
+    t = dt.datetime(2026, 1, 1)
+
+    def counts(client: Any) -> list:
+        s = _section(client)
+        sm = s.get("stateManagement", {})
+        return [s.get("numBuckets"), s.get("numOpenBuckets")] + [
+            sm.get(k)
+            for k in (
+                "bucketsManaged",
+                "currentEra",
+                "erasWithRemainingBuckets",
+                "trackedClearOperations",
+            )
+        ]
+
+    def probe(client: Any) -> list:
+        db = _make(client).database
+        db.command("insert", "ts", documents=[{"t": t, "m": "a"}, {"t": t, "m": "b"}])
+        out = [counts(client)]
+        db.command("delete", "ts", deletes=[{"q": {"m": "a"}, "limit": 0}])
+        out.append(counts(client))
+        db.command("insert", "ts", documents=[{"t": t + dt.timedelta(seconds=1), "m": "b"}])
+        out.append(counts(client))
+        db.command("insert", "ts", documents=[{"t": t + dt.timedelta(seconds=2), "m": "a"}])
+        out.append(counts(client))
+        return out
+
+    with _fresh_pair(tmp_path) as (rust, ref):
+        got, want = probe(rust), probe(ref)
+    assert want == [[2, 2, 2, 0, 1, 0], [2, 2, 2, 1, 1, 0], [2, 2, 2, 1, 2, 0], [2, 2, 2, 1, 1, 0]]
     assert got == want
 
 
