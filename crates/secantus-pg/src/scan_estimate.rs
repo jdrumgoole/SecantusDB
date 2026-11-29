@@ -9637,7 +9637,7 @@ fn hash_semi_join_of(
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
     const CPU_OPERATOR_COST: f64 = 0.0025;
     const CPU_TUPLE_COST: f64 = 0.01;
-    if a.pg_type != b.pg_type || a.index.is_some() || a.key_indexed || b.key_indexed {
+    if !hash_key_types_match(&a, &b) || a.index.is_some() || a.key_indexed || b.key_indexed {
         return None;
     }
     fn key(s: &HashSide) -> KeyStats<'_> {
@@ -9669,7 +9669,11 @@ fn hash_semi_join_of(
     };
     let (outer, inner) = (side(&a), side(&b));
     let nselec = joincost::eqjoinsel_inner(&ka, &kb);
-    let jselec = joincost::eqjoinsel_semi(&ka, &kb, inner.rows);
+    let jselec = joincost::clamp_semi_selec(
+        joincost::eqjoinsel_semi(&ka, &kb, inner.rows),
+        nselec,
+        inner.rows,
+    );
     let match_count = if jselec > 0.0 {
         (nselec * inner.rows / jselec).max(1.0)
     } else {
@@ -9770,7 +9774,7 @@ fn hash_semi_join_of(
 /// not priced.
 fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
-    if a.pg_type != b.pg_type || a.index.is_some() {
+    if !hash_key_types_match(&a, &b) || a.index.is_some() {
         return None;
     }
     // A side keyed by a B-tree is priced where it is read by its own
@@ -9811,11 +9815,15 @@ fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     let nselec = joincost::eqjoinsel_inner(&ka, &kb);
     // An expression key has no MCV list, so `eqjoinsel_semi` takes its
     // formula without lists whatever the other side has (RP-981).
-    let jselec = if a.key_ops > 0.0 || b.key_ops > 0.0 {
-        joincost::eqjoinsel_semi(&ka, &kb, inner.rows)
-    } else {
-        joincost::eqjoinsel_semi_no_mcv(&ka, &kb, inner.rows)?
-    };
+    let jselec = joincost::clamp_semi_selec(
+        if a.key_ops > 0.0 || b.key_ops > 0.0 {
+            joincost::eqjoinsel_semi(&ka, &kb, inner.rows)
+        } else {
+            joincost::eqjoinsel_semi_no_mcv(&ka, &kb, inner.rows)?
+        },
+        nselec,
+        inner.rows,
+    );
     let match_count = if jselec > 0.0 {
         (nselec * inner.rows / jselec).max(1.0)
     } else {
@@ -9913,15 +9921,15 @@ fn hash_anti_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
 }
 
 /// Whether a join clause over keys of these two types is one PostgreSQL
-/// hashes as priced here: one type, or an expression key against a key of
-/// another integer type (`e.a::bigint = e2.a`, RP-1032) -- `int84eq` and
-/// its kin are hashable members of the one `integer_ops` family, so the
-/// clause hashes and merges as a same-type one does. The expression side
-/// has no MCVs, so `eqjoinsel` never compares values across the types.
+/// hashes as priced here: one type, or two integer types (`e.a::bigint =
+/// e2.a`, RP-1032; `e.a = g.a` over an `int4` and an `int8` column,
+/// RP-411) -- `int84eq` and its kin are hashable members of the one
+/// `integer_ops` family, so the clause hashes and merges as a same-type
+/// one does, and `eqjoinsel` matches the two columns' MCVs by value, which
+/// their shared `int_key` encoding does byte for byte.
 fn hash_key_types_match(a: &HashSide, b: &HashSide) -> bool {
     let integer = |t: &str| matches!(t, "int2" | "int4" | "int8");
-    a.pg_type == b.pg_type
-        || ((a.key_ops > 0.0 || b.key_ops > 0.0) && integer(&a.pg_type) && integer(&b.pg_type))
+    a.pg_type == b.pg_type || (integer(&a.pg_type) && integer(&b.pg_type))
 }
 
 /// `cost_hashjoin` over two priced sides, the hashed one PostgreSQL's

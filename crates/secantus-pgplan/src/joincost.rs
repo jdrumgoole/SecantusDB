@@ -630,6 +630,18 @@ pub fn eqjoinsel_semi_no_mcv(k1: &KeyStats<'_>, k2: &KeyStats<'_>, inner_rows: f
     })
 }
 
+/// `eqjoinsel`'s bound on a semi or anti join's selectivity `semi`
+/// (PostgreSQL 15 `selfuncs.c`, JOIN_SEMI / JOIN_ANTI): never more rows
+/// than the inner join of the same inputs, `N1 * Ssemi <= N1 * N2 *
+/// Sinner`, so `Ssemi <= N2 * Sinner` -- `inner_rows` the inner
+/// relation's estimate, `inner` the clause's `eqjoinsel_inner`. It bites
+/// where `eqjoinsel_semi` punts to its half (an expression key against a
+/// filtered inner side: `a + 0 in (select a from e e2 where e2.b = 'v3')`
+/// is `rows=100`, RP-411).
+pub fn clamp_semi_selec(semi: f64, inner: f64, inner_rows: f64) -> f64 {
+    semi.min(inner_rows * inner)
+}
+
 /// `eqjoinsel_semi` (PostgreSQL 15 `selfuncs.c`) of `k1 = k2`, the share
 /// of the outer rows with a match, `nd2` clamped to the inner relation's
 /// `inner_rows`. With both sides' MCV lists the matched outer MCVs are
@@ -3493,6 +3505,15 @@ pub fn limit_choice(paths: &[JoinChoice], rows: f64, count: f64, offset: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `eqjoinsel`'s bound of a semi join by its inner join (RP-411).
+    #[test]
+    fn a_semi_selectivity_is_bounded_by_the_inner_join() {
+        // An expression key (200 distinct, default) against 1000 distinct
+        // over 100 inner rows: half, bounded to 100 * 1/1000.
+        assert!((clamp_semi_selec(0.5, 1.0 / 1000.0, 100.0) - 0.1).abs() < 1e-12);
+        assert_eq!(clamp_semi_selec(0.5, 1.0 / 1000.0, 1000.0), 0.5);
+    }
 
     /// `eqjoinsel_semi` with both MCV lists: the matched outer MCVs, and of
     /// the rest `nd2 / nd1` of the distinct values left (RP-411).
