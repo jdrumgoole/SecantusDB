@@ -6193,6 +6193,179 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = 5)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1172): a key the
+    # WHERE fixes, in any direction, through an inner join's clause or a
+    # cross-type constant of its operator family, is no Sort either.
+    "an order by a column the where fixes through the join key sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where k.a = 5 order by e.a",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=10)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 5)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 5)",
+        ],
+    ),
+    "an order by a column a comma join's where fixes sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain select e.b, k.b from e, k where e.a = k.a and e.b = 'v1' order by e.b",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a descending order by a column a where fixes sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.b = 'v1' order by e.b desc",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an order by a fixed column nulls first sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain"
+        " select e.b, k.b from e join k on e.a = k.a where e.b = 'v1' order by e.b nulls first",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an order by a left join's preserved column a where fixes sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.b = 'v1' order by e.b",
+        [
+            "Hash Right Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an order by an ordinal a where fixes sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.b = 'v1' order by 1",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an order by a column a cross-type where constant fixes sorts nothing": (
+        "RP-1172",
+        _ANALYSED,
+        "explain select e.b as x, k.b from e, k where e.a = k.a and e.a = 5::bigint order by e.a",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=10)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = '5'::bigint)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = '5'::bigint)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1172): a key a WHERE constant fixes over one table, or beside
+    # another key, is no Sort and no Sort Key either; and the counts below
+    # a join whose WHERE filters one side.
+    "a single table's order by a column a where fixes sorts nothing": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select e.b from e where e.b = 'v1' order by e.b",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=100 width=3)",
+            "  Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an index scan's order by the key a where fixes sorts nothing": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select * from k where a = 5 order by a",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: (a = 5)",
+        ],
+    ),
+    "a join's sort keys only the order by columns no where fixes": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.b = 'v1' order by e.b, k.b",
+        [
+            "Sort  (cost=41.82..42.07 rows=100 width=6)",
+            "  Sort Key: k.b",
+            "  ->  Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "              ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a single table's sort keys only the order by columns no where fixes": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select a from e where b = 'v1' and a > 5 order by b, a",
+        [
+            "Sort  (cost=23.32..23.57 rows=100 width=7)",
+            "  Sort Key: a",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=100 width=7)",
+            "        Filter: ((a > 5) AND (b = 'v1'::text))",
+        ],
+    ),
+    "analyze of a join whose where filters one side counts its scans": (
+        "RP-1349",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where k.b = 'v1'",
+        [
+            "Hash Join (actual rows=100 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on k (actual rows=100 loops=1)",
+            "              Filter: (b = 'v1'::text)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
+    "analyze of a join over an alias whose where filters one side counts its scans": (
+        "RP-1349",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b as x, k.b from e join k on e.a = k.a where e.b = 'v1'",
+        [
+            "Hash Join (actual rows=100 loops=1)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on e (actual rows=100 loops=1)",
+            "              Filter: (b = 'v1'::text)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1119): the Hash of a comma join's inner side.
     "analyze of a comma join counts its hash table's memory": (
@@ -14145,6 +14318,7 @@ def _marked(name: str, item: str) -> Any:
     fixed = item in (
         "RP-1171",
         "RP-1346",
+        "RP-1172",
         "RP-1166",
         "RP-1157",
         "RP-1139",
