@@ -120,7 +120,8 @@ pub struct ExprEquality {
     /// The joined-row key a side's operand is, when it is a bare column.
     pub left_column: Option<String>,
     pub right_column: Option<String>,
-    /// Its place among the ON's AND conjuncts, and whether the ON wrote
+    /// Its place among the ON's AND conjuncts that are equalities (a join
+    /// filter beside them is not counted, RP-1171), and whether the ON wrote
     /// the right side's operand first (`k.a - 1 = e.a`): the order
     /// `process_equivalence` adds members to an equivalence class, which
     /// decides the restriction and the join clause a class shared with
@@ -3223,10 +3224,26 @@ fn build_join(
             }
             let mut on_conjuncts = Vec::new();
             split_and(&q, &mut on_conjuncts);
+            // Each conjunct's place among the ON's equalities: a join
+            // filter beside them (`e.b < k.b`) makes no class member
+            // (RP-1171).
+            let mut place = 0;
+            let places: Vec<usize> = on_conjuncts
+                .iter()
+                .map(|c| {
+                    let at = place;
+                    if !equalities(c, &left_keys, &right_keys).is_empty()
+                        || !expr_equalities(c, &left_keys, &right_keys).is_empty()
+                    {
+                        place += 1;
+                    }
+                    at
+                })
+                .collect();
             expr_keys = on_conjuncts
                 .iter()
-                .enumerate()
-                .flat_map(|(i, c)| {
+                .zip(places)
+                .flat_map(|(c, i)| {
                     expr_equalities(c, &left_keys, &right_keys)
                         .into_iter()
                         .map(move |(l, r)| (i, c, l, r))

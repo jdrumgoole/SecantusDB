@@ -1189,17 +1189,23 @@ pub(crate) fn apply_join_pick(
                 );
             }
         }
-        // A LEFT join's nested loop over the two scans (RP-1103): the
-        // Hash removed, the ON its Join Filter (`attach_join_conds`).
+        // A LEFT join's nested loop over the two scans (RP-1103), or an
+        // inner join's (RP-1171): the Hash removed, the ON its Join Filter
+        // (`attach_join_conds`).
         crate::scan_estimate::JoinPick::Nest { plan } => {
-            if tree.name == "Hash Left Join"
-                && tree.children.len() == 2
-                && tree.children[1].name == "Hash"
-                && tree.children[1].children.len() == 1
-            {
+            let name = match tree.name.as_str() {
+                "Hash Left Join" => Some("Nested Loop Left Join"),
+                "Hash Join" => Some("Nested Loop"),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|_| {
+                tree.children.len() == 2
+                    && tree.children[1].name == "Hash"
+                    && tree.children[1].children.len() == 1
+            }) {
                 let mut hash = tree.children.pop().expect("two children");
                 tree.children.push(hash.children.pop().expect("one child"));
-                tree.name = "Nested Loop Left Join".into();
+                tree.name = name.into();
                 price_nest_loop(tree, &plan, a, b, join);
             }
         }
@@ -3352,7 +3358,10 @@ pub(crate) fn class_join_texts(
 /// Give each scan named in `filters` (by its alias, or its relation's
 /// name) those quals as its `Filter`, cheapest first as
 /// `order_qual_clauses` sorts them (stable, so ties keep their order),
-/// prefixed only under VERBOSE (`show_scan_qual`).
+/// prefixed only under VERBOSE (`show_scan_qual`). A scan with a
+/// `Filter` of its own (its WHERE's comparisons, each one operator or
+/// none, [`crate::scan_estimate::classes_modelled`]) keeps those first:
+/// every class restriction costs two operators or more (RP-1171).
 pub(crate) fn attach_scan_filters(
     root: &mut PlanNode,
     filters: &[(String, Vec<(u32, String)>)],
@@ -3372,15 +3381,23 @@ pub(crate) fn attach_scan_filters(
         if let Some((alias, quals)) = filters.iter().find(|(a, _)| own.contains(a)) {
             let mut quals = quals.clone();
             quals.sort_by_key(|(cost, _)| *cost);
-            let mut texts: Vec<String> = quals
-                .into_iter()
-                .map(|(_, q)| if verbose { q } else { unqualify(&q, alias) })
-                .collect();
+            let mut texts: Vec<String> = Vec::new();
+            let own_filter = root.details.iter().position(|(k, _)| k == "Filter");
+            if let Some(i) = own_filter {
+                let (_, text) = root.details.remove(i);
+                texts.extend(split_conjuncts(&text));
+            }
+            texts.extend(
+                quals
+                    .into_iter()
+                    .map(|(_, q)| if verbose { q } else { unqualify(&q, alias) }),
+            );
             let text = match texts.len() {
                 1 => texts.remove(0),
                 _ => format!("({})", texts.join(" AND ")),
             };
-            root.details.push(("Filter".into(), text));
+            let at = own_filter.unwrap_or(root.details.len());
+            root.details.insert(at, ("Filter".into(), text));
         }
     }
     for c in &mut root.children {

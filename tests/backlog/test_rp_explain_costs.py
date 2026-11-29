@@ -5753,7 +5753,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on PostgreSQL 15.20 (found while working RP-1117): the
-    # WHERE's conjunct and the class's restriction filter `k` together.
+    # WHERE's conjunct and the class's restriction filtered `k` together
+    # (RP-1171).
     "an expression class beside a where restricts its side by both": (
         "RP-1171",
         _ANALYSED,
@@ -5800,7 +5801,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.20 (found while working RP-1117): a comma
     # join's WHERE makes the same class as an ON.
     "a comma join's expression equality joins its class": (
-        "RP-1171:fixed",
+        "RP-1171",
         _ANALYSED,
         "explain select e.b from e, k where e.a = k.a - 1 and e.a = k.a",
         [
@@ -5813,7 +5814,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on PostgreSQL 15.20 (found while working RP-1117): both
-    # sides restricted to 5 rows, a Materialize loop is cheapest.
+    # sides restricted to 5 rows, a Materialize loop was cheapest; the
+    # nested loop, added before the hash paths, is kept (RP-1171).
     "an expression class restricting both sides nests loops": (
         "RP-1171",
         _ANALYSED,
@@ -5826,6 +5828,121 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Materialize  (cost=0.00..20.02 rows=5 width=4)",
             "        ->  Seq Scan on k  (cost=0.00..20.00 rows=5 width=4)",
             "              Filter: ((a + 1) = a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1171): a join
+    # filter written before the class's equalities makes no member.
+    "an expression class beside an on inequality written first": (
+        "RP-1171",
+        _ANALYSED,
+        "explain select e.b from e join k on e.b < k.b and e.a = k.a - 1 and e.a = k.a",
+        [
+            "Hash Join  (cost=20.06..37.69 rows=2 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: ((a - 1) = a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1171): a WHERE, a
+    # join filter and the class's restriction together.
+    "an expression class beside a where and an on inequality": (
+        "RP-1171",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a and k.b > e.b"
+        " where k.b > 'v1'",
+        [
+            "Hash Join  (cost=22.55..40.17 rows=1 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (k.b > e.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=22.50..22.50 rows=4 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..22.50 rows=4 width=7)",
+            "              Filter: ((b > 'v1'::text) AND ((a - 1) = a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1171): a plain aggregate over the nested loop.
+    "an aggregate over an expression class restricting both sides nests loops": (
+        "RP-1171",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a + 1 and e.a - 1 = k.a and e.a = k.a",
+        [
+            "Aggregate  (cost=40.39..40.40 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.00..40.39 rows=1 width=0)",
+            "        Join Filter: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=4)",
+            "              Filter: (a = (a - 1))",
+            "        ->  Materialize  (cost=0.00..20.02 rows=5 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..20.00 rows=5 width=4)",
+            "                    Filter: ((a + 1) = a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1171): the join filter's `k.b` is in `k`'s width beside the WHERE
+    # that also reads it.
+    "a join filter's column beside a where is carried by its scan": (
+        "RP-1346",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a and k.b > e.b where k.b > 'v1'",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=267 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (k.b > e.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=800 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=800 width=7)",
+            "              Filter: (b > 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1171): the WHERE's constant joins the class, which then needs no
+    # join clause.
+    "an expression class beside a where fixing its column takes the constant": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+            "        Filter: ((a - 1) = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1171): the IN list costs more than the class's restriction, which
+    # `order_qual_clauses` puts first.
+    "an expression class beside a where in list orders the list last": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a"
+        " where k.b in ('v1', 'v2', 'v3', 'v4', 'v5')",
+        [
+            "Hash Join  (cost=26.29..43.92 rows=3 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=26.25..26.25 rows=3 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..26.25 rows=3 width=4)",
+            "              Filter: (((a - 1) = a) AND (b = ANY ('{v1,v2,v3,v4,v5}'::text[])))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1171): a hash join on the expression, the inequality its filter.
+    "a join on an expression key beside an inequality is a hash join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and k.b > e.b",
+        [
+            "Hash Join  (cost=27.50..60.00 rows=333 width=3)",
+            "  Hash Cond: ((k.a - 1) = e.a)",
+            "  Join Filter: (k.b > e.b)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966).
@@ -14026,6 +14143,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1171",
+        "RP-1346",
         "RP-1166",
         "RP-1157",
         "RP-1139",

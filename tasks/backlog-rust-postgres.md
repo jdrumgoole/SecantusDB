@@ -2511,32 +2511,6 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
       Backlog-ID: RP-1333
 
-- [ ] **A join whose expression key shares a class with another clause
-      is unpriced beside a WHERE, a join filter, an aggregate, or a
-      restriction of both sides.** `e`, `k` analysed (1000
-      rows, `k.a` the primary key). An inner ON join of two tables whose
-      expression key shares a member with another clause prints and
-      prices its equivalence class as PostgreSQL 15.20 does (`e.a = k.a -
-      1 and e.a = k.a` hashes on `e.a = k.a` and filters `k` by `((a - 1)
-      = a)`, RP-1117), but every node stays `cost=0.00..0.00 rows=0
-      width=0` in these shapes: a WHERE beside it (`... where k.b =
-      'v1'`, PostgreSQL's `Hash Join (cost=22.51..40.15 rows=1 width=3)`
-      with `k` filtered by `((b = 'v1'::text) AND ((a - 1) = a))`; here
-      both ON clauses stay the Hash Cond); an ON inequality beside it
-      (`and e.b < k.b`, a `Join Filter` beside `Hash Cond: (e.a = k.a)`);
-      a plain aggregate over it (`select count(*) ...`,
-      `aggregate_join_select`, RP-1104); and a class restricting
-      both sides (`e.a = k.a + 1 and e.a - 1 = k.a and e.a = k.a`), where
-      PostgreSQL nests loops over a Materialize (`Nested Loop
-      (cost=0.00..40.39 rows=1 width=3)`, each side 5 rows) and this
-      server draws an unpriced Hash Join. `shared_join_classes` /
-      `joined_sides` model only an inner ON join with no WHERE and no
-      other conjunct; a comma join's WHERE makes the ON join's class
-      since RP-1127 (`from e, k where e.a = k.a - 1 and e.a = k.a`).
-      Found while working RP-1117.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where restricts its side by both], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside an on inequality keeps it the join filter], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over an expression class prices its join], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class restricting both sides nests loops]
-      Backlog-ID: RP-1171
-
 - [ ] **A Sort of an ORDER BY on a join key over a two-table join is
       unpriced.** With no LIMIT, `e`, `k` analysed (1000 rows, `k.a` the
       primary key), PostgreSQL 15.20 prices the Sort as `cost_sort` over
@@ -3992,8 +3966,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `Nested Loop` with `Join Filter: ((e.b = (e2.b || 'x'::text)) AND
       (e.a < e2.a))`: the lowering marks the ON `on_other`, and a join
       filter is priced beside column pairs only (RP-375). The same with an
-      expression on each side.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join]
+      expression on each side, and where PostgreSQL hashes instead: `e
+      join k on e.a = k.a - 1 and k.b > e.b` is `Hash Join
+      (cost=27.50..60.00 rows=333 width=3)`, `Hash Cond: ((k.a - 1) =
+      e.a)`, `k` outer (found while working RP-1171).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join]
       Backlog-ID: RP-1240
 - [ ] **A join on a cast of an expression is unpriced.** `explain select
       * from e join e e2 on (e.a + 1)::bigint = e2.a` is in PostgreSQL
@@ -4581,3 +4558,27 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       the ON form with a 1000-row `m` for `s`, match PostgreSQL.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in sublink over a removable left join is a semi join]
       Backlog-ID: RP-1339
+
+## Found while working RP-1171 (2026-11-29)
+
+- [ ] **An expression class beside a WHERE over one of its columns, or
+      beside a WHERE that is not plain comparisons, is unpriced.** `e`,
+      `k` analysed (1000 rows, `k.a` the primary key). An inner join whose
+      expression key shares a class with another clause is priced beside
+      a WHERE whose conjuncts each compare one column of one table, not a
+      class's, with a constant (`classes_modelled`, RP-1171); two shapes
+      are not. A WHERE fixing a class column (`e join k on e.a = k.a - 1
+      and e.a = k.a where k.a = 3`) puts the constant in the class
+      (`process_equivalence`), and PostgreSQL 15.20 drops the join clause
+      for `Nested Loop (cost=0.28..25.81 rows=1 width=3)` over `e`
+      filtered by `(a = 3)` and `k`'s `Index Only Scan using k_pkey` with
+      `Index Cond: (a = 3)` and `Filter: ((a - 1) = 3)`; here an unpriced
+      Hash Join on both ON clauses. An IN list (or an OR) costs more than
+      the class's restriction, which `order_qual_clauses` then puts first:
+      `where k.b in ('v1', 'v2', 'v3', 'v4', 'v5')` is `Hash Join
+      (cost=26.29..43.92 rows=3 width=3)` with `k` filtered by `(((a - 1)
+      = a) AND (b = ANY (...)))`; here unpriced, since
+      `attach_scan_filters` puts the class's quals after a scan's own,
+      which is right only for one-operator comparisons.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where fixing its column takes the constant], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list orders the list last]
+      Backlog-ID: RP-1347
