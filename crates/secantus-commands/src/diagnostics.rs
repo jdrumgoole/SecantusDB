@@ -366,6 +366,21 @@ pub fn mirroring_host_list_deferred_line() -> crate::logbuf::LogEntry {
     )
 }
 
+/// `Initializing full-time diagnostic data capture` (20625), which mongod
+/// 8.2.11 writes on `initandlisten` between the flow-control line and the
+/// TopologyVersionObserver's (measured 2026-11-29), naming the
+/// `diagnostic.data` directory under the dbpath as it was given.
+pub fn ftdc_initializing_line(dbpath: &str) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "FTDC",
+        20625,
+        "initandlisten",
+        "Initializing full-time diagnostic data capture",
+    )
+    .attr(doc! {"dataDirectory": crate::ftdc_file::directory_of(dbpath)})
+}
+
 /// The most sessions mongod's session cache keeps:
 /// `wiredTigerSessionCacheMaxPercentage` (50) percent of the `session_max`
 /// WiredTiger was opened with (8.2.11 logs 16500 for its 33000), WiredTiger's
@@ -1397,6 +1412,17 @@ mod tests {
         let line = flow_control_line();
         assert_eq!((line.id, line.component), (20536, "CONTROL"));
         assert!(line.attr.is_none());
+    }
+
+    /// RM-305: mongod 8.2.11's FTDC line names `<dbpath>/diagnostic.data`.
+    #[test]
+    fn ftdc_initializing_is_mongods_line() {
+        let line = ftdc_initializing_line("db");
+        assert_eq!((line.id, line.component), (20625, "FTDC"));
+        assert_eq!(
+            line.attr.as_ref().unwrap(),
+            &doc! {"dataDirectory": crate::ftdc_file::directory_of("db")}
+        );
     }
 
     #[test]

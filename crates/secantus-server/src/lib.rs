@@ -590,6 +590,12 @@ pub fn bind(
         ));
     }
     logs.log(secantus_commands::diagnostics::flow_control_line());
+    // FTDC writes `diagnostic.data` only for a store with a directory.
+    if let Some(dbpath) = storage.data_path() {
+        logs.log(secantus_commands::diagnostics::ftdc_initializing_line(
+            &dbpath,
+        ));
+    }
     for line in secantus_commands::diagnostics::topology_version_observer_lines() {
         logs.log(line);
     }
