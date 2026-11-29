@@ -1197,18 +1197,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `collKs` there was not measured. Found 2026-11-27 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_dynamic_indexed_loop_join_under_a_query_collation_is_explained_as_sbe
       Backlog-ID: RM-840
-- [ ] **An indexed loop join over an inexact decimal key is explained as a
-      classic stage.** mongod 8.2.11 seeks a `Decimal128` key as it seeks any
-      number, and explains the `$lookup` as an `IndexedLoopJoin`. This
-      server's KeyString encoder (`key_string.rs`) writes a decimal a double
-      holds exactly (`4`, `1.5`) as that double, but refuses one no double
-      holds (`0.1`, `1E+300`): mongod writes those as the nearest double plus
-      a decimal-continuation marker and bytes (`_appendNumberDecimal`,
-      `_appendTinyDecimalWithoutTypeBits`, `_appendHugeDecimalWithoutTypeBits`),
-      not ported. So `lookup_joins` declines a join whose keys hold one, and
-      `dbCheck`'s key hashes refuse it. Found 2026-11-27 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe
-      Backlog-ID: RM-838
+- [ ] **`dbCheck`'s `extraIndexKeysCheck` hashes a decimal key mongod's
+      batch skips.** For a `Decimal128` between 2**53 and 2**55 with a
+      fraction (`9007199254740993.5`, in `maxDocsPerBatch: 1` batches among
+      other decimals), mongod 8.2.11 records the batch's
+      bounds as the lossy decoding of its key (`9007199254740992.5`, as this
+      server does) and hashes no key in it (the MD5 of nothing); this server
+      hashes the document's key. Whether mongod's decoder or its re-seek
+      from the decoded bound drops the key was not measured. Found
+      2026-11-29 working RM-838.
+      Verify: tests/backlog/test_rm_db_check_decimal_batch.py::test_a_fraction_past_two_to_the_53_hashes_as_mongod
+      Backlog-ID: RM-892
 - [ ] **A nested loop `$lookup` under a collation is explained as a classic
       stage.** mongod 8.2.11 joins by `NestedLoopJoin` under the command's
       collation (or a local collection's default) when no index serves and

@@ -230,22 +230,334 @@ fn value(out: &mut Out<'_>, v: &Bson) -> Result<(), Unsupported> {
         }
         Bson::Int32(n) => integer(out, i64::from(*n)),
         Bson::Int64(n) => integer(out, *n),
-        Bson::Double(d) => double(out, *d),
+        Bson::Double(d) => double(out, *d, DCM_EQUAL),
         Bson::Decimal128(_) => decimal(out, v)?,
     }
     Ok(())
 }
 
-/// `_appendNumberDecimal`, for the decimals it writes as a double: a NaN,
-/// an infinity, a zero, and any finite value a double holds exactly
-/// (`kDCMEqualToDouble`, so `NumberDecimal("1.5")` and `1.5` share bytes).
-/// A decimal no double holds exactly carries a continuation mongod derives
-/// from the decimal's digits; that is not written yet.
+/// `_appendNumberDecimal`. A NaN, an infinity, a zero, and any finite
+/// value a double holds exactly are written as that double
+/// (`kDCMEqualToDouble`, so `NumberDecimal("1.5")` and `1.5` share bytes);
+/// any other decimal is written as the double it truncates to, a decimal
+/// continuation marker, and (unless 15 digits recover it) eight bytes of
+/// continuation, or by the tiny and huge forms past the double range.
 fn decimal(out: &mut Out<'_>, v: &Bson) -> Result<(), Unsupported> {
-    let bin = secantus_core::decimal_as_exact_double(v)
-        .ok_or(Unsupported("a Decimal128 that no double holds exactly"))?;
-    double(out, bin);
+    if let Some(bin) = secantus_core::decimal_as_exact_double(v) {
+        double(out, bin, DCM_EQUAL);
+        return Ok(());
+    }
+    let Bson::Decimal128(d) = v else {
+        return Err(Unsupported("Decimal128"));
+    };
+    let (negative, coeff, exp) = decimal_parts(d).ok_or(Unsupported("a non-finite Decimal128"))?;
+    inexact_decimal(out, negative, coeff, Mag::new_u128(coeff, exp))
+}
+
+/// A finite Decimal128's sign, coefficient and exponent (BID encoding; a
+/// non-canonical coefficient reads as zero).
+fn decimal_parts(d: &bson::Decimal128) -> Option<(bool, u128, i32)> {
+    let raw = u128::from_le_bytes(d.bytes());
+    let hi = (raw >> 64) as u64;
+    let negative = hi >> 63 == 1;
+    let (biased, coeff) = match (hi >> 61) & 3 {
+        3 => {
+            if (hi >> 59) & 3 == 3 {
+                return None; // NaN or an infinity
+            }
+            (((hi >> 47) & 0x3fff) as i32, 0)
+        }
+        _ => {
+            let c = raw & ((1u128 << 113) - 1);
+            (
+                ((hi >> 49) & 0x3fff) as i32,
+                if c >= 10u128.pow(34) { 0 } else { c },
+            )
+        }
+    };
+    Some((negative, coeff, biased - DECIMAL_EXPONENT_BIAS))
+}
+
+/// The inexact half of `_appendNumberDecimal`; `raw_coeff` is the
+/// decimal's coefficient as stored (trailing zeros kept), `m` its magnitude.
+fn inexact_decimal(
+    out: &mut Out<'_>,
+    negative: bool,
+    raw_coeff: u128,
+    m: Option<Mag>,
+) -> Result<(), Unsupported> {
+    let Some(m) = m else {
+        // A zero with a non-canonical coefficient.
+        out.byte(ZERO);
+        return Ok(());
+    };
+    let (bin_abs, exact) = m.to_f64_toward_zero();
+    let bin = if negative { -bin_abs } else { bin_abs };
+    if exact {
+        double(out, bin, DCM_EQUAL);
+        return Ok(());
+    }
+    if bin_abs < f64::MIN_POSITIVE {
+        return tiny_decimal(out, negative, &m, bin_abs);
+    }
+    if bin_abs >= f64::MAX {
+        // `_appendHugeDecimalWithoutTypeBits`.
+        out.byte(if negative {
+            NEGATIVE_LARGE
+        } else {
+            POSITIVE_LARGE
+        });
+        let (hi, lo) = m.normalized_bits().ok_or(UNSUPPORTED_DECIMAL)?;
+        signed_u64(out, hi | (1 << 63), negative);
+        signed_u64(out, lo, negative);
+        return Ok(());
+    }
+    let stored = if bin_abs >= MIN_LARGE_DOUBLE {
+        large_double(out, bin, DCM_GREATER);
+        Mag::of_f64(bin_abs).round_sig(34, true)
+    } else if bin_abs < TINY_DOWNSHIFT_LIMIT {
+        small_double(out, bin_abs, negative, DCM_GREATER);
+        Mag::of_f64(bin_abs).round_sig(34, true)
+    } else if bin_abs >= MAX_INT_FOR_DOUBLE {
+        // The double may have lost the integer part's low digits: write
+        // the decimal's own integer part.
+        let (integer_part, has_fraction) = m.trunc_u64().ok_or(UNSUPPORTED_DECIMAL)?;
+        preshifted_integer(out, (integer_part << 1) | u64::from(has_fraction), negative);
+        if !has_fraction {
+            return Ok(());
+        }
+        if integer_part < (1 << 55) {
+            out.byte(if negative { !DCM_GREATER } else { DCM_GREATER });
+        }
+        Mag::new_u128(u128::from(integer_part), 0).ok_or(UNSUPPORTED_DECIMAL)?
+    } else if raw_coeff < 1_000_000_000_000_000 {
+        // At most 15 digits: the double recovers them.
+        double(out, bin, DCM_EQUAL_15);
+        return Ok(());
+    } else {
+        let from_bin = Mag::of_f64(bin_abs).round_sig(15, true);
+        if from_bin == m {
+            double(out, bin, DCM_EQUAL_15);
+            return Ok(());
+        }
+        let dcm = if m < from_bin { DCM_LESS } else { DCM_GREATER };
+        double(out, bin, dcm);
+        Mag::of_f64(bin_abs).round_sig(34, true)
+    };
+    let continuation = m.continuation_over(&stored).ok_or(UNSUPPORTED_DECIMAL)?;
+    signed_u64(out, continuation, negative);
     Ok(())
+}
+
+/// `_appendTinyDecimalWithoutTypeBits`: a decimal below the normal doubles.
+fn tiny_decimal(
+    out: &mut Out<'_>,
+    negative: bool,
+    m: &Mag,
+    bin_abs: f64,
+) -> Result<(), Unsupported> {
+    out.byte(if negative {
+        NEGATIVE_SMALL
+    } else {
+        POSITIVE_SMALL
+    });
+    if bin_abs == 0.0 {
+        let (hi, lo) = m.normalized_bits().ok_or(UNSUPPORTED_DECIMAL)?;
+        signed_u64(out, hi, negative);
+        signed_u64(out, lo, negative);
+        return Ok(());
+    }
+    // `kTinyDoubleExponentUpshiftFactorAsDecimal` and its downshift twin,
+    // both rounded toward zero to 34 digits.
+    let up = Mag::of_f64(TINY_UPSHIFT).round_sig(34, false);
+    let down = Mag::of_f64(1.0 / TINY_UPSHIFT).round_sig(34, false);
+    let (scaled, _) = m.mul(&up).round_sig(34, false).to_f64_toward_zero();
+    let scaled = scaled.max(bin_abs * TINY_UPSHIFT);
+    let encoded = ((scaled.to_bits() << 1) | 1) + (1 << 62);
+    signed_u64(out, encoded, negative);
+    let stored = Mag::of_f64(scaled)
+        .round_sig(34, false)
+        .mul(&down)
+        .round_sig(34, false);
+    let continuation = m.continuation_over(&stored).ok_or(UNSUPPORTED_DECIMAL)?;
+    signed_u64(out, continuation, negative);
+    Ok(())
+}
+
+/// Eight big-endian bytes, inverted for a negative number.
+fn signed_u64(out: &mut Out<'_>, v: u64, negative: bool) {
+    for b in v.to_be_bytes() {
+        out.byte(if negative { !b } else { b });
+    }
+}
+
+const UNSUPPORTED_DECIMAL: Unsupported = Unsupported("a Decimal128 out of the KeyString range");
+const DECIMAL_EXPONENT_BIAS: i32 = 6176;
+/// `kMaxIntForDouble`, 2**53.
+const MAX_INT_FOR_DOUBLE: f64 = 9_007_199_254_740_992.0;
+/// The decimal continuation markers (`DecimalContinuationMarker`).
+const DCM_EQUAL: u8 = 0;
+const DCM_LESS: u8 = 1;
+const DCM_EQUAL_15: u8 = 2;
+const DCM_GREATER: u8 = 3;
+
+/// A positive decimal, exactly: `d` (digits, no leading or trailing zero)
+/// times ten to `e`. Its order is the value's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mag {
+    d: Vec<u8>,
+    e: i32,
+}
+
+impl Mag {
+    fn new(mut d: Vec<u8>, mut e: i32) -> Option<Mag> {
+        let lead = d.iter().take_while(|x| **x == 0).count();
+        d.drain(..lead);
+        while d.last() == Some(&0) {
+            d.pop();
+            e += 1;
+        }
+        (!d.is_empty()).then_some(Mag { d, e })
+    }
+
+    fn new_u128(c: u128, e: i32) -> Option<Mag> {
+        Mag::new(c.to_string().bytes().map(|b| b - b'0').collect(), e)
+    }
+
+    /// A positive finite double's exact value.
+    fn of_f64(x: f64) -> Mag {
+        let s = format!("{:.767e}", x.abs());
+        let (mant, ex) = s.split_once('e').expect("exponent form");
+        let digits = mant
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
+        Mag::new(digits, ex.parse::<i32>().expect("exponent") - 767).expect("non-zero double")
+    }
+
+    /// The value as a digit string's power of ten: it lies in
+    /// [10^(adj-1), 10^adj).
+    fn adj(&self) -> i32 {
+        self.e + self.d.len() as i32
+    }
+
+    /// Rounded to `n` significant digits, toward zero or away from it.
+    fn round_sig(&self, n: usize, away: bool) -> Mag {
+        if self.d.len() <= n {
+            return self.clone();
+        }
+        let mut kept = self.d[..n].to_vec();
+        let e = self.e + (self.d.len() - n) as i32;
+        if away {
+            // The dropped digits are non-zero (no trailing zeros).
+            let mut i = n;
+            loop {
+                if i == 0 {
+                    kept.insert(0, 1);
+                    break;
+                }
+                i -= 1;
+                if kept[i] == 9 {
+                    kept[i] = 0;
+                } else {
+                    kept[i] += 1;
+                    break;
+                }
+            }
+        }
+        Mag::new(kept, e).expect("non-zero")
+    }
+
+    fn mul(&self, o: &Mag) -> Mag {
+        let mut acc = vec![0u32; self.d.len() + o.d.len()];
+        for (i, a) in self.d.iter().enumerate() {
+            for (j, b) in o.d.iter().enumerate() {
+                acc[i + j + 1] += u32::from(*a) * u32::from(*b);
+            }
+        }
+        for k in (1..acc.len()).rev() {
+            acc[k - 1] += acc[k] / 10;
+            acc[k] %= 10;
+        }
+        Mag::new(acc.into_iter().map(|x| x as u8).collect(), self.e + o.e).expect("non-zero")
+    }
+
+    /// `Decimal128::toDouble` rounding toward zero: the double, and whether
+    /// it is exact. Past the doubles it is the largest one.
+    fn to_f64_toward_zero(&self) -> (f64, bool) {
+        let s: String = self.d.iter().map(|x| char::from(b'0' + x)).collect();
+        let near: f64 = format!("{s}e{}", self.e).parse().expect("decimal string");
+        if near.is_infinite() {
+            return (f64::MAX, false);
+        }
+        if near == 0.0 {
+            return (0.0, false);
+        }
+        match Mag::of_f64(near).cmp(self) {
+            std::cmp::Ordering::Equal => (near, true),
+            std::cmp::Ordering::Less => (near, false),
+            std::cmp::Ordering::Greater => (f64::from_bits(near.to_bits() - 1), false),
+        }
+    }
+
+    /// The coefficient written at exponent `e`, when it fits.
+    fn coeff_at(&self, e: i32) -> Option<u128> {
+        if e > self.e {
+            return None;
+        }
+        let mut c: u128 = 0;
+        for x in &self.d {
+            c = c.checked_mul(10)?.checked_add(u128::from(*x))?;
+        }
+        for _ in 0..(self.e - e) {
+            c = c.checked_mul(10)?;
+        }
+        Some(c)
+    }
+
+    /// `normalize()`'s exponent: 34 digits, or the least exponent.
+    fn normalized_exp(&self) -> i32 {
+        (self.adj() - 34).max(-DECIMAL_EXPONENT_BIAS)
+    }
+
+    /// The normalized value's BID high and low words.
+    fn normalized_bits(&self) -> Option<(u64, u64)> {
+        let e = self.normalized_exp();
+        let c = self.coeff_at(e)?;
+        let hi = (((e + DECIMAL_EXPONENT_BIAS) as u64) << 49) | (c >> 64) as u64;
+        Some((hi, c as u64))
+    }
+
+    /// `self - stored` at `stored`'s normalized exponent, as mongod's
+    /// continuation: the difference's coefficient.
+    fn continuation_over(&self, stored: &Mag) -> Option<u64> {
+        let e = stored.normalized_exp();
+        let diff = self.coeff_at(e)?.checked_sub(stored.coeff_at(e)?)?;
+        u64::try_from(diff).ok()
+    }
+
+    /// The integer part, and whether a fraction follows it.
+    fn trunc_u64(&self) -> Option<(u64, bool)> {
+        if self.e >= 0 {
+            return Some((u64::try_from(self.coeff_at(0)?).ok()?, false));
+        }
+        let int_len = self.adj().max(0) as usize;
+        let ip = Mag::new(self.d[..int_len].to_vec(), 0).map_or(Some(0), |m| m.coeff_at(0))?;
+        Some((u64::try_from(ip).ok()?, true))
+    }
+}
+
+impl PartialOrd for Mag {
+    fn partial_cmp(&self, o: &Mag) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Mag {
+    fn cmp(&self, o: &Mag) -> std::cmp::Ordering {
+        self.adj().cmp(&o.adj()).then_with(|| self.d.cmp(&o.d))
+    }
 }
 
 /// `_appendInteger`.
@@ -253,7 +565,7 @@ fn integer(out: &mut Out<'_>, n: i64) {
     if n == 0 {
         out.byte(ZERO);
     } else if n == i64::MIN {
-        large_double(out, -MIN_LARGE_DOUBLE);
+        large_double(out, -MIN_LARGE_DOUBLE, DCM_EQUAL);
     } else {
         preshifted_integer(out, n.unsigned_abs() << 1, n < 0);
     }
@@ -275,9 +587,8 @@ fn preshifted_integer(out: &mut Out<'_>, encoded: u64, negative: bool) -> usize 
     n
 }
 
-/// `_appendDoubleWithoutTypeBits`, with the decimal continuation marker
-/// "equal to the double".
-fn double(out: &mut Out<'_>, num: f64) {
+/// `_appendDoubleWithoutTypeBits`, with a decimal continuation marker.
+fn double(out: &mut Out<'_>, num: f64, dcm: u8) {
     if num.is_nan() {
         out.byte(NUMERIC_NAN);
         return;
@@ -290,36 +601,36 @@ fn double(out: &mut Out<'_>, num: f64) {
     let magnitude = num.abs();
     if magnitude < MIN_LARGE_DOUBLE {
         let integer_part = magnitude as u64;
-        if integer_part as f64 == magnitude {
+        if integer_part as f64 == magnitude && dcm == DCM_EQUAL {
             preshifted_integer(out, integer_part << 1, negative);
             return;
         }
         if integer_part == 0 {
-            small_double(out, magnitude, negative);
+            small_double(out, magnitude, negative, dcm);
             return;
         }
         // An integer part and a fraction: the integer's bytes, low bit set,
         // then the fraction filling the rest of eight bytes, its low two
-        // bits the continuation marker (0).
+        // bits the continuation marker.
         let n = preshifted_integer(out, (integer_part << 1) | 1, negative);
         let frac_bytes = 8 - n;
         let scaled = (magnitude - integer_part as f64) * 256f64.powi(frac_bytes as i32);
-        let fraction = scaled as u64;
+        let fraction = scaled as u64 | u64::from(dcm);
         let be = fraction.to_be_bytes();
         for b in &be[8 - frac_bytes..] {
             out.byte(if negative { !*b } else { *b });
         }
         return;
     }
-    large_double(out, num);
+    large_double(out, num, dcm);
 }
 
 /// `_appendSmallDouble`: a magnitude below one.
-fn small_double(out: &mut Out<'_>, magnitude: f64, negative: bool) {
+fn small_double(out: &mut Out<'_>, magnitude: f64, negative: bool, dcm: u8) {
     let encoded = if magnitude >= TINY_DOWNSHIFT_LIMIT {
-        magnitude.to_bits() << 2
+        (magnitude.to_bits() << 2) | u64::from(dcm)
     } else {
-        ((magnitude * TINY_UPSHIFT).to_bits() << 1) + (1 << 62)
+        (((magnitude * TINY_UPSHIFT).to_bits() << 1) | u64::from(dcm != DCM_EQUAL)) + (1 << 62)
     };
     out.byte(if negative {
         NEGATIVE_SMALL
@@ -332,13 +643,13 @@ fn small_double(out: &mut Out<'_>, magnitude: f64, negative: bool) {
 }
 
 /// `_appendLargeDouble`: 2**63 and above, infinity included.
-fn large_double(out: &mut Out<'_>, num: f64) {
+fn large_double(out: &mut Out<'_>, num: f64, dcm: u8) {
     let negative = num.is_sign_negative();
     let magnitude = num.abs();
     let encoded = if magnitude.is_infinite() {
         u64::MAX
     } else {
-        (magnitude.to_bits() & !(1 << 62)) << 1
+        ((magnitude.to_bits() & !(1 << 62)) << 1) | u64::from(dcm != DCM_EQUAL)
     };
     out.byte(if negative {
         NEGATIVE_LARGE
@@ -401,8 +712,7 @@ mod tests {
         }
     }
 
-    /// A decimal a double holds exactly shares the double's bytes; one no
-    /// double holds is refused (RM-838).
+    /// A decimal a double holds exactly shares the double's bytes (RM-838).
     #[test]
     fn decimal_equal_to_a_double() {
         let d = |s: &str| Bson::Decimal128(s.parse().unwrap());
@@ -421,8 +731,6 @@ mod tests {
                 "{dv:?}"
             );
         }
-        assert!(encode_key(&[(&d("0.1"), false)], None).is_err());
-        assert!(encode_key(&[(&d("1E+300"), false)], None).is_err());
     }
 
     #[test]

@@ -113,15 +113,16 @@ def _inexact_decimal(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-838")
+@pytest.mark.backlog_fixed("RM-838")
 def test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 explains a `$lookup` whose keys hold a decimal no
     double holds exactly (`0.1`) as an `IndexedLoopJoin`; this server's
-    KeyString encoder refuses such a decimal (its continuation bytes are not
-    written), so it explains the `$lookup` as a classic stage."""
+    KeyString encoder refused such a decimal (its continuation bytes were not
+    written), so it explained the `$lookup` as a classic stage. It now
+    writes mongod's continuation."""
     assert _inexact_decimal(rust_mongo) == _inexact_decimal(mongod_rs)
 
 
