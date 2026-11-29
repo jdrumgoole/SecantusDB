@@ -6271,6 +6271,7 @@ impl PgHandler {
             string: false,
             c_collation: false,
             actual: None,
+            pad: 0,
             tuples: pt.tuples,
         };
         Some(column.non_const_sel(op))
@@ -8687,6 +8688,7 @@ fn expr_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<
             string: false,
             c_collation: false,
             actual: None,
+            pad: 0,
             tuples,
         })
         .collect();
@@ -10463,6 +10465,7 @@ fn merge_column(s: &HashSide) -> Option<secantus_pgplan::colstats::Column<'_>> {
         string: false,
         c_collation: false,
         actual: None,
+        pad: 0,
         tuples: s.tuples,
     })
 }

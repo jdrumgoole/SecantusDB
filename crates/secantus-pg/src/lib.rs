@@ -9518,7 +9518,11 @@ impl PgHandler {
         let ordered = match elem.unwrap_or(base) {
             "name" | "char" | "\"char\"" => true,
             "int2" | "int4" | "int8" | "oid" => elem.is_some(),
-            "text" | "varchar" | "character varying" => match c.extra.get_str("collation") {
+            // A `bpchar`'s keys are trimmed, as `bpcharcmp` compares.
+            "text" | "varchar" | "character varying" | "bpchar" | "character" => match c
+                .extra
+                .get_str("collation")
+            {
                 Ok(coll) if coll.trim_matches('"') != "default" => bytewise(coll.trim_matches('"')),
                 _ => self
                     .databases
@@ -10085,7 +10089,14 @@ impl PgHandler {
             let (numeric, ordered) = self.column_key_order(c);
             let string = matches!(
                 base,
-                "text" | "varchar" | "character varying" | "name" | "char" | "\"char\""
+                "text"
+                    | "varchar"
+                    | "character varying"
+                    | "bpchar"
+                    | "character"
+                    | "name"
+                    | "char"
+                    | "\"char\""
             );
             let c_collation = self.column_is_c_collation(c);
             // A pattern over a column an index holds is also an index path
@@ -10126,6 +10137,11 @@ impl PgHandler {
                 string,
                 c_collation,
                 actual,
+                pad: if matches!(base, "bpchar" | "character") && c.typmod > 4 {
+                    c.typmod as usize - 4
+                } else {
+                    0
+                },
                 tuples,
             });
             bases.push(base);
@@ -10417,6 +10433,11 @@ impl PgHandler {
                 "text" | "varchar" | "character varying" | "name" | "char" | "\"char\"",
                 Bson::String(s),
             ) => Some(s.as_bytes().to_vec()),
+            // `bpchareq` / `bpcharcmp` compare without the trailing blanks,
+            // and ANALYZE keys the value trimmed (`analyze_sample`).
+            ("bpchar" | "character", Bson::String(s)) => {
+                Some(s.trim_end_matches(' ').as_bytes().to_vec())
+            }
             ("bool", Bson::Boolean(b)) => Some(vec![u8::from(*b)]),
             _ => None,
         }

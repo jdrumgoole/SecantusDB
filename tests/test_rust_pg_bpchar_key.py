@@ -465,3 +465,47 @@ def test_an_indexed_equality_reads_the_trimmed_key(
     c.execute("update t set b = -10 where a = 'k '")
     c.execute("delete from t where a = 'm   '")
     assert _rows(c, "select octet_length(a), b from t where b < 0") == [(3, -10)]
+
+
+def test_a_char_n_column_is_estimated_from_its_statistics(
+    connection: psycopg.Connection,
+) -> None:
+    """A comparison of a `char(5)` column with a constant is estimated
+    from ANALYZE's statistics, keyed trimmed as `bpcharcmp` compares, and a
+    range places the constant between the histogram's bounds padded to the
+    declared length, as `convert_string_datum` reads their datums (RP-1070).
+    The estimates were unpriced (`cost=0.00..0.00 rows=0 width=0`), and an
+    `=` on the primary key ANDed with a filter a Seq Scan. Measured on
+    PostgreSQL 15.20, C.UTF-8 (2026-11-29)."""
+    c = connection
+    c.execute("create table ck (c char(5) primary key, b int)")
+    c.execute("create table cr (c char(5), b int)")
+    try:
+        for t in ("ck", "cr"):
+            c.execute(f"insert into {t} select 'x'||i, i from generate_series(1, 2000) i")
+            c.execute(f"analyze {t}")
+
+        def plan(q: str) -> list[str]:
+            return [r[0] for r in c.execute(f"explain {q}")]
+
+        assert plan("select b from ck where c = 'x1'") == [
+            "Index Scan using ck_pkey on ck  (cost=0.28..8.29 rows=1 width=4)",
+            "  Index Cond: (c = 'x1'::bpchar)",
+        ]
+        assert plan("select b from ck where c = 'x1' and b < 0") == [
+            "Index Scan using ck_pkey on ck  (cost=0.28..8.30 rows=1 width=4)",
+            "  Index Cond: (c = 'x1'::bpchar)",
+            "  Filter: (b < 0)",
+        ]
+        # An unsized `bpchar` would read 540 and 1119: the bounds' blanks
+        # move the constant's place in its bin.
+        assert plan("select b from cr where c > 'x5'") == [
+            "Seq Scan on cr  (cost=0.00..36.00 rows=544 width=4)",
+            "  Filter: (c > 'x5'::bpchar)",
+        ]
+        assert plan("select b from cr where c < 'x2'") == [
+            "Seq Scan on cr  (cost=0.00..36.00 rows=1115 width=4)",
+            "  Filter: (c < 'x2'::bpchar)",
+        ]
+    finally:
+        c.execute("drop table ck, cr")
