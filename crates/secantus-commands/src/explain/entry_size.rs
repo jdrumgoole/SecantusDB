@@ -409,7 +409,7 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
             let object = inner.keys().next().is_some_and(|k| !k.starts_with('$'))
                 || (inner.len() == 1 && inner.contains_key("$and"));
             if object {
-                return elem_match_object(inner, tag);
+                return elem_match_object(path, inner, tag);
             }
             let mut children = Vec::with_capacity(inner.len());
             for (op, v) in inner {
@@ -452,9 +452,12 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
 /// `d.e_1` on macOS arm64). An inner conjunction of several predicates
 /// (canonically `{$and: [...]}`) is an `AND` over one node a predicate
 /// (measured 8.2.11: 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt:
-/// 2}, f: null}}}` read from `a_1`). Read from the index, it is left out:
-/// no measured figure says how that `AND` is tagged.
-fn elem_match_object(inner: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
+/// 2}, f: null}}}` read from `a_1`). Read from the index, the predicate on
+/// the index's leading field carries the tag, and `tagForSort` tags the
+/// `AND` and the `ELEM_MATCH_OBJECT` above it (measured 8.2.11: 4331 for
+/// `{a: {$lt: 50}, d: {$elemMatch: {e: {$lt: 1}, f: null}}}` read from
+/// `d.e_1`).
+fn elem_match_object(path: &str, inner: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
     let preds = match inner.get_array("$and") {
         Ok(list) if inner.len() == 1 => list
             .iter()
@@ -469,18 +472,25 @@ fn elem_match_object(inner: &Document, tag: Option<&IndexCopy>) -> Option<TreeNo
         [] => return None,
         [one] => clause_node(one, tag)?,
         _ => {
-            if tag.is_some() {
+            let leading = tag.and_then(|ix| ix.key.keys().next());
+            let mut nodes = Vec::with_capacity(preds.len());
+            let mut tagged = false;
+            for p in &preds {
+                let on_leading = !tagged
+                    && p.keys()
+                        .next()
+                        .is_some_and(|f| leading == Some(&format!("{path}.{f}")));
+                tagged |= on_leading;
+                nodes.push(clause_node(p, if on_leading { tag } else { None })?);
+            }
+            if tag.is_some() && !tagged {
                 return None;
             }
-            let mut nodes = Vec::with_capacity(preds.len());
-            for p in &preds {
-                nodes.push(clause_node(p, None)?);
-            }
-            TreeNode {
+            sort_tagged(TreeNode {
                 entry: None,
                 children: nodes,
                 ..Default::default()
-            }
+            })
         }
     };
     Some(sort_tagged(TreeNode {
@@ -666,11 +676,26 @@ mod tests {
         ] {
             assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &[]).is_none());
         }
-        // The object form of `$elemMatch` over several predicates is not
-        // built when the plan read it from an index.
-        let clause = doc! { "a": { "$elemMatch": { "b": 1, "c": 2 } } };
-        let tags = [ClauseTag::One(a_1("a.b_1"))];
-        assert!(tagged_tree(&clause, std::slice::from_ref(&clause), &tags).is_none());
+    }
+
+    #[test]
+    fn an_object_elem_match_of_two_predicates_tags_the_indexed_one() {
+        // `{d: {$elemMatch: {e: {$lt: 1}, f: null}}}` read from `d.e_1`:
+        // `e` carries the tag, and the `AND` and `ELEM_MATCH_OBJECT` too.
+        let clause = doc! { "d": { "$elemMatch": { "$and": [
+            { "e": { "$lt": 1 } }, { "f": null },
+        ] } } };
+        let ix = IndexCopy {
+            key: doc! { "d.e": 1 },
+            ..a_1("d.e_1")
+        };
+        let tags = [ClauseTag::One(ix)];
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &tags).unwrap();
+        assert_eq!(tree.entry.as_ref().unwrap().name, "d.e_1");
+        let and = &tree.children[0];
+        assert_eq!(and.entry.as_ref().unwrap().name, "d.e_1");
+        assert_eq!(and.children[0].entry.as_ref().unwrap().name, "d.e_1");
+        assert!(and.children[1].entry.is_none());
     }
 
     #[test]

@@ -417,3 +417,26 @@ def test_a_not_of_several_predicates_reports_its_size(rust_mongo: Any, mongod: A
 
     assert sizes(mongod) == [3618]
     assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_object_elem_match_of_two_predicates_read_from_its_index_reports_its_size(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 sizes the entry for `{a: {$lt: 50}, d: {$elemMatch: {e:
+    {$lt: 1}, f: null}}}` read from `d.e_1` at 4331 on macOS arm64 (the
+    predicate on `e` tagged, and the `AND` and `ELEM_MATCH_OBJECT` above
+    it); this server left `estimatedSizeBytes` out."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    q = {"a": {"$lt": 50}, "d": {"$elemMatch": {"e": {"$lt": 1}, "f": None}}}
+
+    def sizes(client: Any) -> list:
+        got = _with_d(client, lambda col: col.find(q))
+        return [
+            (e.get("estimatedSizeBytes"), _stages(e["cachedPlan"])[-1].get("indexName"))
+            for e in got
+        ]
+
+    assert sizes(mongod) == [(4331, "d.e_1")]
+    assert sizes(rust_mongo) == sizes(mongod)
