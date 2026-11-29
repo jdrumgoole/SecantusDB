@@ -2358,16 +2358,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct subquery nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a natural left join nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on true to a one-row subquery the query reads is removed]
       Backlog-ID: RP-1106
 
-- [ ] **`pg_class.reloptions` is NULL for every user view.** After `alter
-      view w set (security_barrier)`, `select reloptions from pg_class where
-      relname = 'w'` is NULL here; PostgreSQL 15.20 prints
-      `{security_barrier=true}` (and `{check_option=local}` for a view
-      created `WITH LOCAL CHECK OPTION`). `catalog_fill.rs` answers only the
-      three system views `system_views.sql` creates with an option. Found
-      while working RP-1106.
-      Verify: tests/backlog/test_rp_found_rp1106.py::test_a_views_options_are_its_reloptions
-      Backlog-ID: RP-1156
-
 - [ ] **An inner join nested in another is planned in its written
       order.** `explain (costs off) select e.b, k.b from e join (k join u
       on u.a = k.a) on k.a = e.a` (setup in the gap test) hashes `e` with

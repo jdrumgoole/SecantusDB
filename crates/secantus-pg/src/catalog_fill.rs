@@ -1455,6 +1455,23 @@ impl PgHandler {
         } else {
             Vec::new()
         };
+        // Each user view's reloptions, by its oid, in the order they were set.
+        let view_options: HashMap<i64, Vec<String>> = if name == "pg_class" {
+            self.type_catalog_docs(Self::VIEW_COLLECTION)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|d| {
+                    let oid = match d.get("oid") {
+                        Some(Bson::Int64(o)) => *o,
+                        Some(Bson::Int32(o)) => i64::from(*o),
+                        _ => return None,
+                    };
+                    Some((oid, Self::view_reloptions(d)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for row in rows.iter_mut() {
             for (column, _) in extra {
                 let Some(f) = field(column) else {
@@ -1535,7 +1552,12 @@ impl PgHandler {
                             {
                                 Bson::Array(vec![Bson::String("security_barrier=true".into())])
                             }
-                            "reloptions" => Bson::Null,
+                            "reloptions" => match view_options.get(&oid) {
+                                Some(list) if kind == "v" && !list.is_empty() => Bson::Array(
+                                    list.iter().map(|o| Bson::String(o.clone())).collect(),
+                                ),
+                                _ => Bson::Null,
+                            },
                             _ => Bson::Int64(0),
                         }
                     }
