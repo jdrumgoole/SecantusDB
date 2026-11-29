@@ -4500,49 +4500,30 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 
 ## Found while working RP-1167 (2026-11-29)
 
-- [ ] **WiredTiger panics kill `secantusd-pg` during concurrent pg-batch
-      gates; the cause is not known.** In RP-1167's `gate_pg.sh --fast`
-      backlog step (4 workers, after a rebase; load average about 2.8,
-      lane 1 also running), all four module servers of
-      `tests/backlog/test_rp_explain_costs.py` died together at 13:39:41
-      on 2026-11-29: the next statements got `server closed the
-      connection unexpectedly`, then `Connection refused`, and verify
-      reported 136 `REGRESSED` and 12 `BROKEN`. The rerun of the same
-      step on the same commit was green. A pytest session of lane 1
-      started in that same second (its `pytest-1390`). The crash report
-      (`~/Library/Logs/DiagnosticReports/secantusd-pg-2026-11-29-133941.ips`)
-      is a SIGABRT on WiredTiger's log server thread: `__log_server` ->
-      `__wt_panic_func` -> `secantus_wt::handle_error`. 26 `secantusd-pg`
-      reports on this Mac between 2026-11-25 and 2026-11-29 are 24
-      incidents (macOS writes one report when several servers die in the
-      same second): 14 on the log (13 `__log_server`, 1
-      `__wt_log_slot_switch` under `__wt_log_force_write`), 9 on
-      `__wt_block_checkpoint_resolve` under `__wt_meta_track_off`, 1 on
-      `__wt_block_extlist_read`; about five a day, so most concurrent
-      gates are exposed. Some may come from tests that damage a store on
-      purpose; the reports do not say which.
-      Since 2026-11-29 the panic's message is readable (it was lost: the
-      handler printed it with `eprintln!`, which panicked on an unwritable
-      stderr, and the harness discarded server output). The handler writes
-      each WiredTiger error to stderr without panicking, and on a panic
-      appends the last 32 errors and the panic to `secantus-panic.log` in
-      the store's home; `_Server` fails its user with the end of the
-      output of a server that died of a crash signal. The next incident's
-      gate log, or the store's `secantus-panic.log`, names the failing
-      file and errno. Removing a live store's `journal/` (or the whole
-      home) reproduces the `__log_server` shape on demand: ENOENT on
-      `journal: directory-list: opendir` in `__log_remove_once`
-      (`tests/test_rust_pgserver_slice.py::test_a_wiredtiger_panic_names_its_cause`),
-      which fits a store's files removed under a live server.
-      Checked 2026-11-29, so not to be re-checked: the session-start
-      reaper (`tests/conftest.py::_reap_abandoned_pytest_tmp`) does not
-      reach a live run: `_pytest_tmp_owner_alive` reads the controller's
-      pid from `.lock`, and `os.kill(pid, 0)` from one lane sees the other
-      lane's processes; pytest's own exit janitor keeps a lock younger
-      than three days; no gate step passes `--basetemp`. A dry run of the
-      reaper, polled once a second through a rerun, named no live store,
-      but it did not cover the moment of the crash.
-      Verify: none -- an intermittent panic under concurrent gates, not reproduced on demand; the gate's backlog step, its crash report and the store's `secantus-panic.log` are the check
+- [ ] **A test run that dies leaves its servers running, and the four
+      servers of one live gate died of a WiredTiger panic unexplained.**
+      23 of the 24 `secantusd-pg` panics on this Mac (2026-11-25..29, in
+      `~/Library/Logs/DiagnosticReports/`) and 14 of the 20 `secantusd-mdb`
+      ones were ORPHANS (`parentProc` launchd): their test run had died
+      without stopping them, its pytest tree then read as dead, and the
+      temp sweep deleted the store under the running server, which
+      panicked in its log server or checkpoint. Fixed 2026-11-29: a sweep
+      leaves a tree any process names on its command line, and sends an
+      orphan SIGTERM (`tests/test_clean_pytest_tmp.py::test_a_dead_run_whose_server_still_runs_is_not_swept`,
+      `::test_an_orphaned_server_is_stopped_and_its_tree_kept`); a panic's
+      cause is kept in `secantus-panic.log` and the harness's report
+      (`tests/test_rust_pgserver_slice.py::test_a_wiredtiger_panic_names_its_cause`).
+      Two parts remain. (1) A server should not outlive the run that
+      started it: a harness-started server exits when its parent goes, as
+      RM-804's watchdog does for the reference mongods (`secantusd-mdb`'s
+      side is filed in its own backlog). (2) At 13:39:41 on 2026-11-29 the four module
+      servers of `tests/backlog/test_rp_explain_costs.py` in RP-1167's
+      gate died together while their gate ran (verify: 136 `REGRESSED`,
+      12 `BROKEN`; the rerun was green). The one report from that second
+      is an orphan's (launched 13:34:10, parent launchd), so whether the
+      live servers died of the same deletion is not shown; the next such
+      gate log or `secantus-panic.log` names the file and errno.
+      Verify: none -- (1) needs a run killed under its servers, (2) is intermittent; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
 
 - [ ] **A USING join is planned unlike the same join written with ON.**
