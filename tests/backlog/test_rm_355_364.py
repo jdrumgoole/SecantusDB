@@ -2518,12 +2518,13 @@ def test_a_contested_count_counts_what_it_examined(rust_mongo: Any, mongod_rs: A
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_contested_limited_group_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 chooses by trial between two indexes for an `aggregate`
     that groups what a `$match` and a `$limit` read, and its line counts what
-    the winner examined. This server declines a contested plan there, and
-    counts otherwise."""
+    the winner examined. This server declined a contested plan there, and
+    counted none; it now tries it through the plan cache, bounded by the
+    limit."""
     got = _both(
         rust_mongo,
         mongod_rs,
@@ -2539,5 +2540,51 @@ def test_a_contested_limited_group_counts_what_it_examined(rust_mongo: Any, mong
         _two_indexes,
     )
     answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+def _many_matches(db: Any) -> None:
+    """Four hundred documents under two single-field indexes, twenty of them
+    matching `{a: 1, b: 2}`: a limit of three ends the trial early."""
+    db.g.create_index("a")
+    db.g.create_index("b")
+    db.g.insert_many([{"_id": i, "a": i % 4, "b": i % 5} for i in range(400)])
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "front",
+    [[{"$limit": 3}], [{"$skip": 2}, {"$limit": 3}], [{"$skip": 4}]],
+    ids=["limit", "skip-limit", "skip"],
+)
+def test_a_contested_bounded_group_counts_its_trial(
+    rust_mongo: Any, mongod_rs: Any, front: list[dict[str, Any]]
+) -> None:
+    """Where the limit stops mongod 8.2.11's trial before the winner runs out,
+    an `aggregate` that groups what a `$match` and a `$skip` / `$limit` read
+    counts what the winner examined to that bound, as mongod's line does."""
+    pipeline = [{"$match": {"a": 1, "b": 2}}, *front, {"$group": {"_id": "$a", "n": {"$sum": 1}}}]
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.g.aggregate(pipeline)), _many_matches)
+    answers = {s: _counts(_line(lines, "aggregate")) for s, (lines, _) in got.items()}
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_update_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 chooses an update's plan by trial between two indexes,
+    and its WRITE line counts what the winner examined (80 keys over 400
+    documents, measured 2026-11-29). This server's line counts none."""
+    got = _both(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.g.update_many({"a": 1, "b": 2}, {"$set": {"q": 1}}),
+        _many_matches,
+    )
+    answers = {
+        s: _counts(next(a for _, a in lines if a.get("type") == "update"))
+        for s, (lines, _) in got.items()
+    }
     assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]
