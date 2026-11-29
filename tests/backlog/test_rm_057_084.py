@@ -436,16 +436,15 @@ def _sbe_filters(client: Any) -> Any:
     return out
 
 
-@pytest.mark.backlog("RM-071")
+@pytest.mark.backlog_fixed("RM-071")
 def test_explain_of_a_filter_sbe_runs_beyond_comparisons(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 runs a `$count` behind an `$in` holding null or an
     `$exists`, and a field-reading `$group` behind a `$limit`, in SBE: an
     `isMember` of the null-folded value, an `exists` program, and the
-    dependency projection among the paging. Comparisons, `{a: null}`, an
-    `$in`, a `$ne` and their `$and`s already are (2026-11-14), an `$in`
-    holding null on one field (2026-11-27) and an `$exists` on one field
-    (2026-11-28, tests/mongod_live/test_sbe_filtered_front_explain.py); the
-    `$limit` is what is left."""
+    dependency projection among the paging. Fixed in slices: comparisons,
+    `{a: null}`, an `$in`, a `$ne` and their `$and`s (2026-11-14), an `$in`
+    holding null on one field (2026-11-27), an `$exists` on one field and
+    the `$limit` (2026-11-28, tests/mongod_live/test_sbe_filtered_front_explain.py)."""
     assert _sbe_filters(rust_mongo) == _sbe_filters(mongod)
 
 

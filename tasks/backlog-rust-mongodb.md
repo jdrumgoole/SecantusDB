@@ -1846,7 +1846,9 @@ What is left, all on the RUST MongoDB server:
       field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$in}` a `$nin` is
       (not a dotted one holding null; since 2026-11-28), the `$not: {$eq}` a `$ne` is
       (since 2026-11-14), and the `$and`s of those (`explain/sbe/filter.rs`), with a skip and a limit where the
-      group reads no field (RM-072); whose `_id` is a field path, `$$ROOT`,
+      group reads no field (RM-072), and under a group that reads top-level
+      fields with its dependency projection between the skip and the limit
+      (since 2026-11-28); whose `_id` is a field path, `$$ROOT`,
       a scalar constant or an object of those, whose arguments are field
       paths or `$$ROOT` (numeric constants for `$sum`), with `$sum`,
       `$count`, `$avg`, `$first`, `$last`, `$min`, `$max`, `$push` and
@@ -1859,8 +1861,9 @@ What is left, all on the RUST MongoDB server:
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
       index under a group that reads no field is built since 2026-11-14,
-      RM-072), a skip or limit with a group that reads a field (mongod
-      puts its dependency projection among them), `$lookup`,
+      RM-072), a skip or limit with a group that reads a dotted path (its
+      projection is a `PROJECTION_DEFAULT`, a `makeBsonObj` stage) or
+      `_id`, `$lookup`,
       `$sortByCount` / `$bucket` (not desugared before
       `secantus_core::sbe::pushdown`, which the executor shares), any other
       accumulator or expression (the expression compiler of
@@ -1880,7 +1883,7 @@ What is left, all on the RUST MongoDB server:
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query, tests/backlog/test_rm_057_084.py::test_explain_of_a_filter_sbe_runs_beyond_comparisons
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
 - [ ] **`explain` prints a non-boolean `$exists` as the command gave it.**
       mongod 8.2.11 canonicalises `{c: {$exists: 1}}` to `$exists: true`
       and a falsy value to `$not: {$exists: true}` in `parsedQuery` and the

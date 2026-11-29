@@ -565,6 +565,32 @@ impl Expr {
             // mongod 8.2.11 too (measured 2026-11-28), so it is Nothing.
             "fail" => None,
             "isNumber" => args[0].eval(env).map(|v| Bson::Boolean(is_number(&v))),
+            // `mod(x, y)` (`genericMod`): the remainder with the dividend's
+            // sign, in the wider of the two integer types, or `fmod` when
+            // either is a double; a zero integer divisor is the command's
+            // error, so Nothing here. A decimal is not reproduced: Nothing.
+            "mod" => match (args[0].eval(env)?, args[1].eval(env)?) {
+                (Bson::Int32(a), Bson::Int32(b)) if b != 0 => Some(Bson::Int32(a.wrapping_rem(b))),
+                (a @ (Bson::Int32(_) | Bson::Int64(_)), b @ (Bson::Int32(_) | Bson::Int64(_))) => {
+                    let as64 = |v: &Bson| match v {
+                        Bson::Int32(i) => i64::from(*i),
+                        Bson::Int64(i) => *i,
+                        _ => 0,
+                    };
+                    let (a, b) = (as64(&a), as64(&b));
+                    (b != 0).then(|| Bson::Int64(a.wrapping_rem(b)))
+                }
+                (a, b) => {
+                    let as_f = |v: &Bson| match v {
+                        Bson::Int32(i) => Some(f64::from(*i)),
+                        Bson::Int64(i) => Some(*i as f64),
+                        Bson::Double(d) => Some(*d),
+                        _ => None,
+                    };
+                    let (a, b) = (as_f(&a)?, as_f(&b)?);
+                    (b != 0.0).then(|| Bson::Double(a % b))
+                }
+            },
             "isArray" => args[0]
                 .eval(env)
                 .map(|v| Bson::Boolean(matches!(v, Bson::Array(_)))),

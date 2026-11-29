@@ -18,9 +18,9 @@
 //! object of those; accumulator arguments that are field paths or `$$ROOT`
 //! (and numeric constants for `$sum`); at most one distinct dotted path,
 //! since with two mongod orders their slots by a hash table salted per
-//! process. A skip or limit only where the group reads no field (with
-//! one, mongod puts a dependency projection among them that is not built
-//! here). Also an `_id` part that is `$mod` of a field by a number, and a
+//! process. Under a limit, a group that reads top-level fields has its
+//! dependency projection between the skip and the limit (not one that
+//! reads a dotted path, whose projection is a `PROJECTION_DEFAULT`). Also an `_id` part that is `$mod` of a field by a number, and a
 //! `$push` / `$addToSet` of an object of fields (RM-693). Anything else
 //! returns `None`.
 
@@ -473,6 +473,61 @@ fn fetch_scan(
     })
 }
 
+/// The scan under a limit with the group's dependency projection between
+/// them (`PROJECTION_SIMPLE` of `fields`, sorted, `_id` excluded): the
+/// projection sits over the scan and its skip, and the limit over the
+/// projection, so the skip and the limit are two stages, `limitskip none`
+/// and `limit`, their constants taken in that order after the scan's field
+/// slots. The projection builds no SBE stage: the scan's field slots are
+/// what it keeps (measured 8.2.11).
+fn projected_scan(
+    front: &Front,
+    uuid: &str,
+    fields: BTreeSet<String>,
+    slots: &mut Slots,
+) -> Option<Scanned> {
+    if front.seek.is_some() || fields.contains("_id") {
+        return None;
+    }
+    let under = Front {
+        parsed: front.parsed.clone(),
+        filter: front.filter.clone(),
+        skip: front.skip,
+        limit: 0,
+        seek: None,
+    };
+    let mut transform = Document::new();
+    for f in &fields {
+        transform.insert(f.clone(), true);
+    }
+    transform.insert("_id", false);
+    let mut scanned = scan(&under, uuid, fields, slots)?;
+    let projection_node = under.nodes() + 1;
+    let limit_node = projection_node + 1;
+    let limit = front.limit;
+    let limit_slot = slots.next();
+    scanned.env.push((limit_slot, limit.to_string()));
+    scanned.env.sort();
+    scanned.root = Stage::LimitSkip {
+        node: limit_node,
+        limit: Some((limit_slot, limit)),
+        skip: None,
+        input: Box::new(scanned.root),
+    };
+    scanned.query_plan = doc! {
+        "stage": "LIMIT",
+        "planNodeId": limit_node as i32,
+        "limitAmount": super::number(limit),
+        "inputStage": {
+            "stage": "PROJECTION_SIMPLE",
+            "planNodeId": projection_node as i32,
+            "transformBy": transform,
+            "inputStage": scanned.query_plan,
+        },
+    };
+    Some(scanned)
+}
+
 pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> Option<Plan> {
     let (id, accs) = parse(group)?;
     let mut args: Vec<&Arg> = match &id {
@@ -508,13 +563,15 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         return None;
     }
     let projected = !fields.is_empty() && !whole_document;
-    if projected && (front.skip > 0 || front.limit > 0) {
+    // Under paging, a dotted path's projection is a `PROJECTION_DEFAULT`
+    // that builds a `makeBsonObj` stage, not built here.
+    if projected && (front.skip > 0 || front.limit > 0) && !paths.is_empty() {
         return None;
     }
-    // The query's nodes: the scan, then a SKIP and a LIMIT. Node 2 is the
-    // dependency projection pushdown puts under the group when it needs a
-    // finite set of fields; it builds no SBE stage.
-    let node: u32 = if projected { 3 } else { front.nodes() + 1 };
+    // The query's nodes: the scan, then a SKIP, the dependency projection
+    // pushdown puts under the group when it needs a finite set of fields,
+    // and a LIMIT. The projection of top-level fields builds no SBE stage.
+    let node: u32 = front.nodes() + 1 + u32::from(projected);
 
     let mut slots = Slots(0);
     let Scanned {
@@ -523,7 +580,11 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         fields: scan_fields,
         env,
         query_plan,
-    } = scan(front, uuid, fields, &mut slots)?;
+    } = if projected && front.limit > 0 {
+        projected_scan(front, uuid, fields, &mut slots)?
+    } else {
+        scan(front, uuid, fields, &mut slots)?
+    };
     let field_slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
 
     // The dotted path: `traverseP` over its top-level field, one lambda per
