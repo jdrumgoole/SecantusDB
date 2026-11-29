@@ -290,6 +290,8 @@ struct Bucket {
     staged_estimate: i32,
     new_field_names: Vec<String>,
     opened_due_to_metadata: bool,
+    /// The registry's era when the bucket was made (`BucketState` era).
+    era: u64,
 }
 
 impl Bucket {
@@ -332,6 +334,50 @@ struct Inner {
     id_counter: u64,
     /// What the catalog's structures allocate (`memoryUsage`).
     mem: MemState,
+    /// The bucket state registry's `currentEra`: one step per clear.
+    era: u64,
+    /// `clearedSets`: the era of each clear still tracked.
+    clear_ops: std::collections::BTreeSet<u64>,
+    /// Buckets of a cleared collection, still in their stripes until they
+    /// are next touched (`clearSetOfBuckets` is lazy).
+    cleared: Vec<ClearedBucket>,
+}
+
+/// A cleared collection's bucket the catalog still holds: an open one
+/// (with its memory and era) or an archived one.
+struct ClearedBucket {
+    stripe: usize,
+    /// `None` for an archived bucket, which the registry does not manage.
+    open: Option<(BucketMem, u64, Option<u64>)>,
+}
+
+impl Inner {
+    /// `cleanClearRegistry`: a clear no bucket from an earlier era can
+    /// still be subject to is forgotten.
+    fn clean_clear_registry(&mut self) {
+        let oldest = self
+            .collections
+            .values()
+            .flat_map(|c| c.open.iter().map(|b| b.era))
+            .chain(
+                self.cleared
+                    .iter()
+                    .filter_map(|c| c.open.as_ref().map(|o| o.1)),
+            )
+            .min()
+            .unwrap_or(self.era);
+        self.clear_ops.retain(|&e| e > oldest);
+    }
+
+    /// A cleared bucket leaves the catalog.
+    fn remove_cleared(&mut self, i: usize) {
+        let c = self.cleared.swap_remove(i);
+        match &c.open {
+            Some((m, _, _)) => self.mem.bucket_closed(m),
+            None => self.mem.archived_removed(c.stripe),
+        }
+        self.clean_clear_registry();
+    }
 }
 
 /// The collection's entry, made (with its execution statistics) at its
@@ -387,11 +433,23 @@ impl BucketCatalog {
         if let Some(c) = inner.collections.remove(uuid) {
             let active = c.stats.get(Stat::ActiveBuckets);
             inner.global.0[Stat::ActiveBuckets as usize] -= active;
-            for b in &c.open {
-                inner.mem.bucket_closed(&b.mem);
+            // `clearSetOfBuckets`: a new era, and the clear tracked. The
+            // buckets stay where they are, in memory and managed, until
+            // their stripe is next touched.
+            inner.era += 1;
+            let era = inner.era;
+            inner.clear_ops.insert(era);
+            for b in c.open {
+                inner.cleared.push(ClearedBucket {
+                    stripe: b.mem.stripe,
+                    open: Some((b.mem, b.era, b.idle_since)),
+                });
             }
             for (key, _) in c.archived.keys() {
-                inner.mem.archived_removed(stripe_of(uuid, key));
+                inner.cleared.push(ClearedBucket {
+                    stripe: stripe_of(uuid, key),
+                    open: None,
+                });
             }
             inner.mem.stats_removed();
         }
@@ -443,11 +501,23 @@ impl BucketCatalog {
             return None;
         }
         let active = inner.global.get(Stat::ActiveBuckets);
+        let eras: std::collections::BTreeSet<u64> = inner
+            .collections
+            .values()
+            .flat_map(|c| c.open.iter().map(|b| b.era))
+            .chain(
+                inner
+                    .cleared
+                    .iter()
+                    .filter_map(|c| c.open.as_ref().map(|o| o.1)),
+            )
+            .collect();
         let open: i64 = inner
             .collections
             .values()
             .map(|c| c.open.len() as i64)
-            .sum();
+            .sum::<i64>()
+            + inner.cleared.iter().filter(|c| c.open.is_some()).count() as i64;
         let number = |n: i64| {
             if n.unsigned_abs() < (1 << 30) {
                 Bson::Int32(n as i32)
@@ -464,15 +534,14 @@ impl BucketCatalog {
         out.insert("numArchivedBuckets", number(active - open));
         out.insert("memoryUsage", number(inner.mem.total()));
         inner.global.append_to(&mut out);
-        // The bucket state registry: this server clears a collection's
-        // buckets at once rather than by era, so the era stays 0.
+        // The bucket state registry (`BucketStateRegistry`).
         out.insert(
             "stateManagement",
             doc! {
                 "bucketsManaged": number(open),
-                "currentEra": number(0),
-                "erasWithRemainingBuckets": number(i64::from(open > 0)),
-                "trackedClearOperations": number(0),
+                "currentEra": number(inner.era as i64),
+                "erasWithRemainingBuckets": number(eras.len() as i64),
+                "trackedClearOperations": number(inner.clear_ops.len() as i64),
             },
         );
         Some(out)
@@ -1131,6 +1200,7 @@ fn allocate(
 ) -> usize {
     // `expireIdleBuckets`, before the bucket is made.
     expire_idle(inner, stripe_of(uuid, key), env.expiry);
+    let era = inner.era;
     let rounding = env.layout.rounding_ms;
     let rounded = t.div_euclid(rounding) * rounding;
     inner.id_counter = inner.id_counter.wrapping_add(1);
@@ -1187,6 +1257,7 @@ fn allocate(
         staged_estimate: 0,
         new_field_names: Vec::new(),
         opened_due_to_metadata: false,
+        era,
         mem: bucket_mem,
         idle_since: None,
     });
@@ -1213,6 +1284,22 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
                     .filter_map(move |b| b.idle_since.map(|since| (since, u.clone(), b.id)))
             })
             .min();
+        // A cleared collection's idle bucket is reached in the same list,
+        // and leaves the catalog instead of being archived.
+        let cleared = inner
+            .cleared
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.stripe == stripe)
+            .filter_map(|(i, c)| c.open.as_ref().and_then(|o| o.2).map(|since| (since, i)))
+            .min();
+        if let Some((since, i)) = cleared {
+            if oldest.as_ref().is_none_or(|o| since < o.0) {
+                inner.remove_cleared(i);
+                expired += 1;
+                continue;
+            }
+        }
         let Some((_, owner, id)) = oldest else {
             break;
         };
@@ -1257,6 +1344,17 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
                     .map(move |(key, time)| (u.clone(), key_hash(u, key), *time, key.clone()))
             })
             .max();
+        // A cleared collection's archived bucket closes first: its
+        // collection's entries are gone.
+        if let Some(i) = inner
+            .cleared
+            .iter()
+            .position(|c| c.stripe == stripe && c.open.is_none())
+        {
+            inner.remove_cleared(i);
+            expired += 1;
+            continue;
+        }
         let Some((owner, _, time, key)) = first else {
             break;
         };
@@ -1364,7 +1462,7 @@ fn reopen(
         return Ok(None);
     };
     *opened_due_to_metadata = false;
-    let bucket = {
+    let mut bucket = {
         let Inner {
             collections,
             global,
@@ -1388,6 +1486,7 @@ fn reopen(
     };
     // `loadBucketIntoCatalog` starts with `expireIdleBuckets`.
     expire_idle(inner, bucket.mem.stripe, env.expiry);
+    bucket.era = inner.era;
     let Inner {
         collections,
         global,
@@ -1672,6 +1771,7 @@ fn rehydrate(
         staged_estimate: 0,
         new_field_names: Vec::new(),
         opened_due_to_metadata: false,
+        era: 0,
         mem: bucket_mem,
         idle_since: None,
     })

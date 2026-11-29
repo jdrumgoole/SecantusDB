@@ -581,14 +581,14 @@ def test_open_and_archived_buckets_split_as_mongod_counts_them(tmp_path: pathlib
     assert got == want
 
 
-@pytest.mark.backlog("RM-799")
+@pytest.mark.backlog_fixed("RM-799")
 def test_dropping_a_collection_clears_its_buckets_by_era(tmp_path: pathlib.Path) -> None:
     """mongod 8.2.11 (measured 2026-11-25) clears a dropped collection's
     buckets lazily, by era: after two time-series collections hold a bucket
     each and one is dropped, `numBuckets` is 1 but `numOpenBuckets` stays 2
     (`numArchivedBuckets` -1), and `stateManagement` reads `bucketsManaged`
-    2, `currentEra` 1, `trackedClearOperations` 1. This server forgets the
-    buckets at once and keeps no eras."""
+    2, `currentEra` 1, `trackedClearOperations` 1. This server forgot the
+    buckets at once and kept no eras; it now clears them by era as well."""
     t = dt.datetime(2026, 1, 1)
 
     def probe(client: Any) -> list:
