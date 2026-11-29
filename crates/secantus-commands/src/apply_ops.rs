@@ -81,7 +81,6 @@ const ENTRY_COMMANDS: &[&str] = &[
     "abortTransaction",
     "importCollection",
     "createDatabaseMetadata",
-    "modifyCollectionShardingIndexCatalog",
 ];
 
 /// The commands this server applies; the others in `ENTRY_COMMANDS` are
@@ -672,6 +671,21 @@ fn apply_command(
             reply.get_str("errmsg").unwrap_or_default().to_string(),
         ));
     }
+    // mongod 8.2.11 applies a `createDatabaseMetadata` entry as a no-op on a
+    // replica set: `true` in `results`, whatever it names, and nothing
+    // created or logged (measured 2026-11-29).
+    if name == "createDatabaseMetadata" {
+        return Ok(Outcome::Applied);
+    }
+    if name == "importCollection" {
+        parse_import_collection(o)?;
+        // A well-formed entry imports WiredTiger files this server does not
+        // take in (RM-688).
+        return Err(error(
+            115,
+            "applyOps of an 'importCollection' command is not supported",
+        ));
+    }
     if !APPLIED_COMMANDS.contains(&name) {
         return Err(error(
             115,
@@ -940,4 +954,76 @@ fn apply_subdiff(value: Bson, sub: &Document) -> Result<Bson, CommandError> {
         }
     }
     Ok(Bson::Array(items))
+}
+
+/// `importCollectionOplogEntry`'s IDL parse, as mongod 8.2.11 reports it
+/// (measured 2026-11-29): each field's type in the entry's order, then the
+/// first missing required field in name order.
+fn parse_import_collection(o: &Document) -> Result<(), CommandError> {
+    const FIELDS: &[(&str, &str)] = &[
+        ("catalogEntry", "object"),
+        ("dataSize", "long"),
+        ("dryRun", "bool"),
+        ("importCollection", "string"),
+        ("importUUID", "uuid"),
+        ("numRecords", "long"),
+        ("storageMetadata", "object"),
+    ];
+    for (k, v) in o {
+        let Some((_, want)) = FIELDS.iter().find(|(f, _)| f == k) else {
+            continue;
+        };
+        if *want == "uuid" {
+            if let Bson::Binary(b) = v {
+                if b.subtype != bson::spec::BinarySubtype::Uuid {
+                    let sub = match b.subtype {
+                        bson::spec::BinarySubtype::Generic => "general".to_string(),
+                        bson::spec::BinarySubtype::Function => "function".to_string(),
+                        bson::spec::BinarySubtype::BinaryOld => "binary (old)".to_string(),
+                        bson::spec::BinarySubtype::UuidOld => "uuid (old)".to_string(),
+                        bson::spec::BinarySubtype::Md5 => "MD5".to_string(),
+                        other => format!("{}", u8::from(other)),
+                    };
+                    return Err(error(
+                        14,
+                        format!(
+                            "BSON field 'importCollectionOplogEntry.{k}' is the wrong binData \
+                             type '{sub}', expected type 'UUID'"
+                        ),
+                    ));
+                }
+                if b.bytes.len() != 16 {
+                    return Err(error(
+                        207,
+                        "uuid must be a 16-byte binary field with UUID (4) subtype",
+                    ));
+                }
+                continue;
+            }
+        }
+        let ok = match *want {
+            "object" => matches!(v, Bson::Document(_)),
+            "long" => matches!(v, Bson::Int64(_)),
+            "bool" => matches!(v, Bson::Boolean(_)),
+            _ => matches!(v, Bson::String(_)),
+        };
+        if !ok {
+            let want = if *want == "uuid" { "binData" } else { want };
+            return Err(error(
+                14,
+                format!(
+                    "BSON field 'importCollectionOplogEntry.{k}' is the wrong type '{}', \
+                     expected type '{want}'",
+                    type_name(v)
+                ),
+            ));
+        }
+    }
+    if let Some((f, _)) = FIELDS.iter().find(|(f, _)| !o.contains_key(*f)) {
+        return Err(error(
+            40414,
+            format!("BSON field 'importCollectionOplogEntry.{f}' is missing but a required field"),
+        ));
+    }
+    Ok(())
 }

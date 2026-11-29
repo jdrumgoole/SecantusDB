@@ -391,27 +391,22 @@ fn extra_index_keys(
         .cloned()
         .unwrap_or_default();
     // What the index's key pattern makes of the check, before anything is
-    // written: a kind with no key generator here is refused by name.
+    // written.
     let mut fields = Vec::new();
     let mut unsupported_kind = false;
     for (path, v) in &key_pattern {
         let (descending, hashed) = match v {
             Bson::String(s) if s == "hashed" => (false, true),
-            Bson::String(s) if s == "text" => {
+            // mongod 8.2.11 abandons the check of every other kind (text,
+            // 2dsphere, 2d, wildcard) with a health-log warning between its
+            // start and stop entries, writing no batch (measured 2026-11-29).
+            Bson::String(_) => {
                 unsupported_kind = true;
                 (false, false)
             }
-            Bson::String(s) => {
-                return Err(error(
-                    115,
-                    format!("dbCheck extraIndexKeysCheck of a '{s}' index is not supported"),
-                ))
-            }
             _ if path == "$**" || path.ends_with(".$**") => {
-                return Err(error(
-                    115,
-                    "dbCheck extraIndexKeysCheck of a wildcard index is not supported",
-                ))
+                unsupported_kind = true;
+                (false, false)
             }
             Bson::Double(n) => (*n < 0.0, false),
             Bson::Decimal128(n) => (n.to_string().starts_with('-'), false),
