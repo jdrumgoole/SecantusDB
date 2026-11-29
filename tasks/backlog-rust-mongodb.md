@@ -1212,9 +1212,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$sort`,
       `$project` or `$group` in front, and with a `$project`, `$group`,
-      `$count`, `$limit`, `$skip` or `$sort` after it (the last three move
-      ahead of the `$lookup` into the query; a `$project` after it puts a
-      projection of the fields it reads, plus the local field, under it),
+      `$count` or `$sort` after it (a `$sort` moves ahead of the `$lookup`
+      into the query, as a `$skip` or `$limit` does since 2026-11-29; a
+      `$project` after it puts a projection of the fields it reads, plus
+      the local field, under it),
       over a query an index serves (`IXSCAN` and `FETCH` under the
       `EQ_LOOKUP`), and with a dotted `as`; this server explains each as a
       classic `$cursor` and `$lookup`. Found 2026-11-26 working RM-683, whose builder takes a
