@@ -125,8 +125,9 @@ def test_pg_get_viewdef_keeps_an_untyped_literal_counted(dsn: str) -> None:
     assert got == (expected, expected)
 
 
-# `get_sublink_expr` represents `= ANY` as `IN`, however it was written.
-@pytest.mark.backlog("RP-1225")
+# `get_sublink_expr` represents `= ANY` as `IN`, however it was written;
+# the printer wrote `IN` only when the query had (fixed, RP-1225).
+@pytest.mark.backlog_fixed("RP-1225")
 def test_pg_get_viewdef_prints_an_equals_any_sublink_as_in(dsn: str) -> None:
     got = _viewdefs(dsn, "select k from p1095 where k = any (select k from p1095)")
     expected = (
