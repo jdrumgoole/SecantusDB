@@ -2666,7 +2666,7 @@ touched:
   buffer pool was exhausted, rather than the peer being slow to read. Find
   what held the buffers: count the sockets the gate's servers and the
   probe mongods left open (`netstat -m`, `lsof -i -P` during a gate),
-  since stopped gates are known to leak mongods (RM-804). Fix the leak, or
+  since stopped gates leaked mongods until RM-804 (2026-11-29). Fix a leak, or
   show that the test's own 40 MB send is what needs it, before calling it
   environmental.
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
@@ -2934,21 +2934,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       cut ids 129 to 120 after 121 and logged 120 as a plain `d`.
       Verify: tests/backlog/test_rm_found_2026_11_28_batched_delete_params.py::test_a_batched_delete_commits_batches_of_its_target_size
       Backlog-ID: RM-848
-
-- [ ] **Stopping a gate run leaves its tests' reference mongods running
-      (2026-11-25).** `scripts/detached_run.py stop` on a `gate_rm.py`
-      run ends pytest, but the `mongod_rs` / probe fixtures' `mongod`
-      processes (`--dbpath .../T/secantus-probe-<pid>-mongod-*`) are
-      reparented to PID 1 and keep running, each holding a port and a
-      store. Four were found idle on 2026-11-25: two 7.5 hours old, from
-      a gate a subagent stopped, and two 1.5 hours old, from one stopped
-      for a rebase. Either the fixture starts mongod in its own process
-      group and registers an exit handler that a SIGTERM reaches, or
-      `detached_run.py stop` signals the whole session it started. Then
-      the fixture's store is removed too.
-      Verify: none -- tooling; reproduce by stopping a gate in `mongod-live` and listing `ps -Ao pid,ppid,command | awk '$2==1 && /secantus-probe/'`
-      Backlog-ID: RM-804
-
 
 - [ ] **`count`, `distinct`, `update` and `delete` over an `_id` range of a
       clustered collection still plan through the `_id_` index.** A `find` is
