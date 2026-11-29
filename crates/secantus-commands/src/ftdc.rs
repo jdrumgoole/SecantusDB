@@ -222,9 +222,15 @@ fn transport_layer_stats(ctx: &CommandContext) -> Document {
     }
 }
 
-/// The request mongod's FTDC sends `serverStatus` (`ftdc_server.cpp`).
-fn server_status_request() -> Document {
-    doc! {
+/// The parameter that asks the sample's `serverStatus` for latency
+/// histograms.
+pub const LATENCY_HISTOGRAMS_PARAMETER: &str = "diagnosticDataCollectionEnableLatencyHistograms";
+
+/// The request mongod's FTDC sends `serverStatus` (`ftdc_server.cpp`):
+/// with `diagnosticDataCollectionEnableLatencyHistograms` on, it also asks
+/// for `opLatencies` histograms, slow buckets included.
+fn server_status_request(params: Option<&crate::params::ServerParams>) -> Document {
+    let mut request = doc! {
         "serverStatus": 1,
         "sharding": false,
         "timing": false,
@@ -232,7 +238,14 @@ fn server_status_request() -> Document {
         "transactions": {"includeLastCommitted": false},
         "mirroredReads": true,
         "oplog": true,
+    };
+    if params.is_some_and(|p| p.flag(LATENCY_HISTOGRAMS_PARAMETER, false)) {
+        request.insert(
+            "opLatencies",
+            doc! {"histograms": true, "slowBuckets": true},
+        );
     }
+    request
 }
 
 /// One FTDC sample, in mongod's collector order.
@@ -261,7 +274,8 @@ fn sample(ctx: &mut CommandContext) -> Document {
         }
     }
     let start = DateTime::now();
-    let status = crate::admin::server_status(&server_status_request(), ctx);
+    let status =
+        crate::admin::server_status(&server_status_request(ctx.server_params.as_deref()), ctx);
     out.insert("serverStatus", stamped(start, status));
     let start = DateTime::now();
     out.insert(
@@ -344,6 +358,17 @@ mod tests {
         params.set_startup(ENABLED_PARAMETER, Bson::Boolean(false));
         params.set_startup(PERIOD_PARAMETER, Bson::Int32(250));
         assert_eq!(schedule(&params), (false, Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn the_latency_histogram_switch_asks_server_status_for_them() {
+        let params = crate::params::ServerParams::new();
+        assert!(!server_status_request(Some(&params)).contains_key("opLatencies"));
+        params.set_startup(LATENCY_HISTOGRAMS_PARAMETER, Bson::Boolean(true));
+        assert_eq!(
+            server_status_request(Some(&params)).get_document("opLatencies"),
+            Ok(&doc! {"histograms": true, "slowBuckets": true})
+        );
     }
 
     #[test]

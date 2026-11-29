@@ -584,14 +584,15 @@ def test_the_archive_records_the_parameters(
     assert _archive_types(store)[:2] == _archive_types(dbpath)[:2] == [0, 2]
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_the_sample_switches_are_parameters(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 registers the two FTDC switches that add to the sample,
     `diagnosticDataCollectionEnableLatencyHistograms` and
-    `diagnosticDataCollectionVerboseTCMalloc`; this server answers 72."""
+    `diagnosticDataCollectionVerboseTCMalloc`; this server answered 72
+    until 2026-11-29."""
 
     def ask(client: Any) -> dict:
         names = [
@@ -607,6 +608,25 @@ def test_the_sample_switches_are_parameters(
         return out
 
     assert ask(rust_mongo) == ask(mongod_rs)
+
+
+@pytest.mark.backlog("RM-895")
+def test_server_status_latency_histograms(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 answers `serverStatus` with `opLatencies: {histograms:
+    true}` with a `histogram` array under each of `commands`, `reads`,
+    `writes` and `transactions` (what FTDC's
+    `diagnosticDataCollectionEnableLatencyHistograms` asks for); this server
+    leaves them out."""
+
+    def keys(client: Any) -> dict:
+        client.admin.command("ping")
+        s = client.admin.command({"serverStatus": 1, "opLatencies": {"histograms": True}})
+        return {k: "histogram" in v for k, v in s["opLatencies"].items()}
+
+    assert keys(rust_mongo) == keys(mongod_rs)
 
 
 def _set_framework(client: Any, db: str, query: dict, framework: str) -> None:
