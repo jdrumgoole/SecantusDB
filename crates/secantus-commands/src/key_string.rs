@@ -231,8 +231,20 @@ fn value(out: &mut Out<'_>, v: &Bson) -> Result<(), Unsupported> {
         Bson::Int32(n) => integer(out, i64::from(*n)),
         Bson::Int64(n) => integer(out, *n),
         Bson::Double(d) => double(out, *d),
-        Bson::Decimal128(_) => return Err(Unsupported("Decimal128")),
+        Bson::Decimal128(_) => decimal(out, v)?,
     }
+    Ok(())
+}
+
+/// `_appendNumberDecimal`, for the decimals it writes as a double: a NaN,
+/// an infinity, a zero, and any finite value a double holds exactly
+/// (`kDCMEqualToDouble`, so `NumberDecimal("1.5")` and `1.5` share bytes).
+/// A decimal no double holds exactly carries a continuation mongod derives
+/// from the decimal's digits; that is not written yet.
+fn decimal(out: &mut Out<'_>, v: &Bson) -> Result<(), Unsupported> {
+    let bin = secantus_core::decimal_as_exact_double(v)
+        .ok_or(Unsupported("a Decimal128 that no double holds exactly"))?;
+    double(out, bin);
     Ok(())
 }
 
@@ -387,6 +399,30 @@ mod tests {
         for (v, want) in cases {
             assert_eq!(md5_of(std::slice::from_ref(v)), *want, "{v:?}");
         }
+    }
+
+    /// A decimal a double holds exactly shares the double's bytes; one no
+    /// double holds is refused (RM-838).
+    #[test]
+    fn decimal_equal_to_a_double() {
+        let d = |s: &str| Bson::Decimal128(s.parse().unwrap());
+        for (dv, n) in [
+            (d("4"), Bson::Int32(4)),
+            (d("1.50"), Bson::Double(1.5)),
+            (d("-2.25"), Bson::Double(-2.25)),
+            (d("-0"), Bson::Int32(0)),
+            (d("NaN"), Bson::Double(f64::NAN)),
+            (d("-Infinity"), Bson::Double(f64::NEG_INFINITY)),
+            (d("1180591620717411303424"), Bson::Double(2f64.powi(70))),
+        ] {
+            assert_eq!(
+                encode_key(&[(&dv, false)], None),
+                encode_key(&[(&n, false)], None),
+                "{dv:?}"
+            );
+        }
+        assert!(encode_key(&[(&d("0.1"), false)], None).is_err());
+        assert!(encode_key(&[(&d("1E+300"), false)], None).is_err());
     }
 
     #[test]

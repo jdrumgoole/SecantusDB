@@ -1206,14 +1206,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `queryPlan` alone would be wrong. Found 2026-11-27 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_collated_index_without_a_hash_join_is_a_dynamic_indexed_loop_join
       Backlog-ID: RM-840
-- [ ] **An indexed loop join over a decimal key is explained as a classic
-      stage.** mongod 8.2.11 seeks a `Decimal128` key as it seeks any number
-      (a decimal and an int or double that are equal share a KeyString), and
-      explains the `$lookup` as an `IndexedLoopJoin`; this server's
-      KeyString encoder (`key_string.rs`) refuses a `Decimal128`, so
-      `lookup_joins` declines a join whose local keys, or whose foreign
-      index keys, hold one. Found 2026-11-27 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_an_indexed_loop_join_over_decimal_keys_is_explained_as_sbe
+- [ ] **An indexed loop join over an inexact decimal key is explained as a
+      classic stage.** mongod 8.2.11 seeks a `Decimal128` key as it seeks any
+      number, and explains the `$lookup` as an `IndexedLoopJoin`. This
+      server's KeyString encoder (`key_string.rs`) writes a decimal a double
+      holds exactly (`4`, `1.5`) as that double, but refuses one no double
+      holds (`0.1`, `1E+300`): mongod writes those as the nearest double plus
+      a decimal-continuation marker and bytes (`_appendNumberDecimal`,
+      `_appendTinyDecimalWithoutTypeBits`, `_appendHugeDecimalWithoutTypeBits`),
+      not ported. So `lookup_joins` declines a join whose keys hold one, and
+      `dbCheck`'s key hashes refuse it. Found 2026-11-27 working RM-683.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_an_indexed_loop_join_over_inexact_decimal_keys_is_explained_as_sbe
       Backlog-ID: RM-838
 - [ ] **A `$lookup` under a collation is explained as a classic stage.**
       mongod 8.2.11 explains a `$lookup` under the command's `collation`, or
