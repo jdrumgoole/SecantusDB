@@ -406,9 +406,54 @@ pub fn sample_rate_clause(rate: &Bson) -> Option<Document> {
     Some(out)
 }
 
+thread_local! {
+    static CONSTANT_VARS: std::cell::RefCell<Vars> = std::cell::RefCell::new(Vars::new());
+}
+
+/// Restores the constant variables in scope before [`constant_vars`].
+pub struct ConstantVarsGuard(Option<Vars>);
+
+impl Drop for ConstantVarsGuard {
+    fn drop(&mut self) {
+        if let Some(v) = self.0.take() {
+            CONSTANT_VARS.with(|c| *c.borrow_mut() = v);
+        }
+    }
+}
+
+/// Make `vars` -- a command's `let`, `$$NOW`, a `$lookup`'s bindings for
+/// one run of its sub-pipeline -- the variables `$expr`'s optimisation
+/// folds as constants until the guard drops. mongod substitutes them before
+/// it derives the index-usable twins, so `{$expr: {$eq: ["$b", "$$x"]}}`
+/// with `let: {x: 1}` is parsed as `{$and: [{$expr: {$eq: ["$b", {$const:
+/// 1}]}}, {b: {$_internalExprEq: 1}}]}` and seeks an index on `b` (measured
+/// 8.2.11, 2026-11-29; RM-813).
+#[must_use]
+pub fn constant_vars(vars: &Vars) -> ConstantVarsGuard {
+    ConstantVarsGuard(Some(
+        CONSTANT_VARS.with(|c| std::mem::replace(&mut *c.borrow_mut(), vars.clone())),
+    ))
+}
+
 fn optimize(e: &Bson) -> Opt {
     if matches!(e, Bson::Document(d) if d.len() == 1 && d.contains_key("$rand")) {
         return Opt::Expr(e.clone());
+    }
+    let folded = CONSTANT_VARS.with(|c| {
+        let vars = c.borrow();
+        if vars.is_empty() || is_constant(e) {
+            return None;
+        }
+        (folds(e, &vars) && !draws_random(e))
+            .then(|| crate::expressions::evaluate(&Document::new(), e, &vars).ok())
+    });
+    if let Some(v) = folded {
+        // A constant mongod cannot evaluate is an error at run time; keep it
+        // as written rather than guess its fold.
+        return match v {
+            Some(v) => Opt::Const(v),
+            None => Opt::Expr(e.clone()),
+        };
     }
     if is_constant(e) && !draws_random(e) {
         // A constant mongod cannot evaluate is an error at run time; keep it
@@ -589,6 +634,23 @@ fn in_list(args: &[Bson]) -> Option<Document> {
 mod tests {
     use crate::{canonical_match, residual_key};
     use bson::{bson, doc, Bson};
+
+    /// A command's `let` variable folds as a constant before the twins are
+    /// derived, so an `$expr` equality on one seeks an index (RM-813).
+    #[test]
+    fn a_let_variable_folds_into_an_index_twin() {
+        let mut vars = crate::vars::Vars::new();
+        vars.insert("x", 1i32);
+        let filter = bson!({"$expr": {"$eq": ["$b", "$$x"]}});
+        let unbound = canonical_match(&filter);
+        let _scope = super::constant_vars(&vars);
+        assert_eq!(
+            Bson::Document(canonical_match(&filter)),
+            bson!({"$and": [{"$expr": {"$eq": ["$b", {"$const": 1}]}}, {"b": {"$_internalExprEq": 1}}]})
+        );
+        drop(_scope);
+        assert_eq!(canonical_match(&filter), unbound);
+    }
 
     /// `$$REMOVE` folds as a constant missing, so a `$size` of it fails
     /// while mongod 8.2.11 optimizes the `$match` (RM-722).

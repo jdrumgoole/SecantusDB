@@ -1181,15 +1181,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       2026-11-26 working RM-659.
       Verify: tests/backlog/test_rm_found_2026_11_14_rm536.py::test_a_run_time_error_names_the_document_the_read_projected
       Backlog-ID: RM-809
-- [ ] **An `$expr` equality on a `let` variable is not planned on an
-      index.** mongod 8.2.11 plans `{$match: {$expr: {$eq: ["$b", "$$x"]}}}`
-      with `let: {x: 1}` on an index on `b` (1 document and 1 key examined
-      of 2), as it plans the same with a constant; this server scans the
-      collection (2 documents, 0 keys), at the top level and in each run of
-      a correlated `$lookup` (6 documents and 3 scans where mongod examines
-      2 documents and 2 keys of `b_1`). Found 2026-11-26 working RM-682.
-      Verify: tests/backlog/test_rm_found_2026_11_14_rm539.py::test_an_expr_equality_on_a_let_variable_uses_an_index
-      Backlog-ID: RM-813
 - [ ] **A `$lookup` that mongod joins by a dynamic indexed loop is
       explained as a classic stage.** mongod 8.2.11 explains a `$lookup` on
       `localField` / `foreignField` as SBE whatever the strategy; this

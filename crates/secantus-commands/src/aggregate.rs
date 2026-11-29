@@ -681,6 +681,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Command `let` → resolved query vars ($$NOW seeded, values evaluated),
     // visible to `$expr` in `$match` and to pipeline expressions.
     let vars = crate::util::command_let_vars(doc.get("let"), ctx);
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&vars);
     // The collation the command names, else the default of the namespace it
     // names -- a VIEW's own, never its base collection's.
     let collation = match &coll {
@@ -3165,6 +3166,7 @@ pub(crate) fn run_segmented(
     let ns = COMMAND_NS
         .with(|n| n.borrow().clone())
         .unwrap_or_else(|| format!("{db}.{}", coll.unwrap_or("")));
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(vars);
     let mut docs = input;
     let mut buffer: Vec<Bson> = Vec::new();
     for (at, stage) in pipeline.iter().enumerate() {
