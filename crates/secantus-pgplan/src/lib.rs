@@ -32453,12 +32453,26 @@ fn join_where_preds(
                 Ok("<=") => JoinOp::Le,
                 _ => return Err(Error::Unsupported("this subquery WHERE".into())),
             };
-            let (alias, col) = qualified_col(e.lexpr.as_deref())
+            // `const <op> alias.col` is the commuted comparison (RP-1137).
+            let commuted = matches!(
+                e.lexpr.as_deref().and_then(|n| n.node.as_ref()),
+                Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_))
+            ) && qualified_col(e.rexpr.as_deref()).is_some();
+            let (col_side, const_side, op) = if commuted {
+                let op = match op {
+                    JoinOp::Gt => JoinOp::Lt,
+                    JoinOp::Ge => JoinOp::Le,
+                    JoinOp::Lt => JoinOp::Gt,
+                    JoinOp::Le => JoinOp::Ge,
+                    op => op,
+                };
+                (e.rexpr.as_deref(), e.lexpr.as_deref(), op)
+            } else {
+                (e.lexpr.as_deref(), e.rexpr.as_deref(), op)
+            };
+            let (alias, col) = qualified_col(col_side)
                 .ok_or_else(|| Error::Unsupported("this subquery WHERE".into()))?;
-            let rexpr = e
-                .rexpr
-                .as_deref()
-                .ok_or_else(|| Error::Parse("no right operand".into()))?;
+            let rexpr = const_side.ok_or_else(|| Error::Parse("no right operand".into()))?;
             let value = const_value(rexpr, params)?;
             Ok(vec![(
                 JoinPred {

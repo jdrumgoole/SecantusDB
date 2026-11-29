@@ -2003,7 +2003,9 @@ a regression test.
       an ON clause reading it reaches outside the join:
       `explain::attach_verbose_class_loop`,
       `explain::attach_verbose_class_chain`. Its shapes whose plain plan
-      differs wait on RP-1137 and RP-1138.) (Since 2026-11-27 an inner ON's
+      differs wait on RP-1138. A LEFT JOIN whose WHERE fixes its outer
+      key, RP-1103's `Nested Loop Left Join`, still prints the plain plan:
+      no `Output`, its quals bare.) (Since 2026-11-27 an inner ON's
       conjunct over one relation, `e join k on e.a > 998 and k.a = e.a`,
       is that relation's scan `Filter`, prefixed, as a WHERE's is, and a
       nested loop's Index Only Scan of a one-column primary key prints
@@ -2016,7 +2018,7 @@ a regression test.
       e.a`, still prints the plain plan, PostgreSQL 15.20 printing it
       as the join's `Join Filter` on the preserved side and an `Index
       Cond` or `Filter` on the nullable side's scan.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a left join whose where fixes its outer key]
       Backlog-ID: RP-966
 
 - [ ] **A three-way join over analysed tables is drawn in its written
@@ -2219,9 +2221,29 @@ a regression test.
       the unpriced Hash Left Join, its inner a bare `Seq Scan on t` with
       no `Filter: (a = 3)`, as a bitmap path is not a join side
       `hash_side` prices. Found while working RP-1103, RP-1147 and
-      RP-1149.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into a bitmap heap scan]
+      RP-1149. A plain comparison of the preserved side beside the
+      constant, `... where e.a = 3 and e.b <> 'x'`, is the unpriced Hash
+      Left Join here too (joined rows: the narrow path takes no `<>`);
+      PostgreSQL 15.20 prints the loop at `cost=0.28..28.30`, `Filter:
+      ((b <> 'x'::text) AND (a = 3))` on `e`. (Found while working
+      RP-1137.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a comparison of the preserved side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into a bitmap heap scan]
       Backlog-ID: RP-1149
+
+- [ ] **A LEFT JOIN whose preserved side a WHERE range cuts to a few rows
+      is an unpriced Hash Left Join, not a nested loop into the nullable
+      side's index.** `explain select e.b, k.b from e left join k on e.a =
+      k.a where e.a < 3` (`e`, `k` analysed, 1000 rows, `k.a` the primary
+      key) prints a `Hash Left Join` with every cost zero here; a private
+      PostgreSQL 15.20 cluster prints `Nested Loop Left Join
+      (cost=0.28..34.10 rows=2 width=6)` over `Seq Scan on e` (`Filter: (a
+      < 3)`) and `Index Scan using k_pkey on k`, `Index Cond: (a = e.a)`:
+      the parameterised inner path `match_unsorted_outer` builds for a
+      LEFT join, which wins over two outer rows. With `e.a < 30` both
+      print the Hash Left Join. The inner join's `where e.a < 3` matches.
+      Found while working RP-1137.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to a few rows probes the nullable index]
+      Backlog-ID: RP-1317
 
 - [ ] **A join's ON equality written twice is two hash clauses.**
       `explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a`
@@ -2267,23 +2289,6 @@ a regression test.
       Found while working RP-1105.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a comma item hashes on the where's equality], tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a comma item takes the where's class constant]
       Backlog-ID: RP-1154
-
-- [ ] **A class constant written on the left of its equality is not the
-      class's, and the inner index scan prints no condition.** `explain
-      (costs off) select e.b, k.b from e join k on e.a = k.a where 3 =
-      e.a` (`e`, `k` analysed, 1000 rows, `k.a` the primary key) prints a
-      Nested Loop of `Seq Scan on e` (`Filter: (3 = a)`) and `Index Scan
-      using k_pkey on k` with no `Index Cond` at all, a plan that would
-      join every row of `k`; a private PostgreSQL 15.20 cluster prints the
-      plan `where e.a = 3` gets (RP-1065), `Filter: (a = 3)` on `e` and
-      `Index Cond: (a = 3)` on `k`: `generate_base_implied_equalities_const`
-      rebuilds every member's equality as `member = constant`, the
-      original clause's side order lost. Found while working RP-966.
-      A LEFT JOIN, `... from e left join k on e.a = k.a where 3 = e.a`,
-      is an unpriced `Hash Left Join` with `Filter: (3 = a)` here for the
-      same reason; PostgreSQL 15.20 prints RP-1103's Nested Loop Left Join.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant on the left of its equality is the class's]
-      Backlog-ID: RP-1137
 
 - [ ] **A join a class constant fixes stays a Hash Join under an ORDER BY
       or LIMIT, or beside a second ON equality.** `explain (costs off)

@@ -2816,19 +2816,25 @@ fn or_quals_on_scan(
             .find(|(k, _)| k == "Index Name")
             .map(|(_, v)| index_columns(v))
             .unwrap_or_default();
-        let mut keyed: Vec<(usize, &String)> = arm
+        let mut keyed: Vec<(usize, &String, &str)> = arm
             .iter()
             .filter_map(|(text, col)| {
-                Some((keys.iter().position(|k| Some(k) == col.as_ref())?, text))
+                let col = col.as_deref()?;
+                Some((keys.iter().position(|k| k == col)?, text, col))
             })
             .collect();
         if keyed.is_empty() {
             return false;
         }
         whole &= keyed.len() == arm.len();
-        keyed.sort_by_key(|(at, _)| *at);
-        let cond = join(&keyed.iter().map(|(_, t)| *t).collect::<Vec<_>>());
-        child.details.push(("Index Cond".into(), cond.clone()));
+        keyed.sort_by_key(|(at, _, _)| *at);
+        let cond = join(&keyed.iter().map(|(_, t, _)| *t).collect::<Vec<_>>());
+        // The index's own clauses with the key on the left (RP-1137); the
+        // heap rechecks them as written.
+        let own: Vec<String> = keyed.iter().map(|(_, t, c)| index_key_left(t, c)).collect();
+        child
+            .details
+            .push(("Index Cond".into(), join(&own.iter().collect::<Vec<_>>())));
         conds.push(cond);
     }
     let (text, _) = &quals[at];
@@ -3004,23 +3010,31 @@ fn quals_on_scan(
         .and_then(|n| n.props.iter().find(|(k, _)| k == "Index Name"))
         .map(|(_, v)| index_columns(v))
         .unwrap_or_default();
-    let (cond, filter): (Vec<&String>, Vec<&String>) = {
+    let (cond, filter): (Vec<(&String, Option<&str>)>, Vec<&String>) = {
         let mut cond = Vec::new();
         let mut filter = Vec::new();
-        let mut keyed: Vec<(usize, &String)> = Vec::new();
+        let mut keyed: Vec<(usize, &String, Option<&str>)> = Vec::new();
         for (text, col) in quals {
             match col.as_ref().and_then(|c| keys.iter().position(|k| k == c)) {
-                Some(at) => keyed.push((at, text)),
+                Some(at) => keyed.push((at, text, col.as_deref())),
                 None => filter.push(text),
             }
         }
         // In the index's column order (`fix_indexqual_references` keeps
         // the path's index clauses, which `match_clauses_to_index` lists
         // column by column).
-        keyed.sort_by_key(|(at, _)| *at);
-        cond.extend(keyed.into_iter().map(|(_, t)| t));
+        keyed.sort_by_key(|(at, _, _)| *at);
+        cond.extend(keyed.into_iter().map(|(_, t, c)| (t, c)));
         (cond, filter)
     };
+    // The index's own clauses with the key on the left (RP-1137); a
+    // bitmap heap scan rechecks the clauses as written.
+    let index_cond: Vec<String> = cond
+        .iter()
+        .map(|(t, c)| c.map_or_else(|| (*t).clone(), |c| index_key_left(t, c)))
+        .collect();
+    let index_cond: Vec<&String> = index_cond.iter().collect();
+    let cond: Vec<&String> = cond.into_iter().map(|(t, _)| t).collect();
     let join = |parts: &[&String]| -> String {
         match parts {
             [one] => (*one).clone(),
@@ -3040,15 +3054,51 @@ fn quals_on_scan(
         if bitmap {
             scan.details.push(("Recheck Cond".into(), join(&cond)));
             if let Some(child) = scan.children.first_mut() {
-                child.details.push(("Index Cond".into(), join(&cond)));
+                child.details.push(("Index Cond".into(), join(&index_cond)));
             }
         } else {
-            scan.details.push(("Index Cond".into(), join(&cond)));
+            scan.details.push(("Index Cond".into(), join(&index_cond)));
         }
     }
     if !filter.is_empty() {
         scan.details.push(("Filter".into(), join(&filter)));
     }
+}
+
+/// An index clause `(constant op column)` as `fix_indexqual_clause`
+/// prints it, the index key on the left and the operator commuted
+/// (`CommuteOpExpr`): `(3 > a)` is `(a < 3)` (RP-1137). Anything else is
+/// returned as it is.
+fn index_key_left(text: &str, column: &str) -> String {
+    let commuted = || {
+        let body = text.strip_prefix('(')?.strip_suffix(')')?;
+        let quoted = format!("\"{column}\"");
+        for (op, flipped) in [
+            ("<=", ">="),
+            (">=", "<="),
+            ("=", "="),
+            ("<", ">"),
+            (">", "<"),
+        ] {
+            for col in [column, quoted.as_str()] {
+                let Some(lhs) = body.strip_suffix(&format!(" {op} {col}")) else {
+                    continue;
+                };
+                let literal = lhs.starts_with('\'')
+                    || lhs.starts_with('$')
+                    || lhs
+                        .strip_prefix('-')
+                        .unwrap_or(lhs)
+                        .starts_with(|c: char| c.is_ascii_digit());
+                if !literal || lhs == col {
+                    return None;
+                }
+                return Some(format!("({col} {flipped} {lhs})"));
+            }
+        }
+        None
+    };
+    commuted().unwrap_or_else(|| text.to_string())
 }
 
 /// Make `tree`, one relation's scan, the index path `index` names: an
@@ -3344,11 +3394,17 @@ pub(crate) fn apply_implied_filters(
             .iter()
             .position(|c| c.iter().any(|(a, k)| a == alias && k == col))
     };
-    // The column a class equality `(col = ...)` conjunct is over.
+    // The column a class equality `(col = ...)` conjunct is over, or
+    // `(constant = col)`'s (RP-1137).
     fn class_column(part: &str) -> Option<&str> {
+        let ident =
+            |c: &str| !c.is_empty() && c.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
         let (col, _) = part.strip_prefix('(')?.split_once(" = ")?;
-        (!col.is_empty() && col.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
-            .then_some(col)
+        if ident(col) {
+            return Some(col);
+        }
+        let (_, col) = part.strip_suffix(')')?.rsplit_once(" = ")?;
+        (ident(col) && class_key_reversed(part, col).is_some()).then_some(col)
     }
     // Where the class equality on `alias.col` goes among `parts`, the
     // scan's other quals in their printed order (`at` where it stood):
@@ -3381,6 +3437,19 @@ pub(crate) fn apply_implied_filters(
             .find(|(k, _)| k == "Alias")
             .or_else(|| n.props.iter().find(|(k, _)| k == "Relation Name"))
             .map(|(_, v)| v.clone())
+    }
+    // `(constant = col)`, the class constant written on the left of its
+    // equality, as `(col = constant)` (RP-1137). Only a literal counts:
+    // `(b = a)` equates two columns, never a class constant.
+    fn class_key_reversed(part: &str, col: &str) -> Option<String> {
+        let inner = part.strip_prefix('(')?.strip_suffix(')')?;
+        let lhs = inner.strip_suffix(&format!(" = {col}"))?;
+        let literal = lhs.starts_with('\'')
+            || lhs
+                .strip_prefix('-')
+                .unwrap_or(lhs)
+                .starts_with(|c: char| c.is_ascii_digit());
+        (literal && !lhs.contains(" = ")).then(|| format!("({col} = {lhs})"))
     }
     // The conjuncts of a printed Filter, each parenthesised.
     fn conjuncts(text: &str) -> Option<Vec<String>> {
@@ -3433,13 +3502,29 @@ pub(crate) fn apply_implied_filters(
             continue;
         };
         let head = format!("({from_col} = ");
+        // A class of more than the fixing key and its constant is rebuilt
+        // by `generate_base_implied_equalities_const` as each member's
+        // `member = constant`, whichever side the WHERE wrote the
+        // constant on (RP-1137). A LEFT join's outer key keeps a class of
+        // its own (`reconsider_outer_join_clauses` builds the nullable
+        // side's equality apart), two members, whose one source clause is
+        // used as written.
+        let rebuilt = match (rank(from_alias, from_col), rank(alias, own_col)) {
+            (Some(x), Some(y)) => x == y,
+            _ => true,
+        };
         let in_filter = src.as_deref().and_then(conjuncts).and_then(|mut parts| {
-            let at = parts.iter().position(|p| p.starts_with(&head))?;
-            Some((parts.remove(at), parts, at))
+            let at = parts
+                .iter()
+                .position(|p| p.starts_with(&head) || class_key_reversed(p, from_col).is_some())?;
+            let written = parts.remove(at);
+            let key = class_key_reversed(&written, from_col).unwrap_or_else(|| written.clone());
+            Some((key, written, parts, at))
         });
         let rhs = match in_filter {
-            Some((key, mut src_parts, at)) => {
+            Some((key, written, mut src_parts, at)) => {
                 let rhs = key[head.len()..].to_string();
+                let key = if rebuilt { key } else { written };
                 match place(&src_parts, from_alias, from_col, Some(at)) {
                     Some(i) => src_parts.insert(i, key),
                     None => src_parts.push(key),
@@ -3813,6 +3898,27 @@ pub(crate) fn attach_join_where(
             }
             n.details.push((label.into(), combine(&parts)));
         }
+    }
+}
+
+#[cfg(test)]
+mod index_key_left_tests {
+    use super::index_key_left;
+
+    /// An index clause written with its constant on the left prints with
+    /// the key on the left, the operator commuted (RP-1137).
+    #[test]
+    fn a_constant_on_the_left_is_commuted() {
+        assert_eq!(index_key_left("(3 = a)", "a"), "(a = 3)");
+        assert_eq!(index_key_left("(3 > a)", "a"), "(a < 3)");
+        assert_eq!(index_key_left("(3 <= a)", "a"), "(a >= 3)");
+        assert_eq!(index_key_left("('x'::text = b)", "b"), "(b = 'x'::text)");
+        assert_eq!(index_key_left("(-3 >= a)", "a"), "(a <= -3)");
+        assert_eq!(index_key_left("($1 < a)", "a"), "(a > $1)");
+        // Already key-first, or no constant on the left: as written.
+        assert_eq!(index_key_left("(a = 3)", "a"), "(a = 3)");
+        assert_eq!(index_key_left("(a < 'x = a')", "a"), "(a < 'x = a')");
+        assert_eq!(index_key_left("(b = a)", "a"), "(b = a)");
     }
 }
 

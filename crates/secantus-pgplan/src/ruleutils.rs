@@ -6009,10 +6009,14 @@ fn qual_permutation(
                 if !matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
                     return None;
                 }
-                let col = column(e.lexpr.as_deref())?;
-                if !literal(e.rexpr.as_deref()) {
-                    return None;
-                }
+                // The literal on either side: `3 = a` joins the class of
+                // `a` as `a = 3` does (`process_equivalence` takes both
+                // operand orders, RP-1137).
+                let col = match column(e.lexpr.as_deref()) {
+                    Some(col) if literal(e.rexpr.as_deref()) => col,
+                    _ if literal(e.lexpr.as_deref()) => column(e.rexpr.as_deref())?,
+                    _ => return None,
+                };
                 Some((OP, (op == "=").then_some(col)))
             }
             N::AExpr(e) if e.kind == AExprKind::AexprIn as i32 => {
@@ -8284,6 +8288,26 @@ fn column_equals_constant(part: &Node) -> Option<&pg_query::protobuf::ColumnRef>
     (is_eq && constant).then_some(c)
 }
 
+/// `constant = column` with its operands swapped, `column = constant`:
+/// the clause `generate_base_implied_equalities_const` rebuilds for each
+/// member of a class with more than the column and its constant
+/// (RP-1137). `None` for any other clause.
+fn commuted_constant_equality(part: &Node) -> Option<Node> {
+    let Some(N::AExpr(a)) = part.node.as_ref() else {
+        return None;
+    };
+    if !matches!(a.rexpr.as_deref()?.node.as_ref(), Some(N::ColumnRef(_))) {
+        return None;
+    }
+    let mut swapped = a.clone();
+    std::mem::swap(&mut swapped.lexpr, &mut swapped.rexpr);
+    let node = Node {
+        node: Some(N::AExpr(swapped)),
+    };
+    column_equals_constant(&node)?;
+    Some(node)
+}
+
 /// One relation of a two-relation join under `EXPLAIN VERBOSE` (RP-966).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VerboseRel {
@@ -8772,6 +8796,17 @@ pub fn explain_verbose_join(
                 }
                 _ => return None,
             };
+            // `<constant> = <ON key>` is rebuilt with the key on the left,
+            // as every member's equality in the class (RP-1137).
+            let commuted = (jt == pg_query::protobuf::JoinType::JoinInner)
+                .then(|| commuted_constant_equality(part))
+                .flatten()
+                .filter(|c| {
+                    column_equals_constant(c)
+                        .and_then(&resolve)
+                        .is_some_and(|k| on_equalities.iter().any(|(x, y)| *x == k || *y == k))
+                });
+            let part: &Node = commuted.as_ref().unwrap_or(part);
             let plain = print(part, i, true)?;
             // `<ON key> = <constant>` joins the ON's equivalence class
             // over an inner join, which then gives the other side's key
@@ -9459,6 +9494,14 @@ pub fn explain_verbose_chain(
             if nullable[i] {
                 return None;
             }
+            // `<constant> = <key>` of a class with other members is
+            // rebuilt with the key on the left (RP-1137).
+            let commuted = commuted_constant_equality(part).filter(|c| {
+                column_equals_constant(c)
+                    .and_then(&resolve)
+                    .is_some_and(|k| ecs.iter().any(|e| e.len() > 1 && e.contains(&k)))
+            });
+            let part: &Node = commuted.as_ref().unwrap_or(part);
             let plain = print(part, i, true)?;
             if let Some(key) = column_equals_constant(part).and_then(&resolve) {
                 if let (Some(ec), Some(rest)) = (
