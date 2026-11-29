@@ -49,7 +49,8 @@ stages before it pass on documents, a `$sort` among them pulling them all,
 a `$skip` pulling those it drops and a `$limit` answering the end without
 asking once it has passed its count; two `$skip`s side by side run as one
 of their sum and two `$limit`s as the smaller, as mongod's optimizer folds
-them, while a `$skip` and a `$limit` stay as written.
+them, while a `$skip` and a `$limit` stay as written; a `$match` after a
+`$skip` or `$limit` pulls until a group passes, as one after the read does.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -772,6 +773,44 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
     "aggregate grouping after an $addFields, then $skip, $limit, $skip": (
         _documents(300),
         _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 3}, {"$limit": 100}, {"$skip": 4}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip and a $match": (
+        _documents(300),
+        _pipeline(
+            [
+                _MOD,
+                {"$group": {"_id": "$x", "n": {"$sum": "$q"}}},
+                {"$skip": 3},
+                {"$match": {"n": 1}},
+            ]
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit and a $match, batches of 20": (
+        _documents(300),
+        _pipeline(
+            [
+                _MOD,
+                {"$group": {"_id": "$x", "n": {"$sum": "$q"}}},
+                {"$limit": 200},
+                {"$match": {"n": {"$ne": 2}}},
+            ],
+            batchSize=20,
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip, a $match and a $limit": (
+        _documents(300),
+        _pipeline(
+            [
+                _MOD,
+                {"$group": {"_id": "$x", "n": {"$sum": "$q"}}},
+                {"$skip": 1},
+                {"$match": {"n": 0}},
+                {"$limit": 30},
+            ]
+        ),
         _PIPELINE,
     ),
 }
