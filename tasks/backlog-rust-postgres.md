@@ -2663,69 +2663,34 @@ a regression test.
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested join keyed on an indexed column under a left join]
       Backlog-ID: RP-978
-- [ ] **EXPLAIN prints no estimate for a join over a scan filtered by an
-      expression.** Since RP-404 a comparison of integer or text arithmetic
-      with a constant, and a LIKE / ILIKE of an analysed string column, are
-      estimated as PostgreSQL 15.19 estimates them; a comparison of a
-      built-in call over columns and literals whose every overload is of
-      one `procost` (`expr_side` in `secantus-pgplan`); a pattern match of
-      such an expression (`lower(b) like 'v%'`, `rows=5`; `ExprQual::pattern`)
-      and a pattern over a table never analysed (`where_selectivity`).
-      Since 2026-11-13 a regex match over an analysed column is estimated
-      (RP-354), and since 2026-11-17 a join over a scan a LIKE / ILIKE or
-      regex match filters (the join's WHERE patterns collected by
-      `explain_join_patterns`). Still zeros: a call of a function whose
-      overloads differ in `procost` (in 15.20's catalog only `ts_rewrite`);
-      a regex whose prefix walk is not modelled (an anchor in an optional
-      group: `^(?:^w0)?1`, `(?:^w)?0` and `^(^w)*0` have no prefix on
-      15.20, `rows=101`, `1000`, `1000`). Since 2026-11-26 a director and
-      embedded options are read as `prefixes()` reads them, and the
-      flavour they leave (BRE, ERE, literal, expanded) as an ARE of the
-      same meaning (`regex_flavour::are_text`), for the prefix walk and
-      the histogram matcher alike (`(?x)^w 0 0` is `rows=91`, `(?q)^w00`
-      and `(?b)^w0+` `rows=1`, `(?n)^w00` no prefix); since 2026-11-28 a
-      regex `regcomp` refuses raises its 2201B, as on 15.20 (`regcomp.rs`).
-      Since 2026-11-18 a `^` no
-      character precedes, inside a group or not, anchors the match as
-      `regc_nfa.c`'s optimisation pulls it into the `pre` state
-      (`strip_bos`: `^(?:^w0)1` and `(?:^w0)1` are both prefix `w01`). A back reference is walked as a copy of
-      the group it names since 2026-11-17, as the regex compiler copies it,
-      and since 2026-11-17 a group repeated `+` (a capturing one is
-      `parseqatom`'s `x*x`, its prefix the group's first character; a
-      non-capturing one a whole copy), and since 2026-11-18 a group
-      repeated `{m,}` with m of 2 or more (one whole copy: `repeat`
-      builds `x{m-1,}x` down to `x+`), and since 2026-11-18 a group
-      repeated within a bounded range, which fixes no character of
-      itself (`^x(ab){1,2}` `x`, `^(ab){1,3}` none). Since 2026-11-17 an
-      inner ON join whose WHERE pushes expression comparisons to its sides
-      prices each side as that scan's residual
-      (`ExplainOptions::join_expr_quals`, `hash_side_with`), and since
-      2026-11-17 a comma join, whose residual holds the join clause beside
-      the comparison; neither scan carries a column only its comparison
-      reads; since 2026-11-17 a LEFT join whose WHERE compares only
-      preserved-side expressions (`preserved_exprs`), and an inner ON
-      join whose WHERE holds inequalities over both tables, its Join
-      Filter (`where_join_filters`). Since 2026-11-18 a `^` in a branch
-      of alternatives nothing precedes leaves no prefix, as its second BOS
-      arc out of `pre` does in `findprefix` (`^(?:w|^x)0` is `rows=1000`,
-      `^(?:^ab|^ab)` and `^(?:w|^x)?0` no prefix). Since 2026-11-18 a `^` every path meets after a character
-      makes the regex `REG_UIMPOSSIBLE`, no prefix (`^w(?:^0)1` is
-      `rows=1`), and since 2026-11-18 a branch whose `^` a character
-      precedes is pruned as dead, as `regc_nfa.c` prunes it
-      (`prune_dead_branches`: `^x(?:^w|y)0` is prefix `xy0`,
-      `^w(?:^x|0)0` `rows=91`). Measured
-      on the 15.19 reference on port 5415 (found while working RP-404 and
-      RP-354). The repeated group's prefix is not a walk of the regex's
-      text: `pg_regprefix` reads the NFA after `regc_nfa.c`'s `optimize`
-      (`fixempties`, state merging), and a capturing group's `x{m,n}` is
-      first rewritten `x{m-1,n-1}x` (`parseqatom`). The prefixes 15.19
-      gives (an index's `Index Cond` over a `"C"` column): `^(w0)+1` `w`,
-      `^(ab)+a` `a`, `^a+a` `a`, `^(ab){2,}c` `ab`, `^a{3,}` `a`,
-      `^(ab){1,3}` none -- `^(ab){2,}c` stops short of what a hand walk of
-      `repeat`'s arcs gives (`aba`). The faithful fix ports `regcomp.c` /
-      `regc_nfa.c`'s NFA build and optimisation and runs `findprefix` on
-      it (2026-11-17, sized while working RP-841).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a regex match with an anchor in an optional group]
+- [ ] **EXPLAIN prints no estimate for a scan filtered by a regex with a
+      lookaround of a set or a word boundary, or by a call whose overloads
+      differ in `procost`.** Since 2026-11-28 a regex's fixed prefix is
+      read from the NFA `regcomp` builds and optimises: `regnfa.rs` ports
+      `regc_nfa.c`'s construction primitives and `optimize` (`cleanup`,
+      `fixempties`, `fixconstraintloops`' self loops, `pullback`,
+      `pushfwd`) and `regprefix.c`'s `findprefix`, and `regcomp.rs`'s
+      parser builds the NFA as `parseqatom` and `repeat` do (of 3,004
+      generated regexes 15.20 compiles, the model answers 2,552, each as
+      15.20 does; the 452 others are the cases below). Its colors are
+      modelled, not ported: a character is its own color, and a set of
+      characters one color that `split_sets` divides by the characters
+      that have colors of their own, as `subcolor` / `okcolors` do. A
+      lookaround constraint whose color is a set meets plain arcs color by
+      color (`combine`), and two sets' colors overlap in ways the model
+      does not track, so `regprefix` answers `None` -- zeros -- for a
+      positive lookaround of a set (or of a letter under `~*`), any
+      negative lookaround (`colorcomplement`), and a word boundary (`\m`,
+      `\M`, `\y`, `\Y`, `[[:<:]]`, `[[:>:]]`). 15.20 over the gap test's
+      table `w`: `^w(?=[0-9])00` and `^w(?!x)00` are `rows=91`, `^w0\y`
+      `rows=1`. The faithful fix ports `regc_color.c`'s colormap
+      (`subcolor`, `okcolors`, `colorcomplement`, the high colormap) and
+      lets the arcs carry its colors. A constraint loop (`breakconstraintloop`)
+      is not modelled either. Also still zeros, from RP-404's slice: a call
+      of a function whose overloads differ in `procost` (in 15.20's catalog
+      only `ts_rewrite`; `expr_side` in `secantus-pgplan`). Measured on the
+      15.20 reference on port 5415.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a regex match with a lookahead of a set]
       Backlog-ID: RP-423
 - [ ] **A semi join cheaper unique-ified keeps the semi join's shape.**
       Since RP-411's first slice (2026-11-16) a WHERE that is one
@@ -3880,6 +3845,22 @@ statement is VALUES-only and runs there as written. The gap test is in
 Measured on PostgreSQL 15.20 (the shared reference on port 5415, upgraded
 from 15.19): every statement is VALUES-only. The gap tests are in
 `tests/backlog/test_rp_found_rp423.py`.
+
+- [ ] **A regex too complex for PostgreSQL to compile is accepted.**
+      `select 'a' ~ '^(?:a{255}){255}'` and the same regex in
+      `regexp_replace` are 2201B "invalid regular expression: regular
+      expression is too complex" on PostgreSQL 15.20 (`REG_ETOOBIG`: the
+      NFA's state and arc batches outgrow `REG_MAX_COMPILE_SPACE`, 500,000
+      states' and arcs' worth, as `newstate` / `allocarc` count them in
+      `v->spaceused`); `(?:a{100}){100}` compiles. Here the first two
+      run. `regcomp.rs` checks a regex without building its NFA; the NFA
+      port `regnfa.rs` (RP-423) builds one for the prefix, capped at
+      20,000 states, without PostgreSQL's batch accounting. The fix counts
+      the batches `newstate` and `allocarc` allocate (their doubling
+      sizes, `STATEBATCHSIZE` / `ARCBATCHSIZE`) while `regcomp` builds the
+      NFA, and refuses where PostgreSQL does.
+      Verify: tests/backlog/test_rp_found_rp423.py::test_a_regex_too_complex_to_compile
+      Backlog-ID: RP-1305
 
 ## Found while working RP-1123 (2026-11-28)
 

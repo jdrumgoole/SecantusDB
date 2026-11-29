@@ -4,12 +4,16 @@
 //! matches, so a regex PostgreSQL refuses is refused here with its error
 //! code and `pg_regerror`'s text (RP-1123).
 //!
-//! The port keeps the parser's order of checks and drops everything that
-//! builds the NFA: a regex is checked, not compiled. The engines
-//! (`pg_regex`, `secantus-core`'s `$regex`) still run it; before this, a
-//! regex they could not compile was 22P02 with the `regex` crate's message,
-//! and one they read differently (`a{2,1}`) matched nothing.
+//! The port keeps the parser's order of checks. [`regcomp`] only checks a
+//! regex: the engines (`pg_regex`, `secantus-core`'s `$regex`) still run
+//! it; before this, a regex they could not compile was 22P02 with the
+//! `regex` crate's message, and one they read differently (`a{2,1}`)
+//! matched nothing. [`regprefix`] also builds the regex's NFA as
+//! `parseqatom`, `repeat`, `bracket` and `processlacon` build it, over
+//! [`crate::regnfa`]'s port of `regc_nfa.c`, for the fixed prefix the
+//! planner's estimate reads (RP-423).
 
+use crate::regnfa::{self, CharSet, Color, Nfa, Prefix, RAINBOW, S};
 use crate::{Error, Result};
 
 /// `REG_EXTENDED`.
@@ -33,6 +37,38 @@ const EXPANDED: u32 = 0o40;
 
 /// `_POSIX2_RE_DUP_MAX`, the largest bound.
 const DUPMAX: u32 = 255;
+/// `DUPINF`, an unbounded repetition.
+const DUPINF: u32 = DUPMAX + 1;
+
+/// A subexpression's flags (`regguts.h`).
+const LONGER: u32 = 0o1;
+const SHORTER: u32 = 0o2;
+const MIXED: u32 = 0o4;
+const CAP: u32 = 0o10;
+const BACKR: u32 = 0o20;
+const BRUSE: u32 = 0o40;
+const UPPROP: u32 = MIXED | CAP | BACKR;
+
+/// `UP`: the flags that propagate up, a preference clash as `MIXED`.
+fn up(f: u32) -> u32 {
+    (f & UPPROP) | ((f << 2) & (f << 1) & MIXED)
+}
+
+/// `MESSY`.
+fn messy(f: u32) -> u32 {
+    f & (MIXED | CAP | BACKR)
+}
+
+/// `PREF`.
+fn pref(f: u32) -> u32 {
+    f & (LONGER | SHORTER)
+}
+
+/// `COMBINE`.
+fn combine(f1: u32, f2: u32) -> u32 {
+    let p = if pref(f1) != 0 { pref(f1) } else { pref(f2) };
+    up(f1 | f2) | p
+}
 /// `CHR_MAX`, the largest character an escape may name.
 const CHR_MAX: u64 = 0x7fff_fffe;
 
@@ -142,25 +178,42 @@ pub(crate) fn regcomp(pattern: &str, cflags: u32) -> std::result::Result<(), Reg
     if cflags & EXTENDED == 0 && cflags & ADVF != 0 {
         return Err(RegError::InvArg);
     }
-    let mut v = Vars {
-        chars: pattern.chars().collect(),
-        now: 0,
-        cflags,
-        lexcon: Con::Ere,
-        nexttype: Tok::Empty,
-        lasttype: Tok::Empty,
-        err: None,
-        nsubexp: 0,
-        closed: Vec::new(),
-    };
+    let mut v = Vars::new(pattern, cflags, true, Nfa::disabled());
     v.lexstart();
     if v.err.is_none() {
-        v.parse(Stop::Eos, false);
+        v.parse(Stop::Eos, false, 0, 0);
     }
     match v.err {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// `pg_regprefix` of `regexp_fixed_prefix`'s regex: `pattern` compiled as
+/// an ARE (case-insensitively for `icase`), its NFA built and optimised as
+/// `regcomp` builds it ([`crate::regnfa`]), and its fixed prefix read.
+/// `c_ctype` is whether case folds ASCII letters only (the `"C"`
+/// collation). `None` for a regex `regcomp` refuses, or one whose NFA the
+/// model does not build (a lookaround constraint of a set or its
+/// complement, a word boundary, a constraint loop) (RP-423).
+pub(crate) fn regprefix(pattern: &str, icase: bool, c_ctype: bool) -> Option<Prefix> {
+    let cflags = ADVANCED | if icase { ICASE } else { 0 };
+    let mut v = Vars::new(pattern, cflags, c_ctype, Nfa::new());
+    v.lexstart();
+    if v.err.is_some() {
+        return None;
+    }
+    if v.cflags & (NLSTOP | NLANCH) != 0 {
+        // Newline's own color.
+        v.nlcolor = v.nfa.char_color('\n');
+    }
+    let (init, fin) = (v.nfa.init, v.nfa.final_);
+    v.parse(Stop::Eos, false, init, fin);
+    if v.err.is_some() {
+        return None;
+    }
+    v.nfa.specialcolors();
+    v.nfa.prefix()
 }
 
 /// A token, as `regc_lex.c` returns it (the type, and the value where the
@@ -173,15 +226,18 @@ enum Tok {
     Digit(u32),
     Comma,
     Pipe,
-    Star,
-    Plus,
-    Quest,
+    /// `*`, `+`, `?`, greedy or not.
+    Star(bool),
+    Plus(bool),
+    Quest(bool),
     LBrace,
-    RBrace,
+    /// `}`, greedy or not.
+    RBrace(bool),
     /// `(`, capturing or not.
     LParen(bool),
     RParen,
-    LBracket,
+    /// `[`, `true` unless complemented.
+    LBracket(bool),
     RBracket,
     Range(char),
     Dot,
@@ -191,8 +247,10 @@ enum Tok {
     Eclass,
     Cclass,
     End,
-    CclassS,
-    CclassC,
+    /// `\d`, `\s`, `\w` (the letter).
+    CclassS(char),
+    /// `\D`, `\S`, `\W` (the letter, lower-cased).
+    CclassC(char),
     Backref(u32),
     SBegin,
     SEnd,
@@ -200,7 +258,16 @@ enum Tok {
     NWBdry,
     Lt,
     Gt,
-    Lacon,
+    Lacon(Latype),
+}
+
+/// A lookaround constraint's kind (`LATYPE_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Latype {
+    AheadPos,
+    AheadNeg,
+    BehindPos,
+    BehindNeg,
 }
 
 impl Tok {
@@ -242,8 +309,75 @@ struct Vars {
     err: Option<RegError>,
     /// Capturing groups opened so far (`v->nsubexp`).
     nsubexp: u32,
-    /// Which groups have closed (`v->subs[n] != NULL`), by number.
-    closed: Vec<bool>,
+    /// Each closed capturing group's subexpression (`v->subs`), by
+    /// number.
+    subs: Vec<Option<usize>>,
+    /// The NFA being built; a disabled one when the regex is only
+    /// checked.
+    nfa: Nfa,
+    /// The subexpressions (`struct subre`), as far as the NFA's shape
+    /// depends on them.
+    tree: Vec<Subre>,
+    /// Whether case folds ASCII letters only.
+    c_ctype: bool,
+    /// Newline's color, under the newline flags.
+    nlcolor: Color,
+    /// LACONs so far.
+    nlacons: Color,
+    /// The bracket expression being read.
+    brack: CharSet,
+}
+
+impl Vars {
+    fn new(pattern: &str, cflags: u32, c_ctype: bool, nfa: Nfa) -> Self {
+        Vars {
+            chars: pattern.chars().collect(),
+            now: 0,
+            cflags,
+            lexcon: Con::Ere,
+            nexttype: Tok::Empty,
+            lasttype: Tok::Empty,
+            err: None,
+            nsubexp: 0,
+            subs: Vec::new(),
+            nfa,
+            tree: Vec::new(),
+            c_ctype,
+            nlcolor: 0,
+            nlacons: 0,
+            brack: CharSet::default(),
+        }
+    }
+}
+
+/// A subexpression node, as `parseqatom` reads one: its operator, flags,
+/// states and capture number, and its children.
+struct Subre {
+    op: u8,
+    flags: u32,
+    begin: S,
+    end: S,
+    capno: u32,
+    child: Option<usize>,
+    sibling: Option<usize>,
+}
+
+/// A bracket's character or range.
+fn brack_add(set: &mut CharSet, lo: char, hi: char) {
+    if lo != hi {
+        set.ranges.push((lo, hi));
+    } else if !set.chars.contains(&lo) {
+        set.chars.push(lo);
+    }
+}
+
+/// The class a class escape names (`\d`, `\s`, `\w`).
+fn class_of(k: char) -> &'static str {
+    match k {
+        'd' => "digit",
+        's' => "space",
+        _ => "word",
+    }
 }
 
 /// `pg_wc_isalpha`, `pg_wc_isspace` under the server's UTF-8 locale
@@ -570,13 +704,14 @@ impl Vars {
                             self.lexcon = Con::Ere;
                             if self.cflags & ADVF != 0 && self.next1('?') {
                                 self.now += 1;
+                                return self.ret(Tok::RBrace(false));
                             }
-                            self.ret(Tok::RBrace)
+                            self.ret(Tok::RBrace(true))
                         }
                         '\\' if self.lexcon == Con::Bbnd && self.next1('}') => {
                             self.now += 1;
                             self.lexcon = Con::Bre;
-                            self.ret(Tok::RBrace)
+                            self.ret(Tok::RBrace(true))
                         }
                         _ => self.fail(RegError::BadBr),
                     };
@@ -601,13 +736,14 @@ impl Vars {
             return match c {
                 '|' => self.ret(Tok::Pipe),
                 '*' | '+' | '?' => {
-                    if advf && self.next1('?') {
+                    let greedy = !(advf && self.next1('?'));
+                    if !greedy {
                         self.now += 1;
                     }
                     self.ret(match c {
-                        '*' => Tok::Star,
-                        '+' => Tok::Plus,
-                        _ => Tok::Quest,
+                        '*' => Tok::Star(greedy),
+                        '+' => Tok::Plus(greedy),
+                        _ => Tok::Quest(greedy),
                     })
                 }
                 '{' => {
@@ -642,14 +778,16 @@ impl Vars {
                                 self.nexttype = self.lasttype;
                                 continue;
                             }
-                            '=' | '!' => self.ret(Tok::Lacon),
+                            '=' => self.ret(Tok::Lacon(Latype::AheadPos)),
+                            '!' => self.ret(Tok::Lacon(Latype::AheadNeg)),
                             '<' => {
                                 let Some(k) = self.at(0) else {
                                     return self.fail(RegError::BadRpt);
                                 };
                                 self.now += 1;
                                 match k {
-                                    '=' | '!' => self.ret(Tok::Lacon),
+                                    '=' => self.ret(Tok::Lacon(Latype::BehindPos)),
+                                    '!' => self.ret(Tok::Lacon(Latype::BehindNeg)),
                                     _ => self.fail(RegError::BadRpt),
                                 }
                             }
@@ -707,15 +845,16 @@ impl Vars {
         self.lexcon = Con::Brack;
         if self.next1('^') {
             self.now += 1;
+            return self.ret(Tok::LBracket(false));
         }
-        self.ret(Tok::LBracket)
+        self.ret(Tok::LBracket(true))
     }
 
     /// The `L_BRACK` context.
     fn brack_next(&mut self, c: char) -> bool {
         match c {
             ']' => {
-                if self.lasttype.is(Tok::LBracket) {
+                if self.lasttype.is(Tok::LBracket(true)) {
                     self.ret(Tok::Plain(c))
                 } else {
                     self.lexcon = if self.cflags & EXTENDED != 0 {
@@ -737,12 +876,12 @@ impl Vars {
                     return false;
                 }
                 match self.nexttype {
-                    Tok::Plain(_) | Tok::CclassS | Tok::CclassC => true,
+                    Tok::Plain(_) | Tok::CclassS(_) | Tok::CclassC(_) => true,
                     _ => self.fail(RegError::EEscape),
                 }
             }
             '-' => {
-                if self.lasttype.is(Tok::LBracket) || self.next1(']') {
+                if self.lasttype.is(Tok::LBracket(true)) || self.next1(']') {
                     self.ret(Tok::Plain(c))
                 } else {
                     self.ret(Tok::Range(c))
@@ -795,8 +934,8 @@ impl Vars {
                 self.now += 1;
                 self.ret(Tok::Plain(char::from_u32(n as u32 & 0o37).unwrap_or('\0')))
             }
-            'd' | 's' | 'w' => self.ret(Tok::CclassS),
-            'D' | 'S' | 'W' => self.ret(Tok::CclassC),
+            'd' | 's' | 'w' => self.ret(Tok::CclassS(c)),
+            'D' | 'S' | 'W' => self.ret(Tok::CclassC(c.to_ascii_lowercase())),
             'e' => self.ret(Tok::Plain('\u{1b}')),
             'f' => self.ret(Tok::Plain('\u{c}')),
             'm' => self.ret(Tok::Lt),
@@ -887,7 +1026,7 @@ impl Vars {
                 {
                     return self.ret(Tok::Plain(c));
                 }
-                return self.ret(Tok::Star);
+                return self.ret(Tok::Star(true));
             }
             '[' => {
                 if self.word_bracket() {
@@ -934,13 +1073,45 @@ impl Vars {
 
     // ---- regcomp.c ----
 
-    /// `parse`: alternatives up to `stopper`.
-    fn parse(&mut self, stopper: Stop, lacon: bool) {
+    /// `subre`: a subexpression node.
+    fn subre(&mut self, op: u8, flags: u32, begin: S, end: S) -> usize {
+        self.tree.push(Subre {
+            op,
+            flags,
+            begin,
+            end,
+            capno: 0,
+            child: None,
+            sibling: None,
+        });
+        self.tree.len() - 1
+    }
+
+    /// `EMPTYARC`.
+    fn emptyarc(&mut self, from: S, to: S) {
+        self.nfa.newarc(regnfa::EMPTY, 0, from, to);
+    }
+
+    /// `parse`: alternatives up to `stopper`, between `init` and `fin`.
+    fn parse(&mut self, stopper: Stop, lacon: bool, init: S, fin: S) -> usize {
+        let branches = self.subre(b'|', LONGER, init, fin);
+        let mut lastbranch: Option<usize> = None;
         loop {
-            self.parsebranch(stopper, lacon);
+            let left = self.nfa.newstate();
+            let right = self.nfa.newstate();
+            self.emptyarc(init, left);
+            self.emptyarc(right, fin);
+            let branch = self.parsebranch(stopper, lacon, left, right, false);
             if self.err.is_some() {
-                return;
+                return branches;
             }
+            match lastbranch {
+                Some(l) => self.tree[l].sibling = Some(branch),
+                None => self.tree[branches].child = Some(branch),
+            }
+            let f = self.tree[branches].flags | self.tree[branch].flags;
+            self.tree[branches].flags |= up(f);
+            lastbranch = Some(branch);
             if !self.eat(Tok::Pipe) {
                 break;
             }
@@ -949,131 +1120,581 @@ impl Vars {
             // A `)` the regex never reaches.
             self.error(RegError::EParen);
         }
+        if lastbranch == self.tree[branches].child {
+            // Only one branch.
+            return lastbranch.expect("a branch");
+        }
+        if messy(self.tree[branches].flags) == 0 {
+            self.tree[branches].child = None;
+            self.tree[branches].op = b'=';
+        }
+        branches
     }
 
-    /// `parsebranch`: one alternative.
-    fn parsebranch(&mut self, stopper: Stop, lacon: bool) {
+    /// `parsebranch`: one alternative, between `left` and `right`.
+    fn parsebranch(
+        &mut self,
+        stopper: Stop,
+        lacon: bool,
+        left: S,
+        right: S,
+        partial: bool,
+    ) -> usize {
+        let _ = partial;
+        let mut lp = left;
+        let mut seencontent = false;
+        let mut t = self.subre(b'=', 0, left, right);
         while !self.see(Tok::Pipe) && !self.see_stop(stopper) && !self.see(Tok::Eos) {
-            self.parseqatom(lacon);
+            if seencontent {
+                // Implicit concatenation.
+                lp = self.nfa.newstate();
+                self.nfa.moveins(right, lp);
+            }
+            seencontent = true;
+            t = self.parseqatom(stopper, lacon, lp, right, t);
             if self.err.is_some() {
-                return;
+                return t;
             }
         }
+        if !seencontent {
+            self.emptyarc(left, right);
+        }
+        t
     }
 
-    /// `parseqatom`: an atom or constraint, and its quantifier.
-    fn parseqatom(&mut self, lacon: bool) {
+    /// `ARCV`.
+    fn arcv(&mut self, ty: u8, co: Color, lp: S, rp: S) {
+        self.nfa.newarc(ty, co, lp, rp);
+    }
+
+    /// `parseqatom`: an atom or constraint and its quantifier, between
+    /// `lp` and `rp`, `top` the branch's subexpression so far.
+    fn parseqatom(&mut self, stopper: Stop, lacon: bool, lp: S, rp: S, top: usize) -> usize {
+        #[derive(PartialEq)]
+        enum Kind {
+            Paren,
+            Backref,
+            Other,
+        }
+        let mut top = top;
+        let mut atom: Option<usize> = None;
+        let mut subno = 0usize;
+        let mut kind = Kind::Other;
+        let nlanch = self.cflags & NLANCH != 0;
         match self.nexttype {
             // Constraints take no quantifier.
-            Tok::Caret
-            | Tok::Dollar
-            | Tok::SBegin
-            | Tok::SEnd
-            | Tok::Lt
-            | Tok::Gt
-            | Tok::WBdry
-            | Tok::NWBdry => {
-                self.next();
-                return;
-            }
-            Tok::Lacon => {
-                self.next();
-                self.parse(Stop::Paren, true);
-                if self.err.is_some() {
-                    return;
+            Tok::Caret => {
+                self.arcv(regnfa::CARET, 1, lp, rp);
+                if nlanch {
+                    self.arcv(regnfa::BEHIND, self.nlcolor, lp, rp);
                 }
                 self.next();
-                return;
+                return top;
             }
-            Tok::Star | Tok::Plus | Tok::Quest | Tok::LBrace => {
+            Tok::Dollar => {
+                self.arcv(regnfa::DOLLAR, 1, lp, rp);
+                if nlanch {
+                    self.arcv(regnfa::AHEAD, self.nlcolor, lp, rp);
+                }
+                self.next();
+                return top;
+            }
+            Tok::SBegin => {
+                self.arcv(regnfa::CARET, 1, lp, rp);
+                self.arcv(regnfa::CARET, 0, lp, rp);
+                self.next();
+                return top;
+            }
+            Tok::SEnd => {
+                self.arcv(regnfa::DOLLAR, 1, lp, rp);
+                self.arcv(regnfa::DOLLAR, 0, lp, rp);
+                self.next();
+                return top;
+            }
+            // Word boundaries: lookaround arcs over the word characters'
+            // colors, which the model does not keep.
+            Tok::Lt | Tok::Gt | Tok::WBdry | Tok::NWBdry => {
+                self.nfa.give_up();
+                self.next();
+                return top;
+            }
+            Tok::Lacon(latype) => {
+                self.next();
+                let s = self.nfa.newstate();
+                let s2 = self.nfa.newstate();
+                self.parse(Stop::Paren, true, s, s2);
+                if self.err.is_some() {
+                    return top;
+                }
+                self.next();
+                self.processlacon(s, s2, latype, lp, rp);
+                return top;
+            }
+            Tok::Star(_) | Tok::Plus(_) | Tok::Quest(_) | Tok::LBrace => {
                 self.error(RegError::BadRpt);
-                return;
+                return top;
             }
             Tok::RParen => {
                 // Legal in an ERE, "due to specification botch".
                 if self.cflags & ADVANCED != EXTENDED {
                     self.error(RegError::EParen);
-                    return;
+                    return top;
+                }
+                self.onechr(')', lp, rp);
+                self.next();
+            }
+            Tok::Plain(c) => {
+                self.onechr(c, lp, rp);
+                self.next();
+            }
+            Tok::LBracket(positive) => {
+                self.bracket(lp, rp, positive);
+                if self.err.is_some() {
+                    return top;
                 }
                 self.next();
             }
-            Tok::Plain(_) | Tok::CclassS | Tok::CclassC | Tok::Dot => {
+            Tok::CclassS(k) => {
+                let set = CharSet {
+                    classes: vec![class_of(k)],
+                    ..self.charset()
+                };
+                self.set_arc(set, lp, rp);
                 self.next();
             }
-            Tok::LBracket => {
-                self.bracket();
-                if self.err.is_some() {
-                    return;
+            Tok::CclassC(k) => {
+                // `charclasscomplement`: newline too, whatever the flags.
+                let set = CharSet {
+                    classes: vec![class_of(k)],
+                    negated: true,
+                    ..self.charset()
+                };
+                self.set_arc(set, lp, rp);
+                self.next();
+            }
+            Tok::Dot => {
+                if self.cflags & NLSTOP != 0 {
+                    // Every color but newline's.
+                    let set = CharSet {
+                        chars: vec!['\n'],
+                        negated: true,
+                        ..self.charset()
+                    };
+                    self.set_arc(set, lp, rp);
+                } else {
+                    self.nfa.newarc(regnfa::PLAIN, RAINBOW, lp, rp);
                 }
                 self.next();
             }
             Tok::LParen(cap) => {
                 // A lookaround's groups do not capture.
                 let cap = cap && !lacon;
-                let subno = if cap {
+                if cap {
                     self.nsubexp += 1;
-                    Some(self.nsubexp as usize)
-                } else {
-                    None
-                };
+                    subno = self.nsubexp as usize;
+                    kind = Kind::Paren;
+                }
                 self.next();
-                self.parse(Stop::Paren, lacon);
+                // Separate endpoint states keep the sub-NFA distinct from
+                // what surrounds it, for a back reference to copy.
+                let s = self.nfa.newstate();
+                let s2 = self.nfa.newstate();
+                self.emptyarc(lp, s);
+                self.emptyarc(s2, rp);
+                let a = self.parse(Stop::Paren, lacon, s, s2);
                 if self.err.is_some() {
-                    return;
+                    return top;
                 }
                 self.next();
                 if self.err.is_some() {
-                    return;
+                    return top;
                 }
-                if let Some(n) = subno {
-                    if self.closed.len() <= n {
-                        self.closed.resize(n + 1, false);
+                if cap {
+                    let a = if self.tree[a].capno == 0 {
+                        self.tree[a].flags |= CAP;
+                        self.tree[a].capno = subno as u32;
+                        a
+                    } else {
+                        // A no-op wrapper for `((x))`.
+                        let f = self.tree[a].flags | CAP;
+                        let t = self.subre(b'(', f, s, s2);
+                        self.tree[t].capno = subno as u32;
+                        self.tree[t].child = Some(a);
+                        t
+                    };
+                    if self.subs.len() <= subno {
+                        self.subs.resize(subno + 1, None);
                     }
-                    self.closed[n] = true;
+                    self.subs[subno] = Some(a);
+                    atom = Some(a);
+                } else {
+                    atom = Some(a);
                 }
             }
             Tok::Backref(n) => {
-                if lacon || !self.closed.get(n as usize).copied().unwrap_or(false) {
+                let n = n as usize;
+                let target = self.subs.get(n).copied().flatten();
+                let Some(target) = target.filter(|_| !lacon) else {
                     self.error(RegError::ESubreg);
-                    return;
-                }
+                    return top;
+                };
+                subno = n;
+                kind = Kind::Backref;
+                let a = self.subre(b'b', BACKR, lp, rp);
+                self.tree[target].flags |= BRUSE;
+                self.emptyarc(lp, rp);
                 self.next();
+                atom = Some(a);
             }
             _ => {
                 self.error(RegError::Assert);
-                return;
+                return top;
             }
         }
         if self.err.is_some() {
-            return;
+            return top;
         }
         // The quantifier.
-        match self.nexttype {
-            Tok::Star | Tok::Plus | Tok::Quest => {
+        let prefer = |greedy: bool| if greedy { LONGER } else { SHORTER };
+        let (m, n, qprefer) = match self.nexttype {
+            Tok::Star(g) => {
                 self.next();
+                (0, DUPINF, prefer(g))
+            }
+            Tok::Plus(g) => {
+                self.next();
+                (1, DUPINF, prefer(g))
+            }
+            Tok::Quest(g) => {
+                self.next();
+                (0, 1, prefer(g))
             }
             Tok::LBrace => {
                 self.next();
                 let m = self.scannum();
-                if self.eat(Tok::Comma) {
+                let (n, qprefer) = if self.eat(Tok::Comma) {
                     let n = if self.see(Tok::Digit(0)) {
                         self.scannum()
                     } else {
-                        u32::MAX
+                        DUPINF
                     };
                     if m > n {
                         self.error(RegError::BadBr);
-                        return;
+                        return top;
                     }
-                }
-                if !self.see(Tok::RBrace) {
+                    // `{m,n}` exercises preference, even if it is `{m,m}`.
+                    let g = !matches!(self.nexttype, Tok::RBrace(false));
+                    (n, prefer(g))
+                } else {
+                    (m, 0)
+                };
+                if !self.see(Tok::RBrace(true)) {
                     self.error(RegError::BadBr);
-                    return;
+                    return top;
                 }
                 self.next();
+                (m, n, qprefer)
             }
-            _ => {}
+            _ => (1, 1, 0),
+        };
+        // `{0}` cancels everything; a capturing group's states stay, as a
+        // back reference may still name it.
+        if m == 0 && n == 0 {
+            match atom {
+                Some(a) if self.tree[a].flags & CAP != 0 => {
+                    let (b, e) = (self.tree[a].begin, self.tree[a].end);
+                    self.nfa.delsub(lp, b);
+                    self.nfa.delsub(e, rp);
+                }
+                _ => self.nfa.delsub(lp, rp),
+            }
+            self.emptyarc(lp, rp);
+            return top;
         }
+        // Not a messy case: the easy part.
+        let f = self.tree[top].flags | qprefer | atom.map_or(0, |a| self.tree[a].flags);
+        if kind == Kind::Other && messy(up(f)) == 0 {
+            if !(m == 1 && n == 1) {
+                self.repeat(lp, rp, m, n);
+            }
+            self.tree[top].flags = f;
+            return top;
+        }
+        // The hard part: capturing parentheses, a back reference, a
+        // short / long clash, or an atom holding one of those.
+        let atom = match atom {
+            Some(a) => a,
+            None => self.subre(b'=', 0, lp, rp),
+        };
+        if self.tree[atom].begin == lp || self.tree[atom].end == rp {
+            let s = self.nfa.newstate();
+            let s2 = self.nfa.newstate();
+            self.nfa.moveouts(lp, s);
+            self.nfa.moveins(rp, s2);
+            self.tree[atom].begin = s;
+            self.tree[atom].end = s2;
+        } else {
+            // Disconnect it from `lp` and `rp`: the EMPTY arcs go.
+            let (b, e) = (self.tree[atom].begin, self.tree[atom].end);
+            self.nfa.delsub(lp, b);
+            self.nfa.delsub(e, rp);
+        }
+        let s = self.nfa.newstate();
+        self.emptyarc(lp, s);
+        let af = self.tree[atom].flags;
+        let t = self.subre(b'.', combine(qprefer, af), lp, rp);
+        self.tree[t].child = Some(atom);
+        let tf = self.tree[top].flags;
+        let (tb, _) = (self.tree[top].begin, self.tree[top].end);
+        let prefix = self.subre(b'=', tf, tb, lp);
+        self.tree[top].child = Some(prefix);
+        self.tree[top].op = b'.';
+        self.tree[prefix].sibling = Some(t);
+        let (ab, ae) = (self.tree[atom].begin, self.tree[atom].end);
+        if kind == Kind::Backref {
+            // The back reference is a copy of the group it names, its
+            // constraints not enforced.
+            self.nfa.delsub(ab, ae);
+            let target = self.subs[subno].expect("closed group");
+            let (gb, ge) = (self.tree[target].begin, self.tree[target].end);
+            self.nfa.dupnfa(gb, ge, ab, ae);
+            self.nfa.removeconstraints(ab, ae);
+        }
+        let s2 = if kind == Kind::Backref {
+            self.emptyarc(s, ab);
+            self.repeat(ab, ae, m, n);
+            let f = self.tree[atom].flags;
+            self.tree[atom].flags |= combine(qprefer, f);
+            ae
+        } else if m == 1
+            && n == 1
+            && (qprefer == 0
+                || af & (LONGER | SHORTER | MIXED) == 0
+                || qprefer == af & (LONGER | SHORTER | MIXED))
+        {
+            // No quantifier, or a vacuous one.
+            self.emptyarc(s, ab);
+            ae
+        } else if af & (CAP | BACKR) == 0 {
+            // Nothing captured or referenced inside: a plain node.
+            self.emptyarc(s, ab);
+            self.repeat(ab, ae, m, n);
+            let f = combine(qprefer, af);
+            let t2 = self.subre(b'=', f, ab, ae);
+            self.tree[t].child = Some(t2);
+            ae
+        } else if m > 0 && af & BACKR == 0 {
+            // `x{m,n}` as `x{m-1,n-1}x`, capturing only in the second x.
+            self.nfa.dupnfa(ab, ae, s, ab);
+            let n1 = if n == DUPINF { n } else { n - 1 };
+            self.repeat(s, ab, m - 1, n1);
+            let f = combine(qprefer, af);
+            let t2 = self.subre(b'.', f, s, ae);
+            let c = self.subre(b'=', pref(f), s, ab);
+            self.tree[t2].child = Some(c);
+            self.tree[c].sibling = Some(atom);
+            self.tree[t].child = Some(t2);
+            ae
+        } else {
+            // The general case: an iteration node.
+            let ns = self.nfa.newstate();
+            self.nfa.moveouts(ae, ns);
+            self.nfa.dupnfa(ab, ae, s, ns);
+            self.repeat(s, ns, m, n);
+            let f = combine(qprefer, af);
+            let t2 = self.subre(b'*', f, s, ns);
+            self.tree[t2].child = Some(atom);
+            self.tree[t].child = Some(t2);
+            ns
+        };
+        // The rest of the branch, postponed until the skeleton is built.
+        let t = self.tree[prefix].sibling.expect("t");
+        if !(self.see(Tok::Pipe) || self.see_stop(stopper) || self.see(Tok::Eos)) {
+            let rest = self.parsebranch(stopper, lacon, s2, rp, true);
+            let tc = self.tree[t].child.expect("atom");
+            self.tree[tc].sibling = Some(rest);
+            if self.err.is_some() {
+                return top;
+            }
+            let (tf, rf) = (self.tree[t].flags, self.tree[rest].flags);
+            self.tree[t].flags |= combine(tf, rf);
+            let (tpf, tf) = (self.tree[top].flags, self.tree[t].flags);
+            self.tree[top].flags |= combine(tpf, tf);
+            if self.tree[prefix].begin == self.tree[prefix].end {
+                // The messy atom was the first thing in the branch.
+                self.tree[top].child = Some(tc);
+            } else if self.tree[tc].op == b'='
+                && self.tree[rest].op == b'='
+                && messy(up(self.tree[tc].flags | self.tree[rest].flags)) == 0
+            {
+                self.tree[t].op = b'=';
+                self.tree[t].flags = combine(self.tree[tc].flags, self.tree[rest].flags);
+                self.tree[t].child = None;
+            }
+        } else {
+            self.emptyarc(s2, rp);
+            let tc = self.tree[t].child.expect("atom");
+            self.tree[prefix].sibling = Some(tc);
+            let (tpf, cf) = (self.tree[top].flags, self.tree[tc].flags);
+            self.tree[top].flags |= combine(tpf, cf);
+            if self.tree[prefix].begin == self.tree[prefix].end {
+                self.tree[prefix].sibling = None;
+                top = tc;
+            }
+        }
+        top
+    }
+
+    /// `repeat`: the sub-NFA between `lp` and `rp` repeated `m` to `n`
+    /// times, as `regcomp.c` builds it.
+    fn repeat(&mut self, lp: S, rp: S, m: u32, n: u32) {
+        const SOME: u32 = 2;
+        const INF: u32 = 3;
+        let reduce = |x: u32| {
+            if x == DUPINF {
+                INF
+            } else if x > 1 {
+                SOME
+            } else {
+                x
+            }
+        };
+        if self.nfa.is_off() {
+            return;
+        }
+        match (reduce(m), reduce(n)) {
+            (0, 0) => {
+                self.nfa.delsub(lp, rp);
+                self.emptyarc(lp, rp);
+            }
+            // `x|`.
+            (0, 1) => self.emptyarc(lp, rp),
+            // `x{1,n}|`.
+            (0, SOME) => {
+                self.repeat(lp, rp, 1, n);
+                self.emptyarc(lp, rp);
+            }
+            // Loop `x` around.
+            (0, INF) => {
+                let s = self.nfa.newstate();
+                self.nfa.moveouts(lp, s);
+                self.nfa.moveins(rp, s);
+                self.emptyarc(lp, s);
+                self.emptyarc(s, rp);
+            }
+            (1, 1) => {}
+            // `x{0,n-1}x` = `(x{1,n-1}|)x`.
+            (1, SOME) => {
+                let s = self.nfa.newstate();
+                self.nfa.moveouts(lp, s);
+                self.nfa.dupnfa(s, rp, lp, s);
+                self.repeat(lp, s, 1, n - 1);
+                self.emptyarc(lp, s);
+            }
+            // A loopback arc.
+            (1, INF) => {
+                let s = self.nfa.newstate();
+                let s2 = self.nfa.newstate();
+                self.nfa.moveouts(lp, s);
+                self.nfa.moveins(rp, s2);
+                self.emptyarc(lp, s);
+                self.emptyarc(s2, rp);
+                self.emptyarc(s2, s);
+            }
+            // `x{m-1,n-1}x`.
+            (SOME, SOME) => {
+                let s = self.nfa.newstate();
+                self.nfa.moveouts(lp, s);
+                self.nfa.dupnfa(s, rp, lp, s);
+                self.repeat(lp, s, m - 1, n - 1);
+            }
+            // `x{m-1,}x`.
+            (SOME, INF) => {
+                let s = self.nfa.newstate();
+                self.nfa.moveouts(lp, s);
+                self.nfa.dupnfa(s, rp, lp, s);
+                self.repeat(lp, s, m - 1, n);
+            }
+            _ => self.error(RegError::Assert),
+        }
+    }
+
+    /// `processlacon`: a lookaround constraint of one color set becomes
+    /// AHEAD / BEHIND arcs of its colors; any other is a LACON arc.
+    fn processlacon(&mut self, begin: S, end: S, latype: Latype, lp: S, rp: S) {
+        if let Some(s1) = self.nfa.single_color_transition(begin, end) {
+            match latype {
+                Latype::AheadPos | Latype::BehindPos => {
+                    // A color set's AHEAD / BEHIND arcs meet plain arcs
+                    // color by color, which the model cannot.
+                    let colors = self.nfa.out_colors(s1);
+                    if colors.iter().any(|c| self.nfa.is_many(*c)) {
+                        self.nfa.give_up();
+                        return;
+                    }
+                    let ty = if latype == Latype::AheadPos {
+                        regnfa::AHEAD
+                    } else {
+                        regnfa::BEHIND
+                    };
+                    self.nfa.cloneouts(s1, lp, rp, ty);
+                    return;
+                }
+                // The complement of the color set: not modelled.
+                Latype::AheadNeg | Latype::BehindNeg => {
+                    self.nfa.give_up();
+                    return;
+                }
+            }
+        }
+        self.nlacons += 1;
+        let n = self.nlacons;
+        self.nfa.newarc(regnfa::LACON, n, lp, rp);
+    }
+
+    /// `allcases`: a character's lower- and upper-case forms.
+    fn allcases(&self, c: char) -> (char, char) {
+        (
+            regnfa::tolower(c, self.c_ctype),
+            regnfa::toupper(c, self.c_ctype),
+        )
+    }
+
+    /// An empty set under the regex's case rules.
+    fn charset(&self) -> CharSet {
+        CharSet {
+            icase: self.cflags & ICASE != 0,
+            c_ctype: self.c_ctype,
+            ..CharSet::default()
+        }
+    }
+
+    /// The arc of a set of characters: its one character's color where
+    /// it has one, a color of the set otherwise.
+    fn set_arc(&mut self, set: CharSet, lp: S, rp: S) {
+        let co = match set.finite().as_deref() {
+            Some([c]) => self.nfa.char_color(*c),
+            _ => self.nfa.many_color(set),
+        };
+        self.nfa.newarc(regnfa::PLAIN, co, lp, rp);
+    }
+
+    /// `onechr`: a plain character's arc, and its other case's where the
+    /// match ignores case.
+    fn onechr(&mut self, c: char, lp: S, rp: S) {
+        if self.cflags & ICASE == 0 {
+            let co = self.nfa.char_color(c);
+            self.nfa.newarc(regnfa::PLAIN, co, lp, rp);
+            return;
+        }
+        let (lc, uc) = self.allcases(c);
+        let chars = if lc == uc { vec![lc] } else { vec![lc, uc] };
+        let set = CharSet {
+            chars,
+            icase: false,
+            ..self.charset()
+        };
+        self.set_arc(set, lp, rp);
     }
 
     /// `scannum`: a bound, at most `DUPMAX`.
@@ -1093,12 +1714,29 @@ impl Vars {
         n
     }
 
-    /// `bracket`: the parts of a bracket expression, up to its `]`.
-    fn bracket(&mut self) {
+    /// `bracket` / `cbracket`: a bracket expression's parts, up to its
+    /// `]`, and their arcs.
+    fn bracket(&mut self, lp: S, rp: S, positive: bool) {
+        self.brack = CharSet::default();
         self.next();
         while !self.see(Tok::RBracket) && !self.see(Tok::Eos) {
             self.brackpart();
         }
+        if self.err.is_some() {
+            return;
+        }
+        let mut set = std::mem::take(&mut self.brack);
+        set.icase = self.cflags & ICASE != 0;
+        set.c_ctype = self.c_ctype;
+        if !positive {
+            // `cbracket`: in `REG_NLSTOP` mode newline is not in the
+            // complement.
+            if self.cflags & NLSTOP != 0 && !set.chars.contains(&'\n') {
+                set.chars.push('\n');
+            }
+            set.negated = true;
+        }
+        self.set_arc(set, lp, rp);
     }
 
     /// `brackpart`: one character, range, class or element.
@@ -1111,6 +1749,7 @@ impl Vars {
             Tok::Plain(c) => {
                 self.next();
                 if !self.see(Tok::Range('-')) {
+                    brack_add(&mut self.brack, c, c);
                     return;
                 }
                 c
@@ -1127,21 +1766,30 @@ impl Vars {
             },
             Tok::Eclass => {
                 if let Some(name) = self.scanplain(RegError::ECollate) {
-                    if element(&name).is_none() {
-                        self.error(RegError::ECollate);
+                    match element(&name) {
+                        // An equivalence class is its one character.
+                        Some(c) => brack_add(&mut self.brack, c, c),
+                        None => self.error(RegError::ECollate),
                     }
                 }
                 return;
             }
             Tok::Cclass => {
                 if let Some(name) = self.scanplain(RegError::ECtype) {
-                    if !CLASS_NAMES.contains(&name.as_str()) {
-                        self.error(RegError::ECtype);
+                    match CLASS_NAMES.iter().find(|n| **n == name) {
+                        Some(n) => self.brack.classes.push(n),
+                        None => self.error(RegError::ECtype),
                     }
                 }
                 return;
             }
-            Tok::CclassS | Tok::CclassC => {
+            Tok::CclassS(k) => {
+                self.brack.classes.push(class_of(k));
+                self.next();
+                return;
+            }
+            Tok::CclassC(k) => {
+                self.brack.complemented.push(class_of(k));
                 self.next();
                 return;
             }
@@ -1176,7 +1824,9 @@ impl Vars {
         };
         if startc > endc {
             self.error(RegError::ERange);
+            return;
         }
+        brack_add(&mut self.brack, startc, endc);
     }
 
     /// `scanplain`: the name inside `[. .]`, `[= =]` or `[: :]`; `None`

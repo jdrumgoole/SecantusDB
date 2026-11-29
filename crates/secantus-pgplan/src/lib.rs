@@ -26,6 +26,7 @@ mod pg_regex;
 mod record_image;
 mod regcomp;
 pub mod regex_flavour;
+mod regnfa;
 mod relabel;
 mod set_op_locations;
 mod sublink_join;

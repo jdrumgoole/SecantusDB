@@ -11474,15 +11474,88 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (c ~ '(?b)^w0+'::text)",
         ],
     ),
-    # Still open: a `^` nothing precedes inside an optional group leaves
-    # the regex no prefix (15.20); here zeros.
+    # Fixed under RP-423: a `^` nothing precedes inside an optional group
+    # left the regex no prefix (15.20), `pre`'s BOS arcs reaching two states
+    # of the NFA `regcomp` builds; the scan printed zeros.
     "estimate of a regex match with an anchor in an optional group": (
-        "RP-423",
+        "RP-423:fixed",
         _ANALYSED_STRINGS,
         "explain select * from w where c ~ '^(?:^w0)?1'",
         [
             "Seq Scan on w  (cost=0.00..18.50 rows=101 width=10)",
             "  Filter: (c ~ '^(?:^w0)?1'::text)",
+        ],
+    ),
+    # Fixed under RP-423: so did one in an optional group nothing anchors,
+    # and one in a starred group (15.20).
+    "estimate of an unanchored regex with an anchor in an optional group": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '(?:^w)?0'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=1000 width=10)",
+            "  Filter: (c ~ '(?:^w)?0'::text)",
+        ],
+    ),
+    "estimate of a regex match with an anchor in a starred group": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '^(^w)*0'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=1000 width=10)",
+            "  Filter: (c ~ '^(^w)*0'::text)",
+        ],
+    ),
+    # Fixed under RP-423: a lookahead of one character is an AHEAD arc of
+    # its color, which the prefix walk reads through (15.20).
+    "estimate of a regex match with a lookahead of one character": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '^w(?=0)0'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=1000 width=10)",
+            "  Filter: (c ~ '^w(?=0)0'::text)",
+        ],
+    ),
+    # Fixed under RP-423: `\A`, a `$` inside the regex, and a back
+    # reference to an optional group are read from the NFA (15.20).
+    "estimate of a regex match anchored by a string-start escape": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '\\Aw00'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=91 width=10)",
+            "  Filter: (c ~ '\\Aw00'::text)",
+        ],
+    ),
+    "estimate of a regex match with an end anchor in a branch": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '^w0(?:$|0)1'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=10 width=10)",
+            "  Filter: (c ~ '^w0(?:$|0)1'::text)",
+        ],
+    ),
+    "estimate of a regex match with a back reference to an optional group": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '^(w)?\\1'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=1 width=10)",
+            "  Filter: (c ~ '^(w)?\\1'::text)",
+        ],
+    ),
+    # Still open: a lookahead of a set of characters is AHEAD arcs of each
+    # of its colors, which the model's colors do not split (15.20); here
+    # zeros.
+    "estimate of a regex match with a lookahead of a set": (
+        "RP-423",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c ~ '^w(?=[0-9])00'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=91 width=10)",
+            "  Filter: (c ~ '^w(?=[0-9])00'::text)",
         ],
     ),
     # Fixed under RP-423: a `^` every path meets after a character made
