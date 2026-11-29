@@ -4096,9 +4096,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.19 (found while working RP-1102): the
     # WHERE's `k.a = 4` is strict on the nullable side, so
     # `reduce_outer_joins` makes the LEFT join inner before the classes are
-    # built, and the class's two constants make it dummy (RP-1148).
+    # built, and the class's two constants make it dummy (RP-1148, fixed).
     "a left join a strict where makes inner with its class fixed to two constants": (
-        "RP-1148",
+        "RP-1148:fixed",
         _ANALYSED,
         "explain (costs off) select * from e left join k on e.a = k.a where e.a = 3 and k.a = 4",
         [
