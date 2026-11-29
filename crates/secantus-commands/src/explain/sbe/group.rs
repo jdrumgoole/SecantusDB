@@ -244,6 +244,10 @@ pub(crate) struct Seek {
     /// The documents are fetched (a `FETCH` over the `IXSCAN`, with or
     /// without a filter of its own): `false` for a `COUNT_SCAN`.
     pub fetched: bool,
+    /// For a `find` (RM-543), whether its skip is planned under the
+    /// `FETCH`, over the `IXSCAN` (a `FETCH` with no filter); `None` for
+    /// a group's query, whose paging is not built over a fetch.
+    pub skip_under: Option<bool>,
     /// Every interval's low and high seek keys, in the index's order:
     /// `low` / `high` alone, or more than one under a fetch (RM-831).
     pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
@@ -437,9 +441,25 @@ fn fetch_scan(
     if f.is_none() && seek.fetch_filter.is_some() {
         return None;
     }
-    if front.skip > 0 || front.limit > 0 || !fields.is_empty() {
+    if !fields.is_empty() {
         return None;
     }
+    // A skip and a limit (RM-543), as `buildLimitSkip` builds them: a skip
+    // under the `FETCH` is a `limitskip none` over the index scan, its
+    // constant taken after the key pattern's; over it, a skip with a limit
+    // directly over it takes the first slot, and a limit or a lone skip the
+    // last (measured 8.2.11, 2026-11-29).
+    let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    if (skip > 0 || limit > 0) && seek.skip_under.is_none() {
+        return None;
+    }
+    let under = seek.skip_under == Some(true) && skip > 0;
+    let merged = !under && skip > 0 && limit > 0;
+    if merged && seek.intervals.len() > 1 {
+        // Not measured.
+        return None;
+    }
+    let merged_skip = merged.then(|| slots.next());
     // Several intervals (RM-831): `buildIndexScan` puts their seek keys in
     // an environment array that an `unwind` of a `limit 1` `coscan` reads
     // one at a time, the `ixseek` taking each one's ends from slots. The
@@ -454,6 +474,7 @@ fn fetch_scan(
     let key = slots.next();
     let snapshot = slots.next();
     let key_pattern = slots.next();
+    let under_skip = under.then(|| slots.next());
     let record = slots.next();
     let fetched_id = slots.next();
     let scan_fields: Vec<(String, Slot)> = f
@@ -534,12 +555,24 @@ fn fetch_scan(
             }
         }
     };
-    env.sort();
+    let outer = match under_skip {
+        Some(slot) => {
+            env.push((slot, skip.to_string()));
+            Stage::LimitSkip {
+                node: 2,
+                limit: None,
+                skip: Some((slot, skip)),
+                input: Box::new(outer),
+            }
+        }
+        None => outer,
+    };
+    let fetch_node = if under { 3 } else { 2 };
     let inner = Stage::LimitLit {
-        node: 2,
+        node: fetch_node,
         limit: 1,
         input: Box::new(Stage::Seek {
-            node: 2,
+            node: fetch_node,
             seek_record_id: record_id,
             record,
             record_id: fetched_id,
@@ -552,27 +585,66 @@ fn fetch_scan(
         }),
     };
     let nlj = Stage::Nlj {
-        node: 2,
+        node: fetch_node,
         projects: vec![],
         correlated: vec![record_id, snapshot, ident, key, key_pattern],
         outer: Box::new(outer),
         inner: Box::new(inner),
     };
-    let root = match predicate {
+    let mut root = match predicate {
         Some(predicate) => Stage::Filter {
-            node: 2,
+            node: fetch_node,
             predicate,
             input: Box::new(nlj),
         },
         None => nlj,
     };
+    let over_skip = (skip > 0 && !under).then(|| merged_skip.unwrap_or_else(|| slots.next()));
+    let over_limit = (limit > 0).then(|| slots.next());
+    let skip_at = over_skip.map(|s| (s, skip));
+    let limit_at = over_limit.map(|s| (s, limit));
+    env.extend(skip_at.map(|(s, n)| (s, n.to_string())));
+    env.extend(limit_at.map(|(s, n)| (s, n.to_string())));
+    env.sort();
+    if skip_at.is_some() || limit_at.is_some() {
+        root = Stage::LimitSkip {
+            node: front.nodes(),
+            limit: limit_at,
+            skip: skip_at,
+            input: Box::new(root),
+        };
+    }
     let mut ixscan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
     ixscan.extend(seek.described.clone());
-    let mut query_plan = doc! { "stage": "FETCH", "planNodeId": 2 };
+    if under {
+        ixscan = doc! {
+            "stage": "SKIP",
+            "planNodeId": 2,
+            "skipAmount": super::number(skip),
+            "inputStage": ixscan,
+        };
+    }
+    let mut query_plan = doc! { "stage": "FETCH", "planNodeId": fetch_node as i32 };
     if let Some(filter) = &seek.fetch_filter {
         query_plan.insert("filter", filter.clone());
     }
     query_plan.insert("inputStage", ixscan);
+    if skip > 0 && !under {
+        query_plan = doc! {
+            "stage": "SKIP",
+            "planNodeId": fetch_node as i32 + 1,
+            "skipAmount": super::number(skip),
+            "inputStage": query_plan,
+        };
+    }
+    if limit > 0 {
+        query_plan = doc! {
+            "stage": "LIMIT",
+            "planNodeId": front.nodes() as i32,
+            "limitAmount": super::number(limit),
+            "inputStage": query_plan,
+        };
+    }
     Some(Scanned {
         root,
         record,

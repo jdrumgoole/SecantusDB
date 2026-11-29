@@ -584,6 +584,27 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
+    // FCV, as mongod read it before it wrote one: a new store has none yet.
+    let fcv = if times.new_store {
+        "unset".to_string()
+    } else {
+        storage
+            .find(
+                "admin",
+                "system.version",
+                &doc! {"_id": "featureCompatibilityVersion"},
+                None,
+                None,
+            )
+            .map_err(|e| io::Error::other(format!("reading the FCV: {e:?}")))?
+            .first()
+            .map(|raw| secantus_commands::bsondoc::from_bytes(raw))
+            .transpose()
+            .map_err(|e| io::Error::other(format!("decoding the FCV: {e}")))?
+            .and_then(|d| d.get_str("version").ok().map(str::to_string))
+            .unwrap_or_else(|| "unset".to_string())
+    };
+    logs.log(secantus_commands::diagnostics::fcv_startup_line(&fcv));
     // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
     // after loading its catalog and before dropping the spill idents.
     if let Some(dbpath) = storage.data_path().filter(|p| !p.is_empty()) {

@@ -563,7 +563,14 @@ impl Stage {
                 }
                 let exhausted = tested == below.returned;
                 let eof = exhausted && demand.is_none_or(|d| out.len() < d);
-                below.trim(tested, eof);
+                if exhausted {
+                    below.trim(tested, eof);
+                } else {
+                    // Stopped part-way: what is under it counts only the
+                    // rows it was asked for, down to its own inputs (an
+                    // index seek under a fetch, RM-543).
+                    below = input.run(docs, Some(tested as usize)).1;
+                }
                 let n = out.len() as i64;
                 (
                     out,
@@ -775,6 +782,8 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
     let mut out = Vec::new();
     let (mut opened, mut reads) = (0_i64, 0_i64);
     let mut stopped = false;
+    // A reopened seek keeps the EOF an earlier interval reached.
+    let mut any_ended = false;
     for (low, high) in &local.intervals {
         if demand.is_some_and(|d| out.len() >= d) {
             stopped = true;
@@ -808,9 +817,16 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
             row.insert(*record_id, Some(Bson::Int64(*id)));
             out.push(row);
             reads += 1;
+            // A consumer that has its rows asks the seek no further: it
+            // never reads past the last one (RM-543, a limit).
+            if demand.is_some_and(|d| out.len() >= d) {
+                ended = false;
+                break;
+            }
         }
         if ended {
             reads += 1;
+            any_ended = true;
         } else {
             stopped = true;
             break;
@@ -823,9 +839,11 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
         eof: false,
         ..Counted::default()
     };
+    // The `limit 1` is asked again only when the `unwind` runs out of
+    // intervals: a consumer that stopped part-way leaves it short of EOF.
     let limit = Counted {
         returned: 1,
-        eof: true,
+        eof: bounds_eof,
         input: Some(Box::new(coscan)),
         ..Counted::default()
     };
@@ -848,7 +866,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
         seeks: opened,
         opens: Some(opened),
         closes: Some(opened.min(1)),
-        eof: bounds_eof,
+        eof: bounds_eof || any_ended,
         ..Counted::default()
     };
     (
@@ -883,7 +901,9 @@ fn fetch_join(
     docs: &[Document],
     demand: Option<usize>,
 ) -> (Vec<Row>, Counted) {
-    let (keys, below) = outer.run(docs, None);
+    // Each key fetches its one document, so the index scan is pulled only
+    // as far as the consumer asks (RM-543: a limit over the fetch).
+    let (keys, below) = outer.run(docs, demand);
     let Some(Stage::Seek {
         seek_record_id,
         record,
@@ -921,11 +941,15 @@ fn fetch_join(
         closes: Some(closes),
         ..Counted::default()
     };
+    // The `limit 1` reaches EOF when the `nlj` asks it past its document,
+    // and keeps it when reopened; a consumer that stopped at the last
+    // document never asked the last opening past it (RM-543).
+    let stopped = demand.is_some_and(|d| out.len() >= d);
     let limit = Counted {
         returned: n,
         opens: Some(n),
         closes: Some(closes),
-        eof: n > 0,
+        eof: if stopped { n > 1 } else { n > 0 },
         input: Some(Box::new(seek)),
         ..Counted::default()
     };

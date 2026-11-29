@@ -1023,15 +1023,46 @@ def test_startup_clears_the_temp_directory_before_dropping_spill_idents(
     assert ids[ids.index(10682200) - 1] == 5071100, ids
 
 
-@pytest.mark.backlog("RM-305")
-def test_startup_reports_the_feature_compatibility_version(rust_mongo: Any) -> None:
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_reports_the_feature_compatibility_version(tmp_path: Any) -> None:
     """mongod 8.2.11 writes FCV's `current featureCompatibilityVersion value`
-    (5853300) on `initandlisten` between `Initializing all collections in
-    durable catalog` (9529903) and `Clearing temp directory` (5071100)
-    (measured 2026-10-24 to 2026-11-16). This server does not write it."""
+    (5853300, `REPL`) on `initandlisten` between `Initializing all
+    collections in durable catalog` (9529903) and `Clearing temp directory`
+    (5071100), with `featureCompatibilityVersion` `"unset"` on a new store
+    and `"8.2"` on a restart, `context` `"startup"` (measured 2026-10-24 to
+    2026-11-29, `--replSet`). This server did not write it until
+    2026-11-29."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    store = tmp_path / "store"
+    for expected in ("unset", "8.2"):
+        with rust_mongo_server(store) as client:
+            lines = [
+                e
+                for e in map(json.loads, client.admin.command("getLog", "global")["log"])
+                if e["ctx"] == "initandlisten"
+            ]
+        ids = [e["id"] for e in lines]
+        assert ids.index(9529903) < ids.index(5853300) < ids.index(5071100), ids
+        line = lines[ids.index(5853300)]
+        assert (line["s"], line["c"], line["msg"]) == (
+            "I",
+            "REPL",
+            "current featureCompatibilityVersion value",
+        )
+        assert line["attr"] == {"featureCompatibilityVersion": expected, "context": "startup"}
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_reports_the_wire_specification(rust_mongo: Any) -> None:
+    """mongod 8.2.11 writes `Updated wire specification` (4915702, `NETWORK`)
+    on `initandlisten` between `Initializing all collections in durable
+    catalog` (9529903) and FCV's `current featureCompatibilityVersion value`
+    (5853300) (measured 2026-11-29, `--replSet`, new store and restart).
+    This server does not write it."""
     ids = _startup_ids(rust_mongo)
-    assert 5853300 in ids, ids
-    assert ids.index(9529903) < ids.index(5853300) < ids.index(5071100), ids
+    assert 4915702 in ids, ids
+    assert ids.index(9529903) < ids.index(4915702) < ids.index(5853300), ids
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:

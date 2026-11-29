@@ -879,14 +879,18 @@ These are explicit non-goals. Don't add them without a reason.
   TopologyVersionObserver` (40445, since 2026-11-28), the
   targeted-mirroring line `Defering computation of targeted mirroring host
   list` (10735900, since 2026-11-28), FTDC's `Initializing full-time
-  diagnostic data capture` (20625, since 2026-11-29), `Clearing temp
+  diagnostic data capture` (20625, since 2026-11-29), FCV's `current
+  featureCompatibilityVersion value` (5853300, `"unset"` on a new store,
+  the stored version on a restart, since 2026-11-29), `Clearing temp
   directory` (5071100, emptying `<dbpath>/_tmp` but its `spilldb`, since
   2026-11-29) and, last, `mongod
   startup complete` (8423403). mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
-  the startup warning 22120 (no access control), FCV's `current
-  featureCompatibilityVersion value` (5853300), and FTDC lines (measured 2026-10-24,
+  the oplog visibility thread's 12035900, the startup warning 22120 (no
+  access control) and `Updated wire specification` (4915702), and FTDC
+  lines; nor the `setFCV` 5853300 mongod writes on `ReplCoord-0` as a new
+  set is initiated (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-16). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -898,7 +902,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_reports_the_feature_compatibility_version
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_reports_the_wire_specification
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
@@ -1296,13 +1300,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
       Backlog-ID: RM-418
 - [ ] **A `find` under `queryFramework: "sbe"` that is index-served with
-      a sort, paging or projection, or projects a computed field, is
+      a sort or projection, or projects a computed field, is
       explained in the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
       this server builds the slot program for a forward collection scan,
       and since 2026-11-29 for an index-served `find` with none of those
       (`nlj` of an `ixseek` and a `limit 1` `seek`, under a `filter` of
       what the index left; a single-field index, one interval or several
-      points), its filter (comparisons
+      points), since 2026-11-29 with a skip, a limit or both (a skip with
+      no filter over it planned under the `FETCH`, a `limitskip none` over
+      the index scan; a skip and a limit over a filtered `FETCH` of several
+      intervals not built, unmeasured), its filter (comparisons
       and `$in`s), skip, limit, a simple projection of top-level fields,
       since 2026-11-26 a sort on one top-level field with or without a
       limit, and since 2026-11-28 on several, with mongod's parallel-arrays
