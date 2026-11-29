@@ -221,11 +221,11 @@ def test_a_group_over_an_id_range_scans_the_clustered_range(rust_mongo: Any) -> 
 # A hint names a clustered collection's key by the name it was created with
 # (mongod 8.2.11, 2026-11-26: `clusteredIndex: {name: "ci"}` is hinted `"ci"`
 # or `{_id: 1}`, and `"_id_"` is refused, BadValue "hint provided does not
-# correspond to an existing index"). `explain` agrees since RM-739; a `find`
-# resolves it in the store, which knows the `_id` index as `_id_` alone.
+# correspond to an existing index"). `explain` agreed since RM-739; a `find`
+# resolved it in the store, which knew the `_id` index as `_id_` alone (RM-821).
 
 
-@pytest.mark.backlog("RM-821")
+@pytest.mark.backlog_fixed("RM-821")
 def test_a_clustered_key_is_hinted_by_its_own_name(rust_mongo: Any) -> None:
     db = rust_mongo[f"cl_{uuid.uuid4().hex[:12]}"]
     db.create_collection("c", clusteredIndex={**_SPEC, "name": "ci"})

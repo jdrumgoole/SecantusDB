@@ -24661,9 +24661,17 @@ impl Storage {
         // `Natural` is the right answer rather than an error: a scan of a
         // missing collection yields nothing, which is exactly the empty result
         // mongod produces.
-        if coll_options(session, db, coll)?.is_none() {
+        let Some(options) = coll_options(session, db, coll)? else {
             return Ok(ResolvedHint::Natural);
-        }
+        };
+        // A clustered collection's `_id` index is hinted by the name it was
+        // created with, and `"_id_"` is then no index (mongod 8.2.11,
+        // 2026-11-26: `clusteredIndex: {.., name: "ci"}` takes `hint("ci")`
+        // and refuses `hint("_id_")` as BadValue). RM-821.
+        let id_name = match options.get("clusteredIndex") {
+            Some(Bson::Document(c)) => c.get_str("name").unwrap_or(ID_INDEX_NAME).to_string(),
+            _ => ID_INDEX_NAME.to_string(),
+        };
         match hint {
             Hint::Name(s) => {
                 // NOT `"$natural"`. mongod takes only the DOCUMENT form
@@ -24674,7 +24682,7 @@ impl Storage {
                 // server. `ResolvedHint::Natural` is still the resolved value
                 // of the document form; only user input of the string is
                 // refused. Mirrors `storage._resolve_hint`.
-                if s == ID_INDEX_NAME {
+                if *s == id_name {
                     return Ok(ResolvedHint::IdIndex);
                 }
                 for (name, _k, _o) in self.visible_indexes(session, db, coll)? {
