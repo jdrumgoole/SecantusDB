@@ -1259,11 +1259,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_db_check_extra_index_keys_remainder, tests/backlog/test_rm_219_diag_query_settings.py::test_apply_ops_other_entries
       Backlog-ID: RM-688
-- [ ] **The FTDC archive writes no periodic metadata.** Since 2026-11-14
-      samples go to `diagnostic.data` in mongod's format (RM-417). Open:
-      mongod 8.2.11 also writes `type: 2` documents, `{start, getParameter,
-      getClusterParameter, end}` in full with `count: 0` after each file's
-      metadata and then only what changed; this server writes none.
+- [ ] **The FTDC archive's periodic metadata is never updated, and two
+      switches that add to the sample are not parameters.** Since
+      2026-11-14 samples go to `diagnostic.data` in mongod's format
+      (RM-417), and since 2026-11-29 each file's metadata is followed by
+      its periodic metadata in full (`type: 2`, `count: 0`, `getParameter`
+      of every runtime-settable parameter and `getClusterParameter: "*"`),
+      as mongod 8.2.11 writes it. Open: mongod then writes `type: 2`
+      documents holding only what changed, counting up, at
+      `diagnosticDataCollectionMetadataCaptureFrequency` (not registered
+      here; the delta shape is unmeasured); this server writes none.
       `diagnosticDataCollectionEnableLatencyHistograms` and
       `diagnosticDataCollectionVerboseTCMalloc`, which add to the sample,
       are not registered (72 here). In `transportLayerStats` mongod also
@@ -1272,7 +1277,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       backlog depth and counts the connections it discards for a client
       that left; macOS mongod reports 0 for both, as this server does
       everywhere (not probed on Linux).
-      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_the_archive_records_the_parameters
+      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_the_sample_switches_are_parameters
       Backlog-ID: RM-690
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep

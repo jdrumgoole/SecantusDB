@@ -569,12 +569,12 @@ def _archive_types(dbpath: str) -> list:
     return types
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_the_archive_records_the_parameters(
     tmp_path: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 opens each archive file with its metadata (`type: 0`)
+    """mongod 8.2.11 opened each archive file with its metadata (`type: 0`)
     and then its periodic metadata (`type: 2`, `{start, getParameter,
     getClusterParameter, end}`, `count: 0`), before the first chunk."""
     dbpath = mongod_rs.admin.command("getCmdLineOpts")["parsed"]["storage"]["dbPath"]
@@ -582,6 +582,31 @@ def test_the_archive_records_the_parameters(
     with rust_mongo_server(store) as rust:
         _latest_sample(rust)
     assert _archive_types(store)[:2] == _archive_types(dbpath)[:2] == [0, 2]
+
+
+@pytest.mark.backlog("RM-690")
+def test_the_sample_switches_are_parameters(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 registers the two FTDC switches that add to the sample,
+    `diagnosticDataCollectionEnableLatencyHistograms` and
+    `diagnosticDataCollectionVerboseTCMalloc`; this server answers 72."""
+
+    def ask(client: Any) -> dict:
+        names = [
+            "diagnosticDataCollectionEnableLatencyHistograms",
+            "diagnosticDataCollectionVerboseTCMalloc",
+        ]
+        out = {}
+        for n in names:
+            try:
+                out[n] = client.admin.command({"getParameter": 1, n: 1}).get(n)
+            except pymongo.errors.OperationFailure as e:
+                out[n] = ("err", e.code)
+        return out
+
+    assert ask(rust_mongo) == ask(mongod_rs)
 
 
 def _set_framework(client: Any, db: str, query: dict, framework: str) -> None:
