@@ -892,10 +892,12 @@ def _db_check_extra_keys_remainder(client: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_db_check_extra_index_keys_remainder(rust_mongo: Any, mongod_rs: Any) -> None:  # noqa: F811
-    """mongod 8.2 runs `extraIndexKeysCheck` over Decimal128 keys and over
-    2dsphere, 2d and wildcard indexes; this server refuses them (115)."""
+    """RM-688 (fixed): as mongod 8.2.11 does, this server ran
+    `extraIndexKeysCheck` over Decimal128 keys (since RM-838) and abandoned it
+    on a 2dsphere, 2d or wildcard index with a health-log warning between its
+    start and stop entries, writing no batch; it had refused them (115)."""
     assert _db_check_extra_keys_remainder(rust_mongo) == _db_check_extra_keys_remainder(mongod_rs)
 
 
@@ -913,10 +915,12 @@ def _apply_ops_other_entries(client: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_apply_ops_other_entries(rust_mongo: Any, mongod_rs: Any) -> None:  # noqa: F811
-    """mongod 8.2 parses `applyOps` `createDatabaseMetadata` and
-    `importCollection` entries; this server refuses them as unknown (115)."""
+    """RM-688 (fixed): as on mongod 8.2.11, an `applyOps`
+    `createDatabaseMetadata` entry applied as a no-op and an `importCollection`
+    entry was parsed as `importCollectionOplogEntry` (40414 for a missing
+    field); this server had refused both as unknown (115)."""
     assert _apply_ops_other_entries(rust_mongo) == _apply_ops_other_entries(mongod_rs)
 
 
