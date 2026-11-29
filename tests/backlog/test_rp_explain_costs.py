@@ -3149,6 +3149,159 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-29): what
+    # else `pull_up_subqueries` does to a JOIN's side (RP-1157) -- a CTE
+    # read once, a view over a view, a view's WHERE on the nullable side
+    # and on the preserved one, and a relation pulled up under a name the
+    # query reads already, which EXPLAIN calls `e_1`.
+    "a left join to a cte read once hashes on its table": (
+        "RP-1157",
+        _REMOVABLE,
+        "explain (costs off) with c as (select * from k) select e.b, c.b from e "
+        "left join c on c.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a left join to a view over a view hashes on its table": (
+        "RP-1157",
+        _PULLED,
+        "explain (costs off) select e.b, kv2.z from e left join kv2 on kv2.z = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a left join to a filtered view filters its table": (
+        "RP-1157",
+        _PULLED,
+        "explain (costs off) select e.b, w.x from e left join kw w on w.x = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a filtered view left joined to a table filters its table": (
+        "RP-1157",
+        _PULLED,
+        "explain (costs off) select e.b, w.x from kw w left join e on w.x = e.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "subqueries over a table the query reads name it apart": (
+        "RP-1157",
+        _REMOVABLE,
+        "explain (costs off) select e.b, s.b, t.b from e left join (select * from e) s "
+        "on s.a = e.a left join (select * from e) t on t.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = e_2.a)",
+            "  ->  Hash Left Join",
+            "        Hash Cond: (e.a = e_1.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on e e_1",
+            "  ->  Hash",
+            "        ->  Seq Scan on e e_2",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-29), found
+    # while working RP-1157: a GROUP BY column of a join is printed
+    # qualified; the server printed its joined-row key, `k<U+001F>b`
+    # (RP-1151, fixed in part with it).
+    "a group key over a join is qualified": (
+        "RP-1151:fixed",
+        _REMOVABLE,
+        "explain (costs off) select k.b, count(*) from e join k on k.a = e.a group by k.b",
+        [
+            "HashAggregate",
+            "  Group Key: k.b",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-29), found
+    # while working RP-1157, each the same written by hand: an inner join
+    # nested in another is one join problem (`deconstruct_jointree`), a
+    # security barrier view's trivial Subquery Scan is removed
+    # (`trivial_subqueryscan`), an outer join's ON constant on its
+    # nullable side is that side's index condition, and a FULL join's
+    # filtered subquery is pulled up with its WHERE on its table's scan.
+    "an inner join nested in another is joined in the cheapest order": (
+        "RP-1325",
+        _REMOVABLE,
+        "explain (costs off) select e.b, k.b from e join (k join u on u.a = k.a) on k.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = u.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on u",
+        ],
+    ),
+    "a left join to a security barrier view scans its table": (
+        "RP-1326",
+        _PULLED,
+        "explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a left join's constant on its nullable side is an index condition": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain (costs off) select e.b, u.b from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Index Scan using u_a on u",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a full join to a filtered subquery filters its table": (
+        "RP-1328",
+        _REMOVABLE,
+        "explain (costs off) select e.b, k.x from e full join "
+        "(select a as x from k where b = 'v1') k on k.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
     "a materialized cte is a cte scan": (
         "RP-1158",
         _REMOVABLE,
@@ -4837,7 +4990,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1104).
     "a group by over a join prints its key": (
-        "RP-1151",
+        "RP-1151:fixed",
         _ANALYSED,
         "explain (costs off) select count(*) from e join k on e.a = k.a group by e.b",
         [
@@ -4848,6 +5001,25 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e",
             "        ->  Hash",
             "              ->  Seq Scan on k",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-29): what
+    # RP-1151 leaves -- under a WHERE constant the class fixes, a sorted
+    # GroupAggregate over the Nested Loop RP-1065 draws.
+    "a group by over a join a constant fixes is a sorted group aggregate": (
+        "RP-1151",
+        _ANALYSED,
+        "explain (costs off) select count(*) from e join k on e.a = k.a where e.a = 3 group by e.b",
+        [
+            "GroupAggregate",
+            "  Group Key: e.b",
+            "  ->  Sort",
+            "        Sort Key: e.b",
+            "        ->  Nested Loop",
+            "              ->  Seq Scan on e",
+            "                    Filter: (a = 3)",
+            "              ->  Index Only Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
         ],
     ),
     "explain verbose of an aggregate prints its output": (
@@ -13709,6 +13881,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1157",
         "RP-1139",
         "RP-1138",
         "RP-1137",
