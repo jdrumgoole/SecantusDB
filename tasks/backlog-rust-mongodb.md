@@ -2723,17 +2723,16 @@ produce the dump it exists for.
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **A `$near`'s `executionStats` leave out its inner scans and count
-      other keys.** Found closing RM-777 (2026-11-24, mongod 8.2.11). For
-      `{flat: {$near: [3, 4]}, t: 1}` over `{flat: "2d", t: 1}` mongod's
-      GEO_NEAR_2D stage lists `inputStages` (one FETCH over IXSCAN for each
-      ring its search read, the equality on `t` as the scan's filter and the
-      ring's covering as its bounds) and examines 87 keys; `secantusd-mdb`
-      lists none and examines 79. The winning plan's root, its index and
-      the stage above it (the FETCH for a clause off the index) are
-      mongod's.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_near_stage_reports_its_inner_scans_and_counts_their_keys
-      Backlog-ID: RM-780
+- [ ] **A `2dsphere` `$near`'s ring scans print `[MinKey, MaxKey]` for
+      the index's other fields.** Found closing RM-780 (2026-11-29, mongod
+      8.2.11). For `{pts: {$near: {$geometry: ...}}, t: 2}` over `{t: 1,
+      pts: "2dsphere"}`, each ring's IXSCAN (in `executionStages` and in the
+      executed `winningPlan`) lists `t: ["[2, 2]"]` on mongod;
+      `secantusd-mdb` scans with that bound but prints `[MinKey, MaxKey]`
+      (`ring_stages` in `explain/exec.rs` renders only the geo field's
+      bounds; the others are sort-key bytes it cannot print yet).
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_rings_scan_lists_the_other_fields_bounds
+      Backlog-ID: RM-857
 - [ ] **A hinted `$near` over a compound `2dsphere` index whose leading
       field no predicate bounds is read nearest first, not in the index's
       key order.** Found closing RM-783 (2026-11-24, mongod 8.2.11). Hinted

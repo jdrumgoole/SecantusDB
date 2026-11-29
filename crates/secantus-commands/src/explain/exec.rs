@@ -1407,7 +1407,16 @@ impl<'a> Run<'a> {
         fixed_extra(self.node, &mut extra);
         let docs = fetched(self.node, self.returned, &mut extra).unwrap_or(self.docs);
         let mut work = None;
-        if let (Node::GeoNear { index, sphere, .. }, Some(near)) = (self.node, &self.near) {
+        if let (
+            Node::GeoNear {
+                index,
+                sphere,
+                scan_filter,
+                ..
+            },
+            Some(near),
+        ) = (self.node, &self.near)
+        {
             let search = &near.0;
             let c = &search.counts;
             work = Some(WorkCounts {
@@ -1417,7 +1426,7 @@ impl<'a> Run<'a> {
                 eof: c.eof,
                 ..WorkCounts::default()
             });
-            near_extra(index, *sphere, search, &mut extra);
+            near_extra(index, *sphere, scan_filter.as_ref(), search, &mut extra);
         }
         let children: Vec<Stats> = self.inputs.iter().map(Run::stats).collect();
         // mongod's LimitStage passes each work of its input through and
@@ -1450,7 +1459,13 @@ impl<'a> Run<'a> {
 /// A GEO_NEAR stage's `searchIntervals` (the rings it finished) and
 /// `inputStages` (each ring's FETCH over its IXSCAN), as mongod 8.2.11
 /// reports them.
-fn near_extra(index: &IndexInfo, sphere: bool, search: &NearSearch<()>, extra: &mut Document) {
+fn near_extra(
+    index: &IndexInfo,
+    sphere: bool,
+    scan_filter: Option<&Document>,
+    search: &NearSearch<()>,
+    extra: &mut Document,
+) {
     let rings = &search.counts.intervals;
     // A ring is listed from when it is buffered, the one being handed out
     // with what it has returned so far.
@@ -1468,7 +1483,15 @@ fn near_extra(index: &IndexInfo, sphere: bool, search: &NearSearch<()>, extra: &
         .collect();
     let stages: Vec<Bson> = rings
         .iter()
-        .map(|i| Bson::Document(ring_stages(index, sphere, search.counts.multikey, i)))
+        .map(|i| {
+            Bson::Document(ring_stages(
+                index,
+                sphere,
+                scan_filter,
+                search.counts.multikey,
+                i,
+            ))
+        })
         .collect();
     extra.insert("searchIntervals", intervals);
     extra.insert("inputStages", stages);
@@ -1487,9 +1510,18 @@ fn common(out: &mut Document, n: i64, works: i64, advanced: i64, need_time: i64)
 }
 
 /// One ring's FETCH over its IXSCAN.
-fn ring_stages(index: &IndexInfo, sphere: bool, multikey: bool, ring: &IntervalCounts) -> Document {
+fn ring_stages(
+    index: &IndexInfo,
+    sphere: bool,
+    scan_filter: Option<&Document>,
+    multikey: bool,
+    ring: &IntervalCounts,
+) -> Document {
     let s = &ring.scan;
     let mut scan = bson::doc! { "stage": "IXSCAN" };
+    if let Some(f) = scan_filter {
+        scan.insert("filter", f.clone());
+    }
     common(&mut scan, s.advanced, s.works, s.advanced, s.need_time);
     scan.insert("keyPattern", index.key.clone());
     scan.insert("indexName", index.name.clone());

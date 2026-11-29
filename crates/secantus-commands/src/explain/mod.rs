@@ -2019,6 +2019,83 @@ fn tried_plans(s: &Shape, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
         .collect()
 }
 
+/// mongod builds an executed explain's `winningPlan` from the stages that
+/// ran, so a GEO_NEAR stage lists there the FETCH over IXSCAN of each ring
+/// it searched, without their counts (measured 8.2.11, RM-780); the
+/// `queryPlanner` verbosity, which runs nothing, lists none.
+fn near_stages_into_plan(planner: &mut Document, executed: &Document) {
+    fn walk(plan: &mut Document, ran: &Document) {
+        let near = matches!(
+            plan.get_str("stage"),
+            Ok("GEO_NEAR_2D" | "GEO_NEAR_2DSPHERE")
+        );
+        if near && ran.get_str("stage") == plan.get_str("stage") {
+            if let Ok(rings) = ran.get_array("inputStages") {
+                let listed: Vec<Bson> = rings
+                    .iter()
+                    .filter_map(Bson::as_document)
+                    .map(|r| Bson::Document(without_counts(r)))
+                    .collect();
+                plan.insert("inputStages", listed);
+            }
+            return;
+        }
+        if let (Ok(p), Ok(r)) = (
+            plan.get_document_mut("inputStage"),
+            ran.get_document("inputStage"),
+        ) {
+            walk(p, r);
+        }
+        if let (Ok(ps), Ok(rs)) = (
+            plan.get_array_mut("inputStages"),
+            ran.get_array("inputStages"),
+        ) {
+            for (p, r) in ps.iter_mut().zip(rs) {
+                if let (Bson::Document(p), Bson::Document(r)) = (p, r) {
+                    walk(p, r);
+                }
+            }
+        }
+    }
+    fn without_counts(stage: &Document) -> Document {
+        const COUNTS: [&str; 15] = [
+            "nReturned",
+            "executionTimeMillisEstimate",
+            "works",
+            "advanced",
+            "needTime",
+            "needYield",
+            "saveState",
+            "restoreState",
+            "isEOF",
+            "keysExamined",
+            "seeks",
+            "dupsTested",
+            "dupsDropped",
+            "docsExamined",
+            "alreadyHasObj",
+        ];
+        let mut out = Document::new();
+        for (k, v) in stage {
+            if COUNTS.contains(&k.as_str()) {
+                continue;
+            }
+            let v = match v {
+                Bson::Document(d) if k == "inputStage" => Bson::Document(without_counts(d)),
+                other => other.clone(),
+            };
+            out.insert(k.clone(), v);
+        }
+        out
+    }
+    if let (Ok(plan), Ok(ran)) = (
+        planner.get_document_mut("winningPlan"),
+        executed.get_document("executionStages"),
+    ) {
+        walk(plan, ran);
+    }
+}
+
 fn execution_stats(
     plan: &Node,
     stats: &Stats,
@@ -2789,25 +2866,26 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         }
         run
     });
+    let mut planner = planner;
+    let executed = stats
+        .as_ref()
+        .map(|st| execution_stats(&plan, st, verbosity, &tried, cache.as_ref()));
+    if let Some(e) = &executed {
+        near_stages_into_plan(&mut planner, e);
+    }
     let mut reply = doc! { "explainVersion": "1" };
     if s.rest.is_empty() && !union::nested() && r.geo_near.is_none() {
         reply.insert("queryPlanner", planner);
-        if let Some(st) = &stats {
-            reply.insert(
-                "executionStats",
-                execution_stats(&plan, st, verbosity, &tried, cache.as_ref()),
-            );
+        if let Some(e) = executed {
+            reply.insert("executionStats", e);
         }
         reply.insert("command", r.echo.clone());
         reply.insert("serverInfo", server_info(ctx));
         reply.insert("serverParameters", server_parameters(true));
     } else {
         let mut cursor = doc! { "queryPlanner": planner };
-        if let Some(st) = &stats {
-            cursor.insert(
-                "executionStats",
-                execution_stats(&plan, st, verbosity, &tried, cache.as_ref()),
-            );
+        if let Some(e) = executed {
+            cursor.insert("executionStats", e);
         }
         let counted = |stage: &mut Document, n: i64| {
             stage.insert("nReturned", Bson::Int64(n));

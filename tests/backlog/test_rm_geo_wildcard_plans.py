@@ -198,14 +198,16 @@ def test_a_near_over_a_compound_2dsphere_index_without_a_single_interval_is_refu
             assert got[0] == "ok", (q, got)
 
 
-@pytest.mark.backlog("RM-780")
+@pytest.mark.backlog_fixed("RM-780")
 def test_a_near_stage_reports_its_inner_scans_and_counts_their_keys(
     mongod: Any, rust_mongo: Any
 ) -> None:
-    """mongod's `executionStats` for `{flat: {$near: [3, 4]}, t: 1}` show the
-    GEO_NEAR_2D stage's `inputStages` (one FETCH over IXSCAN per ring it
-    searched, the equality on `t` as the scan's filter) and 87 keys examined;
-    `secantusd-mdb` shows no `inputStages` and 79 keys."""
+    """mongod's `executionStats` for `{flat: {$near: [3, 4]}, t: 1}` list
+    in the winning plan the GEO_NEAR_2D stage's `inputStages` (one FETCH
+    over IXSCAN per ring it searched) and examine 87 keys; `secantusd-mdb`
+    listed none and examined 79: its density estimate scanned the centre's
+    neighbouring cells unsorted, missed the entry at level 7 and began
+    with a ring twice mongod's."""
     flt = {"flat": {"$near": [3, 4]}, "t": 1}
     answers = []
     for client in (mongod, rust_mongo):
@@ -218,6 +220,52 @@ def test_a_near_stage_reports_its_inner_scans_and_counts_their_keys(
                 reply["executionStats"]["totalKeysExamined"],
             )
         )
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog_fixed("RM-780")
+def test_an_executed_flat_near_plan_lists_each_rings_scan_as_mongod_does(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11's executed `winningPlan` of a `$near` over `{flat:
+    "2d", t: 1}` lists every ring's FETCH over IXSCAN without counts, the
+    predicates on `t` as each IXSCAN's `filter`; the `queryPlanner`
+    verbosity lists none. Each plan, whole, is mongod's."""
+    queries = [
+        {"flat": {"$near": [3, 4]}},
+        {"flat": {"$near": [3, 4]}, "t": 1},
+        {"flat": {"$near": [3, 4]}, "t": {"$gt": 0, "$lt": 3}},
+        {"flat": {"$near": [3, 4]}, "t": {"$gt": 0}, "z": 1},
+    ]
+    answers = []
+    for client in (mongod, rust_mongo):
+        coll = _load(client)
+        answers.append(
+            [
+                _winning(coll, q, v)["queryPlanner"]["winningPlan"]
+                for q in queries
+                for v in ("queryPlanner", "executionStats")
+            ]
+        )
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-857")
+def test_a_sphere_near_rings_scan_lists_the_other_fields_bounds(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11's ring IXSCANs under a GEO_NEAR_2DSPHERE over `{t: 1,
+    pts: "2dsphere"}` for `{pts: {$near: ...}, t: 2}` list `t`'s bounds as
+    `["[2, 2]"]`; `secantusd-mdb` lists `["[MinKey, MaxKey]"]` (its scans
+    are bounded; only the rendering is wrong)."""
+    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": 2}
+    answers = []
+    for client in (mongod, rust_mongo):
+        stages = _winning(_load(client), flt, "executionStats")["executionStats"]
+        near = stages["executionStages"]
+        while near["stage"] != "GEO_NEAR_2DSPHERE":
+            near = near["inputStage"]
+        answers.append([r["inputStage"]["indexBounds"]["t"] for r in near["inputStages"]])
     assert answers[1] == answers[0]
 
 
