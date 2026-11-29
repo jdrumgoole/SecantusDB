@@ -2723,18 +2723,6 @@ produce the dump it exists for.
       bounds; the others are sort-key bytes it cannot print yet).
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_rings_scan_lists_the_other_fields_bounds
       Backlog-ID: RM-857
-- [ ] **A hinted `$near` over a compound `2dsphere` index whose leading
-      field no predicate bounds is read nearest first, not in the index's
-      key order.** Found closing RM-783 (2026-11-24, mongod 8.2.11). Hinted
-      to `{t: 1, pts: "2dsphere"}`, a `$near` with `{z: 3}`, `t` under
-      `$ne` or no other predicate is planned by mongod as a FETCH over a
-      whole-index IXSCAN (bounds `[MinKey, MaxKey]` on both fields, the
-      `$near` the fetch's filter) and returns the documents in the index's
-      key order (`[12, 48, 21, 57, 30, 3, 39]` for `{z: 3}`).
-      `secantusd-mdb` returns them nearest first, and `explain` shows
-      GEO_NEAR_2DSPHERE for `t: {$ne: 2}`.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_hinted_near_over_an_unbounded_leading_field_scans_the_whole_index
-      Backlog-ID: RM-785
 - [ ] **A `$nearSphere` on a GeoJSON point with no `$geometry` is
       refused.** Found closing RM-787 (2026-11-28, mongod 8.2.11). mongod
       reads `{t: 2, pts: {$nearSphere: {type: "Point", coordinates: [5,

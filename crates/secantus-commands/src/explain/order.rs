@@ -1458,6 +1458,10 @@ pub(crate) fn near_stream(
     if !storage.can_stream(ask.db, ask.coll)? || ask.sort.is_some_and(|s| !s.is_empty()) {
         return Ok(None);
     }
+    // A hinted scan of the whole index is no near search: read in full.
+    if hinted.is_some() && hinted_near_scans_whole_index(storage, ask, &near)? {
+        return Ok(None);
+    }
     let index = match hinted {
         Some(ix) => Some(ix),
         None => geo::near_index(storage, ask.db, ask.coll, &near.field, &near.near)?,
@@ -1537,6 +1541,27 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     if let Some(near) = &near {
         if via.take().is_some() {
             rows.sort_unstable_by_key(|(recordid, _)| recordid.clone());
+        }
+        // Hinted to a geo index whose leading field no predicate bounds,
+        // mongod plans no near search but a FETCH over a scan of the whole
+        // index, the `$near` its filter: the documents come in the index's
+        // key order, not nearest first (measured 8.2.11, 2026-11-29, RM-785).
+        if let Some(ix) = &near_index {
+            if hinted_near_scans_whole_index(storage, ask, near)? {
+                // Its bounds are `[MinKey, MaxKey]` on every field, whatever
+                // the query: the scan is asked with no predicate.
+                let scan = geo::scan(
+                    storage,
+                    ask.db,
+                    ask.coll,
+                    &Document::new(),
+                    Some(ix.clone()),
+                    true,
+                )?;
+                if let Some(ordered) = scan.and_then(|scan| scan.order(rows.clone())) {
+                    return Ok(Some(sorted_over(storage, ordered, ask)?));
+                }
+            }
         }
         let index = match near_index {
             Some(ix) => Some(ix),
@@ -3143,4 +3168,26 @@ pub(crate) fn find_counted(
         docs_examined: all.docs_examined,
         sort_input: stream.take_sort_input(),
     }))
+}
+
+/// Whether a `$near` hinted to a geo index is planned by mongod as a scan of
+/// the whole index: no predicate bounds a field ahead of the geo one, the
+/// case it refuses unhinted (`plan::near_refusal`; RM-783, RM-785).
+fn hinted_near_scans_whole_index(
+    storage: &dyn Storage,
+    ask: &Ask<'_>,
+    near: &crate::near::Found,
+) -> Result<bool, StorageError> {
+    let catalog = crate::explain::catalog_of_collection(storage, ask.db, ask.coll)?;
+    let canonical = crate::explain::parsed_query(ask.filter);
+    let implies = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    Ok(crate::explain::near_refusal(
+        &canonical,
+        &near.field,
+        &near.near,
+        &catalog,
+        &implies,
+        ask.collation,
+    )
+    .is_some())
 }
