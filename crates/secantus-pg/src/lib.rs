@@ -62988,6 +62988,7 @@ impl PgHandler {
                         name: String::new(),
                         field: "\u{1f}no_key".into(),
                         expr: None,
+                        explain: None,
                         pg_type: "int4".into(),
                         typmod: -1,
                     }]
@@ -63299,6 +63300,7 @@ impl PgHandler {
                     name: String::new(),
                     field: "\u{1f}no_key".into(),
                     expr: None,
+                    explain: None,
                     pg_type: "int4".into(),
                     typmod: -1,
                 }]

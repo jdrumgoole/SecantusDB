@@ -3220,10 +3220,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1108): a computed group key prints as its expression, and over
-    # two keys PostgreSQL sorts below a GroupAggregate.
+    # RP-1108): a computed group key prints as its expression (it printed
+    # its output column's name), and over two keys PostgreSQL sorts below
+    # a GroupAggregate.
     "a hash aggregate over a computed key prints the expression": (
-        "RP-1162",
+        "RP-1162:fixed",
         _ANALYSED,
         "explain (costs off) select length(e.b), count(*) from e group by length(e.b)",
         ["HashAggregate", "  Group Key: length(b)", "  ->  Seq Scan on e"],
@@ -9998,9 +9999,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # A grouped sum over an expression above an InitPlan's scan, measured
-    # on 15.20 (RP-440): the argument's own cost is not priced.
+    # on 15.20 (RP-440): the argument's cost was not priced.
     "a grouped sum of an expression above an initplan's scan is priced": (
-        "RP-440",
+        "RP-440:fixed",
         _ANALYSED,
         "explain select b, sum(a + 1) from e where a > (select 5) group by b",
         [
@@ -10013,9 +10014,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # A GROUP BY of an expression above an InitPlan's scan, measured on
-    # 15.20 (RP-440).
+    # 15.20 (RP-440): it was unpriced, its key printed `upper`.
     "a group by of an expression above an initplan's scan is priced": (
-        "RP-440",
+        "RP-440:fixed",
         _ANALYSED,
         "explain select upper(b), count(*) from e where a > (select 5) group by upper(b)",
         [
@@ -10025,6 +10026,63 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
             "  ->  Seq Scan on e  (cost=0.00..18.33 rows=333 width=32)",
             "        Filter: (a > $0)",
+        ],
+    ),
+    # Two identical sums of an expression share one transition state
+    # (`find_compatible_agg`), its argument priced once; measured on 15.20
+    # (RP-440).
+    "two identical sums of an expression above an initplan's scan share a state": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select b, sum(a + 1), sum(a + 1) from e where a > (select 5) group by b",
+        [
+            "HashAggregate  (cost=20.01..20.11 rows=10 width=19)",
+            "  Group Key: e.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=333 width=7)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    # A column key beside an operator expression key, the groups counted
+    # over both columns, measured on 15.20 (RP-440).
+    "a column and an expression key above an initplan's scan are priced": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select b, a % 3, count(*) from e where a > (select 5) group by b, a % 3",
+        [
+            "HashAggregate  (cost=20.84..25.00 rows=333 width=15)",
+            "  Group Key: e.b, (e.a % 3)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..18.33 rows=333 width=7)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    # A plain aggregate of an expression over an InitPlan's scan, measured
+    # on 15.20 (RP-440): it was unpriced.
+    "a plain sum of an expression over an initplan's scan is priced": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select sum(a + 1), count(*) from e where a > (select 5)",
+        [
+            "Aggregate  (cost=20.01..20.02 rows=1 width=16)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=333 width=4)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    # A GROUP BY of an expression with no InitPlan, measured on 15.20
+    # (RP-1310).
+    "a group by of an expression is priced": (
+        "RP-1310",
+        _ANALYSED,
+        "explain select upper(b), count(*) from e group by upper(b)",
+        [
+            "HashAggregate  (cost=22.50..22.62 rows=10 width=40)",
+            "  Group Key: upper(b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=32)",
         ],
     ),
     # A grouped sum above an InitPlan's scan of a table with an index the
@@ -13038,6 +13096,23 @@ def fresh_db(dsn: str) -> str:
 def test_plan(name: str, rust_pg: Any) -> None:
     _, setup, query, expected = SCENARIOS[name]
     assert run(fresh_db(_dsn(rust_pg)), setup, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1162")
+@pytest.mark.parametrize(
+    ("query", "key"),
+    [
+        ("select upper(b), count(*) from e group by upper(b)", "upper(b)"),
+        ("select a % 3, count(*) from e group by a % 3", "(a % 3)"),
+        ("select b, a + 1, count(*) from e group by b, a + 1", "b, (a + 1)"),
+    ],
+)
+def test_expression_group_key_is_printed(query: str, key: str, rust_pg: Any) -> None:
+    """An expression GROUP BY key printed as its output name (`Group Key:
+    upper`); PostgreSQL 15.20 prints the expression. These plans are still
+    unpriced (RP-1310), so only the key's line is compared (RP-1162)."""
+    plan = run(fresh_db(_dsn(rust_pg)), _ANALYSED, "explain " + query)
+    assert plan[1] == f"  Group Key: {key}"
 
 
 # Run in autocommit, as VACUUM cannot run in a transaction block.

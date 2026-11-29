@@ -6039,39 +6039,37 @@ impl PgHandler {
         if !(plain_counts && simple_sub && shaped) {
             return;
         }
-        let fields: Vec<String> =
-            agg.items
-                .iter()
-                .filter_map(|it| it.field.clone())
-                .fold(Vec::new(), |mut v, f| {
-                    if !v.contains(&f) {
-                        v.push(f);
-                    }
-                    v
-                });
+        let Some(clause) = agg_clause_costs_of(&agg.items) else {
+            return;
+        };
         let Some(scan) =
-            self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &fields)
+            self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &clause.reads)
         else {
             return;
         };
-        let Some((startup, total, rows, w)) = plain_agg_estimate(scan, &agg.items) else {
-            return;
-        };
+        let (startup, total, rows, w) = plain_agg_estimate_of(scan, &clause);
         let mut scan_node = tree.children[0].children.remove(0);
         scan_node.estimate = Some(scan);
         tree.children[0] = scan_node;
         tree.estimate = Some((startup + init_cost, total + init_cost, rows, w));
     }
 
-    /// Aggregates of stored columns grouped by stored columns over one
-    /// user table whose WHERE reads InitPlans (RP-440): the merged FROM
-    /// subquery leaves a HashAggregate straight over the scan, priced by
-    /// `cost_agg` (AGG_HASHED) with `get_agg_clause_costs`' sums
-    /// (`agg_clause_costs`) where `add_paths_to_grouping_rel` keeps it over
-    /// a Sort and GroupAggregate. The same limits as the grouped count
-    /// without an InitPlan: no index on the table, each key projected once,
-    /// and few enough groups that the hash table fits `hash_mem`. The keys
-    /// are qualified, as the InitPlan lengthens the range table.
+    /// Aggregates grouped over one user table whose WHERE reads InitPlans
+    /// (RP-440): the merged FROM subquery leaves a HashAggregate straight
+    /// over the scan, priced by `cost_agg` (AGG_HASHED) with
+    /// `get_agg_clause_costs`' sums (`agg_clause_costs_of`, an aggregate's
+    /// expression argument priced per input row) where
+    /// `add_paths_to_grouping_rel` keeps it over a Sort and GroupAggregate.
+    /// A key is a stored column or an expression: `make_group_input_target`
+    /// leaves an expression key whole in the scan's target list, which
+    /// computes it per output row (`cost_seqscan`'s `pathtarget` cost) and
+    /// returns its value rather than the columns it reads, the output
+    /// target prices it again once a group, and `estimate_num_groups`
+    /// counts the groups of the columns it reads.
+    /// The same limits as the grouped count without an InitPlan: no index
+    /// on the table, each key projected once, and few enough groups that
+    /// the hash table fits `hash_mem`. The keys are qualified, as the
+    /// InitPlan lengthens the range table.
     fn init_plan_grouped_aggs(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -6087,10 +6085,9 @@ impl PgHandler {
             && tree.children[0].children.len() == 1
             && tree.children[0].children[0].children.is_empty()
             && tree.children[0].children[0].name == format!("Seq Scan on {}", sel.table);
-        let Some((calls, finals, agg_width)) = agg_clause_costs(&agg.items) else {
+        let Some(clause) = agg_clause_costs_of(&agg.items) else {
             return;
         };
-        let keys: Vec<String> = agg.group_by.iter().map(|k| k.field.clone()).collect();
         let projected = |i: usize| {
             agg.select
                 .iter()
@@ -6102,11 +6099,18 @@ impl PgHandler {
             .index_relations()
             .iter()
             .any(|ix| ix.table.name == sel.table);
+        let keys = &agg.group_by;
+        let same =
+            |a: &secantus_pgplan::GroupKey, b: &secantus_pgplan::GroupKey| match (&a.expr, &b.expr)
+            {
+                (None, None) => a.field == b.field,
+                (Some(x), Some(y)) => x == y || (a.explain.is_some() && a.explain == b.explain),
+                _ => false,
+            };
         if !(shaped
             && !indexed
             && !keys.is_empty()
-            && agg.group_by.iter().all(|k| k.expr.is_none())
-            && (1..keys.len()).all(|i| !keys[..i].contains(&keys[i]))
+            && (1..keys.len()).all(|i| !keys[..i].iter().any(|k| same(k, &keys[i])))
             && (0..keys.len()).all(projected)
             && agg.select.len() == keys.len() + agg.items.len()
             && (0..agg.items.len())
@@ -6126,23 +6130,62 @@ impl PgHandler {
         {
             return;
         }
-        let mut fields = keys.clone();
-        for f in agg.items.iter().filter_map(|it| it.field.clone()) {
-            if !fields.contains(&f) {
-                fields.push(f);
+        let alias = crate::explain::display_alias(&sel.table);
+        // The bare keys' fields, the columns the groups are counted over,
+        // each key's printed text, and the expression keys' cost and width.
+        let (mut plain, mut vars, mut printed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut key_cost, mut key_width) = (0.0, 0i64);
+        for k in keys {
+            match &k.expr {
+                None => {
+                    plain.push(k.field.clone());
+                    if !vars.contains(&k.field) {
+                        vars.push(k.field.clone());
+                    }
+                    printed.push(format!("{alias}.{}", k.field));
+                }
+                Some(e @ secantus_pgplan::ColumnExpr::Row { fields, .. }) => {
+                    let (Some((cost, width)), Some((_, text))) =
+                        (row_entry_cost(e), k.explain.clone())
+                    else {
+                        return;
+                    };
+                    if fields.is_empty() {
+                        return;
+                    }
+                    key_cost += cost;
+                    key_width += width;
+                    for (_, f, _) in fields {
+                        if !vars.contains(f) {
+                            vars.push(f.clone());
+                        }
+                    }
+                    printed.push(text);
+                }
+                Some(_) => return,
             }
         }
-        let (Some(scan), Some(keyed)) = (
+        let mut fields = plain.clone();
+        for f in &clause.reads {
+            if !fields.contains(f) {
+                fields.push(f.clone());
+            }
+        }
+        let (Some(mut scan), Some(keyed)) = (
             self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &fields),
-            self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &keys),
+            self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &plain),
         ) else {
             return;
         };
-        let Some(groups) = self.distinct_groups_over(&sel.table, &sel.filter, &keys, Some(scan.2))
+        scan.1 += key_cost * scan.2;
+        scan.3 += key_width;
+        let Some(groups) = self.distinct_groups_over(&sel.table, &sel.filter, &vars, Some(scan.2))
         else {
             return;
         };
-        let aggs = secantus_pgplan::costsize::AggCosts::simple(calls, finals);
+        let mut aggs = secantus_pgplan::costsize::AggCosts::simple(clause.calls, clause.finals);
+        aggs.trans_per_tuple +=
+            secantus_pgplan::costsize::CPU_OPERATOR_COST * f64::from(clause.arg_ops);
         if groups > 50_000.0
             || secantus_pgplan::costsize::sorted_grouping_wins(
                 scan.1,
@@ -6162,14 +6205,15 @@ impl PgHandler {
             keys.len(),
             Some(aggs),
         );
-        let (rows, w) = (groups, keyed.3 + agg_width);
+        // The output target holds each expression key whole, which
+        // `set_pathtarget_cost_width` prices once a group (`create_agg_path`).
+        let total = total + key_cost * groups;
+        let (rows, w) = (groups, keyed.3 + key_width + clause.width);
         let mut scan_node = tree.children[0].children.remove(0);
         scan_node.estimate = Some(scan);
         tree.children[0] = scan_node;
-        let alias = crate::explain::display_alias(&sel.table);
-        let qualified: Vec<String> = keys.iter().map(|k| format!("{alias}.{k}")).collect();
         for d in tree.details.iter_mut().filter(|(k, _)| k == "Group Key") {
-            d.1 = qualified.join(", ");
+            d.1 = printed.join(", ");
         }
         tree.estimate = Some((startup + init_cost, total + init_cost, rows, w));
     }
@@ -7661,6 +7705,17 @@ pub(crate) fn plain_agg_estimate(
     Some((startup, startup + CPU_TUPLE_COST, 1.0, width))
 }
 
+/// `plain_agg_estimate` from `agg_clause_costs_of`' sums: each input row
+/// also evaluates the aggregates' expression arguments (RP-440).
+pub(crate) fn plain_agg_estimate_of(input: Estimate, clause: &AggClauseCosts) -> Estimate {
+    const CPU_OPERATOR_COST: f64 = 0.0025;
+    const CPU_TUPLE_COST: f64 = 0.01;
+    let (_, in_total, rows, _) = input;
+    let per_row = (clause.calls as f64 + f64::from(clause.arg_ops)) * CPU_OPERATOR_COST;
+    let startup = in_total + per_row * rows + CPU_OPERATOR_COST * clause.finals as f64;
+    (startup, startup + CPU_TUPLE_COST, 1.0, clause.width)
+}
+
 /// `get_agg_clause_costs` over `items`, as `(transition calls, final
 /// calls, width)`: each distinct call's transition function (`procost` 1)
 /// runs once an input row and its final function, where `pg_aggregate`
@@ -7671,17 +7726,40 @@ pub(crate) fn plain_agg_estimate(
 /// a DISTINCT, a FILTER, an ORDER BY, or a function outside the list
 /// below.
 pub(crate) fn agg_clause_costs(items: &[secantus_pgplan::AggItem]) -> Option<(usize, usize, i64)> {
+    if items.iter().any(|it| it.expr.is_some()) {
+        return None;
+    }
+    let c = agg_clause_costs_of(items)?;
+    Some((c.calls, c.finals, c.width))
+}
+
+/// `get_agg_clause_costs` over `items`, with an aggregate's argument an
+/// expression `column_expr_cost` prices (RP-440): `cost_qual_eval_node`
+/// of each distinct transition state's arguments is added to the
+/// per-input-row cost, in operators (`arg_ops`), and the stored fields
+/// those arguments read, which the scan below returns, are `reads`; a
+/// bare column argument reads its field. `None` as `agg_clause_costs`
+/// otherwise.
+pub(crate) struct AggClauseCosts {
+    pub calls: usize,
+    pub finals: usize,
+    pub arg_ops: u32,
+    pub width: i64,
+    pub reads: Vec<String>,
+}
+
+pub(crate) fn agg_clause_costs_of(items: &[secantus_pgplan::AggItem]) -> Option<AggClauseCosts> {
     use secantus_pgplan::AggFunc;
     if items.is_empty() {
         return None;
     }
     let facts = crate::catalog_facts::builtin();
-    let (mut finals, mut width) = (0usize, 0i64);
-    let mut seen: Vec<(AggFunc, Option<&str>)> = Vec::new();
+    let (mut finals, mut width, mut arg_ops) = (0usize, 0i64, 0u32);
+    let mut reads: Vec<String> = Vec::new();
+    let mut seen: Vec<(AggFunc, Option<&str>, Option<String>)> = Vec::new();
     let mut distinct_calls = 0usize;
     for it in items {
-        if it.expr.is_some()
-            || it.expr2.is_some()
+        if it.expr2.is_some()
             || it.field2.is_some()
             || it.distinct
             || it.filter.is_some()
@@ -7714,17 +7792,46 @@ pub(crate) fn agg_clause_costs(items: &[secantus_pgplan::AggItem]) -> Option<(us
                 .is_some_and(|p| p.kind == 'a' && p.args == args)
         })?;
         let (_, fin, _) = facts.aggregates.get(&oid).copied()?;
-        let call = (it.func, it.field.as_deref());
+        // An expression's hidden slot is the item's own, so identical
+        // calls are matched by the expression, its locations erased.
+        let (ops, read) = match &it.expr {
+            Some(e) => {
+                let (ops, read) = column_expr_cost(e)?;
+                (ops, read)
+            }
+            None => (0, it.field.iter().cloned().collect()),
+        };
+        let call = match &it.expr {
+            Some(secantus_pgplan::ColumnExpr::Row { expr, fields, .. }) => (
+                it.func,
+                None,
+                Some(format!("{}|{fields:?}", secantus_pgplan::node_print(expr))),
+            ),
+            Some(_) => return None,
+            None => (it.func, it.field.as_deref(), None),
+        };
         if !seen.contains(&call) {
             seen.push(call);
             distinct_calls += 1;
+            arg_ops += ops;
             if fin != 0 {
                 finals += 1;
             }
         }
+        for f in read {
+            if !reads.contains(&f) {
+                reads.push(f);
+            }
+        }
         width += type_width(&secantus_pgplan::aggregate_item_type(it), -1);
     }
-    Some((distinct_calls, finals, width))
+    Some(AggClauseCosts {
+        calls: distinct_calls,
+        finals,
+        arg_ops,
+        width,
+        reads,
+    })
 }
 
 /// A HashAggregate's estimate for a GROUP BY of `ncols` keys with `n`
