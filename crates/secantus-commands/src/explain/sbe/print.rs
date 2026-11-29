@@ -214,16 +214,13 @@ fn expr(e: &Expr, out: &mut Out) {
             out.push(", int32)");
         }
         Expr::InList(s, _) => out.push(&format!("s{s}")),
-        Expr::ObjSpec { fields, open } => {
-            let (shape, ret) = if *open {
-                ("Open", "RetInput")
+        Expr::ObjSpec { fields, open, top } => {
+            let spec = obj_spec(fields, *open);
+            if *top {
+                out.push(&format!("MakeObjSpec({spec}, 0)"));
             } else {
-                ("Closed", "RetNothing")
-            };
-            out.push(&format!(
-                "MakeObjSpec([{}], {shape}, {ret}, 0)",
-                fields.join(", ")
-            ));
+                out.push(&format!("MakeObjSpec({spec})"));
+            }
         }
         Expr::SetSpec(names) => {
             let sets: Vec<String> = names
@@ -962,6 +959,24 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             out.insert("spilledDataStorageSize", 0_i32);
         }
     }
+}
+
+/// A `MakeObjSpec`'s fields and shape, `[d = MakeObj([e], Closed,
+/// RetNothing), y], Closed, RetNothing`, a path's inner levels nested.
+fn obj_spec(fields: &[super::expr::SpecField], open: bool) -> String {
+    let (shape, ret) = if open {
+        ("Open", "RetInput")
+    } else {
+        ("Closed", "RetNothing")
+    };
+    let names: Vec<String> = fields
+        .iter()
+        .map(|f| match &f.sub {
+            None => f.name.clone(),
+            Some(sub) => format!("{} = MakeObj({})", f.name, obj_spec(sub, open)),
+        })
+        .collect();
+    format!("[{}], {shape}, {ret}", names.join(", "))
 }
 
 #[cfg(test)]

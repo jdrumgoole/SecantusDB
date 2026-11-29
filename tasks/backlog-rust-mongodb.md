@@ -1303,11 +1303,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       limit, and since 2026-11-28 on several, with mongod's parallel-arrays
       check, or with a skip, alone or with a limit, and with a simple
       projection under or over it, and since 2026-11-28 an unsorted simple
-      projection under both a skip and a limit (`explain/sbe/find.rs`).
-      Also not built: a sort on a path (`traverseP` with
-      `getNonLeafSortKeyAsc`); an `$in` holding null
-      (mongod's `typeMatch` program), and a
-      projection of a path or a computed field. For an `aggregate` (RM-542) the `$addFields`
+      projection under both a skip and a limit, and a projection of paths
+      (`PROJECTION_DEFAULT`, nested `MakeObj` specs), over the sort when
+      sorted (`explain/sbe/find.rs`). Also not built: a sort on a path
+      (`traverseP` with `getNonLeafSortKeyAsc`); a computed field in a
+      projection; a sorted projection of paths that keeps a sort key or
+      keeps one field (unmeasured). For an `aggregate` (RM-542) the `$addFields`
       after its query are built when they set new top-level fields to
       constants or one field path; an `aggregate` whose query is sorted or
       `$project`ed, or whose `$addFields` compute, is explained classic
@@ -1681,18 +1682,18 @@ Still different, all 77:
       9729 for `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`,
       `a_1_c_1` and `b_1_c_1`, sized 2026-11-28). A top-level
       `$jsonSchema` beside indexed clauses is sized too (3260, measured
-      2026-11-28). mongod 8.2.11 sizes every entry; this server leaves the
-      field out for a pushed-down clause that is not one plain predicate
-      or that also sets its own index's bounds, an `$or` branch read
-      through `AND_SORTED`, a `$not` over several predicates (3618 for
-      `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt: 1, $lt: 90}}}` over
-      `a_1` and `c_1`), an `AND_SORTED` winner, and an object `$elemMatch` over several
+      2026-11-28), and an untagged `$not` over several predicates (a `NOR`
+      over an `AND`, 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt:
+      1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
+      entry; this server leaves the field out for a pushed-down clause
+      that is not one plain predicate or that also sets its own index's
+      bounds, an `$or` branch read through `AND_SORTED`, an `AND_SORTED` winner, and an object `$elemMatch` over several
       predicates read from its index (untagged it is an `ELEM_MATCH_OBJECT`
       over an `AND`, 3486 for `{a: {$lt: 5}, d: {$elemMatch: {e: {$lt: 2},
       f: null}}}` read from `a_1`, sized 2026-11-28; no measured figure yet
       says how the `AND` is tagged when `d.e_1` wins). Found 2026-11-14
       (RM-436).
-      Verify: tests/backlog/test_rm_found_2026_11_08_rm341.py::test_a_not_of_several_predicates_reports_its_size
+      Verify: none -- the remaining shapes have no measured mongod figure yet; probe one, then pin it in a gap test
       Backlog-ID: RM-694
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13

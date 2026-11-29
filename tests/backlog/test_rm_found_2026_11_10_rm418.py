@@ -109,6 +109,17 @@ BUILT_FINDS = [
     _find(filter={"x": {"$in": [1, 2]}}, projection={"y": 1}),
     _find(filter={"x": 1}, projection={"y": 1}, skip=1, limit=2),
     _find(filter={}, projection={"_id": 0, "x": 1}, skip=2, limit=1),
+    _find(filter={}, projection={"d.e": 1}),
+    _find(filter={"x": 1}, projection={"_id": 0, "d.e": 1, "y": 1}),
+    _find(filter={}, projection={"d.e": 0}),
+    _find(filter={}, projection={"_id": 0, "d.e": 1}),
+    _find(filter={}, projection={"d.e": 1, "d.f": 1}),
+    _find(filter={}, projection={"d.e": 1, "y": 1, "d.f": 1}),
+    _find(filter={}, projection={"d.e.f": 1}),
+    _find(filter={}, projection={"d.e": 0, "y": 0}),
+    _find(filter={}, projection={"_id": 0, "d.e": 0}),
+    _find(filter={}, projection={"d.e": 1}, skip=1, limit=2),
+    _find(filter={}, projection={"_id.a": 1}),
 ]
 
 
@@ -171,6 +182,7 @@ SORTED_FINDS = [
     _find(filter={"x": {"$gt": 1}}, sort={"y": 1, "x": -1}, projection={"y": 1}),
     _find(filter={"x": {"$gt": 1}}, sort={"y": 1, "x": -1}, projection={"x": 1, "y": 1}),
     _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$gt": 1}}, sort={"y": 1}, projection={"d.e": 1}),
 ]
 
 

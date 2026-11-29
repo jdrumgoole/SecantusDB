@@ -304,8 +304,8 @@ pub(crate) fn estimate(
 /// `canonical` (its `parsedQuery`) when its plan assigned the clauses
 /// `tagged` to `index` (`QueryPlanner::cacheDataFromTaggedTree`, after
 /// `tagForSort`). `None` for an expression whose tree this does not build:
-/// an `$or` or `$nor` that is not tagged as [`ClauseTag::Or`], a `$not` of
-/// several predicates, `$jsonSchema`.
+/// an `$or` that is not tagged as [`ClauseTag::Or`], a `$nor` other than a
+/// `$not` of several predicates, `$jsonSchema`.
 pub(crate) fn tagged_tree(
     canonical: &Document,
     clauses: &[Document],
@@ -359,6 +359,34 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
         return match path.as_str() {
             "$expr" | "$where" | "$alwaysTrue" | "$alwaysFalse" | "$text" | "$sampleRate" => {
                 Some(leaf())
+            }
+            // A `$not` over several predicates, canonically `{$nor: [{$and:
+            // [...]}]}`: a `NOR` over an `AND` of one node a predicate, none
+            // tagged, as an index cannot answer a negated conjunction
+            // (measured 8.2.11: 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b:
+            // {$not: {$gt: 1, $lt: 90}}}` over `a_1` and `c_1` on macOS arm64).
+            "$nor" if tag.is_none() => {
+                let [Bson::Document(only)] = value.as_array()?.as_slice() else {
+                    return None;
+                };
+                let preds = match only.get_array("$and") {
+                    Ok(list) if only.len() == 1 && list.len() >= 2 => list,
+                    _ => return None,
+                };
+                let children = preds
+                    .iter()
+                    .map(|p| clause_node(p.as_document()?, None))
+                    .collect::<Option<Vec<_>>>()?;
+                let and = TreeNode {
+                    entry: None,
+                    children,
+                    ..Default::default()
+                };
+                Some(TreeNode {
+                    entry: None,
+                    children: vec![and],
+                    ..Default::default()
+                })
             }
             _ => None,
         };
@@ -612,6 +640,21 @@ mod tests {
             estimate(&LIBCXX_ARM64, &created, &creation, &tree),
             Some(2483)
         );
+    }
+
+    #[test]
+    fn a_not_of_several_predicates_is_a_nor_over_an_and() {
+        // `{a: {$not: {$gt: 1, $lt: 5}}}` in canonical form.
+        let clause = doc! { "$nor": [{ "$and": [{ "a": { "$lt": 5 } }, { "a": { "$gt": 1 } }] }] };
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &[]).unwrap();
+        assert!(tree.entry.is_none());
+        assert_eq!(tree.children.len(), 1);
+        let and = &tree.children[0];
+        assert_eq!(and.children.len(), 2);
+        assert!(and
+            .children
+            .iter()
+            .all(|c| c.entry.is_none() && c.children.is_empty()));
     }
 
     #[test]
