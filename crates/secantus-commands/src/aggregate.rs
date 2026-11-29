@@ -1314,9 +1314,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Whatever an earlier run on this thread left unread.
     secantus_core::memlimit::take_cursor_read();
     let input_len = input.len();
+    // A `$skip` or `$limit` after the blocking stage ticks by how many
+    // groups that stage passes on (RM-360): run the stages after it on
+    // their own, and count what it passed them.
+    let tail_len = sorted_after_sbe
+        .as_ref()
+        .and_then(|a| a.tail.as_ref())
+        .map_or(0, Vec::len)
+        .min(working_pipeline.len());
+    let (head_pipeline, tail_pipeline) =
+        working_pipeline.split_at(working_pipeline.len() - tail_len);
+    let mut group_count = 0;
     let result = run_segmented(
         input,
-        &working_pipeline,
+        head_pipeline,
         &ctx.db_name,
         index_stats_base.as_deref().or(coll.as_deref()),
         &vars,
@@ -1325,6 +1336,23 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         doc,
         client_metadata.as_ref(),
     )
+    .and_then(|head| {
+        group_count = head.len();
+        if tail_pipeline.is_empty() {
+            return Ok(head);
+        }
+        run_segmented(
+            head,
+            tail_pipeline,
+            &ctx.db_name,
+            index_stats_base.as_deref().or(coll.as_deref()),
+            &vars,
+            storage,
+            collation.as_ref(),
+            doc,
+            client_metadata.as_ref(),
+        )
+    })
     .map_err(|mut e| {
         // A `$out` / `$merge` refused by a user write block is the
         // executor's error, as on mongod (8.2.11).
@@ -1391,17 +1419,30 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // more for the end, as the cursor stage is (measured 2026-11-18:
     // `[{$addFields}, {$sort}]` over 300 documents ticks 703 times).
     let mut ticks_left = None;
+    let mut tail: Option<crate::cursors::TickTail> = None;
     if let Some(AfterCursorStage {
         between,
         limited,
         held,
         passing,
+        ..
     }) = sorted_after_sbe
+        .clone()
         .filter(|_| !crate::explain::order::is_uncounted() && !doc.contains_key("autocommit"))
     {
         // A `$sort` that took in a `$limit` pulls every document it is
         // given, however few it passes on.
-        let groups = total;
+        let groups = sorted_after_sbe
+            .as_ref()
+            .and_then(|a| a.tail.as_ref())
+            .map_or(total, |_| group_count);
+        tail = sorted_after_sbe
+            .as_ref()
+            .and_then(|a| a.tail.clone())
+            .map(|stages| crate::cursors::TickTail {
+                stages,
+                left: groups,
+            });
         let total = if limited { input_len } else { total };
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
         loop {
@@ -1419,11 +1460,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             batch_size as usize
         };
         let found_end = first_batch.len() < wanted;
+        // A `$skip` or `$limit` after them ticks as it pulls: the stages
+        // under it are asked for more, or fewer, than the batch returns.
+        let passed = match tail.as_mut() {
+            Some(t) => t.batch(Some(wanted)).0 as usize,
+            None => (passing + 1) * (first_batch.len() + usize::from(found_end)),
+        };
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
         secantus_core::deadline::tick_stages(
-            ((between + 1) * (total + 1)
-                + held * (groups + 1)
-                + (passing + 1) * (first_batch.len() + usize::from(found_end))) as u64,
+            ((between + 1) * (total + 1) + held * (groups + 1) + passed) as u64,
         )?;
         secantus_core::deadline::pipeline_counted();
         ticks_left = Some(secantus_core::deadline::ticks_to_check());
@@ -1439,7 +1484,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             c.has_sort_stage = has_sort_stage;
             c.loads = loads;
             c.ticks = ticks_left;
-            c.tick_streams = sorted_after_sbe.map_or(1, |a| a.passing + 1);
+            c.tick_streams = sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1);
+            c.tail = tail;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and
         // take no lock of their own (RM-360).
@@ -7825,7 +7871,7 @@ mod documents_argument_tests {
 
 /// The classic stages around the blocking stage a pipeline read through
 /// mongod's cursor stage ends in (RM-360).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct AfterCursorStage {
     /// The stages between the cursor stage and the blocking stage, each
     /// pulled once per document and once more for the end.
@@ -7838,6 +7884,9 @@ struct AfterCursorStage {
     held: usize,
     /// The stages after those, each pulled once per document returned.
     passing: usize,
+    /// The stages after those when one drops or stops (`$skip`,
+    /// `$limit`), which tick as they pull instead.
+    tail: Option<Vec<crate::cursors::TailStage>>,
 }
 
 impl AfterCursorStage {
@@ -7847,6 +7896,7 @@ impl AfterCursorStage {
             limited,
             held: 0,
             passing: 0,
+            tail: None,
         }
     }
 }
@@ -7931,28 +7981,77 @@ fn sort_after_cursor_stage(
         if !crate::agg_stream::mentions_meta(last)
             && !front.is_empty()
             && front.iter().all(one_for_one)
-            && after.iter().all(|s| {
-                one_for_one(s)
-                    || (name(s) == "$sort"
-                        && !crate::agg_meta::reads_sort_key(s)
-                        && !crate::agg_stream::mentions_meta(s))
-            })
             && query.skip == 0
             && query.limit == 0
         {
             // The stages before the last `$sort` after it pull every group
             // and one more for the end; the rest pass on the batch's.
             let last_sort = after.iter().rposition(|s| name(s) == "$sort");
-            let (held, passing) = match last_sort {
-                Some(i) => (i + 1, after.len() - i - 1),
-                None => (0, after.len()),
+            let (held, rest) = match last_sort {
+                Some(i) => (i + 1, &after[i + 1..]),
+                None => (0, after),
             };
-            return Some(AfterCursorStage {
-                between: front.len(),
-                limited: true,
-                held,
-                passing,
-            });
+            let sortable = |s: &Bson| {
+                name(s) == "$sort"
+                    && !crate::agg_meta::reads_sort_key(s)
+                    && !crate::agg_stream::mentions_meta(s)
+            };
+            if after[..held].iter().all(|s| one_for_one(s) || sortable(s)) {
+                // After them, a `$skip` or `$limit` (not one a `$sort`
+                // takes in, nor one beside another, which mongod's
+                // optimizer folds) drops or stops, and is pulled as it
+                // pulls (measured 8.2.11 2026-11-29: `[{$addFields},
+                // {$group}, {$limit: 50}]` of 300 groups 13).
+                let mut tail = Vec::new();
+                let mut prev_bound = false;
+                let mut prev_sort = last_sort.is_some();
+                let mut ok = true;
+                for s in rest {
+                    let bound = match name(s).as_str() {
+                        "$skip" | "$limit" => {
+                            let n = s
+                                .as_document()
+                                .and_then(|d| d.values().next())
+                                .and_then(|v| match v {
+                                    Bson::Int32(n) if *n >= 0 => Some(*n as usize),
+                                    Bson::Int64(n) if *n >= 0 => Some(*n as usize),
+                                    _ => None,
+                                });
+                            match (n, prev_bound, prev_sort) {
+                                (Some(n), false, _) if name(s) == "$skip" => {
+                                    tail.push(crate::cursors::TailStage::Skip(n))
+                                }
+                                (Some(n), false, false) => {
+                                    tail.push(crate::cursors::TailStage::Limit(n))
+                                }
+                                _ => ok = false,
+                            }
+                            prev_sort = false;
+                            true
+                        }
+                        _ if one_for_one(s) => {
+                            tail.push(crate::cursors::TailStage::One);
+                            prev_sort = false;
+                            false
+                        }
+                        _ => {
+                            ok = false;
+                            false
+                        }
+                    };
+                    prev_bound = bound;
+                }
+                let stops = tail.iter().any(|t| *t != crate::cursors::TailStage::One);
+                if ok {
+                    return Some(AfterCursorStage {
+                        between: front.len(),
+                        limited: true,
+                        held,
+                        passing: rest.len(),
+                        tail: stops.then_some(tail),
+                    });
+                }
+            }
         }
     }
     let (sort, between) = rest.split_last()?;

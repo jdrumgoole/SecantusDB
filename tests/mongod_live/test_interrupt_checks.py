@@ -45,7 +45,9 @@ for each they take (`$addFields`, `$set`, `$unset`, `$project`,
 once more for the end, a `$limit` after the `$sort` folding into it; and
 a classic `$group` or `$count` after such stages, which pulls them as a
 limited `$sort` does, the stages after it passing on its groups as the
-stages before it pass on documents, a `$sort` among them pulling them all.
+stages before it pass on documents, a `$sort` among them pulling them all,
+a `$skip` pulling those it drops and a `$limit` answering the end without
+asking once it has passed its count.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -627,6 +629,92 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
     "aggregate matching after an $addFields, then a $project": (
         _documents(300),
         _pipeline([_MOD, {"$match": {"q": 0}}, {"$project": {"q": 1}}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 50}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 150}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit past the end": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 400}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, three groups, then a $limit": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$y"}}, {"$limit": 2}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 7}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 7}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $skip past the end": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$skip": 400}]),
+        _PIPELINE,
+    ),
+    "aggregate counting after an $addFields, then a $skip": (
+        _documents(300),
+        _pipeline([_MOD, {"$count": "n"}, {"$skip": 1}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $project and a $limit": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$project": {"_id": 1}}, {"$limit": 20}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $skip, $project, $limit, batches of 50": (
+        _documents(300),
+        _pipeline(
+            [
+                _MOD,
+                {"$group": {"_id": "$x"}},
+                {"$skip": 3},
+                {"$project": {"_id": 1}},
+                {"$limit": 120},
+            ],
+            batchSize=50,
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $limit and $project, none first": (
+        _documents(300),
+        _pipeline(
+            [_MOD, {"$group": {"_id": "$x"}}, {"$limit": 60}, {"$project": {"_id": 1}}], batchSize=0
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort and $skip, batches of 40": (
+        _documents(300),
+        _pipeline(
+            [_MOD, {"$group": {"_id": "$x"}}, {"$sort": {"_id": -1}}, {"$skip": 10}], batchSize=40
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $sort, $project, $skip": (
+        _documents(300),
+        _pipeline(
+            [
+                _MOD,
+                {"$group": {"_id": "$x"}},
+                {"$sort": {"_id": -1}},
+                {"$project": {"_id": 1}},
+                {"$skip": 250},
+            ]
+        ),
         _PIPELINE,
     ),
 }
