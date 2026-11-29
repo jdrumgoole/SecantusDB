@@ -115,6 +115,7 @@ pub(crate) fn lookup_plan(
 pub(crate) fn eof_plan() -> Plan {
     Plan {
         root: Stage::Scan {
+            range: None,
             node: 1,
             record: 1,
             record_id: 0,
