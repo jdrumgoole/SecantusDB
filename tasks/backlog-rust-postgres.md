@@ -3323,16 +3323,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster after `create schema s85x`.
 The gap tests are in `tests/backlog/test_rp_found_rp1085.py`.
 
-- [ ] **A bare type name in `DROP TYPE` reaches `public` when the path does
-      not.** After `create type public.pub85x as enum ('a'); set
-      search_path = s85x`, `drop type if exists pub85x` drops
-      `public.pub85x` here; on PostgreSQL 15.20 it is a notice (`type
-      "pub85x" does not exist, skipping`), `drop type pub85x` is 42704, and
-      the type survives. An unqualified name is stored under its bare key,
-      which the DDL lookups reach without asking whether `public` is on the
-      path (`LookupTypeName` searches only the path).
-      Verify: tests/backlog/test_rp_found_rp1085.py::test_bare_drop_type_misses_public_off_path
-      Backlog-ID: RP-1219
 - [ ] **A schema's types do not share one name space across kinds.**
       `create domain s85x.dup as int` then `create type s85x.dup as enum
       ('x')` (or `as (a int)`), and an enum `s85x.dup2` then `create domain
@@ -3353,6 +3343,42 @@ The gap tests are in `tests/backlog/test_rp_found_rp1085.py`.
       `recomputeNamespacePath` skips only the implicitly added one.
       Verify: tests/backlog/test_rp_found_rp1085.py::test_explicit_pg_catalog_is_creation_namespace
       Backlog-ID: RP-1222
+
+## Found while working RP-1219 (2026-11-29)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1219.py`.
+
+- [ ] **A composite type `public` holds is still reached as a relation with
+      `public` off the path.** After `create type public.c as (a int); set
+      search_path = s`, `alter type c rename attribute a to b` renames
+      `public.c`'s attribute here, and `alter type c add attribute b int`
+      (or `drop attribute a`, `alter attribute a type text`) is 42809
+      `"c" is a composite type` at position 12; on PostgreSQL 15.20 each
+      is 42P01 `relation "c" does not exist` with no position. The
+      general `RangeVar` walk in `qualify` (`schemas.rs`) raises
+      `UndefinedTable`, which `err` in `secantus-pg` turns into the
+      42809 a composite read from FROM gets, and `RenameStmt`'s relation
+      is not checked at all.
+      Verify: tests/backlog/test_rp_found_rp1219.py::test_hidden_composite_attribute_ddl
+      Backlog-ID: RP-1369
+- [ ] **`COMMENT ON COLUMN` of a composite type's attribute is 42P01.**
+      `create type c as (a int); comment on column c.a is 'x'` is
+      `COMMENT` on PostgreSQL 15.20 (a composite type is a relation of
+      relkind `c`, and `col_description` then reads it back); here it is
+      42P01 `relation "c" does not exist` at position 19.
+      Verify: tests/backlog/test_rp_found_rp1219.py::test_comment_on_composite_column
+      Backlog-ID: RP-1370
+- [ ] **A notice the planner raises is sent after the executor's.** With
+      `public` off the path, `drop table if exists pt, s.nosuch` (and
+      `drop type if exists c, s.nosuch`) sends `table "pt" does not
+      exist, skipping` after `table "nosuch" ...`; PostgreSQL 15.20 sends
+      them in the statement's order, every lookup being made before
+      anything is dropped (`RemoveObjects`). `flush_notices`
+      (`secantus-pg`) appends `fts::take_notices()` to the executor's
+      queue, so an analysis-time notice (RP-011's, RP-1219's) comes last.
+      Verify: tests/backlog/test_rp_found_rp1219.py::test_drop_if_exists_notices_in_order
+      Backlog-ID: RP-1371
 
 ## Found while working RP-1218 (2026-11-29)
 
