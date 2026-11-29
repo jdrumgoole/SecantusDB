@@ -163,7 +163,9 @@ fn build_hash(lens: &[usize], nbuckets: usize, space_allowed: usize) -> Option<H
     let mut used = 0usize;
     let mut peak = 0usize;
     for (i, len) in lens.iter().enumerate() {
-        let ntuples = i + 1;
+        // The tuples inserted before this one: `MultiExecPrivateHash`
+        // counts a tuple in `totalTuples` only once its insert returns.
+        let ntuples = i;
         if ntuples > optimal
             && optimal <= (i32::MAX as usize) / 2
             && optimal * 2 <= MAX_ALLOC / BUCKET_POINTER
@@ -1849,6 +1851,17 @@ mod tests {
                 (3000 * 39 + 4096 * 8usize).div_ceil(1024)
             )
         );
+    }
+
+    /// 1,025 tuples into 1,024 buckets do not grow them: PostgreSQL 15.20
+    /// prints `Buckets: 1024  Batches: 1` for a hashed side estimated at
+    /// 1,024 rows that returns 1,025 (a private cluster, 2026-11-29). The
+    /// 1,026th does.
+    #[test]
+    fn the_buckets_grow_only_past_one_tuple_a_bucket() {
+        let space = 4096 * 1024 * 2;
+        assert_eq!(build_hash(&[23; 1025], 1024, space).unwrap().buckets, 1024);
+        assert_eq!(build_hash(&[23; 1026], 1024, space).unwrap().buckets, 2048);
     }
 
     /// A table past the memory budget would add batches: not modelled.

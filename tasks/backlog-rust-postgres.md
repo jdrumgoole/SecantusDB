@@ -2444,25 +2444,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a materialized cte is a cte scan]
       Backlog-ID: RP-1158
 
-- [ ] **A hash table that outgrows `work_mem` while it is built returns
-      a key's rows in another order.** `select x.c, y.c, z.c from t5 z
-      left join (u1 x join t4 y on x.b = y.b) on z.b = x.a` (never
-      analysed: `t5` 300 rows, `u1` 1,000 keyed on `a`, `t4` 3,000; setup
-      in the gap test) returns the same 110,681 rows as a private
-      PostgreSQL 15.20 cluster, but the 18,447 of `x.c = 'u1'` start
-      `x1282, x1723, ...` here and `x2136, x862, ...` there (those of
-      `u3` and `u4` differ too; `u6`'s and three other keys' match).
-      PostgreSQL's
-      Hash of the pair's 428,800 rows (estimated 12,240) reports `Buckets:
-      262144 (originally 16384)  Batches: 4 (originally 1)`: past
-      `work_mem` the build doubles its batches (`ExecHashIncreaseNumBatches`),
-      writing the rows of later batches to files and re-reading them, so
-      neither one table's order nor its grown chains' order
-      (`hash_grown_order`) is the order out. Model the batch doubling and
-      the outer side's batch files. Found while working RP-1114.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_hash_table_that_grows_batches_returns_a_keys_rows_in_postgres_order
-      Backlog-ID: RP-1169
-
 - [ ] **A LEFT chain over larger tables is joined in another order.**
       `select x.c, y.c, z.c from u1 x join t4 y on x.b = y.b left join t5 z
       on z.b = x.a` (never analysed: `u1` 3,000 rows keyed on `a`, `t4`
@@ -2476,6 +2457,24 @@ a regression test.
       yet known. Found while working RP-1114.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_left_chain_over_larger_tables_returns_rows_in_postgres_order
       Backlog-ID: RP-1170
+
+- [ ] **A FULL chain over a large hashed pair is planned and ordered
+      differently.** `select x.c, y.c, z.c from t5 z full join (u1 x join
+      t4 y on x.b = y.b) on z.b = x.a` (never analysed: `t4` 3,000 rows,
+      `t5` 300, `u1` 1,000; RP-1169's setup) returns the same 536,908 rows
+      as a private PostgreSQL 15.20 cluster in another order. PostgreSQL
+      hashes a Merge Join of `x` and `y` (with `enable_mergejoin` off, a
+      Hash Join hashing `x`), whose 428,800 rows split the Hash Full Join's
+      table into batches (`Buckets: 262144 (originally 16384)  Batches: 4
+      (originally 1)`), so each batch's unmatched pair rows come out after
+      that batch's probes, the first at row 36,895; here the pair is a Hash
+      Join hashing `y`, and the chain's FULL step carries no hashed-tuple
+      layout (`Step::hash_tuple` is `None`), so its table is never split
+      (`hash_batches`) and every unmatched row comes last. Two parts: the
+      pair's plan, and the FULL step's tuple layout. Found while working
+      RP-1169.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
+      Backlog-ID: RP-1333
 
 - [ ] **A RIGHT JOIN to a unique key nothing reads is not removed.**
       `explain (costs off) select e.b from k right join e on e.a = k.a`
