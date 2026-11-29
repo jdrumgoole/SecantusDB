@@ -43060,6 +43060,15 @@ impl PgHandler {
             .map(|(t, _, _)| format!("{t}[]"))
     }
 
+    /// `format_type_be`'s name for a wire type: an array is named by its
+    /// element and `[]` (`integer[]`), never by its internal `_int4`.
+    fn format_wire_type(ty: &Type) -> String {
+        match ty.kind() {
+            postgres_types::Kind::Array(e) => format!("{}[]", Self::format_wire_type(e)),
+            _ => secantus_pgplan::display_type(ty.name()),
+        }
+    }
+
     /// The result type of one set-operation column, or 42804:
     /// PostgreSQL's `select_common_type` for the two sides. Both must be of
     /// one type category (`text UNION integer` is 42804); the left type stands
@@ -43085,8 +43094,8 @@ impl PgHandler {
                 "42804".into(), // datatype_mismatch
                 format!(
                     "{kind} types {} and {} cannot be matched",
-                    secantus_pgplan::display_type(left.name()),
-                    secantus_pgplan::display_type(right.name()),
+                    Self::format_wire_type(left),
+                    Self::format_wire_type(right),
                 ),
             )))
         };
@@ -43136,8 +43145,8 @@ impl PgHandler {
             "42846".into(), // cannot_coerce
             format!(
                 "{kind} could not convert type {} to {}",
-                secantus_pgplan::display_type(from.name()),
-                secantus_pgplan::display_type(to.name()),
+                Self::format_wire_type(from),
+                Self::format_wire_type(to),
             ),
         ))))
     }
