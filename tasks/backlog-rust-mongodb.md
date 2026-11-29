@@ -2746,16 +2746,6 @@ produce the dump it exists for.
       GEO_NEAR_2DSPHERE for `t: {$ne: 2}`.
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_hinted_near_over_an_unbounded_leading_field_scans_the_whole_index
       Backlog-ID: RM-785
-- [ ] **A hinted `$geoNear` stage over a compound `2dsphere` index whose
-      leading field no predicate bounds answers, where mongod fails.**
-      Found closing RM-783 (2026-11-24, mongod 8.2.11). An `aggregate`
-      `$geoNear` with `hint: "t_pts"` and a `query` of `{z: 3}` or `{t:
-      {$ne: 2}}` fails 9911902, "Executor error during aggregate command
-      ...: Query returned a document that is unexpectedly missing the
-      geoNear distance: {...}" (the first document of the whole-index scan,
-      printed whole); `secantusd-mdb` answers the documents.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_hinted_geo_near_stage_over_an_unbounded_leading_field_fails_in_the_executor
-      Backlog-ID: RM-786
 - [ ] **A `$nearSphere` on a GeoJSON point with no `$geometry` is
       refused.** Found closing RM-787 (2026-11-28, mongod 8.2.11). mongod
       reads `{t: 2, pts: {$nearSphere: {type: "Point", coordinates: [5,

@@ -5469,6 +5469,81 @@ pub(crate) fn geo_near_cursor_query(
 /// mongod's refusals of a leading `$geoNear` under the command's `hint`
 /// (measured, 8.2.11): a `$natural` hint is 2, a hint naming no index is 2
 /// with the query, a hint to an index that cannot answer the stage 291.
+/// A `$geoNear` hinted to a geo index it reads, whose `query` bounds no
+/// field ahead of the geo one, is planned by mongod as a scan of the hinted
+/// index, not a near search: the first document that scan returns carries no
+/// distance, and the aggregate fails on it with 9911902 (measured 8.2.11,
+/// 2026-11-29, RM-786). No document matching: the empty answer.
+fn check_hinted_whole_index_scan(
+    stage: &GeoNearStage<'_>,
+    key: &str,
+    hint: &Bson,
+    db: &str,
+    coll: &str,
+    storage: &dyn crate::storage::Storage,
+) -> Result<(), CommandError> {
+    if stage
+        .query
+        .and_then(secantus_core::query::unknown_top_level_refusal)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let catalog =
+        crate::explain::catalog_of_collection(storage, db, coll).map_err(command_error)?;
+    let empty = Document::new();
+    let query = stage.query.unwrap_or(&empty);
+    let canonical = crate::explain::parsed_query(query);
+    let implies = |partial: &Document| storage.query_implies_partial(query, partial);
+    if crate::explain::near_refusal(&canonical, key, &stage.near, &catalog, &implies, None)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let Some(index) =
+        crate::explain::geo::hinted_geo(storage, db, coll, Some(hint)).map_err(command_error)?
+    else {
+        return Ok(());
+    };
+    let Some(matched) = storage
+        .matching_rows(db, coll, query, None, None, &Vars::new())
+        .map_err(command_error)?
+    else {
+        return Ok(());
+    };
+    let mut rows = matched.rows;
+    rows.sort_unstable_by_key(|(recordid, _)| recordid.clone());
+    let scan = crate::explain::geo::scan(storage, db, coll, query, Some(index), true)
+        .map_err(command_error)?;
+    let first = match scan.and_then(|scan| scan.order(rows.clone())) {
+        Some(ordered) => ordered.into_iter().next(),
+        None => rows.into_iter().next(),
+    };
+    let Some((_, blob)) = first else {
+        return Ok(());
+    };
+    let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(|e| {
+        CommandError::new(
+            1,
+            "InternalError",
+            format!("failed to decode document: {e}"),
+        )
+    })?;
+    Err(CommandError::new(
+        9911902,
+        crate::util::error_code_name(9911902),
+        wrap_pipeline_error(
+            format!(
+                "Query returned a document that is unexpectedly missing the geoNear \
+                 distance: {}",
+                secantus_core::aggregate::render_value_compact(&Bson::Document(doc))
+            ),
+            false,
+            Some(&format!("{db}.{coll}")),
+        ),
+    ))
+}
+
 fn check_geo_near_hint(
     spec: &Bson,
     hint: &Bson,
@@ -5524,7 +5599,7 @@ fn check_geo_near_hint(
             _ => false,
         });
     if readable {
-        return Ok(());
+        return check_hinted_whole_index_scan(&stage, &key, hint, db, coll, storage);
     }
     Err(CommandError::new(
         291,
