@@ -12670,6 +12670,10 @@ impl PgHandler {
     /// (`reconsider_outer_join_clauses`), and the ON stays its join clause.
     /// With it, what the constant leaves of the join clause; `None` when
     /// the class is not one modelled (two constants, keys of two types).
+    /// A `col = const` the WHERE repeats is one member of its class
+    /// (`process_equivalence` finds both sides already in it and only
+    /// records the source), which `generate_base_implied_equalities_const`
+    /// makes one qual of the scan: the repeat is folded away (RP-1150).
     fn narrow_with_implied<'a>(
         &self,
         join: &'a secantus_pgplan::JoinSelect,
@@ -12678,6 +12682,16 @@ impl PgHandler {
         NarrowImplied,
     )> {
         use secantus_pgplan::{JoinOp, JoinPred};
+        let folded = fold_repeated_equalities(&join.filter);
+        let join: std::borrow::Cow<'a, secantus_pgplan::JoinSelect> =
+            if folded.len() == join.filter.len() {
+                std::borrow::Cow::Borrowed(join)
+            } else {
+                std::borrow::Cow::Owned(secantus_pgplan::JoinSelect {
+                    filter: folded,
+                    ..join.clone()
+                })
+            };
         let ((la, lc), (ra, rc)) = join.on.as_ref().map(|(a, b)| {
             if a.0 == join.left.1 {
                 (a.clone(), b.clone())
@@ -12690,7 +12704,7 @@ impl PgHandler {
         };
         let consts: Vec<&JoinPred> = join.filter.iter().filter(|p| on_key(p)).collect();
         let Some(first) = consts.first() else {
-            return Some((std::borrow::Cow::Borrowed(join), NarrowImplied::Nothing));
+            return Some((join, NarrowImplied::Nothing));
         };
         if first.value == Bson::Null
             || consts.iter().any(|p| {
@@ -12707,7 +12721,7 @@ impl PgHandler {
         if ty(&join.left.0, &lc)? != ty(&join.right.0, &rc)? {
             return None;
         }
-        let mut implied = join.clone();
+        let mut implied = join.as_ref().clone();
         for (alias, col, outer) in [(&la, &lc, true), (&ra, &rc, false)] {
             let has = consts.iter().any(|p| p.alias == *alias);
             let from_outer = consts.iter().any(|p| p.alias == la);
@@ -63588,6 +63602,64 @@ enum NarrowImplied {
     /// A LEFT join whose outer key is fixed: the inner key is filtered by
     /// the constant too, and the ON stays, selecting every pair.
     InnerKey,
+}
+
+/// A narrow join's WHERE with each `col = const` it repeats kept once
+/// (RP-1150): the repeat is a source of the same equivalence class member
+/// (`process_equivalence`), not a second qual. Only an identical constant
+/// folds; any other conjunct, a repeated range among them, stays a qual of
+/// its own, as `distribute_qual_to_rels` keeps it.
+fn fold_repeated_equalities(
+    filter: &[secantus_pgplan::JoinPred],
+) -> Vec<secantus_pgplan::JoinPred> {
+    let mut out: Vec<secantus_pgplan::JoinPred> = Vec::with_capacity(filter.len());
+    for p in filter {
+        if p.op == secantus_pgplan::JoinOp::Eq && out.contains(p) {
+            continue;
+        }
+        out.push(p.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod fold_repeated_equalities_tests {
+    use super::fold_repeated_equalities;
+    use bson::Bson;
+    use secantus_pgplan::{JoinOp, JoinPred};
+
+    fn pred(alias: &str, col: &str, op: JoinOp, v: i32) -> JoinPred {
+        JoinPred {
+            alias: alias.into(),
+            col: col.into(),
+            op,
+            value: Bson::Int32(v),
+        }
+    }
+
+    /// A repeated `col = const` is one class member (RP-1150); a repeated
+    /// range, another constant or another side's key are kept.
+    #[test]
+    fn only_an_identical_equality_folds() {
+        let filter = vec![
+            pred("e", "a", JoinOp::Eq, 3),
+            pred("e", "a", JoinOp::Eq, 3),
+            pred("k", "a", JoinOp::Eq, 3),
+            pred("e", "a", JoinOp::Eq, 4),
+            pred("e", "a", JoinOp::Gt, 3),
+            pred("e", "a", JoinOp::Gt, 3),
+        ];
+        assert_eq!(
+            fold_repeated_equalities(&filter),
+            vec![
+                pred("e", "a", JoinOp::Eq, 3),
+                pred("k", "a", JoinOp::Eq, 3),
+                pred("e", "a", JoinOp::Eq, 4),
+                pred("e", "a", JoinOp::Gt, 3),
+                pred("e", "a", JoinOp::Gt, 3),
+            ]
+        );
+    }
 }
 
 /// What one side of a join is joined on, for `PgHandler::join_side`: a
