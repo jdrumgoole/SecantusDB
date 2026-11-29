@@ -5067,7 +5067,7 @@ fn unknown_typmods(columns: &[(String, String)]) -> Vec<Option<i32>> {
 
 /// `select_common_type` over two column types, as [`Printer::common_type`]
 /// resolves them.
-fn meet_types(o: &str, t: &str) -> Option<String> {
+pub(crate) fn meet_types(o: &str, t: &str) -> Option<String> {
     if o == t {
         return Some(o.to_string());
     }

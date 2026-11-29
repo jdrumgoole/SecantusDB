@@ -31,6 +31,7 @@ mod relabel;
 mod set_op_locations;
 mod sublink_join;
 mod subquery_pullup;
+mod using_on;
 pub use domain_scope::{select_output_domains, select_target_domain};
 pub use initplan::InitPlan;
 pub use join_removal::JoinRemoval;
@@ -13192,6 +13193,10 @@ fn plan_explain(
     let join_conds = ruleutils::with_init_plans(&init_sublinks, || -> Result<Vec<String>> {
         Ok(match &query {
             N::SelectStmt(s) => {
+                // A USING or NATURAL join's quals and merged columns are
+                // printed as parse analysis writes them (RP-1167).
+                let using_on = using_on::using_as_on(s, lookup);
+                let s = using_on.as_ref().unwrap_or(s);
                 // A constant TRUE ON conjunct is folded away (RP-394), and an
                 // inner join's one-table ON conjunct is printed on its table's
                 // scan, as the planner runs it (RP-391).

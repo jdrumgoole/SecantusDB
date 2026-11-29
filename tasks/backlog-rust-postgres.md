@@ -2511,17 +2511,6 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
       Backlog-ID: RP-1333
 
-- [ ] **A USING join's EXPLAIN prints no Hash Cond.** `explain (costs
-      off) select e.b, k.b from e left join k using (b)` (`e`, `k`
-      analysed, 1000 rows) prints `Hash Left Join` over `e` and a Hash of
-      `k` with no `Hash Cond` line; PostgreSQL 15.20 prints `Hash Cond:
-      (e.b = k.b)`. A FULL USING join loses its filter on the merged
-      column too: `... from e full join k using (a) where a > 0` is there
-      `Hash Full Join`, `Hash Cond: (e.a = k.a)`, `Filter: (COALESCE(e.a,
-      k.a) > 0)`, and neither line here. Found while working RP-1118.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a using join prints its hash cond], tests/backlog/test_rp_explain_costs.py::test_plan[a full using join prints its hash cond and its merged column's filter]
-      Backlog-ID: RP-1167
-
 - [ ] **A FULL USING join reduced to a LEFT JOIN nothing reads is not
       removed.** `explain (costs off) select e.b from e full join k using
       (a) where e.a > 0` (`e`, `k` analysed, `k.a` the primary key) is a
@@ -4663,3 +4652,87 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       execution path runs.
       Verify: tests/backlog/test_rp_found_rp411.py::test_explain_of_a_subquery_over_a_missing_relation
       Backlog-ID: RP-1306
+
+## Found while working RP-1167 (2026-11-29)
+
+- [ ] **WiredTiger panics kill `secantusd-pg` during concurrent pg-batch
+      gates, and the panic's message is lost.** In RP-1167's `gate_pg.sh
+      --fast` backlog step (4 workers, after a rebase; load average about
+      2.8, lane 1 also running), all four module servers of
+      `tests/backlog/test_rp_explain_costs.py` died together at 13:39:41
+      on 2026-11-29: the next statements got `server closed the
+      connection unexpectedly`, then `Connection refused`, and verify
+      reported 136 `REGRESSED` and 12 `BROKEN`. The rerun of the same
+      step on the same commit was green. A pytest session of lane 1
+      started in that same second (its `pytest-1390`). The crash report
+      (`~/Library/Logs/DiagnosticReports/secantusd-pg-2026-11-29-133941.ips`)
+      is a SIGABRT on WiredTiger's log server thread: `__log_server` ->
+      `__wt_panic_func` -> `secantus_wt::handle_error` -> `eprint`. 26
+      `secantusd-pg` reports on this Mac between 2026-11-25 and 2026-11-29
+      show the same panic, on `__log_server` (once through
+      `__wt_log_force_write`), on `__wt_block_checkpoint_resolve` under
+      `__wt_txn_checkpoint`, and once on `__wt_block_extlist_read`. Some
+      may come from tests that damage a store on purpose; the reports do
+      not say which. The cause is not known. A dry run of the session-start
+      temp reaper (`tests/conftest.py::_reap_abandoned_pytest_tmp`),
+      polled once a second through the rerun, named no live store, but it
+      did not cover the moment of the crash. Two parts: find why the log
+      server and the checkpoint panic (a store's files changing under a
+      live server is the shape that fits both); and make the panic
+      readable. `handle_error` (`crates/secantus-wt/src/lib.rs`) prints it
+      with `eprintln!`, which panics when stderr cannot be written, and
+      that panic aborts the process before the WiredTiger message reaches
+      anyone. The test harness discards server output anyway
+      (`tests/server_pipes.py::drain`). The message should be written
+      where it survives, such as a file in the store's home, without
+      panicking.
+      Verify: none -- an intermittent panic under concurrent gates, not reproduced on demand; the crash reports and the gate's backlog step are the check
+      Backlog-ID: RP-1344
+
+- [ ] **A USING join is planned unlike the same join written with ON.**
+      `e`, `k` analysed (1000 rows, `k.a` the primary key); each shape's
+      ON form plans as a private PostgreSQL 15.20 cluster does, and
+      PostgreSQL plans the USING form as its ON form, since parse
+      analysis makes the ON (`transformJoinUsingClause`). `select * from
+      e right join k using (a)` is there a `Hash Right Join` over `e`
+      hashing `k`; here a `Hash Left Join` over `k` hashing `e`. `select
+      * from e join k using (b) where k.a > 3` there scans the filtered
+      `k` outer and hashes `e`; here the reverse. `select * from e join
+      k using (a) where a = 5` there is a `Nested Loop` over `Seq Scan on
+      e` (`Filter: (a = 5)`) and `Index Scan using k_pkey on k` (`Index
+      Cond: (a = 5)`), the class giving both sides the constant; here a
+      `Hash Join`. `select e.b from e join (select a, b from k where b =
+      'v1') s using (a)` there pulls the subquery up (`Hash Cond: (e.a =
+      k.a)`, `k` filtered); here `Seq Scan on k s`, unfiltered, with no
+      Hash Cond (`subquery_pullup::pull_up_join_sides` and
+      `using_on::using_as_on` leave a USING join's subquery side as
+      written). The planner keeps USING joins apart in several places
+      (`reduce_outer_joins`' `fixed`, the join order search, the
+      pull-ups); RP-1167 rewrote USING to ON only for EXPLAIN's printed
+      quals, not for the plan, since the plan's output columns are the
+      merged ones (`select *` has one `a`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a right using join hashes its preserved side as its on form does], tests/backlog/test_rp_explain_costs.py::test_plan[a using join with a where on one side is joined in its on form's order], tests/backlog/test_rp_explain_costs.py::test_plan[a using join's merged column constant reaches both sides], tests/backlog/test_rp_explain_costs.py::test_plan[a using join's filtered subquery side is pulled up]
+      Backlog-ID: RP-1337
+
+- [ ] **A FULL join's merged column as a Group Key prints a joined-row
+      key.** `explain (costs off) select a, count(*) from e full join k
+      using (a) group by a` (`e`, `k` analysed) prints `Group Key:
+      ""."0".a`, and its ON form `select coalesce(e.a, k.a), count(*)
+      from e full join k on e.a = k.a group by 1` prints `Group Key:
+      COALESCE("ea", "ka")`; a private PostgreSQL 15.20 cluster prints
+      `Group Key: COALESCE(e.a, k.a)` for both. The Hash Full Join under
+      it prints as PostgreSQL's.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full using join's merged group key prints its coalesce], tests/backlog/test_rp_explain_costs.py::test_plan[a coalesce group key over a full join prints its columns]
+      Backlog-ID: RP-1338
+
+- [ ] **An IN sublink over a removable LEFT JOIN is not a semi join.**
+      `explain (costs off) select e.b from e left join k on e.a = k.a
+      where e.a in (select a from s)` (`e`, `k` 1000 rows, `s` 30, all
+      analysed, `k.a` the primary key) prints a `Hash Left Join` with the
+      sublink as `e`'s `Filter: (a IN (SELECT s.a FROM s))`; a private
+      PostgreSQL 15.20 cluster removes the join to `k` and prints `Hash
+      Semi Join`, `Hash Cond: (e.a = s.a)`, over `Seq Scan on e` and a
+      Hash of `Seq Scan on s`. The same query written `using (a)`, and
+      the ON form with a 1000-row `m` for `s`, match PostgreSQL.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in sublink over a removable left join is a semi join]
+      Backlog-ID: RP-1339
