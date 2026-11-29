@@ -428,8 +428,13 @@ impl Node {
                 counted(&mut out);
                 out.insert("direction", if *backward { "backward" } else { "forward" });
                 if let Some(r) = range {
-                    out.insert("minRecord", r.min.clone());
-                    out.insert("maxRecord", r.max.clone());
+                    // An end `min` / `max` left open is not printed.
+                    if r.min != Bson::MinKey {
+                        out.insert("minRecord", r.min.clone());
+                    }
+                    if r.max != Bson::MaxKey {
+                        out.insert("maxRecord", r.max.clone());
+                    }
                 }
                 if let Some(s) = stats {
                     out.insert("docsExamined", num(s.docs));

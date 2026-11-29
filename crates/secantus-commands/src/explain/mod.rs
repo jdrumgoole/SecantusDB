@@ -328,6 +328,7 @@ pub(crate) fn plans_table_scan(
         hint: hint.clone(),
         collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -415,6 +416,7 @@ pub(crate) fn bucket_access(
         hint: hint.clone(),
         collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
@@ -1156,6 +1158,11 @@ fn plan_for(
         hint,
         collation,
         min_max: s.min_max.is_some(),
+        // `min` / `max` of a hinted clustered key bound its scan by `_id`.
+        clustered_ends: s.min_max.map(|_| {
+            let end = |f: &str| s.options.get_document(f).ok().and_then(|d| d.get("_id"));
+            (end("min"), end("max"))
+        }),
         return_key: s.return_key,
         show_record_id: s.show_record_id,
         batch_size: s.batch_size,
@@ -1545,6 +1552,7 @@ pub(crate) fn distinct_group_read(
             hint,
             collation,
             min_max: false,
+            clustered_ends: None,
             return_key: false,
             show_record_id: false,
             batch_size: false,

@@ -399,6 +399,7 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         hint,
         collation: collation.as_ref(),
         min_max: s.min_max.is_some(),
+        clustered_ends: None,
         return_key: s.return_key,
         show_record_id: s.show_record_id,
         batch_size: s.batch_size,
