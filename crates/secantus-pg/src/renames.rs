@@ -742,8 +742,13 @@ impl PgHandler {
             ));
         }
         doc.insert("_id", new_key.as_str());
+        // A name field holds either the bare name (an enum's `enum`) or
+        // the whole catalog key (a domain's `domain`, `s.d` outside
+        // `public`); each keeps its form under the new name.
         for key in ["enum", "composite", "range", "domain", "name", "type"] {
-            if doc.get_str(key) == Ok(old_bare.as_str()) {
+            if doc.get_str(key) == Ok(target) {
+                doc.insert(key, new_key.as_str());
+            } else if doc.get_str(key) == Ok(old_bare.as_str()) {
                 doc.insert(key, to);
             }
         }
