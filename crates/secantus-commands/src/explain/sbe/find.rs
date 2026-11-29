@@ -172,7 +172,7 @@ impl Projection {
     /// Whether every one of `keys` survives the projection.
     fn keeps(&self, keys: &[(String, bool)]) -> bool {
         keys.iter()
-            .all(|(k, _)| self.fields.iter().any(|f| &f.name == k) == self.inclusion)
+            .all(|(k, _)| self.fields.iter().any(|f| f.name == path_root(k)) == self.inclusion)
     }
 
     /// The `project` stage(s) of node `node` over `input` and the slot of
@@ -341,7 +341,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
 }
 
 /// The plan for the `find` whose query is `front`, sorted on `keys`
-/// (top-level fields, each `true` when descending), with `limit` (0: none)
+/// (fields, or paths of `traverseP`s (`path_key`), each `true` when descending), with `limit` (0: none)
 /// as the sort's top-k: `buildSort` puts a `project` of each key's
 /// `getSortKeyAsc` / `getSortKeyDesc` and a `sort` over the scan, both the
 /// `SORT` node's, the scan reading the keys' fields (in name order) before
@@ -374,8 +374,15 @@ pub(super) fn build_sorted(
     };
     if front.seek.is_some()
         || keys.is_empty()
-        || keys.iter().any(|(f, _)| f.is_empty() || f.contains('.'))
+        || keys
+            .iter()
+            .any(|(f, _)| f.split('.').any(str::is_empty) || f.starts_with('$'))
     {
+        return None;
+    }
+    let paths = keys.iter().filter(|(f, _)| f.contains('.')).count() as u32;
+    // A path's parallel-arrays check is measured only for two levels.
+    if keys.len() > 1 && keys.iter().any(|(f, _)| f.split('.').count() > 2) {
         return None;
     }
     let under = Front {
@@ -387,7 +394,7 @@ pub(super) fn build_sorted(
         seek: None,
     };
     let mut slots = Slots(0);
-    let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| f.clone()).collect();
+    let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| path_root(f).to_string()).collect();
     if read.len() != keys.len() {
         return None;
     }
@@ -412,7 +419,7 @@ pub(super) fn build_sorted(
     } = scan(&under, uuid, read, &mut slots)?;
     let mut sources = Vec::new();
     for (field, _) in keys {
-        sources.push(fields.iter().find(|(n, _)| n == field)?.1);
+        sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
     }
     let mut node = under.nodes() + 1;
     // The projection under the sort: its object is what the sort carries.
@@ -432,24 +439,64 @@ pub(super) fn build_sorted(
             (root, carried, query_plan)
         }
     };
+    // The frames after the filter's. mongod spends some on each path key
+    // before the ones it prints: two per level below the root, and, with
+    // two keys or more, two per path less one; and one after them
+    // (measured 8.2.11, 2026-11-29: `{d.e}`, `{d.e.f}`, `{d.e.f.g}`,
+    // `{x, d.e}`, `{d.e, x, y}`, `{d.e, f.g}`, with filters of one to
+    // three predicates).
+    let first = 2 + under.filter.as_ref().map_or(0, |f| f.frames());
+    let mut frames = first
+        + keys
+            .iter()
+            .map(|(f, _)| 2 * (f.split('.').count() as u32 - 1))
+            .sum::<u32>();
+    if keys.len() > 1 && paths > 0 {
+        frames += 2 * paths - 1;
+    }
     let mut binds = Vec::new();
     let mut sort_keys = Vec::new();
-    for ((_, desc), source) in keys.iter().zip(&sources) {
+    for ((field, desc), source) in keys.iter().zip(&sources) {
         let key = slots.next();
         let get = if *desc {
             "getSortKeyDesc"
         } else {
             "getSortKeyAsc"
         };
-        binds.push((key, Expr::func(get, vec![Expr::Slot(*source)])));
+        let rest: Vec<&str> = field.split('.').skip(1).collect();
+        let value = if rest.is_empty() {
+            Expr::func(get, vec![Expr::Slot(*source)])
+        } else {
+            path_key(
+                Expr::Slot(*source),
+                Expr::Slot(*source),
+                &rest,
+                *desc,
+                &mut frames,
+            )
+        };
+        binds.push((key, value));
         sort_keys.push((key, *desc));
     }
+    let let_frame = if paths > 0 { frames + 1 } else { first };
     if sources.len() > 1 {
-        let is_array = |s: u32| {
-            Expr::fill_empty(
-                Expr::func("isArray", vec![Expr::Slot(s)]),
-                Expr::Const(Some(Bson::Boolean(false))),
-            )
+        let is_array = |i: usize| {
+            let s = Expr::Slot(sources[i]);
+            let any = match keys[i].0.split_once('.') {
+                None => Expr::func("isArray", vec![s]),
+                Some((_, rest)) => Expr::bin(
+                    BinOp::LogicOr,
+                    Expr::func("isArray", vec![s.clone()]),
+                    Expr::func(
+                        "isArray",
+                        vec![Expr::func(
+                            "getField",
+                            vec![s, Expr::Const(Some(Bson::String(rest.to_string())))],
+                        )],
+                    ),
+                ),
+            };
+            Expr::fill_empty(any, Expr::Const(Some(Bson::Boolean(false))))
         };
         let fail = Expr::func(
             "fail",
@@ -460,19 +507,18 @@ pub(super) fn build_sorted(
                 ))),
             ],
         );
-        let ok = if let [a, b] = sources.as_slice() {
+        let ok = if sources.len() == 2 {
             Expr::bin(
                 BinOp::LogicOr,
-                Expr::Not(Box::new(is_array(*a))),
-                Expr::Not(Box::new(is_array(*b))),
+                Expr::Not(Box::new(is_array(0))),
+                Expr::Not(Box::new(is_array(1))),
             )
         } else {
-            let count = sources
-                .iter()
+            let count = (0..sources.len())
                 .map(|s| {
                     Expr::bin(
                         BinOp::Cmp3w,
-                        is_array(*s),
+                        is_array(s),
                         Expr::Const(Some(Bson::Boolean(false))),
                     )
                 })
@@ -502,7 +548,7 @@ pub(super) fn build_sorted(
     });
     let (limit, limit_expr) = match (limit, skip) {
         (Some((l, n)), Some((s, k))) => {
-            let frame = 2 + under.filter.as_ref().map_or(0, |f| f.frames());
+            let frame = let_frame;
             let sum = Expr::bin(BinOp::Add, Expr::Slot(l), Expr::Slot(s));
             let guarded = Expr::if_(
                 Expr::TypeMatch(Box::new(Expr::local(frame, false)), 262_144),
@@ -569,6 +615,86 @@ pub(super) fn build_sorted(
         eof: false,
         collation: None,
     })
+}
+
+/// The first component of a dotted path.
+fn path_root(path: &str) -> &str {
+    path.split('.').next().unwrap_or(path)
+}
+
+/// The sort key of a path's levels `rest` below `input`, as mongod's
+/// `buildSortKeys` prints it (measured 8.2.11, 2026-11-29): a `let` of a
+/// `traverseP` over the input, whose lambda reads the next level, taking
+/// `getNonLeafSortKey*` of what it gives when the input is an array. A
+/// level below the next is a `let` of its `getField` and the same again
+/// over it. Each `let` and lambda takes the next of `frames`.
+fn path_key(traverse: Expr, test: Expr, rest: &[&str], desc: bool, frames: &mut u32) -> Expr {
+    let mut next = || {
+        let f = *frames;
+        *frames += 1;
+        f
+    };
+    let outer = next();
+    let lambda = next();
+    let field = |name: &str| {
+        Expr::func(
+            "getField",
+            vec![
+                Expr::local(lambda, true),
+                Expr::Const(Some(Bson::String(name.to_string()))),
+            ],
+        )
+    };
+    let body = if let [last] = rest {
+        let get = if desc {
+            "getSortKeyDesc"
+        } else {
+            "getSortKeyAsc"
+        };
+        Expr::func(get, vec![field(last)])
+    } else {
+        let level = next();
+        let bind = field(rest[0]);
+        let inner = path_key(
+            Expr::local(level, false),
+            Expr::local(level, true),
+            &rest[1..],
+            desc,
+            frames,
+        );
+        Expr::let_(level, bind, inner)
+    };
+    let traversal = Expr::func(
+        "traverseP",
+        vec![
+            traverse,
+            Expr::Lambda {
+                frame: lambda,
+                body: Box::new(body),
+            },
+            Expr::Const(Some(Bson::Int32(1))),
+        ],
+    );
+    let non_leaf = if desc {
+        "getNonLeafSortKeyDesc"
+    } else {
+        "getNonLeafSortKeyAsc"
+    };
+    Expr::let_(
+        outer,
+        traversal,
+        Expr::if_(
+            Expr::fill_empty(
+                Expr::func("isArray", vec![test]),
+                Expr::Const(Some(Bson::Boolean(false))),
+            ),
+            Expr::func(non_leaf, vec![Expr::local(outer, true)]),
+            Expr::fill_empty(
+                Expr::func("makeOwn", vec![Expr::local(outer, true)]),
+                Expr::null(),
+            ),
+        ),
+    )
 }
 
 /// The plan for a query with `adds` (`$addFields` specs, in order) over
@@ -1136,8 +1262,26 @@ mod tests {
              [1] filter {traverseF(s4, lambda(l2.0) { ((move(l2.0) > 1) ?: false) }, false)} \n\
              [1] scan s1 s2 none none none none none none [s3 = y, s4 = x] @\"u\" true false "
         );
-        // Not built: a path.
-        assert!(super::build_sorted("u", &gt1(), &[("d.e".to_string(), false)], None).is_none());
+        // Not built: a path of three levels with another key.
+        let k = [("d.e.f".to_string(), false), ("x".to_string(), false)];
+        assert!(super::build_sorted("u", &gt1(), &k, None).is_none());
+        // A path: its frames start two per level after the filter's
+        // (mongod 8.2.11, 2026-11-29).
+        assert_eq!(
+            sorted(&gt1(), "d.e", false).1,
+            "[2] sort [s5] [asc] [s1] \n\
+             [2] project [s5 = \n    \
+             let [\n        \
+             l6.0 = traverseP(s3, lambda(l7.0) { getSortKeyAsc(getField(move(l7.0), \"e\")) }, 1) \n    \
+             ] \n    \
+             in \n        \
+             if (isArray(s3) ?: false) \n        \
+             then getNonLeafSortKeyAsc(move(l6.0)) \n        \
+             else (makeOwn(move(l6.0)) ?: null) \n\
+             ] \n\
+             [1] filter {traverseF(s4, lambda(l2.0) { ((move(l2.0) > 1) ?: false) }, false)} \n\
+             [1] scan s1 s2 none none none none none none [s3 = d, s4 = x] @\"u\" true false "
+        );
     }
 
     /// A projection under the sort when it keeps the key and there is no

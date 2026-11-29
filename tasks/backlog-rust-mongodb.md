@@ -1295,9 +1295,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       only at the next start (mongod's op observer reloads it).
       Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
       Backlog-ID: RM-418
-- [ ] **A `find` under `queryFramework: "sbe"` that is sorted on a path,
-      or index-served with a sort, paging or projection, is explained in
-      the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
+- [ ] **A `find` under `queryFramework: "sbe"` that is index-served with
+      a sort, paging or projection, or projects a computed field, is
+      explained in the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
       this server builds the slot program for a forward collection scan,
       and since 2026-11-29 for an index-served `find` with none of those
       (`nlj` of an `ixseek` and a `limit 1` `seek`, under a `filter` of
@@ -1310,8 +1310,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       projection under or over it, and since 2026-11-28 an unsorted simple
       projection under both a skip and a limit, and a projection of paths
       (`PROJECTION_DEFAULT`, nested `MakeObj` specs), over the sort when
-      sorted (`explain/sbe/find.rs`). Also not built: a sort on a path
-      (`traverseP` with `getNonLeafSortKeyAsc`); a computed field in a
+      sorted, and since 2026-11-29 a sort on a path (`traverseP` of each
+      level, `getNonLeafSortKeyAsc` over an array; a path of three levels
+      or more only as the one key) (`explain/sbe/find.rs`). Also not
+      built: two sort keys under one root field (mongod's
+      `generateSortKey(SortSpec(...))`); a computed field in a
       projection; a sorted projection of paths that keeps a sort key or
       keeps one field (unmeasured). For an `aggregate` (RM-542) the `$addFields`
       after its query are built when they set new top-level fields to

@@ -606,6 +606,24 @@ impl Expr {
                 args.iter().filter_map(|a| a.eval(env)).collect(),
             )),
             "makeOwn" => args[0].eval(env),
+            // `getNonLeafSortKeyAsc(a)` / `...Desc(a)`: over the sort keys a
+            // path's traversal gave for an array, the least (greatest); an
+            // empty array's null (measured 8.2.11, 2026-11-29).
+            "getNonLeafSortKeyAsc" | "getNonLeafSortKeyDesc" => match args[0].eval(env) {
+                Some(Bson::Array(items)) => {
+                    let desc = name == "getNonLeafSortKeyDesc";
+                    let best = items.into_iter().reduce(|b, v| {
+                        let o = compare(&Some(v.clone()), &Some(b.clone()));
+                        if (desc && o == Ordering::Greater) || (!desc && o == Ordering::Less) {
+                            v
+                        } else {
+                            b
+                        }
+                    });
+                    Some(best.unwrap_or(Bson::Null))
+                }
+                other => other,
+            },
             // `arrayToSet(a)`: the array's distinct values under BSON
             // comparison, in the order they first appear.
             // `collArrayToSet(collator, a)`: the same under the collator,
