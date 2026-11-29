@@ -67,12 +67,12 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 
 FINDS = [
-    ({"find": "a", "filter": {"x": 1}}, True),
+    ({"find": "a", "filter": {}, "sort": {"d.e": 1}}, False),
 ]
 
 
 @pytest.mark.backlog("RM-543")
-@pytest.mark.parametrize("cmd,index", FINDS, ids=["index"])
+@pytest.mark.parametrize("cmd,index", FINDS, ids=["sort on a path"])
 def test_sbe_find_shapes_are_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
@@ -123,9 +123,9 @@ BUILT_FINDS = [
 ]
 
 
-def _built(client: Any, cmd: dict) -> tuple:
+def _built(client: Any, cmd: dict, index: bool = False) -> tuple:
     """The plan and its run, the collection's UUID taken out."""
-    e = _explained(client, cmd, {"queryFramework": "sbe"}, verbosity="executionStats")
+    e = _explained(client, cmd, {"queryFramework": "sbe"}, index, verbosity="executionStats")
     wp = e["queryPlanner"]["winningPlan"]
     sbp = {k: re.sub(r'@"[0-9a-f-]{36}"', '@"uuid"', v) for k, v in wp["slotBasedPlan"].items()}
     stats = e["executionStats"]
@@ -209,6 +209,29 @@ def test_sbe_sorted_find_is_mongods(
             "the limit's first on macOS arm64 (8.2.11); Linux is the exemplar",
         )
     assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
+
+
+INDEXED_FINDS = [
+    _find(filter={"x": 1}),
+    _find(filter={"x": {"$in": [1, 3]}}),
+    _find(filter={"x": 1, "y": 1}),
+    _find(filter={"x": {"$gte": 1, "$lt": 3}}),
+    _find(filter={"x": {"$in": [1, 3]}, "y": 0}),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize("cmd", INDEXED_FINDS, ids=lambda c: str(c["filter"]))
+def test_sbe_indexed_find_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+) -> None:
+    """An index-served `find` under `queryFramework: "sbe"` was explained
+    in the classic shape; it now prints and runs as mongod's `nlj` of an
+    `ixseek` and a `limit 1` `seek` of each document, under a `filter` of
+    what the index left of the query."""
+    assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)
 
 
 def _hinted_key(client: Any, hints: Any = None) -> str:

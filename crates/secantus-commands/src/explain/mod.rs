@@ -2694,7 +2694,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     None => sbe::Filter::parse_find(&parsed, &s.filter),
                 },
             };
-            fetched = seek.as_ref().is_some_and(|sk| sk.fetch_filter.is_some());
+            fetched = seek.as_ref().is_some_and(|sk| sk.fetched);
             let left_empty = matches!(&range, Some((_, None)));
             let on = sbe::Front {
                 parsed,
@@ -2815,17 +2815,36 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 && s.min_max.is_none()
                 && !s.return_key
                 && !s.show_record_id;
+            // An index-served `find` with no sort, paging or projection
+            // (RM-543): the `nlj` of a `FETCH` over an `IXSCAN`, its filter
+            // what the index left of the query.
+            let seek = (own_read
+                && sorted.is_none()
+                && s.skip == 0
+                && s.limit == 0
+                && s.projection.as_ref().is_none_or(Document::is_empty))
+            .then(|| find_fetch_seek(&plan))
+            .flatten();
+            let scan = scan || seek.is_some();
             let parsed = parsed::parsed_query(&s.filter);
-            let filter = sbe::Filter::parse_find(&parsed, &s.filter);
+            let left = match &seek {
+                Some(sk) => sk.fetch_filter.clone(),
+                None => Some(s.filter.clone()),
+            };
+            let filter = match &left {
+                Some(f) if seek.is_some() => sbe::Filter::parse_find(&parsed::parsed_query(f), f),
+                Some(f) => sbe::Filter::parse_find(&parsed, f),
+                None => None,
+            };
+            let filtered = s.filter.is_empty() || left.is_none() || filter.is_some();
             let on = sbe::Front {
                 range: None,
                 parsed,
                 filter,
                 skip: s.skip,
                 limit: s.limit,
-                seek: None,
+                seek,
             };
-            let filtered = s.filter.is_empty() || on.filter.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             // An `aggregate`'s projection is not built here.
             let projected = s.projection.as_ref().is_some_and(|p| !p.is_empty());
@@ -3051,7 +3070,7 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::CountScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, None)
+    index_seek(ix, described, None, false)
 }
 
 /// A single-field index's eligibility for an `ixseek`: a forward scan of
@@ -3092,7 +3111,25 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, Some(filter.clone()))
+    index_seek(ix, described, Some(filter.clone()), true)
+}
+
+/// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
+/// `queryFramework: "sbe"` (RM-543), with or without a filter of its own:
+/// the `nlj` of [`fetch_seek`], over the indexes [`count_seek`] serves.
+fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
+    let Node::Fetch { filter, input } = plan else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !seekable(ix) {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    index_seek(ix, described, filter.clone(), true)
 }
 
 /// The seek keys of the intervals of `ix`, in the index's order: one for
@@ -3101,6 +3138,7 @@ fn index_seek(
     ix: &node::IxScan,
     described: Document,
     fetch_filter: Option<Document>,
+    fetched: bool,
 ) -> Option<sbe::Seek> {
     let index = &ix.index;
     let [(field, dir)] = index.fields()[..] else {
@@ -3109,7 +3147,7 @@ fn index_seek(
     let [list] = &ix.bounds[..] else {
         return None;
     };
-    if list.is_empty() || (fetch_filter.is_none() && list.len() != 1) {
+    if list.is_empty() || (!fetched && list.len() != 1) {
         return None;
     }
     // Several intervals are seeked one by one only when each is a point
@@ -3156,6 +3194,7 @@ fn index_seek(
         key_pattern: format!("{{\"{field}\" : {dir}}}"),
         described,
         fetch_filter,
+        fetched,
         intervals,
     })
 }

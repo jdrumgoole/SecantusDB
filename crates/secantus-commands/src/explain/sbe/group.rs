@@ -241,6 +241,9 @@ pub(crate) struct Seek {
     /// The filter of the `FETCH` over the index scan, when the documents
     /// are fetched (RM-695): `None` for a `COUNT_SCAN`.
     pub fetch_filter: Option<Document>,
+    /// The documents are fetched (a `FETCH` over the `IXSCAN`, with or
+    /// without a filter of its own): `false` for a `COUNT_SCAN`.
+    pub fetched: bool,
     /// Every interval's low and high seek keys, in the index's order:
     /// `low` / `high` alone, or more than one under a fetch (RM-831).
     pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
@@ -250,7 +253,7 @@ impl Front {
     /// How many query solution nodes the query makes: the scan, then a
     /// SKIP and a LIMIT when it has them.
     pub(super) fn nodes(&self) -> u32 {
-        let fetched = self.seek.as_ref().is_some_and(|s| s.fetch_filter.is_some());
+        let fetched = self.seek.as_ref().is_some_and(|s| s.fetched);
         1 + u32::from(fetched) + u32::from(self.skip > 0) + u32::from(self.limit > 0)
     }
 }
@@ -282,7 +285,7 @@ pub(super) fn scan(
     slots: &mut Slots,
 ) -> Option<Scanned> {
     let (skip, limit) = (front.skip.max(0), front.limit.max(0));
-    if let Some(seek) = front.seek.as_ref().filter(|s| s.fetch_filter.is_some()) {
+    if let Some(seek) = front.seek.as_ref().filter(|s| s.fetched) {
         return fetch_scan(front, seek, uuid, fields, slots);
     }
     if let Some(seek) = &front.seek {
@@ -428,7 +431,12 @@ fn fetch_scan(
     fields: BTreeSet<String>,
     slots: &mut Slots,
 ) -> Option<Scanned> {
-    let f = front.filter.as_ref()?;
+    // A `FETCH` with no filter of its own (an index-served `find`,
+    // RM-543) has no `filter` stage over its `nlj`.
+    let f = front.filter.as_ref();
+    if f.is_none() && seek.fetch_filter.is_some() {
+        return None;
+    }
     if front.skip > 0 || front.limit > 0 || !fields.is_empty() {
         return None;
     }
@@ -448,12 +456,19 @@ fn fetch_scan(
     let key_pattern = slots.next();
     let record = slots.next();
     let fetched_id = slots.next();
-    let scan_fields: Vec<(String, Slot)> =
-        f.fields().into_iter().map(|n| (n, slots.next())).collect();
+    let scan_fields: Vec<(String, Slot)> = f
+        .map(|f| f.fields())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| (n, slots.next()))
+        .collect();
     let field_slot = |n: &str| scan_fields.iter().find(|(m, _)| m == n).map(|(_, s)| *s);
-    let predicate = f.program(None, &field_slot, &mut || slots.next())?;
+    let predicate = match f {
+        Some(f) => Some(f.program(None, &field_slot, &mut || slots.next())?),
+        None => None,
+    };
     let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
-    for (slot, values) in predicate.in_lists() {
+    for (slot, values) in predicate.iter().flat_map(|p| p.in_lists()) {
         env.push((slot, super::print::in_list(&values)?));
     }
     let outer = match several {
@@ -536,25 +551,28 @@ fn fetch_scan(
             uuid: uuid.to_string(),
         }),
     };
-    let root = Stage::Filter {
+    let nlj = Stage::Nlj {
         node: 2,
-        predicate,
-        input: Box::new(Stage::Nlj {
+        projects: vec![],
+        correlated: vec![record_id, snapshot, ident, key, key_pattern],
+        outer: Box::new(outer),
+        inner: Box::new(inner),
+    };
+    let root = match predicate {
+        Some(predicate) => Stage::Filter {
             node: 2,
-            projects: vec![],
-            correlated: vec![record_id, snapshot, ident, key, key_pattern],
-            outer: Box::new(outer),
-            inner: Box::new(inner),
-        }),
+            predicate,
+            input: Box::new(nlj),
+        },
+        None => nlj,
     };
     let mut ixscan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
     ixscan.extend(seek.described.clone());
-    let query_plan = doc! {
-        "stage": "FETCH",
-        "planNodeId": 2,
-        "filter": seek.fetch_filter.clone()?,
-        "inputStage": ixscan,
-    };
+    let mut query_plan = doc! { "stage": "FETCH", "planNodeId": 2 };
+    if let Some(filter) = &seek.fetch_filter {
+        query_plan.insert("filter", filter.clone());
+    }
+    query_plan.insert("inputStage", ixscan);
     Some(Scanned {
         root,
         record,
