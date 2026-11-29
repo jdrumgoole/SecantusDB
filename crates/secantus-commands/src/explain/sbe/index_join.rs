@@ -402,6 +402,7 @@ pub(super) fn build(
         snapshot,
         index: index.name.clone(),
         uuid: uuid.to_string(),
+        local: None,
     };
     let mut seeks = Stage::Nlj {
         node,

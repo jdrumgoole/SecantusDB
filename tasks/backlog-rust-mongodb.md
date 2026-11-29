@@ -1880,19 +1880,39 @@ What is left, all on the RUST MongoDB server:
       The rows returned match. Found 2026-11-28 working RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_28_rm071.py::test_explain_canonicalises_a_non_boolean_exists
       Backlog-ID: RM-845
-- [ ] **A `FETCH` over an index scan of more than one interval is not
-      run in SBE under a group that reads no field.** mongod 8.2.11 runs
-      `count` on a view `{$match: {a: {$gt: 1}}}` with `query: {b: {$in:
-      [1, 2]}}` over `b_-1` as an SBE plan (`explainVersion: "2"`, a
-      `GROUP` over `FETCH` / `IXSCAN`); this server keeps the classic
-      cursor. The single-interval shape is built since 2026-11-27 (RM-695:
-      the `nlj` of an `ixseek` and a `limit 1` `seek`, `fetch_seek` in
-      `explain/mod.rs`); several intervals need the seek over each one
-      that `buildIndexScan` generates for them (its union or its
-      `ixscan_generic` over a bounds program), still unprobed.
+- [ ] **A `FETCH` over an index scan of intervals that are not all
+      points is not run in SBE under a group that reads no field.**
+      mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
+      `query: {b: {$ne: 1}}` (or `$nin`) over `b_-1` as an SBE plan whose
+      outer side is an `ixscan_generic IndexBounds("field #0['b']: [MaxKey,
+      1), (1, MinKey]")` (`totalKeysExamined` one more than the keys it
+      returns); this server keeps the classic cursor. Several POINT
+      intervals are built since 2026-11-29 (RM-831: an `unwind` of the
+      environment's array of seek keys into the `ixseek`). Found
+      2026-11-29 working RM-831.
       **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_count_on_a_view_fetching_from_index_intervals
-      Backlog-ID: RM-831
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
+      Backlog-ID: RM-861
+- [ ] **`count` keeps an index-exact null `$in` in its `FETCH` filter.**
+      mongod 8.2.11 plans `count` with `IS_COUNT`, under which `{b: {$in:
+      [1, null]}}` over `b_-1` (not multikey) is answered by the index: on
+      a view `{$match: {a: {$gt: 1}}}` the `FETCH` filters on `a` alone.
+      This server's fetch filter keeps the `$in` (and so the SBE plan
+      reads `b` too, two slots more). The count matches; `find` keeps the
+      `$in` on both. Found 2026-11-29 working RM-831.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_drops_a_null_in_from_the_fetch_filter
+      Backlog-ID: RM-862
+- [ ] **An `executionStats` explain of `count` on a view writes the plan
+      cache.** mongod 8.2.11 leaves `$planCacheStats` empty after it (a
+      real `count` caches its plan on both servers); this server stores
+      the plan its trial chose, active, so a later explain of the same
+      shape reports a rejected plan as `isCached: true`. An `aggregate`
+      explain of `{$match: {b: {$in: [0, "x", 2]}, a: {$gt: 30}}}, {$count:
+      "n"}` run twice shows it too. Found 2026-11-29 working RM-831 (why
+      `tests/mongod_live/test_sbe_fetch_explain.py` has no mixed-type
+      `$in` case).
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_explain_of_count_on_a_view_writes_no_plan_cache_entry
+      Backlog-ID: RM-863
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -2928,20 +2948,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       the fixture's store is removed too.
       Verify: none -- tooling; reproduce by stopping a gate in `mongod-live` and listing `ps -Ao pid,ppid,command | awk '$2==1 && /secantus-probe/'`
       Backlog-ID: RM-804
-
-- [ ] **A restore to the timestamp of a batched insert applies part of the
-      batch.** `insert_many` of two documents is one `applyOps` entry in
-      `local.oplog.rs` (as mongod 8.2 logs a batched insert), but
-      `secantusd-mdb restore --to-timestamp <that entry's ts>` restores only
-      the first document: the batch is kept as one entry per document
-      underneath, and the entry shows the first one's timestamp. mongod
-      applies an `applyOps` entry whole, at its one timestamp, so a restore
-      to it should give both documents. Found when
-      `tests/test_rust_binary_pitr.py::test_rust_binary_restore_to_timestamp`
-      took its timestamp from the oplog through the server; that test now
-      writes two separate inserts.
-      Backlog-ID: RM-727
-      Verify: none -- PITR restore is this server's own tool, with no mongod counterpart to compare; reproduce with the test above using insert_many
 
 
 - [ ] **`count`, `distinct`, `update` and `delete` over an `_id` range of a

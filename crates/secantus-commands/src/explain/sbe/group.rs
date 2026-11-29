@@ -241,6 +241,9 @@ pub(crate) struct Seek {
     /// The filter of the `FETCH` over the index scan, when the documents
     /// are fetched (RM-695): `None` for a `COUNT_SCAN`.
     pub fetch_filter: Option<Document>,
+    /// Every interval's low and high seek keys, in the index's order:
+    /// `low` / `high` alone, or more than one under a fetch (RM-831).
+    pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Front {
@@ -429,6 +432,15 @@ fn fetch_scan(
     if front.skip > 0 || front.limit > 0 || !fields.is_empty() {
         return None;
     }
+    // Several intervals (RM-831): `buildIndexScan` puts their seek keys in
+    // an environment array that an `unwind` of a `limit 1` `coscan` reads
+    // one at a time, the `ixseek` taking each one's ends from slots. The
+    // array and the unwind's slots come first.
+    let several = (seek.intervals.len() > 1).then(|| {
+        let (array, out, index) = (slots.next(), slots.next(), slots.next());
+        let (low, high) = (slots.next(), slots.next());
+        (array, out, index, low, high)
+    });
     let record_id = slots.next();
     let ident = slots.next();
     let key = slots.next();
@@ -444,18 +456,70 @@ fn fetch_scan(
     for (slot, values) in predicate.in_lists() {
         env.push((slot, super::print::in_list(&values)?));
     }
-    env.sort();
-    let outer = Stage::IxSeek {
-        node: 1,
-        record_id,
-        low: seek.low.clone(),
-        high: seek.high.clone(),
-        path: seek.path.clone(),
-        descending: seek.descending,
-        index: seek.index.clone(),
-        uuid: uuid.to_string(),
-        fetch: Some((key, snapshot, ident)),
+    let outer = match several {
+        None => Stage::IxSeek {
+            node: 1,
+            record_id,
+            low: seek.low.clone(),
+            high: seek.high.clone(),
+            path: seek.path.clone(),
+            descending: seek.descending,
+            index: seek.index.clone(),
+            uuid: uuid.to_string(),
+            fetch: Some((key, snapshot, ident)),
+        },
+        Some((array, out, index, low, high)) => {
+            env.push((array, super::print::seek_intervals(&seek.intervals)));
+            let get = |name: &str| {
+                Expr::func(
+                    "getField",
+                    vec![
+                        Expr::Slot(out),
+                        Expr::Const(Some(Bson::String(name.into()))),
+                    ],
+                )
+            };
+            let bounds = Stage::Project {
+                node: 1,
+                binds: vec![(low, get("l")), (high, get("h"))],
+                input: Box::new(Stage::Unwind {
+                    node: 1,
+                    input_slot: array,
+                    out,
+                    index,
+                    preserve: false,
+                    input: Box::new(Stage::LimitLit {
+                        node: 1,
+                        limit: 1,
+                        input: Box::new(Stage::Coscan { node: 1 }),
+                    }),
+                }),
+            };
+            Stage::Nlj {
+                node: 1,
+                projects: vec![],
+                correlated: vec![low, high],
+                outer: Box::new(bounds),
+                inner: Box::new(Stage::IxSeekBounds {
+                    node: 1,
+                    low,
+                    high,
+                    record_id,
+                    ident,
+                    key,
+                    snapshot,
+                    index: seek.index.clone(),
+                    uuid: uuid.to_string(),
+                    local: Some(std::sync::Arc::new(super::stage::LocalSeeks {
+                        path: seek.path.clone(),
+                        descending: seek.descending,
+                        intervals: seek.intervals.clone(),
+                    })),
+                }),
+            }
+        }
     };
+    env.sort();
     let inner = Stage::LimitLit {
         node: 2,
         limit: 1,

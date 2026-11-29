@@ -373,6 +373,7 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             snapshot,
             index,
             uuid,
+            ..
         } => push(
             lines,
             level,
@@ -648,6 +649,16 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
 
 /// A seek key as `debugPrint` prints a KeyString: `KS(` and its bytes in
 /// upper-case hex.
+/// The environment's array of the seek intervals of an index scan
+/// (RM-831): `[{"l" : KS(..), "h" : KS(..)}, ...]`.
+pub(super) fn seek_intervals(intervals: &[(Vec<u8>, Vec<u8>)]) -> String {
+    let parts: Vec<String> = intervals
+        .iter()
+        .map(|(l, h)| format!("{{\"l\" : {}, \"h\" : {}}}", key_string(l), key_string(h)))
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
 fn key_string(bytes: &[u8]) -> String {
     let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
     format!("KS({hex})")

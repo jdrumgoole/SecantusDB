@@ -3095,7 +3095,8 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     index_seek(ix, described, Some(filter.clone()))
 }
 
-/// The seek keys of the one interval of `ix`.
+/// The seek keys of the intervals of `ix`, in the index's order: one for
+/// a `COUNT_SCAN`, one or more under a `FETCH` (RM-831).
 fn index_seek(
     ix: &node::IxScan,
     described: Document,
@@ -3105,7 +3106,19 @@ fn index_seek(
     let [(field, dir)] = index.fields()[..] else {
         return None;
     };
-    let (start, start_incl, end, end_incl) = ix.single_range()?;
+    let [list] = &ix.bounds[..] else {
+        return None;
+    };
+    if list.is_empty() || (fetch_filter.is_none() && list.len() != 1) {
+        return None;
+    }
+    // Several intervals are seeked one by one only when each is a point
+    // (`{$in: [1, 2]}`); one that is a range (`$ne`, `$nin`, an `$or` of
+    // `$gt` and an equality) makes mongod 8.2.11 build an
+    // `ixscan_generic` over the bounds instead, not built here (RM-831).
+    if list.len() > 1 && !list.iter().all(|i| i.lo_incl && i.hi_incl && i.lo == i.hi) {
+        return None;
+    }
     let descending = dir < 0;
     // A seek key is the bound's KeyString with a discriminator for its
     // `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with that
@@ -3116,8 +3129,23 @@ fn index_seek(
         key.push(if before { 1 } else { 254 });
         Some(key)
     };
-    let low = seek_key(start.get(field)?, start_incl)?;
-    let high = seek_key(end.get(field)?, !end_incl)?;
+    // The bounds are ascending whatever the direction: a descending
+    // index reads them last first, each from its high end.
+    let mut intervals = Vec::with_capacity(list.len());
+    let ordered: Vec<_> = if descending {
+        list.iter().rev().collect()
+    } else {
+        list.iter().collect()
+    };
+    for one in ordered {
+        let (lo, lo_incl, hi, hi_incl) = if descending {
+            (&one.hi, one.hi_incl, &one.lo, one.lo_incl)
+        } else {
+            (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
+        };
+        intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
+    }
+    let (low, high) = intervals[0].clone();
     Some(sbe::Seek {
         low,
         high,
@@ -3128,6 +3156,7 @@ fn index_seek(
         key_pattern: format!("{{\"{field}\" : {dir}}}"),
         described,
         fetch_filter,
+        intervals,
     })
 }
 
