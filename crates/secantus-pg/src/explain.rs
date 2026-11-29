@@ -103,6 +103,9 @@ pub(crate) struct PlanNode {
     /// Under ANALYZE, a Sort's in-memory quicksort as `show_sort_info`
     /// prints it: the bytes it held, `maxSpace` (RP-1033).
     pub sort_space: Option<usize>,
+    /// The Sort finished as a bounded heap under a LIMIT: `show_sort_info`
+    /// names its method `top-N heapsort`, not `quicksort` (RP-1296).
+    pub sort_top_n: bool,
     /// A Memoize node's cache (RP-916): what its rows hold, and under
     /// ANALYZE what `show_memoize_info` prints.
     pub memo: Option<MemoInfo>,
@@ -255,6 +258,7 @@ impl PlanNode {
             join_filter_removed: None,
             hash_info: None,
             sort_space: None,
+            sort_top_n: false,
             memo: None,
             skip_cond: false,
             implied_filter: None,
@@ -275,6 +279,15 @@ impl PlanNode {
 pub(crate) type ScanChooser<'a> = dyn Fn(&str, &Document) -> Option<String> + 'a;
 
 /// The plan tree of a planned statement.
+/// `tuplesort_method_name` of a Sort's method.
+fn sort_method(n: &PlanNode) -> &'static str {
+    if n.sort_top_n {
+        "top-N heapsort"
+    } else {
+        "quicksort"
+    }
+}
+
 pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
     match stmt {
         Statement::Select(sel) => {
@@ -2293,8 +2306,9 @@ pub(crate) fn render_text(
         // up.
         if let (Some(b), Some(_)) = (n.sort_space, actual) {
             out.push(format!(
-                "{}Sort Method: quicksort  Memory: {}kB",
+                "{}Sort Method: {}  Memory: {}kB",
                 " ".repeat(2 + 6 * depth + pad),
+                sort_method(n),
                 b.div_ceil(1024)
             ));
         }
@@ -2482,7 +2496,7 @@ fn structured(
         }
         // A Sort's (`show_sort_info`), structured.
         if let (Some(_), Some(b)) = (actual, n.sort_space) {
-            fields.push(("Sort Method".into(), Value::Str("quicksort".into())));
+            fields.push(("Sort Method".into(), Value::Str(sort_method(n).into())));
             fields.push((
                 "Sort Space Used".into(),
                 Value::Num(b.div_ceil(1024).to_string()),

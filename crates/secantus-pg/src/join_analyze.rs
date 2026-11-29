@@ -203,26 +203,98 @@ const GENERATION_CHUNKHDRSZ: usize = 24;
 /// `MaxAllocHugeSize`.
 const MAX_ALLOC_HUGE: usize = usize::MAX / 2;
 
+/// `ALLOC_CHUNK_LIMIT`: an aset.c palloc past it is a block of its own.
+const ALLOC_CHUNK_LIMIT: usize = 8192;
+
+/// The memory context a tuplesort keeps its tuples in
+/// (`tuplesort_begin_common`): an aset.c one where the sort may be bounded
+/// (`TUPLESORT_ALLOWBOUNDED`, a Sort under a LIMIT), a generation.c one
+/// otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TupleContext {
+    Generation,
+    AllocSet,
+}
+
+/// `GetMemoryChunkSpace` of a `len`-byte palloc in that context: aset.c
+/// rounds a small chunk up to a power of two (`AllocSetFreeIndex`, 8 at
+/// least), generation.c to `MAXALIGN`.
+fn chunk_space(len: usize, ctx: TupleContext) -> usize {
+    match ctx {
+        TupleContext::Generation => ((len + 7) & !7) + GENERATION_CHUNKHDRSZ,
+        TupleContext::AllocSet if len > ALLOC_CHUNK_LIMIT => ((len + 7) & !7) + ALLOC_CHUNKHDRSZ,
+        TupleContext::AllocSet => len.max(8).next_power_of_two() + ALLOC_CHUNKHDRSZ,
+    }
+}
+
+/// A tuplesort's comparator over its input positions, in sort order.
+type SortCmp<'a> = &'a mut dyn FnMut(usize, usize) -> std::cmp::Ordering;
+
+/// What a tuplesort held once its input was in: `maxSpace`, and whether it
+/// finished as a bounded heap (`boundUsed`, `top-N heapsort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SortRun {
+    space: usize,
+    top_n: bool,
+}
+
 /// The bytes an unbounded tuplesort holds once its input is in
 /// (`allowedMem - availMem`, the `maxSpace` `show_sort_info` prints),
 /// given each tuple's `t_len` -- or none, for a sort of pass-by-value
 /// datums, which keeps each in its SortTuple (`tuplesort_putdatum`) --
 /// and `work_mem` in kB. `None` where it would spill to tape (an external
-/// merge, not modelled). Transcribes `tuplesort_begin_common`,
-/// `copytup_heap`'s `USEMEM`, `puttuple_common` and `grow_memtuples`.
+/// merge, not modelled).
 fn tuplesort_space(lens: &[usize], datums: usize, work_mem_kb: usize) -> Option<usize> {
+    let spaces: Vec<usize> = if lens.is_empty() {
+        vec![0; datums]
+    } else {
+        lens.iter()
+            .map(|l| chunk_space(*l, TupleContext::Generation))
+            .collect()
+    };
+    tuplesort_run(&spaces, work_mem_kb, None).map(|r| r.space)
+}
+
+/// A tuplesort fed tuples of these chunk spaces in this order (0 for a
+/// pass-by-value datum), and `work_mem` in kB. `bound` is the tuples a
+/// LIMIT above needs (`tuplesort_set_bound`), with the sort's comparator
+/// over input positions. `None` where it would go to tape. Transcribes
+/// `tuplesort_begin_common`, `copytup_heap`'s `USEMEM`, `puttuple_common`,
+/// `grow_memtuples`, `make_bounded_heap` -- which, replacing its heap's top,
+/// does not free the tuple it displaces -- and the bounded state's
+/// discards, each of which does.
+fn tuplesort_run(
+    spaces: &[usize],
+    work_mem_kb: usize,
+    mut bound: Option<(usize, SortCmp<'_>)>,
+) -> Option<SortRun> {
+    use std::cmp::Ordering;
     let allowed = work_mem_kb.max(64) as i64 * 1024;
     let array = |n: usize| ((n * SORT_TUPLE + 7) & !7) as i64 + ALLOC_CHUNKHDRSZ as i64;
     let mut avail = allowed;
     let mut memtupsize = INITIAL_MEMTUPSIZE;
     let mut grow = true;
     avail -= array(memtupsize);
-    let n = if lens.is_empty() { datums } else { lens.len() };
-    for i in 0..n {
-        if let Some(len) = lens.get(i) {
-            avail -= (((len + 7) & !7) + GENERATION_CHUNKHDRSZ) as i64;
+    // The tuples held, as input positions: the unsorted array, then the
+    // bounded heap (largest first, `reversedirection`).
+    let mut held: Vec<usize> = Vec::new();
+    let mut heap: Option<Vec<usize>> = None;
+    for (i, space) in spaces.iter().enumerate() {
+        avail -= *space as i64;
+        if let (Some(h), Some((_, cmp))) = (heap.as_mut(), bound.as_mut()) {
+            // `TSS_BOUNDED`: discard the new tuple where it sorts no
+            // earlier than the heap's top (the heap compares reversed),
+            // else the top, replacing it.
+            if cmp(h[0], i) != Ordering::Greater {
+                avail += *space as i64;
+            } else {
+                avail += spaces[h[0]] as i64;
+                heap_replace_top(h, i, &mut |a, b| cmp(b, a));
+            }
+            continue;
         }
-        if i >= memtupsize - 1 && grow {
+        let count = held.len();
+        if count >= memtupsize - 1 && grow {
             // `grow_memtuples`.
             let used = allowed - avail;
             let mut new = if used <= avail {
@@ -253,12 +325,91 @@ fn tuplesort_space(lens: &[usize], datums: usize, work_mem_kb: usize) -> Option<
                 }
             }
         }
+        held.push(i);
+        let count = held.len();
+        if let Some((b, cmp)) = bound.as_mut() {
+            if count > *b * 2 || (count > *b && avail < 0) {
+                // `make_bounded_heap`.
+                let mut rev = |a: usize, c: usize| cmp(c, a);
+                let mut h: Vec<usize> = Vec::with_capacity(*b);
+                for &t in &held {
+                    if h.len() < *b {
+                        heap_insert(&mut h, t, &mut rev);
+                    } else if rev(t, h[0]) != Ordering::Greater {
+                        avail += spaces[t] as i64;
+                    } else {
+                        heap_replace_top(&mut h, t, &mut rev);
+                    }
+                }
+                heap = Some(h);
+                continue;
+            }
+        }
         // Past the array or the memory, the sort goes to tape.
-        if i + 1 >= memtupsize || avail < 0 {
+        if count >= memtupsize || avail < 0 {
             return None;
         }
     }
-    usize::try_from(allowed - avail).ok()
+    Some(SortRun {
+        space: usize::try_from(allowed - avail).ok()?,
+        top_n: heap.is_some(),
+    })
+}
+
+/// `tuplesort_heap_insert`: sift the new entry up.
+fn heap_insert(
+    h: &mut Vec<usize>,
+    t: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
+) {
+    let mut j = h.len();
+    h.push(t);
+    while j > 0 {
+        let i = (j - 1) >> 1;
+        if cmp(t, h[i]) != std::cmp::Ordering::Less {
+            break;
+        }
+        h[j] = h[i];
+        j = i;
+    }
+    h[j] = t;
+}
+
+/// `tuplesort_heap_replace_top`: the new entry in the top's place, sifted
+/// down.
+fn heap_replace_top(
+    h: &mut [usize],
+    t: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
+) {
+    use std::cmp::Ordering;
+    let n = h.len();
+    let mut i = 0;
+    loop {
+        let mut j = 2 * i + 1;
+        if j >= n {
+            break;
+        }
+        if j + 1 < n && cmp(h[j], h[j + 1]) == Ordering::Greater {
+            j += 1;
+        }
+        if cmp(t, h[j]) != Ordering::Greater {
+            break;
+        }
+        h[i] = h[j];
+        i = j;
+    }
+    h[i] = t;
+}
+
+/// What a Sort over a scan counted (RP-1296).
+struct PlainSortCounts {
+    /// The rows the Sort returned.
+    fetched: usize,
+    run: SortRun,
+    /// The rows the scan read, and those its Filter kept.
+    read: usize,
+    kept: usize,
 }
 
 /// What `ExecMergeJoin` read from each side and returned.
@@ -563,6 +714,167 @@ impl PgHandler {
             .ok()?
             .into_iter()
             .find(|d| d.name == table)
+    }
+
+    /// A Sort over a Seq Scan of one table (bare or with its own Filter),
+    /// at the top of the plan or under its Limit (RP-1296): the scan's
+    /// rows and its Filter's removals, the rows the Sort returned -- all
+    /// of them, or what the Limit fetched -- and its tuplesort's method and
+    /// memory. The Sort stores the scan's target list: the select list's
+    /// columns, then each ORDER BY column it does not name (resjunk).
+    /// A shape this cannot account for exactly is left unannotated.
+    pub(crate) fn analyze_plain_sort(
+        &self,
+        tree: &mut PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) {
+        let under_limit = match tree.name.as_str() {
+            "Sort" => false,
+            "Limit" if tree.children.len() == 1 && tree.details.is_empty() => true,
+            _ => return,
+        };
+        if under_limit != (sel.limit.is_some() || sel.offset > 0) {
+            return;
+        }
+        let Some(c) = self.count_plain_sort(
+            if under_limit { &tree.children[0] } else { tree },
+            sel,
+            actual,
+        ) else {
+            return;
+        };
+        let sort = if under_limit {
+            let sort = &mut tree.children[0];
+            sort.actual_rows = Some(c.fetched);
+            sort
+        } else {
+            tree
+        };
+        sort.sort_space = Some(c.run.space);
+        sort.sort_top_n = c.run.top_n;
+        let scan = &mut sort.children[0];
+        scan.removed_by_filter = (!scan.details.is_empty()).then(|| c.read - c.kept);
+        scan.actual_rows = Some(c.kept);
+    }
+
+    /// [`Self::analyze_plain_sort`]'s counts; `None` where any cannot be
+    /// accounted for exactly.
+    fn count_plain_sort(
+        &self,
+        sort: &PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) -> Option<PlainSortCounts> {
+        if sort.name != "Sort" || sort.children.len() != 1 {
+            return None;
+        }
+        let scan = &sort.children[0];
+        let (table, _) = filtered_seq_scan(scan)?;
+        if table != sel.table
+            || sel.join.is_some()
+            || sel.sub.is_some()
+            || sel.series.is_some()
+            || !sel.windows.is_empty()
+            || sel.lock.is_some()
+            || sel.residual.is_some()
+            || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
+            || sel.casts.iter().any(Option::is_some)
+            || sel.order.is_empty()
+            || sel.order.iter().any(|k| k.expr.is_some())
+            // A Filter the plan prints must be the filter this applies.
+            || scan.details.is_empty() != sel.filter.is_empty()
+            || sel.limit == Some(0)
+        {
+            return None;
+        }
+        let def = self.defined_table(&table)?;
+        let docs = self.table_docs(&table).ok()?;
+        let read = docs.len();
+        let docs: Vec<Document> = if sel.filter.is_empty() {
+            docs
+        } else {
+            let empty = secantus_core::vars::Vars::new();
+            let in_sets = secantus_core::query::InSets::prepare(&sel.filter);
+            let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+            let mut kept = Vec::new();
+            for d in docs {
+                if secantus_core::query::matches(&d, &sel.filter, &empty, None).ok()? {
+                    kept.push(d);
+                }
+            }
+            kept
+        };
+        let n = docs.len();
+        // The rows the Limit fetched from the Sort (`ExecLimit`): its
+        // offset and count, or under WITH TIES one more to find the end of
+        // the ties, while there are rows; every row with no count.
+        let offset = usize::try_from(sel.offset).ok()?;
+        let limit = sel.limit.map(usize::try_from).transpose().ok()?;
+        let fetched = match limit {
+            None => {
+                if actual != n.saturating_sub(offset) {
+                    return None;
+                }
+                n
+            }
+            Some(l) if sel.with_ties => {
+                if actual < l.min(n.saturating_sub(offset)) || offset + actual > n {
+                    return None;
+                }
+                (offset + actual + 1).min(n)
+            }
+            Some(l) => {
+                if actual != l.min(n.saturating_sub(offset)) {
+                    return None;
+                }
+                (offset + l).min(n)
+            }
+        };
+        // `ExecSetTupleBound`: a count, not WITH TIES, bounds the sort,
+        // which then keeps its tuples in an aset.c context.
+        let bound = match limit {
+            Some(l) if !sel.with_ties => Some(offset.checked_add(l)?),
+            _ => None,
+        };
+        let ctx = if bound.is_some() {
+            TupleContext::AllocSet
+        } else {
+            TupleContext::Generation
+        };
+        let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
+        for k in &sel.order {
+            if !fields.contains(&k.field) {
+                fields.push(k.field.clone());
+            }
+        }
+        // One pass-by-value column on one key is a datum sort
+        // (`ExecInitSort`): no tuple memory.
+        let datum = fields.len() == 1
+            && sel.order.len() == 1
+            && def
+                .columns
+                .iter()
+                .find(|c| c.field() == fields[0])
+                .is_some_and(|c| heap::type_byval(&c.pg_type));
+        let mut spaces = Vec::with_capacity(n);
+        for d in &docs {
+            let len = heap::minimal_tuple_len_with(&def, d, &fields, &[])?;
+            spaces.push(if datum { 0 } else { chunk_space(len, ctx) });
+        }
+        let work_mem = self.kb_setting("work_mem", 4096);
+        let mut cmp = |a: usize, b: usize| compare_rows(&docs[a], &docs[b], &sel.order);
+        let run = tuplesort_run(
+            &spaces,
+            work_mem,
+            bound.map(|b| (b, &mut cmp as SortCmp<'_>)),
+        )?;
+        Some(PlainSortCounts {
+            fetched,
+            run,
+            read,
+            kept: n,
+        })
     }
 
     /// A Hash Join of two Seq Scans on one key, its only qual; each scan
@@ -1900,6 +2212,67 @@ mod tests {
     fn a_sort_past_work_mem_is_refused() {
         assert_eq!(tuplesort_space(&[23; 1000], 1000, 64), None);
         assert_eq!(tuplesort_space(&[23; 1000], 1000, 128), Some(72592));
+    }
+
+    /// aset.c rounds a chunk to a power of two, generation.c to `MAXALIGN`
+    /// (RP-1296).
+    #[test]
+    fn a_tuples_chunk_is_its_contexts() {
+        assert_eq!(chunk_space(23, TupleContext::Generation), 48);
+        assert_eq!(chunk_space(23, TupleContext::AllocSet), 48);
+        assert_eq!(chunk_space(81, TupleContext::Generation), 112);
+        assert_eq!(chunk_space(81, TupleContext::AllocSet), 144);
+        assert_eq!(chunk_space(3, TupleContext::AllocSet), 24);
+        assert_eq!(chunk_space(9000, TupleContext::AllocSet), 9016);
+    }
+
+    /// A bounded sort keeps `bound` tuples; building its heap,
+    /// `make_bounded_heap` frees a tuple it discards but not the top a new
+    /// one displaces, so input in reverse order leaves each displaced tuple
+    /// counted (RP-1296).
+    #[test]
+    fn a_bounded_heap_counts_the_tops_it_displaced() {
+        let run = |keys: &[i32], bound: usize| {
+            let mut cmp = |a: usize, b: usize| keys[a].cmp(&keys[b]);
+            tuplesort_run(
+                &vec![48; keys.len()],
+                4096,
+                Some((bound, &mut cmp as SortCmp<'_>)),
+            )
+        };
+        // Ascending: every tuple past the third is discarded, and freed.
+        assert_eq!(
+            run(&[1, 2, 3, 4, 5, 6, 7], 3),
+            Some(SortRun {
+                space: 24_592 + 3 * 48,
+                top_n: true
+            })
+        );
+        // Descending: 4, 3, 2 and 1 each displace the top, left counted.
+        assert_eq!(
+            run(&[7, 6, 5, 4, 3, 2, 1], 3),
+            Some(SortRun {
+                space: 24_592 + 7 * 48,
+                top_n: true
+            })
+        );
+        // Once bounded, a displaced top is freed: the eighth tuple, 0,
+        // frees 3, the heap's top.
+        assert_eq!(
+            run(&[7, 6, 5, 4, 3, 2, 1, 0], 3),
+            Some(SortRun {
+                space: 24_592 + 7 * 48,
+                top_n: true
+            })
+        );
+        // Six tuples never pass twice the bound: a quicksort.
+        assert_eq!(
+            run(&[6, 5, 4, 3, 2, 1], 3),
+            Some(SortRun {
+                space: 24_592 + 6 * 48,
+                top_n: false
+            })
+        );
     }
 
     fn texts(groups: &[(&str, usize)]) -> Vec<Option<Bson>> {

@@ -41,6 +41,14 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# A table of 1,000 rows 72 to 95 bytes wide, the text in no order the
+# scan reads it in (RP-1296).
+_WIDE = [
+    "create table w (a int, b text)",
+    "insert into w select g, repeat('x', 50 + g % 20) || g from generate_series(1, 1000) g",
+    "analyze w",
+]
+
 # Those, a table unique on a plain unique index, one keyed on a bigint,
 # and a view over `k` (RP-1060).
 _REMOVABLE = _ANALYSED + [
@@ -9502,7 +9510,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # prints its method and memory and counts its scan (found while
     # working RP-1033).
     "analyze of a sort prints its method and counts its scan": (
-        "RP-1296",
+        "RP-1296:fixed",
         _ANALYSED,
         "explain (analyze, costs off, timing off, summary off) select * from e order by b",
         [
@@ -9510,6 +9518,79 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Sort Key: b",
             "  Sort Method: quicksort  Memory: 71kB",
             "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1296): a Sort's
+    # Filter removals; under a LIMIT a bounded heap, whose build keeps the
+    # tuples it displaces counted (`make_bounded_heap`), and a sort the
+    # bound never reaches, quicksorted in an aset.c context; under WITH
+    # TIES no bound, and one row more fetched.
+    "analyze of a sort counts its scan's filter": (
+        "RP-1296:fixed",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e where a > 500 order by b",
+        [
+            "Sort (actual rows=500 loops=1)",
+            "  Sort Key: b",
+            "  Sort Method: quicksort  Memory: 48kB",
+            "  ->  Seq Scan on e (actual rows=500 loops=1)",
+            "        Filter: (a > 500)",
+            "        Rows Removed by Filter: 500",
+        ],
+    ),
+    "analyze of a sort under a limit is a top-n heapsort": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from w order by b limit 5 offset 10",
+        [
+            "Limit (actual rows=5 loops=1)",
+            "  ->  Sort (actual rows=15 loops=1)",
+            "        Sort Key: b",
+            "        Sort Method: top-N heapsort  Memory: 28kB",
+            "        ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    "analyze of a sort its limit never bounds": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from w order by b limit 600",
+        [
+            "Limit (actual rows=600 loops=1)",
+            "  ->  Sort (actual rows=600 loops=1)",
+            "        Sort Key: b",
+            "        Sort Method: quicksort  Memory: 165kB",
+            "        ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    "analyze of a sort under with ties": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from w order by a fetch first 3 rows with ties",
+        [
+            "Limit (actual rows=3 loops=1)",
+            "  ->  Sort (actual rows=4 loops=1)",
+            "        Sort Key: a",
+            "        Sort Method: quicksort  Memory: 133kB",
+            "        ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Still open: an ORDER BY expression, computed into the scan's target
+    # list (RP-1296).
+    "analyze of a sort on an expression key": (
+        "RP-1296",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from w order by a % 7 limit 3",
+        [
+            "Limit (actual rows=3 loops=1)",
+            "  ->  Sort (actual rows=3 loops=1)",
+            "        Sort Key: ((a % 7))",
+            "        Sort Method: top-N heapsort  Memory: 25kB",
+            "        ->  Seq Scan on w (actual rows=1000 loops=1)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster: a FULL join on an
