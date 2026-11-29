@@ -11,22 +11,66 @@ operations of a server stuck writing its log).
 Call :func:`drain` right after the banner is read. A test that needs the
 output itself reads it its own way (``test_rust_binary_smoke.py``'s
 ``_Drain``, ``test_crash_recovery.py``'s ``_StderrTail``).
+
+The last :data:`TAIL_LINES` lines are kept, for :func:`crash_report` to quote
+when the server died of a signal: a WiredTiger panic's message, and the error
+before it that names the failing file, otherwise went nowhere (RP-1344).
 """
 
 from __future__ import annotations
 
+import collections
+import signal
 import subprocess
+import sys
 import threading
+
+#: The lines of a server's output :func:`drain` keeps, newest last.
+TAIL_LINES = 200
+
+#: The signals a server dies of when it crashes (a WiredTiger panic aborts),
+#: as against one a test sends to stop or kill it.
+_CRASH_SIGNALS = frozenset(
+    getattr(signal, name)
+    for name in ("SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE")
+    if hasattr(signal, name)
+)
 
 
 def drain(proc: subprocess.Popen) -> None:
-    """Discard everything ``proc`` writes to its piped stdout and stderr from
-    now on, each on a daemon thread that ends at EOF."""
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
-            threading.Thread(target=_discard, args=(pipe,), daemon=True).start()
+    """Read everything ``proc`` writes to its piped stdout and stderr from
+    now on, each on a daemon thread that ends at EOF, keeping the last
+    :data:`TAIL_LINES` lines."""
+    tail: collections.deque[str] = collections.deque(maxlen=TAIL_LINES)
+    readers = [
+        threading.Thread(target=_keep_tail, args=(pipe, tail), daemon=True)
+        for pipe in (proc.stdout, proc.stderr)
+        if pipe is not None
+    ]
+    proc.secantus_tail = tail  # type: ignore[attr-defined]
+    proc.secantus_readers = readers  # type: ignore[attr-defined]
+    for reader in readers:
+        reader.start()
 
 
-def _discard(pipe: object) -> None:
-    for _ in pipe:  # type: ignore[attr-defined]
-        pass
+def _keep_tail(pipe: object, tail: collections.deque[str]) -> None:
+    for line in pipe:  # type: ignore[attr-defined]
+        tail.append(line if isinstance(line, str) else line.decode("utf-8", "replace"))
+
+
+def crash_report(proc: subprocess.Popen, what: str) -> str | None:
+    """When ``proc`` has already exited of a crash signal, a report naming
+    the signal with the last of its output (once :func:`drain` has read it
+    to EOF); ``None`` when it is running or exited otherwise."""
+    rc = proc.poll()
+    if rc is None or sys.platform == "win32" or -rc not in _CRASH_SIGNALS:
+        return None
+    # The readers end at EOF, which the exit has reached (unless a child of
+    # the server still holds the pipe, hence the bound).
+    for reader in getattr(proc, "secantus_readers", ()):
+        reader.join(5)
+    tail = "".join(getattr(proc, "secantus_tail", ())) or "(no output kept)\n"
+    return (
+        f"{what} (pid {proc.pid}) died of {signal.Signals(-rc).name} while in use; "
+        f"the last of its output:\n{tail}"
+    )

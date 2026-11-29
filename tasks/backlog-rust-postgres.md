@@ -4501,9 +4501,9 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 ## Found while working RP-1167 (2026-11-29)
 
 - [ ] **WiredTiger panics kill `secantusd-pg` during concurrent pg-batch
-      gates, and the panic's message is lost.** In RP-1167's `gate_pg.sh
-      --fast` backlog step (4 workers, after a rebase; load average about
-      2.8, lane 1 also running), all four module servers of
+      gates; the cause is not known.** In RP-1167's `gate_pg.sh --fast`
+      backlog step (4 workers, after a rebase; load average about 2.8,
+      lane 1 also running), all four module servers of
       `tests/backlog/test_rp_explain_costs.py` died together at 13:39:41
       on 2026-11-29: the next statements got `server closed the
       connection unexpectedly`, then `Connection refused`, and verify
@@ -4512,38 +4512,37 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       started in that same second (its `pytest-1390`). The crash report
       (`~/Library/Logs/DiagnosticReports/secantusd-pg-2026-11-29-133941.ips`)
       is a SIGABRT on WiredTiger's log server thread: `__log_server` ->
-      `__wt_panic_func` -> `secantus_wt::handle_error` -> `eprint`. 26
-      `secantusd-pg` reports on this Mac between 2026-11-25 and 2026-11-29
-      show the same panic, on `__log_server` (once through
-      `__wt_log_force_write`), on `__wt_block_checkpoint_resolve` under
-      `__wt_txn_checkpoint`, and once on `__wt_block_extlist_read`. Some
-      may come from tests that damage a store on purpose; the reports do
-      not say which. The cause is not known. A dry run of the session-start
-      temp reaper (`tests/conftest.py::_reap_abandoned_pytest_tmp`),
-      polled once a second through the rerun, named no live store, but it
-      did not cover the moment of the crash. Two parts: find why the log
-      server and the checkpoint panic (a store's files changing under a
-      live server is the shape that fits both); and make the panic
-      readable. `handle_error` (`crates/secantus-wt/src/lib.rs`) prints it
-      with `eprintln!`, which panics when stderr cannot be written, and
-      that panic aborts the process before the WiredTiger message reaches
-      anyone. The test harness discards server output anyway
-      (`tests/server_pipes.py::drain`). The message should be written
-      where it survives, such as a file in the store's home, without
-      panicking.
-      Checked 2026-11-29, so not to be re-checked: the 26 reports are 24
+      `__wt_panic_func` -> `secantus_wt::handle_error`. 26 `secantusd-pg`
+      reports on this Mac between 2026-11-25 and 2026-11-29 are 24
       incidents (macOS writes one report when several servers die in the
-      same second), 14 on the log (13 `__log_server`, 1
-      `__wt_log_slot_switch` under `__wt_log_force_write`), 9 on `__wt_block_checkpoint_resolve`
-      under `__wt_meta_track_off`, 1 on `__wt_block_extlist_read`; about
-      five a day, so most concurrent gates are exposed. The session-start
-      reaper does not reach a live run: `_pytest_tmp_owner_alive` reads the
-      controller's pid from `.lock`, and `os.kill(pid, 0)` from one lane
-      sees the other lane's processes; pytest's own exit janitor keeps a
-      lock younger than three days. Make the message readable first: the
-      WiredTiger text names the failing file and errno, which says whether
-      the store's files were removed or something else failed.
-      Verify: none -- an intermittent panic under concurrent gates, not reproduced on demand; the crash reports and the gate's backlog step are the check
+      same second): 14 on the log (13 `__log_server`, 1
+      `__wt_log_slot_switch` under `__wt_log_force_write`), 9 on
+      `__wt_block_checkpoint_resolve` under `__wt_meta_track_off`, 1 on
+      `__wt_block_extlist_read`; about five a day, so most concurrent
+      gates are exposed. Some may come from tests that damage a store on
+      purpose; the reports do not say which.
+      Since 2026-11-29 the panic's message is readable (it was lost: the
+      handler printed it with `eprintln!`, which panicked on an unwritable
+      stderr, and the harness discarded server output). The handler writes
+      each WiredTiger error to stderr without panicking, and on a panic
+      appends the last 32 errors and the panic to `secantus-panic.log` in
+      the store's home; `_Server` fails its user with the end of the
+      output of a server that died of a crash signal. The next incident's
+      gate log, or the store's `secantus-panic.log`, names the failing
+      file and errno. Removing a live store's `journal/` (or the whole
+      home) reproduces the `__log_server` shape on demand: ENOENT on
+      `journal: directory-list: opendir` in `__log_remove_once`
+      (`tests/test_rust_pgserver_slice.py::test_a_wiredtiger_panic_names_its_cause`),
+      which fits a store's files removed under a live server.
+      Checked 2026-11-29, so not to be re-checked: the session-start
+      reaper (`tests/conftest.py::_reap_abandoned_pytest_tmp`) does not
+      reach a live run: `_pytest_tmp_owner_alive` reads the controller's
+      pid from `.lock`, and `os.kill(pid, 0)` from one lane sees the other
+      lane's processes; pytest's own exit janitor keeps a lock younger
+      than three days; no gate step passes `--basetemp`. A dry run of the
+      reaper, polled once a second through a rerun, named no live store,
+      but it did not cover the moment of the crash.
+      Verify: none -- an intermittent panic under concurrent gates, not reproduced on demand; the gate's backlog step, its crash report and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
 
 - [ ] **A USING join is planned unlike the same join written with ON.**
