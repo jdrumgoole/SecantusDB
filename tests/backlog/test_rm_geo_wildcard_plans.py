@@ -301,7 +301,7 @@ def test_a_hinted_near_over_an_unbounded_leading_field_scans_the_whole_index(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-786")
+@pytest.mark.backlog_fixed("RM-786")
 def test_a_hinted_geo_near_stage_over_an_unbounded_leading_field_fails_in_the_executor(
     mongod: Any, rust_mongo: Any
 ) -> None:
@@ -309,7 +309,7 @@ def test_a_hinted_geo_near_stage_over_an_unbounded_leading_field_fails_in_the_ex
     no leading field (`{z: 3}`, `{t: {$ne: 2}}`) fails on mongod 8.2.11 with
     9911902, "Query returned a document that is unexpectedly missing the
     geoNear distance: {...}": the hint's whole-index scan returns documents
-    the stage never measured. `secantusd-mdb` answers the documents."""
+    the stage never measured. `secantusd-mdb` answered the documents."""
     answers = []
     for client in (mongod, rust_mongo):
         coll = _load(client)
