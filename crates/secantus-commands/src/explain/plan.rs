@@ -191,6 +191,9 @@ pub(crate) struct Query<'a> {
     pub hint: Hint,
     pub collation: Option<&'a Collation>,
     pub min_max: bool,
+    /// The `_id` ends a `min` / `max` sets on a hinted clustered scan
+    /// (`min` inclusive, `max` exclusive), as `explain` plans it.
+    pub clustered_ends: Option<(Option<&'a Bson>, Option<&'a Bson>)>,
     pub return_key: bool,
     pub show_record_id: bool,
     pub batch_size: bool,
@@ -3491,6 +3494,21 @@ fn clustered_scan(
             }
             None => kept.push(part.clone()),
         }
+    }
+    // `min` (inclusive) and `max` (exclusive) set the scan's ends where
+    // they are tighter than the filter's (mongod 8.2.11: `{_id: {$gt: 3}}`
+    // with `min({_id: 2})` is `minRecord: 3`); an end not given stays open.
+    if let Some((lo, hi)) = q.clustered_ends {
+        let given = RidRange {
+            min: lo.cloned().unwrap_or(Bson::MinKey),
+            min_incl: true,
+            max: hi.cloned().unwrap_or(Bson::MaxKey),
+            max_incl: false,
+        };
+        range = Some(match range {
+            None => given,
+            Some(r) => tighten(r, given),
+        });
     }
     // The sort on `_id` the scan returns, in the order it reads.
     let sort_on_id = sort_of(q).and_then(|s| match s.iter().collect::<Vec<_>>().as_slice() {

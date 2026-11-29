@@ -3032,17 +3032,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_or_of_id_ranges_is_an_or_of_clustered_scans
       Backlog-ID: RM-817
 
-- [ ] **`min()` / `max()` with a hint of the clustered key do not set the
-      scan's ends.** On mongod 8.2.11 (2026-11-26), `find({_id: {$gt:
-      0}}).hint({_id: 1}).min({_id: 2}).max({_id: 4})` is a `CLUSTERED_IXSCAN`
-      with `minRecord: 2`, `maxRecord: 4` (the filter's own bound stays out
-      of it: `$gt: 0` is rechecked, or taken where tighter); a `min` alone
-      leaves `maxRecord: Infinity`. This server bounds the scan by the
-      filter alone (`minRecord: 0`, `maxRecord: Infinity`), the `Query` it
-      plans carrying only that `min` / `max` were given.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_min_and_max_bound_the_clustered_scan
-      Backlog-ID: RM-818
-
 - [ ] **A read of a clustered collection goes through no plan trial and
       leaves nothing in the plan cache.** mongod 8.2.11 (2026-11-26) caches
       the winner of `{_id: {$gt: 1}, x: 3}` beside an `x_1` index

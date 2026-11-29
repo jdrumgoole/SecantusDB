@@ -129,20 +129,39 @@ def test_an_or_of_id_ranges_is_an_or_of_clustered_scans(rust_mongo: Any) -> None
     ]
 
 
-# `min` / `max` with a hint of the clustered key are the scan's own ends
-# (mongod 8.2.11, 2026-11-26): `min {_id: 1}`, `max {_id: 3}` is
-# `minRecord: 1, maxRecord: 3` whatever the filter says, and a `min` alone
-# `maxRecord: Infinity` (with `{_id: {$gt: 1}}` as the filter, `min {_id:
-# 2}` gives `minRecord: 2`). This server bounds the scan by the filter and
-# ignores both.
+# `min` / `max` with a hint of the clustered key set the scan's ends
+# (mongod 8.2.11, 2026-11-29): `min` inclusive, `max` exclusive, tightened
+# by the filter's own `_id` bounds (`{_id: {$gt: 3}}` with `min {_id: 2}`
+# is `minRecord: 3`), and an end neither gives is left out of the plan.
+# This server bounded the scan by the filter alone until RM-818.
 
 
-@pytest.mark.backlog("RM-818")
+@pytest.mark.backlog_fixed("RM-818")
 def test_min_and_max_bound_the_clustered_scan(rust_mongo: Any) -> None:
     db = _collection(rust_mongo)
     cursor = db.c.find({"_id": {"$gt": 0}}).hint([("_id", 1)]).min([("_id", 2)]).max([("_id", 4)])
     plan = cursor.explain()["queryPlanner"]["winningPlan"]
     assert (plan["stage"], plan["minRecord"], plan["maxRecord"]) == ("CLUSTERED_IXSCAN", 2, 4)
+
+
+@pytest.mark.backlog_fixed("RM-818")
+def test_min_and_max_are_tightened_by_the_filter(rust_mongo: Any) -> None:
+    db = _collection(rust_mongo)
+    cases = [
+        (
+            db.c.find({"_id": {"$gt": 3}}).hint([("_id", 1)]).min([("_id", 2)]).max([("_id", 4)]),
+            3,
+            4,
+        ),
+        (db.c.find({"_id": {"$lt": 3}}).hint([("_id", 1)]).min([("_id", 2)]), 2, 3),
+        (db.c.find({}).hint([("_id", 1)]).max([("_id", 4)]), None, 4),
+        (db.c.find({}).hint([("_id", 1)]).min([("_id", 2)]), 2, None),
+    ]
+    got = []
+    for cursor, _, _ in cases:
+        plan = cursor.explain()["queryPlanner"]["winningPlan"]
+        got.append((plan.get("minRecord"), plan.get("maxRecord")))
+    assert got == [(lo, hi) for _, lo, hi in cases]
 
 
 # The plan cache of a clustered collection (mongod 8.2.11, 2026-11-26): a

@@ -51,6 +51,7 @@ pub(crate) fn scan_values(
         hint,
         collation: ask.collation,
         min_max: false,
+        clustered_ends: None,
         return_key: false,
         show_record_id: false,
         batch_size: false,
