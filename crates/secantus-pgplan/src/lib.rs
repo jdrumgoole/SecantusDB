@@ -1614,6 +1614,12 @@ pub struct SetOpSelect {
 pub struct UntypedTargets {
     pub nulls: Vec<bool>,
     pub strings: Vec<bool>,
+    /// Each untyped string literal's text and its byte offset into the
+    /// statement (`None` where the entry is not one): parse analysis reads
+    /// it with the column's common type's input function
+    /// (`coerce_to_common_type`), so a statement that only analyses its
+    /// query refuses a literal that type cannot read (RP-1216).
+    pub literals: Vec<Option<(String, i32)>>,
 }
 
 impl UntypedTargets {
@@ -1637,14 +1643,20 @@ impl UntypedTargets {
                 Some(N::AConst(c)) if c.isnull => {
                     out.nulls.push(true);
                     out.strings.push(false);
+                    out.literals.push(None);
                 }
                 Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_))) => {
                     out.nulls.push(false);
                     out.strings.push(true);
+                    out.literals.push(match &c.val {
+                        Some(Val::Sval(text)) => Some((text.sval.clone(), c.location)),
+                        _ => None,
+                    });
                 }
                 _ => {
                     out.nulls.push(false);
                     out.strings.push(false);
+                    out.literals.push(None);
                 }
             }
         }

@@ -1,7 +1,8 @@
 """Gap tests of the divergences found while working RP-1089 (a set
 operation's unmatched column types were not refused by a statement that only
-analyses its query; fixed): a set operation's untyped literal is read as
-the other side's type only when the set operation runs, and `CREATE RULE`
+analyses its query; fixed): a set operation's untyped literal was read as
+the other side's type only when the set operation ran (RP-1216, fixed), and
+after a later column's type mismatch (RP-1357, fixed), and `CREATE RULE`
 on a missing relation reports a position PostgreSQL does not.
 
 An answer is `(sqlstate, message, position)` for an error, or the command
@@ -46,15 +47,43 @@ LITERAL = {
 }
 
 
-@pytest.mark.backlog("RP-1216")
+@pytest.mark.backlog_fixed("RP-1216")
 @pytest.mark.parametrize("query", list(LITERAL))
 def test_set_op_untyped_literal_read_at_analysis(dsn: str, query: str) -> None:
-    """The untyped literal is read as integer when the query is analysed."""
+    """The untyped literal was read as integer only when the set operation
+    ran; it is read when the query is analysed."""
     assert answer(dsn, query) == (
         "22P02",
         'invalid input syntax for type integer: "a"',
         LITERAL[query],
     )
+
+
+# `transformSetOperationTree` coerces each column in turn, so the first
+# column's literal is read before the second column's types are unified.
+FIRST_COLUMN = {
+    "select 'a', 1 union select 1, 'x'::text": "8",
+    "explain select 'a', 1 union select 1, 'x'::text": "16",
+    "select 1, 1 union select 'a', 'x'::text": "26",
+}
+
+
+@pytest.mark.backlog_fixed("RP-1357")
+@pytest.mark.parametrize("query", list(FIRST_COLUMN))
+def test_set_op_literal_read_before_later_mismatch(dsn: str, query: str) -> None:
+    """The second column's 42804 was reported before the first column's
+    literal was read; the literal's 22P02 comes first."""
+    assert answer(dsn, query) == (
+        "22P02",
+        'invalid input syntax for type integer: "a"',
+        FIRST_COLUMN[query],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1216")
+def test_set_op_readable_literal_still_explains(dsn: str) -> None:
+    """A literal the common type reads is no error at analysis."""
+    assert answer(dsn, "explain select '5' union select 1") == "EXPLAIN"
 
 
 @pytest.mark.backlog("RP-1217")

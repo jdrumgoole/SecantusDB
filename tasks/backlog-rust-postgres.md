@@ -3273,21 +3273,9 @@ tests are in `tests/backlog/test_rp_found_rp1226.py`.
 
 ## Found while working RP-1089 (2026-11-27)
 
-Measured on PostgreSQL 15.20; neither needs objects. The gap tests are in
+Measured on PostgreSQL 15.20; it needs no objects. The gap tests are in
 `tests/backlog/test_rp_found_rp1089.py`.
 
-- [ ] **A set operation's untyped literal is not read as the other side's
-      type at analysis.** `explain select 'a' union select 1`, `prepare p as`
-      and `create view v as` the same query are 22P02 `invalid input syntax
-      for type integer: "a"` (at 16, 26, 30) on PostgreSQL 15.20, where
-      `transformSetOperationTree` coerces the `unknown` Const to the
-      column's common type (`coerce_to_common_type`, which runs the type's
-      input function); here all three succeed, as the literal is read only
-      when the set operation runs (`set_op_rows_located`'s `retype`). The
-      analysis this server makes since RP-1089 (`set_op_analysed`) checks
-      the types but has no constant to read.
-      Verify: tests/backlog/test_rp_found_rp1089.py::test_set_op_untyped_literal_read_at_analysis
-      Backlog-ID: RP-1216
 - [ ] **`CREATE RULE` on a missing relation reports a position.** `create
       rule r as on insert to nosuch do instead nothing` is 42P01 `relation
       "nosuch" does not exist` with no position on PostgreSQL 15.20 (the
