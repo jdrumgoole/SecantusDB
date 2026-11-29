@@ -472,13 +472,14 @@ def _refusals(client: Any, key: dict, options_list: list[dict]) -> dict:
     return out
 
 
-@pytest.mark.backlog("RM-794")
+@pytest.mark.backlog_fixed("RM-794")
 def test_a_wildcard_projection_is_parsed_as_a_projection_is(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 (2026-11-24) parses a `wildcardProjection` as an
     inclusion or exclusion projection and refuses one that mixes them (31254,
     31253), computes a field (51271) or collides two paths (31250), each as
     "Failed to parse projection: wildcardProjection :: caused by :: ...".
-    This server accepts them all."""
+    This server accepted them all, until it parsed the projection as mongod
+    does."""
     projections = [
         {"wildcardProjection": p}
         for p in (

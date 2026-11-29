@@ -4017,6 +4017,22 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
                         "The 'wildcardProjection' field can't be an empty object",
                     ));
                 }
+                // mongod parses it as an aggregation projection that bans
+                // computed fields (measured 8.2.11, 2026-11-29, RM-794).
+                if let Err(f) = secantus_core::expr_parse::wildcard_projection_spec(projection) {
+                    if let Some((code, why)) = f.as_mongo() {
+                        let name = crate::mongod_codes::code_name(code)
+                            .map_or_else(|| format!("Location{code}"), str::to_string);
+                        return Some(CommandError::new(
+                            code,
+                            name,
+                            format!(
+                                "Error in specification {text} :: caused by :: Failed to parse \
+                                 projection: wildcardProjection :: caused by :: {why}"
+                            ),
+                        ));
+                    }
+                }
                 // A compound wildcard key's other fields are indexed whole: a
                 // projection may not include any of them (or what holds one).
                 let included = |v: &Bson| {

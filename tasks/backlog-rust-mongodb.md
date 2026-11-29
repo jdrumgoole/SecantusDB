@@ -2775,17 +2775,6 @@ wrote and stopped (the forward direction of RM-723).
 
 ## Found working RM-734 (index spec fidelity, 2026-11-24)
 
-- [ ] **A `wildcardProjection` is not parsed as a projection.** Found closing
-      RM-771 (2026-11-24, mongod 8.2.11). mongod parses the projection of a
-      `$**` index as an inclusion or an exclusion and refuses one that mixes
-      them (31254, 31253: "Cannot do exclusion on field b in inclusion
-      projection"), one that computes a field (51271) and one whose paths
-      collide (31250), each as "Failed to parse projection:
-      wildcardProjection :: caused by :: ...". `secantusd-mdb` accepts all of
-      them and builds the index from whatever its own reading makes of them.
-      Verify: tests/backlog/test_rm_index_spec_fidelity.py::test_a_wildcard_projection_is_parsed_as_a_projection_is
-      Backlog-ID: RM-794
-
 - [ ] **The `clustered` field of an index spec is refused as unknown.** Found
       closing RM-771 (2026-11-24, mongod 8.2.11). `clustered` is a field of
       mongod's index spec: on its own it is 67 ("The 'unique' field is
