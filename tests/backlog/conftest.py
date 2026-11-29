@@ -201,6 +201,14 @@ def rust_mongo_server(store: Any, *extra_args: str) -> Iterator[Any]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    # The `finally` below never runs when this process is SIGKILLed or
+    # abandoned; the server was then reparented to launchd and panicked when
+    # a later pytest run removed the store it still served (RM-897: 14 of
+    # this Mac's 20 crash reports, 2026-11-24 to 29). The reference mongods'
+    # watchdog (RM-804) stops it, and removes the store, if we go first.
+    from tests.mongod_reference import _start_watchdog
+
+    _start_watchdog(proc, str(store))
     try:
         assert proc.stdout is not None
         # A store that recovers says what it replayed before it listens.
