@@ -304,8 +304,7 @@ pub(crate) fn estimate(
 /// `canonical` (its `parsedQuery`) when its plan assigned the clauses
 /// `tagged` to `index` (`QueryPlanner::cacheDataFromTaggedTree`, after
 /// `tagForSort`). `None` for an expression whose tree this does not build:
-/// an `$or` that is not tagged as [`ClauseTag::Or`], a `$nor` other than a
-/// `$not` of several predicates, `$jsonSchema`.
+/// `$jsonSchema` below the top level, a predicate of several operators.
 pub(crate) fn tagged_tree(
     canonical: &Document,
     clauses: &[Document],
@@ -360,31 +359,23 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
             "$expr" | "$where" | "$alwaysTrue" | "$alwaysFalse" | "$text" | "$sampleRate" => {
                 Some(leaf())
             }
-            // A `$not` over several predicates, canonically `{$nor: [{$and:
-            // [...]}]}`: a `NOR` over an `AND` of one node a predicate, none
-            // tagged, as an index cannot answer a negated conjunction
-            // (measured 8.2.11: 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b:
-            // {$not: {$gt: 1, $lt: 90}}}` over `a_1` and `c_1` on macOS arm64).
-            "$nor" if tag.is_none() => {
-                let [Bson::Document(only)] = value.as_array()?.as_slice() else {
-                    return None;
-                };
-                let preds = match only.get_array("$and") {
-                    Ok(list) if only.len() == 1 && list.len() >= 2 => list,
-                    _ => return None,
-                };
-                let children = preds
+            // An `$or` or a `$nor` the winner does not read: a node a branch,
+            // a branch of several predicates an `AND` over them, and no tag
+            // anywhere below (measured 8.2.11 on macOS arm64: 3489 for
+            // `{$or: [{e: null}, {f: 5}], a: {$lt: 5}, b: {$lt: 3}}` over
+            // `a_1` and `b_1`, 3732 with `g: null` in its first branch).
+            // A `$not` over several predicates is canonically `{$nor:
+            // [{$and: [...]}]}`, a `NOR` over an `AND` (3618 for `{a: {$lt:
+            // 5}, c: {$lt: 3}, b: {$not: {$gt: 1, $lt: 90}}}` over `a_1`
+            // and `c_1`).
+            "$or" | "$nor" if tag.is_none() => {
+                let children = value
+                    .as_array()?
                     .iter()
-                    .map(|p| clause_node(p.as_document()?, None))
+                    .map(|b| untagged_branch(b.as_document()?))
                     .collect::<Option<Vec<_>>>()?;
-                let and = TreeNode {
-                    entry: None,
-                    children,
-                    ..Default::default()
-                };
                 Some(TreeNode {
-                    entry: None,
-                    children: vec![and],
+                    children,
                     ..Default::default()
                 })
             }
@@ -406,8 +397,13 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
         // ([`elem_match_object`]).
         ["$elemMatch"] => {
             let inner = pred.get_document("$elemMatch").ok()?;
-            let object = inner.keys().next().is_some_and(|k| !k.starts_with('$'))
-                || (inner.len() == 1 && inner.contains_key("$and"));
+            // A logical operator takes queries on the element's fields, so
+            // it is the object form too (measured 8.2.11: 3656 for `{a:
+            // {$lt: 5}, b: {$lt: 3}, x: {$elemMatch: {$or: [{e: 1}, {f:
+            // 2}]}}}` over `a_1` and `b_1` on macOS arm64).
+            let object = inner.keys().next().is_some_and(|k| {
+                !k.starts_with('$') || matches!(k.as_str(), "$and" | "$or" | "$nor")
+            });
             if object {
                 return elem_match_object(path, inner, tag);
             }
@@ -441,6 +437,23 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
         }
         [_] | ["$regex", "$options"] => Some(leaf()),
         _ => None,
+    }
+}
+
+/// A branch of an `$or` or `$nor` no index answers: its one predicate's
+/// node, or an `AND` over several.
+fn untagged_branch(branch: &Document) -> Option<TreeNode> {
+    let mut children = super::plan::clauses(branch)
+        .iter()
+        .map(|p| clause_node(p, None))
+        .collect::<Option<Vec<_>>>()?;
+    match children.len() {
+        0 => None,
+        1 => children.pop(),
+        _ => Some(TreeNode {
+            children,
+            ..Default::default()
+        }),
     }
 }
 
@@ -668,9 +681,24 @@ mod tests {
     }
 
     #[test]
+    fn an_untagged_or_is_a_node_a_branch() {
+        let clause = doc! { "$or": [
+            { "$and": [{ "a": 1 }, { "$or": [{ "b": 2 }, { "c": 3 }] }] },
+            { "d": 4 },
+        ] };
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &[]).unwrap();
+        // OR(AND(a, OR(b, c)), d): seven nodes, and three vectors of two.
+        assert_eq!(
+            index_tree(&LIBCXX_ARM64, &tree),
+            Some(7 * LIBCXX_ARM64.index_tree + 3 * 16)
+        );
+        assert!(tree.entry.is_none() && tree.children.iter().all(|c| c.entry.is_none()));
+    }
+
+    #[test]
     fn trees_it_does_not_build() {
         for clause in [
-            doc! { "$or": [{ "a": 1 }, { "b": 2 }] },
+            doc! { "$or": [{ "a": 1 }, { "$jsonSchema": {} }] },
             doc! { "a": { "$not": { "$gt": 1, "$lt": 5 } } },
             doc! { "$jsonSchema": {} },
         ] {

@@ -460,3 +460,49 @@ def test_a_clause_pushed_onto_a_branchs_leading_field_reports_its_size(
 
     assert sizes(mongod) == [7061]
     assert sizes(rust_mongo) == sizes(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_an_or_the_winner_does_not_read_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 sizes an entry whose winner reads another clause's
+    index than the `$or`'s (or `$nor`'s); this server left
+    `estimatedSizeBytes` out of all of these but the last two, an
+    `$elemMatch` over an `$or` or `$nor`, which it sized 160 bytes short
+    (3496 and 3499). The figures are macOS arm64's (2026-11-29)."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    rest = {"a": {"$lt": 5}, "b": {"$lt": 3}}
+    cases: list = [
+        ({"$or": [{"a": 3, "b": 5}, {"c": 5}], "d": None}, 9150),
+        ({"$or": [{"a": 3}, {"c": 5}], "d": None}, 4105),
+        ({"$or": [{"e": None}, {"f": 5}], **rest}, 3489),
+        ({"$or": [{"e": None, "g": None}, {"f": 5}], **rest}, 3732),
+        ({"$or": [{"f": 5}, {"g": 1, "$or": [{"h": 1}, {"e": None}]}], **rest}, 4023),
+        ({"$nor": [{"e": 1, "g": 2}, {"f": 5}], **rest}, 3937),
+        ({"x": {"$elemMatch": {"$or": [{"e": 1}, {"f": 2}]}}, **rest}, 3656),
+        ({"x": {"$elemMatch": {"$nor": [{"e": 1}, {"f": 2}]}}, **rest}, 3659),
+    ]
+
+    def sizes(client: Any) -> list:
+        client.drop_database("rm341_found")
+        col = client.rm341_found.c
+        col.insert_many(
+            [
+                {"_id": i, "a": i % 10, "b": (i // 10) % 10, "c": i % 7, "d": i % 11}
+                for i in range(2000)
+            ]
+        )
+        for key in "abcd":
+            col.create_index(key)
+        out = []
+        for q, _ in cases:
+            client.rm341_found.command("planCacheClear", "c")
+            for _ in range(2):
+                list(col.find(q))
+            out.append(
+                [e.get("estimatedSizeBytes") for e in col.aggregate([{"$planCacheStats": {}}])]
+            )
+        return out
+
+    assert sizes(mongod) == [[size] for _, size in cases]
+    assert sizes(rust_mongo) == sizes(mongod)

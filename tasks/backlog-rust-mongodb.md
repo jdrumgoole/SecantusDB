@@ -1681,40 +1681,46 @@ Still different, all 77:
       **Decided (Joe, 2026-11-16): install colima on this Mac and run the Linux x86_64 mongod 8.2.11 image locally to fit LIBSTDCXX_X86_64.**
       Backlog-ID: RM-442
       Verify: tests/backlog/test_rm_340_342_plan_cache_gaps.py::test_an_entry_reports_its_estimated_size_on_linux
-- [ ] **`estimatedSizeBytes` is still left out of some entries whose
-      index tree this server does not build.** It sizes an entry's
-      `PlanCacheIndexTree` from the canonical query and the index tags of
-      its winner (`plan::index_tags`, `plan::or_tags`,
-      `entry_size::tagged_tree`): one index, or an `OR` of single-predicate
-      branches beside other clauses, an `$elemMatch` over operators, `$not`
-      among them, tagged on the `ELEM_MATCH_VALUE` itself when the winner
-      reads it, and the object form of `$elemMatch` over one predicate,
-      read from its index or not, and an `$or` branch of several
-      predicates (an `AND`, the predicate on the scanned index's leading
-      field tagged; 10381 for `{$or: [{a: 3, c: 2}, {b: 5}], c: {$lt: 3}}`
-      over `a_1`, `b_1` and `c_1` on macOS arm64, sized 2026-11-28), and a
-      single-predicate clause mongod pushes into the branches past their
-      index's leading field (`OrPushdownTag`, one `OrPushdown` a branch;
-      9729 for `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`,
-      `a_1_c_1` and `b_1_c_1`, sized 2026-11-28). A top-level
-      `$jsonSchema` beside indexed clauses is sized too (3260, measured
-      2026-11-28), and an untagged `$not` over several predicates (a `NOR`
-      over an `AND`, 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b: {$not: {$gt:
-      1, $lt: 90}}}` over `a_1` and `c_1`). mongod 8.2.11 sizes every
-      entry; this server leaves the field out for a pushed-down clause
-      that is not one plain predicate (a nested `$or` beside the `$or`
-      over the branches' indexes: mongod caches `OR(a_1, b_1)` there and
-      does not push it, 9682, while this server plans differently -- the
-      item after this one; a range,
-      `$in` or `$not` on one path is sized, and a clause pushed onto a
-      branch's leading field too: 7061 for `{$or: [{a: 3}, {c: 5}], c:
-      {$lt: 3}}` over `a_1`, `a_1_c_1` and `c_1`, 2026-11-29), an `$or` branch read through `AND_SORTED`, and an `AND_SORTED`
-      winner. (An object `$elemMatch` over several predicates is sized
-      either way: 3486 read from `a_1`, 4331 read from `d.e_1`, the
-      predicate on the index's leading field tagged, 2026-11-29.) Found
-      2026-11-14 (RM-436).
-      Verify: none -- the remaining shapes have no measured mongod figure yet; probe one, then pin it in a gap test
+- [ ] **`estimatedSizeBytes` is left out when an `$or` branch's index holds
+      several of its predicates.** mongod 8.2.11 sizes every entry, from the
+      `PlanCacheIndexTree` its index tags make (`plan::index_tags`,
+      `plan::or_tags`, `entry_size::tagged_tree` here). `or_tags` gives up
+      unless exactly one of a branch's predicates is on a field of the index
+      it reads (`held != 1`). Over `a_1_b_1`, `a_1`, `c_1` and `b_1` both
+      servers cache the same plan, and mongod sizes it on macOS arm64
+      (measured 2026-11-29): 9026 for `{$or: [{a: 3, b: 5}, {c: 5}], e:
+      null}`, 6744 for a branch `{a: {$gt: 3, $lt: 5}}` and 9632 for `{a: 3,
+      b: {$gt: 2, $lt: 8}}`. Which of a branch's predicates mongod tags
+      depends on the index (a multikey one does not take them all), so
+      measure that too before tagging every one. Also unsized: a clause
+      pushed into the branches that is not one plain predicate; two `$or`s
+      are RM-894, and a branch read through `AND_SORTED` is in RM-899
+      (the lockstep order). An `AND_SORTED` at the root won no trial: 60
+      random collections (636 entries, 517 with an `AND_SORTED` candidate)
+      had three `AND_SORTED` winners, all in a branch of a three-branch
+      `$or`. mongod caches one at the root under
+      `internalQueryForceIntersectionPlans` (5174 for `{a: 3, b: 5}`), a
+      parameter this server does not have. Found 2026-11-14 (RM-436).
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_an_or_branch_with_several_indexed_predicates_reports_its_size
       Backlog-ID: RM-694
+- [ ] **A contained `$or`'s branch combinations are not tried in mongod's
+      lockstep order.** mongod 8.2.11's
+      `internalQueryEnumerationPreferLockstepOrEnumeration` is true
+      (`getParameter`): it advances every branch together before the other
+      combinations, up to ten. `plan::or_variants` advances the first branch
+      fastest, so for `{$or: [{a: 0, b: 2}, {c: 2, d: 2}, {b: 2, t: 1}], e:
+      null}` over five single-field indexes the ten plans differ: mongod
+      tries the one of three `AND_SORTED`s, this server never does, and the
+      winners differ. The cap can leave out the best plan of single scans,
+      which is how an `AND_SORTED` branch can win in mongod. mongod also puts
+      an `AND_SORTED` branch elsewhere among the `OR`'s inputs, and gave
+      `OR(b_1, c_1)` where this server has `OR(b_1, b_1, c_1)`. Once such a
+      plan can win, its entry needs a size: `or_tags` takes only a branch
+      read by one index scan (mongod, with intersections forced: 9862 for
+      `{$or: [{a: 3, b: 5}, {c: 5}], d: null}` over `a_1`, `b_1` and `c_1`,
+      macOS arm64). Found 2026-11-29 working RM-694.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_or_branch_combinations_are_tried_in_lockstep
+      Backlog-ID: RM-899
 - [ ] **Two `$or` clauses plan differently from mongod.** For
       `{$and: [{$or: [{a: 3}, {b: 5}]}, {$or: [{c: 1}, {c: {$gt: 5}}]}]}`
       over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`, mongod 8.2.11 caches
