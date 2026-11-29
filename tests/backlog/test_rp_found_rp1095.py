@@ -2,8 +2,9 @@
 did not relabel a user domain operand to its base type; fixed): a view
 calling `num_nulls` printed as written and an untyped NULL at an `"any"`
 parameter printed bare, an untyped literal at an `"any"` parameter was
-cast to text (all fixed), an `= ANY` sublink is not
-printed as `IN`, and an `ARRAY[...]` of one domain is typed by its base.
+cast to text, an `= ANY` sublink was not
+printed as `IN`, and an `ARRAY[...]` of one domain was typed by its base
+(all fixed).
 
 The expected answers were measured on a private, freshly initdb'd
 PostgreSQL 15.20 cluster with `_SETUP`.
@@ -138,8 +139,9 @@ def test_pg_get_viewdef_prints_an_equals_any_sublink_as_in(dsn: str) -> None:
 
 
 # An ARRAY of members all of one domain is that domain's array type; `=
-# ANY` over it coerces the array to the base's array type.
-@pytest.mark.backlog("RP-1226")
+# ANY` over it coerces the array to the base's array type. The printer
+# typed the array by its members' base, relabelling each (fixed, RP-1226).
+@pytest.mark.backlog_fixed("RP-1226")
 def test_pg_get_viewdef_keeps_an_array_of_one_domain(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop table if exists u1095 cascade")
