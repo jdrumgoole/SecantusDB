@@ -2938,17 +2938,6 @@ impl PgHandler {
                 .collect();
             &synth
         };
-        // A clause with an expression on each side sorts both inputs on
-        // an expression, which makes the merge the cheaper path, and a
-        // merge on several clauses is not compared (`hash_join_of`): an
-        // expression pair is priced as the join's only clause (RP-1131).
-        if equi.len() > 1
-            && expr_pairs
-                .iter()
-                .any(|(_, _, [l, r])| l.is_some() && r.is_some())
-        {
-            return None;
-        }
         // Each clause's expression, where its side is one: `None` for a
         // column pair.
         let clause_exprs: Vec<Option<&KeyExprs>> =
@@ -10996,18 +10985,58 @@ fn hash_join_of_with(
     // clause's tuples `approx_tuple_count`'s (the hash join's too). Not
     // where a redundant clause is the only one (its merge is not
     // modelled), nor where an index leads with a key (a presorted input).
-    // A merge on several clauses sorts on all their keys, whose
-    // `mergejoinscansel` and sort are not modelled: it is not compared.
-    let merges = if redundant || multi || a.key_indexed || b.key_indexed {
-        None
-    } else {
+    // A merge on several clauses (RP-1239) sorts each input on all their
+    // keys, `cost_sort` the same over any number of them, and evaluates
+    // every clause on each comparison; `initial_cost_mergejoin` takes the
+    // `mergejoinscansel` of its FIRST clause, and `sort_inner_and_outer`
+    // tries each clause first in turn (`all_pathkeys` in the ON's order).
+    // Where every clause reads its inputs in the same fractions, each
+    // order costs the same and the first is kept, drawn in the ON's order;
+    // where they differ, or a clause's are not computed, the merges are
+    // left out only where none can come near the hash path (their sorts'
+    // startup alone beyond the fuzz factor of the cheaper hash total), and
+    // otherwise the join is not priced.
+    let indexed =
+        a.key_indexed || b.key_indexed || more.iter().any(|(x, y)| x.key_indexed || y.key_indexed);
+    let scansel_of = |x: &HashSide, y: &HashSide| -> Option<(f64, f64, f64, f64)> {
         // Over an expression key `mergejoinscansel` finds no range and
         // keeps its defaults: each side read whole (RP-981).
-        let (mut ls, mut le, rs, re) = if expr_key || a.no_stats || b.no_stats {
-            (0.0, 1.0, 0.0, 1.0)
+        if x.key_ops > 0.0 || y.key_ops > 0.0 || x.no_stats || y.no_stats {
+            Some((0.0, 1.0, 0.0, 1.0))
         } else {
-            let (ca, cb) = (merge_column(&a)?, merge_column(&b)?);
-            joincost::mergejoinscansel(&ca, &cb)?
+            joincost::mergejoinscansel(&merge_column(x)?, &merge_column(y)?)
+        }
+    };
+    let multi_scansel = if multi && !redundant && !indexed {
+        let fronts: Vec<Option<(f64, f64, f64, f64)>> = std::iter::once((&a, &b))
+            .chain(more.iter().map(|(x, y)| (x, y)))
+            .map(|(x, y)| scansel_of(x, y))
+            .collect();
+        match fronts[0] {
+            Some(f) if fronts.iter().all(|g| *g == Some(f)) => Some(f),
+            _ => {
+                let sorts = joincost::cost_sort(outer.scan.1, outer.rows.max(1.0), a.scan.3, None)
+                    .0
+                    + joincost::cost_sort(inner.scan.1, inner.rows.max(1.0), b.scan.3, None).0;
+                if total.min(l_total) * 1.01 >= sorts {
+                    return None;
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let merges = if redundant || indexed || (multi && multi_scansel.is_none()) {
+        None
+    } else {
+        let (mut ls, mut le, rs, re) = match multi_scansel {
+            Some(f) => f,
+            None if expr_key || a.no_stats || b.no_stats => (0.0, 1.0, 0.0, 1.0),
+            None => {
+                let (ca, cb) = (merge_column(&a)?, merge_column(&b)?);
+                joincost::mergejoinscansel(&ca, &cb)?
+            }
         };
         // `initial_cost_mergejoin`: an outer join reads its preserved
         // input whole -- the LEFT join's left table, outer in the `JOIN_LEFT`

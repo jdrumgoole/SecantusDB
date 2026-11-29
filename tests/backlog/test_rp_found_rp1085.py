@@ -1,8 +1,8 @@
 """Gap tests of the divergences found while working RP-1085 (a user type
 created unqualified under a non-public `search_path` was created in
 `public`): RP-1218 (a non-public domain's RENAME is a silent no-op),
-RP-1219 (a bare type name in a DDL statement reaches `public` when the
-path does not), RP-1220 (a type name is not unique across kinds in a
+RP-1219 (a bare type name in a DDL statement reached `public` when the
+path did not), RP-1220 (a type name is not unique across kinds in a
 non-public schema) and RP-1222 (a `pg_catalog` written first on the path is
 not the creation namespace).
 
@@ -25,6 +25,8 @@ _DROP = [
     "reset search_path",
     "drop schema if exists s85x cascade",
     "drop type if exists pub85x cascade",
+    "drop domain if exists pubd85x cascade",
+    "drop type if exists pubc85x cascade",
 ]
 
 
@@ -102,9 +104,10 @@ def test_renamed_non_public_domain_follows_its_column(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1219")
+@pytest.mark.backlog_fixed("RP-1219")
 def test_bare_drop_type_misses_public_off_path(dsn: str) -> None:
-    """With `public` off the path, a bare `DROP TYPE` does not reach it."""
+    """With `public` off the path, a bare `DROP TYPE` did not reach it (it
+    dropped `public.pub85x` under IF EXISTS)."""
     got = answers(
         dsn,
         [
@@ -123,6 +126,76 @@ def test_bare_drop_type_misses_public_off_path(dsn: str) -> None:
         ("42704", 'type "pub85x" does not exist', None),
         "RESET",
         [(1,)],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1219")
+def test_bare_type_ddl_misses_public_off_path(dsn: str) -> None:
+    """With `public` off the path, every DDL statement naming a bare type
+    `public` holds found nothing: 42704 with no position, or IF EXISTS's
+    notice, and the types were left as they were (each statement was
+    answered by `public`'s type, a domain or an enum)."""
+    got = answers(
+        dsn,
+        [
+            "create type public.pub85x as enum ('a')",
+            "create domain public.pubd85x as int",
+            "create type public.pubc85x as (a int)",
+            "set search_path = s85x",
+            "drop domain pub85x",
+            "drop domain if exists pubd85x",
+            "drop type pubd85x",
+            "drop type pubc85x",
+            "drop type if exists pub85x, pubc85x",
+            "comment on type pub85x is 'x'",
+            "comment on domain pubd85x is 'x'",
+            "alter type pub85x rename to q85x",
+            "alter type pub85x add value 'b'",
+            "alter type pub85x owner to postgres",
+            "alter type pub85x set schema s85x",
+            "alter domain pubd85x set default 1",
+            "alter domain pubd85x rename to e85x",
+            "reset search_path",
+            "select typname::text, typnamespace::regnamespace::text,"
+            " obj_description(oid, 'pg_type') from pg_type"
+            " where typname in ('pub85x', 'pubd85x', 'pubc85x', 'q85x', 'e85x')"
+            " order by 1",
+            "select count(*) from pg_enum where enumtypid = 'pub85x'::regtype",
+            "drop domain pubd85x",
+            "drop type pubc85x",
+        ],
+    )
+
+    def missing(name: str) -> tuple[str, str, None]:
+        return ("42704", f'type "{name}" does not exist', None)
+
+    assert got == [
+        "CREATE TYPE",
+        "CREATE DOMAIN",
+        "CREATE TYPE",
+        "SET",
+        missing("pub85x"),
+        "DROP DOMAIN",
+        missing("pubd85x"),
+        missing("pubc85x"),
+        "DROP TYPE",
+        missing("pub85x"),
+        missing("pubd85x"),
+        missing("pub85x"),
+        missing("pub85x"),
+        missing("pub85x"),
+        missing("pub85x"),
+        missing("pubd85x"),
+        missing("pubd85x"),
+        "RESET",
+        [
+            ("pub85x", "public", None),
+            ("pubc85x", "public", None),
+            ("pubd85x", "public", None),
+        ],
+        [(1,)],
+        "DROP DOMAIN",
+        "DROP TYPE",
     ]
 
 

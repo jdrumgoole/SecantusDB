@@ -7048,7 +7048,10 @@ fn plan_node(
             } else {
                 typevar.relname.clone()
             };
-            let schema = if written.is_empty() {
+            // `public.t` is stored as a bare `t` is, as an enum's or a
+            // range's is (`split_qualified_type_name`): keyed `public.t`, it
+            // was a second `t` that `DROP TYPE t` could not reach.
+            let schema = if matches!(written.as_str(), "" | "public") {
                 None
             } else {
                 Some(written)

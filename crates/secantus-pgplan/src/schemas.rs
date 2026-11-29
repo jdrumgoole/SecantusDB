@@ -641,10 +641,11 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
             (None, _) => true,
         }
     };
-    // `hidden_is_error`: a type the path does not reach is 42704 (a
-    // column's, a cast's); a DDL statement's object only takes the schema
-    // the path finds, and leaves "does not exist" (or IF EXISTS's notice)
-    // to the statement.
+    // `hidden_is_error`: a `public` type the path does not reach is 42704 at
+    // its name (a column's, a cast's), or with no position (a DDL
+    // statement's object, which otherwise only takes the schema the path
+    // finds, leaving "does not exist" to the statement). A DROP's
+    // IF EXISTS turns the 42704 into its notice, below.
     let resolve_with =
         |tn: &mut pg_query::protobuf::TypeName, hidden_is_error: bool| -> Result<()> {
             if tn.pct_type {
@@ -683,15 +684,12 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
                 }
                 return Ok(());
             }
-            if hidden_is_error
-                && !public_on_path
-                && AS_SENT.with(std::cell::Cell::get)
-                && crate::column_type_exists(&name)
-            {
-                crate::set_error_location(tn.location);
-                return Err(Error::UndefinedObject(format!(
-                    "type \"{name}\" does not exist"
-                )));
+            // A `public` type the path does not reach: `public` keeps its
+            // types under their bare names, so the bare key would still
+            // find one `LookupTypeName`, searching only the path, does not.
+            if !public_on_path && type_hidden_in_public(&name) {
+                let at = hidden_is_error.then_some(tn.location);
+                return Err(type_not_on_path(&name, at));
             }
             Ok(())
         };
@@ -736,11 +734,21 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         }
         // Nor the type a DROP / ALTER / COMMENT names, which `LookupTypeName`
         // finds through the path as it does a column's: after `set
-        // search_path = s`, `drop type t` drops `s.t`.
+        // search_path = s`, `drop type t` drops `s.t`. A `public` type the
+        // path does not reach is not found: 42704, or under IF EXISTS
+        // `RemoveObjects`'s notice, the type left as it is (RP-1219).
         N::DropStmt(d) if names_type(d.remove_type) => {
-            for o in &mut d.objects {
-                type_object(o, &object)?;
+            let mut kept = Vec::with_capacity(d.objects.len());
+            for mut o in std::mem::take(&mut d.objects) {
+                match type_object(&mut o, &object) {
+                    Ok(()) => kept.push(o),
+                    Err(Error::UndefinedObject(m)) if d.missing_ok => {
+                        crate::fts::planner_notice(&format!("{m}, skipping"));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+            d.objects = kept;
         }
         N::RenameStmt(r) if names_type(r.rename_type) => {
             if let Some(o) = r.object.as_deref_mut() {
@@ -802,6 +810,23 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Does `public` hold a type named `name` (a type the path's own schemas
+/// do not), in a statement as its client sent it?
+fn type_hidden_in_public(name: &str) -> bool {
+    AS_SENT.with(std::cell::Cell::get) && crate::column_type_exists(name)
+}
+
+/// PostgreSQL's 42704 for a type the path does not reach: at the name's
+/// `location`, or with none for a DDL statement's object, which
+/// `get_object_address_type` looks up outside any expression.
+fn type_not_on_path(name: &str, location: Option<i32>) -> Error {
+    match location {
+        Some(l) => crate::set_error_location(l),
+        None => crate::set_error_unpositioned(),
+    }
+    Error::UndefinedObject(format!("type \"{name}\" does not exist"))
 }
 
 /// Does a DDL statement's object type name a type (`TYPE` or `DOMAIN`)?
