@@ -3289,8 +3289,10 @@ def test_a_fresh_stores_statistics_hold_initdbs_scans(tmp_path: Any) -> None:
 # Found while working RP-1096: PostgreSQL 15.20 (port 5415, 2026-11-26)
 # takes a regclass where a `pg_stat_get_*` function's oid argument goes, an
 # implicit binary-coercible cast: `pg_stat_get_numscans('pg_class'::regclass)`
-# is pg_class's count, the same as with `::regclass::oid`.
-@pytest.mark.backlog("RP-1143")
+# is pg_class's count, the same as with `::regclass::oid`. This server read
+# NULL: the call handed the function the relation's NAME, which resolved
+# only a user relation, never a catalog (fixed 2026-11-29).
+@pytest.mark.backlog_fixed("RP-1143")
 def test_a_stat_function_takes_a_regclass(rust_pg: Any) -> None:
     with rust_pg.connect() as conn:
         got = conn.execute(
@@ -3300,6 +3302,56 @@ def test_a_stat_function_takes_a_regclass(rust_pg: Any) -> None:
             "pg_stat_get_tuples_returned('pg_class'::regclass) is not null"
         ).fetchone()
     assert got == (True, True, True)
+
+
+# Found while working RP-1143: PostgreSQL 15.20 (port 5415, 2026-11-29),
+# under the default `stats_fetch_consistency = cache`, ends a statement's
+# stats snapshot with its transaction whether or not the session has made a
+# function: a single table's counters reset in one autocommit statement read
+# 0 in the next. This server kept the snapshot once a CREATE FUNCTION had run.
+@pytest.mark.backlog("RP-1318")
+def test_a_stats_snapshot_ends_with_its_transaction_after_create_function(
+    rust_pg: Any,
+) -> None:
+    with rust_pg.connect() as conn:
+        conn.autocommit = True
+        conn.execute("create table rp_snap_t (a int)")
+        conn.execute("create function rp_snap_f() returns int language sql as 'select 1'")
+        conn.execute("select * from rp_snap_t").fetchall()
+        conn.execute("select pg_stat_force_next_flush()")
+        before = conn.execute("select pg_stat_get_numscans('rp_snap_t'::regclass)").fetchone()
+        conn.execute("select pg_stat_reset_single_table_counters('rp_snap_t'::regclass)")
+        after = conn.execute("select pg_stat_get_numscans('rp_snap_t'::regclass)").fetchone()
+    assert (before, after) == ((1,), (0,))
+
+
+# Found while working RP-1143: PostgreSQL 15.20 (port 5415, 2026-11-29)
+# coerces an unknown literal given an `oid` parameter with `oidin`, so a
+# relation name there is 22P02 and padded digits read as the oid; a `text`
+# argument matches no `pg_stat_get_numscans(oid)` (42883).
+@pytest.mark.backlog("RP-1319")
+def test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin(rust_pg: Any) -> None:
+    out = []
+    with rust_pg.connect() as conn:
+        conn.autocommit = True
+        for sql in (
+            "select pg_get_userbyid('abc')",
+            "select pg_stat_get_numscans('pg_class')",
+            "select pg_stat_get_numscans('')",
+            "select pg_stat_get_numscans(' 1259 ') is not null",
+            "select pg_stat_get_numscans('pg_class'::text)",
+        ):
+            try:
+                out.append(("ok", conn.execute(sql).fetchone()))
+            except psycopg.Error as e:
+                out.append(("err", e.sqlstate, e.diag.message_primary))
+    assert out == [
+        ("err", "22P02", 'invalid input syntax for type oid: "abc"'),
+        ("err", "22P02", 'invalid input syntax for type oid: "pg_class"'),
+        ("err", "22P02", 'invalid input syntax for type oid: ""'),
+        ("ok", (True,)),
+        ("err", "42883", "function pg_stat_get_numscans(text) does not exist"),
+    ]
 
 
 # Found while working RP-1096: PostgreSQL 15.20 (port 5415, `autovacuum =
