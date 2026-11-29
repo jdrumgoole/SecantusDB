@@ -402,6 +402,18 @@ impl Node {
 struct ProjectionParse {
     kind: ProjectionKind,
     ty: Option<ProjectType>,
+    /// `kBanComputedFields`: the policy a wildcard index's projection is
+    /// parsed under.
+    ban_computed: bool,
+}
+
+fn computed_field_banned() -> Fallback {
+    Fallback::mongo(
+        51271,
+        "Bad projection specification, cannot use computed fields when parsing a spec in \
+         kBanComputedFields mode",
+    )
+    .bare()
 }
 
 /// mongod's projection parser (`projection_parser.cpp`, 8.2.11): field names,
@@ -411,7 +423,22 @@ struct ProjectionParse {
 /// What it does not model -- positional and find-only operators, `$meta`
 /// availability -- it leaves to the checks that follow.
 pub fn projection_spec(spec: &Document, kind: ProjectionKind) -> R {
-    let mut ctx = ProjectionParse { kind, ty: None };
+    projection_parse(spec, kind, false)
+}
+
+/// A wildcard index's `wildcardProjection`, as mongod 8.2.11 parses it: the
+/// aggregation parser under `kBanComputedFields`, so a computed field
+/// (an expression, a string, `$slice`, `$meta`) is 51271.
+pub fn wildcard_projection_spec(spec: &Document) -> R {
+    projection_parse(spec, ProjectionKind::Aggregation, true)
+}
+
+fn projection_parse(spec: &Document, kind: ProjectionKind, ban_computed: bool) -> R {
+    let mut ctx = ProjectionParse {
+        kind,
+        ty: None,
+        ban_computed,
+    };
     let mut root = Node::Inner(Vec::new());
     for (name, value) in spec {
         ctx.element(name, value, &mut root, true)?;
@@ -517,6 +544,9 @@ impl ProjectionParse {
                 Ok(())
             }
             other => {
+                if self.ban_computed {
+                    return Err(computed_field_banned());
+                }
                 operand(other)?;
                 if let Some(e) = key_path_error(name) {
                     return Err(e);
@@ -613,6 +643,9 @@ impl ProjectionParse {
                     _ => {}
                 }
                 if KNOWN_EXPR_OPS.contains(&first.as_str()) {
+                    if self.ban_computed {
+                        return Err(computed_field_banned());
+                    }
                     let is_meta = first == "$meta";
                     if !is_meta && self.ty == Some(ProjectType::Exclusion) {
                         return Err(Fallback::mongo(
@@ -688,5 +721,26 @@ mod tests {
         assert_eq!(code(bson!({"a": {"$id": 1, "$ref": "c"}})), Some(15983));
         assert_eq!(code(bson!({"a": {"x": 1, "$id": 1}})), None);
         assert_eq!(code(bson!({})), None);
+    }
+
+    #[test]
+    fn a_wildcard_projection_bans_computed_fields() {
+        // Measured 8.2.11, 2026-11-29 (RM-794).
+        let c = |d: Document| {
+            wildcard_projection_spec(&d)
+                .err()
+                .and_then(|f| f.as_mongo().map(|(c, _)| c))
+        };
+        assert_eq!(c(bson::doc! {"a": 1, "b": 0}), Some(31254));
+        assert_eq!(c(bson::doc! {"a": 0, "b": 1}), Some(31253));
+        assert_eq!(c(bson::doc! {"a": {"$slice": 1}}), Some(51271));
+        assert_eq!(c(bson::doc! {"a": {"$meta": "textScore"}}), Some(51271));
+        assert_eq!(c(bson::doc! {"a": "x"}), Some(51271));
+        assert_eq!(c(bson::doc! {"a.b": 1, "a": 1}), Some(31250));
+        assert_eq!(c(bson::doc! {"a": {"$elemMatch": {"b": 1}}}), Some(168));
+        assert_eq!(c(bson::doc! {"a.$": 1}), Some(31324));
+        assert_eq!(c(bson::doc! {"a": {}}), Some(51270));
+        assert_eq!(c(bson::doc! {"_id": 1, "a": 0}), None);
+        assert_eq!(c(bson::doc! {"a": {"b": 1}}), None);
     }
 }
