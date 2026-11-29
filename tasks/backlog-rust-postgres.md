@@ -3948,26 +3948,21 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-1130 (2026-11-28)
 
-- [ ] **A LEFT join whose ON is strict in the nullable column its WHERE
-      tests `IS NULL` is not an anti join.** `explain select * from e
-      left join e e2 on e.a = e2.a and e2.b = 'v1' where e2.b is null`
-      is in PostgreSQL 15.20 (a private cluster, the gap tests' analysed
-      `e`) `Hash Anti Join (cost=18.75..45.49 rows=900 width=14)`: the
-      ON's `e2.b = 'v1'` is strict in `e2.b`, so a row the WHERE keeps is
-      NULL-extended and `reduce_outer_joins` makes the join `JOIN_ANTI`,
-      the `IS NULL` absorbed. A join filter reading it does the same
-      (`... and e.b < e2.b where e2.b is null`, `Hash Anti Join
-      (cost=27.50..53.84 rows=667 width=14)` with `Join Filter: (e.b <
-      e2.b)`). Here both print an unpriced `Hash Left Join` with `Filter:
-      (e2.b IS NULL)`: `left_anti_key` only takes a test of the join key
-      itself, and `left_null_filter` (RP-1130) refuses an ON that reads
-      the tested column, so neither prices it. The same with a second
-      test of the join key beside it (`where e2.b is null and e2.a is
-      null`, `Hash Anti Join (cost=27.50..46.25 rows=1 ...)`), and on a
-      second hash clause (`on e.a = e2.a and e.b = e2.b where e2.b is
-      null`, `Hash Anti Join (cost=30.00..52.50 rows=1 ...)`, printed
-      here with the right shape but unpriced).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose on restricts the nullable column its where tests is an anti join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose join filter reads the nullable column its where tests is an anti join]
+- [ ] **A LEFT join on two hash clauses whose WHERE tests one `IS NULL`
+      is an unpriced anti join.** `explain select * from e left join e e2
+      on e.a = e2.a and e.b = e2.b where e2.b is null` is in PostgreSQL
+      15.20 (a private cluster, the gap tests' analysed `e`) `Hash Anti
+      Join (cost=30.00..52.50 rows=1 width=14)` with `Hash Cond: ((e.a =
+      e2.a) AND (e.b = e2.b))`; here the same shape prints zeros. The
+      anti join is recognised (`left_anti_tests`), but `hash_join_estimate`
+      prices an anti join on one hash clause only (`more` must be empty):
+      over two, `compute_semi_anti_join_factors` multiplies the clauses'
+      `eqjoinsel_semi` (both 1 here, so `rows=1`), and `cost_hashjoin` pays
+      both clauses a built and a probed row (`startup 15 + (2 x 0.0025 +
+      0.01) x 1000 = 30`) and the bucket on the smaller of their
+      `estimate_hash_bucket_stats`, as `hash_join_of`'s `more` does for an
+      inner join.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses whose where tests one is null is an anti join]
       Backlog-ID: RP-1237
 - [ ] **A LEFT join whose WHERE tests its preserved side `IS NULL` is
       unpriced.** `explain select * from e left join e e2 on e.a = e2.a
@@ -3981,6 +3976,26 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       expression comparisons over the preserved side (RP-423).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved side is null is priced]
       Backlog-ID: RP-1238
+
+## Found while working RP-1237 (2026-11-29)
+
+- [ ] **A LEFT join to a filtered subquery or view, tested `IS NULL` on
+      the filtered column, is unpriced, and the view's plan loses its Hash
+      Cond.** `explain select * from e left join (select * from e where b
+      = 'v1') e2 on e.a = e2.a where e2.b is null` is in PostgreSQL 15.20
+      (a private cluster, the gap tests' analysed `e`) `Hash Left Join
+      (cost=18.75..38.50 rows=1 width=14)`, `Hash Cond: (e.a = e_1.a)`,
+      `Filter: (e_1.b IS NULL)`, over `Seq Scan on e e_1` with `Filter: (b
+      = 'v1'::text)`; through a view `ev` of that subquery the same. The
+      subquery's WHERE is no ON qual, so `reduce_outer_joins` leaves the
+      join outer (an ON's `e2.b = 'v1'` would make it the anti join,
+      RP-1237). Here the subquery prints zeros, the relation `e2` rather
+      than PostgreSQL's `e_1`, and no Filter on the nullable scan; the view
+      prints no Hash Cond and no Filter at all. `left_null_filter` refuses
+      both, as it does any leaf filter naming the tested column.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered subquery tested is null on that column is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered view tested is null on that column is priced]
+      Backlog-ID: RP-1358
+
 ## Found while working RP-1071 (2026-11-26)
 
 
