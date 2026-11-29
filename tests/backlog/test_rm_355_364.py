@@ -2571,20 +2571,51 @@ def test_a_contested_bounded_group_counts_its_trial(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
-def test_a_contested_update_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11 chooses an update's plan by trial between two indexes,
-    and its WRITE line counts what the winner examined (80 keys over 400
-    documents, measured 2026-11-29). This server's line counts none."""
-    got = _both(
-        rust_mongo,
-        mongod_rs,
-        lambda d: d.g.update_many({"a": 1, "b": 2}, {"$set": {"q": 1}}),
-        _many_matches,
-    )
-    answers = {
-        s: _counts(next(a for _, a in lines if a.get("type") == "update"))
+_CONTESTED_WRITES = {
+    "update_many": (lambda d: d.g.update_many({"a": 1, "b": 2}, {"$set": {"q": 1}}), "update"),
+    "delete_many": (lambda d: d.g.delete_many({"a": 1, "b": 2}), "remove"),
+    "update_many-range": (
+        lambda d: d.g.update_many({"a": 1, "b": {"$gt": 2}}, {"$set": {"q": 1}}),
+        "update",
+    ),
+}
+
+
+def _write_counts(rust_mongo: Any, mongod_rs: Any, op: Any, kind: str) -> dict:
+    got = _both(rust_mongo, mongod_rs, op, _many_matches)
+    return {
+        s: _counts(next(a for _, a in lines if a.get("type") == kind))
         for s, (lines, _) in got.items()
     }
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("write", list(_CONTESTED_WRITES))
+def test_a_contested_update_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, write: str
+) -> None:
+    """mongod 8.2.11 chooses a write of many's plan by trial between two
+    indexes, and its WRITE line counts what the winner examined (80 keys
+    over 400 documents, measured 2026-11-29). This server's line counted
+    none where an index intersection was among the candidates; its trial
+    now runs the filters itself, the intersection included."""
+    op, kind = _CONTESTED_WRITES[write]
+    answers = _write_counts(rust_mongo, mongod_rs, op, kind)
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_write_of_one_counts_its_trial(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's WRITE line for a contested `update_one` counts the
+    trial's 100 keys and documents: its winner ran on to the end of the
+    trial before the write took its first document (measured 2026-11-29).
+    This server's counts the 3 its winner read to the first match."""
+    answers = _write_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.g.update_one({"a": 1, "b": {"$gt": 2}}, {"$set": {"q": 1}}),
+        "update",
+    )
     assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]

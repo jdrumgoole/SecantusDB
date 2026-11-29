@@ -2628,7 +2628,7 @@ pub(crate) fn counted_plan(
         trial: None,
     };
     let contested = plan::contested(&query, &catalog);
-    if contested && !tries_write(ask, planned, &query, &catalog) {
+    if contested && !tries_write(ask, planned) {
         return Ok(None);
     }
     let plan = match planned {
@@ -2652,9 +2652,10 @@ pub(crate) fn counted_plan(
             plan
         }
         Planned::Count { .. } if contested => {
-            let Some(plan) = tried_by_cache(storage, ask, &query, &catalog, &canonical, |q| {
-                plan::count(q, &catalog)
-            })?
+            let Some(plan) =
+                tried_by_cache(storage, ask, &query, &catalog, &canonical, false, |q| {
+                    plan::count(q, &catalog)
+                })?
             else {
                 return Ok(None);
             };
@@ -2663,9 +2664,10 @@ pub(crate) fn counted_plan(
         Planned::Count { .. } => plan::count(&query, &catalog),
         Planned::Distinct(key) if contested => {
             let asked = !ask.filter.is_empty();
-            let Some(plan) = tried_by_cache(storage, ask, &query, &catalog, &canonical, |q| {
-                plan::distinct(q, &catalog, key, asked)
-            })?
+            let Some(plan) =
+                tried_by_cache(storage, ask, &query, &catalog, &canonical, false, |q| {
+                    plan::distinct(q, &catalog, key, asked)
+                })?
             else {
                 return Ok(None);
             };
@@ -2703,17 +2705,13 @@ pub(crate) fn counted_plan(
 /// many out of time part-way has written some (RM-390) and a write of one
 /// reads only as far as its document (RM-610); or a `distinct` or a
 /// `count`, whose line
-/// counts what the winner examined (RM-363). Not when the trial cannot
-/// run the filters itself ([`trial_runs_filters`]), which would leave the
-/// write to plan through the cache a second time.
-fn tries_write(
-    ask: &Ask,
-    planned: Planned,
-    query: &Query,
-    catalog: &[Arc<super::IndexInfo>],
-) -> bool {
+/// counts what the winner examined (RM-363). A write's trial runs the
+/// filters itself ([`trial_can_run_filters`]), an index intersection among
+/// its candidates included (RM-363): it is not given every match first,
+/// which would read them all before the first write.
+fn tries_write(ask: &Ask, planned: Planned) -> bool {
     match planned {
-        Planned::Write { .. } => trial_runs_filters(ask, query, catalog),
+        Planned::Write { .. } => trial_can_run_filters(ask),
         Planned::Distinct(_) | Planned::Count { .. } => !mentions_geo(ask.filter),
     }
 }
@@ -2725,11 +2723,16 @@ fn tries_write(
 /// variables the trial's filters are not given, and candidates that each
 /// read through one index (no index intersection, no rooted `$or`).
 fn trial_runs_filters(ask: &Ask, query: &Query, catalog: &[Arc<super::IndexInfo>]) -> bool {
+    trial_can_run_filters(ask) && plan::single_index_candidates(query, catalog)
+}
+
+/// Whether a trial can run `ask`'s filters itself, whatever its candidates:
+/// no hint, no sort, no geo predicate, no `$expr`.
+fn trial_can_run_filters(ask: &Ask) -> bool {
     ask.hint.is_none()
         && ask.sort.is_none_or(|s| s.is_empty())
         && !mentions_geo(ask.filter)
         && !mentions_expr(ask.filter)
-        && plan::single_index_candidates(query, catalog)
 }
 
 /// Whether `filter` holds an `$expr` anywhere.
@@ -2757,7 +2760,7 @@ fn tried_write(
     canonical: &Document,
     (delete, multi, upsert, returns): (bool, bool, bool, bool),
 ) -> Result<Option<Node>, StorageError> {
-    tried_by_cache(storage, ask, query, catalog, canonical, |q| {
+    tried_by_cache(storage, ask, query, catalog, canonical, true, |q| {
         plan::write(q, catalog, delete, multi, upsert, returns)
     })
 }
@@ -2772,6 +2775,7 @@ fn tried_by_cache(
     query: &Query,
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
+    write: bool,
     build: impl FnOnce(&Query) -> Node,
 ) -> Result<Option<Node>, StorageError> {
     let ask = Ask {
@@ -2790,8 +2794,9 @@ fn tried_by_cache(
     };
     // A trial that cannot run the filters itself (an index intersection
     // among the candidates, an `$expr`) is given every match, as a
-    // `find`'s is ([`tried`]); a write never gets here so.
-    let rows = if trial_runs_filters(&ask, query, catalog) {
+    // `find`'s is ([`tried`]); a write's runs them, an intersection
+    // included ([`tries_write`]).
+    let rows = if trial_runs_filters(&ask, query, catalog) || write {
         None
     } else {
         match storage.matching_rows(

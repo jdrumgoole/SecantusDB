@@ -811,12 +811,14 @@ These are explicit non-goals. Don't add them without a reason.
       RM-359 its profile entry carries its stages (`execStats`); these do
       neither:
       - a read two or more plans could serve, which mongod chooses by
-        trial, other than a `find`'s or an `aggregate`'s: a write's (an
-        `update_many` over two contested indexes counts no keys or
-        documents examined, where mongod 8.2.11's WRITE line counts 80; since
-        2026-11-29 a `distinct`'s and a `count`'s run their trial
-        through the plan cache and count what the winner examined). Its documents come from the store's
-        router. mongod counts what the winner examined in its trial, and
+        trial, other than a `find`'s or an `aggregate`'s: a write of one's
+        (an `update_one` over two contested indexes counts the 3 keys its
+        winner read to the first match, where mongod 8.2.11's WRITE line
+        counts the trial's 100 -- its winner ran on to the end of the
+        trial before the write took its first document; since 2026-11-29
+        a `distinct`'s, a `count`'s and a write of many's, an index
+        intersection among its candidates included, run their trial
+        through the plan cache and count what the winner examined). mongod counts what the winner examined in its trial, and
         since RM-349 a `find` and an `aggregate` (one that streams, sorts
         or, since 2026-11-17, groups what its `$match` reads, and since
         2026-11-29 what a `$match` and a `$skip` / `$limit` read, the read
@@ -844,7 +846,7 @@ These are explicit non-goals. Don't add them without a reason.
       out of scope with text search, §4.)
       Measured 2026-10-27, 2026-11-07, 2026-11-10, 2026-11-13, 2026-11-28 and 2026-11-29.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_update_counts_what_it_examined
+      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_write_of_one_counts_its_trial
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
