@@ -55893,7 +55893,8 @@ fn reduce_left_join_on_classes(
 }
 
 /// A join of relations reached through inner joins only, one of whose
-/// equivalence classes holds two distinct constants (RP-400, RP-1102). The
+/// equivalence classes holds two distinct constants (RP-400, RP-1102,
+/// RP-1148). The
 /// WHERE's and every inner ON's `column = column` equalities merge their
 /// columns' classes (`process_equivalence`, an int2/int4/int8 member with
 /// another of the integer opfamily, a text one with text), and each
@@ -55909,12 +55910,19 @@ fn reduce_left_join_on_classes(
 /// the integer and text constants `reduce_const_classes` models; a NULL,
 /// another type's constant, or an equality whose sides are cast to a
 /// common type (a different class member) is left to the plain plan.
+///
+/// The joins are judged as `reduce_outer_joins` leaves them (RP-1148): a
+/// LEFT join whose nullable side a strict WHERE conjunct proves non-NULL
+/// is an inner join by the time the classes are built, so its ON's
+/// equalities join the classes as an inner join's do.
 fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> bool {
     use pg_query::protobuf::JoinType as J;
     use pg_query::protobuf::Node as PNode;
     let N::SelectStmt(s) = query else {
         return false;
     };
+    let reduced = joins::reduced_join_kinds(s);
+    let s = &reduced;
     // (name the query refers to it by, its definition); each inner ON's
     // quals into `quals`.
     fn relations<'a>(

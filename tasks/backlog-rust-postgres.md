@@ -2184,19 +2184,6 @@ a regression test.
       Backlog-ID: RP-1303
 
 
-- [ ] **A LEFT JOIN a strict WHERE makes inner, whose class the WHERE
-      fixes to two constants, is not the empty Result.** `explain (costs
-      off) select * from e left join k on e.a = k.a where e.a = 3 and k.a =
-      4` is a `Hash Join` of two filtered scans here; PostgreSQL 15.19
-      prints `Result` with `One-Time Filter: false`: `k.a = 4` is strict on
-      the nullable side, so `reduce_outer_joins` makes the join inner, and
-      `generate_base_implied_equalities_const` folds the class's `4 = 3` to
-      false (RP-1102's inner-join case). `join_const_contradiction` reads
-      the statement before the reduction (`joins.rs`) and refuses an outer
-      join. Found while working RP-1102.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join a strict where makes inner with its class fixed to two constants]
-      Backlog-ID: RP-1148
-
 - [ ] **A LEFT JOIN whose WHERE fixes the outer key is still an unpriced
       Hash Left Join where the inner side is not unique, the select list
       is `*`, the WHERE also tests the nullable side, or the inner side

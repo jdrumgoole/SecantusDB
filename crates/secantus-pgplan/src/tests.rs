@@ -8847,3 +8847,33 @@ fn a_set_operation_records_each_leaf_sides_column_locations() {
     assert!(left.is_empty());
     assert_eq!(right, vec![Some(39)]);
 }
+
+/// A LEFT join's class is judged as `reduce_outer_joins` leaves the join
+/// (RP-1148): a strict WHERE conjunct on the nullable side makes it inner,
+/// so its ON's equality joins the class and two constants contradict. A
+/// LEFT join the WHERE does not reduce keeps its ON out of the classes.
+#[test]
+fn join_const_contradiction_reads_the_reduced_join() {
+    let lookup = |name: &str| {
+        matches!(name, "e" | "k").then(|| {
+            TableDef::new(
+                name,
+                vec![
+                    Column::new("a", "int4", true),
+                    Column::new("b", "text", false),
+                ],
+            )
+        })
+    };
+    let contradicts = |sql: &str| join_const_contradiction(&parse_one(sql).unwrap(), &lookup);
+    let left = "select * from e left join k on e.a = k.a";
+    assert!(contradicts(&format!("{left} where e.a = 3 and k.a = 4")));
+    assert!(!contradicts(&format!("{left} where e.a = 3 and k.a = 3")));
+    assert!(!contradicts(&format!("{left} where e.a = 3")));
+    assert!(!contradicts(
+        "select * from e left join k on e.a = k.a and k.a = 4 where e.a = 3"
+    ));
+    assert!(!contradicts(&format!(
+        "{left} where e.a = 3 and (k.a = 4 or k.b is null)"
+    )));
+}
