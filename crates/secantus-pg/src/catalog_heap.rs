@@ -317,4 +317,33 @@ mod tests {
         assert_eq!(class.nblocks(), 14);
         assert!(initdb_heap_model(16384).is_none());
     }
+
+    #[test]
+    fn pg_class_holds_the_size_of_each_initdb_heap() {
+        // `initdb`'s closing VACUUM FREEZE wrote each catalog's `relpages`
+        // and `relallvisible` from the heap it measured (RP-1144: the
+        // shared catalogs and `pg_statistic` had come from a database of
+        // another cluster). Not `pg_database` and `pg_shdescription`:
+        // that VACUUM measured them before `template0` and `postgres`
+        // were made (PostgreSQL 15.20, a fresh cluster, 2026-11-27).
+        for (oid, heap) in initdb_heaps() {
+            if [1262, 2396].contains(oid) {
+                continue;
+            }
+            let (pages, _, all_visible) =
+                crate::catalog_meta::initdb_class_size(*oid).expect("a size");
+            let visible = heap.all_visible.iter().filter(|v| **v).count();
+            assert_eq!(
+                (pages as u32, all_visible as usize),
+                (heap.blocks, visible),
+                "{}",
+                heap.name
+            );
+        }
+        let rows = |oid: i64| crate::catalog_meta::initdb_class_size(oid).map(|s| s.1);
+        assert_eq!(
+            [1214, 1260, 1261, 2619].map(rows),
+            [0.0, 13.0, 3.0, 404.0].map(Some)
+        );
+    }
 }
