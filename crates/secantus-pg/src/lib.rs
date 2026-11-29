@@ -14431,7 +14431,13 @@ impl PgHandler {
             return None;
         }
         let dead = self.with_heap_read(table, |h| h.has_dead_entries()).ok()?;
-        let quals = self.user_index_quals(index, filter)?;
+        // With no WHERE the scan reads the whole index, for an ORDER BY its
+        // order gives (RP-1066).
+        let quals = if filter.is_empty() {
+            Vec::new()
+        } else {
+            self.user_index_quals(index, filter)?
+        };
         let ctids = if dead {
             self.user_index_entry_tids(table, index, &quals)?
         } else {
@@ -14508,14 +14514,16 @@ impl PgHandler {
     /// The ctids of `table`'s live rows `quals` match.
     fn user_index_live_ctids(&self, table: &str, quals: &[Document]) -> Option<Vec<i64>> {
         let mut all = Document::new();
-        all.insert(
-            "$and",
-            quals
-                .iter()
-                .cloned()
-                .map(Bson::Document)
-                .collect::<Vec<_>>(),
-        );
+        if !quals.is_empty() {
+            all.insert(
+                "$and",
+                quals
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            );
+        }
         let empty = secantus_core::vars::Vars::new();
         let mut ctids = Vec::new();
         for d in self.table_docs(table).ok()? {
@@ -14559,14 +14567,16 @@ impl PgHandler {
             })
             .collect::<Option<_>>()?;
         let mut all = Document::new();
-        all.insert(
-            "$and",
-            quals
-                .iter()
-                .cloned()
-                .map(Bson::Document)
-                .collect::<Vec<_>>(),
-        );
+        if !quals.is_empty() {
+            all.insert(
+                "$and",
+                quals
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            );
+        }
         let ranges = serializable::index_scan_ranges(&shape, &all);
         let empty = secantus_core::vars::Vars::new();
         self.with_btree(table, &shape, |t| {
@@ -49132,6 +49142,9 @@ impl PgHandler {
                 // Limit's count past its offset (`cost_sort`'s
                 // `limit_tuples`), and the Limit is `adjust_limit_rows_costs`
                 // over it.
+                // An index scan drawn in the Sort's place (RP-1066), priced
+                // there: no later block reprices it from its WHERE.
+                let mut presorted_drawn = false;
                 let sort_limited = tree.name == "Limit"
                     && tree.details.is_empty()
                     && tree.children.len() == 1
@@ -49148,8 +49161,10 @@ impl PgHandler {
                 {
                     if let Statement::Select(sel) = inner.as_ref() {
                         let count = sel.limit.map_or(0, |n| n.max(1));
+                        // An OFFSET alone is a Limit too, over a Sort it
+                        // does not bound (RP-1066).
                         let limit_ok = if sort_limited {
-                            sel.limit.is_some_and(|n| n >= 0) && sel.offset >= 0
+                            sel.limit.is_none_or(|n| n >= 0) && sel.offset >= 0
                         } else {
                             sel.limit.is_none() && sel.offset == 0
                         };
@@ -49216,7 +49231,7 @@ impl PgHandler {
                                     rows,
                                     width + target_width + key_width,
                                 );
-                                let bound = if sort_limited {
+                                let bound = if sort_limited && sel.limit.is_some() {
                                     (sel.offset + count) as f64
                                 } else {
                                     -1.0
@@ -49226,18 +49241,73 @@ impl PgHandler {
                                     self.kb_setting("work_mem", 4096),
                                     bound,
                                 );
-                                // Under a LIMIT an index in the ORDER BY's
-                                // order is weighed fractionally, which is
-                                // not modelled here: such a plan stays
-                                // unpriced.
-                                let declined = if sort_limited {
-                                    !ordered.is_empty()
-                                } else {
-                                    ordered
-                                        .iter()
-                                        .any(|o| scan_estimate::presorted_wins(*o, sort))
+                                // `create_ordered_paths` keeps the Sort
+                                // over the cheapest path beside every index
+                                // scan already in the ORDER BY's order, the
+                                // select list computed on each; under a
+                                // Limit each is limited, and the cheapest
+                                // kept (RP-1066).
+                                let as_scan = |(s, t): (f64, f64)| {
+                                    (
+                                        s,
+                                        t + (target_cost + key_cost) * rows,
+                                        rows,
+                                        width + target_width + key_width,
+                                    )
                                 };
-                                if !declined {
+                                let top = |e: scan_estimate::Estimate| {
+                                    if sort_limited {
+                                        scan_estimate::limit_estimate(e, sel.offset, count)
+                                    } else {
+                                        e
+                                    }
+                                };
+                                let mut presorted: Option<(
+                                    scan_estimate::Estimate,
+                                    scan_estimate::ScanIndex,
+                                )> = None;
+                                for (cost, path) in &ordered {
+                                    let e = as_scan(*cost);
+                                    let (s, t, _, _) = top(e);
+                                    let cheaper = presorted.as_ref().is_none_or(|(w, _)| {
+                                        let (ws, wt, _, _) = top(*w);
+                                        t < wt || (t == wt && s < ws)
+                                    });
+                                    if cheaper && scan_estimate::presorted_wins((s, t), top(sort)) {
+                                        presorted = Some((e, path.clone()));
+                                    }
+                                }
+                                if let Some((e, path)) = presorted {
+                                    // The index scan in place of the Sort.
+                                    // Its WHERE split into an `Index Cond`
+                                    // and a `Filter` is not drawn here: such
+                                    // a plan stays unpriced.
+                                    if sel.filter.is_empty() {
+                                        let mut scan = if sort_limited {
+                                            tree.children[0].children.remove(0)
+                                        } else {
+                                            tree.children.remove(0)
+                                        };
+                                        explain::scan_path_node(&mut scan, Some(path), &sel.table);
+                                        if !sel.order[0].ascending {
+                                            scan.name = scan.name.replacen(
+                                                " Scan using ",
+                                                " Scan Backward using ",
+                                                1,
+                                            );
+                                        }
+                                        scan.estimate = Some(e);
+                                        presorted_drawn = true;
+                                        if sort_limited {
+                                            tree.estimate = Some(scan_estimate::limit_estimate(
+                                                e, sel.offset, count,
+                                            ));
+                                            tree.children[0] = scan;
+                                        } else {
+                                            tree = scan;
+                                        }
+                                    }
+                                } else {
                                     let sort_node = if sort_limited {
                                         tree.estimate = Some(scan_estimate::limit_estimate(
                                             sort, sel.offset, count,
@@ -49501,7 +49571,7 @@ impl PgHandler {
                 // A plan that is one user table's plain Index Scan prints
                 // `cost_index`'s estimate when that is the cheapest path
                 // (RP-317).
-                if tree.children.is_empty() {
+                if tree.children.is_empty() && !presorted_drawn {
                     let index = tree
                         .name
                         .strip_prefix("Index Scan using ")
@@ -49771,10 +49841,14 @@ impl PgHandler {
                 let (ios_index, ios_tids, bitmap_tids, or_tids) =
                     match (options.analyze, inner.as_ref()) {
                         (true, Statement::Select(sel)) => {
-                            // An index-only scan's heap fetches (RP-360).
+                            // An index-only scan's heap fetches (RP-360),
+                            // forwards or backwards (RP-1066).
                             let ios_index = tree
                                 .name
                                 .strip_prefix("Index Only Scan using ")
+                                .or_else(|| {
+                                    tree.name.strip_prefix("Index Only Scan Backward using ")
+                                })
                                 .and_then(|r| r.split_once(" on "))
                                 .map(|(i, _)| i.to_string())
                                 .filter(|_| tree.children.is_empty());

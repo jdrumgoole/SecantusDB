@@ -5659,10 +5659,106 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.19 (RP-1066): the primary key returns `a`
     # in order, so there is no Sort.
     "an order by on a primary key a computed entry reads is an index scan": (
-        "RP-1066",
+        "RP-1066:fixed",
         _ANALYSED,
         "explain select a+1 from k order by a",
         ["Index Only Scan using k_pkey on k  (cost=0.28..45.77 rows=1000 width=8)"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1066): with no
+    # WHERE the index whose order is the ORDER BY's is read whole
+    # (`build_index_paths`' useful pathkeys), a plain Index Scan when the
+    # list reads a column the index does not hold.
+    "an order by on a primary key reading another column is an index scan": (
+        "RP-1066:fixed",
+        _ANALYSED,
+        "explain select b from k order by a",
+        ["Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)"],
+    ),
+    # PostgreSQL 15.20: descending, the same index read backwards.
+    "a descending order by on a primary key is a backward index scan": (
+        "RP-1066:fixed",
+        _ANALYSED,
+        "explain select a from k order by a desc",
+        ["Index Only Scan Backward using k_pkey on k  (cost=0.28..43.27 rows=1000 width=4)"],
+    ),
+    # PostgreSQL 15.20: under a LIMIT and an OFFSET, the Limit over the
+    # index scan (`adjust_limit_rows_costs`), cheaper than over the bounded
+    # Sort.
+    "a limited order by on a primary key is a limit over the index scan": (
+        "RP-1066:fixed",
+        _ANALYSED,
+        "explain select a+1 from k order by a desc limit 2 offset 1",
+        [
+            "Limit  (cost=0.32..0.41 rows=2 width=8)",
+            "  ->  Index Only Scan Backward using k_pkey on k  "
+            "(cost=0.28..45.77 rows=1000 width=8)",
+        ],
+    ),
+    # PostgreSQL 15.20: an OFFSET alone is a Limit too.
+    "an offset order by on a primary key is a limit over the index scan": (
+        "RP-1066:fixed",
+        _ANALYSED,
+        "explain select a from k order by a offset 10",
+        [
+            "Limit  (cost=0.71..43.27 rows=990 width=4)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=4)",
+        ],
+    ),
+    # PostgreSQL 15.20: over an unindexed table an OFFSET's Sort is not
+    # bounded.
+    "an offset order by over a sequential scan is a limit over an unbounded sort": (
+        "RP-1066:fixed",
+        _ANALYSED,
+        "explain select * from e order by a offset 10",
+        [
+            "Limit  (cost=64.85..67.33 rows=990 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: a",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # PostgreSQL 15.20: under ANALYZE the index-only scan counts the heap
+    # pages the visibility map does not mark (none, before a VACUUM).
+    "analyze of an order by on a primary key counts the heap fetches": (
+        "RP-1066:fixed",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select a from k order by a desc",
+        [
+            "Index Only Scan Backward using k_pkey on k (actual rows=1000 loops=1)",
+            "  Heap Fetches: 1000",
+        ],
+    ),
+    # PostgreSQL 15.20: with `enable_indexscan` off the Sort wins again.
+    "an order by on a primary key with index scans off is a sort": (
+        "RP-1066:fixed",
+        _ANALYSED + ["set enable_indexscan = off"],
+        "explain select a from k order by a",
+        [
+            "Sort  (cost=64.83..67.33 rows=1000 width=4)",
+            "  Sort Key: a",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # PostgreSQL 15.20: under a WHERE the index scan has an Index Cond.
+    "an order by an index gives under a where is the index scan": (
+        "RP-1066",
+        _ANALYSED,
+        "explain select * from k where a < 50 order by a",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..9.13 rows=49 width=7)",
+            "  Index Cond: (a < 50)",
+        ],
+    ),
+    # PostgreSQL 15.20: `cost_sort` adds `disable_cost` (RP-1315).
+    "a sort under enable sort off carries the disable cost": (
+        "RP-1315",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from e order by a",
+        [
+            "Sort  (cost=10000000064.83..10000000067.33 rows=1000 width=7)",
+            "  Sort Key: a",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-1066): the
     # Sort under a DISTINCT's Unique sorted on the ORDER BY alone; it sorts

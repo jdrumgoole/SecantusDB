@@ -3948,20 +3948,37 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-966 (2026-11-17)
 
-- [ ] **An ORDER BY on a primary key under a computed select list is a
-      Sort, not the index.** `explain select a+1 from k order by a` prints
-      an unpriced `Sort` over `Seq Scan on k`; PostgreSQL 15.19 prints
-      `Index Only Scan using k_pkey on k (cost=0.28..45.77 rows=1000
-      width=8)` and no Sort, the primary key returning `a` in order
-      (`Index Scan using k_pkey` when the list also reads `b`). This
-      server draws no index path for an ORDER BY at all: `select a from k
-      order by a` is the same unpriced Sort (PostgreSQL `Index Only Scan
-      ... (cost=0.28..43.27 ...)`), so the faithful fix is
-      `build_index_paths`' useful pathkeys, an index whose order matches
-      the query's, priced against the Sort. (The Sort Key naming half of
-      this item, `?column?` for `a`, closed 2026-11-26.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by on a primary key a computed entry reads is an index scan]
+- [ ] **An ORDER BY an index gives, under a WHERE, is a Sort, not the
+      index.** `explain select * from k where a < 50 order by a` prints an
+      unpriced `Sort` over `Seq Scan on k` with `Filter: (a < 50)`; a
+      private PostgreSQL 15.20 cluster prints `Index Scan using k_pkey on
+      k (cost=0.28..9.13 rows=49 width=7)` with `Index Cond: (a < 50)` and
+      no Sort, and `... where a < 50 and b = 'v1' order by a` the same scan
+      (`cost=0.28..9.26 rows=5`) with `Filter: (b = 'v1'::text)` beside the
+      Index Cond. The cost model already weighs that path
+      (`user_paths`' presorted indexes, RP-382); what is missing is
+      drawing it: the storage planner printed the Seq Scan, so the WHERE
+      must be split into the index's quals and the rest
+      (`fix_indexqual_references`, as `quals_on_scan` does for a join's
+      side). With no WHERE the index scan is drawn since 2026-11-29 (`select
+      a+1 from k order by a`, backwards, under a LIMIT or an OFFSET); the
+      Sort Key naming half of this item, `?column?` for `a`, closed
+      2026-11-26.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by an index gives under a where is the index scan]
       Backlog-ID: RP-1066
+
+- [ ] **`enable_sort = off` does not disable a Sort.** After `set
+      enable_sort = off`, `explain select * from e order by a` (`e`
+      unindexed, 1,000 rows, analysed) prints `Sort (cost=64.83..67.33
+      rows=1000 width=7)`; a private PostgreSQL 15.20 cluster prints
+      `Sort (cost=10000000064.83..10000000067.33 ...)`, `cost_sort` adding
+      `disable_cost` to the startup when `enable_sort` is off. No Sort
+      this server prices reads the setting (19 call sites of
+      `sort_estimate` / `bounded_sort_estimate`, a Merge Join's Sorts
+      among them), so where an index or a hash would then win, the plan
+      chosen differs too. Found while working RP-1066.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort under enable sort off carries the disable cost]
+      Backlog-ID: RP-1315
 
 - [ ] **A merge reading a unique index presorted against a sorted
       expression key is not drawn.** Since RP-1032 a join of an expression
