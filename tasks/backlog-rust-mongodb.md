@@ -2929,20 +2929,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: none -- tooling; reproduce by stopping a gate in `mongod-live` and listing `ps -Ao pid,ppid,command | awk '$2==1 && /secantus-probe/'`
       Backlog-ID: RM-804
 
-- [ ] **A restore to the timestamp of a batched insert applies part of the
-      batch.** `insert_many` of two documents is one `applyOps` entry in
-      `local.oplog.rs` (as mongod 8.2 logs a batched insert), but
-      `secantusd-mdb restore --to-timestamp <that entry's ts>` restores only
-      the first document: the batch is kept as one entry per document
-      underneath, and the entry shows the first one's timestamp. mongod
-      applies an `applyOps` entry whole, at its one timestamp, so a restore
-      to it should give both documents. Found when
-      `tests/test_rust_binary_pitr.py::test_rust_binary_restore_to_timestamp`
-      took its timestamp from the oplog through the server; that test now
-      writes two separate inserts.
-      Backlog-ID: RM-727
-      Verify: none -- PITR restore is this server's own tool, with no mongod counterpart to compare; reproduce with the test above using insert_many
-
 
 - [ ] **`count`, `distinct`, `update` and `delete` over an `_id` range of a
       clustered collection still plan through the `_id_` index.** A `find` is
