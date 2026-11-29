@@ -347,6 +347,9 @@ struct Inner {
 /// (with its memory and era) or an archived one.
 struct ClearedBucket {
     stripe: usize,
+    /// The collection and series the bucket belongs to (its
+    /// `openBucketsByKey` entry).
+    series: (Vec<u8>, Vec<u8>),
     /// `None` for an archived bucket, which the registry does not manage.
     open: Option<(BucketMem, u64, Option<u64>)>,
 }
@@ -442,12 +445,14 @@ impl BucketCatalog {
             for b in c.open {
                 inner.cleared.push(ClearedBucket {
                     stripe: b.mem.stripe,
+                    series: (uuid.to_vec(), b.key.clone()),
                     open: Some((b.mem, b.era, b.idle_since)),
                 });
             }
             for (key, _) in c.archived.keys() {
                 inner.cleared.push(ClearedBucket {
                     stripe: stripe_of(uuid, key),
+                    series: (uuid.to_vec(), key.clone()),
                     open: None,
                 });
             }
@@ -512,7 +517,28 @@ impl BucketCatalog {
                     .filter_map(|c| c.open.as_ref().map(|o| o.1)),
             )
             .collect();
-        let open: i64 = inner
+        // `numOpenBuckets` is the stripes' `openBucketsByKey` sizes: the
+        // series that hold an open bucket, so a series' open bucket and
+        // the one it is rolling over from count once.
+        let open_keys: HashSet<(&[u8], &[u8])> = inner
+            .collections
+            .iter()
+            .flat_map(|(uuid, c)| {
+                c.open
+                    .iter()
+                    .map(move |b| (uuid.as_slice(), b.key.as_slice()))
+            })
+            .chain(
+                inner
+                    .cleared
+                    .iter()
+                    .filter(|c| c.open.is_some())
+                    .map(|c| (c.series.0.as_slice(), c.series.1.as_slice())),
+            )
+            .collect();
+        let open = open_keys.len() as i64;
+        // `bucketsManaged`: every open bucket is in the state registry.
+        let managed: i64 = inner
             .collections
             .values()
             .map(|c| c.open.len() as i64)
@@ -528,9 +554,21 @@ impl BucketCatalog {
         let mut out = Document::new();
         out.insert("numBuckets", number(active));
         out.insert("numOpenBuckets", number(open));
-        // Every write commits under the catalog's lock, so between
-        // commands every open bucket is idle.
-        out.insert("numIdleBuckets", number(open));
+        // The stripes' idle lists (`markBucketIdle` after a commit,
+        // `markBucketNotIdle` when a write considers the bucket).
+        let idle = inner
+            .collections
+            .values()
+            .flat_map(|c| c.open.iter().map(|b| b.idle_since.is_some()))
+            .chain(
+                inner
+                    .cleared
+                    .iter()
+                    .filter_map(|c| c.open.as_ref().map(|o| o.2.is_some())),
+            )
+            .filter(|&i| i)
+            .count() as i64;
+        out.insert("numIdleBuckets", number(idle));
         out.insert("numArchivedBuckets", number(active - open));
         out.insert("memoryUsage", number(inner.mem.total()));
         inner.global.append_to(&mut out);
@@ -538,7 +576,7 @@ impl BucketCatalog {
         out.insert(
             "stateManagement",
             doc! {
-                "bucketsManaged": number(open),
+                "bucketsManaged": number(managed),
                 "currentEra": number(inner.era as i64),
                 "erasWithRemainingBuckets": number(eras.len() as i64),
                 "trackedClearOperations": number(inner.clear_ops.len() as i64),

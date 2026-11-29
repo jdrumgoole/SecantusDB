@@ -2091,17 +2091,6 @@ bucket documents in `system.buckets.<name>`, each data field mongod's
 compressed column, placed by mongod's bucket catalog
 (`crates/secantus-commands/src/bucket_catalog.rs`). What is left:
 
-- [ ] **RUST MongoDB server: `bucketCatalog`'s open and archived counts
-      split differently from mongod's.** mongod 8.2.11 reports
-      `numOpenBuckets` from its stripes' open buckets and
-      `numArchivedBuckets` as the active buckets less those; after a
-      series' bucket rolls forward two days and a measurement for that
-      series' earlier window arrives (with other series and a count
-      rollover beside it), mongod has 5 buckets, 3 open, 2 archived and 4
-      managed, where this server has 4 open and 1 archived. Find which
-      bucket mongod holds outside its open set (measured 2026-11-25).
-      Verify: tests/backlog/test_rm_bucket_catalog.py::test_open_and_archived_buckets_split_as_mongod_counts_them
-      Backlog-ID: RM-798
 - [ ] **RUST MongoDB server: `bucketCatalog.memoryUsage` releases a cleared
       bucket at once, not when it is next touched.** Found with RM-710
       (2026-11-27). Linux x86-64 mongod 8.2.11 keeps the buckets of a dropped
