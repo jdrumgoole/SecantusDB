@@ -877,12 +877,13 @@ These are explicit non-goals. Don't add them without a reason.
   `Starting the TopologyVersionObserver` (40440) and `Started
   TopologyVersionObserver` (40445, since 2026-11-28), the
   targeted-mirroring line `Defering computation of targeted mirroring host
-  list` (10735900, since 2026-11-28) and, last, `mongod startup complete` (8423403). mongod writes about fifty
-  more there that this server does not: the network lines, FTDC's
-  `Initializing full-time diagnostic data capture` (20625, between 20536
-  and 40440), the spill
-  engine's shutdown lines (10158003, 10158006, 10158007), the cluster
-  server parameters line (6608200), FCV and FTDC lines (measured 2026-10-24,
+  list` (10735900, since 2026-11-28), FTDC's `Initializing full-time
+  diagnostic data capture` (20625, since 2026-11-29) and, last, `mongod
+  startup complete` (8423403). mongod writes about fifty more there that
+  this server does not: the network lines, the spill engine's shutdown
+  lines (10158003, 10158006, 10158007), the cluster server parameters line
+  `Initializing cluster server parameters from disk` (6608200, just before
+  20536), FCV and FTDC lines (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-16). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -891,7 +892,7 @@ These are explicit non-goals. Don't add them without a reason.
   each. The vendored WiredTiger 7.0 writes four on a new store where
   mongod's newer engine writes fourteen. Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_initializes_ftdc_between_flow_control_and_the_observer
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_initializes_cluster_parameters_before_flow_control
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

@@ -990,14 +990,24 @@ def test_startup_defers_the_mirroring_host_list_after_the_observer(rust_mongo: A
     assert ids[ids.index(40440) + 1] == 10735900, ids
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_startup_initializes_ftdc_between_flow_control_and_the_observer(rust_mongo: Any) -> None:
     """mongod 8.2.11 writes FTDC's `Initializing full-time diagnostic data
     capture` (20625) on `initandlisten` between `Flow Control is enabled on
     this deployment` (20536) and `Starting the TopologyVersionObserver`
-    (40440) (measured 2026-11-28 on a restart). This server does not."""
+    (40440) (measured 2026-11-28 on a restart). This server did not."""
     ids = _startup_ids(rust_mongo)
     assert 20625 in ids[ids.index(20536) : ids.index(40440)], ids
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_initializes_cluster_parameters_before_flow_control(rust_mongo: Any) -> None:
+    """mongod 8.2.11 writes `Initializing cluster server parameters from
+    disk` (6608200, CONTROL, no attributes) on `initandlisten` as the line
+    just before `Flow Control is enabled on this deployment` (20536)
+    (measured 2026-11-29 on a new store). This server does not."""
+    ids = _startup_ids(rust_mongo)
+    assert ids[ids.index(20536) - 1] == 6608200, ids
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:
