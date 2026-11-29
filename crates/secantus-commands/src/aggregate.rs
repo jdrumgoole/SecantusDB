@@ -1315,13 +1315,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Whatever an earlier run on this thread left unread.
     secantus_core::memlimit::take_cursor_read();
     let input_len = input.len();
-    // A `$skip` or `$limit` after the blocking stage ticks by how many
-    // groups that stage passes on (RM-360): run the stages after it on
-    // their own, and count what it passed them.
+    // The stages after a closing `$group` tick by how many groups it
+    // passes on (RM-360): run them on their own, and count what it passed
+    // them.
     let tail_len = sorted_after_sbe
         .as_ref()
-        .and_then(|a| a.tail.as_ref())
-        .map_or(0, Vec::len)
+        .and_then(|a| a.after_group)
+        .unwrap_or(0)
         .min(working_pipeline.len());
     let (head_pipeline, tail_pipeline) =
         working_pipeline.split_at(working_pipeline.len() - tail_len);
@@ -1433,10 +1433,17 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     {
         // A `$sort` that took in a `$limit` pulls every document it is
         // given, however few it passes on.
-        let groups = sorted_after_sbe
+        // The stages after a `$group` pull its every group, whatever a
+        // `$sort` that took in a `$limit`, or a `$skip` or `$limit` after
+        // them, passes on.
+        let groups = if sorted_after_sbe
             .as_ref()
-            .and_then(|a| a.tail.as_ref())
-            .map_or(total, |_| group_count);
+            .is_some_and(|a| a.after_group.is_some())
+        {
+            group_count
+        } else {
+            total
+        };
         tail = sorted_after_sbe
             .as_ref()
             .and_then(|a| a.tail.clone())
@@ -8015,6 +8022,10 @@ struct AfterCursorStage {
     /// The stages after those when one drops or stops (`$skip`,
     /// `$limit`), which tick as they pull instead.
     tail: Option<Vec<crate::cursors::TailStage>>,
+    /// The stages after a closing `$group` or `$count`, as written, when
+    /// one ends the stages read through the cursor stage: the stages
+    /// after it are counted by the groups it passes on.
+    after_group: Option<usize>,
 }
 
 impl AfterCursorStage {
@@ -8025,6 +8036,7 @@ impl AfterCursorStage {
             held: 0,
             passing: 0,
             tail: None,
+            after_group: None,
         }
     }
 }
@@ -8098,12 +8110,12 @@ fn sort_after_cursor_stage(
     // each, or a `$sort` (measured 8.2.11 2026-11-28: `[{$addFields},
     // {$group}, {$project}]` of 300 documents in 300 groups 15 and a
     // `getMore` of 5; with a `$sort` after the `$group` 16 and 4).
-    let at = if limited {
-        None
-    } else {
-        rest.iter()
-            .position(|s| matches!(name(s).as_str(), "$group" | "$count"))
-    };
+    // A `$limit` a `$sort` after the `$group` took in is as a limited
+    // `$sort` alone (measured 8.2.11 2026-11-29: `[{$addFields}, {$group},
+    // {$sort}, {$limit: 50}]` of 300 groups 15).
+    let at = rest
+        .iter()
+        .position(|s| matches!(name(s).as_str(), "$group" | "$count"));
     if let Some(at) = at {
         let (front, last, after) = (&rest[..at], &rest[at], &rest[at + 1..]);
         if !crate::agg_stream::mentions_meta(last)
@@ -8160,14 +8172,17 @@ fn sort_after_cursor_stage(
                 // 300 groups 15, as one `$skip: 12`).
                 fold_skips_and_limits(&mut tail);
                 // A `$limit` the `$sort` before it takes in (through the
-                // `$skip`s between them) is not pulled.
-                if last_sort.is_some()
-                    && matches!(
-                        tail.iter().find(|t| !matches!(t, TailStage::Skip(_))),
-                        Some(TailStage::Limit(_))
-                    )
-                {
-                    ok = false;
+                // `$skip`s between them, which mongod's optimizer moves
+                // after it) is not pulled: the `$sort` keeps that many
+                // more and the `$skip`s drop from them (measured 8.2.11
+                // 2026-11-29: `[{$addFields}, {$group}, {$sort}, {$skip:
+                // 5}, {$limit: 60}]` of 300 groups 16, batches of 20).
+                if last_sort.is_some() {
+                    if let Some(i) = tail.iter().position(|t| !matches!(t, TailStage::Skip(_))) {
+                        if matches!(tail[i], TailStage::Limit(_)) {
+                            tail.remove(i);
+                        }
+                    }
                 }
                 let stops = tail.iter().any(|t| *t != crate::cursors::TailStage::One);
                 if ok {
@@ -8177,6 +8192,7 @@ fn sort_after_cursor_stage(
                         held,
                         passing: tail.len(),
                         tail: stops.then_some(tail),
+                        after_group: Some(after.len()),
                     });
                 }
             }

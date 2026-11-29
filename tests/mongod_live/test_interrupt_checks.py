@@ -633,6 +633,21 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
         _pipeline([_MOD, {"$match": {"q": 0}}, {"$project": {"q": 1}}], batchSize=40),
         _PIPELINE,
     ),
+    # A `$limit` after a `$sort` after that `$group` folds into the
+    # `$sort`, which pulls every group (RM-360).
+    "aggregate grouping after an $addFields, then a $sort and $limit": (
+        _documents(300),
+        _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$sort": {"_id": 1}}, {"$limit": 50}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort, $skip and $limit, batches of 20": (
+        _documents(300),
+        _pipeline(
+            [_MOD, {"$group": {"_id": "$x"}}, {"$sort": {"_id": -1}}, {"$skip": 5}, {"$limit": 60}],
+            batchSize=20,
+        ),
+        _PIPELINE,
+    ),
     "aggregate grouping after an $addFields, then a $limit": (
         _documents(300),
         _pipeline([_MOD, {"$group": {"_id": "$x"}}, {"$limit": 50}]),
