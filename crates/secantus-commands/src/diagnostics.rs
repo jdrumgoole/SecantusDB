@@ -297,6 +297,20 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
     ]
 }
 
+/// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
+/// `initandlisten` just before `Dropping spill idents`, with no attributes,
+/// as it empties `<dbpath>/_tmp` (measured 2026-11-29, standalone and
+/// `--replSet`, a new store and a restart).
+pub fn clearing_temp_directory_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "STORAGE",
+        5071100,
+        "initandlisten",
+        "Clearing temp directory",
+    )
+}
+
 /// `Dropping spill idents` (10682200), which mongod 8.2.11 writes on
 /// `initandlisten` right after `Initializing all collections in durable
 /// catalog` (measured 2026-11-18 and 2026-11-28), with how many tables an

@@ -878,15 +878,14 @@ These are explicit non-goals. Don't add them without a reason.
   TopologyVersionObserver` (40445, since 2026-11-28), the
   targeted-mirroring line `Defering computation of targeted mirroring host
   list` (10735900, since 2026-11-28), FTDC's `Initializing full-time
-  diagnostic data capture` (20625, since 2026-11-29) and, last, `mongod
+  diagnostic data capture` (20625, since 2026-11-29), `Clearing temp
+  directory` (5071100, emptying `<dbpath>/_tmp` but its `spilldb`, since
+  2026-11-29) and, last, `mongod
   startup complete` (8423403). mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the startup warning 22120 (no access control), FCV's `current
-  featureCompatibilityVersion value` (5853300) and `Clearing temp
-  directory` (5071100, which empties `<dbpath>/_tmp` -- keeping the spill
-  engine's `spilldb` -- so the line needs that mechanism in the storage
-  crate, not a log call), and FTDC lines (measured 2026-10-24,
+  featureCompatibilityVersion value` (5853300), and FTDC lines (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-16). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -898,7 +897,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_clears_the_temp_directory_before_dropping_spill_idents
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_reports_the_feature_compatibility_version
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
