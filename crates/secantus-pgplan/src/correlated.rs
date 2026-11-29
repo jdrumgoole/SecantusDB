@@ -2730,12 +2730,16 @@ pub(crate) fn call_sequence(name: &str, args: &[Bson]) -> Result<Bson> {
         return Ok(Bson::Null);
     }
     // A `regclass` argument (`nextval('s'::regclass)`) names the sequence
-    // by oid; the hook takes its name.
+    // by oid; the hook takes its name. A `pg_stat_*` function takes an
+    // `oid`, to which every object-identifier type is binary coercible
+    // (`pg_stat_get_numscans('pg_class'::regclass)`), so it keeps the
+    // value and its oid: a name resolves only a user relation (RP-1143).
+    let by_oid = name.starts_with("pg_stat_");
     let args: Vec<Bson> = args
         .iter()
         .map(|a| match crate::regclass_oid(a) {
-            Some(oid) => Bson::String(crate::regclass_text(oid)),
-            None => a.clone(),
+            Some(oid) if !by_oid => Bson::String(crate::regclass_text(oid)),
+            _ => a.clone(),
         })
         .collect();
     match SEQUENCE_HOOK.with(|r| r.get()) {

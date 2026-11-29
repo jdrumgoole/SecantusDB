@@ -1785,18 +1785,38 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_dead_rows_space_takes_new_rows
-- [ ] **A `pg_stat_get_*` function given a regclass answers NULL.**
-      `pg_stat_get_numscans('pg_class'::regclass)` (and
-      `pg_stat_get_tuples_returned`, the same shape) is NULL here, where
-      PostgreSQL 15.20 casts the regclass to the oid argument (binary
-      coercible, implicit) and answers pg_class's count; with
-      `'pg_class'::regclass::oid` or a bare integer both agree. The
-      argument helper in `pgstat_sql.rs` already resolves a regclass
-      value, so the NULL comes from before it: how the call reaches it
-      with a regclass argument is the part to find (found while working
-      RP-1096).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_stat_function_takes_a_regclass
-      Backlog-ID: RP-1143
+- [ ] **A stats snapshot outlives its transaction once the session has
+      made a function.** Under the default `stats_fetch_consistency =
+      cache`, a session that has run `CREATE FUNCTION` (SQL or PL/pgSQL)
+      keeps the values it first read past the end of each autocommit
+      statement: after `pg_stat_reset_single_table_counters('t1'::regclass)`
+      the next `pg_stat_get_numscans('t1'::regclass)` still reads 1 where
+      PostgreSQL 15.20 reads 0, and `pg_stat_get_db_xact_commit` of the
+      current database reads an older count. A `CREATE VIEW` in its place
+      does not do it, and under `stats_fetch_consistency = none` both read
+      right, so the snapshot `end_xact` clears is either not cleared or
+      refilled: how the statement after a `CREATE FUNCTION` reaches the
+      end of its transaction is the part to find (found while working
+      RP-1143).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_stats_snapshot_ends_with_its_transaction_after_create_function
+      Backlog-ID: RP-1318
+- [ ] **An unknown literal for an `oid` parameter is not read by `oidin`.**
+      PostgreSQL 15.20 coerces an untyped literal given an `oid`
+      parameter with `oidin` at parse analysis: `pg_get_userbyid('abc')`
+      and `pg_stat_get_numscans('pg_class')` are 22P02 `invalid input
+      syntax for type oid: "abc"` (`""` for an empty string), positioned
+      at the literal, while `' 1259 '` reads as 1259; and a `text`
+      argument matches no candidate (`pg_stat_get_numscans('pg_class'::text)`
+      is 42883 `function pg_stat_get_numscans(text) does not exist`). Here
+      the first two answer `unknown (OID=-1)` and NULL, the `pg_stat_*`
+      helper in `pgstat_sql.rs` looks a non-numeric string up as a user
+      relation's name, and the `text` call answers NULL. The faithful fix
+      coerces the literal to `oid` where the planner resolves the
+      function's argument types, for every function with an `oid`
+      parameter, not inside each executor helper (found while working
+      RP-1143).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin
+      Backlog-ID: RP-1319
 - [ ] **A fresh store's statistics hold none of `initdb`'s counts.**
       `initdb` leaves a statistics file, so a fresh PostgreSQL 15.20
       cluster's first run already reads counts no session of its made:
