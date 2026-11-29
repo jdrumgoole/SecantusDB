@@ -2302,6 +2302,21 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         return Ok(e.into_reply());
     }
     let storage = ctx.storage()?;
+    if let Some(Bson::Array(specs)) = doc.get("indexes") {
+        if let Some(spec) = specs.iter().find_map(|s| match s {
+            Bson::Document(s) if s.contains_key("clustered") => Some(s),
+            _ => None,
+        }) {
+            let exists = storage
+                .collection_exists(&ctx.db_name, &coll)
+                .map_err(command_error)?;
+            let clustered = exists
+                && storage
+                    .get_collection_options(&ctx.db_name, &coll)
+                    .is_ok_and(|o| o.contains_key("clusteredIndex"));
+            return Ok(clustered_build_problem(spec, exists, clustered).into_reply());
+        }
+    }
     let specs: Vec<Bson> = match doc.get("indexes") {
         Some(Bson::Array(a)) => a.clone(),
         _ => Vec::new(),
@@ -3871,6 +3886,98 @@ fn wt_strerror(code: i32) -> &'static str {
     }
 }
 
+/// A spec holding `clustered` is parsed by mongod as a clustered index spec
+/// (measured 8.2.11, 2026-11-29, RM-795): a field other than `key`, `name`,
+/// `unique`, `v` and `clustered` is refused first (197, "for a clustered
+/// index specification"), then `clustered` and `unique` in the order given
+/// must convert to bool (14), then a false `clustered` is 6492800 and a
+/// missing or false `unique` 67. A spec that passes is refused by the build
+/// ([`clustered_build_problem`]).
+fn clustered_spec_problem(spec: &Document, text: &str) -> Option<CommandError> {
+    let in_spec = |code: i32, name: &str, why: &str| {
+        CommandError::new(
+            code,
+            name,
+            format!("Error in specification {text} :: caused by :: {why}"),
+        )
+    };
+    if let Some(unknown) = spec
+        .keys()
+        .find(|k| !matches!(k.as_str(), "key" | "name" | "unique" | "v" | "clustered"))
+    {
+        return Some(in_spec(
+            197,
+            "InvalidIndexSpecificationOption",
+            &format!(
+                "The field '{unknown}' is not valid for a clustered index specification. \
+                 Specification: {text}"
+            ),
+        ));
+    }
+    for field in spec.keys() {
+        if matches!(field.as_str(), "clustered" | "unique") {
+            if let Err(e) = argtypes::require_index_spec_bool(spec, field) {
+                return Some(e);
+            }
+        }
+    }
+    if !spec.get("clustered").is_some_and(crate::util::truthy) {
+        return Some(in_spec(
+            6492800,
+            "Location6492800",
+            "Value 'false' for field 'clustered' is invalid",
+        ));
+    }
+    if !spec.get("unique").is_some_and(crate::util::truthy) {
+        return Some(in_spec(
+            67,
+            "CannotCreateIndex",
+            "The 'unique' field is required when 'clustered' is specified",
+        ));
+    }
+    None
+}
+
+/// A clustered spec that parsed, refused as mongod's build refuses it: on a
+/// collection that does not exist yet (6100900), or on one that is not
+/// clustered (6243700, quoting the spec with `v` filled in), which every
+/// collection is that was not created clustered. On a clustered collection
+/// mongod checks the spec against its clustered index (a no-op when it
+/// matches); that is not built yet and the spec is refused as before (RM-858).
+fn clustered_build_problem(spec: &Document, exists: bool, clustered: bool) -> CommandError {
+    if clustered {
+        let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
+        return CommandError::new(
+            197,
+            "InvalidIndexSpecificationOption",
+            format!(
+                "Error in specification {text} :: caused by :: The field 'clustered' is not \
+                 valid for an index specification. Specification: {text}"
+            ),
+        );
+    }
+    if !exists {
+        return CommandError::new(
+            6100900,
+            "Location6100900",
+            "Cannot implicitly create a new collection with createIndex 'clustered' option",
+        );
+    }
+    let mut shown = spec.clone();
+    if !shown.contains_key("v") {
+        shown.insert("v", 2);
+    }
+    let text = argtypes::render_stage_value(&Bson::Document(shown));
+    CommandError::new(
+        6243700,
+        "Location6243700",
+        format!(
+            "Error in specification {text} :: caused by :: Cannot create index with option \
+             'clustered' that does not match an existing clustered index"
+        ),
+    )
+}
+
 /// The option fields mongod's index-spec parse reads, checked as it reads
 /// them (measured 8.2.11, 2026-11-24 over every option and value class):
 /// a field it does not know is refused first (197), then each field in the
@@ -3898,6 +4005,9 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
             ),
         )
     };
+    if spec.contains_key("clustered") {
+        return clustered_spec_problem(spec, &text);
+    }
     let key = spec.get_document("key").ok();
     // The `_id` index has an unknown-field check of its own.
     let is_id = key.is_some_and(|k| {
@@ -6730,5 +6840,34 @@ mod index_spec_fields_tests {
             Some(7_246_208)
         );
         assert_eq!(wp(doc! {"a": 1, "b.$**": 1}, doc! {"b": 1}.into()), Some(9));
+    }
+}
+
+/// A spec holding `clustered` is read as mongod reads a clustered index spec
+/// (measured 8.2.11, 2026-11-29, RM-795).
+#[cfg(test)]
+mod clustered_spec_tests {
+    use super::index_spec_fields_problem;
+    use bson::doc;
+
+    fn code(d: bson::Document) -> Option<i32> {
+        index_spec_fields_problem(&d).map(|e| e.code)
+    }
+
+    #[test]
+    fn a_clustered_spec_is_checked_in_mongods_order() {
+        let k = || doc! {"key": {"a": 1}, "name": "ix"};
+        let with = |extra: bson::Document| {
+            let mut d = k();
+            d.extend(extra);
+            code(d)
+        };
+        assert_eq!(with(doc! {"clustered": true}), Some(67));
+        assert_eq!(with(doc! {"clustered": true, "unique": false}), Some(67));
+        assert_eq!(with(doc! {"clustered": 0}), Some(6492800));
+        assert_eq!(with(doc! {"clustered": "x", "unique": true}), Some(14));
+        assert_eq!(with(doc! {"clustered": true, "unique": "q"}), Some(14));
+        assert_eq!(with(doc! {"sparse": "y", "clustered": "x"}), Some(197));
+        assert_eq!(with(doc! {"clustered": true, "unique": true}), None);
     }
 }

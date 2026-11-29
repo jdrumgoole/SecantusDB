@@ -497,7 +497,7 @@ def test_a_wildcard_projection_is_parsed_as_a_projection_is(rust_mongo: Any, mon
     assert _refusals(rust_mongo, {"$**": 1}, projections) == theirs
 
 
-@pytest.mark.backlog("RM-795")
+@pytest.mark.backlog_fixed("RM-795")
 def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -505,8 +505,9 @@ def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     its own it is refused as 67 "The 'unique' field is required when
     'clustered' is specified", with `unique` as 6100900 ("Cannot implicitly
     create a new collection with createIndex 'clustered' option"), `false`
-    as 6492800 and a string as 14. This server refuses the field as
-    unknown (197)."""
+    as 6492800 and a string as 14; on a collection that exists and is not
+    clustered, a valid spec is 6243700. This server refused the field as
+    unknown (197), until it parsed it as mongod does."""
     options = [
         {"clustered": True},
         {"clustered": True, "unique": True},
@@ -516,3 +517,48 @@ def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     theirs = _refusals(mongod, {"a": 1}, options)
     assert theirs[repr({"clustered": True})][1] == 67, theirs
     assert _refusals(rust_mongo, {"a": 1}, options) == theirs
+
+    def on_existing(client: Any) -> Any:
+        db = client["spec_found"]
+        db.drop_collection("t")
+        db.create_collection("t")
+        return mongo_answer(
+            lambda: db.command(
+                "createIndexes",
+                "t",
+                indexes=[{"key": {"a": 1}, "name": "ix", "clustered": True, "unique": True}],
+            )
+        )
+
+    assert on_existing(rust_mongo) == on_existing(mongod)
+
+
+@pytest.mark.backlog("RM-858")
+def test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """On a clustered collection mongod 8.2.11 (2026-11-29) answers a
+    clustered spec matching its clustered index as a no-op ("all indexes
+    already exist"), and one with a different `v` as 6100908. This server
+    refuses the spec as unknown (197) there."""
+
+    def answers(client: Any) -> list:
+        db = client["spec_found"]
+        out = []
+        for extra in ({}, {"v": 1}):
+            db.drop_collection("t")
+            db.create_collection("t", clusteredIndex={"key": {"_id": 1}, "unique": True})
+            spec = {"key": {"_id": 1}, "name": "ix", "clustered": True, "unique": True, **extra}
+            ans = mongo_answer(lambda s=spec: db.command("createIndexes", "t", indexes=[s]))
+            if ans[0] == "ok":
+                reply = ans[1] if len(ans) > 1 else {}
+                ans = (
+                    "ok",
+                    {k: reply.get(k) for k in ("numIndexesBefore", "numIndexesAfter", "note")},
+                )
+            out.append(ans)
+        return out
+
+    theirs = answers(mongod)
+    assert theirs[0][0] == "ok", theirs
+    assert answers(rust_mongo) == theirs
