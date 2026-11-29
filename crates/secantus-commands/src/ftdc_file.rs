@@ -271,9 +271,10 @@ impl Writer {
             .expect("an unused name")
     }
 
-    /// Open a new archive file, its metadata first and then the chunk a
-    /// previous run left in `metrics.interim`.
-    fn open(&mut self, metadata: &Document) -> io::Result<()> {
+    /// Open a new archive file: its metadata (`type: 0`), then its periodic
+    /// metadata in full (`type: 2`, `count: 0`), as mongod 8.2.11 writes
+    /// them, and then the chunk a previous run left in `metrics.interim`.
+    fn open(&mut self, metadata: &Document, periodic: &Document) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let now = DateTime::now();
         let path = self.archive_name(now);
@@ -284,6 +285,10 @@ impl Writer {
         let mut size = append(
             &mut file,
             &doc! {"_id": now, "type": 0_i32, "doc": metadata.clone()},
+        )?;
+        size += append(
+            &mut file,
+            &doc! {"_id": DateTime::now(), "type": 2_i32, "count": 0_i32, "doc": periodic.clone()},
         )?;
         let interim = self.dir.join(INTERIM);
         if self.chunk.is_empty() && interim.exists() {
@@ -315,15 +320,17 @@ impl Writer {
         Ok(())
     }
 
-    /// Write `sample`; `metadata` is asked for when a file is opened.
+    /// Write `sample`; `metadata` is asked for when a file is opened, and
+    /// answers its metadata and its periodic metadata.
     pub fn write(
         &mut self,
         sample: &Document,
         limits: Limits,
-        metadata: impl FnOnce() -> Document,
+        metadata: impl FnOnce() -> (Document, Document),
     ) -> io::Result<()> {
         if self.archive.is_none() {
-            self.open(&metadata())?;
+            let (metadata, periodic) = metadata();
+            self.open(&metadata, &periodic)?;
         }
         if !self.chunk.add(sample) {
             self.flush()?;
@@ -466,8 +473,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::new(dir.path());
         for i in 0..5_i32 {
-            w.write(&doc! {"n": i}, limits(2, 10), || doc! {"buildInfo": {}})
-                .unwrap();
+            w.write(&doc! {"n": i}, limits(2, 10), || {
+                (doc! {"buildInfo": {}}, doc! {"getParameter": {}})
+            })
+            .unwrap();
         }
         let names: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -479,12 +488,14 @@ mod tests {
             docs.iter()
                 .map(|d| d.get_i32("type").unwrap())
                 .collect::<Vec<_>>(),
-            [0, 1, 1]
+            [0, 2, 1, 1]
         );
+        assert_eq!(docs[1].get_i32("count"), Ok(0));
+        assert_eq!(docs[1].get_document("doc"), Ok(&doc! {"getParameter": {}}));
         w.close().unwrap();
         let docs = documents(&dir.path().join(&names[0]));
-        assert_eq!(docs.len(), 4);
-        assert_eq!(decode_chunk(&docs[3]).0, doc! {"n": 4});
+        assert_eq!(docs.len(), 5);
+        assert_eq!(decode_chunk(&docs[4]).0, doc! {"n": 4});
     }
 
     #[test]
@@ -492,14 +503,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::new(dir.path());
         for i in 0..3_i32 {
-            w.write(&doc! {"n": i}, limits(300, 2), Document::new)
-                .unwrap();
+            w.write(&doc! {"n": i}, limits(300, 2), || {
+                (Document::new(), Document::new())
+            })
+            .unwrap();
         }
         assert!(dir.path().join(INTERIM).exists());
         drop(w); // a crash: nothing flushed
         let mut next = Writer::new(dir.path());
-        next.write(&doc! {"n": 9}, limits(300, 2), Document::new)
-            .unwrap();
+        next.write(&doc! {"n": 9}, limits(300, 2), || {
+            (Document::new(), Document::new())
+        })
+        .unwrap();
         assert!(!dir.path().join(INTERIM).exists());
         let carried: Vec<Document> = fs::read_dir(dir.path())
             .unwrap()
@@ -521,7 +536,8 @@ mod tests {
             directory_bytes: 1,
         };
         for i in 0..6_i32 {
-            w.write(&doc! {"n": i}, small, Document::new).unwrap();
+            w.write(&doc! {"n": i}, small, || (Document::new(), Document::new()))
+                .unwrap();
         }
         let left = fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(left, 0, "every closed file is past the directory's limit");

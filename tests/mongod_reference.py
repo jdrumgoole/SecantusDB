@@ -118,6 +118,33 @@ class _MongodNeverReady(RuntimeError):
         )
 
 
+_WATCHDOG = Path(__file__).with_name("_mongod_watchdog.py")
+#: Held so a never-waited watchdog does not warn when its handle is collected.
+_WATCHDOGS: list[subprocess.Popen] = []
+
+
+def _start_watchdog(proc: subprocess.Popen, dbpath: str) -> None:
+    """Stop `proc` and remove `dbpath` if this process dies first (RM-804).
+
+    A teardown runs only when this process unwinds; a SIGKILL or a session
+    that ends left the mongod reparented to PID 1 with its port and store.
+    The watchdog has its own session, so a signal to this process group does
+    not take it down with us. POSIX only: Windows has no reparenting to
+    watch, and its children die with the job.
+    """
+    if sys.platform == "win32":
+        return
+    _WATCHDOGS.append(
+        subprocess.Popen(
+            [sys.executable, "-I", str(_WATCHDOG), str(os.getpid()), str(proc.pid), dbpath],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    )
+
+
 class _LostPortRace(RuntimeError):
     """Another process bound the port between `_free_port()` and our mongod."""
 
@@ -184,6 +211,7 @@ def _start_mongod_once(
     )
     if log is not subprocess.DEVNULL:
         log.close()  # the child holds its own descriptor
+    _start_watchdog(proc, tmp)
     uri = f"mongodb://127.0.0.1:{port}/"
     # Everything from here to the `return` runs under `_reap_on_failure`: the
     # caller only gets a `finally` to clean up with once it HOLDS the handle, so

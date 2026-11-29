@@ -1074,20 +1074,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       vendoring decision for Joe. Found 2026-11-13 working RM-325.
       Verify: tests/backlog/test_rm_found_2026_11_13_rm325.py::test_a_window_spill_the_engine_writes_out_is_mongods_size
       Backlog-ID: RM-611
-- [ ] **An upsert's field order sometimes repeats for all twelve
-      upserts.** `tests/backlog/test_rm_057_084.py::test_upsert_field_order_from_several_equalities`
-      (RM-059's regression test) failed in one RM-625 gate run on
-      2026-11-18 and once in about 60 reruns: this server gave
-      `('d', 'c', 'a', 'b', 'x')` for all twelve upserts of
-      `{d: 1, c: 2, b: 3, a: 4}`, where the test expects both orders of an
-      absl pair. The order comes from `secantus_core::absl_hash`'s
-      per-thread `NextSeed` (start at a thread-local's address, step
-      0xad53), so a run of identical orders depends on where a thread's seed
-      starts. Not yet known: whether mongod's own `NextSeed` can give a
-      twelve-long run too (then the test asks more than mongod guarantees)
-      or the model differs from absl (then the server is wrong). Found
-      2026-11-18 (RM-625).
-      Verify: none -- intermittent, about 1 run in 30; no deterministic gap test until the cause is known
+- [ ] **Decision needed: an upsert's field order alternates strictly on
+      this server, where mongod's repeats in runs.** RM-059's regression
+      test (`tests/backlog/test_rm_057_084.py::test_upsert_field_order_from_several_equalities`)
+      failed about 1 run in 30 at 12 samples (2026-11-18); it now samples 40
+      (fc107cda5) and passed 15 of 15 reruns on 2026-11-29. Measured
+      2026-11-29, 600 upserts of `{a: 1, b: 2, c: 3, d: 4}` on one
+      connection: mongod 8.2.11 (macOS arm64) gave both orders in 125 runs,
+      the longest 42, ten of them 12 or longer -- so mongod's own `NextSeed`
+      gives twelve-long (and forty-long) runs, and the test's
+      `len(seen) == 2` over 40 samples can fail against mongod itself. This
+      server gave 599 runs of 600, every one length 1 or 2 (twice): each
+      upsert draws exactly one per-table seed on its thread, so the seed's
+      low bit flips every time, while mongod's thread allocates a varying
+      number of other absl tables per operation between draws. Closing it
+      faithfully means drawing the seeds mongod's other per-operation absl
+      tables draw on that thread (not modelled anywhere); the test should
+      also stop asking for both orders from a sample mongod can fail. Both
+      are Joe's call. Found 2026-11-18 (RM-625).
+      Verify: none -- statistical: compare run-length distributions of the two servers over hundreds of upserts (probe in this item's text)
       Backlog-ID: RM-721
 - [ ] **Some explain tests still compare yield counters with a mongod that
       yields on time.** mongod yields once its executor has run
@@ -1254,11 +1259,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_db_check_extra_index_keys_remainder, tests/backlog/test_rm_219_diag_query_settings.py::test_apply_ops_other_entries
       Backlog-ID: RM-688
-- [ ] **The FTDC archive writes no periodic metadata.** Since 2026-11-14
-      samples go to `diagnostic.data` in mongod's format (RM-417). Open:
-      mongod 8.2.11 also writes `type: 2` documents, `{start, getParameter,
-      getClusterParameter, end}` in full with `count: 0` after each file's
-      metadata and then only what changed; this server writes none.
+- [ ] **The FTDC archive's periodic metadata is never updated, and two
+      switches that add to the sample are not parameters.** Since
+      2026-11-14 samples go to `diagnostic.data` in mongod's format
+      (RM-417), and since 2026-11-29 each file's metadata is followed by
+      its periodic metadata in full (`type: 2`, `count: 0`, `getParameter`
+      of every runtime-settable parameter and `getClusterParameter: "*"`),
+      as mongod 8.2.11 writes it. Open: mongod then writes `type: 2`
+      documents holding only what changed, counting up, at
+      `diagnosticDataCollectionMetadataCaptureFrequency` (not registered
+      here; the delta shape is unmeasured); this server writes none.
       `diagnosticDataCollectionEnableLatencyHistograms` and
       `diagnosticDataCollectionVerboseTCMalloc`, which add to the sample,
       are not registered (72 here). In `transportLayerStats` mongod also
@@ -1267,7 +1277,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       backlog depth and counts the connections it discards for a client
       that left; macOS mongod reports 0 for both, as this server does
       everywhere (not probed on Linux).
-      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_the_archive_records_the_parameters
+      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_the_sample_switches_are_parameters
       Backlog-ID: RM-690
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
@@ -2666,7 +2676,7 @@ touched:
   buffer pool was exhausted, rather than the peer being slow to read. Find
   what held the buffers: count the sockets the gate's servers and the
   probe mongods left open (`netstat -m`, `lsof -i -P` during a gate),
-  since stopped gates are known to leak mongods (RM-804). Fix the leak, or
+  since stopped gates leaked mongods until RM-804 (2026-11-29). Fix a leak, or
   show that the test's own 40 MB send is what needs it, before calling it
   environmental.
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
@@ -2935,21 +2945,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_found_2026_11_28_batched_delete_params.py::test_a_batched_delete_commits_batches_of_its_target_size
       Backlog-ID: RM-848
 
-- [ ] **Stopping a gate run leaves its tests' reference mongods running
-      (2026-11-25).** `scripts/detached_run.py stop` on a `gate_rm.py`
-      run ends pytest, but the `mongod_rs` / probe fixtures' `mongod`
-      processes (`--dbpath .../T/secantus-probe-<pid>-mongod-*`) are
-      reparented to PID 1 and keep running, each holding a port and a
-      store. Four were found idle on 2026-11-25: two 7.5 hours old, from
-      a gate a subagent stopped, and two 1.5 hours old, from one stopped
-      for a rebase. Either the fixture starts mongod in its own process
-      group and registers an exit handler that a SIGTERM reaches, or
-      `detached_run.py stop` signals the whole session it started. Then
-      the fixture's store is removed too.
-      Verify: none -- tooling; reproduce by stopping a gate in `mongod-live` and listing `ps -Ao pid,ppid,command | awk '$2==1 && /secantus-probe/'`
-      Backlog-ID: RM-804
-
-
 - [ ] **`count`, `distinct`, `update` and `delete` over an `_id` range of a
       clustered collection still plan through the `_id_` index.** A `find` is
       planned as mongod plans it since RM-739 (a scan of the table between
@@ -2969,21 +2964,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       stages' counters (`docsExamined` of a range, as for a find) with them.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_count_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_distinct_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_an_update_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_delete_over_an_id_range_reads_the_clustered_scan
       Backlog-ID: RM-816
-
-- [ ] **An `$or` of `_id` ranges over a clustered collection is one `COLLSCAN`
-      under the `SUBPLAN`, where mongod reads an `OR` of `CLUSTERED_IXSCAN`s.**
-      Measured on mongod 8.2.11 (2026-11-26): `{$or: [{_id: {$gt: 8}}, {_id:
-      {$lt: 2}}]}` is `SUBPLAN <- OR <- [CLUSTERED_IXSCAN {minRecord: NaN,
-      maxRecord: 2}, CLUSTERED_IXSCAN {minRecord: 8, maxRecord: Infinity}]`
-      (documents examined 4 of 10 for ids 1..10, `works` 5); an `$or` with a
-      branch that names no `_id` (`{_id: 2}` or `{y: 3}`) is a `COLLSCAN`
-      under the `SUBPLAN` with the whole `$or` as its filter, as this server
-      prints. `or_access` plans a branch from the catalog's indexes, and the
-      clustered key is not one since RM-739: a branch needs the bounded scan
-      as its candidate (`clustered_scan`), the `OR` its trial and its
-      counters.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_or_of_id_ranges_is_an_or_of_clustered_scans
-      Backlog-ID: RM-817
 
 - [ ] **A read of a clustered collection goes through no plan trial and
       leaves nothing in the plan cache.** mongod 8.2.11 (2026-11-26) caches

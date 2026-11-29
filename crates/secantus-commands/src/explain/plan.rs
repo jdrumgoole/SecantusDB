@@ -1492,8 +1492,9 @@ fn or_access(
     outer: &[Document],
     q: &Query,
     catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
 ) -> Option<(Node, Option<Document>, Vec<bool>)> {
-    or_access_as(branches, outer, q, catalog, &mut OrChoice::Pick)
+    or_access_as(branches, outer, q, catalog, cluster, &mut OrChoice::Pick)
 }
 
 /// How [`or_access_as`] picks each branch's access.
@@ -1525,6 +1526,7 @@ fn or_variants(
     outer: &[Document],
     q: &Query,
     catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
 ) -> Vec<(Node, Option<Document>, Vec<bool>)> {
     let mut counts = Vec::new();
     if or_access_as(
@@ -1532,6 +1534,7 @@ fn or_variants(
         outer,
         q,
         catalog,
+        cluster,
         &mut OrChoice::Count(&mut counts),
     )
     .is_none()
@@ -1541,8 +1544,14 @@ fn or_variants(
     let mut at = vec![0usize; counts.len()];
     let mut out = Vec::new();
     loop {
-        if let Some(found) = or_access_as(branches, outer, q, catalog, &mut OrChoice::Variant(&at))
-        {
+        if let Some(found) = or_access_as(
+            branches,
+            outer,
+            q,
+            catalog,
+            cluster,
+            &mut OrChoice::Variant(&at),
+        ) {
             out.push(found);
         }
         if out.len() >= MAX_OR_SOLUTIONS {
@@ -1570,6 +1579,7 @@ fn or_access_as(
     outer: &[Document],
     q: &Query,
     catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
     choice: &mut OrChoice,
 ) -> Option<(Node, Option<Document>, Vec<bool>)> {
     // The subplanner plans each branch in the classic engine, whatever
@@ -1611,6 +1621,11 @@ fn or_access_as(
                 .cloned()
                 .collect()
         };
+        // A branch that names `_id` may read the clustered collection
+        // between the `_id`s it names (measured 8.2.11, 2026-11-26:
+        // `{$or: [{_id: {$gt: 8}}, {_id: {$lt: 2}}]}` is an `OR` of two
+        // `CLUSTERED_IXSCAN`s).
+        let branch_cluster = cluster.filter(|_| named.contains("_id"));
         // mongod plans each branch on its own, with its multi-planner when
         // several plans could answer it (the subplanner, 8.2.11): the
         // branch's own trial, which `explain` does not list.
@@ -1623,7 +1638,13 @@ fn or_access_as(
         let alternatives = match choice {
             OrChoice::Pick => None,
             _ => {
-                let mut found = candidates(&parts, &alone, &usable, None, assemble(parts.clone()));
+                let mut found = candidates(
+                    &parts,
+                    &alone,
+                    &usable,
+                    branch_cluster,
+                    assemble(parts.clone()),
+                );
                 if found.is_empty() {
                     return None;
                 }
@@ -1646,7 +1667,7 @@ fn or_access_as(
                     &parts,
                     &alone,
                     &usable,
-                    None,
+                    branch_cluster,
                     trial,
                     assemble(parts.clone()),
                 );
@@ -1655,7 +1676,11 @@ fn or_access_as(
             });
         let mut access = match (alternatives, tried_alone) {
             (Some(found), _) | (None, Some(found)) => found,
-            (None, None) => index_access(&parts, &plain, &usable)?,
+            (None, None) => index_access(&parts, &plain, &usable).or_else(|| {
+                branch_cluster
+                    .and_then(|c| clustered_scan(&parts, &plain, c, None))
+                    .filter(bounded)
+            })?,
         };
         // An outer clause this branch's bounds leave to a filter is
         // rechecked above the `OR`.
@@ -1840,12 +1865,16 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
     if let [only] = parts.as_slice() {
         if let Ok(parsed) = only.get_array("$or") {
             if q.hint == Hint::None {
-                if let Some((scan, fetch_filter, _)) = or_access(parsed, &[], q, catalog) {
+                if let Some((scan, fetch_filter, _)) = or_access(parsed, &[], q, catalog, cluster) {
                     let sorted = matches!(scan, Node::SortMerge { .. });
+                    // An `OR` of clustered scans returns documents: no
+                    // FETCH above it (mongod 8.2.11, RM-817).
+                    let indexed = !matches!(&scan, Node::Or(inputs)
+                        if inputs.iter().all(|n| matches!(n, Node::CollScan { .. })));
                     return Access {
                         scan,
                         fetch_filter,
-                        indexed: true,
+                        indexed,
                         index: None,
                         sorted,
                         subplan: true,
@@ -1886,7 +1915,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
             .filter(|(j, _)| *j != i)
             .map(|(_, c)| c.clone())
             .collect();
-        if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog) {
+        if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog, cluster) {
             let mut kept = kept.into_iter();
             rest.retain(|_| kept.next().unwrap_or(true));
             rest.extend(recheck);
@@ -2622,7 +2651,7 @@ fn index_plans(
                     .filter(|(j, _)| *j != at)
                     .map(|(_, c)| c.clone())
                     .collect();
-                for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog) {
+                for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
                     let mut kept = kept.into_iter();
                     let mut rest = rest.clone();
                     rest.retain(|_| kept.next().unwrap_or(true));
