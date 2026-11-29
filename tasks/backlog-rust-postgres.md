@@ -4531,6 +4531,18 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       (`tests/server_pipes.py::drain`). The message should be written
       where it survives, such as a file in the store's home, without
       panicking.
+      Checked 2026-11-29, so not to be re-checked: the 26 reports are 24
+      incidents (macOS writes one report when several servers die in the
+      same second), 13 on `__log_server` (once `__wt_log_slot_switch`
+      under `__wt_log_force_write`), 10 on `__wt_block_checkpoint_resolve`
+      under `__wt_meta_track_off`, 1 on `__wt_block_extlist_read`; about
+      five a day, so most concurrent gates are exposed. The session-start
+      reaper does not reach a live run: `_pytest_tmp_owner_alive` reads the
+      controller's pid from `.lock`, and `os.kill(pid, 0)` from one lane
+      sees the other lane's processes; pytest's own exit janitor keeps a
+      lock younger than three days. Make the message readable first: the
+      WiredTiger text names the failing file and errno, which says whether
+      the store's files were removed or something else failed.
       Verify: none -- an intermittent panic under concurrent gates, not reproduced on demand; the crash reports and the gate's backlog step are the check
       Backlog-ID: RP-1344
 
