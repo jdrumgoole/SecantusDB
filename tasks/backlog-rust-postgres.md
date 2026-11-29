@@ -2420,16 +2420,66 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a filtered subquery filters its table]
       Backlog-ID: RP-1328
 
-- [ ] **A MATERIALIZED CTE is planned as a subquery.** `explain (costs
-      off) with c as materialized (select 1 as a) select e.b from e left
-      join c on c.a = e.a` prints `Subquery Scan on c` over `Result`, and no
-      `Hash Cond`; PostgreSQL (a private 15.20 cluster) prints `CTE c` above
-      the join's sides and `CTE Scan on c`, as it does for a CTE read twice
-      (`inline_cte` inlines one read once, or NOT MATERIALIZED). `inline_ctes`
-      inlines every CTE, which keeps the rows but not the plan. Found while
-      working RP-1106.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a materialized cte is a cte scan]
-      Backlog-ID: RP-1158
+- [ ] **A CTE Scan is unpriced, and the join over two is chosen without
+      its estimate.** `explain with c as materialized (select a from k)
+      select * from c` (`k` 1,000 rows, analysed) prints zeros on `CTE
+      Scan on c` and on its CTE's `Seq Scan on k`; PostgreSQL (a private
+      15.20 cluster) prints `CTE Scan on c  (cost=15.00..35.00 rows=1000
+      width=4)` over `Seq Scan on k  (cost=0.00..15.00 rows=1000
+      width=4)`: `cost_ctescan` over the rows `set_cte_size_estimates`
+      takes from the CTE's plan, and the InitPlan's cost added to the top
+      node's (`SS_attach_initplans`). `explain (costs off) with c as
+      (select a from k) select * from c x, c y where x.a = y.a` prints a
+      `Hash Join` with no condition; PostgreSQL prints a `Merge Join` on
+      `(x.a = y.a)` over a Sort of each CTE Scan, the path those estimates
+      make cheapest. For the same reason a join of a table to one hashes
+      the other side: `select e.b, c.b from e left join c on c.a = e.a`
+      (`c` a MATERIALIZED `select a, b from k`) prints `Hash Left Join`
+      hashing the CTE Scan where PostgreSQL prints `Hash Right Join` on
+      `(c.a = e.a)` hashing `e`. The plan was priced as two Seq Scans of
+      `k` while the CTE was inlined, which was the wrong plan. Found while
+      working RP-1158.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_two_cte_scans_is_a_merge_join
+      Backlog-ID: RP-1330
+
+- [ ] **EXPLAIN over a CTE Scan prints a Sort Key unqualified, and an
+      outer join's ON conjunct over the CTE alone not on its scan.**
+      `explain (costs off) with c as materialized (select * from k) select
+      * from c order by a limit 2` prints `Sort Key: a`; PostgreSQL (a
+      private 15.20 cluster) prints `Sort Key: c.a`, as
+      `show_sort_group_keys` prefixes when the range table holds more
+      than one entry and the CTE's own relations count. `select e.b from
+      e left join c x on x.a = e.a and x.a > 0` (`c` a MATERIALIZED
+      `select 1 as a`) leaves out `Filter: (a > 0)` on `CTE Scan on c x`,
+      where PostgreSQL pushes the nullable side's conjunct (RP-395 pushes
+      it to a relation scan only). Found while working RP-1158.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_qualifies_its_key, tests/backlog/test_rp_cte_scan.py::test_an_on_conjunct_over_a_cte_alone_filters_its_scan
+      Backlog-ID: RP-1331
+
+- [ ] **EXPLAIN of a scalar subquery in the select list leaves out its
+      InitPlan.** `explain (costs off) select (select 1)` answers 0A000
+      `SubLink is not supported yet`, and `explain (costs off) select a,
+      (select 1) from e` prints `Seq Scan on e` alone; PostgreSQL (a
+      private 15.20 cluster) prints `InitPlan 1 (returns $0)` over a
+      `Result` under each (a `Result` for the FROM-less one). The queries
+      themselves return the right rows; RP-440 draws an InitPlan only for
+      one a WHERE compares with. Found while working RP-1158.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_select_list_scalar_subquery_is_an_initplan
+      Backlog-ID: RP-1332
+
+- [ ] **A server start under load can take past the harness's 30 s.**
+      In a 3-worker run of 41 PG test files (4,138 tests, 2026-11-29, the
+      M1, load average about 3),
+      `tests/test_rust_pgserver_slice.py::test_a_cancel_that_lands_before_execution_still_cancels`
+      failed with `secantusd-pg did not start: ''`: the debug binary printed
+      nothing before `_Server`'s 30 s readline timeout. Alone the test
+      passes (3 of 3; 31.9 s the first time, 5.5 s after), and a start
+      takes 2.7 s (4.7 s on a freshly built binary's first launch), the
+      same with and without RP-1158's change. Where a start spends 30 s is
+      not known: time each startup phase (store open, catalog bootstrap)
+      under a loaded run. Found while working RP-1158.
+      Verify: none -- a start's duration under load; no gap test reproduces it on demand
+      Backlog-ID: RP-1334
 
 - [ ] **A LEFT chain over larger tables is joined in another order.**
       `select x.c, y.c, z.c from u1 x join t4 y on x.b = y.b left join t5 z

@@ -1555,6 +1555,56 @@ struct RowEnv {
 /// operation contributes, and what `rows_with_schema` returns.
 type SchemaAndRows = (Vec<FieldInfo>, Vec<Vec<Option<Bson>>>);
 
+/// The rows each materialised CTE's body produced (RP-1158), by
+/// `CteScan::id`: PostgreSQL's CTE tuplestore, which every `CTE Scan` of
+/// one CTE reads. Kept for one top-level execution: emptied when the
+/// outermost `execute` returns, so a cached plan run again runs its CTEs
+/// again. A planning-time run (an uncorrelated subquery) of the same
+/// statement fills it before execution starts and execution reads it.
+mod cte_rows {
+    use super::SchemaAndRows;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ROWS: RefCell<Vec<(u64, SchemaAndRows)>> = const { RefCell::new(Vec::new()) };
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn get(id: u64) -> Option<SchemaAndRows> {
+        ROWS.with(|r| {
+            r.borrow()
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, rows)| rows.clone())
+        })
+    }
+
+    pub(super) fn put(id: u64, rows: SchemaAndRows) {
+        ROWS.with(|r| r.borrow_mut().push((id, rows)));
+    }
+
+    /// One `execute`; the outermost one empties the store as it ends.
+    pub(super) struct Execution;
+
+    impl Execution {
+        pub(super) fn enter() -> Self {
+            DEPTH.with(|d| d.set(d.get() + 1));
+            Execution
+        }
+    }
+
+    impl Drop for Execution {
+        fn drop(&mut self) {
+            if DEPTH.with(|d| {
+                d.set(d.get().saturating_sub(1));
+                d.get() == 0
+            }) {
+                ROWS.with(|r| r.borrow_mut().clear());
+            }
+        }
+    }
+}
+
 /// An integer sequence field, whichever BSON width it was written at.
 /// Decode a stored document, FLATTENING a subdocument `_id` into
 /// `_id.<name>` keys at the same position -- a composite primary key's
@@ -43381,6 +43431,17 @@ impl PgHandler {
                 Ok((schema, rows))
             }
             Statement::SetOp(set) => self.set_op_rows(set),
+            // A CTE PostgreSQL does not inline runs once per execution, and
+            // every reference reads the rows it made (`ExecCteScan`'s shared
+            // tuplestore; RP-1158).
+            Statement::CteScan(cte) => {
+                if let Some(done) = cte_rows::get(cte.id) {
+                    return Ok(done);
+                }
+                let done = self.rows_with_schema(&cte.plan)?;
+                cte_rows::put(cte.id, done.clone());
+                Ok(done)
+            }
             Statement::Aggregate(agg) => {
                 let def = secantus_pgplan::aggregate_output_def(agg).map_err(|e| Self::err(&e))?;
                 let schema = def
@@ -44476,6 +44537,9 @@ impl PgHandler {
     /// it, and that INSERT's lookup must not find the "no such table" the
     /// CTAS itself cached a moment earlier (see `CatalogCache`).
     fn execute(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
+        // The rows of the statement's materialised CTEs last as long as its
+        // execution (RP-1158).
+        let _ctes = cte_rows::Execution::enter();
         let out = self.execute_unflushed(stmt, max_rows);
         self.ssi_flush_unique(out)
     }
@@ -47937,8 +48001,8 @@ impl PgHandler {
 
             // A join's rows are only ever materialised as another query's
             // source; there is nothing to run on their own.
-            Statement::JoinRows(_) => Err(Self::err(&PlanError::Internal(
-                "a join source reached execution on its own".into(),
+            Statement::JoinRows(_) | Statement::CteScan(_) => Err(Self::err(&PlanError::Internal(
+                "a join or CTE source reached execution on its own".into(),
             ))),
             Statement::Explain { inner, options } => {
                 // `ExplainQuery` parse-analyses the query before planning
@@ -47966,6 +48030,8 @@ impl PgHandler {
                 }) {
                     return self.execute_statement((**joined).clone(), max_rows);
                 }
+                // Only the CTEs this statement's trees draw (RP-1158).
+                drop(explain::take_cte_plans());
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _join_exprs = scan_estimate::explain_join_exprs(&options.join_expr_quals);
@@ -50183,6 +50249,13 @@ impl PgHandler {
                     let estimate = tree.estimate.map(|(s, t, _, _)| (s, t, 0.0, 0));
                     tree = explain::PlanNode::over(name.clone(), tree);
                     tree.estimate = estimate;
+                }
+                // A CTE PostgreSQL does not inline is an InitPlan of the
+                // top node, ahead of the sublinks' (RP-1158).
+                let mut ctes = explain::take_cte_plans();
+                if !ctes.is_empty() {
+                    ctes.append(&mut tree.init_plans);
+                    tree.init_plans = ctes;
                 }
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {
