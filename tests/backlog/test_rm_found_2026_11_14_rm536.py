@@ -61,8 +61,9 @@ def test_a_residual_or_lists_its_branches_as_mongod_does(rust_mongo: Any, mongod
     assert _fetch_filters(rust_mongo) == want
 
 
-def _replace_root_error(client: Any) -> tuple:
-    coll = client["rm_found_1114"]["c" + uuid.uuid4().hex[:8]]
+def _replace_root_error(client: Any, name: str | None = None) -> tuple:
+    coll = client["rm_found_1114"][name or "c" + uuid.uuid4().hex[:8]]
+    coll.drop()
     coll.insert_many([{"_id": 1, "x": {"a": 1, "b": 1}}])
     return mongo_answer(
         lambda: coll.database.command(
@@ -92,7 +93,9 @@ def test_explain_reports_a_replace_roots_run_time_error(rust_mongo: Any, mongod:
 
 
 def _replace_root_messages(client: Any) -> list:
-    coll = client["rm_found_1114"]["c" + uuid.uuid4().hex[:8]]
+    # One fixed name on both servers: the message carries the namespace.
+    coll = client["rm_found_1114"]["rm809"]
+    coll.drop()
     coll.insert_many([{"_id": 1, "x": {"a": 1, "b": 1}}])
     out = []
     for p in (
@@ -101,17 +104,17 @@ def _replace_root_messages(client: Any) -> list:
         [{"$replaceRoot": {"newRoot": "$x"}}, {"$replaceRoot": {"newRoot": "$b"}}],
     ):
         out.append(mongo_answer(lambda p=p: list(coll.aggregate(p))))
-    out.append(_replace_root_error(client))
+    out.append(_replace_root_error(client, "rm809_explain"))
     return out
 
 
-@pytest.mark.backlog("RM-809")
+@pytest.mark.backlog_fixed("RM-809")
 def test_a_run_time_error_names_the_document_the_read_projected(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 reads only the fields a pipeline depends on, and an
     error names that projected document: `{$replaceRoot: {newRoot: "$x.b"}}`
     over `{_id: 1, x: {a: 1, b: 1}}` reports "Input document: {x: {b: 1}}",
-    in `aggregate` and in `explain`. This server names the whole stored
+    in `aggregate` and in `explain`. This server named the whole stored
     document."""
     assert _replace_root_messages(rust_mongo) == _replace_root_messages(mongod)
