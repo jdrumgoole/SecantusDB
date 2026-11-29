@@ -815,8 +815,9 @@ These are explicit non-goals. Don't add them without a reason.
         that groups what a `$match` and a `$skip` or `$limit` read (in SBE
         the entry's reads are the trial's to that limit, and the counted
         read does not yet bound its trial by it; RM-340's test pins the
-        plan), a `count`'s, a
-        `distinct`'s, a write's. Its documents come from the store's
+        plan), a `count`'s, a write's
+        (since 2026-11-29 a `distinct`'s runs its trial through the plan
+        cache and counts what the winner examined). Its documents come from the store's
         router. mongod counts what the winner examined in its trial, and
         since RM-349 a `find` and an `aggregate` (one that streams, sorts
         or, since 2026-11-17, groups what its `$match` reads) run the
@@ -841,9 +842,9 @@ These are explicit non-goals. Don't add them without a reason.
       what `explain`'s run of its plan examines, and a `find`'s `$near` also
       its density estimator's last scan, as mongod's do. A `$text` read is
       out of scope with text search, §4.)
-      Measured 2026-10-27, 2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-28.
+      Measured 2026-10-27, 2026-11-07, 2026-11-10, 2026-11-13, 2026-11-28 and 2026-11-29.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_distinct_counts_what_it_examined
+      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_count_counts_what_it_examined
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
