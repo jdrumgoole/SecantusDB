@@ -111,12 +111,12 @@ def test_a_delete_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> 
 
 # `$or` of two `_id` ranges (mongod 8.2.11, 2026-11-26): SUBPLAN <- OR <-
 # two CLUSTERED_IXSCANs, `[NaN, 2)` and `(8, Infinity]` for `$lt: 2` and
-# `$gt: 8`; this server reads it as one COLLSCAN under the SUBPLAN with the
+# `$gt: 8`; this server read it as one COLLSCAN under the SUBPLAN with the
 # whole `$or` as its filter, because it plans no branch of an `$or` over the
-# clustered key.
+# clustered key, until RM-817.
 
 
-@pytest.mark.backlog("RM-817")
+@pytest.mark.backlog_fixed("RM-817")
 def test_an_or_of_id_ranges_is_an_or_of_clustered_scans(rust_mongo: Any) -> None:
     db = _collection(rust_mongo, range(1, 11))
     plan = db.c.find({"$or": [{"_id": {"$gt": 8}}, {"_id": {"$lt": 2}}]}).explain()
@@ -128,6 +128,35 @@ def test_an_or_of_id_ranges_is_an_or_of_clustered_scans(rust_mongo: Any) -> None
         ("CLUSTERED_IXSCAN", "forward", 2),
         ("CLUSTERED_IXSCAN", "forward", float("inf")),
     ]
+
+
+# Measured on mongod 8.2.11 (2026-11-29): a branch with `_id` bounds and
+# another clause is a CLUSTERED_IXSCAN with the rest as its filter, and a
+# branch naming no `_id` makes the whole `$or` one COLLSCAN. Before RM-817
+# this server planned every such `$or` as the COLLSCAN.
+@pytest.mark.backlog_fixed("RM-817")
+def test_an_or_of_id_branches_reads_each_branch_as_mongod_does(rust_mongo: Any) -> None:
+    db = _collection(rust_mongo, range(1, 11))
+    db.c.update_many({}, [{"$set": {"y": {"$mod": ["$_id", 4]}}}])
+    cases = [
+        ({"$or": [{"_id": {"$gt": 8}}, {"_id": 2}]}, [2, 9, 10], 4, ["CLUSTERED_IXSCAN"] * 2),
+        ({"$or": [{"_id": {"$gt": 8}}, {"y": 3}]}, [3, 7, 9, 10], 10, "COLLSCAN"),
+        (
+            {"$or": [{"_id": {"$gt": 8}, "y": 1}, {"_id": {"$lt": 3}}]},
+            [1, 2, 9],
+            5,
+            ["CLUSTERED_IXSCAN"] * 2,
+        ),
+    ]
+    for flt, ids, examined, stages in cases:
+        assert sorted(d["_id"] for d in db.c.find(flt)) == ids
+        e = db.command("explain", {"find": "c", "filter": flt}, verbosity="executionStats")
+        assert e["executionStats"]["totalDocsExamined"] == examined, flt
+        under = e["queryPlanner"]["winningPlan"]["inputStage"]
+        got = (
+            [s["stage"] for s in under["inputStages"]] if under["stage"] == "OR" else under["stage"]
+        )
+        assert got == stages, flt
 
 
 # `min` / `max` with a hint of the clustered key set the scan's ends

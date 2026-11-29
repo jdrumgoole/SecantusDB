@@ -2955,21 +2955,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_count_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_distinct_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_an_update_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_delete_over_an_id_range_reads_the_clustered_scan
       Backlog-ID: RM-816
 
-- [ ] **An `$or` of `_id` ranges over a clustered collection is one `COLLSCAN`
-      under the `SUBPLAN`, where mongod reads an `OR` of `CLUSTERED_IXSCAN`s.**
-      Measured on mongod 8.2.11 (2026-11-26): `{$or: [{_id: {$gt: 8}}, {_id:
-      {$lt: 2}}]}` is `SUBPLAN <- OR <- [CLUSTERED_IXSCAN {minRecord: NaN,
-      maxRecord: 2}, CLUSTERED_IXSCAN {minRecord: 8, maxRecord: Infinity}]`
-      (documents examined 4 of 10 for ids 1..10, `works` 5); an `$or` with a
-      branch that names no `_id` (`{_id: 2}` or `{y: 3}`) is a `COLLSCAN`
-      under the `SUBPLAN` with the whole `$or` as its filter, as this server
-      prints. `or_access` plans a branch from the catalog's indexes, and the
-      clustered key is not one since RM-739: a branch needs the bounded scan
-      as its candidate (`clustered_scan`), the `OR` its trial and its
-      counters.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_or_of_id_ranges_is_an_or_of_clustered_scans
-      Backlog-ID: RM-817
-
 - [ ] **A read of a clustered collection goes through no plan trial and
       leaves nothing in the plan cache.** mongod 8.2.11 (2026-11-26) caches
       the winner of `{_id: {$gt: 1}, x: 3}` beside an `x_1` index
