@@ -13403,6 +13403,13 @@ fn rel_options(
             continue;
         };
         let value = if reset {
+            // `transformRelOptions` refuses `RESET (name = value)`.
+            if e.arg.is_some() {
+                return Err(Error::Sqlstate(
+                    "42601",
+                    "RESET must not include values for parameters".into(),
+                ));
+            }
             None
         } else {
             Some(match e.arg.as_ref().and_then(|x| x.node.as_ref()) {

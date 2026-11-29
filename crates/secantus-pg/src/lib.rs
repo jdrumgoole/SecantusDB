@@ -16874,18 +16874,33 @@ impl PgHandler {
     /// document, each validated as `heap_reloptions` validates a view's:
     /// `check_option` an enum of `local` / `cascaded`, `security_barrier`
     /// and `security_invoker` booleans, anything else unrecognized, and no
-    /// option set twice in one list.
+    /// option set twice in one list. A RESET of a name the view does not
+    /// carry, recognized or not, removes nothing and is no error.
+    ///
+    /// `pg_class.reloptions` is kept beside them as `transformRelOptions`
+    /// builds it: the options already set that this list does not name, in
+    /// their order, then this list's settings as `name=value`, each value
+    /// the text it was written as (`security_barrier=on`).
     fn apply_view_options(
         doc: &mut Document,
         opts: Vec<(String, Option<String>)>,
     ) -> PgWireResult<()> {
         let mut options = doc.get_document("options").cloned().unwrap_or_default();
+        let mut reloptions = Self::view_reloptions(doc);
+        reloptions.retain(|o| {
+            let n = o.split_once('=').map_or(o.as_str(), |(n, _)| n);
+            !opts.iter().any(|(name, _)| name == n)
+        });
         let mut set: Vec<String> = Vec::new();
         for (name, value) in opts {
-            if !matches!(
+            let known = matches!(
                 name.as_str(),
                 "check_option" | "security_barrier" | "security_invoker"
-            ) {
+            );
+            if !known && value.is_none() {
+                continue;
+            }
+            if !known {
                 return Err(Self::user_error(
                     "22023",
                     format!("unrecognized parameter \"{name}\""),
@@ -16899,6 +16914,9 @@ impl PgHandler {
                     ));
                 }
                 set.push(name.clone());
+            }
+            if let Some(v) = &value {
+                reloptions.push(format!("{name}={v}"));
             }
             match (name.as_str(), value) {
                 ("check_option", None) => {
@@ -16932,7 +16950,32 @@ impl PgHandler {
             }
         }
         doc.insert("options", options);
+        doc.insert("reloptions", reloptions);
         Ok(())
+    }
+
+    /// A view's `pg_class.reloptions`, in the order they were set. A view
+    /// stored before the list was kept has it rebuilt from its options,
+    /// then its check option.
+    fn view_reloptions(doc: &Document) -> Vec<String> {
+        if let Ok(list) = doc.get_array("reloptions") {
+            return list
+                .iter()
+                .filter_map(|o| o.as_str().map(str::to_string))
+                .collect();
+        }
+        let mut list: Vec<String> = doc
+            .get_document("options")
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(kind) = doc.get_str("check_option") {
+            list.push(format!("check_option={}", kind.to_ascii_lowercase()));
+        }
+        list
     }
 
     fn rename_view(

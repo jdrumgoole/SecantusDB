@@ -128,11 +128,11 @@ def test_create_view_with_security_invoker_reads_as_the_caller(pg: Any) -> None:
         pg.execute("drop role if exists rp1155r")
 
 
-@pytest.mark.backlog("RP-1156")
+@pytest.mark.backlog_fixed("RP-1156")
 def test_a_views_options_are_its_reloptions(pg: Any) -> None:
     """PostgreSQL shows a view's options in `pg_class.reloptions`:
     `{security_barrier=true}` after `ALTER VIEW ... SET
-    (security_barrier)`. `secantusd-pg` answers NULL for every user view."""
+    (security_barrier)`. `secantusd-pg` answered NULL for every user view."""
     pg.execute("drop view if exists rp1156w")
     pg.execute("drop table if exists rp1156t")
     pg.execute("create table rp1156t (a int)")
@@ -142,3 +142,88 @@ def test_a_views_options_are_its_reloptions(pg: Any) -> None:
         "ok",
         [(["security_barrier=true"],)],
     )
+
+
+def _view_reloptions(pg: Any, view: str) -> Any:
+    return pg_answer(pg, f"select reloptions from pg_class where relname = '{view}'")
+
+
+@pytest.mark.backlog_fixed("RP-1156")
+def test_a_views_reloptions_keep_the_order_and_text_they_were_set_in(pg: Any) -> None:
+    """`transformRelOptions` keeps the options a SET does not name in their
+    order and appends the new ones, each value the text it was written as;
+    a RESET of every option leaves NULL, and CREATE OR REPLACE replaces the
+    list. Measured on a private PostgreSQL 15.20 cluster (2026-11-29);
+    `secantusd-pg` answered NULL for each."""
+    pg.execute("drop view if exists rp1156o")
+    pg.execute("drop view if exists rp1156c")
+    pg.execute("drop table if exists rp1156u")
+    pg.execute("create table rp1156u (a int)")
+    pg.execute(
+        "create view rp1156o with (security_barrier = 'on', check_option = LOCAL)"
+        " as select * from rp1156u"
+    )
+    assert _view_reloptions(pg, "rp1156o") == (
+        "ok",
+        [(["security_barrier=on", "check_option=local"],)],
+    )
+    pg.execute("alter view rp1156o set (security_barrier = false)")
+    assert _view_reloptions(pg, "rp1156o") == (
+        "ok",
+        [(["check_option=local", "security_barrier=false"],)],
+    )
+    pg.execute("alter view rp1156o set (check_option = cascaded, security_invoker = yes)")
+    assert _view_reloptions(pg, "rp1156o") == (
+        "ok",
+        [(["security_barrier=false", "check_option=cascaded", "security_invoker=yes"],)],
+    )
+    pg.execute("alter view rp1156o reset (check_option)")
+    assert _view_reloptions(pg, "rp1156o") == (
+        "ok",
+        [(["security_barrier=false", "security_invoker=yes"],)],
+    )
+    pg.execute("alter view rp1156o reset (security_barrier, security_invoker)")
+    assert _view_reloptions(pg, "rp1156o") == ("ok", [(None,)])
+    pg.execute(
+        "create view rp1156c with (security_invoker) as select * from rp1156u where a > 0"
+        " with local check option"
+    )
+    assert _view_reloptions(pg, "rp1156c") == (
+        "ok",
+        [(["security_invoker=true", "check_option=local"],)],
+    )
+    pg.execute(
+        "create or replace view rp1156c as select * from rp1156u where a > 0"
+        " with cascaded check option"
+    )
+    assert _view_reloptions(pg, "rp1156c") == ("ok", [(["check_option=cascaded"],)])
+    pg.execute("alter table rp1156c set (security_barrier = 1)")
+    pg.execute("alter view rp1156c rename to rp1156r")
+    assert _view_reloptions(pg, "rp1156r") == (
+        "ok",
+        [(["check_option=cascaded", "security_barrier=1"],)],
+    )
+    pg.execute("drop view rp1156r")
+
+
+@pytest.mark.backlog_fixed("RP-1336")
+def test_alter_view_reset_is_as_transformreloptions_reads_it(pg: Any) -> None:
+    """`ALTER VIEW ... RESET` of a name the view does not carry removes
+    nothing and is no error, recognized or not, and a RESET with a value is
+    refused (42601), as `transformRelOptions` reads them on PostgreSQL 15.20
+    (2026-11-29). `secantusd-pg` refused `nope` as unrecognized (22023) and
+    ignored the value."""
+    pg.execute("drop view if exists rp1336v")
+    pg.execute("drop table if exists rp1336t")
+    pg.execute("create table rp1336t (a int)")
+    pg.execute("create view rp1336v with (security_barrier = 'TRUE') as select * from rp1336t")
+    assert pg_answer(pg, "alter view rp1336v reset (security_barrier = true)") == (
+        "err",
+        "42601",
+        "RESET must not include values for parameters",
+    )
+    assert pg_answer(pg, "alter view rp1336v reset (nope, check_option)") == (
+        "ok",
+        "ALTER VIEW",
+    )
+    assert _view_reloptions(pg, "rp1336v") == ("ok", [(["security_barrier=TRUE"],)])
