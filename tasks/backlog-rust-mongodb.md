@@ -2965,22 +2965,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_count_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_distinct_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_an_update_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_delete_over_an_id_range_reads_the_clustered_scan
       Backlog-ID: RM-816
 
-- [ ] **A read of a clustered collection goes through no plan trial and
-      leaves nothing in the plan cache.** mongod 8.2.11 (2026-11-26) caches
-      the winner of `{_id: {$gt: 1}, x: 3}` beside an `x_1` index
-      (`$planCacheStats`: one active entry after the second run, its
-      `cachedPlan` the `FETCH` over `x_1`, or a `CLUSTERED_IXSCAN` with its
-      `minRecord` / `maxRecord` where that scan wins). `Storage::can_stream`
-      is false for a clustered collection, so `order::planned` never reaches
-      the trial, the plan cache or the buffered first batch, and the
-      stream executor (`stream::stage_of`) has no ranged scan to run
-      either (it declines a `CLUSTERED_IXSCAN`, which `explain` runs over the
-      documents it holds). Streaming a clustered table by `_id` (the
-      RecordId is the key) is the storage half; the ranged
-      `stream::CollScan` the other.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_contested_read_of_a_clustered_collection_is_cached
-      Backlog-ID: RM-819
-
 - [ ] **`{_id: {$gt: NaN}}` on a clustered collection is a plain
       `COLLSCAN`, where mongod bounds it (2026-11-26).** mongod 8.2.11
       explains it as `CLUSTERED_IXSCAN` with `minRecord` NaN and

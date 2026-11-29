@@ -684,6 +684,13 @@ struct CollScan {
     filter: Option<Document>,
     buf: VecDeque<(RecordId, Vec<u8>)>,
     end: bool,
+    /// A clustered collection's scan between two `_id`s (CLUSTERED_IXSCAN):
+    /// it starts at the near end's RecordId and stops at the first document
+    /// past the far one, which it examines (RM-819).
+    range: Option<super::node::RidRange>,
+    /// The far end's RecordId and whether it is inside, once the scan has
+    /// started.
+    far: Option<(Vec<u8>, bool)>,
     t: Tally,
 }
 
@@ -695,8 +702,56 @@ impl CollScan {
             filter,
             buf: VecDeque::new(),
             end,
+            range: None,
+            far: None,
             t: Tally::default(),
         }
+    }
+
+    /// Position a ranged scan on its near end, buffering the document at
+    /// that end when it is inside, and note where it stops. `false`: the
+    /// store keys this collection by no `_id`, so it cannot run the range.
+    fn start(&mut self, cx: &mut Cx) -> Result<bool, StorageError> {
+        let Some(range) = self.range.take() else {
+            return Ok(true);
+        };
+        let (near, near_incl, far, far_incl) = if self.backward {
+            (&range.max, range.max_incl, &range.min, range.min_incl)
+        } else {
+            (&range.min, range.min_incl, &range.max, range.max_incl)
+        };
+        let key = |id: &Bson| -> Result<Option<Vec<u8>>, StorageError> {
+            Ok(match cx.storage.cluster_key(cx.db, cx.coll, id)? {
+                Some(RecordId::Bytes(b)) => Some(b),
+                _ => None,
+            })
+        };
+        let (Some(near_key), Some(far_key)) = (key(near)?, key(far)?) else {
+            return Ok(false);
+        };
+        if near_incl {
+            let rid = RecordId::Bytes(near_key.clone());
+            if let Some(blob) = cx.read(rid.clone())? {
+                self.buf.push_back((rid, blob));
+            }
+        }
+        self.after = Some(RecordId::Bytes(near_key));
+        self.far = Some((far_key, far_incl));
+        Ok(true)
+    }
+
+    /// Whether the document at `rid` is past the far end of a ranged scan.
+    fn past(&self, rid: &RecordId) -> bool {
+        let (Some((far, incl)), RecordId::Bytes(at)) = (&self.far, rid) else {
+            return false;
+        };
+        let o = at.as_slice().cmp(far.as_slice());
+        let beyond = if self.backward {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        };
+        o == beyond || (!incl && o == std::cmp::Ordering::Equal)
     }
 
     /// Each document is a work, advanced when it matches; the end is one
@@ -720,6 +775,11 @@ impl CollScan {
     }
 
     fn scan(&mut self, cx: &mut Cx) -> Result<Option<Member>, StorageError> {
+        if self.range.is_some() && !self.start(cx)? {
+            return Err(StorageError::Internal(
+                "a clustered scan of a collection keyed by no _id".into(),
+            ));
+        }
         loop {
             if self.buf.is_empty() {
                 if self.end {
@@ -746,6 +806,12 @@ impl CollScan {
             cx.docs += 1;
             self.t.docs += 1;
             self.t.own += 1;
+            if self.past(&rid) {
+                // The first document past the end is read, and ends it.
+                self.buf.clear();
+                self.end = true;
+                return Ok(None);
+            }
             let keep = match &self.filter {
                 None => true,
                 Some(f) => cx.matches(&blob, f)?,
@@ -2002,8 +2068,18 @@ fn stage_of(
             keyed: true,
             t: Tally::default(),
         }),
-        // A scan between two `_id`s is read from the documents.
-        Node::CollScan { range: Some(_), .. } => None,
+        // A scan between two `_id`s seeks the clustered table (RM-819).
+        Node::CollScan {
+            range: Some(range),
+            backward,
+            filter,
+        } => {
+            // Below an OR the branch's own filter is the scan's.
+            let filter = command.cloned().or_else(|| filter.clone());
+            let mut scan = CollScan::new(*backward, filter, false);
+            scan.range = Some(range.clone());
+            Some(Stage::Coll(scan))
+        }
         Node::CollScan { backward, .. } => Some(Stage::Coll(CollScan::new(
             *backward,
             command.cloned(),
