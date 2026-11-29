@@ -165,30 +165,74 @@ pub struct Connection {
 unsafe impl Send for Connection {}
 unsafe impl Sync for Connection {}
 
-/// WiredTiger's error callback. A panic ends the process, as mongod's
-/// handler does (`fassert` on `WT_PANIC`): after one every storage call
-/// fails while `hello` still answers, and a supervisor watching for the
-/// process to die never sees it (RM-188). Any other error returns non-zero,
-/// which leaves WiredTiger to print it as it would with no handler.
+/// Write `text` and a newline to stderr without panicking. `eprintln!`
+/// panics when stderr cannot be written (a pipe whose reader has gone), and
+/// inside a WiredTiger callback that panic aborts the process before the
+/// message reaches anyone (RP-1344).
+fn report(text: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    // A failed write to stderr has nowhere left to be reported: the caller
+    // keeps the text elsewhere when it must survive (see `PANIC_FILE`).
+    let _ = writeln!(err, "{text}");
+    let _ = err.flush();
+}
+
+/// The file in a connection's home that a WiredTiger panic is written to,
+/// with the errors WiredTiger reported before it, before the process aborts.
+/// The panic's own message is always "the process must exit and restart";
+/// the error before it names the failing file and errno. Created only by a
+/// panic, so a healthy store has none.
+pub const PANIC_FILE: &str = "secantus-panic.log";
+
+/// The most recent WiredTiger errors a connection keeps for [`PANIC_FILE`].
+const ERRORS_HELD: usize = 32;
+
+/// WiredTiger's error callback. Each error is written to stderr, as
+/// WiredTiger's default handler writes it, and the latest are kept. A panic
+/// ends the process, as mongod's handler does (`fassert` on `WT_PANIC`):
+/// after one every storage call fails while `hello` still answers, and a
+/// supervisor watching for the process to die never sees it (RM-188).
+/// Before it aborts, the panic and the errors before it are appended to
+/// [`PANIC_FILE`] in the home, where they survive a stderr nobody reads.
 unsafe extern "C" fn handle_error(
-    _handler: *mut sys::WT_EVENT_HANDLER,
+    handler: *mut sys::WT_EVENT_HANDLER,
     _session: *mut sys::WT_SESSION,
     error: std::os::raw::c_int,
     message: *const std::os::raw::c_char,
 ) -> std::os::raw::c_int {
+    let text = if message.is_null() {
+        String::from("(no message)")
+    } else {
+        // SAFETY: WiredTiger passes a NUL-terminated message.
+        unsafe { std::ffi::CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    // SAFETY: a non-null `handler` is the `base` of a live `Handler`
+    // (repr(C), first field): the connection owns it and closes before
+    // dropping it.
+    let handler = (!handler.is_null()).then(|| unsafe { &*(handler as *const Handler) });
     if error == sys::WT_PANIC {
-        let text = if message.is_null() {
-            String::from("(no message)")
-        } else {
-            // SAFETY: WiredTiger passes a NUL-terminated message.
-            unsafe { std::ffi::CStr::from_ptr(message) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        eprintln!("secantus-wt: WiredTiger panic, aborting: {text}");
+        let line = format!("secantus-wt: WiredTiger panic, aborting: {text}");
+        report(&line);
+        if let Some(handler) = handler {
+            handler.write_panic(&line);
+        }
         std::process::abort();
     }
-    1
+    report(&text);
+    if let Some(handler) = handler {
+        let mut held = handler
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.len() == ERRORS_HELD {
+            held.pop_front();
+        }
+        held.push_back(text);
+    }
+    0
 }
 
 /// The most WiredTiger messages a connection holds before it drops the
@@ -209,6 +253,55 @@ struct Handler {
     /// output), in order, as WiredTiger formatted them: JSON when the
     /// connection was opened with `json_output=(message)`.
     messages: std::sync::Mutex<Vec<String>>,
+    /// The connection's home: where [`PANIC_FILE`] goes. `None` for a
+    /// handler no connection owns.
+    home: Option<std::path::PathBuf>,
+    /// The latest [`ERRORS_HELD`] errors WiredTiger reported, oldest first.
+    errors: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+impl Handler {
+    /// Append `panic`, after the errors held before it, to [`PANIC_FILE`] in
+    /// the home, and sync it. A failure is reported on stderr: the home may
+    /// be what went missing.
+    fn write_panic(&self, panic: &str) {
+        use std::io::Write;
+        let Some(home) = &self.home else { return };
+        let path = home.join(PANIC_FILE);
+        let errors = self
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let mut text = format!(
+            "{at:.6} pid {}: WiredTiger panicked; its last {} errors before the panic, oldest first:\n",
+            std::process::id(),
+            errors.len()
+        );
+        for e in errors.iter() {
+            text.push_str(e);
+            text.push('\n');
+        }
+        text.push_str(panic);
+        text.push('\n');
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                f.write_all(text.as_bytes())?;
+                f.sync_all()
+            });
+        if let Err(e) = written {
+            report(&format!(
+                "secantus-wt: writing the panic to {} failed: {e}",
+                path.display()
+            ));
+        }
+    }
 }
 
 /// WiredTiger's message callback: the message is held for
@@ -315,6 +408,8 @@ fn event_handler() -> Box<Handler> {
             handle_general: None,
         },
         messages: std::sync::Mutex::new(Vec::new()),
+        home: None,
+        errors: std::sync::Mutex::new(std::collections::VecDeque::new()),
     })
 }
 
@@ -342,6 +437,7 @@ impl Connection {
         let cfg_c = CString::new(config).map_err(nul_err)?;
         let mut ptr: *mut sys::WT_CONNECTION = ptr::null_mut();
         let mut handler = event_handler();
+        handler.home = Some(std::path::PathBuf::from(home));
         check(unsafe {
             sys::wiredtiger_open(home_c.as_ptr(), &mut handler.base, cfg_c.as_ptr(), &mut ptr)
         })?;
@@ -410,7 +506,10 @@ impl Drop for Connection {
                 // A drop cannot return the error; it must not vanish (RM-189).
                 let rc = unsafe { close(self.ptr, ptr::null()) };
                 if rc != 0 {
-                    eprintln!("secantus-wt: Connection close failed: {:?}", check(rc));
+                    report(&format!(
+                        "secantus-wt: Connection close failed: {:?}",
+                        check(rc)
+                    ));
                 }
             }
             self.ptr = ptr::null_mut();
@@ -928,7 +1027,9 @@ impl Drop for Session {
                     }
                     // Only the `Slow query` line's numbers are lost, but
                     // never silently.
-                    Err(e) => eprintln!("secantus-wt: reading session statistics failed: {e}"),
+                    Err(e) => report(&format!(
+                        "secantus-wt: reading session statistics failed: {e}"
+                    )),
                 }
             }
             // Its cursor closes before the session that owns it.
@@ -939,7 +1040,10 @@ impl Drop for Session {
                 // A drop cannot return the error; it must not vanish (RM-189).
                 let rc = unsafe { close(self.ptr, ptr::null()) };
                 if rc != 0 {
-                    eprintln!("secantus-wt: Session close failed: {:?}", check(rc));
+                    report(&format!(
+                        "secantus-wt: Session close failed: {:?}",
+                        check(rc)
+                    ));
                 }
             }
             if running {
@@ -1302,7 +1406,10 @@ impl Drop for Cursor {
                 // A drop cannot return the error; it must not vanish (RM-189).
                 let rc = unsafe { close(self.ptr) };
                 if rc != 0 {
-                    eprintln!("secantus-wt: Cursor close failed: {:?}", check(rc));
+                    report(&format!(
+                        "secantus-wt: Cursor close failed: {:?}",
+                        check(rc)
+                    ));
                 }
             }
             self.ptr = ptr::null_mut();
@@ -1436,14 +1543,17 @@ mod panic_handler_tests {
 
     /// A `WT_PANIC` ends the process. Run in a child copy of this test
     /// binary, which calls the handler as WiredTiger would; the parent sees
-    /// it abort, with the message on stderr. Another error code returns.
+    /// it abort, with the message on stderr. Another error code is written
+    /// to stderr and returns 0, so WiredTiger does not report the handler
+    /// as failed ("application error event handler failed") and print it
+    /// again itself.
     #[test]
     fn a_wiredtiger_panic_aborts_the_process() {
         const CHILD: &str = "SECANTUS_WT_PANIC_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let msg = CString::new("injected").unwrap();
             let rc = unsafe { handle_error(ptr::null_mut(), ptr::null_mut(), -1, msg.as_ptr()) };
-            assert_eq!(rc, 1);
+            assert_eq!(rc, 0);
             unsafe {
                 handle_error(
                     ptr::null_mut(),
@@ -1480,6 +1590,77 @@ mod panic_handler_tests {
         assert!(
             stderr.contains("WiredTiger panic, aborting: injected"),
             "stderr: {stderr}"
+        );
+        assert!(!stderr.contains("event handler failed"), "stderr: {stderr}");
+    }
+
+    /// A panic whose stderr cannot be written (its reader has gone, as a
+    /// harness that stopped reading leaves it) still aborts by the handler's
+    /// own `abort`, not by a panic in the write, and leaves the panic and the
+    /// errors before it in the home's `PANIC_FILE` (RP-1344). The child runs
+    /// with stderr on a pipe the parent closes before it starts writing.
+    #[test]
+    fn a_panic_is_written_to_the_home_when_stderr_is_gone() {
+        const CHILD: &str = "SECANTUS_WT_PANIC_FILE_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            // Wait for the parent to close the pipe's reading end.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let mut handler = event_handler();
+            handler.home = Some(std::path::PathBuf::from(home));
+            let base: *mut sys::WT_EVENT_HANDLER = &mut handler.base;
+            for i in 0..ERRORS_HELD + 2 {
+                let msg = CString::new(format!("routine error {i}")).unwrap();
+                assert_eq!(
+                    unsafe { handle_error(base, ptr::null_mut(), 22, msg.as_ptr()) },
+                    0
+                );
+            }
+            let cause = CString::new("journal: directory-list: opendir: No such file or directory")
+                .unwrap();
+            unsafe { handle_error(base, ptr::null_mut(), 2, cause.as_ptr()) };
+            let panic = CString::new("the process must exit and restart").unwrap();
+            unsafe { handle_error(base, ptr::null_mut(), sys::WT_PANIC, panic.as_ptr()) };
+            unreachable!("handle_error returned from a panic");
+        }
+        let home = std::env::temp_dir().join(format!("secantus-wt-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "panic_handler_tests::a_panic_is_written_to_the_home_when_stderr_is_gone",
+            ])
+            .env(CHILD, &home)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        let status = child.wait().unwrap();
+        let written = std::fs::read_to_string(home.join(PANIC_FILE));
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(!status.success());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6), "not SIGABRT: {status:?}");
+        }
+        let written = written.expect("no panic file");
+        let lines: Vec<&str> = written.lines().collect();
+        assert!(
+            lines[0].contains(&format!("its last {ERRORS_HELD} errors")),
+            "{written}"
+        );
+        // The oldest errors gave way; the cause is the last before the panic.
+        assert!(!written.contains("routine error 2\n"), "{written}");
+        assert!(written.contains("routine error 3\n"), "{written}");
+        assert_eq!(
+            lines[lines.len() - 2],
+            "journal: directory-list: opendir: No such file or directory"
+        );
+        assert_eq!(
+            lines[lines.len() - 1],
+            "secantus-wt: WiredTiger panic, aborting: the process must exit and restart"
         );
     }
 }

@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server_pipes import drain
+from tests.server_pipes import crash_report, drain
 
 psycopg = pytest.importorskip("psycopg")
 from psycopg.types.multirange import Multirange  # noqa: E402
@@ -149,6 +149,16 @@ class _Server:
 
     def __exit__(self, *exc: object) -> None:
         if self.proc is None:
+            return
+        # A server that crashed while in use (a WiredTiger panic aborts it)
+        # fails its user with the end of its output, which names the cause;
+        # the drained pipe would otherwise discard it (RP-1344).
+        crashed = crash_report(self.proc, f"secantusd-pg on {self.home}")
+        if crashed is not None:
+            if isinstance(exc[1] if len(exc) > 1 else None, BaseException):
+                exc[1].add_note(crashed)  # type: ignore[union-attr]
+            else:
+                raise RuntimeError(crashed)
             return
         # Ask for a GRACEFUL stop, because the store is handed to another
         # server after this. `Popen.terminate()` is SIGTERM on POSIX but
@@ -21745,3 +21755,46 @@ def test_a_sequence_keeps_its_state_in_its_own_file(home: Path) -> None:
         cur.execute("ALTER SEQUENCE ks1 RESTART WITH 100")
         cur.execute("SELECT nextval('ks1'), setval('ks2r', 50), nextval('ks2r')")
         assert cur.fetchone() == (100, 50, 51)
+
+
+@pytest.mark.skipif(_WINDOWS, reason="a live store's directory cannot be removed on Windows")
+def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
+    """A WiredTiger panic leaves its message, and the error before it that
+    names the failing file and errno, where someone can read them (RP-1344):
+    in the home's `secantus-panic.log`, and in the harness's report of a
+    server that died while in use. Removing a live store's `journal/` is a
+    panic on demand: WiredTiger's log server lists the directory and panics
+    on its ENOENT. Before, the handler wrote the panic with `eprintln!`,
+    which panics itself when stderr cannot be written, and the harness
+    discarded the server's output."""
+    home = tmp_path / "pgstore"
+    home.mkdir()
+    server = _Server(home)
+    server.__enter__()
+    try:
+        with server.connect() as conn:
+            conn.execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+            shutil.rmtree(home / "journal")
+            deadline = time.monotonic() + 60
+            with contextlib.suppress(psycopg.OperationalError):
+                while time.monotonic() < deadline:
+                    conn.execute("INSERT INTO t SELECT g, 'x' FROM generate_series(1, 100) g")
+                    conn.execute("DELETE FROM t")
+                    conn.execute("CHECKPOINT")
+        server.proc.wait(timeout=30)
+        with pytest.raises(RuntimeError) as crashed:
+            server.__exit__(None, None, None)
+    finally:
+        if server.proc.poll() is None:
+            server.proc.kill()
+            server.proc.wait(timeout=10)
+    report = str(crashed.value)
+    assert "died of SIGABRT" in report, report
+    assert "WiredTiger panic, aborting" in report, report
+    assert "journal: directory-list: opendir: No such file or directory" in report, report
+    assert "event handler failed" not in report, report
+    written = (home / "secantus-panic.log").read_text()
+    assert "journal: directory-list: opendir: No such file or directory" in written, written
+    assert (
+        written.rstrip().splitlines()[-1].startswith("secantus-wt: WiredTiger panic, aborting:")
+    ), written
