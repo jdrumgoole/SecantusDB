@@ -6682,7 +6682,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1124): the WHERE's equality between the sides hashed.
+    # RP-1124): the WHERE's equality between the sides hashed. It was an
+    # unpriced Nested Loop until RP-1240 hashed on an expression key beside
+    # a join filter.
     "a where equality to a cast beside a join inequality is a hash join": (
         "RP-1245",
         _ANALYSED,
@@ -10092,6 +10094,257 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the same beside other
+    # join kinds and filters (RP-1240).
+    "a join on two expression pairs beside an inequality written first is a merge join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a < e2.a and e.a + 1 = e2.a + 2"
+        " and e.b || 'y' = e2.b || 'x'",
+        [
+            "Merge Join  (cost=129.66..164.97 rows=8 width=14)",
+            "  Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND"
+            " (((e.b || 'y'::text)) = ((e2.b || 'x'::text))))",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.a + 1)), ((e.b || 'y'::text))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.a + 2)), ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on an expression key beside an inequality is a merge left join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b || 'x' and e.a < e2.a",
+        [
+            "Merge Left Join  (cost=129.66..237.16 rows=1667 width=14)",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a full join on an expression pair beside two filters is a hash full join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.b || 'y' = e2.b || 'x'"
+        " and e.a < e2.a and e.b <> e2.b",
+        [
+            "Hash Full Join  (cost=27.50..495.00 rows=1500 width=14)",
+            "  Hash Cond: ((e.b || 'y'::text) = (e2.b || 'x'::text))",
+            "  Join Filter: ((e.a < e2.a) AND (e.b <> e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a full join of an expression and a primary key beside an inequality is a hash full join": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e full join k on e.a + 1 = k.a and e.b < k.b",
+        [
+            "Hash Full Join  (cost=27.50..45.25 rows=1000 width=14)",
+            "  Hash Cond: ((e.a + 1) = k.a)",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an aggregate over a full join on an expression key beside an inequality is priced": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select count(*) from e full join e e2 on e.b = e2.b || 'x' and e.a < e2.a",
+        [
+            "Aggregate  (cost=361.67..361.68 rows=1 width=8)",
+            "  ->  Hash Full Join  (cost=27.50..357.50 rows=1667 width=0)",
+            "        Hash Cond: (e.b = (e2.b || 'x'::text))",
+            "        Join Filter: (e.a < e2.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a merge on an expression key beside an inequality serves the order by": (
+        "RP-1240",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b || 'x' and e.a < e2.a order by e.b",
+        [
+            "Merge Join  (cost=129.66..237.16 rows=1667 width=14)",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the merge's keys were
+    # read from the whole ON, the inequality with them, which left a plain
+    # column merge an unpriced Hash Join (found while working RP-1240).
+    "a merge join on a column pair beside an inequality is priced": (
+        "RP-1372",
+        _E,
+        "explain select * from e join e e2 on e.b = e2.b and e.a < e2.a",
+        [
+            "Merge Join  (cost=176.34..323.83 rows=2688 width=72)",
+            "  Merge Cond: (e.b = e2.b)",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    "a merge left join on a column pair beside an inequality is priced": (
+        "RP-1372",
+        _E,
+        "explain select * from e left join e e2 on e.b = e2.b and e.a < e2.a",
+        [
+            "Merge Left Join  (cost=176.34..323.83 rows=2688 width=72)",
+            "  Merge Cond: (e.b = e2.b)",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: an ON inequality left
+    # a hash or merge join with no Output lists (found while working
+    # RP-1240).
+    "explain verbose of a hash join beside an on inequality": (
+        "RP-1373",
+        _ANALYSED,
+        "explain verbose select e.b from e join e e2 on e.a < e2.a and e.b = e2.b",
+        [
+            "Hash Join  (cost=27.50..1420.00 rows=33333 width=3)",
+            "  Output: e.b",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        Output: e.a, e.b",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        Output: e2.a, e2.b",
+            "        ->  Seq Scan on public.e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: e2.a, e2.b",
+        ],
+    ),
+    "explain verbose of a merge join on an expression beside an on inequality": (
+        "RP-1373",
+        _ANALYSED,
+        "explain verbose select * from e join e e2 on e.b = e2.b || 'x' and e.a < e2.a",
+        [
+            "Merge Join  (cost=129.66..237.16 rows=1667 width=14)",
+            "  Output: e.a, e.b, e2.a, e2.b",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Output: e.a, e.b",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: e.a, e.b",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Output: e2.a, e2.b, ((e2.b || 'x'::text))",
+            "        Sort Key: ((e2.b || 'x'::text))",
+            "        ->  Seq Scan on public.e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: e2.a, e2.b, (e2.b || 'x'::text)",
+        ],
+    ),
+    "explain verbose of a merge join on a column beside an on expression inequality": (
+        "RP-1373",
+        _E,
+        "explain verbose select e.a from e join e e2 on e.b = e2.b and e.a + 1 < e2.a",
+        [
+            "Merge Join  (cost=176.34..343.99 rows=2688 width=4)",
+            "  Output: e.a",
+            "  Merge Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a + 1) < e2.a)",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Output: e.a, e.b",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on public.e  (cost=0.00..22.70 rows=1270 width=36)",
+            "              Output: e.a, e.b",
+            "  ->  Sort  (cost=88.17..91.35 rows=1270 width=36)",
+            "        Output: e2.b, e2.a",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on public.e e2  (cost=0.00..22.70 rows=1270 width=36)",
+            "              Output: e2.b, e2.a",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1240).
+    "a join on an equality beside an on or is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and (e.a < e2.a or e.b = 'v1')",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=40000 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1240).
+    "a limit over a join on an expression key is a nested loop": (
+        "RP-1375",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b || 'x' limit 5",
+        [
+            "Limit  (cost=0.00..17.53 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.00..17532.50 rows=5000 width=14)",
+            "        Join Filter: (e.b = (e2.b || 'x'::text))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a join on a column key is priced": (
+        "RP-1375",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b limit 5",
+        [
+            "Limit  (cost=0.00..0.75 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.00..15032.50 rows=100000 width=14)",
+            "        Join Filter: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1240).
+    "analyze of a hash join beside an on inequality counts the rows it removes": (
+        "RP-390",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select e.b from e join k on e.a = k.a - 1 and k.b > e.b",
+        [
+            "Hash Join (actual rows=899 loops=1)",
+            "  Hash Cond: ((k.a - 1) = e.a)",
+            "  Join Filter: (k.b > e.b)",
+            "  Rows Removed by Join Filter: 100",
+            "  ->  Seq Scan on k (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=1000 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 48kB",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
         ],
     ),
     # ------------- RP-1133 an anti join against a primary key
@@ -14883,6 +15136,10 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1240",
+        "RP-1245",
+        "RP-1372",
+        "RP-1373",
         "RP-1238",
         "RP-1239",
         "RP-1297",

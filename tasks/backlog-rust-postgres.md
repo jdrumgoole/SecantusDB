@@ -2676,7 +2676,10 @@ a regression test.
       other than one of two Sorts over Seq Scans on one key (counted since
       2026-11-28, RP-1033: an inner side an Index Scan reads, a join
       filter, several keys), a hash table past `hash_mem` (several
-      batches), and a join with an inner-unique inner side. A chain whose
+      batches), a Hash Join with a join filter (inner, LEFT or FULL, on a
+      column or an expression key: no counts below it and no `Rows
+      Removed by Join Filter`, found while working RP-1240), and a join
+      with an inner-unique inner side. A chain whose
       lower join is a Hash Join (`z join kz on z.a = kz.a join z z2 on
       z2.a < kz.a`) is counted since 2026-11-15, but is not priced: the
       join search does not take its `<` clause, so the top join's inner
@@ -2708,7 +2711,7 @@ a regression test.
       inner through `cost_material` and count the Materialize under
       ANALYZE (`join_analyze.rs`, as a two-table loop's is).
       Backlog-ID: RP-390
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[nested loop over a hash join]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[nested loop over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash join beside an on inequality counts the rows it removes]
 - [ ] **A join nested in an outer join is priced only in its simplest
       shapes.** Since 2026-11-26 `t LEFT JOIN (x JOIN y ON ..) ON ..`, with
       no WHERE and an ON that is one column equality between `t` and a
@@ -4053,31 +4056,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       clauses in the ON's order (found while working RP-1239).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair ordered by the column]
       Backlog-ID: RP-1367
-- [ ] **A join on an expression key beside an ON inequality is unpriced.**
-      `explain select * from e join e e2 on e.b = e2.b || 'x' and e.a <
-      e2.a` is in PostgreSQL 15.20 (a private cluster, the gap tests'
-      analysed `e`) `Merge Join (cost=129.66..237.16 rows=1667 width=14)`,
-      `Merge Cond: (e.b = ((e2.b || 'x'::text)))` and `Join Filter: (e.a <
-      e2.a)`, the same Sorts as without the inequality. Here an unpriced
-      `Nested Loop` with `Join Filter: ((e.b = (e2.b || 'x'::text)) AND
-      (e.a < e2.a))`: the lowering marks the ON `on_other`, and a join
-      filter is priced beside column pairs only (RP-375). The same with an
-      expression on each side, and where PostgreSQL hashes instead: `e
-      join k on e.a = k.a - 1 and k.b > e.b` is `Hash Join
-      (cost=27.50..60.00 rows=333 width=3)`, `Hash Cond: ((k.a - 1) =
-      e.a)`, `k` outer (found while working RP-1171). A FULL join too:
-      `e full join e e2 on e.b = e2.b || 'x' and e.a < e2.a` is `Hash Full
-      Join (cost=27.50..357.50 rows=1667 width=14)`, `Hash Cond: (e.b =
-      (e2.b || 'x'::text))` and `Join Filter: (e.a < e2.a)` (a merge full
-      join takes no join filter), here an unpriced `Nested Loop Full Join`
-      (found while working RP-1297). A merge on several clauses too: `e
-      join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b and e.a < e2.a` is
-      `Merge Join (cost=129.66..160.91 rows=167 width=14)` with `Join
-      Filter: (e.a < e2.a)`; here an unpriced Hash Join: the drawing takes
-      a merge's keys from the whole ON, the inequality with them (found
-      while working RP-1239).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair beside an inequality is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression key beside an inequality is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a full join on an expression key beside an inequality is a hash full join]
-      Backlog-ID: RP-1240
 - [ ] **A join on a cast of an expression is unpriced.** `explain select
       * from e join e e2 on (e.a + 1)::bigint = e2.a` is in PostgreSQL
       15.20 (a private cluster, the gap tests' analysed `e`) `Hash Join
@@ -4349,19 +4327,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Found while working RP-1124.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside another column's not-equal is priced]
       Backlog-ID: RP-1244
-
-- [ ] **An equality of a key to a cast of the other side's column beside
-      a join `<` is a Nested Loop, not a Hash Join.** `explain select k.b
-      from e join k on e.a < k.a where k.a = e.b::int` (`e`, `k` 1,000
-      analysed rows) is here an unpriced `Nested Loop`, `Join Filter:
-      ((e.a < k.a) AND (k.a = (e.b)::integer))`, over two Seq Scans; a
-      private PostgreSQL 15.20 cluster hashes `k`: `Hash Join
-      (cost=27.50..45.38 rows=333 width=3)`, `Hash Cond: ((e.b)::integer =
-      k.a)`, `Join Filter: (e.a < k.a)`. The WHERE equality between the
-      sides is a join clause PostgreSQL hashes, the inequality its join
-      filter. Found while working RP-1124.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a where equality to a cast beside a join inequality is a hash join]
-      Backlog-ID: RP-1245
 
 ## Found while working RP-1126 (2026-11-28)
 
@@ -4731,3 +4696,36 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       wrote it, `type "s.sh" is only a shell` (`TypeNameToString`).
       Verify: tests/backlog/test_rp_found_rp1220.py::test_shell_column_type_named_as_written
       Backlog-ID: RP-1380
+
+## Found while working RP-1240 (2026-11-29)
+
+- [ ] **A join on an equality beside an OR in its ON is unpriced.**
+      `explain select * from e join e e2 on e.b = e2.b and (e.a < e2.a or
+      e.b = 'v1')` is in PostgreSQL 15.20 (a private cluster, the gap
+      tests' analysed `e`) `Hash Join (cost=27.50..1670.00 rows=40000
+      width=14)`, `Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))`.
+      Here the same plan with every cost zero. On an expression key
+      (`e.b = e2.b || 'x'` beside the same OR) PostgreSQL prints `Merge
+      Join (cost=129.66..249.66 rows=2000 width=14)` and this server an
+      unpriced Nested Loop. `joined_sides_of` prices a join filter only
+      where each conjunct is an inequality or a `<>` (`priced_kind`); an
+      OR's `clauselist_selectivity_or` over its arms is what it needs.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an equality beside an on or is priced]
+      Backlog-ID: RP-1374
+- [ ] **A LIMIT with no ORDER BY over a two-table join of analysed tables
+      is unpriced, over the join it would use without one.** `explain
+      select * from e join e e2 on e.b = e2.b limit 5` is in PostgreSQL
+      15.20 (a private cluster, the gap tests' analysed `e`) `Limit
+      (cost=0.00..0.75 rows=5 width=14)` over `Nested Loop
+      (cost=0.00..15032.50 rows=100000 width=14)`, `Join Filter: (e.b =
+      e2.b)`, of `e` and a Materialize of `e2`: `set_cheapest`'s
+      fractional path (`get_cheapest_fractional_path`). Here an unpriced
+      Limit over an unpriced Hash Join. On an expression key (`e.b = e2.b
+      || 'x'`) it is `Limit (cost=0.00..17.53 rows=5 width=14)` over the
+      same shape, here unpriced with no Materialize; beside an ON
+      inequality (`and e.a < e2.a`) PostgreSQL keeps a Hash Join (`Limit
+      (cost=27.50..28.49 rows=5 width=14)`), here an unpriced Nested
+      Loop. The estimate declines any LIMIT (`joined_sides_of`). An ORDER
+      BY under the LIMIT is RP-1099.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join on an expression key is a nested loop], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join on a column key is priced]
+      Backlog-ID: RP-1375

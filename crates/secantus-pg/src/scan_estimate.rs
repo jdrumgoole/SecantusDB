@@ -2621,10 +2621,10 @@ impl PgHandler {
             .map(|(l, r)| Some((priced(l)?, priced(r)?)))
             .collect::<Option<_>>()?;
         if full_join {
-            if !more.is_empty() || filter.count != 0 {
+            if !more.is_empty() {
                 return None;
             }
-            let mut est = hash_full_join_of(priced(&a)?, priced(&b)?)?;
+            let mut est = hash_full_join_of(priced(&a)?, priced(&b)?, filter)?;
             est.2 .3 += target_width;
             return Some(est);
         }
@@ -2669,8 +2669,8 @@ impl PgHandler {
     }
 
     /// [`Self::joined_sides`], with `full` also a FULL join of the two
-    /// tables on one equality over an expression and nothing else -- no
-    /// WHERE, no join filter (RP-1297) -- whose sides are its left and
+    /// tables on one equality over an expression and no WHERE (RP-1297),
+    /// beside a join filter or not (RP-1240), whose sides are its left and
     /// right tables, neither preserved over the other; the last value says
     /// it is one.
     #[allow(clippy::type_complexity)]
@@ -2725,13 +2725,11 @@ impl PgHandler {
         };
         let left_join = *kind == JoinKind::Left;
         // A FULL join's WHERE is applied above it, where it can reduce the
-        // join (`reduce_outer_joins`), and a join filter beside its clause
-        // leaves it a hash full join only (`select_mergejoin_clauses`):
-        // priced with neither, on one expression equality (RP-1297).
+        // join (`reduce_outer_joins`): priced with none, on one expression
+        // equality (RP-1297), beside a join filter or not (RP-1240).
         let full_join = *kind == JoinKind::Full;
         if full_join
             && (!full
-                || *on_other
                 || !sel.filter.is_empty()
                 || sel.residual.is_some()
                 || !equi.is_empty()
@@ -9548,8 +9546,9 @@ fn plain_comparison(v: &bson::Bson) -> bool {
     }
 }
 
-/// Whether `sel` joins two relations on expression equalities and nothing
-/// else (RP-981; several, RP-1058).
+/// Whether `sel` joins two relations on expression equalities and no
+/// column pair (RP-981; several, RP-1058), beside a join filter or not
+/// (RP-1240).
 pub(crate) fn has_expr_join_key(sel: &secantus_pgplan::Select) -> bool {
     use secantus_pgplan::joins::JoinNode;
     let Some(sub) = sel.sub.as_ref() else {
@@ -9560,7 +9559,7 @@ pub(crate) fn has_expr_join_key(sel: &secantus_pgplan::Select) -> bool {
     };
     matches!(
         &j.tree,
-        JoinNode::Join { equi, merged, expr_keys, on_other: false, .. }
+        JoinNode::Join { equi, merged, expr_keys, .. }
             if equi.is_empty() && merged.is_empty() && !expr_keys.is_empty()
     )
 }
@@ -10481,7 +10480,10 @@ fn hash_semi_join_of(
 /// the join keeps at least every row of either side
 /// (`calc_joinrel_size_estimate`). An expression key has no MCV list, so
 /// `eqjoinsel` is its formula without lists, as `JoinRel` prices it.
-fn hash_full_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
+/// Beside a join filter (`filter`, RP-1240) only the hash joins are paths
+/// (`select_mergejoin_clauses`), which check it on each tuple the clause
+/// passes, and it scales the rows before they are clamped to a side's.
+fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{
         self, base_pathlist, InPath, JoinMethod, JoinRel, JoinSide, KeyStats, RelPaths,
     };
@@ -10559,12 +10561,14 @@ fn hash_full_join_of(a: HashSide, b: HashSide) -> Option<JoinEstimate> {
     }
     let selectivity = joincost::eqjoinsel_inner(&key(&a), &key(&b));
     let rows = costsize::clamp_row_est(
-        (side_a.rows * side_b.rows * selectivity)
+        (side_a.rows * side_b.rows * (selectivity * filter.selectivity))
             .max(side_a.rows)
             .max(side_b.rows),
     );
     let mut rel = JoinRel::new(false);
-    rel.add_full_paths_general(0, Some(CLASS), Some(CLASS), &ra, &rb, rows);
+    let join_filter = (filter.count != 0)
+        .then_some((filter.ops * costsize::CPU_OPERATOR_COST, filter.selectivity));
+    rel.add_full_paths_general(0, Some(CLASS), Some(CLASS), &ra, &rb, rows, join_filter);
     let (cheapest, _) = rel.set_cheapest()?;
     let best = rel.pathlist().get(cheapest).copied()?;
     let width = a.above + b.above;

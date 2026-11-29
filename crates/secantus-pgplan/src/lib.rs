@@ -3950,6 +3950,20 @@ pub struct ExplainOptions {
     pub init_plans: Vec<InitPlan>,
 }
 
+impl ExplainOptions {
+    /// Each of `join_conds` without its join filter: the ON's join clauses
+    /// alone where it holds both ([`ExplainOptions::join_cond_splits`]), the
+    /// ones a hash or merge join's keys are (RP-1240).
+    pub fn join_key_conds(&self) -> Vec<String> {
+        let splits = self.join_cond_splits.iter().map(Option::as_ref);
+        self.join_conds
+            .iter()
+            .zip(splits.chain(std::iter::repeat(None)))
+            .map(|(cond, split)| split.map_or(cond, |(keys, _)| keys).clone())
+            .collect()
+    }
+}
+
 /// A user function scan's WHERE, kept until the function's result
 /// columns are known (RP-475).
 #[derive(Debug, Clone, PartialEq)]

@@ -8499,6 +8499,9 @@ pub struct VerboseJoin {
     /// Every ON clause is an equality (a hash join's keys); otherwise
     /// some are other comparisons, which only a nested loop serves.
     pub all_equal: bool,
+    /// The ON holds both: a hash or merge join keys on its equalities and
+    /// checks the other comparisons as its `Join Filter` (RP-1240).
+    pub on_filter: bool,
     /// The WHERE holds a comparison of a column of each relation, which
     /// the join evaluates as its `Join Filter`.
     pub join_filter: bool,
@@ -8508,6 +8511,9 @@ pub struct VerboseJoin {
     /// An ON clause compares an expression rather than two columns: only
     /// a hash join, whose `Hash Cond` prints it, is printed (RP-966).
     pub expr_on: bool,
+    /// An ON equality compares an expression: one side of a merge join
+    /// sorts by it, as no side does for a join filter's (RP-1240).
+    pub expr_key: bool,
     /// The ORDER BY's keys as a `Sort Key` prints them, prefixed: `k.a`,
     /// `e.b DESC`. A key the target list lacks is a resjunk entry at the
     /// end of `output` (`findTargetlistEntrySQL92`).
@@ -8703,7 +8709,9 @@ pub fn explain_verbose_join(
     // The ON: equalities between a column of each side.
     let mut parts = Vec::new();
     let mut all_equal = true;
+    let mut any_equal = false;
     let mut expr_on = false;
+    let mut expr_key = false;
     // Each ON equality of a column of each side: an equivalence class.
     let mut on_equalities: Vec<((usize, String), (usize, String))> = Vec::new();
     and_clauses(j.quals.as_deref()?, &mut parts);
@@ -8732,6 +8740,7 @@ pub fn explain_verbose_join(
             return None;
         }
         all_equal &= op == Some("=");
+        any_equal |= op == Some("=");
         let col = |n: &Option<Box<Node>>| match n.as_deref()?.node.as_ref() {
             Some(N::ColumnRef(c)) => resolve(c),
             _ => None,
@@ -8776,6 +8785,7 @@ pub fn explain_verbose_join(
                 need(*i, c);
             }
             expr_on = true;
+            expr_key |= op == Some("=");
             continue;
         };
         if li == ri {
@@ -8996,9 +9006,11 @@ pub fn explain_verbose_join(
         rels: [rel(0), rel(1)],
         output,
         all_equal,
+        on_filter: any_equal && !all_equal,
         join_filter,
         unprinted_filter,
         expr_on,
+        expr_key,
         sort_keys,
         limit,
     })
