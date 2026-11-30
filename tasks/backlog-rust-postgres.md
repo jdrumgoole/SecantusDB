@@ -3667,22 +3667,62 @@ Measured on PostgreSQL 15.19 (the shared reference on port 5415).
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 tests are in `tests/backlog/test_rp_found_rp860.py`.
 
-## Found while working RP-1092 (2026-11-28)
+## Found while working RP-1230 (2026-11-30)
 
-Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
-test is in `tests/backlog/test_rp_found_rp1092.py`.
+Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1230.py`, whose expected
+answers all pass on that cluster.
 
-- [ ] **`client_min_messages = debug5` sends no transaction trace.** At
-      `debug5`, PostgreSQL 15.19 sends two DEBUG messages around a `select
-      1`: `StartTransaction(1) name: unnamed; blockState: DEFAULT; state:
-      INPROGRESS, xid/subid/cid: 0/1/0` and the matching
-      `CommitTransaction(1) ... blockState: STARTED ...`
-      (`ShowTransactionState` in xact.c, at DEBUG5); here none. The level
-      filter itself is modelled (`client_messages.rs`, RP-1092); what is
-      missing is the trace, which needs the transaction's block state,
-      xid, subtransaction id and command id as xact.c keeps them.
-      Verify: tests/backlog/test_rp_found_rp1092.py::test_debug5_traces_a_statements_transaction
-      Backlog-ID: RP-1230
+- [ ] **A transaction takes its xid only from a row write.** On PostgreSQL
+      15.19 DDL (`CREATE TABLE`, `COMMENT`, ...), `nextval`, a row lock
+      (`SELECT ... FOR UPDATE`) and an ACCESS EXCLUSIVE table lock each
+      assign one, at the first change; here none does, so
+      `txid_current_if_assigned()` is null after them and the DEBUG5
+      trace prints 0. The other way round, a write in a block that
+      touches no row (and a COPY that fails on its first) takes none
+      there and one here: `wait_for_table_locks` assigns it as the
+      statement starts, for `pg_locks`. `xids::assign` already gives the
+      innermost subtransaction's; what is missing is calling it where a
+      catalog row is written (not per statement: `CREATE TABLE IF NOT
+      EXISTS` of a table that exists takes none).
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_transaction_takes_its_xid_at_its_first_change
+      Backlog-ID: RP-1418
+
+- [ ] **DDL counts the wrong number of command ids.** The `cmin` of a row
+      written after a statement in its block is how many
+      `CommandCounterIncrement`s the statement made. `ddl_command_ids`
+      (heap.rs) has measured counts for a few statements and one for the
+      rest, so on PostgreSQL 15.19 against here: a table with a toast
+      table 5 (1), with two UNIQUE columns 5 (1), a CHECK or a DEFAULT 2
+      (1), CREATE TABLE AS 2 (3), CREATE MATERIALIZED VIEW 4 (3), CREATE
+      SEQUENCE 2 (1), TRUNCATE 1 (0), MERGE 1 (2); also DROP VIEW 4 (1)
+      and DROP TABLE of one with a primary key 5 (3). The faithful fix
+      counts each step where it is made, as tablecmds.c and heap.c do.
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_ddl_takes_the_command_ids_its_steps_do
+      Backlog-ID: RP-1419
+
+- [ ] **The backend's own DEBUG messages are mostly missing.** The
+      transaction trace (DEBUG5) and the Parse and Bind messages (DEBUG2)
+      are sent; PostgreSQL 15.19 also sends, among others, DROP's implicit
+      drops at DEBUG2 (`drop auto-cascades to type t`, and one for `t[]`)
+      and a missing relation's `relation "x" does not exist` at DEBUG1
+      ahead of an extended-protocol Parse's 42P01.
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_the_backends_other_debug_messages
+      Backlog-ID: RP-1420
+
+- [ ] **The DEBUG5 trace misses some moves of the transaction state.** On
+      PostgreSQL 15.19: VACUUM traces three transactions (its caller's,
+      the table's, whose command id is used, and a last one), here one; a
+      NOTIFY the session itself listens for traces another as it is
+      delivered; `AbortSubTransaction` restores the settings between its
+      own lines and `CleanupSubTransaction`'s, so a `client_min_messages`
+      set in a savepoint withholds only the first of them, where here the
+      level before (ROLLBACK) or after (ROLLBACK TO) decides for all; and
+      an extended-protocol statement whose deferred constraint fails
+      traces the commit its Sync tried, where here it fails at the
+      Execute.
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_command_with_transactions_of_its_own_traces_each, tests/backlog/test_rp_found_rp1230.py::test_a_savepoints_settings_go_between_its_abort_and_cleanup
+      Backlog-ID: RP-1421
 
 ## Found while working RP-1091 (2026-11-28)
 

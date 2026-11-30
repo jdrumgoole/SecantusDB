@@ -819,6 +819,10 @@ macro_rules! process_socket_messages {
                 .await
                 {
                     error_handler.on_error(socket, &mut e);
+                    extended_query_handler
+                        .before_error_response(socket)
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
                     process_error(socket, e, is_extended_query).await?;
                 }
             } else {

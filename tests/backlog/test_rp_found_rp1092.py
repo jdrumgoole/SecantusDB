@@ -1,7 +1,7 @@
-"""Gap tests of the divergences found while working RP-1092
-(`client_min_messages` withholding a NOTICE):
+"""The divergence found while working RP-1092 (`client_min_messages`
+withholding a NOTICE), fixed:
 
-- at `client_min_messages = debug5` a statement's transaction sends no
+- at `client_min_messages = debug5` a statement's transaction sent no
   `StartTransaction` / `CommitTransaction` DEBUG trace.
 
 The expected answers were measured on PostgreSQL 15.19 (the shared
@@ -23,12 +23,13 @@ def dsn(rust_pg: object) -> Iterator[str]:
     yield _dsn(rust_pg) + " dbname=postgres"
 
 
-@pytest.mark.backlog("RP-1230")
+@pytest.mark.backlog_fixed("RP-1230")
 def test_debug5_traces_a_statements_transaction(dsn: str) -> None:
     """At `client_min_messages = debug5`, PostgreSQL 15.19 sends
     `ShowTransactionState`'s two DEBUG messages around a `select 1` (its
     DEBUG5 `StartTransaction` / `CommitTransaction` lines, with the
-    transaction's xid, subtransaction id and command id); here none.
+    transaction's xid, subtransaction id and command id); here none were
+    sent.
     Found while working RP-1092."""
     seen: list[tuple[str, str]] = []
     with psycopg.connect(dsn, autocommit=True) as c:

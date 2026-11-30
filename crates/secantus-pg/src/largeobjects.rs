@@ -507,6 +507,7 @@ impl PgHandler {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.xact_start();
         let in_block = self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -528,6 +529,8 @@ impl PgHandler {
             // descriptor lasts only as long as its transaction.
             self.lo_close_all();
         }
+        self.xact_finish();
+        self.flush_notices(client).await?;
         client
             .feed(PgWireBackendMessage::FunctionCallResponse(
                 FunctionCallResponse::new(out.map(Bytes::from)),

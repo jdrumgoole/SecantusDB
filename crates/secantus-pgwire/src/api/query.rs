@@ -124,6 +124,7 @@ pub trait SimpleQueryHandler: Send + Sync {
         let query_string = self.decode_query_text(client, &query)?;
 
         if is_empty_query(&query_string) {
+            self.before_empty_query(client).await?;
             client
                 .feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse))
                 .await?;
@@ -194,6 +195,17 @@ pub trait SimpleQueryHandler: Send + Sync {
         Ok(())
     }
 
+    /// Called for a query string with no statement in it, before its
+    /// `EmptyQueryResponse` (SecantusDB local patch): PostgreSQL runs even
+    /// that one in a transaction.
+    async fn before_empty_query<C>(&self, _client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        Ok(())
+    }
+
     /// Called after a query's responses are sent and before its
     /// `ReadyForQuery` (SecantusDB local patch). PostgreSQL delivers the
     /// `NotificationResponse`s a statement (or its transaction's COMMIT)
@@ -240,6 +252,18 @@ pub trait ExtendedQueryHandler: Send + Sync {
         C: ClientInfo,
     {
         Ok(parse.query.clone())
+    }
+
+    /// Called when any message, simple or extended, has failed, before its
+    /// `ErrorResponse` (SecantusDB local patch). PostgreSQL aborts the
+    /// transaction at the error, and a message that abort raises reaches
+    /// the client ahead of the error's.
+    async fn before_error_response<C>(&self, _client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        Ok(())
     }
 
     /// Called when client sends `parse` command.

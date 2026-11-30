@@ -303,6 +303,30 @@ impl PgHandler {
         self.ssi(|s| s.release(pid, committed, false));
     }
 
+    /// Reads a tuple's inserter for `PredicateLockTID`: its xmin, or this
+    /// transaction's top-level xid for one a subtransaction of it wrote
+    /// (`TransactionIdIsCurrentTransactionId`). SSI knows a transaction by
+    /// its top-level xid alone.
+    pub(crate) fn top_xmin(&self) -> impl Fn(&Document) -> Option<u64> {
+        let pid = self.ssi_pid();
+        let subs: Vec<u64> = xids::sub_xids(&self.storage, pid)
+            .into_iter()
+            .map(|x| x & 0xFFFF_FFFF)
+            .collect();
+        let top = xids::xid_of(&self.storage, pid);
+        move |d| {
+            let xmin = d
+                .get("__sys_xmin")
+                .and_then(crate::bson_i64)
+                .map(|x| x as u64)?;
+            if subs.contains(&xmin) {
+                top
+            } else {
+                Some(xmin)
+            }
+        }
+    }
+
     /// The transaction's xid, registered once it has one.
     fn ssi_xid(&self) {
         let pid = self.ssi_pid();
@@ -389,16 +413,13 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), table, &index_filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
+        let top_xmin = self.top_xmin();
         let mut tuples: Vec<(i64, Option<u64>)> = rows
             .iter()
             .filter_map(|b| {
                 let d = crate::decode_doc(b).ok()?;
                 let ctid = crate::heap::ctid_of(&d)?;
-                let xmin = d
-                    .get("__sys_xmin")
-                    .and_then(crate::bson_i64)
-                    .map(|x| x as u64);
-                Some((ctid, xmin))
+                Some((ctid, top_xmin(&d)))
             })
             .collect();
         tuples.sort_unstable();
@@ -813,16 +834,13 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), table, &index_filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
+        let top_xmin = self.top_xmin();
         let mut tuples: Vec<(i64, Option<u64>)> = rows
             .iter()
             .filter_map(|b| {
                 let d = crate::decode_doc(b).ok()?;
                 let ctid = crate::heap::ctid_of(&d)?;
-                let xmin = d
-                    .get("__sys_xmin")
-                    .and_then(crate::bson_i64)
-                    .map(|x| x as u64);
-                Some((ctid, xmin))
+                Some((ctid, top_xmin(&d)))
             })
             .collect();
         tuples.sort_unstable();
