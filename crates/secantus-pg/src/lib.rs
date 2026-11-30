@@ -11040,7 +11040,7 @@ impl PgHandler {
                     }
                     Some(Bson::Binary(b)) => Some(b.bytes.len()),
                     Some(a @ Bson::Array(_)) => match c.pg_type.strip_suffix("[]") {
-                        Some(elem) => Some(heap::array_datum_len(elem, a)? - 4),
+                        Some(elem) => Some(heap::array_datum_len(elem, c.typmod, a)? - 4),
                         None => Some(0),
                     },
                     Some(_) => Some(0),

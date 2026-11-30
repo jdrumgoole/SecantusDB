@@ -1399,11 +1399,11 @@ def test_a_multi_column_btree_gin_timetz_index_has_its_pages(pg: Any) -> None:
     assert got == ("ok", [(222,)])
 
 
-@pytest.mark.backlog("RP-287")
+@pytest.mark.backlog_fixed("RP-287")
 def test_a_btree_gin_bytea_index_has_its_pages(pg: Any) -> None:
-    """A btree_gin index over a `bytea` column is not modelled (varlena
+    """A btree_gin index over a `bytea` column was not modelled (varlena
     keys ordered by `byteacmp`, bytewise then by length): PostgreSQL 15.20
-    sizes this one at 214 pages; here `pg_relation_size` reads 0."""
+    sizes this one at 214 pages; here `pg_relation_size` read 0."""
     got = _in_block(
         pg,
         [

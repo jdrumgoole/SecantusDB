@@ -436,7 +436,11 @@ pub fn hold_snapshot(storage: &Arc<Storage>, pid: i32) {
 /// transaction can see.
 pub fn horizon() -> u64 {
     let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(c) = all.get(&CURRENT.with(Cell::get)) else {
+    horizon_in(all.get(&CURRENT.with(Cell::get)))
+}
+
+fn horizon_in(c: Option<&Cluster>) -> u64 {
+    let Some(c) = c else {
         return u64::from(FROZEN_XID) + 1;
     };
     c.running
@@ -446,6 +450,30 @@ pub fn horizon() -> u64 {
         .min()
         .unwrap_or(c.latest_completed + 1)
         .min(c.latest_completed + 1)
+}
+
+/// The xids still running on `store` (its address), and its removal
+/// horizon ([`horizon`]), whichever store this thread last planned for.
+pub(crate) fn visibility(store: usize) -> (std::collections::HashSet<u64>, u64) {
+    let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let c = all.get(&store);
+    let running = c
+        .map(|c| {
+            let subs = c.subs.values().flat_map(Subs::in_progress);
+            c.running.values().copied().chain(subs).collect()
+        })
+        .unwrap_or_default();
+    (running, horizon_in(c))
+}
+
+/// The xid a catalog row `pid` writes or deletes on `store` (its address)
+/// is stamped with: its innermost level's, assigned now if it has none
+/// (`GetCurrentTransactionId`). Its command id is not touched: the command
+/// ids DDL takes are counted apart (RP-1419). `None` for a store with no
+/// cluster.
+pub(crate) fn catalog_writer(store: usize, pid: i32) -> Option<u64> {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    all.get_mut(&store).map(|c| assign(c, pid))
 }
 
 /// What a row write of `pid`'s transaction stamps: its innermost level's

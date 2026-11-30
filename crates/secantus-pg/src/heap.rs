@@ -49,8 +49,10 @@ fn maxalign(n: usize) -> usize {
 /// `typbyval`: a fixed-length type of 1, 2, 4 or 8 bytes is passed by
 /// value (a 64-bit build's `pg_type`), as a one-column sort of it sorts
 /// bare datums (`ExecInitSort`'s `datumSort`, RP-1033).
+///
+/// `macaddr8` is the one 8-byte type that is not (`typbyval` false).
 pub(crate) fn type_byval(pg_type: &str) -> bool {
-    matches!(layout(pg_type).0, 1 | 2 | 4 | 8)
+    pg_type != "macaddr8" && matches!(layout(pg_type).0, 1 | 2 | 4 | 8)
 }
 
 fn align(n: usize, a: char) -> usize {
@@ -171,7 +173,7 @@ fn numeric_bytes(text: &str) -> usize {
 /// NULL element) and each element at its type's alignment -- a varlena
 /// element with its 4-byte header, never packed. `None` for an element
 /// type whose storage is not modelled (RP-254).
-pub(crate) fn array_datum_len(elem: &str, v: &Bson) -> Option<usize> {
+pub(crate) fn array_datum_len(elem: &str, typmod: i32, v: &Bson) -> Option<usize> {
     let Bson::Array(top) = v else {
         return None;
     };
@@ -203,11 +205,23 @@ pub(crate) fn array_datum_len(elem: &str, v: &Bson) -> Option<usize> {
         maxalign(16 + 8 * ndim)
     };
     let (len, al) = layout(elem);
-    let textual = matches!(
+    let varlena = matches!(
         elem,
-        "text" | "varchar" | "character varying" | "bpchar" | "character" | "name"
+        "text"
+            | "varchar"
+            | "character varying"
+            | "bpchar"
+            | "character"
+            | "bytea"
+            | "bit"
+            | "varbit"
+            | "bit varying"
+            | "inet"
+            | "cidr"
+            | "numeric"
+            | "jsonb"
     );
-    if len <= 0 && !textual {
+    if len <= 0 && !varlena {
         return None;
     }
     let mut off = overhead;
@@ -215,12 +229,13 @@ pub(crate) fn array_datum_len(elem: &str, v: &Bson) -> Option<usize> {
         if matches!(x, Bson::Null) {
             continue;
         }
-        off = align(off, al);
         off += if len > 0 {
             len as usize
         } else {
-            4 + server_len(&text_of(x))
+            4 + varlena_data(elem, typmod, x)
         };
+        // `construct_md_array` pads after each element, the last one too.
+        off = align(off, al);
     }
     Some(off)
 }
@@ -272,13 +287,18 @@ pub(crate) fn jsonb_datum_len(text: &str) -> Option<usize> {
 /// The bytes a varlena value holds, header aside.
 fn varlena_data(pg_type: &str, typmod: i32, v: &Bson) -> usize {
     if let Some(elem) = pg_type.strip_suffix("[]") {
-        if let Some(n) = array_datum_len(elem, v) {
+        if let Some(n) = array_datum_len(elem, typmod, v) {
             return n - 4;
         }
     }
     match (pg_type, v) {
         (_, Bson::Binary(b)) => b.bytes.len(),
-        ("numeric", v) => numeric_bytes(&text_of(v)),
+        // Its plain digits: a Decimal128 spells 110 `1.1E+2`, and one too wide
+        // for it is a document.
+        ("numeric" | "decimal", v) => match secantus_pgplan::numeric::numeric_text(v) {
+            Some(t) => secantus_pgplan::datum_size::numeric_size(&t) - 4,
+            None => numeric_bytes(&text_of(v)),
+        },
         ("jsonb", Bson::String(t)) => match jsonb_datum_len(t) {
             Some(n) => n - 4,
             None => server_len(t),
@@ -286,6 +306,10 @@ fn varlena_data(pg_type: &str, typmod: i32, v: &Bson) -> usize {
         ("tsvector", Bson::String(t)) => {
             secantus_pgplan::datum_size::tsvector_size(t).unwrap_or_else(|| server_len(t))
         }
+        // `inet_struct`: the family, the prefix length, and the address.
+        ("inet" | "cidr", Bson::String(t)) => 2 + if t.contains(':') { 16 } else { 4 },
+        // `VarBit`: the int32 bit count, then the bits packed.
+        ("bit" | "varbit" | "bit varying", Bson::String(t)) => 4 + t.len().div_ceil(8),
         // A `char(n)` is stored padded to n characters.
         ("bpchar", v) => {
             let s = text_of(v);
@@ -450,6 +474,41 @@ impl Laid {
             align,
         }
     }
+
+    /// Where a value of this type ends in a tuple's data, what comes before
+    /// it ending at `off` (`heap_compute_data_size`): a fixed-length one
+    /// and a varlena too long for the 1-byte header aligned as the type
+    /// is, a short varlena packed unaligned.
+    pub(crate) fn end(&self, off: usize, v: &Bson) -> usize {
+        if self.len > 0 {
+            align(off, self.align) + self.len as usize
+        } else if self.len == -2 {
+            off + text_of(v).len() + 1
+        } else {
+            self.varlena_end(off, varlena_data(&self.pg_type, self.typmod, v))
+        }
+    }
+
+    /// [`Laid::end`] of a varlena of `data` bytes, its header aside.
+    fn varlena_end(&self, off: usize, data: usize) -> usize {
+        if data < 127 {
+            off + 1 + data
+        } else {
+            align(off, self.align) + 4 + data
+        }
+    }
+
+    /// The bytes `datumCopy` allocates for a value of this type, a varlena
+    /// with its 4-byte header; `None` for one passed by value.
+    pub(crate) fn by_reference_size(&self, v: &Bson) -> Option<usize> {
+        if type_byval(&self.pg_type) {
+            None
+        } else if self.len > 0 {
+            Some(self.len as usize)
+        } else {
+            Some(4 + varlena_data(&self.pg_type, self.typmod, v))
+        }
+    }
 }
 
 /// The length `index_form_tuple` gives an index tuple of these
@@ -472,18 +531,7 @@ pub(crate) fn index_tuple_len(types: &[Option<Laid>], values: &[Bson]) -> usize 
                 &guessed
             }
         };
-        if l.len > 0 {
-            off = align(off, l.align) + l.len as usize;
-        } else if l.len == -2 {
-            off += text_of(v).len() + 1;
-        } else {
-            let data = varlena_data(&l.pg_type, l.typmod, v);
-            if data < 127 {
-                off += 1 + data;
-            } else {
-                off = align(off, l.align) + 4 + data;
-            }
-        }
+        off = l.end(off, v);
     }
     maxalign(hoff + off)
 }

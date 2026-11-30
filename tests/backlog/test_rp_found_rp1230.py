@@ -335,6 +335,35 @@ def test_a_constant_that_fails_to_fold_reports_its_own_error_in_a_block(wire: Wi
         wire.run("rollback")
 
 
+@pytest.mark.backlog_fixed("RP-1418")
+def test_ddl_that_writes_a_placed_catalog_row_takes_an_xid(wire: Wire) -> None:
+    """PostgreSQL 15.20 (a private cluster, 2026-11-30): a transaction that
+    makes or drops a table, a view or a function has an xid from then on,
+    and one whose IF NOT EXISTS or IF EXISTS does nothing has none. Only
+    CREATE FUNCTION gave one; writing or deleting a catalog row whose place
+    is modelled (`catalog_places.rs`) now does."""
+    wire.run(
+        "drop view if exists v1418",
+        "drop table if exists t1418, n1418",
+        "drop function if exists f1418()",
+    )
+    got = {}
+    for sql in (
+        "create table t1418 (a int primary key, b text)",
+        "create view v1418 as select a from t1418",
+        "create function f1418() returns int language sql as 'select 1'",
+        "create table if not exists t1418 (a int)",
+        "drop table if exists n1418",
+        "drop view v1418",
+        "drop function f1418()",
+        "drop table t1418",
+    ):
+        wire.run("begin", sql)
+        got[sql] = wire.value("select txid_current_if_assigned() is not null")
+        wire.run("commit")
+    assert list(got.values()) == ["t", "t", "t", "f", "f", "t", "t", "t"], got
+
+
 @pytest.mark.backlog("RP-1418")
 def test_a_transaction_takes_its_xid_at_its_first_change(wire: Wire) -> None:
     """PostgreSQL 15.19 gives a transaction its xid at its first change of

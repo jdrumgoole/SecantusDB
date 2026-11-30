@@ -1497,11 +1497,9 @@ batch, their tests regression tests:
       on them (`predicate-gin` 31 of 31, `predicate-gist` 40 of 40; was 19
       and 22, RP-254). Not yet, each falling back to a relation lock as
       before:
-      - GIN `=` on arrays, and opclasses other than `array_ops`,
-        `jsonb_ops`, `jsonb_path_ops` and `tsvector_ops` (btree_gin), whose
-        indexes `pg_relation_size` reads as 0; array elements other than ints,
-        floats, bool and text (in byte order or under an ICU collation); an ANALYZEd array column (MCELEM
-        statistics);
+      - GIN `=` on arrays; a key or an array element of a type other than
+        those below, whose indexes `pg_relation_size` reads as 0; an
+        ANALYZEd array column (MCELEM statistics);
       - `jsonb_ops` scans (`@>`, `?`, `?|`, `?&`): its pages and keys are
         modelled, its `extractQuery` and consistent functions are not;
       - `jsonb_path_ops` scans (`@>`, `@?`, `@@`): its pages and keys
@@ -1534,11 +1532,19 @@ batch, their tests regression tests:
       A `btree_gin` index over a scalar `int2`/`int4`/`int8`/`float4`/
       `float8`/`bool`/`text` column has been modelled since 2026-11-17, and
       over `date`/`timestamp`/`timestamptz`, `numeric` and `interval` since
-      2026-11-18, over `time` since 2026-11-25, and over `timetz` since
-      2026-11-28 (one key per row, the value itself); its scans are not,
-      nor its other types (`bytea`, `inet`, ...).
+      2026-11-18, over `time` since 2026-11-25, over `timetz` since
+      2026-11-28, and over its other types (`bytea`, `bpchar`, `name`,
+      `"char"`, `bit`, `varbit`, `money`, `uuid`, `inet`, `cidr`, `macaddr`,
+      `macaddr8`, arrays of each and their scans included) since 2026-11-30
+      (one key per row, the value itself); its scans are not, nor enums. An
+      enum's key is its label's OID, ordered by `gin_enum_cmp`, so it
+      outlives `ADD VALUE ... BEFORE` and `RENAME VALUE`. This server gives
+      a label no OID (`pg_enum` has none) and a rename rewrites the stored
+      labels, so a model keyed by label would hold the old name, and one
+      keyed by position would be wrong after an ADD VALUE. Label OIDs come
+      first.
       Backlog-ID: RP-287
-      Verify: tests/backlog/test_rp_top10_found.py::test_a_btree_gin_bytea_index_has_its_pages
+      Verify: tests/backlog/test_rp_btree_gin_types.py::test_a_btree_gin_enum_index_has_its_pages
 
 
 ## Found by batch 71 (2026-10-25)
@@ -1716,8 +1722,8 @@ a regression test.
       Backlog-ID: RP-290
       Verify: tests/backlog/test_rp_catalog_reads.py::test_gap[a statistics view]
 - [ ] **A catalog row DDL other than CREATE TABLE, VIEW or FUNCTION
-      writes counts no heap block** in `pg_statio_sys_tables`, nor does a
-      dead row's space take new rows. A catalog scan counts its index
+      writes counts no heap block** in `pg_statio_sys_tables`, nor does
+      any row DDL wrote after a restart. A catalog scan counts its index
       pages (`catalog_btree.rs`, from `pg15_catalog_indexes.txt`) and the
       heap blocks behind the rows it returns: `initdb`'s own
       (`pg15_catalog_heaps.txt`, `catalog_heap.rs`), and since 2026-11-25
@@ -1743,7 +1749,15 @@ a regression test.
       `relhasrules` makes), and CREATE FUNCTION's `pg_proc` row; a DROP
       (or a CASCADE) of either leaves them dead (regression tests
       `test_a_views_and_a_functions_rows_are_read_from_the_heap` and
-      `test_the_tenth_cycles_rows_read_what_the_firsts_do`).
+      `test_the_tenth_cycles_rows_read_what_the_firsts_do`). Since
+      2026-11-30 a dead row's space takes new rows: a DROP marks its rows
+      with its xid, its transaction's end settles them, and a read of
+      their page prunes it (`heap_page_prune_opt`, the user tables'
+      `heap_page.rs` model) -- a counted catalog scan's, or one of the
+      DDL's own reads that PostgreSQL 15.20's WAL order showed
+      (regression tests `test_a_dead_rows_space_takes_new_rows` and
+      `catalog_places.rs`'s crate tests, which hold `pg_type`'s last page
+      to PostgreSQL's after each of 20 cycles).
       **Decided** (Joe, 2026-11-01): option A, the full model, landed as a
       sequence of PRs, this item open until the last. Remaining:
       - every other DDL's rows: GRANT's out-of-line `relacl` update (217
@@ -1765,24 +1779,29 @@ a regression test.
         only `initdb`'s tuples and are shared by every database (a scan's
         leaf pages are read over `initdb`'s tree), with a non-HOT update's
         new version and entries, and VACUUM's removal of dead ones;
-      - a dead row's space: on-access pruning (`heap_page_prune_opt`) and
-        VACUUM do not free it, so each cycle of DDL in a database puts
-        its rows after the last cycle's, where PostgreSQL puts them in the
-        space pruning gave back. After 20 cycles of the module's DDL in
-        one database PostgreSQL 15.20's `pg_class` and `pg_type` are 14 and
-        15 blocks, as after one; here 16 and 18, and 26 and 23 after 60
-        (`test_a_dead_rows_space_takes_new_rows`). The `heap_page.rs`
-        model a user table's heap uses has the pruning (`prune_opt`,
-        `delete`); the catalog heaps only mark a dropped row dead. The
-        tenth-cycle `pg_attribute` difference RP-1111 found was the
-        unplaced view's and function's rows, not this. Also, a scan never meets a dead
-        row's entry (it reads as killed at once, where PostgreSQL's first
-        scan reads its block before `_bt_killitems`); a ROLLBACK TO
-        SAVEPOINT past a CREATE TABLE keeps its rows live;
+      - the rest of pruning: the DDL reads the model leaves out prune
+        nothing, so a page can be pruned later in a cycle than
+        PostgreSQL prunes it. One is known from the WAL and not
+        identified: a read of `pg_type` after CREATE VIEW's array type
+        row and before its `pg_depend` row (cycle 10 of the module's DDL;
+        the page is PostgreSQL's again by the cycle's end). A backtrace
+        of `heap_page_prune` would name it, which needs a debugger (off
+        on this Mac). Scans are walked only while `track_counts` is on,
+        so with it off only DDL's own reads prune. VACUUM does not free
+        a pruned row's line pointer. A counted scan that meets a dead
+        row's entry counts no block for it and kills nothing (only the
+        DDL's lookups do), where PostgreSQL's first scan reads its block
+        before `_bt_killitems`; a ROLLBACK TO SAVEPOINT past a CREATE
+        TABLE keeps its rows live. Which `pg_class` pages four or five
+        cycles of DDL write is no test of any of this: PostgreSQL 15.20
+        with autovacuum on gave two answers in two runs of each
+        (2026-11-30), one of them this server's;
       - a restart: the places are kept in memory, so after one the rows
         read as unplaced again (a row returned beyond the placed ones is
         fetched as a block of its own by an index-only scan, and counts no
-        block in a plain one); and the template a CREATE DATABASE copies
+        block in a plain one;
+        `test_a_placed_row_is_read_from_the_heap_after_a_restart`); and
+        the template a CREATE DATABASE copies
         is always `initdb`'s.
       Also open: the shared buffer pool keys a page by relation oid and
       block, not database, so two databases' copies of one catalog share
@@ -1797,7 +1816,7 @@ a regression test.
       blocks, not 56; `pg_class`, `pg_type`, `pg_index` and `pg_database`
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_dead_rows_space_takes_new_rows
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
 - [ ] **A stats snapshot outlives its transaction once the session has
       made a function.** Under the default `stats_fetch_consistency =
       cache`, a session that has run `CREATE FUNCTION` (SQL or PL/pgSQL)
@@ -3745,18 +3764,23 @@ Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1230.py`, whose expected
 answers all pass on that cluster.
 
-- [ ] **A transaction takes its xid only from a row write.** On PostgreSQL
-      15.19 DDL (`CREATE TABLE`, `COMMENT`, ...), `nextval`, a row lock
-      (`SELECT ... FOR UPDATE`) and an ACCESS EXCLUSIVE table lock each
-      assign one, at the first change; here none does, so
-      `txid_current_if_assigned()` is null after them and the DEBUG5
+- [ ] **A transaction takes its xid only from a row write or a placed
+      catalog row.** On PostgreSQL 15.19 DDL (`CREATE TABLE`, `COMMENT`,
+      ...), `nextval`, a row lock (`SELECT ... FOR UPDATE`) and an ACCESS
+      EXCLUSIVE table lock each assign one, at the first change; here,
+      of these, only DDL whose catalog rows are placed does, since
+      2026-11-30 (`catalog_places.rs`, RP-291: making or dropping a
+      table, a view, a function or a database; regression test
+      `test_ddl_that_writes_a_placed_catalog_row_takes_an_xid`). After
+      the rest `txid_current_if_assigned()` is null and the DEBUG5
       trace prints 0. The other way round, a write in a block that
       touches no row (and a COPY that fails on its first) takes none
       there and one here: `wait_for_table_locks` assigns it as the
       statement starts, for `pg_locks`. `xids::assign` already gives the
-      innermost subtransaction's; what is missing is calling it where a
-      catalog row is written (not per statement: `CREATE TABLE IF NOT
-      EXISTS` of a table that exists takes none).
+      innermost subtransaction's; what is missing is calling it where
+      any other catalog row is written (`xids::catalog_writer`; not per
+      statement: `CREATE TABLE IF NOT EXISTS` of a table that exists
+      takes none).
       Verify: tests/backlog/test_rp_found_rp1230.py::test_a_transaction_takes_its_xid_at_its_first_change
       Backlog-ID: RP-1418
 
@@ -5360,3 +5384,50 @@ analysed tables.
       same joins to a bigint key are priced.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join to a float8 primary key is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join of a cast to a float8 primary key is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan of a float8 primary key is priced]
       Backlog-ID: RP-1492
+- [ ] **`pg_locks` does not list predicate locks.** In a SERIALIZABLE
+      transaction, after `select * from t`, PostgreSQL's `pg_locks` has a
+      row with mode `SIReadLock` (locktype `relation`, `page` or `tuple`,
+      granted, not fastpath) for each predicate lock
+      (`GetPredicateLockStatusData`); here it has none, though `ssi.rs`
+      holds them (`State::targets`). A committed transaction's locks stay
+      until they are cleared, with its pid and virtual transaction, which
+      an `Sxact` does not keep (`by_pid` forgets it), and a target names
+      its database by a hash, not its OID.
+      Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
+      Backlog-ID: RP-1504
+- [ ] **A serialization failure is sometimes followed by false ones.**
+      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages`
+      runs six rounds of the same pair of SERIALIZABLE transactions: `a`
+      scans a GIN index over an array for one key and `b` inserts another
+      row, then each writes what the other read. PostgreSQL 15.20 fails a
+      round (40001) only when `b`'s key lands on a page `a`'s scan locked,
+      so for `bit(40)` it answers `ok 40001 40001 40001 ok ok`. Now and then
+      this server keeps failing every round after the first failure, though
+      each round's transactions begin after the last round's ended: CI
+      read `ok 40001 40001 40001 40001 40001` for `bit` (PR #3329,
+      2026-11-30, run 46442982937), and a local run of the whole file read
+      `ok ok 40001 40001 40001 40001` for a type whose answer is
+      `ok ok 40001 ok ok ok` (1 run in 8 on the M1; the file's lock tests
+      alone passed 4 runs of 13). So something of a failed round -- the
+      rolled-back transaction's SIREAD locks, or the committed one's,
+      which PostgreSQL clears once no transaction that overlapped it is
+      still running (`ClearOldPredicateLocks`) -- still counts in the next
+      round. A client sees a 40001 PostgreSQL would not raise. Not yet
+      reproduced on demand; reproduce first (run the file serially in a
+      loop and trace `ssi.rs`'s conflicts), then fix the cause.
+      Verify: none -- intermittent, not reproduced on demand; `test_rp_btree_gin_types.py`'s GIN lock test, run with the whole file serially and repeatedly, is where it shows
+      Backlog-ID: RP-1514
+- [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
+      turns a built-in's named arguments, an operator's function (`int4pl`)
+      and a cast in call form (`date('2020-01-02')`) into what PostgreSQL
+      resolves them to, but not in `ARRAY[...]`, `VALUES`, `xmlelement`, an
+      aggregate's `FILTER`, a window's `ORDER BY` or `DISTINCT ON`: `select
+      array[make_interval(secs => 5)]` is 42883 (`function
+      make_interval(text) does not exist`), `select array[int4pl(1, 2)]`
+      and `select array[date('2020-01-02')]` 0A000. `rewrite` first looks
+      for such a call in `node.nodes()`; that it misses these is why
+      `select make_interval(secs => 1), array[make_interval(secs => 5)]`
+      answers: the first call makes it run, and it does rewrite an
+      `AArrayExpr`'s elements. For the others it may also have no slot.
+      Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
+      Backlog-ID: RP-1505

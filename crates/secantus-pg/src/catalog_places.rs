@@ -21,14 +21,29 @@
 //! `pg_type`, `pg_class`, `pg_attribute` and `pg_rewrite` (its `_RETURN`
 //! rule, at the length TOAST compression leaves it, [`row_len`]) with the
 //! HOT update `relhasrules` makes; CREATE FUNCTION's `pg_proc` row
-//! ([`proc_len`]); a DROP's deletion of them, as dead rows no later scan
-//! reads (`_bt_killitems` once the first scan has met them). A row any
-//! other DDL writes is not placed,
-//! nor are the other catalogs' rows, the index entries in the index
-//! trees, the space a deletion leaves for pruning and VACUUM, or a
-//! restart: the places are kept in memory.
+//! ([`proc_len`]); and a DROP's deletion of them.
+//!
+//! A dead row's space is given back as PostgreSQL gives it back: a read
+//! of its page prunes it (`heap_page_prune_opt`) once its deleter is past
+//! the removal horizon and the page is short of space. Its line pointer
+//! stays, dead, until a VACUUM. The reads are those of the catalog scans
+//! counted (`catalog_btree.rs`, [`read`]) and of the DDL itself, each
+//! measured against the order of PostgreSQL 15.20's WAL records:
+//! - the syscache lookup of a new object's name ([`name_index`]), and the
+//!   check of each unique index its row goes in (`_bt_check_unique`),
+//!   which read the rows that had the key before, until they are marked
+//!   killed ([`Catalog::look_up`]);
+//! - the read of a relation's new `pg_class` row that builds its relation
+//!   cache entry at the next command (`ScanPgRelation`);
+//! - the read of a row before it is updated or deleted.
+//!
+//! DDL's other catalog reads are not modelled, and prune nothing: one of
+//! `pg_type` after CREATE VIEW's array type row among them. A row any
+//! other DDL writes is not placed, nor are the other catalogs' rows, the
+//! index entries in the index trees, VACUUM, or a restart: the places are
+//! kept in memory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use bson::Bson;
@@ -40,10 +55,10 @@ use crate::heap_page::{tid, untid, Heap};
 pub(crate) struct Row {
     /// Where its index entries point: the root of its HOT chain.
     pub(crate) ctid: i64,
-    /// Where its live version is: the root, or the heap-only tuple a HOT
-    /// update put on the root's page, which a heap scan meets in its
-    /// place (`heapgettup`).
-    at: i64,
+    /// Its versions' places and lengths, oldest first. The last is the
+    /// live one: the root, or the heap-only tuple a HOT update put on the
+    /// root's page, which a heap scan meets in its place (`heapgettup`).
+    versions: Vec<(i64, u32)>,
     /// Its key in each index of the catalog, by index oid.
     pub(crate) keys: Vec<(i64, Vec<Bson>)>,
     /// Neither deleted by a committed transaction nor written by one that
@@ -54,6 +69,26 @@ pub(crate) struct Row {
     group: i64,
 }
 
+impl Row {
+    /// Its live version's place and length.
+    fn at(&self) -> (i64, u32) {
+        self.versions.last().copied().unwrap_or((self.ctid, 0))
+    }
+}
+
+/// The transactions a read of a catalog's pages judges its tuples by.
+struct Xacts {
+    running: HashSet<u64>,
+    horizon: u64,
+}
+
+impl Xacts {
+    fn now(store: usize) -> Self {
+        let (running, horizon) = crate::xids::visibility(store);
+        Xacts { running, horizon }
+    }
+}
+
 /// One catalog's heap in one database.
 struct Catalog {
     heap: Heap,
@@ -62,6 +97,100 @@ struct Catalog {
     /// scan finds its rows without walking the rest.
     by_lead: HashMap<(i64, String), Vec<usize>>,
 }
+
+impl Catalog {
+    /// The page of `ctid` read by an index fetch
+    /// (`heapam_index_fetch_tuple`), which prunes it if it may.
+    fn fetch(&mut self, ctid: i64, x: &Xacts) {
+        if let Some((block, _)) = untid(ctid) {
+            self.heap
+                .prune_opt(block, x.horizon, &|xid| x.running.contains(&xid));
+        }
+    }
+
+    /// A scan of `index` for exactly `key`: the page of each row with an
+    /// entry there is read, and the entry of a row dead to every
+    /// transaction is marked killed (`kill_prior_tuple`, or
+    /// `_bt_check_unique`'s own marking), so that no later scan meets it.
+    fn look_up(&mut self, index: i64, key: &[Bson], x: &Xacts) {
+        let filed = (index, lead(key));
+        let met: Vec<usize> = self
+            .by_lead
+            .get(&filed)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|i| {
+                self.rows
+                    .get(*i)
+                    .is_some_and(|r| r.keys.iter().any(|(ix, k)| *ix == index && k == key))
+            })
+            .collect();
+        let mut killed = HashSet::new();
+        for i in met {
+            let Some((ctid, live)) = self.rows.get(i).map(|r| (r.ctid, r.live)) else {
+                continue;
+            };
+            self.fetch(ctid, x);
+            let dead = || {
+                !self
+                    .heap
+                    .vacuumable_among(&[ctid], x.horizon, &|xid| x.running.contains(&xid))
+                    .is_empty()
+            };
+            if !live && dead() {
+                killed.insert(i);
+            }
+        }
+        if let Some(filed) = self.by_lead.get_mut(&filed) {
+            filed.retain(|i| !killed.contains(i));
+        }
+    }
+
+    /// `heap_delete` of `row` by backend `pid` as `xid`, its page read
+    /// first by the scan that finds it.
+    fn delete(&mut self, row: usize, pid: i32, xid: u64, x: &Xacts) {
+        let Some((ctid, (at, len))) = self.rows.get(row).map(|r| (r.ctid, r.at())) else {
+            return;
+        };
+        self.fetch(ctid, x);
+        self.heap.delete(at, len, xid, Bson::Int32(pid));
+    }
+
+    /// The deletions and updates backend `pid`'s transaction made are
+    /// settled: committed, or undone.
+    fn settle(&mut self, pid: i32, commit: bool) {
+        for block in self.heap.prunable_blocks() {
+            let outcome: Vec<(u16, bool)> = self
+                .heap
+                .unsettled(block, u64::MAX, &|_| false)
+                .into_iter()
+                .filter(|(_, by)| *by == Bson::Int32(pid))
+                .map(|(off, _)| (off, commit))
+                .collect();
+            if !outcome.is_empty() {
+                self.heap.settle(block, &outcome);
+            }
+        }
+    }
+}
+
+/// The index of `catalog` a new object's name is looked up in before its
+/// row is written: `get_relname_relid`, `TYPENAMENSP` (`TypeCreate`),
+/// `PROCNAMEARGSNSP` (`ProcedureCreate`), `RULERELNAME` (`InsertRule`),
+/// `get_database_oid`.
+fn name_index(catalog: i64) -> Option<i64> {
+    match catalog {
+        PG_CLASS => Some(2663),
+        1247 => Some(2704),
+        1255 => Some(2691),
+        2618 => Some(2693),
+        1262 => Some(2671),
+        _ => None,
+    }
+}
+
+const PG_CLASS: i64 = 1259;
 
 /// An index key's leading column, as [`Catalog::by_lead`] files it.
 fn lead(key: &[Bson]) -> String {
@@ -119,67 +248,134 @@ fn home(db: i64, catalog: i64) -> i64 {
 }
 
 /// Write `writes` as backend `pid` of database `db`, for the object
-/// `group`, in order.
+/// `group`, in order, as its transaction's xid (assigned now if it has
+/// none, as any heap write assigns it).
 pub(crate) fn write(store: usize, db: i64, pid: i32, group: i64, writes: &[Write]) {
+    let xid = crate::xids::catalog_writer(store, pid).unwrap_or(0);
+    let x = Xacts::now(store);
     let mut st = state();
-    let mut placed: Vec<i64> = Vec::with_capacity(writes.len());
+    // Each write's row, by its place in its catalog's `rows`.
+    let mut placed: Vec<Option<usize>> = Vec::with_capacity(writes.len());
     for w in writes {
         let cats = st.dbs.entry((store, home(db, w.catalog))).or_default();
         let Some(cat) = catalog(cats, w.catalog) else {
-            placed.push(-1);
+            placed.push(None);
             continue;
         };
-        let old = w
+        let updated = w
             .update_of
-            .and_then(|(i, hot)| Some((*placed.get(i)?, writes.get(i)?.len, hot)));
-        let ctid = match old {
-            Some((old, old_len, hot)) if old >= 0 => {
-                let new = cat
-                    .heap
-                    .update(pid, Some(old), old_len, w.len, hot, 0, Bson::Null);
-                if hot && untid(new).map(|t| t.0) == untid(old).map(|t| t.0) {
-                    // Reached through the chain's root: no entry of its own.
-                    if let Some(r) = cat.rows.iter_mut().find(|r| r.ctid == old && r.live) {
-                        r.at = new;
-                    }
-                    cat.heap.accessed.clear();
-                    placed.push(old);
-                    continue;
-                }
-                // Out of place: the old version is dead, the new one has
-                // entries of its own.
-                if let Some(r) = cat.rows.iter_mut().find(|r| r.ctid == old) {
-                    r.live = false;
-                }
-                new
-            }
-            _ => {
-                let (b, off) = cat.heap.place(pid, w.len, true);
-                tid(b, off)
-            }
+            .and_then(|(i, hot)| Some((placed.get(i).copied().flatten()?, hot)));
+        let row = match updated {
+            Some((row, hot)) => update(cat, row, pid, xid, group, w, hot, &x),
+            None => insert(cat, pid, group, w, &x),
         };
+        // `RelationBuildDesc` at the next command.
+        if w.catalog == PG_CLASS {
+            if let Some(ctid) = cat.rows.get(row).map(|r| r.ctid) {
+                cat.fetch(ctid, &x);
+            }
+        }
         cat.heap.accessed.clear();
         cat.heap.inserting.clear();
         cat.heap.inserting_by_xid.clear();
-        placed.push(ctid);
-        for (index, key) in &w.keys {
-            cat.by_lead
-                .entry((*index, lead(key)))
-                .or_default()
-                .push(cat.rows.len());
-        }
-        cat.rows.push(Row {
-            ctid,
-            at: ctid,
-            keys: w.keys.clone(),
-            live: true,
-            group,
-        });
+        placed.push(Some(row));
     }
     let dbs: std::collections::BTreeSet<i64> = writes.iter().map(|w| home(db, w.catalog)).collect();
     let pending = st.pending.entry((store, pid)).or_default();
     for d in dbs {
         pending.push(Pending::Created(d, group));
+    }
+}
+
+/// `CatalogTupleInsert` of `w`, after the lookup of its name. Its
+/// position in `cat.rows`.
+fn insert(cat: &mut Catalog, pid: i32, group: i64, w: &Write, x: &Xacts) -> usize {
+    let name = name_index(w.catalog);
+    if let Some((index, key)) = w.keys.iter().find(|(i, _)| Some(*i) == name) {
+        cat.look_up(*index, key, x);
+    }
+    let (b, off) = cat.heap.place(pid, w.len, true);
+    enter(cat, tid(b, off), group, w, x)
+}
+
+/// `CatalogTupleUpdate` of the row at `row` to `w`: a HOT update when
+/// `hot` and its new version fits its page, else a new row with entries of
+/// its own. The position in `cat.rows` of the row that holds it.
+#[allow(clippy::too_many_arguments)]
+fn update(
+    cat: &mut Catalog,
+    row: usize,
+    pid: i32,
+    xid: u64,
+    group: i64,
+    w: &Write,
+    hot: bool,
+    x: &Xacts,
+) -> usize {
+    let (root, (at, len)) = (cat.rows[row].ctid, cat.rows[row].at());
+    cat.fetch(root, x);
+    let new = cat
+        .heap
+        .update(pid, Some(at), len, w.len, hot, xid, Bson::Int32(pid));
+    if hot && untid(new).map(|t| t.0) == untid(at).map(|t| t.0) {
+        // Reached through the chain's root: no entry of its own.
+        cat.rows[row].versions.push((new, w.len));
+        return row;
+    }
+    // Out of place: the old version is dead, the new one has entries of
+    // its own.
+    cat.rows[row].live = false;
+    enter(cat, new, group, w, x)
+}
+
+/// The row `w` wrote at `ctid`, entered in its catalog's indexes
+/// (`CatalogIndexInsert`): each unique one is checked for the key first.
+fn enter(cat: &mut Catalog, ctid: i64, group: i64, w: &Write, x: &Xacts) -> usize {
+    let indexes = &crate::catalog_facts::builtin().indexes;
+    let row = cat.rows.len();
+    for (index, key) in &w.keys {
+        if indexes.get(index).is_some_and(|i| i.unique) {
+            cat.look_up(*index, key, x);
+        }
+        cat.by_lead
+            .entry((*index, lead(key)))
+            .or_default()
+            .push(row);
+    }
+    cat.rows.push(Row {
+        ctid,
+        versions: vec![(ctid, w.len)],
+        keys: w.keys.clone(),
+        live: true,
+        group,
+    });
+    row
+}
+
+/// A scan counted elsewhere read `catalog`'s heap: the pages `blocks`, or
+/// with `None` every page (a sequential scan). Each is pruned if it may
+/// be (`heapgetpage`, `heapam_index_fetch_tuple`).
+pub(crate) fn read(store: usize, db: i64, catalog: i64, blocks: Option<&[i64]>) {
+    let key = (store, home(db, catalog));
+    let prunable = |st: &State| {
+        st.dbs
+            .get(&key)
+            .and_then(|c| c.get(&catalog))
+            .is_some_and(|c| !c.heap.prunable.is_empty())
+    };
+    // Most scans meet no page with anything to prune.
+    if !prunable(&state()) {
+        return;
+    }
+    let x = Xacts::now(store);
+    let mut st = state();
+    let Some(cat) = st.dbs.get_mut(&key).and_then(|c| c.get_mut(&catalog)) else {
+        return;
+    };
+    for block in cat.heap.prunable_blocks() {
+        if blocks.is_none_or(|b| b.contains(&i64::from(block))) {
+            cat.fetch(tid(block, 0), &x);
+        }
     }
 }
 
@@ -196,10 +392,27 @@ fn catalog(cats: &mut HashMap<i64, Catalog>, oid: i64) -> Option<&mut Catalog> {
 }
 
 /// Backend `pid` deleted the rows of `group` (a DROP) from `catalogs`:
-/// dead once its transaction commits.
+/// marked with its xid now, dead once its transaction commits.
 pub(crate) fn drop_group(store: usize, db: i64, pid: i32, group: i64, catalogs: &[i64]) {
+    let xid = crate::xids::catalog_writer(store, pid).unwrap_or(0);
+    let x = Xacts::now(store);
     let homes: std::collections::BTreeSet<i64> = catalogs.iter().map(|c| home(db, *c)).collect();
     let mut st = state();
+    for oid in catalogs {
+        let Some(cat) = st
+            .dbs
+            .get_mut(&(store, home(db, *oid)))
+            .and_then(|c| c.get_mut(oid))
+        else {
+            continue;
+        };
+        let rows: Vec<usize> = (0..cat.rows.len())
+            .filter(|i| cat.rows[*i].live && cat.rows[*i].group == group)
+            .collect();
+        for row in rows {
+            cat.delete(row, pid, xid, &x);
+        }
+    }
     let pending = st.pending.entry((store, pid)).or_default();
     for d in homes {
         pending.push(Pending::Dropped(d, group));
@@ -209,9 +422,9 @@ pub(crate) fn drop_group(store: usize, db: i64, pid: i32, group: i64, catalogs: 
 /// Backend `pid` dropped database `oid`: once it commits, its
 /// `pg_database` row is dead and its catalogs' heaps are gone.
 pub(crate) fn drop_database(store: usize, pid: i32, oid: i64) {
+    drop_group(store, 0, pid, oid, &[1262]);
     let mut st = state();
     let pending = st.pending.entry((store, pid)).or_default();
-    pending.push(Pending::Dropped(0, oid));
     pending.push(Pending::DroppedDatabase(oid));
 }
 
@@ -221,10 +434,27 @@ pub(crate) fn end_xact(store: usize, pid: i32, commit: bool) {
     let Some(done) = st.pending.remove(&(store, pid)) else {
         return;
     };
+    let homes: std::collections::BTreeSet<i64> = done
+        .iter()
+        .filter_map(|p| match p {
+            Pending::Created(db, _) | Pending::Dropped(db, _) => Some(*db),
+            Pending::DroppedDatabase(_) => None,
+        })
+        .collect();
+    for db in homes {
+        for cat in st
+            .dbs
+            .get_mut(&(store, db))
+            .into_iter()
+            .flat_map(|c| c.values_mut())
+        {
+            cat.settle(pid, commit);
+        }
+    }
     for p in done {
-        let (db, group, dies) = match p {
-            Pending::Created(db, g) => (db, g, !commit),
-            Pending::Dropped(db, g) => (db, g, commit),
+        let (db, group, dies, aborted) = match p {
+            Pending::Created(db, g) => (db, g, !commit, true),
+            Pending::Dropped(db, g) => (db, g, commit, false),
             Pending::DroppedDatabase(db) => {
                 if commit {
                     st.dbs.remove(&(store, db));
@@ -239,6 +469,11 @@ pub(crate) fn end_xact(store: usize, pid: i32, commit: bool) {
             for cat in cats.values_mut() {
                 for r in cat.rows.iter_mut().filter(|r| r.group == group) {
                     r.live = false;
+                    if aborted {
+                        for (ctid, len) in &r.versions {
+                            cat.heap.abort_insert(*ctid, *len);
+                        }
+                    }
                 }
             }
         }
@@ -310,7 +545,7 @@ pub(crate) fn live_places(
         .filter(|r| r.live)
         .filter_map(|r| {
             let (_, key) = r.keys.iter().find(|(i, _)| *i == index)?;
-            Some((key.clone(), r.at))
+            Some((key.clone(), r.at().0))
         })
         .collect()
 }
@@ -566,6 +801,7 @@ pub(crate) fn proc_len(p: &ProcRow) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::heap_page::Lp;
 
     #[test]
     fn a_rows_length_is_postgresqls() {
@@ -748,6 +984,238 @@ mod tests {
         drop_group(store, 5, 2, 16385, &[2610]);
         end_xact(store, 2, true);
         assert!(rows(store, 5, 2610, 2679, None).is_empty());
+        forget_store(store);
+    }
+
+    /// The state of `block` of `catalog`: its free space, its line
+    /// pointers and how many of them are dead.
+    fn page(store: usize, db: i64, catalog: i64, block: usize) -> (u32, u16, usize) {
+        let st = state();
+        let p = &st.dbs[&(store, db)][&catalog].heap.pages[block];
+        let dead = p.lps.values().filter(|l| matches!(l, Lp::Dead));
+        (p.free, p.nlp, dead.count())
+    }
+
+    /// The two `pg_type` rows of relation `name`, whose oids start at `oid`.
+    fn types(oid: i64, name: &str) -> Vec<Write> {
+        let row = |oid: i64, name: String| Write {
+            catalog: 1247,
+            len: TYPE_LEN,
+            keys: vec![
+                (2703, vec![Bson::Int64(oid)]),
+                (2704, vec![Bson::String(name), Bson::Int64(2200)]),
+            ],
+            update_of: None,
+        };
+        vec![row(oid, name.into()), row(oid + 1, format!("_{name}"))]
+    }
+
+    #[test]
+    fn pg_types_page_is_postgresqls_after_each_cycle_of_ddl() {
+        // Block 14 of `pg_type` after each cycle of
+        // `test_rp_catalog_reads.py`'s SETUP, WARM and TEARDOWN in a fresh
+        // database, read from the heap file of a private PostgreSQL 15.20
+        // cluster (2026-11-30, two recordings identical): free space, line
+        // pointers, dead ones. Each cycle's six rows take new line
+        // pointers, pruning giving back the dead rows' space only.
+        let store = 0x5eed_0004;
+        let measured: [(u32, u16, usize); 20] = [
+            (5348, 15, 0),
+            (4220, 21, 0),
+            (3092, 27, 0),
+            (1964, 33, 0),
+            (836, 39, 0),
+            (5228, 45, 30),
+            (4100, 51, 30),
+            (2972, 57, 30),
+            (1844, 63, 30),
+            (5132, 69, 54),
+            (4004, 75, 54),
+            (2876, 81, 54),
+            (1748, 87, 54),
+            (5036, 93, 78),
+            (3908, 99, 78),
+            (2780, 105, 78),
+            (1652, 111, 78),
+            (4940, 117, 102),
+            (3812, 123, 102),
+            (2684, 129, 102),
+        ];
+        for (cycle, expected) in measured.iter().enumerate() {
+            let pid = cycle as i32 + 1;
+            let first = 20_000 + cycle as i64 * 10;
+            let made = [(first, "rpc_t"), (first + 2, "rpc_p"), (first + 4, "rpc_v")];
+            for (oid, name) in made {
+                write(store, 5, pid, oid, &types(oid, name));
+                end_xact(store, pid, true);
+            }
+            for (oid, _) in made.iter().rev() {
+                drop_group(store, 5, pid, *oid, &[1247]);
+                end_xact(store, pid, true);
+            }
+            assert_eq!(page(store, 5, 1247, 14), *expected, "cycle {}", cycle + 1);
+        }
+        let (_, blocks) = heap_state(store, 5, 1247).expect("written");
+        assert_eq!(blocks, 15);
+        forget_store(store);
+    }
+
+    /// `pg_type` with a dropped row on its last page, that page short of
+    /// space, deleted as xid 100 by backend 1, whose transaction is open.
+    fn one_dropped() -> Catalog {
+        let mut cats = HashMap::new();
+        let cat = catalog(&mut cats, 1247).expect("pg_type");
+        let x = Xacts {
+            running: HashSet::new(),
+            horizon: 100,
+        };
+        for w in &types(20_000, "a") {
+            insert(cat, 1, 20_000, w, &x);
+        }
+        cat.heap.pages[14].free = 500;
+        let x = Xacts {
+            running: HashSet::from([100]),
+            horizon: 100,
+        };
+        cat.delete(0, 1, 100, &x);
+        cats.remove(&1247).expect("pg_type")
+    }
+
+    #[test]
+    fn a_dead_rows_space_waits_for_its_deleter_and_the_horizon() {
+        let mut cat = one_dropped();
+        let at = cat.rows[0].ctid;
+        let xacts = |running: &[u64], horizon: u64| Xacts {
+            running: running.iter().copied().collect(),
+            horizon,
+        };
+        // Its deleter still runs; then it has committed, but a snapshot
+        // that may see the row holds the horizon back.
+        cat.fetch(at, &xacts(&[100], 100));
+        assert_eq!(cat.heap.pages[14].free, 500);
+        cat.settle(1, true);
+        cat.rows[0].live = false;
+        cat.fetch(at, &xacts(&[], 100));
+        assert_eq!(cat.heap.pages[14].free, 500);
+        // A lookup of its name meets it each time until it is dead to all.
+        let key = cat.rows[0].keys[1].1.clone();
+        let filed = (2704, lead(&key));
+        cat.look_up(2704, &key, &xacts(&[], 100));
+        assert_eq!(cat.by_lead[&filed], vec![0]);
+        cat.look_up(2704, &key, &xacts(&[], 101));
+        assert_eq!(cat.heap.pages[14].free, 500 + TYPE_LEN);
+        assert!(cat.by_lead[&filed].is_empty());
+    }
+
+    #[test]
+    fn a_rolled_back_drop_leaves_its_row_where_it_is() {
+        let mut cat = one_dropped();
+        let at = cat.rows[0].ctid;
+        // Another backend's end settles nothing of backend 1's.
+        cat.settle(2, true);
+        cat.settle(1, false);
+        let x = Xacts {
+            running: HashSet::new(),
+            horizon: 200,
+        };
+        cat.fetch(at, &x);
+        assert_eq!(cat.heap.pages[14].free, 500);
+        assert!(!cat.heap.pages[14]
+            .lps
+            .values()
+            .any(|l| matches!(l, Lp::Dead)));
+    }
+
+    #[test]
+    fn a_rolled_back_creates_space_waits_for_another_rows_prune() {
+        // `heap_insert` sets no prune xid: a page whose only dead rows are
+        // an aborted transaction's is not pruned, until a deleted row on
+        // it calls for it, and then both go.
+        let mut cats = HashMap::new();
+        let cat = catalog(&mut cats, 1247).expect("pg_type");
+        let xacts = |running: &[u64], horizon: u64| Xacts {
+            running: running.iter().copied().collect(),
+            horizon,
+        };
+        for (oid, name) in [(20_000, "a"), (20_010, "b")] {
+            for w in &types(oid, name) {
+                insert(cat, 1, oid, w, &xacts(&[], 100));
+            }
+        }
+        for row in [2, 3] {
+            let (at, len) = cat.rows[row].at();
+            cat.heap.abort_insert(at, len);
+            cat.rows[row].live = false;
+        }
+        let at = cat.rows[0].ctid;
+        let dead = |cat: &Catalog| {
+            let lps = cat.heap.pages[14].lps.values();
+            lps.filter(|l| matches!(l, Lp::Dead)).count()
+        };
+        cat.heap.pages[14].free = 500;
+        cat.fetch(at, &xacts(&[], 100));
+        assert_eq!(dead(cat), 0);
+        // A DROP's own reads of the page come while it still runs.
+        for row in [0, 1] {
+            cat.delete(row, 3, 100, &xacts(&[100], 100));
+        }
+        assert_eq!(dead(cat), 0);
+        cat.settle(3, true);
+        cat.fetch(at, &xacts(&[], 101));
+        assert_eq!(
+            (cat.heap.pages[14].free, dead(cat)),
+            (500 + 4 * TYPE_LEN, 4)
+        );
+    }
+
+    #[test]
+    fn a_scan_prunes_only_the_pages_it_reads() {
+        let store = 0x5eed_0005;
+        write(store, 5, 1, 20_000, &types(20_000, "a"));
+        end_xact(store, 1, true);
+        drop_group(store, 5, 2, 20_000, &[1247]);
+        end_xact(store, 2, true);
+        {
+            let mut st = state();
+            let cat = st.dbs.get_mut(&(store, 5)).and_then(|c| c.get_mut(&1247));
+            cat.expect("written").heap.pages[14].free = 500;
+        }
+        read(store, 5, 1247, Some(&[0]));
+        assert_eq!(page(store, 5, 1247, 14).2, 0);
+        read(store, 5, 1247, None);
+        let (free, _, dead) = page(store, 5, 1247, 14);
+        assert_eq!((free, dead), (500 + 2 * TYPE_LEN, 2));
+        forget_store(store);
+    }
+
+    #[test]
+    fn pruning_redirects_a_hot_chains_root_to_its_live_version() {
+        let store = 0x5eed_0006;
+        let class = |update_of| Write {
+            catalog: PG_CLASS,
+            len: CLASS_LEN,
+            keys: vec![(2662, vec![Bson::Int64(16385)])],
+            update_of,
+        };
+        write(store, 5, 1, 16385, &[class(None), class(Some((0, true)))]);
+        end_xact(store, 1, true);
+        let at = |index| live_places(store, 5, PG_CLASS, index);
+        assert_eq!(at(2662), vec![(vec![Bson::Int64(16385)], 3)]);
+        {
+            let mut st = state();
+            let cat = st.dbs.get_mut(&(store, 5)).and_then(|c| c.get_mut(&1259));
+            cat.expect("written").heap.pages[0].free = 500;
+        }
+        read(store, 5, PG_CLASS, Some(&[0]));
+        {
+            let st = state();
+            let heap = &st.dbs[&(store, 5)][&PG_CLASS].heap;
+            assert_eq!(heap.pages[0].lps.get(&2), Some(&Lp::Redirect(3)));
+            assert_eq!(heap.pages[0].free, 500 + CLASS_LEN);
+        }
+        // Its entry still points at the root, its version is where it was.
+        assert_eq!(rows(store, 5, PG_CLASS, 2662, None)[0].1, 2);
+        assert_eq!(at(2662)[0].1, 3);
         forget_store(store);
     }
 
