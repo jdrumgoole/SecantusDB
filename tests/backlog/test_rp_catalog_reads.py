@@ -2030,6 +2030,219 @@ def test_a_catalog_joins_method_decides_its_reads(tmp_path: Any) -> None:
         assert (name, compare(got[name])) == (name, compare(want))
 
 
+# RP-290, a view's rules: what a PREPARE, which analyses and rewrites its
+# query and plans nothing, reads of them. Measured on private PostgreSQL
+# 15.20 clusters (`initdb -U postgres --locale=C -E UTF8`, `autovacuum =
+# off`), twice on one and once on a fresh one, the three the same.
+# `pg_toast_2618` and its index (by oid, as the observer lists only
+# `pg_catalog`) are here too: a rule whose `ev_action` PostgreSQL moved out
+# of line is fetched through them.
+RULE_VIEWS = [
+    "create view rpc_left as select a.id, b.y from rpc_t a left join rpc_p b on a.id = b.x",
+    "create view rpc_sub as select x from rpc_p "
+    "where x in (select a.id from rpc_t a join rpc_t b on a.id = b.id)",
+    "create view rpc_cte as with q as (select a.id from rpc_t a join rpc_p b on a.id = b.x) "
+    "select id from q",
+    "create view rpc_nest as select s.id, t.y from rpc_left s join rpc_p t on t.x = s.id",
+    "create view rpc_wide as select "
+    + ", ".join(f"id + {i} as c{i}" for i in range(120))
+    + " from rpc_t",
+]
+RULE_QUERIES = {
+    "a small rule": "select 1 from pg_locks",
+    "three rules": "select 1 from pg_settings",
+    "a rule out of line": "select 1 from pg_tables",
+    "a rule of five chunks": "select 1 from pg_indexes",
+    "a view of a view": "select 1 from pg_user",
+    "a function's columns in a join": "select 1 from pg_stat_activity",
+    "the statistics view": "select seq_scan from pg_stat_user_tables where relname = 'rpc_p'",
+    "a user's table": "select v from rpc_t where id = 1",
+    "a user's join": "select id from rpc_left",
+    "a user's sublink": "select x from rpc_sub",
+    "a user's CTE": "select id from rpc_cte",
+    "a user's view of a view": "select id from rpc_nest",
+    "a user's rule out of line": "select c0 from rpc_wide",
+}
+
+
+def rule_reads(dsn: str) -> dict[str, dict[str, list[int]]]:
+    """What a PREPARE of each of `RULE_QUERIES` reads in a new session."""
+    with _connect(dsn, "setup") as c:
+        for s in SETUP + RULE_VIEWS:
+            c.execute(s)
+    with _connect(dsn, "warm") as c:
+        for s in WARM:
+            c.execute(s)
+        for view in RULE_VIEWS:
+            c.execute(f"select * from {view.split()[2]}")
+    obs = Observer(dsn)
+    obs.names |= {2838: "pg_toast_2618", 2839: "pg_toast_2618_index"}
+    obs.query = obs.query.replace("(values ", "(values (2838),(2839),", 1)
+    out = {}
+    try:
+        obs.snap()
+        for name, query in RULE_QUERIES.items():
+            steps = ["a|", "mark", f"a|prepare p as {query}", "mark"]
+            out[name] = run_scenario(dsn, obs, steps)[1]
+    finally:
+        obs.conn.close()
+        with _connect(dsn, "teardown") as c:
+            for view in reversed(RULE_VIEWS):
+                c.execute(f"drop view if exists {view.split()[2]}")
+            for s in TEARDOWN:
+                c.execute(s)
+    return out
+
+
+RULE_READS: dict[str, dict[str, list[int]]] = {
+    "a small rule": {
+        "pg_attribute_relid_attnum_index": [1, 16, 16],
+        "pg_class_oid_index": [1, 1, 1],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "three rules": {
+        "pg_attribute_relid_attnum_index": [1, 17, 17],
+        "pg_class_oid_index": [1, 1, 1],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 3, 3],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a rule out of line": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [49, 59, 59],
+        "pg_class_oid_index": [4, 4, 4],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 2, 2],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a rule of five chunks": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [70, 77, 77],
+        "pg_class_oid_index": [4, 4, 4],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 5, 5],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a view of a view": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [23, 42, 42],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [2, 2, 2],
+        "pg_toast_2618_index": [1, 2, 2],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a function's columns in a join": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [35, 59, 59],
+        "pg_class_oid_index": [4, 4, 4],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_proc_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 3, 3],
+        "pg_type_oid_index": [9, 9, 9],
+    },
+    "the statistics view": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [66, 113, 113],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_operator_oid_index": [1, 1, 1],
+        "pg_operator_oprname_l_r_n_index": [1, 1, 1],
+        "pg_proc_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [2, 2, 2],
+        "pg_toast_2618_index": [2, 5, 5],
+        "pg_type_oid_index": [3, 3, 3],
+    },
+    "a user's table": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [1, 2, 2],
+        "pg_class_oid_index": [2, 2, 2],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_operator_oid_index": [1, 1, 1],
+        "pg_operator_oprname_l_r_n_index": [1, 1, 1],
+        "pg_proc_oid_index": [1, 1, 1],
+        "pg_type_oid_index": [2, 2, 2],
+    },
+    "a user's join": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [7, 10, 10],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's sublink": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [5, 7, 7],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's CTE": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [7, 9, 9],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's view of a view": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [10, 14, 14],
+        "pg_class_oid_index": [6, 6, 6],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [2, 2, 2],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's rule out of line": {
+        "pg_am": [1, 1, 0],
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [8, 131, 131],
+        "pg_class_oid_index": [6, 6, 6],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 3, 3],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+}
+
+
+@pytest.mark.backlog_fixed("RP-290")
+def test_a_views_rules_are_read_and_rewritten(rust_pg: Any) -> None:
+    """RP-290, in part: a system view's descriptor counted one `pg_rewrite`
+    row and nothing else of its rule, and a PREPARE counted nothing. Each
+    rule is read, its `ev_action` fetched from `pg_toast_2618` when it was
+    moved out of line, and its query rewritten: its relations opened, its
+    joins' columns checked (`AcquireRewriteLocks`), its tables' row
+    security, and on into the views, subqueries, CTEs and sublinks it
+    holds."""
+    assert rule_reads(_dsn(rust_pg)) == RULE_READS
+
+
 @pytest.mark.backlog_fixed("RP-316")
 def test_a_built_in_catalogs_first_reads(rust_pg: Any) -> None:
     """RP-316: a new session's first reads of a built-in catalog were not

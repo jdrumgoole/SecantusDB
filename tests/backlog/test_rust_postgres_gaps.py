@@ -3122,14 +3122,15 @@ def test_a_two_table_join_order_by_a_first_key_the_where_fixes(pg: Any) -> None:
     assert got == ("ok", [(2,), (9,), (16,), (23,), (30,)])
 
 
-@pytest.mark.backlog("RP-028")
+@pytest.mark.backlog_fixed("RP-028")
 def test_a_four_table_join_on_a_key_the_where_fixes(pg: Any) -> None:
     """PostgreSQL 15.20, four 20-row tables never analysed: `t0 JOIN t1 ON
     t0.b = t1.a JOIN t2 ON t0.c = t2.a JOIN t3 ON t1.b = t3.a WHERE t1.b =
     2` leaves t0.a 16, 2, 9. The class {t1.b, t3.a} holds the constant, so
     each member is restricted in its scan and no clause joins them
-    (`generate_base_implied_equalities_const`), which the search declines:
-    the join planned for every row leaves 2, 9, 16."""
+    (`generate_base_implied_equalities_const`). The join planned for every
+    row left 2, 9, 16; since RP-1227's streamed join (2026-11-30) the rows
+    come out in PostgreSQL's order, here and in 31 more shapes measured."""
     pg.execute("begin")
     try:
         _rp028_tables(pg, "rp028_j", 4, 20)

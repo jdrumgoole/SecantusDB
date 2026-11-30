@@ -692,6 +692,43 @@ fn data_size(fixed: u32, vars: &[(Varlena, Form, u32)]) -> u32 {
 /// then the biggest left in line are moved out until it fits. `None`
 /// when a value that must be compressed has no bytes to compress.
 pub(crate) fn row_len(natts: u32, nulls: bool, fixed: u32, vars: &[Varlena]) -> Option<u32> {
+    let (hoff, cols) = toast_pass(natts, nulls, fixed, vars)?;
+    Some((hoff + data_size(fixed, &cols) + 7) & !7)
+}
+
+/// The bytes each value [`row_len`]'s TOAST pass moves out of line keeps in
+/// the TOAST table (`toast_save_datum`'s `data_todo`: compressed or not,
+/// less its 4-byte header), in column order.
+pub(crate) fn toasted_sizes(
+    natts: u32,
+    nulls: bool,
+    fixed: u32,
+    vars: &[Varlena],
+) -> Option<Vec<u32>> {
+    let (_, cols) = toast_pass(natts, nulls, fixed, vars)?;
+    Some(
+        cols.iter()
+            .filter(|(_, form, _)| *form == Form::External)
+            .map(|(_, _, size)| size - 4)
+            .collect(),
+    )
+}
+
+/// The rows `toast_save_datum` cuts a value of `size` bytes into
+/// (`TOAST_MAX_CHUNK_SIZE`, 1996 bytes for 8 kB pages).
+pub(crate) fn toast_chunks(size: u32) -> i64 {
+    i64::from(size.div_ceil(1996))
+}
+
+/// A row's header length and its variable-width columns as
+/// `heap_toast_insert_or_update` leaves them.
+#[allow(clippy::type_complexity)]
+fn toast_pass<'a>(
+    natts: u32,
+    nulls: bool,
+    fixed: u32,
+    vars: &[Varlena<'a>],
+) -> Option<(u32, Vec<(Varlena<'a>, Form, u32)>)> {
     let bitmap = if nulls { natts.div_ceil(8) } else { 0 };
     let hoff = (23 + bitmap + 7) & !7;
     let mut cols: Vec<(Varlena, Form, u32)> = vars
@@ -745,7 +782,7 @@ pub(crate) fn row_len(natts: u32, nulls: bool, fixed: u32, vars: &[Varlena]) -> 
             cols[i].1 = Form::External;
         }
     }
-    Some((hoff + data_size(fixed, &cols) + 7) & !7)
+    Some((hoff, cols))
 }
 
 /// The fixed-width columns of a `pg_proc` row, `oid` to `prorettype`.

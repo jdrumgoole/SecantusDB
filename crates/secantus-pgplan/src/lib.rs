@@ -41831,6 +41831,44 @@ pub const INTERVAL_DAYS: &str = "__ivl_day";
 pub const INTERVAL_MICROS: &str = "__ivl_us";
 
 impl Interval {
+    /// `interval_pl`: each field added, 22008 where one overflows.
+    fn plus(&self, other: &Interval) -> Result<Interval> {
+        Self::in_range(
+            self.months.checked_add(other.months),
+            self.days.checked_add(other.days),
+            self.micros.checked_add(other.micros),
+        )
+    }
+
+    /// `interval_mi`.
+    fn minus(&self, other: &Interval) -> Result<Interval> {
+        Self::in_range(
+            self.months.checked_sub(other.months),
+            self.days.checked_sub(other.days),
+            self.micros.checked_sub(other.micros),
+        )
+    }
+
+    /// `interval_um`.
+    fn negated(&self) -> Result<Interval> {
+        Self::in_range(
+            self.months.checked_neg(),
+            self.days.checked_neg(),
+            self.micros.checked_neg(),
+        )
+    }
+
+    fn in_range(months: Option<i32>, days: Option<i32>, micros: Option<i64>) -> Result<Interval> {
+        match (months, days, micros) {
+            (Some(months), Some(days), Some(micros)) => Ok(Interval {
+                months,
+                days,
+                micros,
+            }),
+            _ => Err(Error::DatetimeFieldOverflow("interval out of range".into())),
+        }
+    }
+
     /// The value ordering and equality use: 30-day months, 24-hour days.
     /// Probed — `'1 mon'::interval = '30 days'::interval` is true.
     pub fn comparable_micros(&self) -> i128 {
@@ -41907,11 +41945,15 @@ pub fn interval_aggregate(values: &[&Bson], avg: bool) -> Option<Result<Bson>> {
     if !avg {
         return Some(Ok(total));
     }
-    Some(eval_binary(
-        "/",
+    Some(interval_mean(
         total,
-        Bson::Int64(i64::try_from(values.len()).unwrap_or(i64::MAX)),
+        i64::try_from(values.len()).unwrap_or(i64::MAX),
     ))
+}
+
+/// The mean of `count` intervals that add up to `total` (`interval_div`).
+pub fn interval_mean(total: Bson, count: i64) -> Result<Bson> {
+    eval_binary("/", total, Bson::Int64(count))
 }
 
 /// `bit_and` / `bit_or` / `bit_xor` over bit strings: `op` is `&`, `|` or
@@ -46910,12 +46952,8 @@ pub(crate) fn eval_binary(op: &str, lhs: Bson, rhs: Bson) -> Result<Bson> {
         let sign = if op == "-" { -1 } else { 1 };
         match (Interval::from_bson(&lhs), Interval::from_bson(&rhs)) {
             (Some(a), Some(b)) => {
-                return Ok(Interval {
-                    months: a.months + sign as i32 * b.months,
-                    days: a.days + sign as i32 * b.days,
-                    micros: a.micros + sign * b.micros,
-                }
-                .to_bson());
+                let out = if op == "-" { a.minus(&b) } else { a.plus(&b) };
+                return out.map(Interval::to_bson);
             }
             (None, Some(iv)) if is_time_text(&lhs) => {
                 return datetime::time_plus(&lhs, &iv, sign);
@@ -52314,12 +52352,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 }
                 "-" if Interval::from_bson(&rhs).is_some() => {
                     let iv = Interval::from_bson(&rhs).expect("checked");
-                    return Ok(Interval {
-                        months: -iv.months,
-                        days: -iv.days,
-                        micros: -iv.micros,
-                    }
-                    .to_bson());
+                    return iv.negated().map(Interval::to_bson);
                 }
                 "-" => Bson::Int32(0),
                 "+" => return Ok(rhs),

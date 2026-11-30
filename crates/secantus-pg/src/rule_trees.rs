@@ -89,14 +89,7 @@ impl PgHandler {
     /// `CREATE VIEW` take over a second (RP-336). `pg_namespace` is read
     /// whole each time, since `public` (oid 2200) can be renamed or dropped.
     pub(crate) fn rule_catalog(&self) -> PgWireResult<CatalogData> {
-        static SYSTEM: OnceLock<CatalogData> = OnceLock::new();
-        let system = match SYSTEM.get() {
-            Some(s) => s,
-            None => {
-                let s = self.rule_catalog_data(true)?;
-                SYSTEM.get_or_init(|| s)
-            }
-        };
+        let system = self.system_rule_catalog()?;
         let user = self.rule_catalog_data(false)?;
         let mut d = system.clone();
         d.namespaces = user.namespaces;
@@ -117,6 +110,20 @@ impl PgHandler {
         d.database = user.database;
         d.encoding = user.encoding;
         Ok(d)
+    }
+
+    /// PostgreSQL's own objects' rows, read once per process for the
+    /// system rules' trees and every analysis after: reading them is most
+    /// of what either costs.
+    fn system_rule_catalog(&self) -> PgWireResult<&'static CatalogData> {
+        static SYSTEM: OnceLock<CatalogData> = OnceLock::new();
+        match SYSTEM.get() {
+            Some(s) => Ok(s),
+            None => {
+                let s = self.rule_catalog_data(true)?;
+                Ok(SYSTEM.get_or_init(|| s))
+            }
+        }
     }
 
     /// One half of [`Self::rule_catalog`]'s rows: `system` keeps
@@ -419,8 +426,8 @@ impl PgHandler {
         if let Some(t) = TREES.get() {
             return Arc::clone(t);
         }
-        let data = match self.rule_catalog_data(true) {
-            Ok(d) => d,
+        let data = match self.system_rule_catalog() {
+            Ok(d) => d.clone(),
             Err(e) => {
                 // Not cached: the next read of pg_rewrite tries again.
                 eprintln!("secantusd-pg: the system rules' pg_rewrite trees were not built: {e:?}");

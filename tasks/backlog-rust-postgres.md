@@ -921,7 +921,11 @@ one beside it.
     `--then`) has one of two causes. A WHERE constant on a column a
     clause reads puts the constant in that clause's class, so each member
     is restricted in its scan and no clause joins them: the search
-    declines (`four_table_chain`), with or without an ORDER BY. And an
+    declines (`four_table_chain`), with or without an ORDER BY (since
+    2026-11-30, RP-1227's streamed join, such a join with NO ORDER BY
+    leaves PostgreSQL's rows in its order: 32 shapes at 20 and 40 rows,
+    interleaved duplicates in any of the four tables included, on a
+    private 15.20; its EXPLAIN is still not PostgreSQL's plan). And an
     ORDER BY whose first key the WHERE fixes is sorted by the key after
     it, or by nothing, where the search takes it for a real key.
     Declined still, and wrong where ties decide: those two; a later key
@@ -933,7 +937,7 @@ one beside it.
     two-table join with a subquery side.
   - Sorts that spill to disk runs are not PostgreSQL's merge.
   Backlog-ID: RP-028
-  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes, tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_join_on_a_key_the_where_fixes
+  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes
 
 - [ ] **OPEN — RUST pgserver on LINUX: psycopg's timing tests fail in CI
       and pass on macOS (first measured 2026-10-12).** No Linux lane ran
@@ -1300,35 +1304,53 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **A select over a join whose order is searched, and some aggregates
-      over a join, still hold every joined row.** PostgreSQL holds a join's
-      inner side and an aggregate's transition states, never an input row
-      (a DISTINCT aggregate sorts its input within `work_mem`, on disk past
-      it). Every aggregate with a transition state (`agg_state.rs`:
-      `count`, `min` / `max`, `bool_and` / `bool_or`, a numeric `sum` /
-      `avg`, each with any argument and FILTER) now holds no row, grouped
-      or not, over a streamed join or plain subqueries over one. Still
-      held, each measured on a fresh debug server (2026-11-30):
-      - An aggregate with no state there, computed from its rows by
-        `compute_aggregate`: `stddev(e.a)` over the 194,950 rows of
-        `e.a > f.a` (2,000 x 100) rose 284 MB, and so for the other
-        families of `aggregates.rs`, each of which needs its own
-        transition function. A GROUP BY with one holds its input up to
-        64 MB ENCODED (`grouped_in_bounded_memory_from`).
-      - `count(distinct e.a)` over the same join (+107 MB): DISTINCT, and
-        an aggregate's own ORDER BY, need the sort `nodeAgg.c` gives them.
-      - A plain select over a join whose order is searched
-        (`three_table_plan`), which `prepared_join_rows` declines to
-        stream: the chain `e join e e3 on e.a < e3.a join zs on e3.a >
-        zs.a` over 200 and 10 analysed rows rose 234 MB for 198,835 rows.
-        RP-919's `test_a_chain_of_inequality_joins_runs_in_the_searched_order`
-        builds 4,994,835 (3.6 GB) to read five.
-      Also slow, not only large: `count(*)` over that chain's 4,994,835
-      rows rises 5 MB but takes 48 s in a debug build, where PostgreSQL
-      takes 0.4 s. A narrow join hands on all the rows 256 left rows make
-      at once, so 400,000 rows of 200 matches each rose 47 MB.
-      Verify: tests/backlog/test_rp_join_memory.py::test_an_aggregate_without_a_state_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_distinct_aggregate_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_select_over_a_searched_join_does_not_hold_its_rows
+- [ ] **A sort over a join, and an aggregate's collected values, still hold
+      far more memory than PostgreSQL does.** No aggregate but `sum(money)`
+      holds an input row: each has a transition state (`agg_state.rs`), one
+      with DISTINCT or an ORDER BY sorts its arguments alone, on disk past
+      32 MB, and a join of three to eight tables whose order is searched
+      streams its last join to a select with no LIMIT or ORDER BY and to an
+      aggregate. Still held, each measured on a fresh debug server
+      (2026-11-30):
+      - A select's ORDER BY over a join. A run is 16 MB of rows counted
+        ENCODED (`RunBuilder`, `try_stream_join_select`), about fifteen
+        times that decoded: the 194,950 rows of `e.a > f.a` (2,000 x 100)
+        sorted in memory rose 224 MB. PostgreSQL sorts them on disk
+        (`external merge`, 3,448 kB). A run counted decoded must still hold
+        as many rows as PostgreSQL's `work_mem` does (about 47,000 narrow
+        ones), or ties it leaves where its quicksort does would move.
+      - A select over a searched join with an ORDER BY or a LIMIT, read
+        whole: the chain `e join e e3 on e.a < e3.a join zs on e3.a > zs.a`
+        over 200 and 10 rows rose 236 MB under `ORDER BY e.a`. Its LIMIT is
+        planned apart (`GENERAL_JOIN_LIMIT`).
+      - The values `array_agg`, `string_agg`, `json_agg` and the other
+        aggregates of `TransState::Values` collect, decoded, and copied by
+        the function over them (`array_length(array_agg(e.a), 1)` +110 MB,
+        `string_agg` +120 MB, `json_agg` +162 MB). PostgreSQL's
+        `array_agg` keeps a Datum of 8 bytes for each, and the other two
+        their text.
+      - `sum(money)`, the one aggregate with no state (+119 MB).
+      - A searched join's inputs: every join below its last is held, as is
+        all of a full merge or a merge right join, whose rows are placed
+        once all are made, and all of a nested loop over a parameterized
+        join. A narrow join hands on all the rows 256 left rows make at
+        once, so 400,000 rows of 200 matches each rose 47 MB.
+      Also slow, not only large: `count(*)` over that chain of 2,000 and 10
+      rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
+      takes 0.4 s.
+      Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
+
+- [ ] **`CREATE AGGREGATE` refuses a schema-qualified state function.**
+      `create aggregate rp1.sumsq(int) (sfunc = rp1.addsq, stype = int,
+      initcond = '0')` is 42883 (`function rp1.addsq(integer, integer) does
+      not exist`) for a function that exists; PostgreSQL 15.20 creates the
+      aggregate, and `rp1.sumsq` of 1, 2, 3 is 14. `user_agg.rs` finds a
+      state or final function by its bare name (`user_fn`), so it works
+      only unqualified, with the schema on the `search_path`. Found working
+      RP-1227 (2026-11-30).
+      Verify: tests/backlog/test_rp_aggregate_states.py::test_create_aggregate_takes_a_qualified_state_function
+      Backlog-ID: RP-1513
 
 ## Found by a CI run (2026-11-07)
 
@@ -1687,9 +1709,13 @@ a regression test.
       default, constraint or non-pinned type is tied to -- every other
       subcommand, a new TOAST table and the role caches a non-superuser's
       permission checks read stop its walk, and a view that depends on a
-      dropped column is not seen: its pg_depend rows count as none), the rule
-      queries of system views (`pg_stat_*`), a join of more than two
-      relations or of a non-catalog, and a two-catalog join's plan where
+      dropped column is not seen: its pg_depend rows count as none), the
+      planning and execution of a system view's query (`pg_stat_*`; its
+      rules and their rewriting are walked), a user's rules other than a
+      view's `_RETURN`, a composite-returning or user function's row type
+      in a view's join, EXECUTE, a PREPARE of anything but a SELECT, a join
+      of more than two relations or of a non-catalog, and a two-catalog
+      join's plan where
       the walk cannot price it (a LIMIT, grouping, an ORDER BY a join key,
       a restriction the catalog estimator does not price, a full index
       scan in the join key's order, a Material inner's lazily read scan,
@@ -1698,8 +1724,12 @@ a regression test.
       rows), a pattern whose fixed prefix
       is not all of it (`^(rpc.*)$`, `LIKE 'rpc_t'`: the range conditions
       and their estimates), ILIKE and
-      `~*`, subqueries, CTEs, windows, PL/pgSQL bodies, and texts over 64
-      KiB. A pattern whose fixed prefix is all of it becoming the index's
+      `~*`, subqueries, CTEs, DISTINCT's and a set operation's sort and
+      grouping operators, USING's equality, an untyped parameter's type
+      (a FROM subquery, an EXISTS, a DISTINCT, a UNION, a JOIN USING and an
+      untyped `$1`, each in a PREPARE, read less here than on a private
+      15.20 cluster, 2026-11-30), windows, PL/pgSQL bodies, and texts over
+      64 KiB. A pattern whose fixed prefix is all of it becoming the index's
       equality, `COLLATE`'s lookups and `pg_table_is_visible` on the rows a
       scan returns are walked since 2026-11-13 (regression tests
       `tests/backlog/test_rp_catalog_reads.py::test_gap[a pattern's exact
@@ -1721,8 +1751,32 @@ a regression test.
       describe query]` and `test_a_catalog_joins_method_decides_its_reads`).
       The side's rows multiply the equality's clamped estimate by
       `pg_table_is_visible`'s selectivity, where PostgreSQL clamps the
-      product once. Measured 2026-11-25: a `pg_stat_*` view 16 counters
-      match, 22 differ.
+      product once. Since 2026-11-30 a view's rules are read and rewritten
+      as PostgreSQL does (`catalog_reads/rewrite.rs`, over the stored
+      `ev_action` trees): each `pg_rewrite` row, the `pg_toast_2618` fetch
+      of an action moved out of line, `AcquireRewriteLocks`' check of every
+      join column, row security and the nested views; and a PREPARE of a
+      SELECT is walked through its rewriting (regression test
+      `test_a_views_rules_are_read_and_rewritten`; a PREPARE of `select 1`
+      from each of the 134 system views this server answers matched a
+      private 15.20 cluster). The trees are built at a process's first use
+      of a system view, if nothing built them before: about 150 ms in a
+      release build on the M1, nearly all of it reading the catalog rows
+      the analysis needs (51 ms after a CREATE VIEW, which shares them).
+      What is left of the gap test's `select ... from pg_stat_user_tables`
+      is its planning and execution, so of the second mark's 23 counters
+      only 2 equal the literal. The plan there, the view's quals pushed
+      down into it: a Subquery Scan over a GroupAggregate over a Sort over
+      a Nested Loop. Its outer side is a Nested Loop Left Join of
+      `pg_class` (Index Scan by relname) to `pg_index` (Index Only Scan of
+      `pg_index_indrelid_index`), its inner a Seq Scan of `pg_namespace`.
+      An EXPLAIN EXECUTE after the PREPARE reads the planning alone, which
+      is how to take it a layer at a time. On a fresh cluster the
+      first run of the scenario reads `pg_index_indrelid_index` as [7, 10,
+      9], and every later one [7, 10, 10], the literal (two private 15.20
+      clusters, each the same): probably the planner's endpoint probe of an
+      all-visible page, not traced. The test runs on a fresh server, so
+      settle which answer it should hold when that counter is modelled.
       Backlog-ID: RP-290
       Verify: tests/backlog/test_rp_catalog_reads.py::test_gap[a statistics view]
 - [ ] **A catalog row DDL other than CREATE TABLE, VIEW or FUNCTION
@@ -2499,8 +2553,13 @@ a regression test.
       3): the module's server of `test_rp_found_rp1085.py`, 6 errors beside
       655 passes, no crash report. With `test_rp_found_rp1222.py` at `-n 3`
       it then passed 3 of 3, and a start takes 2.95 s without RP-1222's
-      change and 3.01 s with it (medians of 6, interleaved). Found while
-      working RP-1158.
+      change and 3.01 s with it (medians of 6, interleaved). Seen a fourth
+      time while working RP-1227 (2026-11-30, the M1, 8,424 tests of the
+      slice, differential and backlog files at `-n 3`, load average about
+      3): `own_pg` of `test_rp_join_memory.py`'s ordered-set test, 1 error
+      beside 8,420 passes. It passes alone, and 25 starts on empty stores
+      took 2.72 s (median) and 3.35 s (the longest) with RP-1227's change.
+      Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
@@ -4612,7 +4671,8 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       re-measured 2026-11-26). (The first `CREATE TABLE` of a store no
       longer adds the heap and B-tree page maps and the oid counter beside
       its own collection: they are made at server start since 2026-11-26.)
-      **Decision needed (2026-11-26):** where the tuple header goes once
+      **Decided (Joe, 2026-11-30): option (a)** below. Question was
+      (2026-11-26) where the tuple header goes once
       the stored document is the row alone. In PostgreSQL `t_xmin`,
       `t_xmax`, `t_cid` and `t_ctid` are the tuple's header, on the heap
       page beside the data; in mongod's model the record is the BSON
@@ -4641,7 +4701,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       (c) not persist it: derive xmin/ctid at open, which undoes RP-069
       (Joe, 2026-10-22: persist the per-row state).
       Recommended: (a), the only option that keeps both RP-069 and
-      decision 7.
+      decision 7. Joe chose (a) on 2026-11-30: build the private
+      header table; (b) and (c) are not to be taken. Sequence it over
+      several PRs (write path, then scans, then the MongoDB-side
+      update that drops a header); the item stays open until mongod
+      reads the table with no `__sys_*` field.
       Backlog-ID: RP-1074
       Verify: tests/backlog/test_rp_storage_model.py::test_mongod_reads_a_table_the_sql_server_wrote
 - [ ] **`pg_relation_filepath` of a system catalog is NULL.** PostgreSQL
@@ -5435,3 +5499,19 @@ analysed tables.
       `AArrayExpr`'s elements. For the others it may also have no slot.
       Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
       Backlog-ID: RP-1505
+- [ ] **A join of set-returning functions or VALUES runs in FROM order.**
+      PostgreSQL 15.20 sizes `generate_series(1, 3)` at 3 rows through its
+      support function (`generate_series_int4_support`) and a `VALUES` list
+      at its length, and its join search puts the smaller side outermost:
+      `select i, d from generate_series(1, 3) i, generate_series(1, 2) d`
+      is a Nested Loop over `d` and leaves `(1,1), (2,1), (3,1), (1,2),
+      (2,2), (3,2)`; written the other way round, or with the larger side
+      second, FROM order and the cost agree. This server nests the items in
+      the order written, so it leaves `(1,1), (1,2), (2,1), ...`. The same
+      for `CROSS JOIN`, `JOIN ... ON true`, a `VALUES` list beside a
+      function, and three functions. Rows come out in another order with no
+      ORDER BY, and `INSERT ... SELECT` from such a join stores them in that
+      order. Found 2026-11-30 while checking RP-028 (a probe built its
+      duplicate rows with one).
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_join_of_two_functions_puts_the_smaller_outermost
+      Backlog-ID: RP-1521

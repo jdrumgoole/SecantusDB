@@ -37,6 +37,7 @@
 //! does not walk counts what it reached.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use bson::Bson;
 use pg_query::protobuf as pb;
@@ -50,6 +51,7 @@ use crate::catcache::{Backend, Cache, Counter, Inval, Key, Scan, K};
 use crate::PgHandler;
 
 mod catalog_join;
+mod rewrite;
 
 /// A relation as the model reads it.
 #[derive(Debug, Clone, Default)]
@@ -153,6 +155,9 @@ const STATISTIC_INDEX: i64 = 2696;
 /// on such an object is recorded.
 const FIRST_UNPINNED_OBJECT_ID: i64 = 12000;
 
+/// `FirstNormalObjectId`: a user's objects start here.
+const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
+
 /// How deep an expression is walked.
 const MAX_DEPTH: u32 = 400;
 
@@ -245,6 +250,12 @@ pub(crate) struct Model<'a> {
     /// walked (`inline_function`'s `active_fns`).
     depth: u32,
     active_fns: Vec<i64>,
+    /// The views whose queries are being rewritten
+    /// (`fireRIRrules`' `activeRIRs`).
+    active_views: Vec<i64>,
+    /// Walking a PREPARE, which analyses and rewrites its query and plans
+    /// nothing.
+    analyze_only: bool,
     /// The relations a DDL statement changes, as they stood before it ran
     /// (the walk runs after it).
     pre: Vec<Rel>,
@@ -422,6 +433,8 @@ impl<'a> Model<'a> {
             silent: 0,
             depth: 0,
             active_fns: Vec::new(),
+            active_views: Vec::new(),
+            analyze_only: false,
             pre: Vec::new(),
             merge_clauses: Vec::new(),
             cold_shared: false,
@@ -478,6 +491,21 @@ impl<'a> Model<'a> {
         let r = self.h.cr_relation_in(nsp, name);
         self.facts(|m| m.rels.insert(k, r.clone()));
         r
+    }
+
+    /// The relation `oid`: one of PostgreSQL's own, or a user's.
+    fn rel_by_oid(&mut self, oid: i64) -> Option<Rel> {
+        if oid < FIRST_NORMAL_OBJECT_ID {
+            return self.catalog_rel(oid);
+        }
+        let (names, _) = self.h.relation_names_of_oid(oid)?;
+        names.into_iter().find_map(|key| {
+            let (nsp, name) = match key.split_once('.') {
+                None => (PUBLIC, key.as_str()),
+                Some((schema, name)) => (self.h.cr_namespace_oid(schema)?, name),
+            };
+            self.rel_in(nsp, name).filter(|r| r.oid == oid)
+        })
     }
 
     fn catalog_rel(&mut self, oid: i64) -> Option<Rel> {
@@ -937,8 +965,7 @@ impl<'a> Model<'a> {
             self.ct.index(2665, vec![K::O(rel.oid)], rel.checks);
         }
         if rel.kind == 'v' {
-            // `RelationBuildRuleLock`: the view's one rule.
-            self.ct.index(2693, vec![K::O(rel.oid)], 1);
+            self.build_rule_lock(rel);
         }
     }
 
@@ -1674,6 +1701,9 @@ impl<'a> Model<'a> {
             return None;
         }
         let ops = self.type_cache(typ, TC_LT | TC_EQ | TC_GT | TC_HASHPROC);
+        if self.analyze_only {
+            return None;
+        }
         let sortop = if desc { ops.gt } else { ops.lt };
         self.amop_list(sortop);
         self.amop_list(ops.eq);
@@ -1717,6 +1747,23 @@ impl<'a> Model<'a> {
             N::ExplainStmt(e) => {
                 if let Some(q) = node(&e.query) {
                     self.statement(q);
+                }
+            }
+            // `PrepareQuery`: a SELECT's analysis and rewriting, and its
+            // result's types (`PlanCacheComputeResultDesc`).
+            N::PrepareStmt(p) => {
+                if let Some(N::SelectStmt(s)) = node(&p.query) {
+                    self.params = p
+                        .argtypes
+                        .iter()
+                        .filter_map(|t| match t.node.as_ref() {
+                            Some(N::TypeName(t)) => self.type_name(t),
+                            _ => None,
+                        })
+                        .collect();
+                    self.analyze_only = true;
+                    self.select(s, true);
+                    self.analyze_only = false;
                 }
             }
             _ => {}
@@ -2153,6 +2200,16 @@ impl<'a> Model<'a> {
         for f in &s.from_clause {
             self.range_item(f, &mut scope);
         }
+        // `fireRIRrules`: each table's row security (`check_enable_rls`),
+        // which a built-in relation (below `FirstNormalObjectId`) has none
+        // of.
+        for (_, rel) in &scope.rels {
+            self.row_security(rel);
+        }
+        // A view's query is stored analysed, and a PREPARE plans nothing.
+        if self.stored && self.analyze_only {
+            return Vec::new();
+        }
         // The target list.
         let aggs_before = self.aggs;
         let mut out_types = Vec::new();
@@ -2277,7 +2334,7 @@ impl<'a> Model<'a> {
             self.needs.entry(rel.oid).or_default().order = o.clone();
         }
         let deferred = order.as_ref().is_some_and(|o| !o.is_empty());
-        if !deferred {
+        if !deferred && !self.analyze_only {
             for (f, t) in pending.drain(..) {
                 self.sort_support(f, t);
             }
@@ -2290,6 +2347,14 @@ impl<'a> Model<'a> {
         {
             let t = self.expr(l, &scope, true);
             self.coerce(t, INT8, COERCION_IMPLICIT);
+        }
+        if self.analyze_only {
+            if top {
+                for t in &out_types {
+                    self.type_oid(*t);
+                }
+            }
+            return out_types;
         }
         // The planner, per base relation (a view became its query), then
         // the joins: a merge join's cost estimates each merge clause's
@@ -2346,6 +2411,7 @@ impl<'a> Model<'a> {
                         .as_ref()
                         .map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone());
                     self.needs.entry(rel.oid).or_default();
+                    self.retrieve_rule(&rel);
                     if let Some(sql) = rel.view.clone() {
                         // The rewriter puts the view's stored query in its
                         // place: planned and checked as its own relations.
@@ -2361,7 +2427,8 @@ impl<'a> Model<'a> {
                 if let Some(r) = j.rarg.as_ref() {
                     self.range_item(r, scope);
                 }
-                if let Some(q) = node(&j.quals) {
+                // A view's ON was analysed when it was stored.
+                if let Some(q) = node(&j.quals).filter(|_| !(self.stored && self.analyze_only)) {
                     self.qual(q, scope);
                 }
             }
@@ -2656,7 +2723,7 @@ impl<'a> Model<'a> {
         self.ptype(op.result);
         // A restriction `column op constant` the planner estimates.
         if !in_target {
-            if self.stored {
+            if self.stored && !self.analyze_only {
                 // `restriction_selectivity` reads the operator's estimator.
                 self.oper_oid(op.oid);
             }
@@ -2712,6 +2779,9 @@ impl<'a> Model<'a> {
         self.coerce(lt, op.left, COERCION_IMPLICIT);
         self.ptype(array);
         self.ptype(BOOL);
+        if self.analyze_only {
+            return BOOL;
+        }
         // `convert_saop_to_hashed_saop`: `get_op_hash_functions`.
         self.amop_list(op.oid);
         if let Some(h) = builtin()
@@ -2860,6 +2930,9 @@ impl<'a> Model<'a> {
         for (rel, att) in [l, r] {
             self.needs.entry(rel).or_default().all.insert(att);
             self.needs.entry(rel).or_default().joins.push(att);
+        }
+        if self.analyze_only {
+            return;
         }
         let Some(o) = self.h.cr_operator(opr) else {
             return;
@@ -3295,7 +3368,8 @@ impl<'a> Model<'a> {
             // `get_agg_clause_costs`: the aggregate's row, its transition
             // and final functions' costs, its state type's width.
             self.search(Cache::AggFnoid, vec![K::O(p.oid)], |_| true);
-            if let Some((trans, fin, ttype)) = builtin().aggregates.get(&p.oid).copied() {
+            let parts = builtin().aggregates.get(&p.oid).copied();
+            if let Some((trans, fin, ttype)) = parts.filter(|_| !self.analyze_only) {
                 self.proc_oid(trans);
                 self.proc_oid(fin);
                 self.type_oid(ttype);
@@ -3325,7 +3399,10 @@ impl<'a> Model<'a> {
         }
         // A SQL function's body is parsed when the planner inlines it, or
         // when the executor first calls it.
-        let body = if self.active_fns.contains(&p.oid) || self.active_fns.len() > 16 {
+        let body = if self.analyze_only
+            || self.active_fns.contains(&p.oid)
+            || self.active_fns.len() > 16
+        {
             None
         } else {
             self.h.cr_sql_function_body(p.oid)

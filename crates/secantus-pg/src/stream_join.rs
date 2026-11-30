@@ -178,6 +178,14 @@ enum Prepared<'a> {
     /// a block reads through an index): its rows built whole when it is
     /// fed, as the materialised path builds them.
     Rows(&'a secantus_pgplan::joins::JoinNode),
+    /// `node`, `join`'s tree or a left side within it, in its plan's order
+    /// (`PgHandler::plan_orders`): with three to eight tables the one
+    /// PostgreSQL's search picks (`three_table_rows`, `four_table_rows`),
+    /// its last join streamed, else built whole.
+    Planned {
+        join: &'a secantus_pgplan::joins::JoinRows,
+        node: &'a secantus_pgplan::joins::JoinNode,
+    },
     Join {
         node: &'a secantus_pgplan::joins::JoinNode,
         left: Box<Prepared<'a>>,
@@ -199,6 +207,17 @@ enum Prepared<'a> {
         node: &'a secantus_pgplan::joins::JoinNode,
         left: Box<Prepared<'a>>,
     },
+}
+
+/// The order a join's plan puts its rows in (`PgHandler::plan_orders`).
+#[derive(PartialEq, Eq)]
+enum PlanOrder {
+    /// Each left row in turn with its matches, as a streamed join does.
+    AsWritten,
+    /// That of the plan PostgreSQL's join order search picks.
+    Searched,
+    /// That of a join method which reads a side in another order.
+    Reordered,
 }
 
 /// A right side past the bound.
@@ -501,9 +520,14 @@ impl PgHandler {
     /// in all (a stored table past it is partitioned to disk instead);
     /// `None` when the shape is not one this streams or a right side that
     /// cannot be partitioned is past the bound.
+    ///
+    /// `planned`, for a join planned for every row, is the source `node` is
+    /// part of: a join on its left spine whose plan orders its rows
+    /// (`plan_orders`) is run by that plan, as `join_rows` runs it.
     fn prepare_join<'a>(
         &self,
         node: &'a secantus_pgplan::joins::JoinNode,
+        planned: Option<&'a secantus_pgplan::joins::JoinRows>,
         budget: &mut usize,
     ) -> PgWireResult<Option<Prepared<'a>>> {
         use secantus_pgplan::joins::JoinNode;
@@ -518,8 +542,14 @@ impl PgHandler {
             JoinNode::Join {
                 left, right, equi, ..
             } => {
-                let Some(left) = self.prepare_join(left, budget)? else {
-                    return Ok(None);
+                let left = match planned {
+                    Some(join) if self.plan_orders(join, left) != PlanOrder::AsWritten => {
+                        Prepared::Planned { join, node: left }
+                    }
+                    _ => match self.prepare_join(left, planned, budget)? {
+                        Some(left) => left,
+                        None => return Ok(None),
+                    },
                 };
                 let left = Box::new(left);
                 if let JoinNode::Lateral { .. } = right.as_ref() {
@@ -659,6 +689,26 @@ impl PgHandler {
                     }
                 }
                 Ok(())
+            }
+            Prepared::Planned { join, node } => {
+                use crate::join_search::{outside_join_where, with_join_where};
+                let ran = with_join_where(join, || -> PgWireResult<bool> {
+                    let emit: Sink<'_> = &mut |docs| outside_join_where(|| sink(docs));
+                    Ok(self.three_table_rows(node, emit)? || self.four_table_rows(node, emit)?)
+                })?;
+                if ran {
+                    return Ok(());
+                }
+                // Not searched, or its plan's order was not one this
+                // reproduces, which it says before any row: whatever else
+                // `join_rows` picks.
+                let mut rows = with_join_where(join, || self.join_rows(node))?.into_iter();
+                loop {
+                    let chunk: Vec<Document> = rows.by_ref().take(JOIN_BATCH).collect();
+                    if chunk.is_empty() || !sink(chunk)? {
+                        return Ok(());
+                    }
+                }
             }
             Prepared::Lateral { node, left } => {
                 let JoinNode::Join {
@@ -837,13 +887,22 @@ impl PgHandler {
     }
 
     /// A general join (`Statement::JoinRows`) prepared to stream, or `None`.
-    fn prepared_join_rows<'a>(&self, plan: &'a Statement) -> PgWireResult<Option<Prepared<'a>>> {
-        crate::join_search::with_projection(None, || self.prepared_join_rows_inner(plan))
+    ///
+    /// `every_row`: whether the join is planned for all its rows, in no
+    /// order of the query's. Only then is a join whose order is searched
+    /// streamed, as a LIMIT's search may pick another plan.
+    fn prepared_join_rows<'a>(
+        &self,
+        plan: &'a Statement,
+        every_row: bool,
+    ) -> PgWireResult<Option<Prepared<'a>>> {
+        crate::join_search::with_projection(None, || self.prepared_join_rows_inner(plan, every_row))
     }
 
     fn prepared_join_rows_inner<'a>(
         &self,
         plan: &'a Statement,
+        every_row: bool,
     ) -> PgWireResult<Option<Prepared<'a>>> {
         let Statement::JoinRows(join) = plan else {
             return Ok(None);
@@ -854,14 +913,31 @@ impl PgHandler {
             return Ok(None);
         }
         // A join whose plan reorders its sides (RP-028) is read whole, where
-        // the materialised path puts them in that plan's order; so is a
-        // chain of three tables whose join order is searched.
-        if crate::join_search::with_join_where(join, || {
-            self.three_table_plan(&join.tree).is_some() || self.four_table_plan_applies(&join.tree)
-        }) {
-            return Ok(None);
+        // the materialised path puts them in that plan's order. One whose
+        // join order is searched runs that plan here, its last join
+        // streamed, where it is planned for every row.
+        match self.plan_orders(join, &join.tree) {
+            PlanOrder::Searched => {
+                return Ok(every_row.then_some(Prepared::Planned {
+                    join,
+                    node: &join.tree,
+                }));
+            }
+            PlanOrder::Reordered => return Ok(None),
+            PlanOrder::AsWritten => {}
         }
-        if let secantus_pgplan::joins::JoinNode::Join {
+        let mut budget = join_inner_bytes();
+        self.prepare_join(&join.tree, every_row.then_some(join), &mut budget)
+    }
+
+    /// Whether the plan of `node`, `join`'s tree or a join within it, for
+    /// all its rows puts them in an order of its own, as `join_rows` would.
+    fn plan_orders(
+        &self,
+        join: &secantus_pgplan::joins::JoinRows,
+        node: &secantus_pgplan::joins::JoinNode,
+    ) -> PlanOrder {
+        let secantus_pgplan::joins::JoinNode::Join {
             kind,
             on_other,
             left,
@@ -870,32 +946,36 @@ impl PgHandler {
             expr_keys,
             ec,
             ..
-        } = &join.tree
-        {
-            if self
-                .general_join_method(
-                    *kind,
-                    *on_other,
-                    left,
-                    right,
-                    equi,
-                    expr_keys,
-                    ec.as_ref(),
-                    None,
-                )
-                .is_some_and(|g| {
-                    !matches!(
-                        g.method,
-                        secantus_pgplan::joincost::JoinMethod::Other
-                            | secantus_pgplan::joincost::JoinMethod::MergeRightB { .. }
-                    )
-                })
-            {
-                return Ok(None);
-            }
+        } = node
+        else {
+            return PlanOrder::AsWritten;
+        };
+        if crate::join_search::with_join_where(join, || {
+            self.three_table_plan(node).is_some() || self.four_table_plan_applies(node)
+        }) {
+            return PlanOrder::Searched;
         }
-        let mut budget = join_inner_bytes();
-        self.prepare_join(&join.tree, &mut budget)
+        let method = self.general_join_method(
+            *kind,
+            *on_other,
+            left,
+            right,
+            equi,
+            expr_keys,
+            ec.as_ref(),
+            None,
+        );
+        if method.is_some_and(|g| {
+            !matches!(
+                g.method,
+                secantus_pgplan::joincost::JoinMethod::Other
+                    | secantus_pgplan::joincost::JoinMethod::MergeRightB { .. }
+            )
+        }) {
+            PlanOrder::Reordered
+        } else {
+            PlanOrder::AsWritten
+        }
     }
 
     /// A narrow join (`JoinSelect`) prepared to stream: its right side
@@ -1148,7 +1228,8 @@ impl PgHandler {
                     return Ok(None);
                 }
             }
-            match self.prepared_join_rows(&sub.plan)? {
+            let every_row = sel.limit.is_none() && sel.order.is_empty();
+            match self.prepared_join_rows(&sub.plan, every_row)? {
                 Some(p) => (Source::General(p), sub.def.clone()),
                 None => return Ok(None),
             }
@@ -1198,7 +1279,14 @@ impl PgHandler {
                         continue;
                     }
                 }
-                let bytes = bson::to_vec(&d).map_or(0, |b| b.len());
+                // With no ORDER BY the runs are only a queue, bounded by the
+                // memory its rows take. With one, a run is counted encoded,
+                // as before, so ties stay where its one sort left them.
+                let bytes = if sel.order.is_empty() {
+                    document_mem_bytes(&d)
+                } else {
+                    bson::to_vec(&d).map_or(0, |b| b.len())
+                };
                 runs.push(d, bytes)
                     .map_err(|e| Self::user_error("XX000", format!("could not sort: {e}")))?;
                 pushed += 1;
@@ -1247,7 +1335,9 @@ impl PgHandler {
             let mut at: &SubSource = sub;
             loop {
                 let Statement::Select(sel) = at.plan.as_ref() else {
-                    break self.prepared_join_rows(&at.plan)?.map(FeedSource::General);
+                    break self
+                        .prepared_join_rows(&at.plan, true)?
+                        .map(FeedSource::General);
                 };
                 if !plain_projection(sel) {
                     return Ok(None);
@@ -1497,34 +1587,60 @@ pub(crate) fn doc_bytes(d: &Document) -> usize {
     5 + d.iter().map(|(k, v)| k.len() + 2 + value(v)).sum::<usize>()
 }
 
-/// About the heap memory a decoded value points at, each allocation
-/// rounded to the allocator's 16-byte size classes: what a bound on values
-/// HELD counts. Its encoded size ([`doc_bytes`]) is many times less for a
-/// document, whose every entry is a key, a value, a hash and an index slot
-/// (RP-1227).
-pub(crate) fn value_mem_bytes(v: &Bson) -> usize {
-    use std::mem::size_of;
-    fn alloc(n: usize) -> usize {
-        n.div_ceil(16) * 16
-    }
-    // An entry: the key `String`, the value, its hash, and its slot in the
-    // map's index table (one `usize` and a control byte, at a load of 7/8).
-    const ENTRY: usize = size_of::<String>() + size_of::<Bson>() + 3 * size_of::<usize>();
-    let doc = |d: &Document| {
-        size_of::<Document>()
-            + d.iter()
-                .map(|(k, v)| ENTRY + alloc(k.len()) + value_mem_bytes(v))
-                .sum::<usize>()
-    };
-    match v {
-        Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => alloc(s.len()),
-        Bson::Document(d) => doc(d),
-        Bson::Array(a) => {
-            alloc(a.len() * size_of::<Bson>()) + a.iter().map(value_mem_bytes).sum::<usize>()
+/// An allocation, rounded to the allocator's 16-byte size classes.
+fn alloc_bytes(n: usize) -> usize {
+    n.div_ceil(16) * 16
+}
+
+/// The entries a document of `n` has room for, and its hash table's
+/// buckets: `indexmap` reserves as many entries as the table can index
+/// before it grows, 3 of 4 buckets, then 7 of every 8 (`hashbrown`'s
+/// `capacity_to_buckets`). A document of one entry takes the room of three.
+fn document_room(n: usize) -> (usize, usize) {
+    match n {
+        0 => (0, 0),
+        1..=3 => (3, 4),
+        4..=7 => (7, 8),
+        _ => {
+            let buckets = (n * 8).div_ceil(7).next_power_of_two();
+            (buckets / 8 * 7, buckets)
         }
-        Bson::Binary(b) => alloc(b.bytes.len()),
-        Bson::RegularExpression(r) => alloc(r.pattern.len()) + alloc(r.options.len()),
-        Bson::JavaScriptCodeWithScope(c) => alloc(c.code.len()) + doc(&c.scope),
+    }
+}
+
+/// About the memory a decoded document takes, its heap included: what a
+/// bound on documents HELD counts. Its encoded size ([`doc_bytes`]) is many
+/// times less, as every entry is a key, a value, a hash and an index slot,
+/// and there is room for more entries than it has ([`document_room`],
+/// RP-1227).
+pub(crate) fn document_mem_bytes(d: &Document) -> usize {
+    use std::mem::size_of;
+    let (entries, buckets) = document_room(d.len());
+    // Each entry is the key `String`, the value and its hash; each bucket
+    // an index and a control byte.
+    size_of::<Document>()
+        + alloc_bytes(entries * (size_of::<String>() + size_of::<Bson>() + size_of::<usize>()))
+        + alloc_bytes(buckets * (size_of::<usize>() + 1))
+        + d.iter()
+            .map(|(k, v)| alloc_bytes(k.len()) + value_mem_bytes(v))
+            .sum::<usize>()
+}
+
+/// About the heap memory a decoded value points at (see
+/// [`document_mem_bytes`]).
+pub(crate) fn value_mem_bytes(v: &Bson) -> usize {
+    match v {
+        Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => alloc_bytes(s.len()),
+        Bson::Document(d) => document_mem_bytes(d),
+        Bson::Array(a) => {
+            alloc_bytes(a.len() * std::mem::size_of::<Bson>())
+                + a.iter().map(value_mem_bytes).sum::<usize>()
+        }
+        Bson::Binary(b) => alloc_bytes(b.bytes.len()),
+        Bson::RegularExpression(r) => alloc_bytes(r.pattern.len()) + alloc_bytes(r.options.len()),
+        Bson::JavaScriptCodeWithScope(c) => {
+            alloc_bytes(c.code.len()) + document_mem_bytes(&c.scope)
+        }
         _ => 0,
     }
 }
@@ -1546,6 +1662,15 @@ mod tests {
         let encoded = doc_bytes(&row);
         let held = value_mem_bytes(&Bson::Document(row.clone()));
         assert!(held >= 8 * encoded, "held {held}, encoded {encoded}");
+        // One entry takes the room of three, and a fourth that of seven.
+        let of = |n: i32| {
+            let d: Document = (0..n).map(|i| (i.to_string(), Bson::Int32(i))).collect();
+            document_mem_bytes(&d)
+        };
+        let key = alloc_bytes(1);
+        assert_eq!(of(1) + 2 * key, of(3));
+        assert!(of(4) > of(3) + 3 * std::mem::size_of::<Bson>());
+        assert_eq!([7, 8, 14, 15].map(|n| document_room(n).0), [7, 14, 14, 28]);
         // Nested values count their own entries and heap.
         assert!(value_mem_bytes(&Bson::Document(bson::doc! { "r": row })) > held);
     }
