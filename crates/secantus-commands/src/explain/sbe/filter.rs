@@ -31,9 +31,11 @@
 //! comparison of `getArraySize`; a `$size`, and a `$type` that takes
 //! arrays, reads its last field whole, as `$exists` does (2026-11-30).
 //! A `$mod` compares `mod` of the value truncated to an int64 (2026-11-30).
+//! A `$regex` is an equality with the regex itself or a `regexMatch` of its
+//! compiled pattern, on the value traversed (2026-11-30).
 //! Anything else returns `None` and the pipeline is explained classically.
 
-use super::expr::{code_mask, BinOp, Expr, Slot};
+use super::expr::{code_mask, BinOp, Expr, PcreRegex, Slot};
 use bson::{Bson, Document};
 use std::collections::BTreeSet;
 
@@ -62,6 +64,9 @@ enum Test {
     /// `$mod`, its divisor and remainder:
     /// `((mod(convert ( trunc(v), int64), dll) == rll) ?: false)`.
     Mod(i64, i64),
+    /// `$regex`, with its options as the query gave them:
+    /// `(((v == /p/o) ?: false) || (regexMatch(PcreRegex(/p/f), v) ?: false))`.
+    Regex(bson::Regex, PcreRegex),
 }
 
 /// `getBSONTypeMask(Array)`.
@@ -76,7 +81,7 @@ impl Test {
         match self {
             Test::Exists | Test::Size(_) => true,
             Test::Type(mask) => mask & ARRAY_MASK != 0,
-            Test::Compare(..) | Test::In(_) | Test::Null | Test::Mod(..) => false,
+            Test::Compare(..) | Test::In(_) | Test::Null | Test::Mod(..) | Test::Regex(..) => false,
         }
     }
 }
@@ -256,9 +261,33 @@ fn comparable(v: &Bson) -> bool {
     match v {
         Bson::Double(d) => !d.is_nan(),
         Bson::Int32(_) | Bson::Int64(_) | Bson::Boolean(_) => true,
-        Bson::String(s) => !s.contains(['"', '\\']) && !s.chars().any(char::is_control),
+        Bson::String(s) => {
+            !s.contains(['"', '\\'])
+                && !s.chars().any(char::is_control)
+                && super::print::prints_as_text(s)
+        }
         _ => false,
     }
+}
+
+/// The test of a `$regex` with its `$options`, as the `parsedQuery` holds
+/// them; `None` for anything else.
+fn regex_test(cond: &Document) -> Option<Test> {
+    let pattern = cond.get_str("$regex").ok()?;
+    let options = match cond.get("$options") {
+        None => "",
+        Some(o) => o.as_str()?,
+    };
+    let keys = 1 + usize::from(cond.contains_key("$options"));
+    if cond.len() != keys || !super::print::prints_as_text(pattern) {
+        return None;
+    }
+    let compiled = PcreRegex::new(pattern, options)?;
+    let written = bson::Regex {
+        pattern: pattern.to_string(),
+        options: options.to_string(),
+    };
+    Some(Test::Regex(written, compiled))
 }
 
 fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
@@ -267,15 +296,25 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         return None;
     }
     let parts: Vec<String> = path.split('.').map(str::to_string).collect();
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || p.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if parts.iter().any(|p| {
+        p.is_empty() || p.bytes().all(|b| b.is_ascii_digit()) || !super::print::prints_as_text(p)
+    }) {
         return None;
     }
     let Bson::Document(cond) = cond else {
         return None;
     };
+    let (pattern, under_not) = match cond.get("$not") {
+        Some(Bson::Document(inner)) if cond.len() == 1 => (inner, true),
+        _ => (cond, false),
+    };
+    if pattern.contains_key("$regex") {
+        return Some(Leaf {
+            path: parts,
+            test: regex_test(pattern)?,
+            negated: under_not,
+        });
+    }
     let (mut name, mut value) = cond.iter().next().filter(|_| cond.len() == 1)?;
     let mut negated = false;
     if name == "$not" {
@@ -557,6 +596,10 @@ impl Filter {
                     let (divisor, remainder) = (*divisor, *remainder);
                     Box::new(move |v| mod_test(v, divisor, remainder))
                 }
+                Test::Regex(written, compiled) => {
+                    let (written, compiled) = (written.clone(), compiled.clone());
+                    Box::new(move |v| regex_match(v, &written, &compiled))
+                }
                 Test::Exists | Test::Size(_) => {
                     unreachable!("a leaf read whole is built above")
                 }
@@ -607,6 +650,23 @@ fn mod_test(v: Expr, divisor: i64, remainder: i64) -> Expr {
             Expr::Int64(remainder),
         ),
         Expr::Const(Some(Bson::Boolean(false))),
+    )
+}
+
+/// `(((l == /p/o) ?: false) || (regexMatch(PcreRegex(/p/f), l) ?: false))`:
+/// the lambda's local is read twice, so it is not moved.
+fn regex_match(v: Expr, written: &bson::Regex, compiled: &PcreRegex) -> Expr {
+    let Expr::Local { frame, .. } = v else {
+        unreachable!("a traversal's lambda reads its local")
+    };
+    let read = || Expr::local(frame, false);
+    let no = || Expr::Const(Some(Bson::Boolean(false)));
+    let same = Expr::Const(Some(Bson::RegularExpression(written.clone())));
+    let found = Expr::func("regexMatch", vec![Expr::Pcre(compiled.clone()), read()]);
+    Expr::bin(
+        BinOp::LogicOr,
+        Expr::fill_empty(Expr::bin(BinOp::Eq, read(), same), no()),
+        Expr::fill_empty(found, no()),
     )
 }
 
@@ -1029,6 +1089,30 @@ mod tests {
              { ((mod(convert ( trunc(move(l4.0)), int64), 2ll) == 1ll) ?: false) }, false) }, \
              false))"
         );
+    }
+
+    /// A `$regex` is an equality with the regex or a `regexMatch`; measured
+    /// against mongod 8.2.11 on 2026-11-30 (RM-071).
+    #[test]
+    fn regex_is_built() {
+        assert_eq!(
+            text(
+                doc! { "s": { "$regex": "ab", "$options": "xiiu" } },
+                &[("s", 3)]
+            ),
+            "traverseF(s3, lambda(l2.0) { (((l2.0 == /ab/xiiu) ?: false) || \
+             (regexMatch(PcreRegex(/ab/ix), l2.0) ?: false)) }, false)"
+        );
+        assert_eq!(
+            text(doc! { "d.s": { "$not": { "$regex": "ab" } } }, &[("d", 3)]),
+            "!(traverseF(s3, lambda(l3.0) { traverseF(getField(move(l3.0), \"s\"), lambda(l4.0) \
+             { (((l4.0 == /ab/) ?: false) || (regexMatch(PcreRegex(/ab/), l4.0) ?: false)) }, \
+             false) }, false))"
+        );
+        // Cut in the middle of a character: not text.
+        let split = format!("b{}", "\u{e9}".repeat(100));
+        assert!(Filter::parse(&doc! { "s": { "$regex": &split } }).is_none());
+        assert!(Filter::parse(&doc! { "s": { "$eq": &split } }).is_none());
     }
 
     /// What is not built here is left to the classic explain.

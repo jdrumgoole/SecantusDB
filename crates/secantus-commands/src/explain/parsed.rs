@@ -60,6 +60,15 @@ struct Style {
     keep_one_in: bool,
 }
 
+/// The clause a regex given as a value is.
+fn regex_clause(pattern: &str, options: &str) -> Document {
+    let mut clause = doc! { "$regex": pattern };
+    if !options.is_empty() {
+        clause.insert("$options", options);
+    }
+    clause
+}
+
 /// One operator document, rewritten as mongod prints it.
 fn operator(mut d: Document, style: Style) -> Document {
     // `{$exists: false}` is `{$not: {$exists: true}}`.
@@ -75,21 +84,29 @@ fn operator(mut d: Document, style: Style) -> Document {
     // `{$in: [x]}` is `{$eq: x}`, under a `$not` as at the top.
     if let (1, Some(Bson::Array(items)), false) = (d.len(), d.get("$in"), style.keep_one_in) {
         if let [one] = items.as_slice() {
-            if !matches!(one, Bson::RegularExpression(_)) {
-                return doc! { "$eq": one.clone() };
-            }
+            return match one {
+                Bson::RegularExpression(re) => regex_clause(&re.pattern, &re.options),
+                one => doc! { "$eq": one.clone() },
+            };
         }
+    }
+    // A `$regex` given a regex takes its pattern and options apart, and one
+    // with no options lists none (measured 8.2.11, 2026-11-30).
+    if let Some(Bson::RegularExpression(re)) = d.get("$regex").cloned() {
+        d.insert("$regex", re.pattern);
+        if !re.options.is_empty() {
+            d.insert("$options", re.options);
+        }
+    }
+    if d.contains_key("$regex") && d.get_str("$options") == Ok("") {
+        d.remove("$options");
     }
     let mut out = Document::new();
     for (k, v) in d {
         let v = match (k.as_str(), v) {
             // `$not` of a regex is the regex's own clause.
             ("$not", Bson::RegularExpression(re)) => {
-                let mut clause = doc! { "$regex": re.pattern.clone() };
-                if !re.options.is_empty() {
-                    clause.insert("$options", re.options.clone());
-                }
-                Bson::Document(clause)
+                Bson::Document(regex_clause(&re.pattern, &re.options))
             }
             // A BinData bit mask is the positions of its set bits, byte by
             // byte from the first, as a number's is.

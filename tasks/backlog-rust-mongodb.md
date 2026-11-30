@@ -652,6 +652,18 @@ These are explicit non-goals. Don't add them without a reason.
         failed `Tests` runs listed since 2026-11-23 (green runs, and
         failed attempts of runs rerun to green, were not searched).
 
+      Seen again 2026-11-30, with the whole reply, in the same test
+      (`mdb-binary (backlog)` of run 46496494156, the gate of an RM-071
+      change to `explain` that touches no storage crate; the same job was
+      green on that change before its rebase onto RM-543). This time the
+      record store's table was the busy one, not the index: the reply's own
+      `warnings` were "Could not complete validation of
+      table:collection-... This is a transient issue as the collection was
+      actively in use by other operations.", with `valid: true`, no errors,
+      `nrecords: 0`, `keysPerIndex: {_id_: 0}` and `indexDetails._id_`
+      `valid: true` with no warning. So that check did not run; what held
+      the table is not known.
+
       Read `indexDetails._id_.warnings` on the next failure, not
       `nrecords` and the summary: those do not say why the index check
       warned. "Could not complete validation" there means busy: find what
@@ -2066,9 +2078,20 @@ What is left, all on the RUST MongoDB server:
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28), and a
-      `$type`, a `$size` and a `$mod` (and the `$not` of each, since 2026-11-30). Still the
+      `$type`, a `$size`, a `$mod` and a `$regex` (and the `$not` of each, since 2026-11-30). Still the
       classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`,
-      a regex (mongod keeps the `$bits*` tests classic too), the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
+      measured 2026-11-30: `((isArray(s3) && traverseF(s3, lambda(l3.0) {
+      <tests of l3.0> }, false)) ?: false)`, the object form's lambda
+      `(typeMatch(l4.0, 24) && <filter over getField(l4.0, "b")>)`, its
+      lambdas numbered from one id more than a plain leaf's for the value
+      form (`l3` for `$gt`) and from `l4` for one field (`l5` for two or
+      for `b.c`); an `$in` holding a regex beside another value, or two regexes
+      (an `$or` of regexes on one path too), measured 2026-11-30: `(isMember(l2.0, s4) ||
+      ((isMember(l2.0, [/ab/]) ?: false) || (regexMatch([PcreRegex(/ab/)],
+      l2.0) ?: false)))` with the other values in the `InList`, and no
+      first `isMember` (but an empty `InList()` in the environment) when
+      all are regexes; a constant of another type; mongod keeps the `$bits*` tests
+      classic too), the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
@@ -2124,6 +2147,20 @@ What is left, all on the RUST MongoDB server:
       fixing it. Found 2026-11-30 working RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071.py::test_an_in_list_is_printed_in_the_order_canonicalising_left_it
       Backlog-ID: RM-900
+- [ ] **Two regexes with the same options in another order compare equal.**
+      mongod 8.2.11 compares a regex's options as the text they are:
+      `{s: {$regex: "ab", $options: "mi"}}` (or `"iim"`) does not match a
+      stored `/ab/im`, nor `"ii"` a stored `/ab/i`, in a `find`, a `count`
+      or an aggregate. This server sorts and dedups them first and returns
+      the document (`regexutil::regex_eq`, the matcher's and `$addToSet`'s
+      equality, and `regex_sort_key`, the BSON order's; `sortkey.rs` writes
+      the normalised options into index keys, so read what an index needs
+      before changing it). The 2026-09-01 probe that set this sent its
+      regexes through pymongo, whose `Regex` always sends its options
+      sorted, so it never compared two orders. Found 2026-11-30 working
+      RM-071.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
+      Backlog-ID: RM-929
 - [ ] **`explain` prints a non-boolean `$exists` as the command gave it.**
       mongod 8.2.11 canonicalises `{c: {$exists: 1}}` to `$exists: true`
       and a falsy value to `$not: {$exists: true}` in `parsedQuery` and the

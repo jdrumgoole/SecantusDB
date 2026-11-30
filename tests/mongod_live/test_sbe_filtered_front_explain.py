@@ -15,7 +15,8 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from bson import Decimal128, Int64, MaxKey, MinKey
+from bson import Code, Decimal128, Int64, MaxKey, MinKey
+from bson.regex import Regex
 
 from tests.backlog.opdebug import no_timed_yields
 from tests.mongod_live.conftest import same
@@ -33,6 +34,9 @@ DOCS = (
     + [{"m": v} for v in (2.7, -5.5, -0.5, 1e300, 9.2e18, 2.0**63, float("nan"), float("inf"))]
     + [{"m": v} for v in (Int64(2**53 + 1), Int64(-(2**63)), -5, True, None, "s", [1, 2.5], [[2]])]
     + [{"m": Decimal128(v)} for v in ("4.9", "-5.5", "1E+400", "NaN", "9223372036854775807.5")]
+    # What a `$regex` matches: strings, and the regex itself.
+    + [{"r": v} for v in ("xab", "XAB", "x\nab\n", "", "caf\u00e9", Regex("ab"), Regex("ab", "i"))]
+    + [{"r": v} for v in (Code("ab"), ["q", "ab"], [["ab"]], None, 3, {"f": "ab"}, [{"f": "ab"}])]
 )
 
 COUNT = {"$count": "n"}
@@ -202,6 +206,28 @@ PIPELINES = [
     [{"$match": {"$nor": [{"a": {"$mod": [2, 1]}}, {"b": {"$mod": [2, 0]}}]}}, COUNT],
     [{"$match": {"a": {"$mod": [2, 1]}}}, SELF_JOIN],
     [{"$match": {"d.e": {"$mod": [2, 1]}}}, SELF_JOIN],
+    # RM-071 (2026-11-30): a `$regex`, or the regex itself.
+    [{"$match": {"r": Regex("ab")}}, COUNT],
+    [{"$match": {"r": Regex("^x.*AB$", "is")}}, COUNT],
+    [{"$match": {"r": Regex("^ab", "m")}}, {"$group": {"_id": "$r"}}],
+    [{"$match": {"r": Regex("")}}, COUNT],
+    [{"$match": {"r": Regex("f.$")}}, COUNT],
+    [{"$match": {"r": Regex('a\nb\t"/\\d')}}, COUNT],
+    [{"$match": {"r": {"$regex": "a b", "$options": "xsu"}}}, COUNT],
+    [{"$match": {"r": {"$regex": "ab", "$options": ""}}}, COUNT],
+    [{"$match": {"r": {"$regex": Regex("ab", "i")}}}, COUNT],
+    [{"$match": {"r": {"$regex": Regex("ab"), "$options": "i"}}}, COUNT],
+    [{"$match": {"r": {"$not": Regex("ab", "i")}}}, COUNT],
+    [{"$match": {"r": {"$not": {"$regex": "ab", "$options": ""}}}}, COUNT],
+    [{"$match": {"r": {"$in": [Regex("ab")]}}}, COUNT],
+    [{"$match": {"r": {"$nin": [Regex("ab", "i")]}}}, COUNT],
+    [{"$match": {"r.f": Regex("ab")}}, COUNT],
+    [{"$match": {"r.f": {"$not": Regex("(?=a)ab")}}}, COUNT],
+    [{"$match": {"r": {"$regex": "ab", "$gt": "a"}}}, {"$limit": 1}, COUNT],
+    [{"$match": {"$or": [{"r": Regex("ab")}, {"a": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"r": Regex("ab")}, {"r.f": Regex("a")}]}}, COUNT],
+    [{"$match": {"r": Regex("ab")}}, SELF_JOIN],
+    [{"$match": {"r.f": Regex("ab")}}, SELF_JOIN],
 ]
 
 
