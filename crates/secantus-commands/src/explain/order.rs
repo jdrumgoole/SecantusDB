@@ -1046,7 +1046,7 @@ fn estimated_size(
         let branches = or
             .branches
             .iter()
-            .map(|ix| copy(ix))
+            .map(|(ix, tagged)| Some((copy(ix)?, tagged.clone())))
             .collect::<Option<Vec<_>>>()?;
         *tags.get_mut(or.at)? = ClauseTag::Or(branches);
         for (clause, dests) in &or.pushdowns {

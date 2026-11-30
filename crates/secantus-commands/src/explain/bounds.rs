@@ -11,7 +11,7 @@ use secantus_core::sortkey::encode_value;
 use std::cmp::Ordering;
 
 /// One interval of index keys.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Interval {
     pub lo: Bson,
     pub lo_incl: bool,

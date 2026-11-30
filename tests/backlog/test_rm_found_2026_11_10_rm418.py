@@ -70,7 +70,6 @@ FINDS = [
     ({"find": "a", "filter": {"x": 1}, "projection": {"y": 1}}, True),
     ({"find": "a", "filter": {"x": {"$gte": 1}}, "sort": {"y": 1}}, True),
     ({"find": "a", "filter": {"x": {"$gte": 1}}, "sort": {"x": 1}}, True),
-    ({"find": "a", "filter": {}, "projection": {"y": 1, "z": {"$add": ["$x", 1]}}}, False),
     ({"find": "a", "filter": {}, "projection": {"z": {"$multiply": ["$x", 2]}}}, False),
 ]
 
@@ -83,7 +82,6 @@ FINDS = [
         "indexed projection",
         "indexed blocking sort",
         "sort the index gives",
-        "computed beside included",
         "$multiply projection",
     ],
 )
@@ -228,6 +226,90 @@ def test_sbe_computed_projection_is_mongods(
     "sbe"`, was explained in the classic shape; one of top-level fields,
     constants and `$add`s of fields and numbers now prints and runs as
     mongod's `newBsonObj` over a `project` of the computed values."""
+    assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
+
+
+KEPT_AND_COMPUTED = [
+    {"y": 1, "z": _add("$x", 1)},
+    {"z": _add("$x", 1), "y": 1},
+    {"_id": 0, "y": 1, "z": _add("$x", 1)},
+    {"_id": 1, "y": 1, "z": _add("$x", 1)},
+    {"y": 1, "_id": 1, "z": _add("$x", 1)},
+    {"y": 1, "z": _add("$x", 1), "_id": 1},
+    {"y": 1, "z": "$x"},
+    {"z": "$x", "y": 1},
+    {"y": 1, "z": {"$literal": 1}},
+    {"_id": 0, "z": {"$literal": 1}, "y": 1},
+    {"y": 1, "z": _add("$x", 1), "w": _add("$y", 2)},
+    {"z": _add("$x", 1), "y": 1, "w": _add("$y", 2)},
+    {"w": 1, "z": "$x", "v": {"$literal": 2}, "y": 1, "u": _add("$x", 1)},
+    {"y": 1, "z": "$x", "w": "$y"},
+    {"y": 1, "z": "$y"},
+    {"b": 1, "a": "$b", "c": "$a"},
+    {"z": "$_id", "y": 1},
+    {"_id": 0, "z": "$_id", "y": 1},
+    {"x": _add("$x", 1), "y": 1},
+    {"y": 1, "z": _add("$x", "$w", "$v")},
+    {"d.e": 1, "z": "$x"},
+    {"z": "$x", "d.e": 1, "y": 1},
+    {"d.e": 1, "z": _add("$x", 1)},
+    {"y": True, "z": "s"},
+    {"_id": 0, "y": 1, "w": 1, "z": "$x"},
+    {"_id": 0, "w": 1, "z": "$x", "y": 1},
+    {"_id": 0, "y": 1, "z": "$y"},
+    {"_id": 0, "y": 1, "z": "$x", "w": "$v"},
+    {"z": "$x", "_id": 0, "y": 1},
+    {"z": "$x", "_id": 1, "y": 1},
+    {"y": 1, "z": "$x", "_id": 0},
+    {"_id": 0, "d.e": 1, "z": "$x"},
+    {"_id": 0, "z": "$x", "d.e": 1},
+    {"_id": 0, "d.e": 1, "z": {"$literal": 1}},
+    {"_id": 0, "d.e": 1, "z": "$x", "w": {"$literal": 1}},
+    {"_id": 0, "d.e": 1, "d.f": 1, "z": "$x"},
+    {"_id": 0, "d.e": 1, "y": 1, "z": "$x"},
+    {"_id": 0, "d.e.f": 1, "z": "$x"},
+    {"_id": 0, "d.e": 1, "z": "$d"},
+    {"_id.a": 1, "z": "$x"},
+    {"_id.a": 1, "y": 1, "z": "$x"},
+    {"_id": 0, "y": 1, "b": 1, "c": 1, "z": "$x", "w": "$y", "v": {"$literal": 1}},
+    {"y": 1.0, "z": "$x"},
+    {"_id": 0, "a": {"$literal": 1}, "y": 1, "b": {"$literal": 2}},
+    {"d.e": 1, "z": "$x", "d.f": 1},
+    {"z": "$x"},
+    {"_id": 1, "z": "$x"},
+]
+_KEPT = {"y": 1, "z": _add("$x", 1)}
+_ONE_KEPT = {"_id": 0, "y": 1, "z": "$x"}
+KEPT_AND_COMPUTED_FINDS = [
+    *(_find(filter={}, projection=p) for p in KEPT_AND_COMPUTED),
+    _find(filter={"x": {"$gt": 1}}, projection=_KEPT),
+    _find(filter={"y": 1}, projection=_KEPT),
+    _find(filter={"k": 1}, projection=_KEPT),
+    _find(filter={"x": {"$in": [1, 2]}}, projection=_KEPT),
+    _find(filter={}, projection=_KEPT, limit=2),
+    _find(filter={}, projection=_KEPT, skip=1),
+    _find(filter={"y": 1}, projection=_KEPT, skip=1, limit=2),
+    _find(filter={"y": 1}, projection=_ONE_KEPT, skip=1),
+    _find(filter={"k": 1}, projection={"_id": 0, "y": 1, "z": {"$literal": 1}}, limit=2),
+    _find(filter={"y": 1, "x": {"$gt": 0}}, projection=_ONE_KEPT, skip=1, limit=2),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd",
+    KEPT_AND_COMPUTED_FINDS,
+    ids=lambda c: str({k: v for k, v in c.items() if k != "find"}),
+)
+def test_sbe_computed_beside_kept_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+) -> None:
+    """A computed field beside a kept one, under `queryFramework: "sbe"`,
+    was explained in the classic shape; it now prints and runs as mongod's
+    `makeBsonObj` with an `Add` per computed field, or as a `newBsonObj`
+    when one field is kept."""
     assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
 
 
