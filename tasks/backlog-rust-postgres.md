@@ -2675,7 +2675,10 @@ a regression test.
       z2 on z.a < z2.a join z z3 on z2.a < z3.a`), and since 2026-11-15
       a chain whose top join's inner side is a Memoize over an index scan
       (`z join z z2 on z.a < z2.a join kz on z2.a < kz.a`). Still
-      unannotated: a LEFT join with a WHERE (unpriced too, RP-379, but
+      unannotated: a Nested Loop Anti Join over a Seq Scan (one probing an
+      index is counted since RP-1295), a parameterized index scan whose
+      outer operand is more than a column plus or minus a constant (`a =
+      ((e.a * 2) + 1)`, `outer_operand`), a LEFT join with a WHERE (unpriced too, RP-379, but
       for one testing its nullable side `IS NULL`, priced since RP-1130,
       whose own `Rows Removed by Filter` is not printed either), a
       parameterized inner index scan with its own Filter, a Merge Join
@@ -4546,29 +4549,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1126.py::test_an_unlisted_order_by_expression_is_refused_at_its_start
       Backlog-ID: RP-1293
 
-## Found while working RP-1133 (2026-11-28)
-
-- [ ] **An anti join probing a primary key once an outer row is not a
-      Nested Loop Anti Join over its index.** `explain select * from e
-      left join k on k.a = e.a where k.a is null and e.a < 5` is in
-      PostgreSQL 15 `Nested Loop Anti Join (cost=0.28..42.71 rows=1
-      width=14)` over `Seq Scan on e` (`Filter: (a < 5)`) and `Index Scan
-      using k_pkey on k (cost=0.28..6.29 rows=1 width=7)` with `Index
-      Cond: (a = e.a)`; here an unpriced `Hash Anti Join`. Over the
-      expression key `k.a = e.a - 1` PostgreSQL prints the same loop at
-      `cost=0.28..38.68 rows=2` with `Index Cond: (a = (e.a - 1))`; here
-      an unpriced `Nested Loop Anti Join` with a Join Filter over a Seq
-      Scan of `k`. `hash_anti_join_of` already costs this path
-      (`joincost::nest_loop_anti_param`, `final_cost_nestloop`'s
-      `has_indexed_join_quals` branch) and declines to price the hash join
-      when it wins; drawing it is what is missing: the inner Index Scan
-      with its Index Cond and per-loop cost (`param_index_scan`), as
-      `JoinPick::NestParam` draws an inner join's. PostgreSQL switches to
-      the hash join from `e.a < 6` on (measured on a private 15.20
-      cluster, `_ANALYSED`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key is a nested loop over its index], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key on an expression is a nested loop over its index]
-      Backlog-ID: RP-1295
-
 ## Found while working RP-290 (2026-11-26)
 
 - [ ] **A table with a `text` column has no TOAST table.** `create table
@@ -5072,3 +5052,54 @@ gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
       skipping`, as the parent's drop has already taken the partition.
       Verify: tests/backlog/test_rp_found_rp1229.py::test_drop_schema_cascade_drops_a_partition_with_its_parent
       Backlog-ID: RP-1451
+
+## Found while working RP-1295 (2026-11-30)
+
+Measured on a private PostgreSQL 15.20 cluster over the gap tests'
+analysed `e` and `k`.
+
+- [ ] **An anti join probing a primary key beside a join filter is
+      unpriced.** `explain select * from e left join k on k.a = e.a and
+      k.b <> e.b where k.a is null and e.a < 5` is in PostgreSQL `Nested
+      Loop Anti Join (cost=0.28..42.72 rows=1 width=14)` whose `Index
+      Scan using k_pkey on k (cost=0.28..6.30 ...)` takes the `<>` as its
+      `Filter: (b <> e.b)`; a filter over the outer side alone (`and e.b
+      = 'v1'`) stays the join's `Join Filter`. Here both are an unpriced
+      `Hash Anti Join`. `hash_anti_join_of` refuses a keyed nullable side
+      beside a join filter: a filter that moves into the scan makes
+      `has_indexed_join_quals` false, so `final_cost_nestloop` charges
+      unmatched rows the whole probe, and the scan pays the filter.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key beside a join filter is priced]
+      Backlog-ID: RP-1465
+
+- [ ] **An anti join under an Aggregate or a LIMIT is drawn as a LEFT
+      join.** `explain select count(*) from e left join k on k.a = e.a
+      where k.a is null and e.a < 5` is in PostgreSQL `Aggregate` over
+      RP-1295's `Nested Loop Anti Join`, its inner an `Index Only Scan`;
+      here an unpriced `Hash Left Join` with `Filter: (k.a IS NULL)`. So
+      it is under `limit 1`. `left_anti_key` is asked of a top-level
+      select alone, whose join is the tree's root.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under an aggregate is an anti join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under a limit is an anti join]
+      Backlog-ID: RP-1466
+
+- [ ] **An anti join probing an index of repeated values is unpriced.**
+      Over `kx (a int, b text)` of 1000 rows, `a` each of 0 to 99 ten
+      times, indexed and analysed, `explain select * from e left join kx
+      on kx.a = e.a where kx.a is null and e.a < 5` is in PostgreSQL
+      `Nested Loop Anti Join (cost=0.28..23.34 rows=4 width=14)` over
+      `Index Scan using kx_a on kx (cost=0.28..8.43 rows=10 width=7)`;
+      here an unpriced `Hash Anti Join`. Which step of
+      `hash_anti_join_of` refuses it is not yet known.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing an index of repeated values is priced]
+      Backlog-ID: RP-1467
+
+- [ ] **A Merge Anti Join of two primary keys is unpriced.** Over `k9 (a
+      int primary key, b text)` of 9000 rows, `explain select * from k
+      left join k9 on k9.a = k.a where k9.a is null` is in PostgreSQL
+      `Merge Anti Join (cost=0.56..90.34 rows=1 width=13)` over both
+      primary keys' index scans; here an unpriced `Hash Anti Join`.
+      `hash_anti_join_of` only bounds a merge by its inputs, and answers
+      nothing where that bound is under its own cheapest path. RP-1389 is
+      the merge on an expression.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge anti join of two primary keys is priced]
+      Backlog-ID: RP-1468

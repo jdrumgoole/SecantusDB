@@ -10109,10 +10109,17 @@ impl PgHandler {
                     indexed: true,
                     memo_key: Some(*memo_key),
                 };
-                let scan = costsize::param_index_scan(&rel, ix, &quals, nd, *loop_count)?;
+                let scan = costsize::param_index_scan(&rel, ix, &quals, nd, 0.0, *loop_count)?;
                 out.push((param(scan), None, false));
-                let bitmap =
-                    costsize::param_bitmap_heap_scan(&rel, ix, &quals, nd, *loop_count, ppi_rows)?;
+                let bitmap = costsize::param_bitmap_heap_scan(
+                    &rel,
+                    ix,
+                    &quals,
+                    nd,
+                    0.0,
+                    *loop_count,
+                    ppi_rows,
+                )?;
                 // One bitmap heap scan a parameterization, over the cheapest
                 // of its index paths (`choose_bitmap_and`).
                 match param_bitmaps.iter_mut().find(|(o, _)| o == outer) {
@@ -49092,6 +49099,9 @@ impl PgHandler {
                             "Hash Left Join" => tree.name = "Hash Anti Join".into(),
                             "Nested Loop Left Join" => tree.name = "Nested Loop Anti Join".into(),
                             _ => {}
+                        }
+                        if tree.name.ends_with(" Anti Join") {
+                            tree.clear_unique();
                         }
                     }
                 }

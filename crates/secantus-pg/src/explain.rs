@@ -230,8 +230,10 @@ impl PlanNode {
         std::mem::swap(&mut self.unique_probe, &mut self.outer_unique_probe);
     }
 
-    /// The join lost its clauses: neither side is proven unique.
-    fn clear_unique(&mut self) {
+    /// Neither side is proven unique: the join lost its clauses, or is an
+    /// anti join, whose `inner_unique` `add_paths_to_joinrel` leaves
+    /// unproven.
+    pub(crate) fn clear_unique(&mut self) {
         self.inner_unique = false;
         self.unique_probe = None;
         self.outer_unique = false;
@@ -1190,7 +1192,17 @@ pub(crate) fn apply_join_pick(
             b_outer,
             index_only,
         } => {
-            let inner_key = join_key_texts(sel).and_then(|(l, r)| {
+            // Over an expression of the outer side (RP-1295), the key is
+            // the inner operand of the join's one ON equality.
+            let keys = if crate::scan_estimate::has_expr_join_key(sel) {
+                match join_conds {
+                    [cond] => expr_merge_key_texts(&tree.children[0], cond),
+                    _ => None,
+                }
+            } else {
+                join_key_texts(sel)
+            };
+            let inner_key = keys.and_then(|(l, r)| {
                 let k = if b_outer { l } else { r };
                 k.split_once('.')
                     .map(|(a, c)| (a.to_string(), c.to_string()))
@@ -1219,6 +1231,7 @@ pub(crate) fn apply_join_pick(
         crate::scan_estimate::JoinPick::Nest { plan } => {
             let name = match tree.name.as_str() {
                 "Hash Left Join" => Some("Nested Loop Left Join"),
+                "Hash Anti Join" => Some("Nested Loop Anti Join"),
                 "Hash Join" => Some("Nested Loop"),
                 _ => None,
             };
@@ -2088,7 +2101,13 @@ pub(crate) fn price_param_nest_loop(
     b_outer: bool,
     param: &crate::scan_estimate::ParamScan,
 ) {
-    if !matches!(root.name.as_str(), "Hash Join") || root.children.len() != 2 {
+    // An anti join's outer side is always the preserved one (RP-1295).
+    let name = match root.name.as_str() {
+        "Hash Join" => "Nested Loop",
+        "Hash Anti Join" if !b_outer => "Nested Loop Anti Join",
+        _ => return,
+    };
+    if root.children.len() != 2 {
         return;
     }
     if root.children[1].name != "Hash" || root.children[1].children.len() != 1 {
@@ -2105,7 +2124,7 @@ pub(crate) fn price_param_nest_loop(
     };
     o.estimate = Some(outer);
     i.estimate = Some(inner);
-    root.name = "Nested Loop".into();
+    root.name = name.into();
     root.children.push(o);
     root.children.push(i);
     param_index_inner(root, param);
