@@ -1183,48 +1183,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       are Joe's call. Found 2026-11-18 (RM-625).
       Verify: none -- statistical: compare run-length distributions of the two servers over hundreds of upserts (probe in this item's text)
       Backlog-ID: RM-721
-- [ ] **Some explain tests still compare yield counters with a mongod that
-      yields on time.** mongod yields once its executor has run
-      `internalQueryExecYieldPeriodMS` (10 ms) since its last yield, which
-      load decides; each yield moves a stage's `saveState` / `restoreState`
-      by one, and this server's explain counts them structurally, so it
-      never does. Measured 2026-11-28 on `mongo:8.2.11` (Linux x86-64, the
-      exemplar build): the 23 cases of `test_lookup_hash_join.py`'s
-      `executionStats` explain gave the same answer in every one of 5
-      unloaded runs with yields at the default and with the period at
-      86,400,000 ms, and on a container held to 0.05 CPUs 13 of the 23
-      differed across 8 runs at the default (`saveState` / `restoreState`
-      0 or 1, up to 6 on the `many_documents_and_a_match_after` case)
-      against none across 8 with the period off. So the no-yield answer is
-      the exemplar's own, and `mongod_rs_no_yield` / `no_timed_yields` is the
-      reference for these tests. Moved to it: `test_lookup_hash_join.py`,
-      `test_sbe_find_explain.py`, `test_rm_found_2026_11_10_rm418.py`,
-      `test_rm_found_2026_11_14_rm434.py`,
-      `test_rm_found_2026_11_08_rm310.py` (RM-768's occurrences) and
-      RM-683's two loop-join files, then (2026-11-28) `test_change_stream_explain.py`,
-      `test_rm_355_364.py`'s collectionless-aggregate and `awaitData`
-      tests, `test_rm_found_2026_11_08_rm341.py`'s four plan-cache trial
-      tests and `test_rm_found_2026_11_14_rm539.py`'s `$unionWith` test.
-      Those were found by forcing yields instead of reading each file: a
-      pytest plugin starts every reference mongod that has not turned
-      time-based yields off with `internalQueryExecYieldIterations=1` (a
-      yield at every plan iteration, so a test that compares a yield
-      counter fails every run, not one in thirty) and gives `no_timed_yields`
-      the same off switch; every file under `tests/backlog` and
-      `tests/mongod_live` that mentions `explain` and a reference mongod
-      (117 files; `test_rm_storage_model.py` was stopped part-way, as it
-      has none) was run that way, and each file that failed was rerun
-      without it. What is left:
-      tests that fail without the plugin too on the binary the sweep used
-      (prebuilt 2026-11-28 04:38, older than the tests: `test_rm_found_2026_11_15_rm452.py`,
-      `_rm418.py`'s sorted-find cases, `test_sbe_filtered_front_explain.py`,
-      three tests of `_rm341.py`, four of `test_rm_355_364.py`, the geo-near
-      test of `test_rm_geo_wildcard_plans.py` and `test_rm_001_028.py`'s
-      flow-control test) cannot be told apart from yield counters until they pass, so
-      rerun the sweep on a current binary; and a test that does not say
-      `explain` (a slow-query line's `locks` or `numYield`) was not swept.
-      Verify: none -- intermittent test quality, no gap in the server
-      Backlog-ID: RM-768
 - **Scope decision — SBE's `$concatArrays` refusal names a count mongod
   never set.** Over its budget mongod 8.2.11 says "Concatentating array of
   2 elements and N bytes with array of 87684434848907256 elements and M
