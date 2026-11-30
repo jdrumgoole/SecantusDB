@@ -6469,15 +6469,16 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     let mut parts = Vec::new();
     and_clauses(w, &mut parts);
     // The relations a conjunct proves non-NULL, as the planner's own
-    // `reduce_outer_joins` finds them (`joins::strict_aliases`), so the
+    // `reduce_outer_joins` finds them (`nonnullable.rs`), so the
     // printed plan reduces the joins the executed one does: a comparison
     // over columns under a cast or arithmetic (`(s.a * 2) > 4`), or `IS
     // NOT NULL` of one (RP-405).
     let mut nonnull: Vec<String> = Vec::new();
     {
         let owner = |name: &str| p.resolve(&[name.to_string()]).map(|(rel, _, _)| rel);
+        let type_of = |n: &Node| crate::optype::type_in_statement(s, n, cat.lookup);
         for part in &parts {
-            for rel in crate::joins::strict_aliases(part, &owner) {
+            for rel in crate::nonnullable::strict_aliases(part, &owner, &type_of) {
                 if !nonnull.contains(&rel) {
                     nonnull.push(rel);
                 }

@@ -149,6 +149,7 @@ mod func_cast;
 mod funcsig;
 mod named_args;
 pub mod nodetostring;
+mod nonnullable;
 mod plpgsql_pct_type;
 pub use plpgsql_pct_type::{
     plpgsql_percent_type_outer, plpgsql_percent_type_words, plpgsql_row_type, PlpgsqlRowType,
@@ -13250,7 +13251,7 @@ fn plan_explain(
                 // inner join's one-table ON conjunct is printed on its table's
                 // scan, as the planner runs it (RP-391).
                 let original = s;
-                let hoisted = joins::prepare_on_quals(s);
+                let hoisted = joins::prepare_on_quals(s, lookup);
                 let s = hoisted.as_ref().unwrap_or(s);
                 // An outer join's ON conjunct over its nullable side alone is
                 // printed on that side's scan, as it runs there (RP-395).
@@ -13290,7 +13291,7 @@ fn plan_explain(
                 // them, read before an ON's one-table conjuncts are moved
                 // into the WHERE (RP-1101).
                 if joined {
-                    let reduced = joins::reduce_outer_joins(original);
+                    let reduced = joins::reduce_outer_joins(original, lookup);
                     options.class_ranks =
                         ruleutils::class_ranks(reduced.as_ref().unwrap_or(original), &cat);
                 }
@@ -32656,8 +32657,10 @@ fn join_where_preds(
                 None,
             )])
         }
-        // alias.col <op> const
-        Some(N::AExpr(e)) => {
+        // alias.col <op> const. Only an operator's: `IS DISTINCT FROM`,
+        // NULLIF and `= ANY (...)` are also named `=` (RP-1434), and go to
+        // the general join planner.
+        Some(N::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 => {
             let op = match operator_name(e) {
                 Ok("=") => JoinOp::Eq,
                 Ok(">") => JoinOp::Gt,
@@ -32828,7 +32831,8 @@ fn plan_join_select(
         }
     };
     let on = match quals.and_then(|q| q.node.as_ref()) {
-        Some(N::AExpr(e)) if operator_name(e) == Ok("=") => {
+        // Not `IS DISTINCT FROM` or `= ANY (...)`, named `=` too (RP-1434).
+        Some(N::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 && operator_name(e) == Ok("=") => {
             let l = qualified(e.lexpr.as_deref())
                 .ok_or_else(|| Error::Unsupported("this ON clause".into()))?;
             let r = qualified(e.rexpr.as_deref())
@@ -56203,7 +56207,7 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
     let N::SelectStmt(s) = query else {
         return false;
     };
-    let reduced = joins::reduced_join_kinds(s);
+    let reduced = joins::reduced_join_kinds(s, lookup);
     let s = &reduced;
     // (name the query refers to it by, its definition); each inner ON's
     // quals into `quals`.

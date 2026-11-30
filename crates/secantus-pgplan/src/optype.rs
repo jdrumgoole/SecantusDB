@@ -879,6 +879,51 @@ pub(crate) fn type_in_select(
     operand_type(expr, &scope).filter(|t| !t.is_empty() && t != "unknown")
 }
 
+/// A WITH item as a scope knows it.
+fn cte_of(n: &pg_query::protobuf::Node) -> Option<Cte> {
+    let Some(N::CommonTableExpr(c)) = n.node.as_ref() else {
+        return None;
+    };
+    let query = match c.ctequery.as_deref().and_then(|n| n.node.as_ref()) {
+        Some(N::SelectStmt(q)) => Some(((**q).clone(), c.aliascolnames.clone())),
+        _ => None,
+    };
+    Some((c.ctename.clone(), query))
+}
+
+/// The CTEs of the enclosing statements (`VISIBLE_CTES`).
+fn visible_ctes() -> Vec<Cte> {
+    crate::VISIBLE_CTES.with(|v| v.borrow().iter().filter_map(cte_of).collect())
+}
+
+/// The static type of `expr` over the FROM items `from`, a name a CTE in
+/// view has being the CTE; `None` when it cannot be told.
+pub(crate) fn type_in_from(
+    from: &[pg_query::protobuf::Node],
+    expr: &pg_query::protobuf::Node,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<String> {
+    let scope = Scope::new(from, &visible_ctes(), lookup, None);
+    operand_type(expr, &scope).filter(|t| !t.is_empty() && t != "unknown")
+}
+
+/// [`type_in_from`] over the FROM of `s`, whose own CTEs are in view too.
+pub(crate) fn type_in_statement(
+    s: &pg_query::protobuf::SelectStmt,
+    expr: &pg_query::protobuf::Node,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<String> {
+    let mut ctes = visible_ctes();
+    ctes.extend(
+        s.with_clause
+            .iter()
+            .flat_map(|w| &w.ctes)
+            .filter_map(cte_of),
+    );
+    let scope = Scope::new(&s.from_clause, &ctes, lookup, None);
+    operand_type(expr, &scope).filter(|t| !t.is_empty() && t != "unknown")
+}
+
 /// The type of an outer reference (`col`, or `q.col` with any schema in
 /// front) read from one JOIN in an enclosing query's FROM, as PostgreSQL's
 /// join RTE types it (`transformFromClauseItem`): a leaf's own column, a
@@ -895,21 +940,7 @@ pub(crate) fn join_column_type(
     parts: &[String],
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<Option<String>> {
-    let visible = crate::VISIBLE_CTES.with(|v| v.borrow().clone());
-    let ctes: Vec<Cte> = visible
-        .iter()
-        .filter_map(|c| match c.node.as_ref() {
-            Some(N::CommonTableExpr(c)) => Some(c),
-            _ => None,
-        })
-        .map(|c| {
-            let query = match c.ctequery.as_deref().and_then(|n| n.node.as_ref()) {
-                Some(N::SelectStmt(q)) => Some(((**q).clone(), c.aliascolnames.clone())),
-                _ => None,
-            };
-            (c.ctename.clone(), query)
-        })
-        .collect();
+    let ctes = visible_ctes();
     let scope = Scope::new(std::slice::from_ref(item), &ctes, lookup, None);
     let field = |s: &str| pg_query::protobuf::Node {
         node: Some(N::String(pg_query::protobuf::String {

@@ -4063,8 +4063,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `hash_join_estimate_over`'s `priced` refuses a side filter naming
       the join key (unless `keeps_join_clause`), as a restriction of the
       key changes the key's statistics `eqjoinsel` and the bucket size
-      read. Found while working RP-1238.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join whose where tests one side's key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved key is null is priced]
+      read. Found while working RP-1238. A LEFT join a strict conjunct
+      makes inner (`e left join e2 ... where length(e2.b) > 1 and e2.a is
+      null`, RP-1243) is drawn as PostgreSQL's plan and unpriced for the
+      same reason.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join whose where tests one side's key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join made inner beside a null test of its key is priced]
       Backlog-ID: RP-1364
 
 ## Found while working RP-1071 (2026-11-26)
@@ -4207,17 +4210,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join side read through a bitmap or]
       Backlog-ID: RP-1413
 
-- [ ] **A LEFT JOIN whose WHERE is an OR strict in its nullable side is
-      not reduced to an inner join.** `explain select * from e left join e
-      e2 on e.a = e2.a where (e2.b = 'v1' or e2.b = 'v2')` is in PostgreSQL
-      15.20 `Hash Join (cost=22.38..43.02 rows=190 width=14)`, the OR the
-      hashed `e2` scan's Filter: `find_nonnullable_rels` intersects an OR's
-      arms. Here an unpriced `Hash Left Join` with the OR its `Filter`:
-      `strict_aliases` reads a comparison and an `IS NOT NULL` only.
-      RP-1243 is the same reduction for an expression comparison.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join beside an or strict in its nullable side is inner]
-      Backlog-ID: RP-1414
-
 - [ ] **A row comparison in a scan's WHERE is unpriced.** `explain select *
       from e where (a, b) = (3, 'x')`, or `(a, b) in ((3, 'x'))`, is in
       PostgreSQL 15.20 `Seq Scan on e (cost=0.00..20.00 rows=1 width=7)`,
@@ -4255,19 +4247,74 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-1134 (2026-11-28)
 
-- [ ] **A LEFT JOIN whose WHERE compares an expression over the nullable
-      side is not reduced to an inner join.** `explain select * from e
-      left join e e2 on e.a = e2.a where length(e2.b) > 1` is in
-      PostgreSQL 15.20 `Hash Join (cost=24.16..46.24 rows=333 width=14)`,
-      `Filter: (length(b) > 1)` on the hashed `e e2` scan: the comparison
-      is strict, so `reduce_outer_joins` makes the join inner and
-      `distribute_qual_to_rels` pushes it to that scan. Here it is an
-      unpriced `Hash Left Join` with the comparison its join `Filter`.
-      Beside `e2.a IS NULL` (`... where length(e2.b) > 1 and e2.a is
-      null`) PostgreSQL's is a `Hash Join` whose `e2` scan filters `((a IS
-      NULL) AND (length(b) > 1))`, rows=1; here a Hash Left Join.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join beside a strict expression over its nullable side is inner]
-      Backlog-ID: RP-1243
+## Found while working RP-1243 (2026-11-30)
+
+- [ ] **A STRICT VARIADIC function is not called when a packed argument
+      is NULL.** `create function uvar(variadic text[]) ... strict as
+      'begin return cardinality($1); end'`, then `select uvar(null, 'x')`
+      is 2 in PostgreSQL 15.20 and `uvar(null::text)` is 1: the arguments
+      are packed into an array before `fmgr` tests it for NULL. Only
+      `uvar(variadic null::text[])` is NULL. Here all three are NULL, and
+      `... e left join s ... where uvar(s.b, 'x') = 2` loses rows.
+      `correlated::call_user_function` tests for NULL before it packs. It
+      cannot test after: a NULL argument alone does not say whether the
+      call wrote VARIADIC (`FuncCall.func_variadic`), which has to reach
+      it; it guesses that today by whether the value is an array.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_strict_variadic_packs_before_the_null_test
+      Backlog-ID: RP-1427
+
+- [ ] **`malformed array literal` has no DETAIL.** `select
+      'x'::text::int[]` in PostgreSQL 15.20 is 22P02 with `DETAIL:  Array
+      value must start with "{" or dimension information.` (`array_in`
+      names what is wrong for each malformed shape). Here the message is
+      right and the DETAIL is missing.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_malformed_array_literal_detail
+      Backlog-ID: RP-1428
+
+- [ ] **EXPLAIN of a join whose WHERE selects a field of a user cast's
+      result is 42P01.** With `create cast (text as box2) with function
+      tobox(text)`, `explain select count(*) from e left join s on e.a =
+      s.a where (s.b::box2).w > 0` is in PostgreSQL 15.20 a plan whose
+      Hash Left Join has `Filter: (((s.b)::box2).w > 0)`. Here it is
+      `missing FROM-clause entry for table "s"`; the query itself runs
+      and its answer is right.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_of_a_user_casts_field
+      Backlog-ID: RP-1429
+
+- [ ] **A WHERE on an inlinable SQL function does not reduce an outer
+      join.** With `create function usql(int) ... language sql immutable
+      as 'select $1 * 2'`, `... e left join s on e.a = s.a where usql(s.a)
+      > 5` is in PostgreSQL 15.20 a Hash Join: `inline_function` makes
+      the call `s.a * 2`, which is strict, before `reduce_outer_joins`
+      runs. Here it is a Hash Left Join (the rows are the same), as
+      `nonnullable.rs` reads the call and the function is not STRICT.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_an_inlined_function_reduces_the_join
+      Backlog-ID: RP-1430
+
+- [ ] **A WHERE's `IN (SELECT ...)` or EXISTS over the nullable side does
+      not reduce an outer join.** `... e left join s on e.a = s.a where
+      s.b in (select b from e e9 where e9.a < 3)`, `s.b < any (select
+      ...)` and `exists (select 1 from e e9 where e9.a = s.a)` each make
+      the join inner in PostgreSQL 15.20: `pull_up_sublinks` makes a
+      semijoin of the subquery, whose quals prove `s` non-NULL. Here it
+      is a Hash Left Join (the rows are the same). One that is not pulled
+      up -- below an OR or a NOT -- proves nothing there either, which
+      `nonnullable.rs` relies on.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_a_pulled_up_subquery_reduces_the_join
+      Backlog-ID: RP-1431
+
+- [ ] **A hash join beside some one-side filters is unpriced.** `explain
+      select * from e join e e2 on e.a = e2.a where <filter>` is priced
+      in PostgreSQL 15.20 and all zeros here, the filter drawn on the
+      right scan, for `length(e2.b) between 1 and 3` (43.86),
+      `length(e2.b) is not null` (58.68), `coalesce(e2.b, 'zz') = 'zz'`
+      (36.36), `(length(e2.b) > 1 or e2.a > 590)` (54.91) and `(e2.a > 4)
+      is true` (58.70). So is the Join Filter of an OR over both sides,
+      `(e2.b = 'v1' or e.b = 'v2')` (61.25). `length(e2.b) > 1` alone is
+      priced. A LEFT join made inner by one of them (RP-1243) is unpriced
+      for the same reason.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a between over an expression is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a not null test of an expression is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a coalesce comparison is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside an or of an expression is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a boolean test is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or over both sides is priced]
+      Backlog-ID: RP-1432
 
 ## Found on another session's gate (2026-11-26)
 

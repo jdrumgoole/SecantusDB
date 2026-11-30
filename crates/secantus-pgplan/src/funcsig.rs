@@ -1154,6 +1154,25 @@ pub(crate) fn builtin_returns_all(name: &str, plain: &dyn Fn(&str) -> bool) -> b
         .is_some_and(|o| !o.is_empty() && o.iter().all(|s| plain(&s.ret)))
 }
 
+/// The first argument some VARIADIC overload of the built-in `name` packs
+/// into its array; `None` when no overload is VARIADIC.
+pub(crate) fn variadic_from(name: &str) -> Option<usize> {
+    sigs()
+        .get(name)?
+        .iter()
+        .filter(|s| s.variadic)
+        .map(|s| s.args.len().saturating_sub(1))
+        .min()
+}
+
+/// Is `t` a built-in type that is neither an array nor a pseudo-type?
+pub(crate) fn is_scalar_type(t: &str) -> bool {
+    !is_array(t)
+        && crate::pgtypes::oid_of_name(t)
+            .and_then(category_of_oid)
+            .is_some_and(|c| !matches!(c, 'A' | 'P'))
+}
+
 /// Is `name` a PostgreSQL built-in function (any overload)?
 pub fn is_builtin_function_name(name: &str) -> bool {
     sigs().contains_key(name)
