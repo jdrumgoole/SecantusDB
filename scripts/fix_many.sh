@@ -127,6 +127,25 @@ item_is_open() {
     grep -qE "Backlog-ID: ${id}([^0-9]|\$)" <<<"$text"
 }
 
+# Whether a listed item waits on Joe: its entry (from its `- [ ]` line to
+# its `Backlog-ID:` line) holds a `**Decision needed` paragraph. fix-one
+# skips those (they are Joe's), lands nothing, and so stopped the batch:
+# RP-1074 stopped batch 5 at item 16 of 66 (2026-11-29). A decision once
+# made is rewritten `**Decided`, which this does not match.
+item_awaits_decision() {
+    local id=$1 ref=$2 file=
+    case "$backlog" in
+        mongo* | rm) file=tasks/backlog-rust-mongodb.md ;;
+        postgres | pg | rp) file=tasks/backlog-rust-postgres.md ;;
+        *) return 1 ;;
+    esac
+    git show "origin/$ref:$file" 2>/dev/null | awk -v id="$id" '
+        /^- \[ \]/ { entry = "" }
+        { entry = entry "\n" $0 }
+        /Backlog-ID: / && $NF == id { found = 1; exit }
+        END { exit !(found && entry ~ /\*\*Decision needed/) }'
+}
+
 lane() {
     local k=$1 wt=
     # Stagger the lanes so the second does not pick while the first is
@@ -166,12 +185,16 @@ lane() {
             # the 2026-11-08 batch reached 43 GB after ~8 items). Past the
             # cap, wipe the lane's cargo targets: one cold build (~10-15
             # min) instead of a batch stopped at the disk floor. The lane's
-            # .venv and its WiredTiger build/ stay.
+            # .venv and its WiredTiger build/ stay. The cap was 35 GB, and
+            # batch 4 (2026-11-26..28) wiped a lane nine times in 47 items
+            # with 782 GB free: 80 GB is a wipe every ~16 items per lane at
+            # ~4 GB an item (Joe, 2026-11-28). The disk floor below still
+            # stops a batch on a smaller disk.
             local lane_gb
             lane_gb=$(du -sg "$wt" 2>/dev/null | awk '{print $1}')
-            if [[ ${lane_gb:-0} -gt ${SECANTUS_LANE_MAX_GB:-35} ]]; then
+            if [[ ${lane_gb:-0} -gt ${SECANTUS_LANE_MAX_GB:-80} ]]; then
                 rm -rf "$wt"/crates/target "$wt"/crates/*/target
-                echo "$(date '+%F %T') lane $k: ${lane_gb} GB over SECANTUS_LANE_MAX_GB (${SECANTUS_LANE_MAX_GB:-35}): cargo targets wiped" >>"$out/summary.txt"
+                echo "$(date '+%F %T') lane $k: ${lane_gb} GB over SECANTUS_LANE_MAX_GB (${SECANTUS_LANE_MAX_GB:-80}): cargo targets wiped" >>"$out/summary.txt"
             fi
         fi
         # uv's cache keeps every wheel each lane's `./inv sync` builds: it
@@ -190,6 +213,10 @@ lane() {
         [[ -n $list ]] && id=$(grep -vE '^[[:space:]]*(#|$)' "$list" | sed -n "${n}p" | awk '{print $1}')
         if [[ -n $id ]] && ! item_is_open "$id" "${into:-main}"; then
             echo "$(date '+%F %T') item $n (lane $k) skipped: $id is already closed on ${into:-main}" >>"$out/summary.txt"
+            continue
+        fi
+        if [[ -n $id ]] && item_awaits_decision "$id" "${into:-main}"; then
+            echo "$(date '+%F %T') item $n (lane $k) skipped: $id is marked Decision needed on ${into:-main}" >>"$out/summary.txt"
             continue
         fi
         scripts/fix_one.sh -p "$backlog" $id ${into:+into "$into"} ${wt:+lane "$wt"} >"$out/$n.log" 2>&1

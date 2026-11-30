@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bson::{Bson, Document};
 use secantus_pgcatalog::{Column, TableDef};
 
-use crate::PgHandler;
+use crate::{PgHandler, TableDefs};
 
 /// The `default` collation, and the one a `name` column carries (`C`).
 const DEFAULT_COLLATION: i64 = 100;
@@ -1208,16 +1208,30 @@ impl PgHandler {
     /// them. `None` when a catalog cannot be read.
     fn tables_of_relids<'a>(
         &self,
-        defs: &'a [Arc<TableDef>],
+        defs: &'a TableDefs,
         relids: &[i64],
     ) -> Option<Vec<(i64, &'a TableDef)>> {
         let mut names: Vec<String> = Vec::new();
         for oid in relids.iter().filter(|o| **o != 0) {
             names.extend(self.relation_names_of_oid(*oid)?.0);
         }
-        let parents: Vec<String> = defs
-            .iter()
-            .filter(|t| names.contains(&t.name))
+        // The definitions `names` holds, in `defs`' order: found through
+        // the version's index of their names, as PostgreSQL reads each
+        // relation's `pg_class` row by oid, rather than by a walk over every
+        // table (RP-1073).
+        let index = self.table_names_index(defs);
+        let named = |names: &[String]| -> Vec<&'a Arc<TableDef>> {
+            if let Some(index) = &index {
+                let mut at: Vec<usize> = names.iter().filter_map(|n| index.position(n)).collect();
+                at.sort_unstable();
+                at.dedup();
+                at.into_iter().map(|i| &defs[i]).collect()
+            } else {
+                defs.iter().filter(|t| names.contains(&t.name)).collect()
+            }
+        };
+        let parents: Vec<String> = named(&names)
+            .into_iter()
             .flat_map(|t| {
                 let mut p = Self::inherited_parents(t);
                 p.extend(crate::partition::parent_of(t).map(str::to_string));
@@ -1226,8 +1240,8 @@ impl PgHandler {
             .collect();
         names.extend(parents);
         Some(
-            defs.iter()
-                .filter(|t| names.contains(&t.name))
+            named(&names)
+                .into_iter()
                 .filter_map(|t| Some((self.relation_oid(&t.name)?, &**t)))
                 .collect(),
         )
@@ -1441,6 +1455,23 @@ impl PgHandler {
         } else {
             Vec::new()
         };
+        // Each user view's reloptions, by its oid, in the order they were set.
+        let view_options: HashMap<i64, Vec<String>> = if name == "pg_class" {
+            self.type_catalog_docs(Self::VIEW_COLLECTION)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|d| {
+                    let oid = match d.get("oid") {
+                        Some(Bson::Int64(o)) => *o,
+                        Some(Bson::Int32(o)) => i64::from(*o),
+                        _ => return None,
+                    };
+                    Some((oid, Self::view_reloptions(d)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for row in rows.iter_mut() {
             for (column, _) in extra {
                 let Some(f) = field(column) else {
@@ -1521,7 +1552,12 @@ impl PgHandler {
                             {
                                 Bson::Array(vec![Bson::String("security_barrier=true".into())])
                             }
-                            "reloptions" => Bson::Null,
+                            "reloptions" => match view_options.get(&oid) {
+                                Some(list) if kind == "v" && !list.is_empty() => Bson::Array(
+                                    list.iter().map(|o| Bson::String(o.clone())).collect(),
+                                ),
+                                _ => Bson::Null,
+                            },
                             _ => Bson::Int64(0),
                         }
                     }

@@ -24,7 +24,7 @@ import threading
 
 import pytest
 
-from tests.server_pipes import drain
+from tests.server_pipes import drain, watch_server
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -91,6 +91,7 @@ def daemon(tmp_path: pathlib.Path):
         text=True,
         **_SPAWN_KWARGS,
     )
+    watch_server(proc, str(tmp_path / "data"))
     try:
         yield proc
     finally:
@@ -201,6 +202,7 @@ def test_binary_serves_tls(tmp_path: pathlib.Path) -> None:
         text=True,
         **_SPAWN_KWARGS,
     )
+    watch_server(proc, str(tmp_path / "data"))
     try:
         host, port = _bound_address(proc)
         with psycopg.connect(
@@ -245,6 +247,7 @@ def test_data_survives_a_restart(tmp_path: pathlib.Path) -> None:
             text=True,
             **_SPAWN_KWARGS,
         )
+        watch_server(proc, str(home))
         try:
             host, port = _bound_address(proc)
             with psycopg.connect(

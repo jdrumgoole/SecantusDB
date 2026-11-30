@@ -1014,6 +1014,29 @@ pub(crate) fn selected_result_type(name: &str, args: &[String]) -> Option<String
     }
 }
 
+/// The result type of a call with no arguments, where exactly one
+/// overload takes none and returns one concrete, non-set type
+/// (`getdatabaseencoding()` is `name`).
+pub(crate) fn zero_arg_result_type(name: &str) -> Option<String> {
+    let mut none = sigs()
+        .get(name)?
+        .iter()
+        .filter(|s| s.args.is_empty() && s.defaults == 0 && !s.variadic);
+    match (none.next(), none.next()) {
+        (Some(s), None)
+            if !s.retset
+                && !s.ret.starts_with("any")
+                && !matches!(
+                    s.ret.as_str(),
+                    "record" | "void" | "internal" | "trigger" | "unknown"
+                ) =>
+        {
+            Some(s.ret.clone())
+        }
+        _ => None,
+    }
+}
+
 /// The element type a SET-RETURNING built-in yields, where the overload its
 /// argument types select settles it: a concrete type (`json_array_elements`
 /// is `json`), or `anyelement` resolved from an `anyarray` argument
@@ -1129,6 +1152,25 @@ pub(crate) fn builtin_returns_all(name: &str, plain: &dyn Fn(&str) -> bool) -> b
     sigs()
         .get(name)
         .is_some_and(|o| !o.is_empty() && o.iter().all(|s| plain(&s.ret)))
+}
+
+/// The first argument some VARIADIC overload of the built-in `name` packs
+/// into its array; `None` when no overload is VARIADIC.
+pub(crate) fn variadic_from(name: &str) -> Option<usize> {
+    sigs()
+        .get(name)?
+        .iter()
+        .filter(|s| s.variadic)
+        .map(|s| s.args.len().saturating_sub(1))
+        .min()
+}
+
+/// Is `t` a built-in type that is neither an array nor a pseudo-type?
+pub(crate) fn is_scalar_type(t: &str) -> bool {
+    !is_array(t)
+        && crate::pgtypes::oid_of_name(t)
+            .and_then(category_of_oid)
+            .is_some_and(|c| !matches!(c, 'A' | 'P'))
 }
 
 /// Is `name` a PostgreSQL built-in function (any overload)?

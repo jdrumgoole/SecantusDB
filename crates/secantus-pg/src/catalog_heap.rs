@@ -23,14 +23,22 @@
 //! heap for a tuple on a block without one (RP-360).
 //!
 //! A catalog scan's heap blocks are counted over these
-//! (`catalog_btree.rs`); placing every later catalog row into these models
-//! as DDL writes it, and its index entries, is RP-291's next slice.
+//! (`catalog_btree.rs`), and over the rows DDL has written into each
+//! database's copy of them since (`catalog_places.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use crate::fsm::Fsm;
 use crate::heap_page::{Heap, Lp, Page, Tuple};
+
+/// `pg_namespace`'s rows in a fresh database, by oid in `ctid` order:
+/// `pg_toast`, `pg_catalog`, `public` (the bootstrap's, at `(0,2)`,
+/// `(0,4)` and `(0,5)` after `initdb`'s in-place updates) and
+/// `information_schema` (`(0,7)`). Measured on PostgreSQL 15.19 and 15.20:
+/// `select ctid, oid from pg_namespace`. A sequential scan returns them in
+/// this order.
+pub(crate) const INITDB_NAMESPACE_ORDER: [i64; 4] = [99, 11, 2200, 13679];
 
 /// `NodesPerPage`: an FSM page's node array.
 const FSM_NODES_PER_PAGE: usize = 8192 - 24 - 4;
@@ -44,10 +52,8 @@ pub(crate) struct InitdbHeap {
     pub(crate) blocks: u32,
     /// Every live tuple's `ctid` as `block * 65536 + offset`, in `ctid` order.
     pub(crate) tids: Vec<i64>,
-    #[cfg_attr(not(test), allow(dead_code))]
     /// Each block's page as `heap_pages` in the dump tool recorded it.
     pub(crate) pages: Vec<InitdbPage>,
-    #[cfg_attr(not(test), allow(dead_code))]
     /// The free space map fork, as [`crate::fsm::Fsm::from_doc`] reads
     /// it; `None` without one.
     pub(crate) fsm: Option<bson::Document>,
@@ -71,7 +77,6 @@ impl InitdbHeap {
 }
 
 /// One heap page as `initdb` left it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct InitdbPage {
     /// `pd_upper - pd_lower`.
     pub(crate) free: u32,
@@ -204,18 +209,19 @@ pub(crate) fn initdb_heaps() -> &'static HashMap<i64, InitdbHeap> {
     H.get_or_init(|| parse(include_str!("pg15_catalog_heaps.txt")))
 }
 
-/// The heap page model of catalog `table` as `initdb` left it: its pages
-/// and its free space map. `None` for a table that is not a built-in
-/// catalog. (The next slice places DDL's catalog rows in it.)
-#[cfg_attr(not(test), allow(dead_code))]
+/// The heap page model of catalog `table` as `initdb` left it: its pages,
+/// their visibility map bits and its free space map. `None` for a table
+/// that is not a built-in catalog. Each database's DDL writes its catalog
+/// rows into its own copy (`catalog_places.rs`).
 pub(crate) fn initdb_heap_model(table: i64) -> Option<Heap> {
     let h = initdb_heaps().get(&table)?;
     let mut heap = Heap::default();
-    for p in &h.pages {
+    for (b, p) in h.pages.iter().enumerate() {
         heap.pages.push(Page {
             free: p.free,
             nlp: p.nlp,
             lps: p.lps.clone(),
+            all_visible: h.block_all_visible(b as i64),
             ..Page::default()
         });
     }
@@ -261,6 +267,14 @@ mod tests {
     }
 
     #[test]
+    fn pg_namespaces_order_is_one_oid_a_live_tuple() {
+        assert_eq!(
+            initdb_heaps()[&2615].tids.len(),
+            INITDB_NAMESPACE_ORDER.len()
+        );
+    }
+
+    #[test]
     fn the_rows_file_is_each_heap_in_ctid_order() {
         let text = include_str!("pg15_catalog_rows.txt");
         let by_name: HashMap<&str, &InitdbHeap> = initdb_heaps()
@@ -302,5 +316,34 @@ mod tests {
         let class = initdb_heap_model(1259).expect("pg_class");
         assert_eq!(class.nblocks(), 14);
         assert!(initdb_heap_model(16384).is_none());
+    }
+
+    #[test]
+    fn pg_class_holds_the_size_of_each_initdb_heap() {
+        // `initdb`'s closing VACUUM FREEZE wrote each catalog's `relpages`
+        // and `relallvisible` from the heap it measured (RP-1144: the
+        // shared catalogs and `pg_statistic` had come from a database of
+        // another cluster). Not `pg_database` and `pg_shdescription`:
+        // that VACUUM measured them before `template0` and `postgres`
+        // were made (PostgreSQL 15.20, a fresh cluster, 2026-11-27).
+        for (oid, heap) in initdb_heaps() {
+            if [1262, 2396].contains(oid) {
+                continue;
+            }
+            let (pages, _, all_visible) =
+                crate::catalog_meta::initdb_class_size(*oid).expect("a size");
+            let visible = heap.all_visible.iter().filter(|v| **v).count();
+            assert_eq!(
+                (pages as u32, all_visible as usize),
+                (heap.blocks, visible),
+                "{}",
+                heap.name
+            );
+        }
+        let rows = |oid: i64| crate::catalog_meta::initdb_class_size(oid).map(|s| s.1);
+        assert_eq!(
+            [1214, 1260, 1261, 2619].map(rows),
+            [0.0, 13.0, 3.0, 404.0].map(Some)
+        );
     }
 }

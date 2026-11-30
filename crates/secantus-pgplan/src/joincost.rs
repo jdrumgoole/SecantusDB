@@ -56,6 +56,17 @@ pub struct JoinSide {
     /// (`a.x = b.y AND a.z = b.w`: z here when this is `a`); none for a
     /// join on one clause.
     pub extra: ExtraKeys,
+    /// The key column's measured null fraction (`stanullfrac`) and its
+    /// most common value's frequency, which `estimate_hash_bucket_stats`
+    /// scales a hashed side's bucket by (RP-1059): both 0 for a column
+    /// never analysed.
+    pub null_frac: f64,
+    pub mcv_freq: f64,
+    /// Its path in the key's order supports mark and restore
+    /// (`ExecSupportsMarkRestore`): an index scan does, a join's output
+    /// does not, so a merge join reading one as its inner unsorted puts a
+    /// Materialize over it.
+    pub markable: bool,
 }
 
 /// Up to three more join keys of a side, each its distinct count, whether
@@ -252,12 +263,13 @@ fn clause_cost(outer: &JoinSide, inner: &JoinSide) -> f64 {
     CPU_OPERATOR_COST * (1.0 + outer.extra.n as f64 + outer.key_ops + inner.key_ops)
 }
 
-/// `eqjoinsel` with no statistics: `1 / max(nd1, nd2)`, a clause each, the
-/// clauses' selectivities multiplied (`clauselist_selectivity`). A plain
-/// or LEFT join's semi-join factors use this too (the special join info's
-/// type is not SEMI).
+/// `eqjoinsel` with no MCV lists: `(1 - nullfrac1)(1 - nullfrac2) /
+/// max(nd1, nd2)`, a clause each, the clauses' selectivities multiplied
+/// (`clauselist_selectivity`). A plain or LEFT join's semi-join factors
+/// use this too (the special join info's type is not SEMI).
 fn join_selectivity(outer: &JoinSide, inner: &JoinSide) -> f64 {
-    let mut sel = 1.0 / outer.ndistinct.max(inner.ndistinct).max(1.0);
+    let mut sel = (1.0 - outer.null_frac) * (1.0 - inner.null_frac)
+        / outer.ndistinct.max(inner.ndistinct).max(1.0);
     for i in 0..outer.extra.n.min(inner.extra.n) {
         sel *= 1.0
             / outer.extra.ndistinct[i]
@@ -270,14 +282,25 @@ fn join_selectivity(outer: &JoinSide, inner: &JoinSide) -> f64 {
 /// The join's estimated rows (`calc_joinrel_size_estimate`); a LEFT join
 /// keeps at least every outer row.
 pub fn join_rows(outer: &JoinSide, inner: &JoinSide, left: bool) -> f64 {
-    let n = outer.rows * inner.rows * join_selectivity(outer, inner);
+    join_rows_sel(outer, inner, left, join_selectivity(outer, inner))
+}
+
+/// [`join_rows`] with the clause's selectivity `sel` (`eqjoinsel` over the
+/// keys' statistics, RP-1059).
+pub fn join_rows_sel(outer: &JoinSide, inner: &JoinSide, left: bool, sel: f64) -> f64 {
+    let n = outer.rows * inner.rows * sel;
     clamp_row_est(if left { n.max(outer.rows) } else { n })
 }
 
 /// A FULL join's estimated rows (`calc_joinrel_size_estimate`): at least
 /// every row of either side.
 pub fn full_join_rows(a: &JoinSide, b: &JoinSide) -> f64 {
-    let n = a.rows * b.rows * join_selectivity(a, b);
+    full_join_rows_sel(a, b, join_selectivity(a, b))
+}
+
+/// [`full_join_rows`] with the clause's selectivity `sel` (RP-1059).
+pub fn full_join_rows_sel(a: &JoinSide, b: &JoinSide, sel: f64) -> f64 {
+    let n = a.rows * b.rows * sel;
     clamp_row_est(n.max(a.rows).max(b.rows))
 }
 
@@ -518,18 +541,22 @@ pub fn hash_join_stats_filtered(
 /// JOIN_ANTI, each outer row's probe stopping at its first match, the
 /// join's tuples the outer rows that match none. `factors` are
 /// `compute_semi_anti_join_factors`' `(outer match fraction, match
-/// count)`; `sel` is the clause's inner-join selectivity.
+/// count)`; `sel` is the inner-join selectivity. Both are over every
+/// joinqual, its join filters included, whose operators cost `qp` a
+/// tuple, charged with `cpu_tuple_cost` on each of the join's tuples
+/// (RP-1237).
 pub fn hash_anti_join(
     outer: &JoinSide,
     inner: &JoinSide,
     sel: f64,
     factors: (f64, f64),
+    qp: f64,
     inner_keys: &[KeyStats<'_>],
 ) -> (f64, f64) {
     hash_join_core(
         outer,
         inner,
-        0.0,
+        qp,
         sel,
         1.0,
         inner_keys,
@@ -582,6 +609,17 @@ pub fn hash_join_over_unique_path(
     )
 }
 
+/// `nd2` clamped to the inner relation's `inner_rows`, as `eqjoinsel_semi`
+/// clamps it, and whether it is still the default: a clamped count is
+/// "not a default estimate" there (RP-411).
+fn clamped_nd2(k2: &KeyStats<'_>, inner_rows: f64) -> (f64, bool) {
+    if k2.ndistinct >= inner_rows {
+        (inner_rows, false)
+    } else {
+        (k2.ndistinct, k2.default_ndistinct)
+    }
+}
+
 /// `eqjoinsel_semi` (also JOIN_ANTI's) of `k1 = k2` where neither key has
 /// a most-common-values list: the share of the outer rows with a match,
 /// `nd2` clamped to the inner relation's `inner_rows`. `None` where an
@@ -591,14 +629,26 @@ pub fn eqjoinsel_semi_no_mcv(k1: &KeyStats<'_>, k2: &KeyStats<'_>, inner_rows: f
         return None;
     }
     let nd1 = k1.ndistinct;
-    let nd2 = k2.ndistinct.min(inner_rows);
-    Some(if k1.default_ndistinct || k2.default_ndistinct {
+    let (nd2, default2) = clamped_nd2(k2, inner_rows);
+    Some(if k1.default_ndistinct || default2 {
         0.5 * (1.0 - k1.null_frac)
     } else if nd1 <= nd2 || nd2 < 0.0 {
         1.0 - k1.null_frac
     } else {
         nd2 / nd1 * (1.0 - k1.null_frac)
     })
+}
+
+/// `eqjoinsel`'s bound on a semi or anti join's selectivity `semi`
+/// (PostgreSQL 15 `selfuncs.c`, JOIN_SEMI / JOIN_ANTI): never more rows
+/// than the inner join of the same inputs, `N1 * Ssemi <= N1 * N2 *
+/// Sinner`, so `Ssemi <= N2 * Sinner` -- `inner_rows` the inner
+/// relation's estimate, `inner` the clause's `eqjoinsel_inner`. It bites
+/// where `eqjoinsel_semi` punts to its half (an expression key against a
+/// filtered inner side: `a + 0 in (select a from e e2 where e2.b = 'v3')`
+/// is `rows=100`, RP-411).
+pub fn clamp_semi_selec(semi: f64, inner: f64, inner_rows: f64) -> f64 {
+    semi.min(inner_rows * inner)
 }
 
 /// `eqjoinsel_semi` (PostgreSQL 15 `selfuncs.c`) of `k1 = k2`, the share
@@ -614,7 +664,7 @@ pub fn eqjoinsel_semi(k1: &KeyStats<'_>, k2: &KeyStats<'_>, inner_rows: f64) -> 
         return eqjoinsel_semi_no_mcv(&bare(k1), &bare(k2), inner_rows).expect("no MCV lists");
     }
     let mut nd1 = k1.ndistinct;
-    let mut nd2 = k2.ndistinct.min(inner_rows);
+    let (mut nd2, default2) = clamped_nd2(k2, inner_rows);
     let clamped2 = (k2.mcv.len() as f64).min(nd2).max(0.0) as usize;
     let mut has2 = vec![false; clamped2];
     let mut matchfreq1 = 0.0f64;
@@ -631,7 +681,7 @@ pub fn eqjoinsel_semi(k1: &KeyStats<'_>, k2: &KeyStats<'_>, inner_rows: f64) -> 
         }
     }
     let matchfreq1 = matchfreq1.clamp(0.0, 1.0);
-    let uncertainfrac = if !k1.default_ndistinct && !k2.default_ndistinct {
+    let uncertainfrac = if !k1.default_ndistinct && !default2 {
         nd1 -= nmatches;
         nd2 -= nmatches;
         if nd1 <= nd2 || nd2 < 0.0 {
@@ -711,6 +761,23 @@ fn hash_join_core(
         1.0 / buckets
     } else if inner_keys.is_empty() {
         let mut b = bucket_of(inner.ndistinct, inner.default_ndistinct);
+        // A measured key's most common value scales its bucket up by how
+        // much more common it is than the average value, over the raw
+        // relation's distinct count, and one that alone overflows
+        // `hash_mem` disables the path (`estimate_hash_bucket_stats`,
+        // `final_cost_hashjoin`), as the statistics branch below does
+        // (RP-1059). A column never analysed has no MCVs.
+        if inner.mcv_freq > 0.0 && !inner.default_ndistinct {
+            let avgfreq = (1.0 - inner.null_frac) / inner.ndistinct;
+            if avgfreq > 0.0 && inner.mcv_freq > avgfreq {
+                b = (b * inner.mcv_freq / avgfreq).clamp(1.0e-6, 1.0);
+            }
+            let mcv_rows = clamp_row_est(inner.rows * inner.mcv_freq);
+            let bytes = mcv_rows * (maxalign(inner.width.unwrap_or(0).max(0) as u64) + 24) as f64;
+            if bytes > HASH_MEM_BYTES as f64 {
+                startup += DISABLE_COST;
+            }
+        }
         for i in 0..inner.extra.n {
             b = b.min(bucket_of(
                 inner.extra.ndistinct[i],
@@ -772,7 +839,10 @@ fn hash_join_core(
     } else {
         run +=
             clause_cost(outer, inner) * outer.rows * clamp_row_est(inner.rows * bucketsize) * 0.5;
-        clamp_row_est(outer.rows * inner.rows * sel)
+        // `approx_tuple_count` multiplies the selectivity first, which can
+        // round apart from the rows multiplied first (8064.500000000001
+        // over two never-analysed tables, RP-1297).
+        clamp_row_est(sel * outer.rows * inner.rows)
     };
     run = (CPU_TUPLE_COST + qp).mul_add(tuples, run);
     (startup, startup + run)
@@ -883,9 +953,11 @@ pub struct MergePlan {
 }
 
 /// `initial_cost_mergejoin` + `final_cost_mergejoin` for `outer` merged with
-/// `inner` on one clause, both sorted from their scans, `scansel` being
-/// `mergejoinscansel`'s fractions (outer start, outer end, inner start,
-/// inner end) and `tuples` the clause's `approx_tuple_count`.
+/// `inner` on one clause or several (`extra`, each side's `key_ops` its
+/// operators in all of them), both sorted from their scans on every key,
+/// `scansel` being `mergejoinscansel`'s fractions of the first clause (outer
+/// start, outer end, inner start, inner end) and `tuples` the clauses'
+/// `approx_tuple_count`.
 pub fn merge_join_sorted(
     outer: &JoinSide,
     inner: &JoinSide,
@@ -932,7 +1004,9 @@ pub fn merge_join_sorted(
     let spills = relation_byte_size(inner_path_rows, inner.width.unwrap_or(0)) > WORK_MEM_BYTES;
     let materialize = mat < bare || spills;
     run += if materialize { mat } else { bare };
-    let qual = CPU_OPERATOR_COST * (1.0 + outer.key_ops + inner.key_ops);
+    // `cost_qual_eval` over every merge clause: each one's `=` and each
+    // side's operators in them (RP-1239).
+    let qual = clause_cost(outer, inner);
     startup += qual * (outer_skip_rows + inner_skip_rows * rescanratio);
     run += qual * ((outer_rows - outer_skip_rows) + (inner_rows - inner_skip_rows) * rescanratio);
     run = CPU_TUPLE_COST.mul_add(tuples, run);
@@ -1078,6 +1152,18 @@ pub fn cheapest_nest_loop_left(
     nest_loop_paths(a, b, qual, [None, None], &[false])
 }
 
+/// [`cheapest_nest_loop_left`] whose nullable side `b` may be
+/// `inner_unique` (`innerrel_is_unique` runs for `JOIN_LEFT` too), `unique`
+/// its semi-join factors `(match fraction, match count)` (RP-1103).
+pub fn cheapest_nest_loop_left_semi(
+    a: (f64, f64, f64, i64),
+    b: (f64, f64, f64, i64),
+    qual: f64,
+    unique: Option<(f64, f64)>,
+) -> NestLoopPlan {
+    nest_loop_paths(a, b, qual, [None, unique], &[false])
+}
+
 /// [`cheapest_nest_loop_left`] of an anti join (RP-908): `b`, the inner,
 /// read until an outer row's first match, `factors` the join's
 /// `(outer match fraction, match count)` (`compute_semi_anti_join_factors`).
@@ -1088,6 +1174,27 @@ pub fn cheapest_nest_loop_anti(
     factors: (f64, f64),
 ) -> NestLoopPlan {
     nest_loop_paths(a, b, qual, [None, Some(factors)], &[false])
+}
+
+/// The nested loop of an anti join whose inner is the nullable side's
+/// index scan parameterized by the outer row (RP-1133): `outer` its
+/// `(startup, total, rows)`, `inner` the scan's `(startup, total, rows)` a
+/// probe. `final_cost_nestloop` for JOIN_ANTI with `has_indexed_join_quals`:
+/// a matched outer row reads `2 / (match count + 1)` of the probe, an
+/// unmatched one the cost of its first tuple; the join clause is the
+/// index's, so no qual is left to check on a pair. No Memoize:
+/// `inner_unique` is never proven for JOIN_ANTI, and `get_memoize_path`
+/// refuses an anti join that is not. `factors` as
+/// [`cheapest_nest_loop_anti`]'s. `(startup, total)`.
+pub fn nest_loop_anti_param(
+    outer: (f64, f64, f64),
+    inner: (f64, f64, f64),
+    factors: (f64, f64),
+) -> (f64, f64) {
+    let outer = InPath::scan(outer.0, outer.1, outer.2, None);
+    let mut inner = InPath::scan(inner.0, inner.1, inner.2, None);
+    inner.indexed = true;
+    nestloop_cost(&outer, &inner, Some(factors), true, 0.0)
 }
 
 fn nest_loop_paths(
@@ -1259,6 +1366,7 @@ pub fn limit_choice_of(paths: &[(f64, f64)], rows: f64, count: f64, offset: f64)
             rescan: (startup, total),
             req_outer: 0,
             memoized: false,
+            hash: false,
         })
         .collect();
     limit_choice(&choices, rows, count, offset)
@@ -1340,6 +1448,7 @@ fn nest_loop_pathlist_with(
                             rows: 0.0,
                             req_outer: 0,
                             memoized: false,
+                            hash: false,
                             rescan: (startup, total),
                         },
                         startup_counts,
@@ -1360,7 +1469,14 @@ pub fn merge_join(
     outer_by_index: bool,
     inner_by_index: bool,
 ) -> Option<(f64, f64)> {
-    merge_join_qp(outer, inner, outer_by_index, inner_by_index, 0.0)
+    merge_join_qp(
+        outer,
+        inner,
+        outer_by_index,
+        inner_by_index,
+        0.0,
+        join_selectivity(outer, inner),
+    )
 }
 
 /// `merge_join` evaluating join filters costing `qp` a tuple on each tuple
@@ -1372,7 +1488,45 @@ fn merge_join_qp(
     outer_by_index: bool,
     inner_by_index: bool,
     qp: f64,
+    sel: f64,
 ) -> Option<(f64, f64)> {
+    merge_join_scansel(
+        outer,
+        inner,
+        (outer_by_index, inner_by_index),
+        qp,
+        sel,
+        WHOLE,
+    )
+}
+
+/// [`merge_join_qp`] reading `scansel`'s fractions of its inputs (outer
+/// start, outer end, inner start, inner end; `mergejoinscansel`'s, RP-1059):
+/// `initial_cost_mergejoin` charges each input's startup up to its start
+/// fraction and its run between the two, and the clause on the rows read,
+/// as [`merge_join_plan`] does.
+fn merge_join_scansel(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    by_index: (bool, bool),
+    qp: f64,
+    sel: f64,
+    scansel: (f64, f64, f64, f64),
+) -> Option<(f64, f64)> {
+    merge_join_scansel_material(outer, inner, by_index, qp, sel, scansel).map(|(s, t, _)| (s, t))
+}
+
+/// [`merge_join_scansel`] and whether the path reads its inner through a
+/// Materialize (`final_cost_mergejoin`'s `materialize_inner`: when that
+/// is the cheaper way to rescan it, or the only one).
+fn merge_join_scansel_material(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    (outer_by_index, inner_by_index): (bool, bool),
+    qp: f64,
+    sel: f64,
+    scansel: (f64, f64, f64, f64),
+) -> Option<(f64, f64, bool)> {
     let input = |side: &JoinSide, by_index: bool| -> Option<(f64, f64)> {
         if by_index {
             side.ordered
@@ -1382,10 +1536,8 @@ fn merge_join_qp(
     };
     let (os, ot) = input(outer, outer_by_index)?;
     let (is, it) = input(inner, inner_by_index)?;
-    let mut startup = os + is;
-    let mut run = ot - os;
-    let inner_run = it - is;
-    let tuples = clamp_row_est(outer.rows * inner.rows * join_selectivity(outer, inner));
+    // `approx_tuple_count`'s order: the selectivity first (RP-1297).
+    let tuples = clamp_row_est(sel * outer.rows * inner.rows);
     // An inner side known unique skips mark and restore: nothing rescanned.
     let skip_mark_restore = inner.unique;
     let rescanned = if skip_mark_restore {
@@ -1393,20 +1545,51 @@ fn merge_join_qp(
     } else {
         (tuples - inner.rows).max(0.0)
     };
-    let ratio = 1.0 + rescanned / inner.rows.max(1.0);
-    let bare = inner_run * ratio;
-    let materialized = inner_run + CPU_OPERATOR_COST * inner.rows * ratio;
-    // An index scan supports mark and restore, a Sort too; the
-    // materialised inner is chosen only when cheaper.
-    run += if !skip_mark_restore && materialized < bare {
-        materialized
+    let (mut startup, mut run, inner_run, outer_read, inner_read, skipped) = if scansel == WHOLE {
+        (os + is, ot - os, it - is, outer.rows, inner.rows, 0.0)
     } else {
-        bare
+        let (osel, oe, isel, ie) = scansel;
+        let (outer_path_rows, inner_path_rows) = (outer.rows.max(1.0), inner.rows.max(1.0));
+        let outer_skip_rows = (outer_path_rows * osel).round_ties_even();
+        let inner_skip_rows = (inner_path_rows * isel).round_ties_even();
+        let outer_rows = clamp_row_est(outer_path_rows * oe);
+        let inner_rows = clamp_row_est(inner_path_rows * ie);
+        // Readjusted for the rounding above.
+        let osel = outer_skip_rows / outer_path_rows;
+        let isel = inner_skip_rows / inner_path_rows;
+        let oe = outer_rows / outer_path_rows;
+        let ie = inner_rows / inner_path_rows;
+        let startup = os + (ot - os) * osel + is + (it - is) * isel;
+        (
+            startup,
+            (ot - os) * (oe - osel),
+            (it - is) * (ie - isel),
+            outer_rows - outer_skip_rows,
+            inner_rows - inner_skip_rows,
+            outer_skip_rows + inner_skip_rows * (1.0 + rescanned / inner_rows),
+        )
     };
-    startup += 0.0;
-    run += clause_cost(outer, inner) * (outer.rows + inner.rows * ratio);
+    // The inner rows read, which rescans scale (`rescanratio`).
+    let (inner_rows, mat_rows) = if scansel == WHOLE {
+        (inner.rows.max(1.0), inner.rows)
+    } else {
+        let r = clamp_row_est(inner.rows.max(1.0) * scansel.3);
+        (r, r)
+    };
+    let ratio = 1.0 + rescanned / inner_rows;
+    let bare = inner_run * ratio;
+    let materialized = inner_run + CPU_OPERATOR_COST * mat_rows * ratio;
+    // An index scan supports mark and restore, a Sort too: over one, the
+    // materialised inner is chosen only when cheaper. A join's output read
+    // in its own order supports neither, and is always materialised.
+    let materialize =
+        !skip_mark_restore && (materialized < bare || (inner_by_index && !inner.markable));
+    run += if materialize { materialized } else { bare };
+    let qual = clause_cost(outer, inner);
+    startup += qual * skipped;
+    run += qual * (outer_read + inner_read * ratio);
     run += (CPU_TUPLE_COST + qp) * tuples;
-    Some((startup, startup + run))
+    Some((startup, startup + run, materialize))
 }
 
 /// Whether a join of `a` and `b` on their keys, under an ORDER BY of the key
@@ -1500,6 +1683,36 @@ pub enum JoinMethod {
     Other,
 }
 
+impl JoinMethod {
+    /// A merge join's two inputs, `a` then `b`: whether it reads each in
+    /// its key's order already, with no Sort. `None` for any other method.
+    pub fn merge_inputs(self) -> Option<(bool, bool)> {
+        match self {
+            JoinMethod::MergeOuterA {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeOuterB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeRightB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeFullA {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeFullB {
+                a_by_index,
+                b_by_index,
+            } => Some((a_by_index, b_by_index)),
+            _ => None,
+        }
+    }
+}
+
 /// One path `add_path` weighs: its `(startup, total)`, whether it comes
 /// out in the join key's order (a merge join's pathkeys), and its plan.
 #[derive(Debug, Clone, Copy)]
@@ -1529,6 +1742,9 @@ struct JoinPath {
     /// A nested loop whose inner is a Memoize of its parameterized scan
     /// (`get_memoize_path`).
     memoized: bool,
+    /// A hash join: what tells one with `a` outer on a unique `b` from a
+    /// nested loop, both `JoinMethod::Other`.
+    hash: bool,
 }
 
 /// `JoinChoice::a_path` / `b_path` for a path built from a `JoinSide`
@@ -1763,6 +1979,9 @@ pub struct JoinChoice {
     pub req_outer: u32,
     /// A nested loop whose inner is a Memoize of its parameterized scan.
     pub memoized: bool,
+    /// A hash join (`JoinPath::hash`): what EXPLAIN tells a hash join with
+    /// `a` outer on a unique `b` from a nested loop by.
+    pub hash: bool,
 }
 
 impl JoinPath {
@@ -1779,6 +1998,7 @@ impl JoinPath {
             rescan: self.rescan,
             req_outer: self.req_outer,
             memoized: self.memoized,
+            hash: self.hash,
         }
     }
 }
@@ -1836,6 +2056,11 @@ pub struct JoinRel {
     /// `add_paths_general` adds, `(a start, a end, b start, b end)`;
     /// both inputs read whole where it is not set (RP-401).
     scansel: (f64, f64, f64, f64),
+    /// The join clause's selectivity for the paths `add_paths` and
+    /// `add_full_paths` add next: `eqjoinsel` over the keys' statistics
+    /// (RP-1059); where it is not set, the sides' distinct counts and null
+    /// fractions give it (`join_selectivity`).
+    sel: Option<f64>,
 }
 
 impl JoinRel {
@@ -1857,7 +2082,15 @@ impl JoinRel {
             ppi_rows: Vec::new(),
             no_hash: false,
             scansel: WHOLE,
+            sel: None,
         }
+    }
+
+    /// The join clause's selectivity the paths `add_paths` and
+    /// `add_full_paths` add next are priced with (`eqjoinsel` over the
+    /// keys' MCV lists, RP-1059).
+    pub fn set_selectivity(&mut self, sel: Option<f64>) {
+        self.sel = sel;
     }
 
     /// The join filters' cost the paths added next pay on top of their own
@@ -1878,9 +2111,52 @@ impl JoinRel {
         self.scansel = scansel;
     }
 
+    /// Whether the merge join `choice`, one of the paths `add_paths` (or
+    /// `add_paths_on`) built from `a` and `b` (`left`: a LEFT join, `a`
+    /// preserved) since the last `set_selectivity` and
+    /// `set_merge_scansel`, reads its inner through a Materialize
+    /// (`final_cost_mergejoin`'s `materialize_inner`), as that path was
+    /// priced (RP-1059). `None` for any other method.
+    pub fn merge_materializes(
+        &self,
+        choice: &JoinChoice,
+        a: &JoinSide,
+        b: &JoinSide,
+        left: bool,
+    ) -> Option<bool> {
+        let (b_outer, outer_by_index, inner_by_index) = match choice.method {
+            JoinMethod::MergeOuterA {
+                a_by_index,
+                b_by_index,
+            } => (false, a_by_index, b_by_index),
+            JoinMethod::MergeOuterB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeRightB {
+                a_by_index,
+                b_by_index,
+            } => (true, b_by_index, a_by_index),
+            _ => return None,
+        };
+        let (outer, inner) = if b_outer { (b, a) } else { (a, b) };
+        let sel = self.sel.unwrap_or_else(|| join_selectivity(outer, inner));
+        merge_join_scansel_material(
+            outer,
+            inner,
+            (outer_by_index, inner_by_index),
+            0.0,
+            sel,
+            self.oriented_scansel(b_outer, left),
+        )
+        .map(|(_, _, m)| m)
+    }
+
     /// The merge join `choice` (one of this relation's merge paths that
     /// `add_paths_general` built from `a` and `b`) as a plan: its inputs'
     /// costs, Sorts and Material (RP-401). `None` for any other method.
+    /// A FULL one's (`add_full_paths_general`, RP-1297) reads both inputs
+    /// whole, as it was priced.
     pub fn merge_plan(
         &self,
         choice: &JoinChoice,
@@ -1893,6 +2169,14 @@ impl JoinRel {
                 a_by_index,
                 b_by_index,
             } => (false, a_by_index, b_by_index),
+            JoinMethod::MergeFullA {
+                a_by_index,
+                b_by_index,
+            } if self.scansel == WHOLE => (false, a_by_index, b_by_index),
+            JoinMethod::MergeFullB {
+                a_by_index,
+                b_by_index,
+            } if self.scansel == WHOLE => (true, a_by_index, b_by_index),
             JoinMethod::MergeOuterB {
                 a_by_index,
                 b_by_index,
@@ -1972,8 +2256,17 @@ impl JoinRel {
     ) {
         let startup_counts = self.startup_counts;
         let extra = self.extra;
+        let fixed_sel = self.sel;
+        let scansels = [
+            self.oriented_scansel(false, left),
+            self.oriented_scansel(true, left),
+        ];
+        let sel_of =
+            |o: &JoinSide, i: &JoinSide| fixed_sel.unwrap_or_else(|| join_selectivity(o, i));
         let paths = &mut self.paths;
         let useful = class != USELESS_KEYS;
+        // Set while the hash joins are weighed (`JoinPath::hash`).
+        let hashing = std::cell::Cell::new(false);
         let mut consider = |(startup, total): (f64, f64), keyed: bool, method: JoinMethod| {
             add_path(
                 paths,
@@ -1989,6 +2282,7 @@ impl JoinRel {
                     rows: 0.0,
                     req_outer: 0,
                     memoized: false,
+                    hash: hashing.get(),
                     rescan: (startup, total + extra),
                 },
                 startup_counts,
@@ -2004,6 +2298,8 @@ impl JoinRel {
         // `a` outer emits its rows in both sides' scan order.
         for b_outer in [false, true] {
             let (outer, inner) = if b_outer { (b, a) } else { (a, b) };
+            // A right join's rows are in no order: its null-extended ones break
+            // the key's (`build_join_pathkeys`).
             let right = b_outer && left;
             let merge = |oi: bool, ii: bool| {
                 if right {
@@ -2026,8 +2322,17 @@ impl JoinRel {
             // `sort_inner_and_outer` sorts each side's cheapest path, unless
             // it is in the key's order already.
             let (os, is) = (outer.scan_ordered, inner.scan_ordered);
-            if let Some(cost) = merge_join(outer, inner, os, is).filter(|_| clause) {
-                consider(cost, true, merge(os, is));
+            if let Some(cost) = merge_join_scansel(
+                outer,
+                inner,
+                (os, is),
+                0.0,
+                sel_of(outer, inner),
+                scansels[usize::from(b_outer)],
+            )
+            .filter(|_| clause)
+            {
+                consider(cost, !right, merge(os, is));
             }
             let nest = if b_outer {
                 JoinMethod::NestOuterB
@@ -2062,8 +2367,15 @@ impl JoinRel {
                 continue;
             }
             for (oi, ii) in [(true, false), (true, true)] {
-                if let Some(cost) = merge_join(outer, inner, oi, ii) {
-                    consider(cost, true, merge(oi, ii));
+                if let Some(cost) = merge_join_scansel(
+                    outer,
+                    inner,
+                    (oi, ii),
+                    0.0,
+                    sel_of(outer, inner),
+                    scansels[usize::from(b_outer)],
+                ) {
+                    consider(cost, !right, merge(oi, ii));
                 }
             }
             let hash = if right {
@@ -2075,9 +2387,15 @@ impl JoinRel {
             } else {
                 JoinMethod::HashOuterA
             };
+            hashing.set(true);
             for o in &outers {
-                consider(hash_join(o, inner), false, hash);
+                consider(
+                    hash_join_core(o, inner, 0.0, sel_of(o, inner), 1.0, &[], None),
+                    false,
+                    hash,
+                );
             }
+            hashing.set(false);
         }
     }
 
@@ -2092,6 +2410,9 @@ impl JoinRel {
     pub fn add_full_paths(&mut self, combo: usize, a: &JoinSide, b: &JoinSide, mergeable: bool) {
         let startup_counts = self.startup_counts;
         let extra = self.extra;
+        let fixed_sel = self.sel;
+        let sel_of =
+            |o: &JoinSide, i: &JoinSide| fixed_sel.unwrap_or_else(|| join_selectivity(o, i));
         let paths = &mut self.paths;
         let mut consider = |(startup, total): (f64, f64), method: JoinMethod| {
             add_path(
@@ -2108,6 +2429,7 @@ impl JoinRel {
                     rows: 0.0,
                     req_outer: 0,
                     memoized: false,
+                    hash: matches!(method, JoinMethod::HashFullA | JoinMethod::HashFullB),
                     rescan: (startup, total + extra),
                 },
                 startup_counts,
@@ -2130,7 +2452,7 @@ impl JoinRel {
             };
             let (os, is) = (outer.scan_ordered, inner.scan_ordered);
             if mergeable {
-                if let Some(cost) = merge_join(outer, inner, os, is) {
+                if let Some(cost) = merge_join_qp(outer, inner, os, is, 0.0, sel_of(outer, inner)) {
                     consider(cost, merge(os, is));
                 }
             }
@@ -2146,7 +2468,7 @@ impl JoinRel {
                 if !mergeable {
                     break;
                 }
-                if let Some(cost) = merge_join(outer, inner, oi, ii) {
+                if let Some(cost) = merge_join_qp(outer, inner, oi, ii, 0.0, sel_of(outer, inner)) {
                     consider(cost, merge(oi, ii));
                 }
             }
@@ -2156,7 +2478,10 @@ impl JoinRel {
                 JoinMethod::HashFullA
             };
             for o in &outers {
-                consider(hash_join(o, inner), hash);
+                consider(
+                    hash_join_core(o, inner, 0.0, sel_of(o, inner), 1.0, &[], None),
+                    hash,
+                );
             }
         }
     }
@@ -2412,7 +2737,7 @@ const WORK_MEM_BYTES: f64 = 4096.0 * 1024.0;
 /// `cost_material` over `inner` (`width` bytes a row), with what a rescan
 /// of it costs (`cost_rescan`): two operators a row stored, one a row
 /// read again, and a page a block when it spills past `work_mem`.
-fn material(inner: &InPath, width: i64) -> InPath {
+pub fn material(inner: &InPath, width: i64) -> InPath {
     let nbytes = relation_byte_size(inner.rows, width);
     let spill = if nbytes > WORK_MEM_BYTES {
         (nbytes / 8192.0).ceil()
@@ -2466,11 +2791,17 @@ fn memoize(inner: &InPath, key: &MemoKey, calls: f64, width: i64) -> InPath {
     };
     let held = est_cache_entries.min(ndistinct);
     let evict_ratio = 1.0 - held / ndistinct;
-    let hit_ratio = (1.0 / ndistinct * held - ndistinct / calls).max(0.0);
-    let mut total = inner.total * (1.0 - hit_ratio) + CPU_OPERATOR_COST;
-    total += CPU_TUPLE_COST * evict_ratio;
-    total += CPU_OPERATOR_COST / 10.0 * evict_ratio * tuples;
-    total += CPU_TUPLE_COST + CPU_OPERATOR_COST * tuples;
+    // Each `a * b + c` within one C statement is one fused multiply-add, as
+    // clang contracts it in PostgreSQL's arm64 build: unfused, a nested
+    // loop totalling 8.415 printed 8.41 for its 8.42. The startup is two
+    // statements, the product first, so it is not fused.
+    let hit_ratio = (1.0 / ndistinct)
+        .mul_add(held, -(ndistinct / calls))
+        .max(0.0);
+    let mut total = inner.total.mul_add(1.0 - hit_ratio, CPU_OPERATOR_COST);
+    total = CPU_TUPLE_COST.mul_add(evict_ratio, total);
+    total = (CPU_OPERATOR_COST / 10.0 * evict_ratio).mul_add(tuples, total);
+    total += CPU_OPERATOR_COST.mul_add(tuples, CPU_TUPLE_COST);
     let startup = inner.startup * (1.0 - hit_ratio) + CPU_TUPLE_COST;
     InPath {
         startup: inner.startup + CPU_TUPLE_COST,
@@ -2643,6 +2974,8 @@ impl JoinRel {
             r
         };
         let memo_flag = std::cell::Cell::new(false);
+        // Set while the hash joins are weighed (`JoinPath::hash`).
+        let hashing = std::cell::Cell::new(false);
         let mut consider = |(startup, total): (f64, f64),
                             order: Option<usize>,
                             method: JoinMethod,
@@ -2666,6 +2999,7 @@ impl JoinRel {
                     rows: path_rows,
                     req_outer,
                     memoized: memo_flag.get(),
+                    hash: hashing.get(),
                     rescan: rescan.unwrap_or((startup, total + extra)),
                 },
                 startup_counts,
@@ -2902,7 +3236,9 @@ impl JoinRel {
                 let isd = inner.at(i, false);
                 let cost = hash_join_qp(&outer.at(o, false), &isd, qp);
                 let rescan = hash_rescan((cost.0, cost.1 + extra), &isd);
+                hashing.set(true);
                 consider(cost, None, hash, ids(o, i), Some(rescan), req);
+                hashing.set(false);
             }
         }
     }
@@ -2910,7 +3246,10 @@ impl JoinRel {
     /// [`JoinRel::add_paths_general`] for `a FULL JOIN b` on its one
     /// equality: merge joins (`sort_inner_and_outer`, then each outer path
     /// already in its key's order with the inner sorted or presorted) and
-    /// hash joins, never a nested loop; the output is in no order.
+    /// hash joins, never a nested loop; the output is in no order. With
+    /// `join_filter`, the cost a tuple and the selectivity of the ON's
+    /// other conjuncts, only the hash joins: a merge full join cannot
+    /// apply them (`select_mergejoin_clauses`, RP-1240).
     #[allow(clippy::too_many_arguments)]
     pub fn add_full_paths_general(
         &mut self,
@@ -2920,7 +3259,10 @@ impl JoinRel {
         a: &RelPaths<'_>,
         b: &RelPaths<'_>,
         rows: f64,
+        join_filter: Option<(f64, f64)>,
     ) {
+        let mergeable = join_filter.is_none();
+        let (qp, filter_sel) = join_filter.unwrap_or((0.0, 1.0));
         let startup_counts = self.startup_counts;
         let extra = self.extra;
         let paths = &mut self.paths;
@@ -2942,6 +3284,7 @@ impl JoinRel {
                     rows,
                     req_outer: 0,
                     memoized: false,
+                    hash: matches!(method, JoinMethod::HashFullA | JoinMethod::HashFullB),
                     rescan: rescan.unwrap_or((startup, total + extra)),
                 },
                 startup_counts,
@@ -2969,10 +3312,15 @@ impl JoinRel {
             };
             let (oct, ict) = (outer.cheapest_total, inner.cheapest_total);
             let (os, is) = (outer.sorted_on(oct, o_class), inner.sorted_on(ict, i_class));
-            if let Some(cost) = merge_join(&outer.at(oct, os), &inner.at(ict, is), os, is) {
-                consider(cost, merge(os, is), ids(oct, ict), None);
+            if mergeable {
+                if let Some(cost) = merge_join(&outer.at(oct, os), &inner.at(ict, is), os, is) {
+                    consider(cost, merge(os, is), ids(oct, ict), None);
+                }
             }
             for oi in 0..outer.paths.len() {
+                if !mergeable {
+                    break;
+                }
                 if outer.paths[oi].req_outer != 0 || !outer.sorted_on(oi, o_class) {
                     continue;
                 }
@@ -2995,7 +3343,9 @@ impl JoinRel {
             let cso = outer.cheapest_startup;
             let i = inner.at(ict, false);
             for o in std::iter::once(cso).chain((oct != cso).then_some(oct)) {
-                let cost = hash_join(&outer.at(o, false), &i);
+                let o_side = outer.at(o, false);
+                let sel = join_selectivity(&o_side, &i);
+                let cost = hash_join_core(&o_side, &i, qp, sel, filter_sel, &[], None);
                 let rescan = hash_rescan((cost.0, cost.1 + extra), &i);
                 consider(cost, hash, ids(o, ict), Some(rescan));
             }
@@ -3064,6 +3414,7 @@ pub fn base_pathlist(cands: &[InPath], startup_counts: bool) -> Option<(Vec<usiz
                 rows: c.rows,
                 req_outer: c.req_outer,
                 memoized: false,
+                hash: false,
                 rescan: c.rescan,
             },
             startup_counts,
@@ -3158,6 +3509,7 @@ pub fn ordered_limit_choice(
                     rows,
                     req_outer: 0,
                     memoized: false,
+                    hash: p.hash,
                     rescan: (startup, total),
                 },
                 true,
@@ -3220,6 +3572,7 @@ pub fn limit_choice(paths: &[JoinChoice], rows: f64, count: f64, offset: f64) ->
                 rows: count_rows.max(1.0),
                 req_outer: 0,
                 memoized: false,
+                hash: p.hash,
                 rescan: (startup, total),
             },
             true,
@@ -3232,6 +3585,15 @@ pub fn limit_choice(paths: &[JoinChoice], rows: f64, count: f64, offset: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `eqjoinsel`'s bound of a semi join by its inner join (RP-411).
+    #[test]
+    fn a_semi_selectivity_is_bounded_by_the_inner_join() {
+        // An expression key (200 distinct, default) against 1000 distinct
+        // over 100 inner rows: half, bounded to 100 * 1/1000.
+        assert!((clamp_semi_selec(0.5, 1.0 / 1000.0, 100.0) - 0.1).abs() < 1e-12);
+        assert_eq!(clamp_semi_selec(0.5, 1.0 / 1000.0, 1000.0), 0.5);
+    }
 
     /// `eqjoinsel_semi` with both MCV lists: the matched outer MCVs, and of
     /// the rest `nd2 / nd1` of the distinct values left (RP-411).
@@ -3252,6 +3614,31 @@ mod tests {
         // One side without a list: the formula without MCVs.
         let k3 = k(3.0, &[][..]);
         assert_eq!(eqjoinsel_semi(&k1, &k3, 30.0), 0.75);
+    }
+
+    /// A default inner distinct count clamped to the inner rows is no
+    /// longer the default (`eqjoinsel_semi`, RP-411): `a in (select a + 0
+    /// from k where b = 'v3')` matches nd2 / nd1 of the outer rows, 100 of
+    /// 1,000, not half of them.
+    #[test]
+    fn a_clamped_default_inner_distinct_count_is_not_the_default() {
+        let k = |ndistinct: f64, default_ndistinct| KeyStats {
+            ndistinct,
+            default_ndistinct,
+            null_frac: 0.0,
+            mcv: &[],
+        };
+        assert_eq!(
+            eqjoinsel_semi(&k(1000.0, false), &k(200.0, true), 100.0),
+            0.1
+        );
+        // Not clamped: half, as either count is the default.
+        assert_eq!(
+            eqjoinsel_semi(&k(1000.0, false), &k(200.0, true), 1000.0),
+            0.5
+        );
+        // The outer side's default is never cleared.
+        assert_eq!(eqjoinsel_semi(&k(200.0, true), &k(200.0, true), 100.0), 0.5);
     }
 
     #[test]
@@ -3332,6 +3719,9 @@ mod tests {
                 n: 1,
                 ..ExtraKeys::default()
             },
+            null_frac: 0.0,
+            mcv_freq: 0.0,
+            markable: true,
         };
         let (startup, total) = hash_join_stats(&side(false), &side(true), 0.1 * 0.001, &[b, a]);
         assert!((startup - 30.0).abs() < 1e-9, "{startup}");
@@ -3404,6 +3794,7 @@ mod tests {
             string: false,
             c_collation: false,
             actual: None,
+            pad: 0,
             tuples: 1000.0,
         };
         let (ls, le, rs, re) = mergejoinscansel(&col(&sl), &col(&sr)).expect("integers");
@@ -3468,6 +3859,9 @@ mod tests {
             rel_rows: 2260.0,
             width: None,
             extra: ExtraKeys::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
+            markable: true,
         }
     }
     fn plain() -> JoinSide {
@@ -3501,6 +3895,9 @@ mod tests {
             rel_rows: 1000.0,
             width: Some(7),
             extra: ExtraKeys::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
+            markable: true,
         };
         let s = JoinSide {
             rows: 30.0,
@@ -3524,6 +3921,166 @@ mod tests {
         );
         let whole = merge_join_plan(&k, &s, (true, false), WHOLE, 0.0, true).expect("a plan");
         assert!(whole.total > 43.0, "{}", whole.total);
+    }
+
+    /// The join order search's merge (`JoinRel::add_paths`) reads its
+    /// inputs' `mergejoinscansel` fractions as `merge_join_plan` does
+    /// (RP-1059): the measured case above, `k`'s index read only to
+    /// `k.a = 30`, costs the same 2.31..4.13; read whole it is the plain
+    /// merge's cost.
+    #[test]
+    fn the_searchs_merge_reads_its_scan_fractions() {
+        let k = JoinSide {
+            rows: 1000.0,
+            tuples: 1000.0,
+            scan: (0.0, 15.0),
+            startup_scan: (0.0, 15.0),
+            ordered: Some((0.275, 43.275)),
+            scan_ordered: false,
+            unique: true,
+            ndistinct: 1000.0,
+            default_ndistinct: false,
+            key_ops: 0.0,
+            rel_rows: 1000.0,
+            width: Some(7),
+            extra: ExtraKeys::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
+            markable: true,
+        };
+        let s = JoinSide {
+            rows: 30.0,
+            tuples: 30.0,
+            scan: (0.0, 1.30),
+            startup_scan: (0.0, 1.30),
+            ordered: None,
+            unique: false,
+            ndistinct: 30.0,
+            rel_rows: 30.0,
+            width: Some(20),
+            ..k
+        };
+        let sel = join_selectivity(&k, &s);
+        let (st, tt) = merge_join_scansel(&k, &s, (true, false), 0.0, sel, (0.0, 0.03, 0.0, 1.0))
+            .expect("a cost");
+        assert_eq!(format!("{st:.2}..{tt:.2}"), "2.31..4.13");
+        let mut rel = JoinRel::new(false);
+        rel.set_merge_scansel((0.0, 0.03, 0.0, 1.0));
+        rel.add_paths(0, &k, &s, false, true);
+        let best = rel.cheapest(None, 30.0).expect("a path");
+        assert_eq!(
+            format!("{:.2}..{:.2}", best.startup, best.total),
+            "2.31..4.13"
+        );
+        // Its Sort of `s` is read once: no Materialize (RP-1059).
+        assert_eq!(rel.merge_materializes(&best, &k, &s, false), Some(false));
+        assert_eq!(
+            merge_join_scansel(&k, &s, (true, false), 0.0, sel, WHOLE),
+            merge_join(&k, &s, true, false)
+        );
+        // An inner read through its index and rescanned for each outer
+        // duplicate is cheaper materialised (`final_cost_mergejoin`).
+        let dup = JoinSide {
+            unique: false,
+            ndistinct: 10.0,
+            ..k
+        };
+        let outer = JoinSide {
+            ordered: None,
+            ..dup
+        };
+        let sel = join_selectivity(&outer, &dup);
+        let (_, _, material) =
+            merge_join_scansel_material(&outer, &dup, (false, true), 0.0, sel, WHOLE)
+                .expect("a cost");
+        assert!(material);
+        // One read once is not, unless it supports no mark and restore: a
+        // join's output read in its own order (RP-1059).
+        let once = JoinSide {
+            ndistinct: 1000.0,
+            ..dup
+        };
+        let (one, few) = (
+            JoinSide { rows: 1.0, ..outer },
+            JoinSide {
+                markable: false,
+                ..once
+            },
+        );
+        let read = |inner: &JoinSide, by_index: bool| {
+            let sel = join_selectivity(&one, inner);
+            merge_join_scansel_material(&one, inner, (false, by_index), 0.0, sel, WHOLE)
+                .expect("a cost")
+        };
+        assert!(!read(&once, true).2);
+        assert!(read(&few, true).2);
+        assert!(read(&few, true).1 > read(&once, true).1);
+        // Sorted, it is its Sort that is rescanned.
+        assert!(!read(&few, false).2);
+    }
+
+    /// A hashed side's measured key carried on its `JoinSide` (RP-1059)
+    /// prices a hash join as its `KeyStats` do: the null fraction in the
+    /// clause's selectivity (`eqjoinsel_inner` with no MCV list on the
+    /// other side), the most common value scaling the bucket.
+    #[test]
+    fn a_measured_key_on_the_side_prices_as_its_statistics() {
+        let mcv = [(vec![1u8], 0.05f32)];
+        let inner = JoinSide {
+            rows: 1000.0,
+            tuples: 1000.0,
+            scan: (0.0, 15.0),
+            startup_scan: (0.0, 15.0),
+            ordered: None,
+            scan_ordered: false,
+            unique: false,
+            ndistinct: 50.0,
+            default_ndistinct: false,
+            key_ops: 0.0,
+            rel_rows: 1000.0,
+            width: Some(7),
+            extra: ExtraKeys::default(),
+            null_frac: 0.2,
+            // As `pg_statistic` stores it, a float4.
+            mcv_freq: f64::from(0.05f32),
+            markable: true,
+        };
+        let outer = JoinSide {
+            ndistinct: 1000.0,
+            null_frac: 0.0,
+            mcv_freq: 0.0,
+            markable: true,
+            unique: true,
+            ..inner
+        };
+        let ki = KeyStats {
+            ndistinct: 50.0,
+            default_ndistinct: false,
+            null_frac: 0.2,
+            mcv: &mcv,
+        };
+        let ko = KeyStats {
+            ndistinct: 1000.0,
+            default_ndistinct: false,
+            null_frac: 0.0,
+            mcv: &[],
+        };
+        let sel = eqjoinsel_inner(&ko, &ki);
+        assert_eq!(
+            join_rows(&outer, &inner, false),
+            clamp_row_est(1000.0 * 1000.0 * sel)
+        );
+        assert_eq!(
+            hash_join(&outer, &inner),
+            hash_join_stats(&outer, &inner, sel, &[ki])
+        );
+        // Without its MCV the bucket is the plain `1 / nd`, cheaper.
+        let flat = JoinSide {
+            mcv_freq: 0.0,
+            markable: true,
+            ..inner
+        };
+        assert!(hash_join(&outer, &flat).1 < hash_join(&outer, &inner).1);
     }
 
     #[test]
@@ -3844,6 +4401,24 @@ mod tests {
         );
     }
 
+    /// `build_join_pathkeys` gives a right join none (RP-1059): a LEFT
+    /// join's ordered paths are its merge joins with the preserved side
+    /// outer, a Merge Right Join never one of them.
+    #[test]
+    fn a_merge_right_join_is_in_no_order() {
+        let mut rel = JoinRel::new(false);
+        rel.add_paths(0, &pk(), &plain(), true, true);
+        assert!(rel
+            .paths
+            .iter()
+            .filter(|p| matches!(p.method, JoinMethod::MergeRightB { .. }))
+            .all(|p| !p.keyed));
+        assert!(matches!(
+            rel.cheapest_keyed().map(|c| c.method),
+            Some(JoinMethod::MergeOuterA { .. })
+        ));
+    }
+
     #[test]
     fn the_plans_postgres_picks_under_an_order_by() {
         // Two primary keys: a Merge Join in key order on top.
@@ -3961,6 +4536,7 @@ mod tests {
             rescan: (0.0, 699_250.20),
             req_outer: 0,
             memoized: false,
+            hash: false,
         };
         let hash = JoinChoice {
             startup: 120.0,
@@ -4060,5 +4636,111 @@ mod tests {
             0,
         );
         assert!(none.pathlist().iter().all(|p| p.req_outer == 0));
+    }
+
+    /// PostgreSQL 15.20, `n FULL JOIN n n2 ON n.a = n2.a + 1` over a table
+    /// never analysed (1,270 rows a side estimated, width 36, scans
+    /// 0.00..22.70): `Merge Full Join (cost=176.34..327.01 rows=8064)` of
+    /// two Sorts (88.17..91.35), the merge's tuples `approx_tuple_count`'s
+    /// 8064.500000000001, the selectivity multiplied first, which rounds
+    /// up (RP-1297).
+    #[test]
+    fn a_full_merge_on_an_expression_key_counts_its_tuples_selectivity_first() {
+        let side = JoinSide {
+            rows: 1270.0,
+            tuples: 1270.0,
+            rel_rows: 1270.0,
+            scan: (0.0, 22.70),
+            startup_scan: (0.0, 22.70),
+            width: Some(36),
+            ..plain()
+        };
+        let a: &'static [InPath] = Box::leak(Box::new([InPath::scan(0.0, 22.70, 1270.0, None)]));
+        let b: &'static [InPath] = Box::leak(Box::new([InPath::scan(0.0, 22.70, 1270.0, None)]));
+        let rel = |paths: &'static [InPath], side: JoinSide, set: u32| RelPaths {
+            side,
+            paths,
+            cheapest_total: 0,
+            cheapest_startup: 0,
+            set,
+            width: 36,
+            unique: false,
+            key_table: set,
+        };
+        let (ra, rb) = (
+            rel(a, side, 1),
+            rel(
+                b,
+                JoinSide {
+                    key_ops: 1.0,
+                    ..side
+                },
+                2,
+            ),
+        );
+        let rows = full_join_rows(&ra.side, &rb.side);
+        assert_eq!(rows, 8064.0);
+        let mut full = JoinRel::new(false);
+        full.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, rows, None);
+        let (i, _) = full.set_cheapest().expect("paths");
+        let best = full.pathlist()[i];
+        assert!(
+            matches!(best.method, JoinMethod::MergeFullA { .. }),
+            "{best:?}"
+        );
+        assert!(
+            close(best.startup, 176.34) && close(best.total, 327.01),
+            "{best:?}"
+        );
+        let plan = full
+            .merge_plan(&best, &ra, &rb, false)
+            .expect("a merge plan");
+        assert!(close(plan.outer_sort.0, 88.17) && close(plan.outer_sort.1, 91.35));
+        assert!(close(plan.inner_sort.0, 88.17) && plan.material.is_none());
+        // Beside a join filter of one operator and `DEFAULT_INEQ_SEL` only
+        // the hash joins are paths (`explain select * from n full join n n2
+        // on n.a + 1 = n2.a and n.b < n2.b` is 15.20's `Hash Full Join
+        // (cost=38.58..568.49 rows=2688 width=72)`, RP-1240).
+        let mut filtered = JoinRel::new(false);
+        let join_filter = Some((CPU_OPERATOR_COST, 1.0 / 3.0));
+        filtered.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, 2688.0, join_filter);
+        assert!(filtered
+            .pathlist()
+            .iter()
+            .all(|p| matches!(p.method, JoinMethod::HashFullA | JoinMethod::HashFullB)));
+        let (i, _) = filtered.set_cheapest().expect("paths");
+        let best = filtered.pathlist()[i];
+        assert!(
+            close(best.startup, 38.58) && close(best.total, 568.49),
+            "{best:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memoize_tests {
+    use super::*;
+
+    /// Thirty calls of three values over a one-row scan costing
+    /// `0.275..1.6333`: PostgreSQL 15.20's nested loop over it is 8.415,
+    /// printed 8.42, which an unfused sum falls short of (RP-1447).
+    #[test]
+    fn a_rescan_is_fused_as_postgres_sums_it() {
+        let io = 5.0 * 4.0 / 30.0;
+        let index = 2.0f64.mul_add(0.005, io) + 0.025 + 0.25;
+        let run = index - 0.275 + io + 0.015;
+        let scan = InPath::scan(0.275, 0.275 + run, 1.0, None);
+        let key = MemoKey {
+            default: false,
+            ndistinct: 3.0,
+            max_ndistinct: 3.0,
+            vars: 1,
+            tuples: 30.0,
+            rel_rows: 30.0,
+        };
+        let memo = memoize(&scan, &key, 30.0, 7);
+        let outer = InPath::scan(0.0, 1.3, 30.0, None);
+        let (_, total) = nestloop_cost(&outer, &memo, None, false, 0.0);
+        assert_eq!(format!("{total:.2}"), "8.42");
     }
 }

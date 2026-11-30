@@ -4,11 +4,23 @@
   evaluator and the regex builtins compiled with a linear engine that
   refuses it (RP-1022, fixed: they fall back to a backtracking one);
 - a back reference under `~*` compared case-sensitively (RP-1022, fixed:
-  fancy-regex 0.20).
+  fancy-regex 0.20);
+- a director or an embedded option was an invalid regex, and `.` did not
+  match a newline (RP-1122, fixed: every regex compiles from
+  `regex_flavour::compile_source`);
+- an invalid regex was 22P02 with the `regex` crate's message, or accepted
+  (RP-1123, fixed: `regcomp.rs` runs PostgreSQL's parser in front of the
+  engines);
+- a word boundary was 22P02, or for `[[:<:]]` never matched (RP-1487,
+  fixed: it is spelled out as lookarounds);
+- `regexp_split_to_array` and `regexp_split_to_table` refused a lookaround
+  or a back reference (RP-1488, fixed);
+- an empty match just after a match was skipped (RP-1489, fixed).
 
 An answer is the rows and the column names, or `(sqlstate, message,
 position)` for an error. Measured on PostgreSQL 15.19 (the shared reference
-on port 5415): every statement is VALUES-only.
+on port 5415; RP-1122 and RP-1123 on 15.20, its upgrade): every statement
+is VALUES-only.
 """
 
 from __future__ import annotations
@@ -96,3 +108,288 @@ def test_a_case_insensitive_back_reference_in_a_where(dsn: str) -> None:
         rows = c.execute(r"select x from r1022 where x ~* '(ab)\1' order by x").fetchall()
         count = c.execute(r"select count(*) from r1022 where x !~* '(ab)\1'").fetchone()
     assert (rows, count) == ([("ABab",), ("abAB",), ("abab",)], (1,))
+
+
+# A regex's flavour and flags (`regcomp.c`'s `prefixes()`): a `***`
+# director, an ARE's embedded options, and the newline-insensitive default
+# under which `.` matches a newline. Measured on PostgreSQL 15.20.
+FLAVOURS = {
+    r"select E'a\nb' ~ 'a.b' as m": ([(True,)], ["m"]),
+    r"select regexp_replace(E'a\nb', 'a.b', 'X') as r": ([("X",)], ["r"]),
+    r"select E'a\nb' ~ '(?n)a.b' as m": ([(False,)], ["m"]),
+    r"select E'x\nab' ~ '(?n)^ab' as m": ([(True,)], ["m"]),
+    r"select E'x\nab' ~ '(?p)^ab' as m": ([(False,)], ["m"]),
+    r"select E'x\nab' ~ '(?w)^ab' as m": ([(True,)], ["m"]),
+    r"select 'a.c' ~ '(?q)a.c' as m, 'abc' ~ '(?q)a.c' as n": ([(True, False)], ["m", "n"]),
+    r"select '^w' ~ '***=^w' as m": ([(True,)], ["m"]),
+    r"select 'w' ~ '***:(?i)W' as m": ([(True,)], ["m"]),
+    r"select 'w0+' ~ '(?b)w0+' as m, 'w00' ~ '(?b)w0+' as n": ([(True, False)], ["m", "n"]),
+    r"select 'wd' ~ '(?e)w\d' as m": ([(True,)], ["m"]),
+    r"select 'W' ~* '(?c)w' as m": ([(False,)], ["m"]),
+    # A function's options choose the flavour too: `q` is a literal string,
+    # and `e`, as `parse_re_flags` reads it, a BRE.
+    r"select regexp_replace('a', '(', 'b', 'q') as r": ([("a",)], ["r"]),
+    r"select regexp_replace('a+', 'a+', 'b', 'e') as r": ([("b",)], ["r"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1122")
+@pytest.mark.parametrize("query", list(FLAVOURS))
+def test_regex_flavours(query: str, dsn: str) -> None:
+    """Each was 22P02 "unrecognized flag", or `f` for the newline."""
+    assert answer(dsn, query) == FLAVOURS[query]
+
+
+# `regcomp`'s refusals: 2201B with `pg_regerror`'s text. Measured on
+# PostgreSQL 15.20.
+INVALID = {
+    "select 'a' ~ '(' as m": (
+        "2201B",
+        "invalid regular expression: parentheses () not balanced",
+        None,
+    ),
+    "select 'a' ~ '(?z)a' as m": (
+        "2201B",
+        "invalid regular expression: invalid embedded option",
+        None,
+    ),
+    "select 'a' ~ 'a{2,1}' as m": (
+        "2201B",
+        "invalid regular expression: invalid repetition count(s)",
+        None,
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1123")
+@pytest.mark.parametrize("query", list(INVALID))
+def test_invalid_regexes(query: str, dsn: str) -> None:
+    """Each was 22P02 with the `regex` crate's message, or `f`."""
+    assert answer(dsn, query) == INVALID[query]
+
+
+_PAREN = ("2201B", "invalid regular expression: parentheses () not balanced", None)
+
+# The same refusal from every function that compiles a regex, under its
+# options, and in the order PostgreSQL checks: a function's numbers come
+# before its regex. Measured on PostgreSQL 15.20.
+INVALID_ELSEWHERE = {
+    "select regexp_replace('a', '(', 'b') as r": _PAREN,
+    "select regexp_match('a', '(?z)') as r": (
+        "2201B",
+        "invalid regular expression: invalid embedded option",
+        None,
+    ),
+    "select regexp_matches('a', '(', 'g') as r": _PAREN,
+    "select regexp_split_to_array('a', '(') as r": _PAREN,
+    "select * from regexp_split_to_table('a', '(') as r": _PAREN,
+    "select regexp_count('a', '(') as n": _PAREN,
+    "select regexp_like('a', '(', 'x') as m": _PAREN,
+    "select substring('a' from '(') as r": _PAREN,
+    "select 'a' similar to '%(' as m": _PAREN,
+    "select 'a' !~ '(' as m": _PAREN,
+    "select 'a' ~* '(' as m": _PAREN,
+    # `q` with `x` or `n` is `pg_regcomp`'s REG_INVARG.
+    "select regexp_replace('a', 'a', 'b', 'qx') as r": (
+        "2201B",
+        "invalid regular expression: invalid argument to regex function",
+        None,
+    ),
+    "select regexp_count('a', '(', 0) as n": (
+        "22023",
+        'invalid value for parameter "start": 0',
+        None,
+    ),
+    "select regexp_instr('a', '(', 1, 0) as n": (
+        "22023",
+        'invalid value for parameter "n": 0',
+        None,
+    ),
+    "select null::text ~ '(' as m": ([(None,)], ["m"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1123")
+@pytest.mark.parametrize("query", list(INVALID_ELSEWHERE))
+def test_invalid_regexes_elsewhere(query: str, dsn: str) -> None:
+    """The functions and the other operators: 22P02, the engine's text, or
+    a match."""
+    assert answer(dsn, query) == INVALID_ELSEWHERE[query]
+
+
+# A jsonpath's `like_regex` is compiled as the path is read. PostgreSQL
+# also points at the literal, which this server's jsonpath errors do not
+# yet (RP-1236); the code and the message are this item's. Measured on
+# PostgreSQL 15.20.
+INVALID_JSONPATH = {
+    """select '$ ? (@ like_regex "(")'::jsonpath as p""": _PAREN[:2],
+    """select jsonb_path_query('"a"', '$ ? (@ like_regex "a{2,1}")') as p""": (
+        "2201B",
+        "invalid regular expression: invalid repetition count(s)",
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1123")
+@pytest.mark.parametrize("query", list(INVALID_JSONPATH))
+def test_an_invalid_like_regex(query: str, dsn: str) -> None:
+    """A jsonpath's invalid regex was 2201B with the `regex` crate's text."""
+    assert answer(dsn, query)[:2] == INVALID_JSONPATH[query]
+
+
+@pytest.mark.backlog_fixed("RP-1123")
+def test_an_invalid_regex_in_a_where_is_refused_at_plan_time(dsn: str) -> None:
+    """PostgreSQL's planner compiles a regex for its fixed prefix
+    (`regex_fixed_prefix`), so a scan's invalid regex is refused before a
+    row is read: over an empty table, and by EXPLAIN. Here a filter lowered
+    to a `$regex` matched nothing for `a{2,1}`."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists r1123")
+        c.execute("create table r1123 (x text)")
+        got = []
+        for q in (
+            "select * from r1123 where x ~ 'a{2,1}'",
+            "explain select * from r1123 where x ~ '('",
+            "delete from r1123 where x ~ '[a'",
+        ):
+            try:
+                c.execute(q)
+                got.append(None)
+            except psycopg.Error as e:
+                got.append((e.sqlstate, e.diag.message_primary))
+        c.execute("drop table r1123")
+    assert got == [
+        ("2201B", "invalid regular expression: invalid repetition count(s)"),
+        ("2201B", "invalid regular expression: parentheses () not balanced"),
+        ("2201B", "invalid regular expression: brackets [] not balanced"),
+    ]
+
+
+# A regex whose NFA outgrows `REG_MAX_COMPILE_SPACE` is `REG_ETOOBIG`
+# (15.20, found while porting the NFA for RP-423): `(?:a{100}){100}`
+# compiles, `(?:a{255}){255}` does not.
+TOO_COMPLEX = {
+    "select 'a' ~ '^(?:a{255}){255}' as m": (
+        "2201B",
+        "invalid regular expression: regular expression is too complex",
+        None,
+    ),
+    "select regexp_replace('a', '(?:a{255}){255}', 'x') as r": (
+        "2201B",
+        "invalid regular expression: regular expression is too complex",
+        None,
+    ),
+    "select 'a' ~ '(?:a{100}){100}' as m": ([(False,)], ["m"]),
+}
+
+
+@pytest.mark.backlog("RP-1305")
+@pytest.mark.parametrize("query", list(TOO_COMPLEX))
+def test_a_regex_too_complex_to_compile(query: str, dsn: str) -> None:
+    assert answer(dsn, query) == TOO_COMPLEX[query]
+
+
+# A word boundary: `\m`, `\M`, `\y`, `\Y` and the older `[[:<:]]` and
+# `[[:>:]]`. Measured on PostgreSQL 15.20.
+BOUNDARIES = {
+    r"select 'ab cd' ~ '\mcd' as m, 'ab cd' ~ '\md' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab cd' ~ 'ab\M' as m, 'abc' ~ 'ab\M' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab cd' ~ '\yab\y' as m, 'a_b' ~ 'a\y' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab' ~ 'a\Yb' as m, '' ~ '\Y' as n, '' ~ '\y' as o": (
+        [(True, True, False)],
+        ["m", "n", "o"],
+    ),
+    r"select 'ab cd' ~ '[[:<:]]cd' as m, 'ab cd' ~ 'a[[:>:]]' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab cd' ~ '(?b)\<cd\>' as m, 'ab' !~* '\mAB\M' as n": ([(True, False)], ["m", "n"]),
+    r"select '\mab' ~ '***=\mab' as m, 'mab' ~ '(?e)\mab' as n": ([(True, True)], ["m", "n"]),
+    r"select regexp_replace('ab cd', '\m', '<', 'g') as r": ([("<ab <cd",)], ["r"]),
+    r"select regexp_replace('ab cd', '\Y', '-', 'g') as r": ([("a-b c-d",)], ["r"]),
+    r"select regexp_matches('ab cd', '\m\w+\M', 'g') as r": ([(["ab"],), (["cd"],)], ["r"]),
+    r"select regexp_count('ab cd', '\y') as n, regexp_instr('ab cd', '\mc') as i": (
+        [(4, 4)],
+        ["n", "i"],
+    ),
+    r"select 'ab' similar to '\mab\M' as m": ([(True,)], ["m"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1487")
+@pytest.mark.parametrize("query", list(BOUNDARIES))
+def test_word_boundaries(query: str, dsn: str) -> None:
+    """Each was 22P02 "regex parse error", or with `[[:<:]]` a false `f`."""
+    assert answer(dsn, query) == BOUNDARIES[query]
+
+
+# An empty match at either end of the string, or just after the match
+# before it, splits nothing (`setup_regexp_matches`). Measured on
+# PostgreSQL 15.20.
+SPLITS = {
+    r"select regexp_split_to_array('ab cd', '\m') as r": ([(["ab ", "cd"],)], ["r"]),
+    r"select regexp_split_to_array('abac', '(?<=a)') as r": ([(["a", "ba", "c"],)], ["r"]),
+    r"select regexp_split_to_array('w0001', '^w(?!x)0') as r": ([(["", "001"],)], ["r"]),
+    r"select regexp_split_to_array('ababcd', '(ab)\1') as r": ([(["", "cd"],)], ["r"]),
+    r"select regexp_split_to_array('', '') as r": ([([""],)], ["r"]),
+    r"select regexp_split_to_array('a b', '\s*') as r": ([(["a", "b"],)], ["r"]),
+    r"select regexp_split_to_array('abc', 'x*') as r": ([(["a", "b", "c"],)], ["r"]),
+    r"select regexp_split_to_array('abc', '$') as r": ([(["abc"],)], ["r"]),
+    r"select * from regexp_split_to_table('a1b', '(?=1)') as r": ([("a",), ("1b",)], ["r"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1488")
+@pytest.mark.parametrize("query", list(SPLITS))
+def test_splits(query: str, dsn: str) -> None:
+    """The splits compiled with the linear engine alone, so a lookaround, a
+    word boundary or a back reference was 22P02; and an empty string split
+    on an empty regex was an empty array."""
+    assert answer(dsn, query) == SPLITS[query]
+
+
+# PostgreSQL searches again where the last match ended, so an empty match
+# may follow one that is not empty. Measured on PostgreSQL 15.20.
+EMPTY_MATCHES = {
+    r"select regexp_replace('ab cd', 'b?', '<>', 'g') as r": ([("<>a<><> <>c<>d<>",)], ["r"]),
+    r"select regexp_matches('xa', 'x*', 'g') as r": ([(["x"],), ([""],), ([""],)], ["r"]),
+    r"select regexp_count('a b', '\s*') as n": ([(4,)], ["n"]),
+    r"select regexp_replace('abc', '', '-', 'g') as r": ([("-a-b-c-",)], ["r"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1489")
+@pytest.mark.parametrize("query", list(EMPTY_MATCHES))
+def test_an_empty_match_may_follow_a_match(query: str, dsn: str) -> None:
+    """The empty match just after a match was skipped."""
+    assert answer(dsn, query) == EMPTY_MATCHES[query]
+
+
+WHERE_BOUNDARIES = [
+    ["ab", "\xe9 ab"],
+    ["ab", "\xe9 ab"],
+    ["ab", "\xe9 ab"],
+    ["a_b", "ab", "\xe9 ab", "\xe9ab"],
+    ["", "a_b", "ab", "\xe9 ab", "\xe9ab"],
+]
+
+
+@pytest.mark.backlog_fixed("RP-1487")
+def test_a_word_boundary_in_a_where(dsn: str) -> None:
+    """A table's WHERE runs the pattern in `secantus-core`, whose `\\b` is
+    over ASCII: a letter past it is a word character here too, as it is in
+    a select list (15.20 under `C.UTF-8`)."""
+    where, select = [], []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists r1487")
+        c.execute("create table r1487 (x text)")
+        c.execute("insert into r1487 values ('ab'), ('\u00e9ab'), ('\u00e9 ab'), ('a_b'), ('')")
+        for p in (r"\mab", r"\yab\y", r"[[:<:]]ab", r"\M", r"\Y"):
+            rows = c.execute(
+                "select x from r1487 where x ~ '" + p + '\' order by x collate "C"'
+            ).fetchall()
+            where.append([r[0] for r in rows])
+            rows = c.execute(
+                "select x, x ~ '" + p + '\' from r1487 order by x collate "C"'
+            ).fetchall()
+            select.append([r[0] for r in rows if r[1]])
+        c.execute("drop table r1487")
+    assert where == WHERE_BOUNDARIES
+    assert select == WHERE_BOUNDARIES

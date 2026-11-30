@@ -3954,6 +3954,45 @@ fn citext_collation_compares_lowercased_bytes() {
 }
 
 #[test]
+fn a_collated_value_is_keyed_at_any_depth_of_an_array() {
+    let k = |v: Bson| collation::keyed("und-x-icu", &v).unwrap();
+    let text = |s: &str| Bson::String(s.into());
+    let key = |s: &str| Bson::String(collation::sort_key("und-x-icu", s).unwrap());
+    assert_eq!(k(text("A")), key("A"));
+    assert_eq!(
+        k(Bson::Array(vec![
+            text("a"),
+            Bson::Null,
+            Bson::Array(vec![text("B")]),
+        ])),
+        Bson::Array(vec![key("a"), Bson::Null, Bson::Array(vec![key("B")])])
+    );
+    assert_eq!(k(Bson::Int32(3)), Bson::Int32(3));
+}
+
+/// A bound condition names the key's collation; byte order over a column of
+/// no other collation is left as it is (RP-1228).
+#[test]
+fn a_bound_condition_compares_under_the_keys_collation() {
+    let condition = |collation: Option<&str>| {
+        let key = partitions::Key {
+            columns: vec![partitions::KeyColumn {
+                name: "t",
+                ty: "text",
+                collation: collation.map(str::to_string),
+            }],
+        };
+        partitions::bound_condition(&key, &doc! {"kind": "list", "values": ["a"]}, &[])
+    };
+    assert_eq!(condition(None), "(t IN ('a'::text))");
+    assert_eq!(condition(Some(collation::CITEXT)), "(t IN ('a'::text))");
+    assert_eq!(
+        condition(Some("und-x-icu")),
+        "(t COLLATE \"und-x-icu\" IN ('a'::text))"
+    );
+}
+
+#[test]
 fn citext_column_collation_needs_the_extension() {
     let col = Column::new("name", "citext", false);
     set_installed_extensions(vec![]);
@@ -4032,6 +4071,45 @@ fn a_using_clause_name_error_has_no_position() {
             "column \"nosuch\" does not exist"
         ),
         Some(8)
+    );
+}
+
+/// A set operation's unmatched column types are placed at the right arm's
+/// column in the query an `INSERT ... SELECT` writes, as in a plain query
+/// (PostgreSQL 15.19 positions, RP-1050).
+#[test]
+fn a_set_operation_mismatch_under_insert_select_is_at_the_right_arm() {
+    let msg = "UNION types ctp and record cannot be matched";
+    for (sql, want) in [
+        ("select (1,'x')::ctp union select row(2,'y')", 34),
+        (
+            "insert into tct(c) select (1,'x')::ctp union select row(2,'y')",
+            53,
+        ),
+        (
+            "insert into tct(c) (select (1,'x')::ctp union select row(2,'y'))",
+            54,
+        ),
+        (
+            "with w as (select 1) insert into tct(c) select (1,'x')::ctp union select row(2,'y')",
+            74,
+        ),
+        (
+            "insert into tct(c) with w as (select 1) select (1,'x')::ctp union select row(2,'y')",
+            74,
+        ),
+    ] {
+        take_error_location();
+        assert_eq!(error_position(sql, "42804", msg), Some(want), "for {sql}");
+    }
+    take_error_location();
+    assert_eq!(
+        error_position(
+            "insert into tct(c) select (1,'x')::ctp except select row(2,'y')",
+            "42804",
+            "EXCEPT types ctp and record cannot be matched",
+        ),
+        Some(54)
     );
 }
 
@@ -7245,11 +7323,14 @@ fn any_array_bpchar_trims_follow_operator_resolution() {
 /// An unsized `bpchar` column of a materialised source keeps its cells'
 /// trailing blanks (`stored_bpchar_cell` has no width to pad back to), so a
 /// predicate over it is evaluated per row, as `bpchar`, not lowered to an
-/// MQL filter that reads the blanks (RP-775). A stored table's unsized
-/// `bpchar` cell is written trimmed, and its predicate still lowers.
+/// MQL filter that reads the blanks (RP-775). So is a stored table's
+/// unsized `bpchar`, whose cell keeps the value as written (RP-693); a
+/// stored `char(n)` cell is written trimmed, and its predicate still lowers.
 #[test]
 fn a_blank_keeping_bpchar_column_is_compared_per_row() {
-    let mut stored = TableDef::new("t", vec![Column::new("f", "bpchar", false)]);
+    let mut sized = Column::new("g", "bpchar", false);
+    sized.typmod = 8;
+    let mut stored = TableDef::new("t", vec![Column::new("f", "bpchar", false), sized]);
     stored.system_columns = secantus_pgcatalog::system_columns();
     let lookup = |name: &str| (name == "t").then(|| stored.clone());
     let planned = |sql: &str| match plan(sql, &lookup).expect("should plan") {
@@ -7268,7 +7349,8 @@ fn a_blank_keeping_bpchar_column_is_compared_per_row() {
         planned("SELECT f FROM (VALUES ('uu'::char(4)), ('tt'::char(4))) s(f) WHERE f = 'uu'"),
         (false, false)
     );
-    assert_eq!(planned("SELECT f FROM t WHERE f = 'uu'"), (false, false));
+    assert_eq!(planned("SELECT f FROM t WHERE f = 'uu'"), (true, true));
+    assert_eq!(planned("SELECT f FROM t WHERE g = 'uu'"), (false, false));
 }
 
 /// An IN list of more than one non-Var member compares those members as
@@ -8703,4 +8785,144 @@ fn rename_column_in_index_text() {
         "__coll_key('x', \"Big Y\")"
     );
     assert_eq!(r("(z > 0)", false), "(z > 0)");
+}
+
+/// `reduce_outer_joins_pass2`'s kinds, in the written tree's shape
+/// (RP-1118): a WHERE proving a FULL join's left side non-NULL leaves a
+/// LEFT join, its right side a RIGHT one, both an inner one; an inner join
+/// above proves what its ON reads, a LEFT join above passes its ON to its
+/// nullable side only, and a FULL join above passes nothing. A USING join
+/// is reduced too (RP-1168).
+#[test]
+fn outer_join_kinds_as_reduce_outer_joins_leaves_them() {
+    use pg_query::protobuf::JoinType;
+    fn kinds(n: &N, out: &mut Vec<JoinType>) {
+        if let N::JoinExpr(j) = n {
+            out.push(JoinType::try_from(j.jointype).unwrap());
+            for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+                if let Some(n) = side.node.as_ref() {
+                    kinds(n, out);
+                }
+            }
+        }
+    }
+    let reduced = |sql: &str| {
+        let Ok(N::SelectStmt(s)) = parse_one(sql) else {
+            panic!("{sql}");
+        };
+        let r = joins::reduced_join_kinds(&s, &|_| None);
+        let mut out = Vec::new();
+        for item in &r.from_clause {
+            kinds(item.node.as_ref().unwrap(), &mut out);
+        }
+        out
+    };
+    use JoinType::{JoinFull as F, JoinInner as I, JoinLeft as L, JoinRight as R};
+    let f = "select 1 from e full join k on e.a = k.a";
+    assert_eq!(reduced(f), [F]);
+    assert_eq!(reduced(&format!("{f} where e.a > 0")), [L]);
+    assert_eq!(reduced(&format!("{f} where k.a > 0")), [R]);
+    assert_eq!(
+        reduced(&format!("{f} where e.a > 0 and k.b is not null")),
+        [I]
+    );
+    assert_eq!(reduced(&format!("{f} join e e2 on e2.a = e.a")), [I, L]);
+    assert_eq!(
+        reduced(&format!(
+            "select 1 from e e2 left join ({}) on e2.a = e.a",
+            &f[14..]
+        )),
+        [L, L]
+    );
+    assert_eq!(
+        reduced(&format!(
+            "select 1 from ({}) left join e e2 on e2.a = e.a",
+            &f[14..]
+        )),
+        [L, F]
+    );
+    assert_eq!(
+        reduced(&format!(
+            "select 1 from e e2 full join ({}) on e2.a = e.a",
+            &f[14..]
+        )),
+        [F, F]
+    );
+    assert_eq!(
+        reduced(
+            "select 1 from e left join k on e.a = k.a left join e e2 on e2.a = k.a where e2.b > ''"
+        ),
+        [I, I]
+    );
+    // A USING join is reduced as any other is (RP-1168); its merged
+    // column stays the parser's `COALESCE`, which proves nothing here.
+    assert_eq!(
+        reduced("select 1 from e full join k using (a) where e.a > 0"),
+        [L]
+    );
+    assert_eq!(
+        reduced("select 1 from e full join k using (a) where a > 0"),
+        [F]
+    );
+}
+
+/// A set operation's leaf sides record where each column is, as
+/// `exprLocation` finds the analysed target: a cast of an untyped literal
+/// at the literal, any other expression at its leftmost token, a `*` at
+/// its column reference for every column it expands to, a `VALUES` side
+/// nowhere, and a nested set operation not at all (the executor takes its
+/// columns from the expressions its common types came from). PostgreSQL
+/// 15.19 positions, RP-1087.
+#[test]
+fn a_set_operation_records_each_leaf_sides_column_locations() {
+    let sides = |sql: &str| match plan_ok(sql) {
+        Statement::SetOp(s) => (s.left_locations, s.right_locations),
+        other => panic!("wrong statement for {sql}: {other:?}"),
+    };
+    let sql = "select 1, 2, 3, 4 union select cast(null as text), cast(1 as text), text 'a', 'a'::text || 'b'";
+    let at = |needle: &str| i32::try_from(sql.find(needle).expect(needle)).ok();
+    let (left, right) = sides(sql);
+    assert_eq!(left, vec![at("1,"), at("2,"), at("3,"), at("4 ")]);
+    assert_eq!(
+        right,
+        vec![at("null"), at("cast(1"), at("'a',"), at("'a'::text ||")]
+    );
+    let (_, right) = sides("select 1, 2, 3 union select * from t");
+    assert_eq!(right, vec![Some(28); 3]);
+    let (left, right) = sides("values (1, 2) union select 'a'::text, 2");
+    assert_eq!(left, vec![Some(-1), Some(-1)]);
+    assert_eq!(right, vec![Some(27), Some(38)]);
+    let (left, right) = sides("(select 1 union select 2) union select 3");
+    assert!(left.is_empty());
+    assert_eq!(right, vec![Some(39)]);
+}
+
+/// A LEFT join's class is judged as `reduce_outer_joins` leaves the join
+/// (RP-1148): a strict WHERE conjunct on the nullable side makes it inner,
+/// so its ON's equality joins the class and two constants contradict. A
+/// LEFT join the WHERE does not reduce keeps its ON out of the classes.
+#[test]
+fn join_const_contradiction_reads_the_reduced_join() {
+    let lookup = |name: &str| {
+        matches!(name, "e" | "k").then(|| {
+            TableDef::new(
+                name,
+                vec![
+                    Column::new("a", "int4", true),
+                    Column::new("b", "text", false),
+                ],
+            )
+        })
+    };
+    let contradicts = |sql: &str| join_const_contradiction(&parse_one(sql).unwrap(), &lookup);
+    let left = "select * from e left join k on e.a = k.a";
+    assert!(contradicts(&format!("{left} where e.a = 3 and k.a = 4")));
+    assert!(!contradicts(&format!("{left} where e.a = 3 and k.a = 3")));
+    assert!(!contradicts(&format!("{left} where e.a = 3")));
+    assert!(!contradicts(
+        "select * from e left join k on e.a = k.a and k.a = 4 where e.a = 3"
+    ));
+    assert!(!contradicts(&format!(
+        "{left} where e.a = 3 and (k.a = 4 or k.b is null)"
+    )));
 }

@@ -10,7 +10,7 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::{TableDef, SEQUENCE_COLLECTION};
 
-use crate::{encode_doc, triggers::TRIGGER_COLLECTION, PgHandler};
+use crate::{triggers::TRIGGER_COLLECTION, PgHandler};
 
 fn error(code: &str, message: String) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -466,13 +466,10 @@ impl PgHandler {
                 None,
             )
             .map_err(|e| Self::storage_err("could not rename the sequence", e))?;
+        // The catalog row only: the sequence's own relation is named by its
+        // oid, so it stays where it is, as a rename keeps a relation's file.
         doc.insert("_id", to);
-        let bytes = encode_doc(&doc).map_err(|e| Self::storage_err("could not encode", e))?;
-        self.insert_checked(
-            SEQUENCE_COLLECTION,
-            vec![bytes],
-            "could not rename the sequence",
-        )?;
+        self.insert_sequence_catalog(&doc, "could not rename the sequence")?;
         for mut def in self.all_table_defs()? {
             let mut changed = false;
             for c in &mut def.columns {
@@ -543,7 +540,7 @@ impl PgHandler {
     }
 
     /// The type catalogs a user type lives in.
-    fn type_collections() -> [&'static str; 5] {
+    pub(crate) fn type_collections() -> [&'static str; 5] {
         [
             Self::ENUM_COLLECTION,
             Self::COMPOSITE_COLLECTION,
@@ -660,9 +657,12 @@ impl PgHandler {
                     }
                 }
                 if changed {
+                    // A function names its types by oid in `pg_proc`, which
+                    // a type rename does not rewrite: its row keeps its
+                    // stamp, and a compiled function its label (RP-1051).
                     let id = doc.get_str("_id").unwrap_or_default().to_string();
                     self.delete_type_doc(coll, &id)?;
-                    self.insert_type_doc(coll, &id, doc)?;
+                    self.reinsert_type_doc(coll, &id, doc)?;
                 }
             }
         }
@@ -724,26 +724,26 @@ impl PgHandler {
             Some((schema, _)) => format!("{schema}.{to}"),
             None => to.to_string(),
         };
-        let taken = secantus_pgplan::pgtypes::oid_of_name(to).is_some()
-            || Self::type_collections().iter().any(|c| {
-                self.type_catalog_docs(c).is_ok_and(|docs| {
-                    docs.iter()
-                        .any(|d| d.get_str("_id") == Ok(new_key.as_str()))
-                })
-            })
-            || self.lookup(to).is_some();
-        if taken {
-            return Err(error(
-                "42710",
-                format!(
-                    "type \"{}\" already exists",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(to)
-                ),
-            ));
+        if secantus_pgplan::pgtypes::oid_of_name(to).is_some() {
+            return Err(Self::type_exists(to));
+        }
+        if coll == Self::COMPOSITE_COLLECTION {
+            // A composite is renamed as the relation it is.
+            self.check_relation_rename(&new_key)?;
+        } else {
+            let (schema, bare) = secantus_pgplan::schemas::split_key(&new_key);
+            if self.type_name_held(&schema, &bare)?.is_some() {
+                return Err(Self::type_exists(to));
+            }
         }
         doc.insert("_id", new_key.as_str());
+        // A name field holds either the bare name (an enum's `enum`) or
+        // the whole catalog key (a domain's `domain`, `s.d` outside
+        // `public`); each keeps its form under the new name.
         for key in ["enum", "composite", "range", "domain", "name", "type"] {
-            if doc.get_str(key) == Ok(old_bare.as_str()) {
+            if doc.get_str(key) == Ok(target) {
+                doc.insert(key, new_key.as_str());
+            } else if doc.get_str(key) == Ok(old_bare.as_str()) {
                 doc.insert(key, to);
             }
         }
@@ -872,19 +872,19 @@ impl PgHandler {
         if new_key == old_key {
             return Ok(());
         }
-        let taken = Self::type_collections().iter().any(|c| {
-            self.type_catalog_docs(c).is_ok_and(|docs| {
-                docs.iter()
-                    .any(|d| d.get_str("_id") == Ok(new_key.as_str()))
-            })
-        });
-        if taken {
+        let shown = secantus_pgplan::pgtypes::user_type_catalog_name(&bare);
+        if self.type_name_held(schema, &bare)?.is_some() {
             return Err(error(
                 "42710",
-                format!(
-                    "type \"{}\" already exists in schema \"{schema}\"",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(&bare)
-                ),
+                format!("type \"{shown}\" already exists in schema \"{schema}\""),
+            ));
+        }
+        // A composite moves as the relation it is
+        // (`AlterRelationNamespaceInternal`).
+        if coll == Self::COMPOSITE_COLLECTION && self.relation_exists_in(schema, shown)? {
+            return Err(error(
+                "42P07",
+                format!("relation \"{shown}\" already exists in schema \"{schema}\""),
             ));
         }
         doc.insert("_id", new_key.as_str());
@@ -1065,8 +1065,10 @@ impl PgHandler {
                 let mut doc = Document::clone(d);
                 doc.insert("schema", to);
                 let id = doc.get_str("_id").unwrap_or_default().to_string();
+                // `pronamespace` is the schema's oid, which a rename keeps:
+                // the `pg_proc` row is not rewritten (RP-1051).
                 self.delete_type_doc(Self::FUNCTION_COLLECTION, &id)?;
-                self.insert_type_doc(Self::FUNCTION_COLLECTION, &id, doc)?;
+                self.reinsert_type_doc(Self::FUNCTION_COLLECTION, &id, doc)?;
             }
         }
         done("ALTER SCHEMA")

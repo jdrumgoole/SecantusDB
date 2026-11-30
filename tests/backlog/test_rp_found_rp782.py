@@ -173,6 +173,80 @@ INFORMATION_SCHEMA_VIEWDEF_MD5 = {
         "d7a78c3875c8ac1227eae2d030adc766",
     ),
     "schemata": ("582f055df269ae7d14b87133470c182e", "b755dd39bfb4cc0f52f667684a4bd191"),
+    # An operator over a domain resolves on its base type, the operand
+    # relabelled (`(x.is_grantable)::text = 'YES'::text`); an `oid` meets a
+    # `regclass` constant printed by `regclassout`
+    # (`('pg_proc'::regclass)::oid`); `(aclexplode(...)).*` expands to one
+    # field selection per OUT column; a set operation's untyped literal
+    # takes the column's type (`'PUBLIC'::name`); the integer bitwise
+    # operators; `getdatabaseencoding()`; a PARTITION BY item parenthesised
+    # as an ORDER BY one is. These were NULL (RP-798), measured on
+    # PostgreSQL 15.20.
+    "administrable_role_authorizations": (
+        "3b2dd83acf16e21582d04ddbf0e8805c",
+        "0d71cf2b28aeb95f6aa35f1bf6cbc770",
+    ),
+    "character_sets": ("f7dfd03a976d9dd99e4cbb221b6c518b", "d5e7b95d5931db65e5f9afe2e5670530"),
+    "check_constraint_routine_usage": (
+        "bbd2c5f1c9c62890e8b1047b45656222",
+        "a14206f1d37d9d8de6acd5fd49de3d4a",
+    ),
+    "collation_character_set_applicability": (
+        "bc1156543daef9fa9e43707bd07d099a",
+        "b245894cfa52c42d6841d2b924f0c2e3",
+    ),
+    "column_column_usage": ("aa714ec98f05775a96a6b98888e3f0ed", "d3509537311773f97d6f563e7f5abacb"),
+    "column_options": ("ef2af50013889fe314343d93a6054e64", "ec02b13db0fde6c40fbc25dbe80e4dd2"),
+    "column_privileges": ("7236f9885917742caff34fd0f8278cb0", "06c6b686553fb5a85b2e76e236ae9adc"),
+    "constraint_column_usage": (
+        "96bb72948cd97bb9b9e254c72a156641",
+        "6e43c9b98ffc19600fa9c31871d9d86c",
+    ),
+    "foreign_data_wrapper_options": (
+        "089cd585c682bbeb670e56cbb22b65e8",
+        "42ad09f5a05724570f3e9d40fc19ed55",
+    ),
+    "foreign_server_options": (
+        "916a920cd0196bec0d212efb88634b74",
+        "695ee10f5379d47ead84fc503838361b",
+    ),
+    "foreign_table_options": (
+        "3e9d62b401e799912e38fdc4d6d5370a",
+        "0dc9d90ffe2721da4b4dc432ea09d302",
+    ),
+    "referential_constraints": (
+        "80a6a77b048c51ae3a15e8bb08a0331b",
+        "85d236ab4f1d1d3ad96e40d3c268d7cb",
+    ),
+    "role_column_grants": ("c29fbab88d920e154f5185b653530ffe", "b77078e6664c36c0bfd304af8f8da89e"),
+    "role_routine_grants": ("a82aad25383019502d9a70943988a00c", "597487f5b49171cbcab3492ed181b2d9"),
+    "role_table_grants": ("ad3fc3286b3c629d0222f3e79d7ba25b", "ffeb916f9860affdbdcba4a7b0438080"),
+    "role_udt_grants": ("0fa29059f523a56ad9561078942f80d3", "d7414257fa33f7ccfe20be36885dea15"),
+    "role_usage_grants": ("138846a9a5825527b04a19d90027d4e1", "86d12fc2480c4e50f015ba87ae1d5e23"),
+    "routine_column_usage": (
+        "629eb42244294bca8c0725f8f36d0312",
+        "00341f79ac460ad4c219a14facd2743e",
+    ),
+    "routine_privileges": ("5ee368aafdf89176954b87c3cea814f1", "8a14b15ea7421c496162bbb2dd8bebd8"),
+    "routine_routine_usage": (
+        "8e6dbaa5f060b3511216fa290bc63b3d",
+        "a962a928d9e37f527055ed353b64f816",
+    ),
+    "routine_sequence_usage": (
+        "51eb647078e221b1a338ded5c22517cd",
+        "223a7d3d768eb9f12f0d7a12d993e0c1",
+    ),
+    "routine_table_usage": ("099e12531adb229ed6d697e1df01a68b", "6ced76f131f895b071e2a22642585f43"),
+    "table_privileges": ("e179519f86779ed1d45f492d3c0c359e", "0b4ece261793c61344d6eeb823588e50"),
+    "tables": ("844c95f09db89603b78a5cfdc895d49f", "acdc6eb1ff8215f525200f6742477ae0"),
+    "transforms": ("0c6d73729f17d5a235d4091c2e73c40b", "0348811c002152461714eaf0586a3a97"),
+    "triggers": ("5849ec685959aebf845b5a85a124c5aa", "ec7e95768097160e64cd4edb03d7f1c7"),
+    "udt_privileges": ("bac682d5952abf036a787e84b8776ffb", "92ecf7b3132f3602424b245617cf449f"),
+    "usage_privileges": ("adfdfbe67b522a00faa7d4a6af84ae8a", "cf35ea3a9ec6b7f9f29d0da25d36c417"),
+    "view_column_usage": ("94497736c894537349d5f88b75b966a8", "5ce844882d47c30f8d24b996bcf03e34"),
+    "view_routine_usage": ("3185c6efe32b5d8f47ae9f74f9964cb1", "31186fee452ad102d8fe3acb2569c481"),
+    "view_table_usage": ("dda4436e9c406854bd32ee79f557bf1f", "493b3f348205698568dd0fc484c380e0"),
+    "views": ("58cef64baa6a7ba40589cd9f220ca666", "5a8a15b275719003b6af8fd72c029228"),
 }
 
 
@@ -242,20 +316,137 @@ def test_pg_get_viewdef_names_set_operation_branches(dsn: str) -> None:
     ]
 
 
+# A user view over the shapes the system views needed prints as
+# PostgreSQL's does (measured on a private PostgreSQL 15.20 cluster): a
+# set operation's untyped literal takes the column's type, an `oid` meets
+# a `regclass` constant at `oid`, mixed-width bitwise operators widen, an
+# operator or IN over an `information_schema` domain column relabels it
+# to its base type, and `(f(...)).*` expands. These printed as written or
+# were refused (RP-798).
+@pytest.mark.backlog_fixed("RP-798")
+def test_pg_get_viewdef_of_user_views_over_the_system_view_shapes(dsn: str) -> None:
+    with _connect(dsn) as c:
+        c.execute("drop table if exists t798 cascade")
+        c.execute(
+            "create table t798 (k int, n name, s int2, flag information_schema.yes_or_no,"
+            " cn information_schema.cardinal_number)"
+        )
+        views = {
+            "a": "select n from t798 union all select 'x'",
+            "b": "select c.relname from pg_class c where c.oid = 'pg_catalog.pg_class'::regclass",
+            "c": "select k from t798 where (s & 3) <> 0 and (k | 1) = 1",
+            "d": "select k from t798 where flag = 'YES' and cn > 2",
+            "e": "select k from t798 where flag in (select flag from t798)",
+            "f": "select (aclexplode(relacl)).* from pg_class",
+            "i": "select n from t798 union select 'x' union all select 'y'",
+        }
+        got = {}
+        for v, q in views.items():
+            c.execute(f"create view v798{v} as {q}")
+            got[v] = _answer(
+                c, f"select pg_get_viewdef('v798{v}'::regclass), pg_get_viewdef('v798{v}', true)"
+            )
+        c.execute("drop table t798 cascade")
+    acl = (
+        " SELECT (aclexplode(pg_class.relacl)).grantor AS grantor,\n"
+        "    (aclexplode(pg_class.relacl)).grantee AS grantee,\n"
+        "    (aclexplode(pg_class.relacl)).privilege_type AS privilege_type,\n"
+        "    (aclexplode(pg_class.relacl)).is_grantable AS is_grantable\n"
+        "   FROM pg_class;"
+    )
+    union3 = (
+        "(\n         SELECT t798.n\n           FROM t798\n        UNION\n"
+        "         SELECT 'x'::name AS n\n) UNION ALL\n SELECT 'y'::name AS n;"
+    )
+    assert got == {
+        "a": [(" SELECT t798.n\n   FROM t798\nUNION ALL\n SELECT 'x'::name AS n;",) * 2],
+        "b": [
+            (
+                " SELECT c.relname\n   FROM pg_class c\n"
+                "  WHERE (c.oid = ('pg_class'::regclass)::oid);",
+                " SELECT c.relname\n   FROM pg_class c\n  WHERE c.oid = 'pg_class'::regclass::oid;",
+            )
+        ],
+        "c": [
+            (
+                " SELECT t798.k\n   FROM t798\n"
+                "  WHERE ((((t798.s)::integer & 3) <> 0) AND ((t798.k | 1) = 1));",
+                " SELECT t798.k\n   FROM t798\n"
+                "  WHERE (t798.s::integer & 3) <> 0 AND (t798.k | 1) = 1;",
+            )
+        ],
+        "d": [
+            (
+                " SELECT t798.k\n   FROM t798\n"
+                "  WHERE (((t798.flag)::text = 'YES'::text) AND ((t798.cn)::integer > 2));",
+                " SELECT t798.k\n   FROM t798\n"
+                "  WHERE t798.flag::text = 'YES'::text AND t798.cn::integer > 2;",
+            )
+        ],
+        "e": [
+            (
+                " SELECT t798.k\n   FROM t798\n"
+                "  WHERE ((t798.flag)::text IN ( SELECT t798_1.flag\n"
+                "           FROM t798 t798_1));",
+                " SELECT t798.k\n   FROM t798\n"
+                "  WHERE (t798.flag::text IN ( SELECT t798_1.flag\n           FROM t798 t798_1));",
+            )
+        ],
+        "f": [(acl, acl)],
+        "i": [(union3, union3)],
+    }
+
+
 # The system views the printer does not reproduce are still NULL: an
-# `information_schema` view (its domain casts), and `pg_catalog` views
-# such as `pg_stats_ext`.
+# `information_schema` view over `_pg_expandarray`, and `pg_catalog`
+# views such as `pg_stats_ext`.
 @pytest.mark.backlog("RP-798")
 def test_pg_get_viewdef_of_the_remaining_system_views(dsn: str) -> None:
     with _connect(dsn) as c:
         got = [
             _answer(c, sql)
             for sql in [
-                "select pg_get_viewdef('information_schema.domains'::regclass) is not null",
+                "select pg_get_viewdef('information_schema.key_column_usage'::regclass)"
+                " is not null",
                 "select pg_get_viewdef('pg_stats_ext'::regclass) is not null",
             ]
         ]
     assert got == [[(True,)], [(True,)]]
+
+
+# `information_schema` views calling the schema's SQL helpers print as
+# PostgreSQL 15.20 prints them, in both modes (md5 of each text, measured
+# on the shared 15 reference): a helper call qualified by its schema
+# (`information_schema._pg_char_max_length(t.typbasetype, t.typtypmod)`),
+# a whole-row argument as `a.*` (`_pg_truetypid(a.*, t.*)`), and a domain
+# argument of a built-in relabelled to the base type the call resolves on
+# (`pg_has_role((um.srvowner)::name, 'USAGE'::text)`). They were NULL: the
+# printer refused a call qualified by any schema but `pg_catalog`, and
+# resolved a call on the domain rather than its base (RP-798).
+@pytest.mark.backlog_fixed("RP-798")
+def test_pg_get_viewdef_of_views_calling_information_schema_helpers(dsn: str) -> None:
+    views = {
+        "domains": ("eedb92dc096ae8ea0e86ebf43df5c1f7", "c18879dd48dd60932c3e402697952534"),
+        "sequences": ("0fcd87c11d82e3dbd4cc96b6e2642d11", "9dc8943d9e58e79638789eeab395998f"),
+        "attributes": ("96f510bf100a3b070e25661e964fc98a", "5d7d3ad2209fd31066f6dcdb8169a049"),
+        "columns": ("7842197321f6cba974acfc35b1c2c01d", "8efd84cfeebc0c9f6f413499222c33e8"),
+        "user_mapping_options": (
+            "1205e50dcb8538bc2fc4c4ae9ec28253",
+            "2d490f03eac714685bc1a4619b003996",
+        ),
+    }
+    with _connect(dsn) as c:
+        got = {
+            v: tuple(
+                _answer(
+                    c,
+                    f"select md5(pg_get_viewdef('information_schema.{v}'::regclass, {p}))",
+                )[0][0]
+                for p in ("false", "true")
+            )
+            for v in views
+        }
+    assert got == views
 
 
 # A built-in taking IN arguments and returning a record of OUT parameters
@@ -473,8 +664,10 @@ def _viewdef_of(dsn: str, name: str, query: str) -> object:
     return got
 
 
-# `FigureColnameInternal` names a CASE by its ELSE result (RP-1046).
-@pytest.mark.backlog("RP-1046")
+# `FigureColnameInternal` names a CASE by its ELSE result when that is a
+# definite (strength 2) name. Here every unaliased CASE was `case`; fixed by
+# RP-1046.
+@pytest.mark.backlog_fixed("RP-1046")
 def test_pg_get_viewdef_names_a_case_column_by_its_else_column(dsn: str) -> None:
     got = _viewdef_of(
         dsn, "v1046", "select case when c.oid > 5 then 0 else c.relnatts end from pg_class c"
@@ -491,8 +684,9 @@ def test_pg_get_viewdef_names_a_case_column_by_its_else_column(dsn: str) -> None
     ]
 
 
-# `transformAExprIn` ORs an `=` for each element holding a Var (RP-1047).
-@pytest.mark.backlog("RP-1047")
+# `transformAExprIn` ORed an `=` for each element holding a Var, which was
+# printed inside the `= ANY` array (RP-1047).
+@pytest.mark.backlog_fixed("RP-1047")
 def test_pg_get_viewdef_of_an_in_list_holding_a_column(dsn: str) -> None:
     got = _viewdef_of(dsn, "v1047", "select c.relnatts in (1, c.relam::int) from pg_class c")
     assert got == [
@@ -501,3 +695,128 @@ def test_pg_get_viewdef_of_an_in_list_holding_a_column(dsn: str) -> None:
             "   FROM pg_class c;",
         )
     ]
+
+
+# `get_rule_sortgroupclause` parenthesises a FuncExpr item even when not
+# pretty, and `name::text` is one (`text(name)`, `castmethod = 'f'`).
+# Measured on a private PostgreSQL 15.20 cluster; the raw print gave
+# `ORDER BY (c.relname)::text`, as the printer knew only the binary-coercible
+# casts; fixed by RP-1094.
+@pytest.mark.backlog_fixed("RP-1094")
+def test_pg_get_viewdef_parenthesises_a_function_cast_sort_item(dsn: str) -> None:
+    got = _viewdef_of(dsn, "v798o", "select c.oid from pg_class c order by c.relname::text")
+    assert got == [(" SELECT c.oid\n   FROM pg_class c\n  ORDER BY ((c.relname)::text);",)]
+
+
+# Which sort / group items `find_coercion_pathway` makes a FuncExpr, in both
+# print modes, each measured on a private PostgreSQL 15.20 cluster: a
+# `pg_cast` function cast, a length coercion, a literal under one, and a
+# function call under a cast that builds no node are parenthesised raw; an
+# I/O conversion, a binary-coercible cast and a domain are not; a same-type
+# cast of a column, and a literal's cast, are bare even when pretty (RP-1094).
+_SORT_ITEMS = [
+    ("c.relname::varchar", "((c.relname)::character varying)", "(c.relname::character varying)"),
+    ("c.relnatts::int8", "((c.relnatts)::bigint)", "(c.relnatts::bigint)"),
+    ("c.reltuples::int4", "((c.reltuples)::integer)", "(c.reltuples::integer)"),
+    ("c.relkind::text", "((c.relkind)::text)", "(c.relkind::text)"),
+    ("c.relnatts::text", "(c.relnatts)::text", "(c.relnatts::text)"),
+    ("c.oid::regclass", "(c.oid)::regclass", "(c.oid::regclass)"),
+    ("c.relname::name", "c.relname", "c.relname"),
+    ("'a'::text", "'a'::text", "'a'::text"),
+    ("'a'::varchar(3)", "('a'::character varying(3))", "('a'::character varying(3))"),
+    (
+        "c.relname::varchar(10)",
+        "((c.relname)::character varying(10))",
+        "(c.relname::character varying(10))",
+    ),
+    ("c.relnatts::numeric(5,1)", "((c.relnatts)::numeric(5,1))", "(c.relnatts::numeric(5,1))"),
+    ("c.relname::text::text", "((c.relname)::text)", "(c.relname::text)"),
+    ("lower(c.relname)::text", "(lower((c.relname)::text))", "(lower(c.relname::text))"),
+]
+
+
+@pytest.mark.backlog_fixed("RP-1094")
+@pytest.mark.parametrize(("item", "raw", "pretty"), _SORT_ITEMS)
+def test_pg_get_viewdef_sort_item_parentheses(dsn: str, item: str, raw: str, pretty: str) -> None:
+    head = " SELECT c.oid\n   FROM pg_class c\n  ORDER BY "
+    with _connect(dsn) as c:
+        c.execute(f"create or replace view v1094 as select c.oid from pg_class c order by {item}")
+        got = _answer(
+            c, "select pg_get_viewdef('v1094'::regclass), pg_get_viewdef('v1094'::regclass, true)"
+        )
+        c.execute("drop view v1094")
+    assert got == [(f"{head}{raw};", f"{head}{pretty};")]
+
+
+# A window's PARTITION BY, a GROUP BY and a DISTINCT ON print each item as
+# an ORDER BY one (PostgreSQL 15.20).
+@pytest.mark.backlog_fixed("RP-1094")
+def test_pg_get_viewdef_function_cast_in_partition_group_distinct(dsn: str) -> None:
+    got = [
+        _viewdef_of(dsn, "v1094", q)
+        for q in [
+            "select c.oid, row_number() over (partition by c.relname::text) from pg_class c",
+            "select c.relname::text, count(*) from pg_class c group by c.relname::text",
+            "select distinct on (c.relname::text) c.oid from pg_class c",
+        ]
+    ]
+    assert got == [
+        [
+            (
+                " SELECT c.oid,\n"
+                "    row_number() OVER (PARTITION BY ((c.relname)::text)) AS row_number\n"
+                "   FROM pg_class c;",
+            )
+        ],
+        [
+            (
+                " SELECT (c.relname)::text AS relname,\n"
+                "    count(*) AS count\n"
+                "   FROM pg_class c\n"
+                "  GROUP BY ((c.relname)::text);",
+            )
+        ],
+        [(" SELECT DISTINCT ON (((c.relname)::text)) c.oid\n   FROM pg_class c;",)],
+    ]
+
+
+# An operator over a column of a user domain resolves on the base type and
+# relabels the operand, which `get_oper_expr` shows. Measured on a private
+# PostgreSQL 15.20 cluster. The column was typed as its base type and
+# printed bare, `(u798.dd > 2)`; fixed by RP-1095, whose wider matrix is
+# tests/test_rust_pgserver_viewdef_domains.py.
+WANT798 = [(" SELECT u798.k\n   FROM u798\n  WHERE ((u798.dd)::integer > 2);",)]
+
+
+@pytest.mark.backlog_fixed("RP-1095")
+def test_pg_get_viewdef_relabels_a_user_domain_operand(dsn: str) -> None:
+    with _connect(dsn) as c:
+        c.execute("drop table if exists u798 cascade")
+        c.execute("drop domain if exists dint798")
+        c.execute("create domain dint798 as int")
+        c.execute("create table u798 (k int, dd dint798)")
+        c.execute("create view w798 as select k from u798 where dd > 2")
+        got = _answer(c, "select pg_get_viewdef('w798'::regclass)")
+        # Failed twice on CI (#3109, #3141, 2026-11-28) printing `(u798.dd
+        # > 2)`: the view texts were printed with the domains this thread
+        # had published before (RP-1231, fixed; its deterministic test is
+        # tests/test_rust_pgserver_viewdef_domains.py). On a miss, ask again
+        # on this connection and on fresh ones, and whether the column
+        # reads as the domain: the same answer everywhere means the view
+        # was stored without the relabel; a right answer elsewhere, a stale
+        # per-thread table where it was asked.
+        context = ""
+        if got != WANT798:
+            again = [_answer(c, "select pg_get_viewdef('w798'::regclass)")]
+            for _ in range(3):
+                with _connect(dsn) as fresh:
+                    again.append(_answer(fresh, "select pg_get_viewdef('w798'::regclass)"))
+            col = _answer(
+                c,
+                "select format_type(atttypid, atttypmod) from pg_attribute"
+                " where attrelid = 'u798'::regclass and attname = 'dd'",
+            )
+            context = f"; asked again (same, then fresh connections): {again}; dd is {col}"
+        c.execute("drop table u798 cascade")
+        c.execute("drop domain dint798")
+    assert got == WANT798, f"{got}{context}"

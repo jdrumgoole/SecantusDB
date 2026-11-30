@@ -306,7 +306,7 @@ def test_the_first_catalog_query_after_ddl_costs_the_same_at_800_tables_within_a
     )
 
 
-@pytest.mark.backlog("RP-1073")
+@pytest.mark.backlog_fixed("RP-1073")
 def test_the_first_catalog_query_after_ddl_costs_the_same_at_3200_tables_within_a_tenth(
     pg_pair: tuple[Any, Any],
 ) -> None:
@@ -317,18 +317,36 @@ def test_the_first_catalog_query_after_ddl_costs_the_same_at_3200_tables_within_
     A debug `secantusd-pg` on arm64 macOS, one server grown in steps
     (2026-11-19): a median of 11.5 ms with no other table, 11.8 ms with
     800, 13.5 ms with 2,400 and 15.9 ms with 4,800, about 0.9 ms more for
-    each thousand tables. At 800 that is inside the previous test's tenth
-    again plus 1 ms; here it is not. A sample at 8,000 tables puts the
-    statement's whole-schema walks in `install_user_types`
-    (`committed_table_defs`, `patch_table_defs`, and `publish_user_types`'
-    `index_relations`, which visits every table's columns) and
-    `catalog_rows_keyed`'s `build_catalog_rows`.
+    each thousand tables; paired here, 13.7 ms against 16.4 ms at 3,200
+    (a ratio of 1.20, 2026-11-25). Each catalog version republished the
+    planner's tables by walking every definition: a set of every table's
+    name copied out of them (`set_relation_keys`), which a miss then
+    searched, and the partitions, the inheriting, temporary and collating
+    tables, and a keyed `pg_attribute` read's own tables, each found by a
+    walk of its own. The definitions are now installed as shared, found
+    by name with a binary search, and those few tables are kept with the
+    committed version and patched from what a commit changed, as
+    PostgreSQL rebuilds only the cache entries an invalidation names. Then
+    13.1 ms against 14.3 ms (1.10, 2026-11-25), at the bound; CI's
+    runner measured 1.22 and 1.14 on two snapshots in a row, then passed.
+    Most of what was left came from mongod's storage model: a full read
+    of the table catalog returns its documents in RecordId order, so on
+    any schema whose names were not created in sorted order the version
+    had no sorted `_id`s, the patch of the definitions a commit changed
+    (RP-911) and the binary search by name never ran, and each version
+    re-read every definition and built a set of every name. The version
+    now keeps a sorted index of the names beside the definitions, patched
+    from what a commit changed, and the partitioned, partition and temp
+    tables, `cr_relation_in`'s table and the composite index by oid are
+    found through it or patched the same way. Then 14.1 ms against
+    14.4 ms (a ratio median of 1.02, rounds 1.01 to 1.04, 2026-11-26).
 
     The same bound as at 800 tables, a tenth again plus 1 ms, with four
     times as many tables."""
     small, large = pg_pair
     _grow(large, "rp_g32", 8 * GROWTH_TABLES)
     pairs = _paired(small, large, _first_collation, "rp_g32")
+    print(_ratios(pairs, "first query after DDL", 8 * GROWTH_TABLES))
     assert _median_excess(pairs, 1.1) < 0.001, _ratios(
         pairs, "first query after DDL", 8 * GROWTH_TABLES
     )
@@ -478,4 +496,65 @@ def test_the_first_catalog_query_after_ddl_over_two_user_types_costs_the_same_at
     pairs = _paired(small, large, _first_over_columns("a rp_e1, b rp_e2"), "rp_te")
     assert _median_excess(pairs, 1.5) < 0.005, _describe(
         pairs, "first query after DDL", GROWTH_TABLES
+    )
+
+
+BLOCK_STATEMENTS = 16
+BLOCK_SAMPLE = 4
+
+
+def _block_costs(conn: Any, prefix: str) -> list[float]:
+    """The time each of `BLOCK_STATEMENTS` `CREATE TABLE`s takes inside one
+    `BEGIN` ... `COMMIT`, in order. The `COMMIT` is not timed, so the
+    runner's fsync cost is in none of them."""
+    costs = []
+    with conn.transaction():
+        for i in range(BLOCK_STATEMENTS):
+            start = time.monotonic()
+            conn.execute(f"CREATE TABLE {prefix}_{i} (a int, b text)")
+            costs.append(time.monotonic() - start)
+    return costs
+
+
+@pytest.mark.backlog_fixed("RP-1112")
+def test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time(pg: Any) -> None:
+    """A migration tool (Alembic, Django) runs its DDL inside one
+    transaction block. PostgreSQL 15.20 takes the same time for ten
+    `CREATE TABLE`s inside one `BEGIN` ... `COMMIT` as for ten in
+    autocommit (private cluster, 2026-11-26: 317 ms against 266 ms for
+    ten, 82 ms against 62 ms for twenty, with fsync): a statement in the
+    block reads its own transaction's catalog rows through the same
+    caches and indexes, so the last statement in a block costs what the
+    first does. A debug `secantusd-pg` on arm64 macOS took 4.3 s for ten
+    in a block against 0.7 s in autocommit, and 14.2 s against 1.2 s for
+    twenty (2026-11-26): each DDL in the block cost more than the one
+    before it, so a block's cost grew with the square of its statements.
+
+    The cause was the oid counter. Each `CREATE TABLE` mints its oids
+    outside the block, as PostgreSQL's `GetNewObjectId` reads shared
+    memory, and those commits counted as ones the next statement might
+    read: under READ COMMITTED it was moved onto a new snapshot, which
+    replays every write the block has made, the WiredTiger creates of
+    its tables among them. The staleness check now passes over the
+    counter as it does a sequence the block did not write. Then 24 to
+    67 ms a statement, flat over thirty, and twenty in one simple query
+    0.73 s (2026-11-28).
+
+    First written as ten in a block against ten in autocommit, within
+    twice plus 50 ms. That compared the block with the runner's commit
+    cost: CI's Linux runner commits far faster than macOS's `dsync`
+    (62 ms for ten in autocommit), and the ratio passed once there
+    (run 45774818452, PR #3019, 2026-11-26) while failing at 224 ms
+    against 62 ms on the next. So it now compares the block with itself:
+    the median of the last four of sixteen statements within twice the
+    median of the first four plus 2 ms, each position the fastest of two
+    blocks, which no commit cost enters."""
+    rounds = [_block_costs(pg, f"rp_blk{t}") for t in range(2)]
+    costs = [min(r[i] for r in rounds) for i in range(BLOCK_STATEMENTS)]
+    early = statistics.median(costs[:BLOCK_SAMPLE])
+    late = statistics.median(costs[-BLOCK_SAMPLE:])
+    assert late < 2 * early + 0.002, (
+        f"{BLOCK_STATEMENTS} CREATE TABLEs in one block: the first {BLOCK_SAMPLE} "
+        f"{early * 1000:.1f} ms each, the last {BLOCK_SAMPLE} {late * 1000:.1f} ms each "
+        f"(all: {', '.join(f'{c * 1000:.0f}' for c in costs)} ms)"
     )

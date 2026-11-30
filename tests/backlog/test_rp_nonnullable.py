@@ -1,0 +1,288 @@
+"""Which WHERE conjuncts make an outer join an inner one
+(`find_nonnullable_rels`; RP-1243, RP-1414, RP-1433), and the gaps found
+while porting it (RP-1427..RP-1431, and RP-1434, fixed here).
+
+Every join kind, count and error was measured on a private, freshly
+initdb'd PostgreSQL 15.20 cluster with `_SETUP`'s objects. A conjunct wrongly
+taken to prove the nullable side non-NULL would lose the NULL-extended
+rows, so each case compares the row count beside the join kind.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import psycopg
+import pytest
+
+from tests.backlog.conftest import pg_answer
+from tests.backlog.test_rp_batch26 import _dsn
+
+_DB = "rp1243_nonnullable"
+
+_SETUP = [
+    "create table e (a int, b text, ar text[])",
+    "insert into e select g, 'v' || (g % 10),"
+    " case when g % 2 = 0 then '{}'::text[] else array['v1'] end"
+    " from generate_series(1, 1000) g",
+    "create table s (a int, b text, f bool, ar text[], j jsonb)",
+    "insert into s select g * 2,"
+    " case when g % 5 = 0 then null else 'v' || (g % 7) end,"
+    " case when g % 3 = 0 then null else g % 2 = 0 end,"
+    " case when g % 4 = 0 then null else array['x' || g] end,"
+    ' case when g % 6 = 0 then null else \'{"k": "z"}\'::jsonb end'
+    " from generate_series(1, 300) g",
+    "create domain posnn as int not null",
+    "create domain pos as int check (value > 0)",
+    "create type box2 as (w int)",
+    "create function tobox(text) returns box2 language plpgsql immutable as"
+    " $$ begin return row(1)::box2; end $$",
+    "create cast (text as box2) with function tobox(text)",
+    "create function ustrict(text) returns int language plpgsql immutable strict as"
+    " $$ begin return coalesce(length($1), 99); end $$",
+    "create function uloose(text) returns int language plpgsql immutable as"
+    " $$ begin return coalesce(length($1), 99); end $$",
+    "create function uvar(variadic text[]) returns int language plpgsql immutable strict as"
+    " $$ begin return cardinality($1); end $$",
+    "create function usql(int) returns int language sql immutable as 'select $1 * 2'",
+    "create function length(int) returns int language plpgsql immutable as"
+    " $$ begin return 7; end $$",
+    "analyze e",
+    "analyze s",
+]
+
+
+@pytest.fixture(scope="module")
+def conn(rust_pg: object) -> Iterator[psycopg.Connection]:
+    dsn = _dsn(rust_pg)
+    with psycopg.connect(dsn + " dbname=postgres", autocommit=True) as admin:
+        admin.execute(f"drop database if exists {_DB}")
+        admin.execute(f"create database {_DB}")
+    with psycopg.connect(f"{dsn} dbname={_DB}", autocommit=True) as c:
+        for q in _SETUP:
+            c.execute(q)
+        yield c
+    with psycopg.connect(dsn + " dbname=postgres", autocommit=True) as admin:
+        admin.execute(f"drop database if exists {_DB}")
+
+
+def _join_and_count(conn: psycopg.Connection, cond: str) -> tuple:
+    """Whether `e left join s` is still a LEFT join, and the rows it gives."""
+    query = f"select e.a, s.a from e left join s on e.a = s.a where {cond}"
+    plan = pg_answer(conn, f"explain (costs off) {query}")
+    if plan[0] != "ok":
+        return plan
+    kind = "left" if any("Left Join" in r[0] for r in plan[1]) else "inner"
+    count = pg_answer(conn, f"select count(*) from ({query}) q")
+    return (kind, count[1][0][0]) if count[0] == "ok" else count
+
+
+# The conjunct, the join it leaves and the rows it gives on PostgreSQL 15.20.
+CASES = {
+    "length(s.b) > 1": ("inner", 240),
+    "length(s.b) > coalesce(e.a, 1)": ("inner", 0),
+    "substring(s.b from 1 for 1) = 'v'": ("inner", 240),
+    "array_to_string(s.ar, ',') = 'x1'": ("inner", 1),
+    "s.b || 'x' = 'v1x'": ("inner", 34),
+    "-abs(s.a) < -4": ("inner", 298),
+    "s.a not between 3 and 590": ("inner", 6),
+    "s.b not like 'v1%'": ("inner", 206),
+    "s.b !~ '^v1'": ("inner", 206),
+    "s.b in ('v1', 'v2')": ("inner", 69),
+    "s.b not in ('v1', 'v2')": ("inner", 171),
+    "e.b in (s.b, s.b)": ("inner", 26),
+    "e.b not in (s.b, 'v1')": ("inner", 214),
+    "s.b = any('{}'::text[])": ("inner", 0),
+    "s.b <> all(array['v1'])": ("inner", 206),
+    "s.b <> all(array[e.b])": ("inner", 214),
+    "(s.b = 'v1' or s.a = 4)": ("inner", 35),
+    "(s.b = 'v1' and e.a > 3) or s.a = 4": ("inner", 34),
+    "s.b is not null or s.a = 4": ("inner", 240),
+    "(s.b = 'v1' or false)": ("inner", 34),
+    "not (s.b = 'v1' and s.a = 4)": ("inner", 300),
+    "not (s.b = 'v1' or e.a = 4)": ("inner", 205),
+    "not (s.b = any(array['x']))": ("inner", 240),
+    "s.f": ("inner", 100),
+    "not s.f": ("inner", 100),
+    "s.f is not unknown": ("inner", 200),
+    "(s.a > 4) is true": ("inner", 298),
+    "(s.a is null) = false": ("inner", 300),
+    "s.b is distinct from null": ("inner", 240),
+    "not (row(s.a, s.b) is null)": ("inner", 300),
+    "(s.a, s.b) <> (2, 'v1')": ("inner", 299),
+    "(s.a, s.b) not in ((2, 'v1'), (3, 'v2'))": ("inner", 299),
+    "s.j ->> 'k' = 'z'": ("inner", 250),
+    "jsonb_extract_path_text(s.j, 'k') = 'z'": ("inner", 250),
+    "make_interval(days => s.a) > '1 day'": ("inner", 300),
+    "s.b collate \"C\" < 'v2'": ("inner", 68),
+    "(s.a::text)::int > 5": ("inner", 298),
+    "ustrict(s.b) > 1": ("inner", 240),
+    "uloose(s.b) > s.a": ("inner", 9),
+    "uvar(variadic s.ar) = 1": ("inner", 225),
+    "coalesce(s.b, 'zz') = 'zz'": ("left", 760),
+    "concat(s.b, 'x') = 'x'": ("left", 760),
+    "quote_nullable(s.b) = 'NULL'": ("left", 760),
+    "array_to_string(s.ar, ',', '*') = 'x1'": ("left", 1),
+    "array_append(s.ar, 'q') = array['q']": ("left", 775),
+    "s.ar || array['x'] = array['x']": ("left", 775),
+    "nullif(s.b, 'v1') = 'v2'": ("left", 35),
+    "greatest(s.a, 3) = 3": ("left", 701),
+    "case when s.b is null then 1 else 2 end = 1": ("left", 760),
+    "int4range(s.a, null) @> 5": ("left", 702),
+    "(s.b = 'v1' or e.b = 'v2')": ("left", 125),
+    "(s.b = 'v1' or s.b is null)": ("left", 794),
+    "not (s.b = 'v1' and e.a = 4)": ("left", 1000),
+    "not (s.b is not null)": ("left", 760),
+    "s.f is not true": ("left", 900),
+    "s.f is unknown": ("left", 800),
+    "s.b is distinct from 'v1'": ("left", 966),
+    "s.b <> all('{}'::text[])": ("left", 1000),
+    "s.b <> all(e.ar)": ("left", 500),
+    "not (s.b = any(e.ar))": ("left", 500),
+    "(s.b = any(e.ar)) = (e.a < 0)": ("left", 500),
+    "e.b in (s.b, 'v1')": ("left", 126),
+    "(s.a, s.b) < (2, 'v1')": ("left", 0),
+    "(s.a is not null)::int::bool": ("left", 300),
+    "jsonb_extract_path_text('{\"v1\": \"z\"}'::jsonb, s.b) = 'z'": ("left", 34),
+    "s.a::pos > 1": ("left", 300),
+    "(s.b::box2) = row(1)::box2": ("left", 1000),
+    "uloose(s.b) > 1": ("left", 1000),
+    "length(s.a) = 7": ("left", 1000),
+    "(s.b in (select b from e e9)) or s.a = 1": ("left", 240),
+    "not (s.b in (select b from e e9 where e9.a < 3))": ("left", 171),
+}
+
+# The items these conjuncts were found under, where not RP-1243.
+_OR = {"(s.b = 'v1' or s.a = 4)", "(s.b = 'v1' and e.a > 3) or s.a = 4"}
+_DOMAIN = {"s.a::pos > 1"}
+
+
+def _case(cond: str) -> object:
+    item = "RP-1414" if cond in _OR else "RP-1433" if cond in _DOMAIN else "RP-1243"
+    return pytest.param(cond, marks=pytest.mark.backlog_fixed(item), id=cond)
+
+
+@pytest.mark.parametrize("cond", [_case(c) for c in CASES])
+def test_a_conjunct_reduces_the_join_only_where_it_is_strict(
+    cond: str, conn: psycopg.Connection
+) -> None:
+    """The WHERE reduced a LEFT join only for a comparison of columns,
+    casts and arithmetic, or an `IS NOT NULL`."""
+    assert _join_and_count(conn, cond) == CASES[cond]
+
+
+@pytest.mark.backlog_fixed("RP-1433")
+def test_a_domain_cast_of_the_nullable_side_sees_its_null_rows(
+    conn: psycopg.Connection,
+) -> None:
+    """A cast to a domain was taken as strict, so the LEFT join was made
+    inner, the NULL-extended rows never reached the domain's NOT NULL and
+    the query answered 300. `CoerceToDomain` proves nothing on PostgreSQL
+    15.20, which raises."""
+    assert pg_answer(
+        conn, "select count(*) from e left join s on e.a = s.a where s.a::posnn > 1"
+    ) == ("err", "23502", "domain posnn does not allow null values")
+
+
+@pytest.mark.backlog_fixed("RP-1243")
+def test_concatenation_is_typed_by_the_cte_and_not_the_table_it_hides(
+    conn: psycopg.Connection,
+) -> None:
+    """`||` is strict over text, not over arrays. A CTE that hides a table
+    of the same name types its columns: read as the table's text, the
+    conjunct would lose the 997 NULL-extended rows (PostgreSQL 15.20)."""
+    assert pg_answer(
+        conn,
+        "with s as (select a, array['q'] as b from e where a < 4)"
+        " select count(*) from e left join s on e.a = s.a"
+        " where s.b || array['z'] = array['z']",
+    ) == ("ok", [(997,)])
+
+
+# The FROM and WHERE of a join of two columns, and its rows on PostgreSQL 15.20.
+NAMED_LIKE_EQUALS = {
+    "e join s on e.a is distinct from s.a where e.a < 4": 899,
+    "e join s on s.b = any(e.ar)": 17000,
+    "e join s on e.a = s.a where s.b = any('{v1,v2}')": 69,
+    "e join s on e.a = s.a where s.b = all('{v1}')": 34,
+    "e join s on e.a = s.a where s.a > any('{100,200}')": 250,
+    "e join s on e.a = s.a where s.b is distinct from 'v1'": 266,
+    "e join s on e.a = s.a where 'v1' is distinct from s.b": 266,
+    "e left join s on e.a = s.a where s.b is distinct from 'v1'": 966,
+    "e join s on e.a = s.a where s.b is not distinct from null": 60,
+    "e left join s on e.a = s.a where s.b is not distinct from null": 760,
+    "e join s on e.a = s.a where s.f is distinct from true": 200,
+    "e join s on e.a = s.a where nullif(s.f, true)": 0,
+}
+
+
+@pytest.mark.backlog_fixed("RP-1434")
+@pytest.mark.parametrize("join", list(NAMED_LIKE_EQUALS))
+def test_only_an_operator_is_read_as_one_in_a_two_table_join(
+    join: str, conn: psycopg.Connection
+) -> None:
+    """The two-table join path, taken when the select list names columns,
+    read a conjunct by its operator's name alone. The parser names `IS
+    DISTINCT FROM`, NULLIF and `= ANY (...)` `=` too, so each was run as
+    an equality: `s.b is distinct from 'v1'` answered the rows where `s.b`
+    is 'v1'."""
+    answer = pg_answer(conn, f"select e.a, s.a from {join}")
+    assert answer[0] == "ok", answer
+    assert len(answer[1]) == NAMED_LIKE_EQUALS[join]
+
+
+@pytest.mark.backlog("RP-1427")
+def test_strict_variadic_packs_before_the_null_test(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20: packed arguments are an array, not NULL."""
+    assert pg_answer(
+        conn,
+        "select uvar(null, 'x'), uvar(null::text), uvar(variadic null::text[])",
+    ) == ("ok", [(2, 1, None)])
+
+
+@pytest.mark.backlog("RP-1428")
+def test_malformed_array_literal_detail(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20's DETAIL beside the 22P02."""
+    answer: tuple = ()
+    try:
+        conn.execute("select 'x'::text::int[]")
+    except psycopg.Error as e:
+        answer = (e.sqlstate, e.diag.message_primary, e.diag.message_detail)
+    assert answer == (
+        "22P02",
+        'malformed array literal: "x"',
+        'Array value must start with "{" or dimension information.',
+    )
+
+
+@pytest.mark.backlog("RP-1429")
+def test_explain_of_a_user_casts_field(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 plans it, the test the join's Filter."""
+    answer = pg_answer(
+        conn,
+        "explain (costs off) select count(*) from e left join s on e.a = s.a"
+        " where (s.b::box2).w > 0",
+    )
+    assert answer[0] == "ok", answer
+    assert "Filter: (((s.b)::box2).w > 0)" in [r[0].strip() for r in answer[1]]
+
+
+@pytest.mark.backlog("RP-1430")
+def test_an_inlined_function_reduces_the_join(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 inlines the SQL function first."""
+    assert _join_and_count(conn, "usql(s.a) > 5") == ("inner", 299)
+
+
+@pytest.mark.backlog("RP-1431")
+@pytest.mark.parametrize(
+    "cond",
+    [
+        "s.b in (select b from e e9 where e9.a < 3)",
+        "s.b < any (select b from e e9)",
+        "exists (select 1 from e e9 where e9.a = s.a)",
+    ],
+)
+def test_a_pulled_up_subquery_reduces_the_join(cond: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 makes a semijoin of the subquery, whose quals
+    prove `s` non-NULL: no Left Join is left in the plan."""
+    assert _join_and_count(conn, cond)[0] == "inner"

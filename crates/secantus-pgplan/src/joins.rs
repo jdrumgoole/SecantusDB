@@ -17,6 +17,7 @@
 //! binding to the wrong side.
 
 use super::*;
+use crate::nonnullable::strict_aliases;
 
 /// The separator inside a joined row's keys. A unit separator: no identifier
 /// carries one, and unlike `.` an MQL filter does not read it as a path.
@@ -108,16 +109,27 @@ pub enum JoinNode {
 /// (`JoinNode::Join::expr_keys`), at least one side not a bare column.
 /// Each side's expression reads only that side's keys; `*_ops` is how many
 /// operators it evaluates, which the join clause's cost charges
-/// (`cost_qual_eval`).
+/// (`cost_qual_eval`): each operator, and each cast of a key or of an
+/// expression its `pg_cast` function or I/O conversion (`e.a::bigint` is
+/// `int48`, RP-1032; `(e.a + 1)::bigint`, RP-1241). `None`
+/// where a cast is one [`cast_cost`] does not price.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExprEquality {
     pub left: ColumnExpr,
     pub right: ColumnExpr,
-    pub left_ops: u32,
-    pub right_ops: u32,
+    pub left_ops: Option<u32>,
+    pub right_ops: Option<u32>,
     /// The joined-row key a side's operand is, when it is a bare column.
     pub left_column: Option<String>,
     pub right_column: Option<String>,
+    /// Its place among the ON's AND conjuncts that are equalities (a join
+    /// filter beside them is not counted, RP-1171), and whether the ON wrote
+    /// the right side's operand first (`k.a - 1 = e.a`): the order
+    /// `process_equivalence` adds members to an equivalence class, which
+    /// decides the restriction and the join clause a class shared with
+    /// another clause leaves (RP-1117).
+    pub position: usize,
+    pub reversed: bool,
 }
 
 /// The equalities of a two-table join's ON and WHERE as PostgreSQL's
@@ -201,6 +213,10 @@ pub struct JoinRows {
     /// Those that are an equality of two tables' columns, as joined-key
     /// pairs: each a join clause between its two tables.
     pub where_equalities: Vec<(String, String)>,
+    /// The joined-row keys of the integer columns a WHERE conjunct equates
+    /// to an integer constant: each in an equivalence class with that
+    /// constant (`process_equivalence`), as [`const_key`] reads one.
+    pub where_const_keys: Vec<String>,
     /// Every WHERE conjunct is evaluated at or below the join: pushed into
     /// the scan of the one table it reads, folded into an equivalence
     /// class, or reading two or more tables (whose join filters and
@@ -219,6 +235,13 @@ pub struct JoinRows {
     /// what is needed (`build_joinrel_tlist`, `attr_needed`). `None` when
     /// that cannot be told (a `*`, a whole-row reference): every key.
     pub project: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// The joined-row keys of an outer join's nullable side that an ON
+    /// conjunct run in that side's scan (RP-395) is strict in
+    /// (`find_nonnullable_vars` over the join's quals, which
+    /// `reduce_outer_joins` reads; RP-1237): a WHERE testing one `IS
+    /// NULL` keeps only the NULL-extended rows, an anti join. A view's or
+    /// a subquery's own WHERE is no ON conjunct, so is never here.
+    pub nullable_strict: Vec<String>,
 }
 
 impl JoinRows {
@@ -643,7 +666,7 @@ pub(crate) fn plan_join_source(
     // A constant TRUE ON conjunct is folded away (RP-394), and an inner
     // join's ON conjunct over one table is that table's restriction, as a
     // WHERE conjunct is (RP-391).
-    let hoisted = prepare_on_quals(s);
+    let hoisted = prepare_on_quals(s, lookup);
     let s = hoisted.as_ref().unwrap_or(s);
     // An outer join's ON conjunct over its nullable side alone runs in
     // that side's scan (RP-395).
@@ -654,7 +677,14 @@ pub(crate) fn plan_join_source(
     };
     // A nested join (one inside a FROM subquery) plans with its own.
     let (mut pushdown, mut nonnullable, mut ec, placed, moved) = pushdown_filters(s, lookup);
+    let mut nullable_strict: Vec<String> = Vec::new();
     for (alias, _, c) in nullable_pushed {
+        for col in on_strict_columns(c, alias) {
+            let key = format!("{alias}{SEP}{col}");
+            if !nullable_strict.contains(&key) {
+                nullable_strict.push(key);
+            }
+        }
         let mut c = c.clone();
         strip_qualifier(&mut c);
         pushdown.push((alias.clone(), c));
@@ -669,6 +699,7 @@ pub(crate) fn plan_join_source(
     } else {
         nonnullable.clear();
         ec = None;
+        nullable_strict.clear();
         (Vec::new(), Vec::new(), vec![false; placed.len()])
     };
     let outer_shared = SHARED_NAMES.with(|p| p.replace(shared));
@@ -686,7 +717,7 @@ pub(crate) fn plan_join_source(
     WHOLE_ROW_REFS.with(|p| *p.borrow_mut() = outer_whole);
     let (tree, scope) = built?;
     if moved.is_empty() {
-        return finish_join_source(s, tree, scope, params, &placed);
+        return finish_join_source(s, tree, scope, params, &placed, nullable_strict);
     }
     // The moved conjuncts ran in their leaves; the WHERE keeps the rest,
     // and `placed` the rest's marks, in the same order. `moved` is in WHERE
@@ -720,7 +751,7 @@ pub(crate) fn plan_join_source(
         .filter(|(i, _)| moved.binary_search(i).is_err())
         .map(|(_, p)| *p)
         .collect();
-    finish_join_source(&rest, tree, scope, params, &placed)
+    finish_join_source(&rest, tree, scope, params, &placed, nullable_strict)
 }
 
 /// The names of `s`'s FROM that `checkNameSpaceConflicts` lets two items
@@ -1165,12 +1196,75 @@ fn build_tree(
     Ok((tree, scope))
 }
 
+/// The joined-row key of the integer column the WHERE conjunct `c`, its
+/// columns rewritten to keys, equates to an integer constant: the
+/// `column = constant` PostgreSQL makes an equivalence class of. `None` for
+/// any other.
+///
+/// The operator decides, not the rows it keeps: `IN (2)` of one member is a
+/// plain `=` (`transformAExprIn`) and `NOT (b <> 2)` is its negator
+/// (`negate_clause`), while `IS NOT DISTINCT FROM 2` and `= ANY ('{2}')`
+/// are no equality operator's, though all lower to the same filters. A
+/// numeric or float constant compares the column's cast, another
+/// expression's class.
+fn const_key(c: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<String> {
+    use pg_query::protobuf::{AExprKind, BoolExprType, Node};
+    fn is_const(n: &Node) -> bool {
+        match n.node.as_ref() {
+            Some(N::ParamRef(_)) => true,
+            Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(is_const),
+            _ => folds_to_constant(n),
+        }
+    }
+    let int = |t: &str| matches!(t, "int2" | "int4" | "int8");
+    let fixed = |column: &Node, value: &Node| -> Option<String> {
+        let Some(N::ColumnRef(r)) = column.node.as_ref() else {
+            return None;
+        };
+        let key = column_ref_name(r).filter(|_| r.fields.len() == 1)?;
+        if !int(&scope.cols.iter().find(|c| c.key == key)?.pg_type) || !is_const(value) {
+            return None;
+        }
+        let v = const_value(value, params).ok()?;
+        let typed = unknown_operand(Some(value)) || int(&static_type(value, &v));
+        (v != Bson::Null && typed).then_some(key)
+    };
+    let pair = |e: &pg_query::protobuf::AExpr| {
+        let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+        fixed(l, r).or_else(|| fixed(r, l))
+    };
+    let is = |e: &pg_query::protobuf::AExpr, kind: AExprKind, names: &[&str]| {
+        e.kind == kind as i32
+            && operator_name(e).is_ok_and(|op| names.contains(&op) && !user_ops::defines(op))
+    };
+    match c.node.as_ref()? {
+        N::AExpr(e) if is(e, AExprKind::AexprOp, &["="]) => pair(e),
+        N::AExpr(e) if is(e, AExprKind::AexprIn, &["="]) => {
+            match e.rexpr.as_deref()?.node.as_ref()? {
+                N::List(l) => match l.items.as_slice() {
+                    [one] => fixed(e.lexpr.as_deref()?, one),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        N::BoolExpr(b) if b.boolop == BoolExprType::NotExpr as i32 => {
+            match b.args.first()?.node.as_ref()? {
+                N::AExpr(e) if is(e, AExprKind::AexprOp, &["<>", "!="]) => pair(e),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn finish_join_source(
     s: &pg_query::protobuf::SelectStmt,
     tree: JoinNode,
     scope: Scope,
     params: &[Bson],
     placed: &[bool],
+    nullable_strict: Vec<String>,
 ) -> Result<pg_query::protobuf::SelectStmt> {
     let spanning: Vec<&pg_query::protobuf::Node> = match s.where_clause.as_deref() {
         Some(w) => {
@@ -1256,6 +1350,17 @@ fn finish_join_source(
         }
         None => Vec::new(),
     };
+    let where_const_keys: Vec<String> = match out.where_clause.as_deref() {
+        Some(w) => {
+            let mut conjuncts = Vec::new();
+            split_and(w, &mut conjuncts);
+            conjuncts
+                .into_iter()
+                .filter_map(|c| const_key(c, &scope, params))
+                .collect()
+        }
+        None => Vec::new(),
+    };
     let where_filters: Vec<JoinFilter> = match out.where_clause.as_deref() {
         Some(w) => {
             let mut conjuncts = Vec::new();
@@ -1267,7 +1372,7 @@ fn finish_join_source(
                     if aliases.len() < 2 {
                         return None;
                     }
-                    let (kind, ops) = filter_kind_and_ops(c, &scope);
+                    let (kind, ops) = filter_kind_and_ops(c, &scope, params);
                     let expr = on_expr(c, &scope, params).ok()?;
                     Some(JoinFilter {
                         aliases,
@@ -1304,16 +1409,28 @@ fn finish_join_source(
         above.where_clause = None;
         above.from_clause.clear();
         let node = N::SelectStmt(Box::new(above));
-        let mut keys: Vec<String> = Vec::new();
+        // In the order the query's text first reads each, as
+        // `build_base_rel_tlists` adds them to a table's target list
+        // (`pull_var_clause` over the target list, depth first), which
+        // lays out the tuples a hash join stores (`hash_grown_order`);
+        // `nodes()` walks breadth first.
+        let mut refs: Vec<(i32, String)> = Vec::new();
         for (n, _, _, _) in node.nodes() {
             if let pg_query::NodeRef::ColumnRef(c) = n {
                 if let [f] = c.fields.as_slice() {
                     if let Some(N::String(k)) = f.node.as_ref() {
-                        if k.sval.contains(SEP) && !keys.contains(&k.sval) {
-                            keys.push(k.sval.clone());
+                        if k.sval.contains(SEP) {
+                            refs.push((c.location, k.sval.clone()));
                         }
                     }
                 }
+            }
+        }
+        refs.sort_by_key(|(at, _)| *at);
+        let mut keys: Vec<String> = Vec::new();
+        for (_, k) in refs {
+            if !keys.contains(&k) {
+                keys.push(k);
             }
         }
         keys
@@ -1333,9 +1450,14 @@ fn finish_join_source(
                     where_span_aliases,
                     where_filters,
                     where_equalities,
+                    where_const_keys,
                     where_modelled,
                     needed,
                     project,
+                    nullable_strict: nullable_strict
+                        .into_iter()
+                        .filter(|k| scope.cols.iter().any(|c| c.key == *k))
+                        .collect(),
                 }))),
                 def,
                 unread: Vec::new(),
@@ -2939,9 +3061,15 @@ fn build_join(
         (_, Some(q)) => {
             let mut conjuncts = Vec::new();
             split_and(q, &mut conjuncts);
+            let type_of = |n: &pg_query::protobuf::Node| {
+                let item = pg_query::protobuf::Node {
+                    node: Some(N::JoinExpr(Box::new(j.clone()))),
+                };
+                optype::type_in_from(std::slice::from_ref(&item), n, lookup)
+            };
             conjuncts
                 .iter()
-                .flat_map(|c| strict_aliases(c, &|_| None))
+                .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
                 .collect()
         }
     };
@@ -3200,16 +3328,46 @@ fn build_join(
                 equi.push((l, r));
                 equi_reversed.push(reversed);
             }
-            expr_keys = expr_equalities(&q, &left_keys, &right_keys)
-                .into_iter()
-                .map(|(l, r)| {
+            let mut on_conjuncts = Vec::new();
+            split_and(&q, &mut on_conjuncts);
+            // Each conjunct's place among the ON's equalities: a join
+            // filter beside them (`e.b < k.b`) makes no class member
+            // (RP-1171).
+            let mut place = 0;
+            let places: Vec<usize> = on_conjuncts
+                .iter()
+                .map(|c| {
+                    let at = place;
+                    if !equalities(c, &left_keys, &right_keys).is_empty()
+                        || !expr_equalities(c, &left_keys, &right_keys).is_empty()
+                    {
+                        place += 1;
+                    }
+                    at
+                })
+                .collect();
+            expr_keys = on_conjuncts
+                .iter()
+                .zip(places)
+                .flat_map(|(c, i)| {
+                    expr_equalities(c, &left_keys, &right_keys)
+                        .into_iter()
+                        .map(move |(l, r)| (i, c, l, r))
+                })
+                .map(|(position, c, l, r)| {
+                    let written_first = match c.node.as_ref() {
+                        Some(N::AExpr(e)) => e.lexpr.as_deref(),
+                        _ => None,
+                    };
                     Ok(ExprEquality {
                         left: on_expr(l, &side_scope, params)?,
                         right: on_expr(r, &side_scope, params)?,
-                        left_ops: expr_ops(l),
-                        right_ops: expr_ops(r),
+                        left_ops: key_expr_ops(l, &side_scope, params),
+                        right_ops: key_expr_ops(r, &side_scope, params),
                         left_column: bare_key(l),
                         right_column: bare_key(r),
+                        position,
+                        reversed: written_first.is_some_and(|w| std::ptr::eq(w, r)),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3231,7 +3389,7 @@ fn build_join(
                     {
                         continue;
                     }
-                    let (kind, ops) = filter_kind_and_ops(c, &side_scope);
+                    let (kind, ops) = filter_kind_and_ops(c, &side_scope, params);
                     on_filters.push(JoinFilter {
                         aliases: key_aliases(c),
                         expr: on_expr(c, &side_scope, params)?,
@@ -3265,6 +3423,8 @@ fn build_join(
                 right_ops: e.left_ops,
                 left_column: e.right_column,
                 right_column: e.left_column,
+                position: e.position,
+                reversed: !e.reversed,
             })
             .collect();
         (JoinKind::Left, right, left, right_keys, left_keys)
@@ -3644,20 +3804,14 @@ pub struct CastKey {
 
 /// `cost_qual_eval`'s charge, in `cpu_operator_cost` units, for the casts
 /// in `n`, a conjunct over joined keys: a cast of a constant nothing
-/// (`eval_const_expressions` has folded it), a cast of a key what
-/// [`crate::pg_casts::explicit_cast_cost`] charges from its column's type
-/// in `scope`. `None` where a cast is of anything else, carries a type
-/// modifier or an array bound, or is one that function does not price.
-fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<usize> {
-    fn has_column(n: &pg_query::protobuf::Node) -> bool {
-        let mut found = false;
-        let mut node = n.clone();
-        let _ = walk_expr(&mut node, &mut |x| {
-            found |= matches!(x.node.as_ref(), Some(N::ColumnRef(_)));
-            Ok(())
-        });
-        found
-    }
+/// (`eval_const_expressions` has folded it), a cast of a key or of an
+/// expression over keys (`(e.a + 1)::bigint`, RP-1241) what
+/// [`crate::pg_casts::explicit_cast_cost`] charges from its operand's type,
+/// and the coercions an expression's operators add to their operands
+/// ([`operand_coercions`]). `None` where a cast's operand is not typed or
+/// its coercions are not priced, where a cast carries a type modifier or an
+/// array bound, or where it is one that function does not price.
+fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<usize> {
     let mut total = Some(0usize);
     let mut node = n.clone();
     let _ = walk_expr(&mut node, &mut |x| {
@@ -3668,11 +3822,13 @@ fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<usize> {
             total = None;
             return Ok(());
         };
-        if !has_column(arg) {
+        if !reads_column(arg) {
             return Ok(());
         }
-        let cost = cast_key_target(tc, scope)
-            .and_then(|(source, target)| crate::pg_casts::explicit_cast_cost(source, target));
+        let cost = operand_type(arg, scope, params)
+            .zip(cast_target(tc))
+            .and_then(|(source, target)| crate::pg_casts::explicit_cast_cost(source, target))
+            .and_then(|c| Some(c + operand_coercions(arg, scope, params)?));
         total = match (total, cost) {
             (Some(t), Some(c)) => Some(t + c),
             _ => None,
@@ -3682,11 +3838,104 @@ fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<usize> {
     total
 }
 
+/// Does `n` read a column? One that reads none is folded to a constant
+/// (`eval_const_expressions`).
+fn reads_column(n: &pg_query::protobuf::Node) -> bool {
+    let mut found = false;
+    let mut node = n.clone();
+    let _ = walk_expr(&mut node, &mut |x| {
+        found |= matches!(x.node.as_ref(), Some(N::ColumnRef(_)));
+        Ok(())
+    });
+    found
+}
+
+/// The type of `n`, an operand over joined keys, as a built-in oid: a bare
+/// key's column's, or an expression's result type. `None` for one that is
+/// not built in, or an expression that does not lower.
+fn operand_type(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<i64> {
+    match bare_key(n) {
+        Some(key) => {
+            let col = scope.cols.iter().find(|c| c.key == key)?;
+            crate::pgtypes::oid_of_name(&col.pg_type)
+        }
+        None => crate::pgtypes::oid_of_name(column_expr_type(&on_expr(n, scope, params).ok()?)),
+    }
+}
+
+/// `cost_qual_eval`'s charge, in `cpu_operator_cost` units, for the
+/// implicit casts the operators in `n` add to the operands that read a
+/// column (`make_op`'s `make_fn_arguments`): `e.a + 1.5` adds `1.5` to
+/// `(e.a)::numeric`, one `numeric(int4)` a row. An untyped literal is taken
+/// as the other operand's type (`binary_oper_exact`). A cast within `n` charges
+/// for its own operand ([`cast_cost`] visits each cast). `None` where `n`
+/// holds anything but operators, casts, keys, constants and parameters, or
+/// an operator or coercion that is not resolved.
+fn operand_coercions(
+    n: &pg_query::protobuf::Node,
+    scope: &Scope,
+    params: &[Bson],
+) -> Option<usize> {
+    if !reads_column(n) {
+        return Some(0);
+    }
+    match n.node.as_ref()? {
+        N::ColumnRef(_) | N::TypeCast(_) => Some(0),
+        N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+            let r = e.rexpr.as_deref()?;
+            let Some(l) = e.lexpr.as_deref() else {
+                return operand_coercions(r, scope, params);
+            };
+            let below = operand_coercions(l, scope, params)? + operand_coercions(r, scope, params)?;
+            let untyped = |x: &pg_query::protobuf::Node| {
+                use pg_query::protobuf::a_const::Val;
+                matches!(x.node.as_ref(), Some(N::AConst(c))
+                    if c.isnull || matches!(c.val, Some(Val::Sval(_))))
+            };
+            let (lt, rt) = match (untyped(l), untyped(r)) {
+                (true, _) => {
+                    let t = operand_type(r, scope, params)?;
+                    (t, t)
+                }
+                (_, true) => {
+                    let t = operand_type(l, scope, params)?;
+                    (t, t)
+                }
+                _ => (
+                    operand_type(l, scope, params)?,
+                    operand_type(r, scope, params)?,
+                ),
+            };
+            let (li, ri) = crate::funcsig::operator_inputs(
+                operator_name(e).ok()?,
+                crate::pgtypes::name_of_oid(lt)?,
+                crate::pgtypes::name_of_oid(rt)?,
+            )?;
+            let mut total = below;
+            for (x, from, to) in [(l, lt, li), (r, rt, ri)] {
+                if reads_column(x) {
+                    total +=
+                        crate::pg_casts::coercion_cost(from, crate::pgtypes::oid_of_name(&to)?)?;
+                }
+            }
+            Some(total)
+        }
+        _ => None,
+    }
+}
+
 /// A cast of a bare joined key: its column's type and the cast's target
 /// type, both built-in oids. `None` for a cast of anything else, or one
-/// with a type modifier, an array bound or SETOF.
+/// [`cast_target`] does not read.
 fn cast_key_target(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Option<(i64, i64)> {
-    let key = bare_key(tc.arg.as_deref()?)?;
+    let arg = tc.arg.as_deref()?;
+    bare_key(arg)?;
+    Some((operand_type(arg, scope, &[])?, cast_target(tc)?))
+}
+
+/// A cast's target type, a built-in oid. `None` for one with a type
+/// modifier, an array bound or SETOF.
+fn cast_target(tc: &pg_query::protobuf::TypeCast) -> Option<i64> {
     let tn = tc.type_name.as_ref()?;
     if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
         return None;
@@ -3695,29 +3944,43 @@ fn cast_key_target(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Option<(
         N::String(s) => s.sval.clone(),
         _ => return None,
     };
-    let col = scope.cols.iter().find(|c| c.key == key)?;
-    Some((
-        crate::pgtypes::oid_of_name(&col.pg_type)?,
-        crate::pgtypes::oid_of_name(&name)?,
-    ))
+    crate::pgtypes::oid_of_name(&name)
 }
 
 /// `c`'s estimate and its `cost_qual_eval` charge in operator costs: a
 /// conjunct whose casts [`cast_cost`] cannot price is not estimated
 /// ([`FilterKind::Other`]); a `<>` over a cast key, or one whose operator
 /// coerces an operand, is [`FilterKind::NotEqualCast`].
-fn filter_kind_and_ops(c: &pg_query::protobuf::Node, scope: &Scope) -> (FilterKind, f64) {
+fn filter_kind_and_ops(
+    c: &pg_query::protobuf::Node,
+    scope: &Scope,
+    params: &[Bson],
+) -> (FilterKind, f64) {
     let ops = qual_operators(c);
-    let Some(casts) = cast_cost(c, scope) else {
+    let Some(casts) = cast_cost(c, scope, params) else {
         return (FilterKind::Other, ops);
     };
     let Some(calls) = call_cost(c) else {
         return (FilterKind::Other, ops);
     };
     let ops = ops + calls;
+    // The coercions the conjunct's operators add (`e.a + 1.5 < e2.a` makes
+    // both columns numeric). `not_equal_cast` counts its own operator's, so
+    // only its operands' are added to them. One not resolved is not charged.
+    let coerced = |n: &pg_query::protobuf::Node| operand_coercions(n, scope, params).unwrap_or(0);
     match not_equal_cast(c, scope) {
-        Some((kind, coercions)) => (kind, ops + (casts + coercions) as f64),
-        None => (filter_kind(c), ops + casts as f64),
+        Some((kind, own)) => {
+            let below = match c.node.as_ref() {
+                Some(N::AExpr(e)) => [e.lexpr.as_deref(), e.rexpr.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(coerced)
+                    .sum(),
+                _ => 0,
+            };
+            (kind, ops + (casts + own + below) as f64)
+        }
+        None => (filter_kind(c), ops + (casts + coerced(c)) as f64),
     }
 }
 
@@ -4327,8 +4590,21 @@ fn bare_key(n: &pg_query::protobuf::Node) -> Option<String> {
     }
 }
 
-/// The operators an expression evaluates, each a `cpu_operator_cost`.
+/// What a join key's expression costs `cost_qual_eval`, in
+/// `cpu_operator_cost` units: its operators and its casts
+/// ([`cast_cost`]). `None` where a cast is not priced.
+fn key_expr_ops(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<u32> {
+    let casts = u32::try_from(cast_cost(n, scope, params)?).ok()?;
+    Some(expr_ops(n) + casts)
+}
+
+/// The operators an expression evaluates, each a `cpu_operator_cost`: none
+/// for a part that reads no column, folded to a constant (`e.a + 2 * 3` is
+/// one).
 fn expr_ops(n: &pg_query::protobuf::Node) -> u32 {
+    if !reads_column(n) {
+        return 0;
+    }
     match n.node.as_ref() {
         Some(N::TypeCast(t)) => t.arg.as_deref().map_or(0, expr_ops),
         Some(N::AExpr(e)) => {
@@ -4671,7 +4947,7 @@ fn pushdown_filters(
     }
     let nonnullable: Vec<String> = conjuncts
         .iter()
-        .flat_map(|c| strict_aliases(c, &owner))
+        .flat_map(|c| strict_aliases(c, &owner, &|n| optype::type_in_statement(s, n, lookup)))
         .collect();
     let mut preserved = Vec::new();
     for item in &s.from_clause {
@@ -4735,17 +5011,157 @@ fn pushdown_filters(
 /// `s` with its joins' ON clauses as the planner sees them, or `None` when
 /// that changes nothing: constant TRUE conjuncts folded away
 /// (`fold_constant_on_quals`, RP-394), then an inner join's one-table
-/// conjuncts moved into the WHERE (`hoist_inner_on_conjuncts`, RP-391).
+/// conjuncts moved into the WHERE (`hoist_inner_on_conjuncts`, RP-391),
+/// and a two-relation join's WHERE equalities between them moved into its
+/// ON (`sink_where_join_equalities`, RP-1127).
 pub(crate) fn prepare_on_quals(
     s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<pg_query::protobuf::SelectStmt> {
     let deduped = drop_redundant_equalities(s);
     let s = deduped.as_ref().unwrap_or(s);
     let folded = fold_constant_on_quals(s).or(deduped.clone());
     let base = folded.as_ref().unwrap_or(s);
-    let reduced = reduce_outer_joins(base).or(folded);
+    let reduced = reduce_outer_joins(base, lookup).or(folded);
     let base = reduced.as_ref().unwrap_or(s);
-    hoist_inner_on_conjuncts(base).or(reduced)
+    let hoisted = hoist_inner_on_conjuncts(base).or(reduced);
+    let base = hoisted.as_ref().unwrap_or(s);
+    sink_where_join_equalities(base).or(hoisted)
+}
+
+/// `s` with the WHERE's equalities between the two relations of an inner
+/// join made conjuncts of its ON, or `None` when that changes nothing
+/// (RP-1127).
+///
+/// PostgreSQL's `deconstruct_jointree` makes an inner join's ON and its
+/// WHERE one list of quals, so `from e, e e2 where e.b = e2.b || 'x'` is
+/// the Merge Join `from e join e e2 on e.b = e2.b || 'x'` is: an equality
+/// between an expression over one relation and one over the other is a
+/// merge or hash clause wherever it was written. The ON is where this
+/// planner collects such a clause (`expr_equalities`), so the WHERE's are
+/// moved there -- with the column equalities beside them, which make one
+/// join with them (`e.a = k.a and e.b = k.b || 'x'`), after the ON's own
+/// conjuncts, the order `deconstruct_recurse` distributes them in.
+///
+/// Taken only where the WHERE holds such an expression equality (a join
+/// on columns alone already plans from the WHERE), for a FROM of two
+/// tables (`from e, k`, or one plain inner `join` or `cross join` of them,
+/// unaliased, with no USING), and for an equality of `expr_equalities`'
+/// shape whose every column is qualified by one of the two: operators,
+/// casts, constants and columns, one operand over each relation. An inner
+/// join's rows are the same whichever list holds a qual.
+fn sink_where_join_equalities(
+    s: &pg_query::protobuf::SelectStmt,
+) -> Option<pg_query::protobuf::SelectStmt> {
+    use pg_query::protobuf::{AExprKind, JoinType};
+    fn name(n: &pg_query::protobuf::Node) -> Option<String> {
+        match n.node.as_ref()? {
+            N::RangeVar(r) => Some(
+                r.alias
+                    .as_ref()
+                    .map_or_else(|| r.relname.clone(), |a| a.aliasname.clone()),
+            ),
+            _ => None,
+        }
+    }
+    // An operand `expr_equalities` keys on: every column qualified.
+    fn key_shape(n: &pg_query::protobuf::Node) -> bool {
+        match n.node.as_ref() {
+            Some(N::ColumnRef(c)) => {
+                c.fields.len() == 2
+                    && c.fields
+                        .iter()
+                        .all(|f| matches!(f.node.as_ref(), Some(N::String(_))))
+            }
+            Some(N::AConst(_)) | Some(N::ParamRef(_)) => true,
+            Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(key_shape),
+            Some(N::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 => {
+                e.lexpr.as_deref().is_none_or(key_shape) && e.rexpr.as_deref().is_none_or(key_shape)
+            }
+            _ => false,
+        }
+    }
+    let w = s.where_clause.as_deref()?;
+    let (left, right) = match s.from_clause.as_slice() {
+        [l, r] => (name(l)?, name(r)?),
+        [item] => match item.node.as_ref()? {
+            N::JoinExpr(j)
+                if j.jointype == JoinType::JoinInner as i32
+                    && !j.is_natural
+                    && j.using_clause.is_empty()
+                    && j.alias.is_none() =>
+            {
+                (name(j.larg.as_deref()?)?, name(j.rarg.as_deref()?)?)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if left == right {
+        return None;
+    }
+    // `Some(expression)` for an equality between the two relations.
+    let spanning = |c: &pg_query::protobuf::Node| -> Option<bool> {
+        let N::AExpr(e) = c.node.as_ref()? else {
+            return None;
+        };
+        if e.kind != AExprKind::AexprOp as i32 || operator_name(e) != Ok("=") {
+            return None;
+        }
+        let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+        if !key_shape(l) || !key_shape(r) {
+            return None;
+        }
+        let (a, b) = (single_alias(l, &|_| None)?, single_alias(r, &|_| None)?);
+        let column =
+            |n: &pg_query::protobuf::Node| matches!(n.node.as_ref(), Some(N::ColumnRef(_)));
+        ((a == left && b == right) || (a == right && b == left)).then(|| !(column(l) && column(r)))
+    };
+    let mut conjuncts = Vec::new();
+    split_and(w, &mut conjuncts);
+    let marks: Vec<Option<bool>> = conjuncts.iter().map(|c| spanning(c)).collect();
+    if !marks.contains(&Some(true)) {
+        return None;
+    }
+    let (mut moved, mut kept) = (Vec::new(), Vec::new());
+    for (c, m) in conjuncts.into_iter().zip(&marks) {
+        if m.is_some() {
+            moved.push(c.clone());
+        } else {
+            kept.push(c.clone());
+        }
+    }
+    let mut out = s.clone();
+    out.where_clause = and_of(kept).map(Box::new);
+    match out.from_clause.as_mut_slice() {
+        [item] => {
+            let Some(N::JoinExpr(j)) = item.node.as_mut() else {
+                return None;
+            };
+            let mut quals = Vec::new();
+            if let Some(q) = j.quals.as_deref() {
+                let mut on = Vec::new();
+                split_and(q, &mut on);
+                quals.extend(on.into_iter().cloned());
+            }
+            quals.extend(moved);
+            j.quals = and_of(quals).map(Box::new);
+        }
+        _ => {
+            let mut items = std::mem::take(&mut out.from_clause).into_iter();
+            let (larg, rarg) = (items.next()?, items.next()?);
+            out.from_clause = vec![pg_query::protobuf::Node {
+                node: Some(N::JoinExpr(Box::new(pg_query::protobuf::JoinExpr {
+                    jointype: JoinType::JoinInner as i32,
+                    larg: Some(Box::new(larg)),
+                    rarg: Some(Box::new(rarg)),
+                    quals: and_of(moved).map(Box::new),
+                    ..Default::default()
+                }))),
+            }];
+        }
+    }
+    Some(out)
 }
 
 /// `s` with every WHERE equality an earlier one repeats dropped, or `None` when there is none
@@ -4823,16 +5239,18 @@ fn drop_redundant_equalities(
 /// join's do. A WHERE conjunct proves a side non-NULL by
 /// [`strict_aliases`]' terms, its columns qualified; an aliased JOIN,
 /// which hides its leaves from the WHERE, and a FULL join are left alone.
-fn reduce_outer_joins(
+pub(crate) fn reduce_outer_joins(
     s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<pg_query::protobuf::SelectStmt> {
     use pg_query::protobuf::JoinType;
     let w = s.where_clause.as_deref()?;
     let mut conjuncts = Vec::new();
     split_and(w, &mut conjuncts);
+    let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
     let nonnull: Vec<String> = conjuncts
         .iter()
-        .flat_map(|c| strict_aliases(c, &|_| None))
+        .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
         .collect();
     if nonnull.is_empty() {
         return None;
@@ -4873,6 +5291,100 @@ fn reduce_outer_joins(
         walk(item, &nonnull, &mut changed);
     }
     changed.then_some(out)
+}
+
+/// `s` with every outer join's kind as `reduce_outer_joins_pass2` reduces
+/// it (RP-1118): what the WHERE proves non-NULL goes down to every FROM
+/// item, and a join passes down what it was given and what its own ON
+/// proves as PostgreSQL does -- an inner join both to both sides, a LEFT
+/// join the first to its preserved side and its ON to its nullable side, a
+/// RIGHT join the mirror of that, a FULL join nothing. A LEFT join whose
+/// nullable side is proven non-NULL becomes inner, a RIGHT join likewise,
+/// and a FULL join becomes LEFT, RIGHT or inner by which sides are proven.
+///
+/// No sides are swapped (PostgreSQL flips the RIGHT joins it leaves into
+/// LEFT ones), so the tree keeps its shape and each join its place: the
+/// reduced kinds are read, never planned. An aliased or NATURAL join
+/// keeps its kind, as in [`reduce_outer_joins`]. A USING join is reduced
+/// as PostgreSQL reduces it (RP-1168): the parser has already resolved
+/// its merged columns, so a FULL USING join's stays `COALESCE` of both
+/// sides whatever kind the join is reduced to, which a reader of the
+/// reduced kinds must take from the written one.
+pub(crate) fn reduced_join_kinds(
+    s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> pg_query::protobuf::SelectStmt {
+    use pg_query::protobuf::JoinType;
+    let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
+    let proved = |q: Option<&pg_query::protobuf::Node>| -> Vec<String> {
+        let mut conjuncts = Vec::new();
+        if let Some(q) = q {
+            split_and(q, &mut conjuncts);
+        }
+        conjuncts
+            .iter()
+            .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
+            .collect()
+    };
+    fn walk(
+        item: &mut pg_query::protobuf::Node,
+        nonnull: &[String],
+        proved: &dyn Fn(Option<&pg_query::protobuf::Node>) -> Vec<String>,
+    ) {
+        let Some(N::JoinExpr(j)) = item.node.as_mut() else {
+            return;
+        };
+        let proven = |side: Option<&pg_query::protobuf::Node>| {
+            let mut below = Vec::new();
+            if let Some(side) = side {
+                subtree_aliases(side, &mut below);
+            }
+            below.iter().any(|a| nonnull.contains(a))
+        };
+        let fixed = j.alias.is_some() || j.is_natural;
+        let (l, r) = (proven(j.larg.as_deref()), proven(j.rarg.as_deref()));
+        let kind = match JoinType::try_from(j.jointype) {
+            Ok(k) if fixed => k,
+            Ok(JoinType::JoinLeft) if r => JoinType::JoinInner,
+            Ok(JoinType::JoinRight) if l => JoinType::JoinInner,
+            Ok(JoinType::JoinFull) => match (l, r) {
+                (true, true) => JoinType::JoinInner,
+                (true, false) => JoinType::JoinLeft,
+                (false, true) => JoinType::JoinRight,
+                (false, false) => JoinType::JoinFull,
+            },
+            Ok(k) => k,
+            Err(_) => return,
+        };
+        j.jointype = kind as i32;
+        let local = match kind {
+            JoinType::JoinFull => Vec::new(),
+            _ => proved(j.quals.as_deref()),
+        };
+        let upper = nonnull.to_vec();
+        let (to_left, to_right) = match kind {
+            JoinType::JoinInner => {
+                let mut both = local;
+                both.extend(upper);
+                (both.clone(), both)
+            }
+            JoinType::JoinLeft => (upper, local),
+            JoinType::JoinRight => (local, upper),
+            _ => (Vec::new(), Vec::new()),
+        };
+        if let Some(larg) = j.larg.as_deref_mut() {
+            walk(larg, &to_left, proved);
+        }
+        if let Some(rarg) = j.rarg.as_deref_mut() {
+            walk(rarg, &to_right, proved);
+        }
+    }
+    let nonnull = proved(s.where_clause.as_deref());
+    let mut out = s.clone();
+    for item in &mut out.from_clause {
+        walk(item, &nonnull, &proved);
+    }
+    out
 }
 
 /// `s` with every literal TRUE argument of a join's ON dropped, or `None`
@@ -5010,6 +5522,64 @@ pub(crate) fn hoist_inner_on_conjuncts(
     all.extend(hoisted);
     out.where_clause = and_of(all).map(Box::new);
     Some(out)
+}
+
+/// The columns, by name, of `alias` that the ON conjunct `c` is strict in
+/// as `find_nonnullable_vars` finds them (RP-1237): an operand, bare or
+/// cast, of a built-in comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`) or of
+/// an `IN` list -- each strict, so a NULL there makes the conjunct NULL
+/// and the row fails the ON -- or the column an `IS NOT NULL` tests. Any
+/// other conjunct proves nothing here.
+fn on_strict_columns(c: &pg_query::protobuf::Node, alias: &str) -> Vec<String> {
+    use pg_query::protobuf::{AExprKind, NullTestType};
+    let column = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+        let mut n = n?;
+        while let Some(N::TypeCast(t)) = n.node.as_ref() {
+            n = t.arg.as_deref()?;
+        }
+        let Some(N::ColumnRef(cr)) = n.node.as_ref() else {
+            return None;
+        };
+        let name = |f: &pg_query::protobuf::Node| match f.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.clone()),
+            _ => None,
+        };
+        match cr.fields.as_slice() {
+            [q, col] if name(q).as_deref() == Some(alias) => name(col),
+            _ => None,
+        }
+    };
+    if let Some(N::NullTest(t)) = c.node.as_ref() {
+        if t.nulltesttype == NullTestType::IsNotNull as i32 && !t.argisrow {
+            return column(t.arg.as_deref()).into_iter().collect();
+        }
+        return Vec::new();
+    }
+    let Some(N::AExpr(e)) = c.node.as_ref() else {
+        return Vec::new();
+    };
+    let builtin = match e.name.as_slice() {
+        [_] => true,
+        [schema, _] => {
+            matches!(schema.node.as_ref(), Some(N::String(s)) if s.sval == "pg_catalog")
+        }
+        _ => false,
+    };
+    let strict = builtin
+        && ((e.kind == AExprKind::AexprOp as i32
+            && matches!(
+                operator_name(e),
+                Ok("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
+            ))
+            || e.kind == AExprKind::AexprIn as i32);
+    if !strict {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = column(e.lexpr.as_deref()).into_iter().collect();
+    if e.kind == AExprKind::AexprOp as i32 {
+        out.extend(column(e.rexpr.as_deref()));
+    }
+    out
 }
 
 /// An ON conjunct an outer join's nullable side runs in its scan: the
@@ -5474,88 +6044,6 @@ fn equivalence_classes(
         }
     }
     Some((plan, absorbed, consts))
-}
-
-/// The aliases a WHERE conjunct is false or NULL for when their columns are
-/// NULL (`find_nonnullable_rels`): a comparison's columns, under a cast or
-/// not, and an `IS NOT NULL`'s. Anything else proves nothing here.
-pub(crate) fn strict_aliases(
-    n: &pg_query::protobuf::Node,
-    owner: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    use pg_query::protobuf::{AExprKind, NullTestType};
-    fn column(
-        n: &pg_query::protobuf::Node,
-        owner: &dyn Fn(&str) -> Option<String>,
-        out: &mut Vec<String>,
-    ) -> bool {
-        match n.node.as_ref() {
-            Some(N::ColumnRef(c)) => {
-                let parts: Option<Vec<&str>> = c
-                    .fields
-                    .iter()
-                    .map(|f| match f.node.as_ref() {
-                        Some(N::String(s)) => Some(s.sval.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let alias = match parts.as_deref() {
-                    Some([q, _]) => Some(q.to_string()),
-                    Some([name]) => owner(name),
-                    _ => None,
-                };
-                if let Some(a) = alias {
-                    out.push(a);
-                }
-                true
-            }
-            Some(N::AConst(_)) | Some(N::ParamRef(_)) => true,
-            Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(|a| column(a, owner, out)),
-            // Arithmetic is strict (`find_nonnullable_rels` descends into a
-            // strict operator's arguments): NULL in, NULL out.
-            Some(N::AExpr(e))
-                if e.kind == AExprKind::AexprOp as i32
-                    && matches!(crate::operator_name(e), Ok("+" | "-" | "*" | "/" | "%")) =>
-            {
-                e.lexpr.as_deref().is_none_or(|l| column(l, owner, out))
-                    && e.rexpr.as_deref().is_some_and(|r| column(r, owner, out))
-            }
-            _ => false,
-        }
-    }
-    // A BETWEEN is the AND of its two clauses (`transformAExprBetween`),
-    // and an AND proves non-NULL what either arm does
-    // (`find_nonnullable_rels`, RP-399).
-    if let Some(halves) = crate::ruleutils::between_clauses(n) {
-        return halves
-            .iter()
-            .flat_map(|h| strict_aliases(h, owner))
-            .collect();
-    }
-    let mut out = Vec::new();
-    let strict = match n.node.as_ref() {
-        Some(N::AExpr(e))
-            if e.kind == AExprKind::AexprOp as i32
-                && matches!(
-                    crate::operator_name(e),
-                    Ok("=" | "<>" | "<" | "<=" | ">" | ">=")
-                ) =>
-        {
-            match (e.lexpr.as_deref(), e.rexpr.as_deref()) {
-                (Some(l), Some(r)) => column(l, owner, &mut out) && column(r, owner, &mut out),
-                _ => false,
-            }
-        }
-        Some(N::NullTest(t)) if t.nulltesttype == NullTestType::IsNotNull as i32 => {
-            t.arg.as_deref().is_some_and(|a| column(a, owner, &mut out))
-        }
-        _ => false,
-    };
-    if strict {
-        out
-    } else {
-        Vec::new()
-    }
 }
 
 /// The aliases of the FROM items below `item`: tables and subqueries, through
@@ -6090,7 +6578,7 @@ mod tests {
         else {
             panic!("a SELECT");
         };
-        **s = prepare_on_quals(s)?;
+        **s = prepare_on_quals(s, &|_| None)?;
         Some(parsed.deparse().unwrap())
     }
 
@@ -6116,6 +6604,70 @@ mod tests {
             prepared("select * from s join e on 1 = 1 and s.a < e.a"),
             None
         );
+    }
+
+    #[test]
+    fn a_where_expression_equality_between_two_relations_joins_them() {
+        // RP-1127: `deconstruct_jointree` makes an inner join's WHERE and
+        // ON one list of quals, so the WHERE's equality is a join clause.
+        assert_eq!(
+            prepared("select * from e, e e2 where e.b = e2.b || 'x'").as_deref(),
+            Some("SELECT * FROM e JOIN e e2 ON e.b = (e2.b || 'x')")
+        );
+        assert_eq!(
+            prepared("select * from e cross join k where e.a + 1 = k.a and e.b > 'v'").as_deref(),
+            Some("SELECT * FROM e JOIN k ON (e.a + 1) = k.a WHERE e.b > 'v'")
+        );
+        // Column equalities beside it join with it, after an ON's own.
+        assert_eq!(
+            prepared("select * from e join k on e.b = k.b where k.a = e.a::bigint and e.a = k.a")
+                .as_deref(),
+            Some("SELECT * FROM e JOIN k ON e.b = k.b AND k.a = e.a::bigint AND e.a = k.a")
+        );
+        // A join on columns alone, an equality within one relation, an
+        // unqualified column, a function, or a third relation: unchanged.
+        assert_eq!(prepared("select * from e, k where e.a = k.a"), None);
+        assert_eq!(prepared("select * from e, k where e.a = e.a + 1"), None);
+        assert_eq!(prepared("select * from e, k where a + 1 = k.a"), None);
+        assert_eq!(prepared("select * from e, k where e.b = upper(k.b)"), None);
+        assert_eq!(prepared("select * from e, k, s where e.a + 1 = k.a"), None);
+        // Below an outer join, or over an aliased join, it stays.
+        assert_eq!(
+            prepared("select * from e left join k on e.a = k.a where e.a + 1 = k.a or k.a is null"),
+            None
+        );
+        assert_eq!(prepared("select * from e e, e where e.a + 1 = e.a"), None);
+    }
+
+    /// RP-1237: the nullable side's columns an ON conjunct pushed to its
+    /// scan is strict in -- a comparison's or an IN list's bare or cast
+    /// operand, an IS NOT NULL's column -- and none for a conjunct that
+    /// lets a NULL through.
+    #[test]
+    fn on_conjuncts_strict_in_their_columns() {
+        let strict = |sql: &str| -> Vec<String> {
+            let mut parsed = pg_query::parse(sql).unwrap().protobuf;
+            let Some(N::SelectStmt(s)) =
+                parsed.stmts[0].stmt.as_mut().and_then(|n| n.node.as_mut())
+            else {
+                panic!("a SELECT");
+            };
+            let (_, pushed) =
+                nullable_side_on_conjuncts(s).unwrap_or_else(|| panic!("nothing pushed: {sql}"));
+            pushed
+                .iter()
+                .flat_map(|(alias, _, c)| on_strict_columns(c, alias))
+                .collect()
+        };
+        let on = |c: &str| format!("select * from s left join e on s.a = e.a and {c}");
+        assert_eq!(strict(&on("e.b = 'v3'")), ["b"]);
+        assert_eq!(strict(&on("'v3' < e.b")), ["b"]);
+        assert_eq!(strict(&on("e.b::text <> 'v3'")), ["b"]);
+        assert_eq!(strict(&on("e.b in ('v1', 'v2')")), ["b"]);
+        assert_eq!(strict(&on("e.b is not null")), ["b"]);
+        assert_eq!(strict(&on("e.a = e.c")), ["a", "c"]);
+        assert!(strict(&on("e.b is null")).is_empty());
+        assert!(strict(&on("e.b is distinct from 'v3'")).is_empty());
     }
 
     /// The ON conjuncts `nullable_side_on_conjuncts` takes from `sql`, as
@@ -6397,6 +6949,68 @@ mod tests {
         assert!(
             pushed_to("select 1 from a right join b on b.a_id = a.id where a.v is null").is_empty()
         );
+    }
+
+    /// The keys the join `sql`'s WHERE fixes (`JoinRows::where_const_keys`).
+    fn const_keys(cond: &str) -> Vec<String> {
+        let sql = format!("select 1 from a join b on b.a_id = a.id where {cond}");
+        let parsed = pg_query::parse(&sql).unwrap();
+        let stmt = parsed.protobuf.stmts[0].stmt.as_ref().unwrap();
+        let Some(N::SelectStmt(s)) = stmt.node.as_ref() else {
+            panic!("not a SELECT: {sql}");
+        };
+        let lookup = |name: &str| -> Option<TableDef> {
+            let cols = match name {
+                "a" => vec![
+                    Column::new("id", "int4", true),
+                    Column::new("v", "int4", false),
+                ],
+                "b" => vec![
+                    Column::new("a_id", "int4", false),
+                    Column::new("w", "text", false),
+                ],
+                _ => return None,
+            };
+            Some(TableDef::new(name, cols))
+        };
+        let out = plan_join_source(s, &lookup, &[]).unwrap();
+        let Some(N::RangeVar(r)) = out.from_clause[0].node.as_ref() else {
+            panic!("no join source: {sql}");
+        };
+        let source = planned_join(&r.relname).unwrap();
+        let Statement::JoinRows(j) = source.plan.as_ref() else {
+            panic!("no join source: {sql}");
+        };
+        j.where_const_keys.clone()
+    }
+
+    #[test]
+    fn only_an_integer_equality_conjunct_fixes_a_key() {
+        // RP-028: PostgreSQL 15.20 leaves `v` out of the Sort Key of each.
+        for cond in [
+            "a.v = 2",
+            "2 = a.v",
+            "a.v = 2::bigint",
+            "a.v = '2'",
+            "a.v = 1 + 1",
+            "a.v in (2)",
+            "not (a.v <> 2)",
+            "b.w = 'x' and a.v = 2",
+        ] {
+            assert_eq!(const_keys(cond), vec![join_key("a", "v")], "{cond}");
+        }
+        // And keeps it in each of these.
+        for cond in [
+            "a.v = 2.0",
+            "a.v = 2::numeric",
+            "a.v in (2, 3)",
+            "a.v = any ('{2}')",
+            "a.v is not distinct from 2",
+            "a.v = 2 or a.v = 3",
+            "a.v >= 2 and a.v <= 2",
+        ] {
+            assert!(const_keys(cond).is_empty(), "{cond}");
+        }
     }
 
     /// The positions among the WHERE's conjuncts of those MOVED to a leaf.

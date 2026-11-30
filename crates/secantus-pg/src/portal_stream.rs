@@ -401,8 +401,21 @@ impl PgHandler {
             bpchar: false,
             expr: None,
         };
+        // A column keeping its `bpchar` value as written holds `'xy '` and
+        // `'xy'` apart, which `bpchareq` does not, and the streamed
+        // de-duplication compares stored values: such a DISTINCT is
+        // materialised, which compares by `typed_ident` (RP-693).
+        let as_written = |f: &String| {
+            def.columns
+                .iter()
+                .any(|c| c.field() == *f && c.keeps_written_bpchar())
+        };
         match &sel.distinct {
             secantus_pgplan::Distinct::None => Some((sel.order.clone(), None)),
+            secantus_pgplan::Distinct::All if sel.columns.iter().any(|(_, f)| as_written(f)) => {
+                None
+            }
+            secantus_pgplan::Distinct::On(keys) if keys.iter().any(as_written) => None,
             // A DISTINCT with no ORDER BY comes out in the HashAggregate's
             // order, which the materialised path reproduces (RP-028); a
             // sort would hand back the rows ordered. Streamed only past the
@@ -502,7 +515,7 @@ impl PgHandler {
         let mut priced = false;
         if order.is_empty() && !sel.filter.is_empty() && self.has_heap(&sel.table) {
             use crate::serializable::{PricedScan, ScanIndex};
-            match self.priced_scan(&sel.table, &sel.filter) {
+            match self.executor_scan(&sel.table, &sel.filter) {
                 Some(PricedScan::Seq) => {
                     priced = true;
                     if !seq || self.heap_scan_disordered(&sel.table) {

@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use bson::{Bson, Document};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::TableDef;
-use secantus_pgplan::partitions::{self, Key};
+use secantus_pgplan::partitions::{self, Key, KeyColumn};
 
 use crate::{PgHandler, PlHost};
 
@@ -34,7 +34,10 @@ pub(crate) fn parent_of(def: &TableDef) -> Option<&str> {
     def.extra.get_str("partition_of").ok()
 }
 
-/// `pg_get_partkeydef`: the strategy and the key, `LIST (k)`.
+/// `pg_get_partkeydef`: the strategy and the key, `LIST (k)`. A column
+/// key prints through `quote_identifier`, `LIST ("X")` (RP-1229). An
+/// expression key prints as ruleutils prints it, `RANGE (((x + 1)))`; one
+/// its printer does not reproduce keeps the SQL it was declared with.
 pub(crate) fn partkey_text(def: &TableDef) -> Option<String> {
     let strategy = match strategy(def) {
         "range" => "RANGE",
@@ -42,7 +45,22 @@ pub(crate) fn partkey_text(def: &TableDef) -> Option<String> {
         "hash" => "HASH",
         _ => return None,
     };
-    Some(format!("{strategy} ({})", key_names(def).join(", ")))
+    let keys: Vec<String> = key_names(def)
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| {
+            // Then the key's COLLATE and operator class, where they are not
+            // its own (RP-1091).
+            let decoration = secantus_pgplan::partitions::key_decoration(def, i, &k);
+            let shown = if k.starts_with('(') {
+                secantus_pgplan::ruleutils::partkey_expr_def(&k, def).unwrap_or(k)
+            } else {
+                secantus_pgplan::scalar::quote_identifier(&k)
+            };
+            format!("{shown}{decoration}")
+        })
+        .collect();
+    Some(format!("{strategy} ({})", keys.join(", ")))
 }
 
 /// Is `def` a partitioned table (`PARTITION BY`)?
@@ -91,7 +109,11 @@ fn key_of(parent: &TableDef) -> Key<'_> {
                     .get(i)
                     .copied()
                     .or_else(|| parent.column(n).map(|c| c.pg_type.as_str()))?;
-                Some((*n, ty))
+                Some(KeyColumn {
+                    name: n,
+                    ty,
+                    collation: partitions::key_comparison(parent, i, n, ty),
+                })
             })
             .collect(),
     }
@@ -102,7 +124,7 @@ fn ordered_key(parent: &TableDef) -> Vec<(String, String)> {
     key_of(parent)
         .columns
         .into_iter()
-        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .map(|c| (c.name.to_string(), c.ty.to_string()))
         .collect()
 }
 
@@ -224,7 +246,10 @@ impl PgHandler {
         let Ok(defs) = self.shared_table_defs() else {
             return Vec::new();
         };
-        defs.iter()
+        // The partitions alone, not every table (RP-1073).
+        self.special_tables(&defs)
+            .partitions
+            .iter()
             .filter_map(|d| {
                 let parent = parent_of(d)?;
                 let cond = self.partition_condition(d).ok()??;
@@ -246,7 +271,9 @@ impl PgHandler {
         let Ok(defs) = self.shared_table_defs() else {
             return Vec::new();
         };
-        defs.iter()
+        self.special_tables(&defs)
+            .partitions
+            .iter()
             .filter_map(|d| {
                 let parent = self.lookup(parent_of(d)?)?;
                 let cols: Vec<(String, String)> = d
@@ -281,7 +308,10 @@ impl PgHandler {
         let comps = self.type_catalog_docs(Self::COMPOSITE_COLLECTION);
         let views = self.type_catalog_docs(Self::VIEW_COLLECTION);
         match (defs, comps, views) {
-            (Ok(defs), Ok(comps), Ok(views)) if !defs.iter().any(|d| is_partitioned(d)) => {
+            // The partitioned tables alone, not every table (RP-1073).
+            (Ok(defs), Ok(comps), Ok(views))
+                if self.special_tables(&defs).partitioned.is_empty() =>
+            {
                 secantus_pgplan::partitions::defer_tableoids(move || {
                     let oids = Self::relation_oids_of(comps, views);
                     defs.iter()
@@ -350,19 +380,21 @@ impl PgHandler {
         self.eval_constant_sql(&format!("SELECT {lit}::{ty}"))
     }
 
-    fn range_ends(
-        &self,
-        texts: &[Option<String>],
-        key: &[(String, String)],
-    ) -> PgWireResult<Vec<End>> {
+    /// A bound datum of `key`, as the key's comparisons see it.
+    fn bound_datum(&self, text: &str, key: &KeyColumn<'_>) -> PgWireResult<Bson> {
+        key.comparable(self.datum_value(text, key.ty)?)
+            .map_err(|e| Self::err(&e))
+    }
+
+    fn range_ends(&self, texts: &[Option<String>], key: &Key<'_>) -> PgWireResult<Vec<End>> {
         texts
             .iter()
-            .zip(key)
-            .map(|(t, (_, ty))| {
+            .zip(&key.columns)
+            .map(|(t, col)| {
                 Ok(match t.as_deref() {
                     Some("MINVALUE") => End::Min,
                     Some("MAXVALUE") => End::Max,
-                    Some(v) => End::Value(self.datum_value(v, ty)?),
+                    Some(v) => End::Value(self.bound_datum(v, col)?),
                     None => End::Value(Bson::Null),
                 })
             })
@@ -391,6 +423,7 @@ impl PgHandler {
             ));
         }
         let key = ordered_key(&parent);
+        let compared = key_of(&parent);
         let kind = bound.get_str("kind").unwrap_or_default().to_string();
         let strat = strategy(&parent);
         if kind == "default" && strat == "hash" {
@@ -492,8 +525,8 @@ impl PgHandler {
                 }
             }
             "range" => {
-                let lo = self.range_ends(&texts(bound, "from"), &key)?;
-                let hi = self.range_ends(&texts(bound, "to"), &key)?;
+                let lo = self.range_ends(&texts(bound, "from"), &compared)?;
+                let hi = self.range_ends(&texts(bound, "to"), &compared)?;
                 if cmp_tuple(&lo, &hi) != Ordering::Less {
                     let render = |field: &str| {
                         texts(bound, field)
@@ -522,8 +555,8 @@ impl PgHandler {
                     if b.get_str("kind") != Ok("range") {
                         continue;
                     }
-                    let lo2 = self.range_ends(&texts(&b, "from"), &key)?;
-                    let hi2 = self.range_ends(&texts(&b, "to"), &key)?;
+                    let lo2 = self.range_ends(&texts(&b, "from"), &compared)?;
+                    let hi2 = self.range_ends(&texts(&b, "to"), &compared)?;
                     if cmp_tuple(&lo, &hi2) == Ordering::Less
                         && cmp_tuple(&lo2, &hi) == Ordering::Less
                     {
@@ -579,11 +612,11 @@ impl PgHandler {
                 }
             }
             "list" => {
-                let ty = &key[0].1;
+                let col = &compared.columns[0];
                 let mine: Vec<Bson> = texts(bound, "values")
                     .iter()
                     .map(|t| match t {
-                        Some(v) => self.datum_value(v, ty),
+                        Some(v) => self.bound_datum(v, col),
                         None => Ok(Bson::Null),
                     })
                     .collect::<PgWireResult<_>>()?;
@@ -594,7 +627,7 @@ impl PgHandler {
                     }
                     for t in texts(&b, "values") {
                         let v = match t {
-                            Some(v) => self.datum_value(&v, ty)?,
+                            Some(v) => self.bound_datum(&v, col)?,
                             None => Bson::Null,
                         };
                         let clash = mine.iter().any(|m| match (m, &v) {
@@ -727,29 +760,45 @@ impl PgHandler {
                     level = p;
                 }
                 None => {
-                    let key = ordered_key(&level);
-                    let names: Vec<&str> = key.iter().map(|(n, _)| n.as_str()).collect();
-                    let values: Vec<String> = key
-                        .iter()
-                        .map(|(n, _)| {
-                            let field = def.column(n).map(|c| c.field()).unwrap_or_default();
-                            match row.get(&field) {
-                                None | Some(Bson::Null) => "null".to_string(),
-                                Some(v) => secantus_pgplan::value_text(v),
-                            }
-                        })
-                        .collect();
-                    let mut info = ErrorInfo::new(
-                        "ERROR".into(),
-                        "23514".into(),
+                    // `ExecBuildSlotPartitionKeyDescription`: each key as
+                    // `pg_get_partkeydef_columns` prints it, and its value,
+                    // an expression's computed over the row.
+                    let (mut names, mut values) = (Vec::new(), Vec::new());
+                    for (n, _) in ordered_key(&level) {
+                        let value = if n.starts_with('(') {
+                            let expr = secantus_pgplan::plan_check_expression(&n, def)
+                                .map_err(|e| Self::err(&e))?;
+                            secantus_pgplan::apply_row_expr(&expr, row)
+                                .map_err(|e| Self::err(&e))?
+                        } else {
+                            def.column(&n)
+                                .and_then(|c| row.get(c.field()).cloned())
+                                .unwrap_or(Bson::Null)
+                        };
+                        values.push(match value {
+                            Bson::Null => "null".to_string(),
+                            v => secantus_pgplan::value_text(&v),
+                        });
+                        names.push(if n.starts_with('(') {
+                            // Pretty-printed: no parentheses of its own.
+                            secantus_pgplan::ruleutils::expr_def(&n, &level).unwrap_or(n)
+                        } else {
+                            secantus_pgplan::scalar::quote_identifier(&n)
+                        });
+                    }
+                    // `errtable(rel)`: the level that has no partition for it.
+                    return Err(Self::constraint_error(
+                        "23514",
                         format!("no partition of relation \"{}\" found for row", level.name),
-                    );
-                    info.detail = Some(format!(
-                        "Partition key of the failing row contains ({}) = ({}).",
-                        names.join(", "),
-                        values.join(", ")
+                        format!(
+                            "Partition key of the failing row contains ({}) = ({}).",
+                            names.join(", "),
+                            values.join(", ")
+                        ),
+                        &level,
+                        None,
+                        None,
                     ));
-                    return Err(PgWireError::UserError(Box::new(info)));
                 }
             }
         }

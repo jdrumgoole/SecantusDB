@@ -46,6 +46,15 @@ fn maxalign(n: usize) -> usize {
     (n + 7) & !7
 }
 
+/// `typbyval`: a fixed-length type of 1, 2, 4 or 8 bytes is passed by
+/// value (a 64-bit build's `pg_type`), as a one-column sort of it sorts
+/// bare datums (`ExecInitSort`'s `datumSort`, RP-1033).
+///
+/// `macaddr8` is the one 8-byte type that is not (`typbyval` false).
+pub(crate) fn type_byval(pg_type: &str) -> bool {
+    pg_type != "macaddr8" && matches!(layout(pg_type).0, 1 | 2 | 4 | 8)
+}
+
 fn align(n: usize, a: char) -> usize {
     let w = match a {
         'c' => 1,
@@ -164,7 +173,7 @@ fn numeric_bytes(text: &str) -> usize {
 /// NULL element) and each element at its type's alignment -- a varlena
 /// element with its 4-byte header, never packed. `None` for an element
 /// type whose storage is not modelled (RP-254).
-pub(crate) fn array_datum_len(elem: &str, v: &Bson) -> Option<usize> {
+pub(crate) fn array_datum_len(elem: &str, typmod: i32, v: &Bson) -> Option<usize> {
     let Bson::Array(top) = v else {
         return None;
     };
@@ -196,11 +205,23 @@ pub(crate) fn array_datum_len(elem: &str, v: &Bson) -> Option<usize> {
         maxalign(16 + 8 * ndim)
     };
     let (len, al) = layout(elem);
-    let textual = matches!(
+    let varlena = matches!(
         elem,
-        "text" | "varchar" | "character varying" | "bpchar" | "character" | "name"
+        "text"
+            | "varchar"
+            | "character varying"
+            | "bpchar"
+            | "character"
+            | "bytea"
+            | "bit"
+            | "varbit"
+            | "bit varying"
+            | "inet"
+            | "cidr"
+            | "numeric"
+            | "jsonb"
     );
-    if len <= 0 && !textual {
+    if len <= 0 && !varlena {
         return None;
     }
     let mut off = overhead;
@@ -208,12 +229,13 @@ pub(crate) fn array_datum_len(elem: &str, v: &Bson) -> Option<usize> {
         if matches!(x, Bson::Null) {
             continue;
         }
-        off = align(off, al);
         off += if len > 0 {
             len as usize
         } else {
-            4 + server_len(&text_of(x))
+            4 + varlena_data(elem, typmod, x)
         };
+        // `construct_md_array` pads after each element, the last one too.
+        off = align(off, al);
     }
     Some(off)
 }
@@ -265,13 +287,18 @@ pub(crate) fn jsonb_datum_len(text: &str) -> Option<usize> {
 /// The bytes a varlena value holds, header aside.
 fn varlena_data(pg_type: &str, typmod: i32, v: &Bson) -> usize {
     if let Some(elem) = pg_type.strip_suffix("[]") {
-        if let Some(n) = array_datum_len(elem, v) {
+        if let Some(n) = array_datum_len(elem, typmod, v) {
             return n - 4;
         }
     }
     match (pg_type, v) {
         (_, Bson::Binary(b)) => b.bytes.len(),
-        ("numeric", v) => numeric_bytes(&text_of(v)),
+        // Its plain digits: a Decimal128 spells 110 `1.1E+2`, and one too wide
+        // for it is a document.
+        ("numeric" | "decimal", v) => match secantus_pgplan::numeric::numeric_text(v) {
+            Some(t) => secantus_pgplan::datum_size::numeric_size(&t) - 4,
+            None => numeric_bytes(&text_of(v)),
+        },
         ("jsonb", Bson::String(t)) => match jsonb_datum_len(t) {
             Some(n) => n - 4,
             None => server_len(t),
@@ -279,6 +306,10 @@ fn varlena_data(pg_type: &str, typmod: i32, v: &Bson) -> usize {
         ("tsvector", Bson::String(t)) => {
             secantus_pgplan::datum_size::tsvector_size(t).unwrap_or_else(|| server_len(t))
         }
+        // `inet_struct`: the family, the prefix length, and the address.
+        ("inet" | "cidr", Bson::String(t)) => 2 + if t.contains(':') { 16 } else { 4 },
+        // `VarBit`: the int32 bit count, then the bits packed.
+        ("bit" | "varbit" | "bit varying", Bson::String(t)) => 4 + t.len().div_ceil(8),
         // A `char(n)` is stored padded to n characters.
         ("bpchar", v) => {
             let s = text_of(v);
@@ -378,6 +409,19 @@ pub(crate) fn minimal_tuple_len(
     doc: &Document,
     fields: &[String],
 ) -> Option<usize> {
+    minimal_tuple_len_with(def, doc, fields, &[])
+}
+
+/// [`minimal_tuple_len`] of `fields` followed by computed columns, each
+/// of a type and value of its own: a Sort's input, whose sort key an
+/// expression computes into a column of the scan's target list after the
+/// columns it reads (`prepare_sort_from_pathkeys`, RP-1033).
+pub(crate) fn minimal_tuple_len_with(
+    def: &TableDef,
+    doc: &Document,
+    fields: &[String],
+    computed: &[(secantus_pgcatalog::Column, Option<Bson>)],
+) -> Option<usize> {
     let all: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = def
         .columns
         .iter()
@@ -387,13 +431,18 @@ pub(crate) fn minimal_tuple_len(
     if maxalign(23 + def.columns.len().div_ceil(8)) + whole > TOAST_THRESHOLD {
         return None;
     }
-    let values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
+    let mut values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
         .iter()
         .map(|f| {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
             Some((c, doc.get(f).filter(|v| !matches!(v, Bson::Null))))
         })
         .collect::<Option<_>>()?;
+    values.extend(
+        computed
+            .iter()
+            .map(|(c, v)| (c, v.as_ref().filter(|v| !matches!(v, Bson::Null)))),
+    );
     let has_nulls = values.iter().any(|(_, v)| v.is_none());
     // `SizeofMinimalTupleHeader`: `offsetof(MinimalTupleData, t_bits)`.
     let bitmap = if has_nulls {
@@ -425,6 +474,41 @@ impl Laid {
             align,
         }
     }
+
+    /// Where a value of this type ends in a tuple's data, what comes before
+    /// it ending at `off` (`heap_compute_data_size`): a fixed-length one
+    /// and a varlena too long for the 1-byte header aligned as the type
+    /// is, a short varlena packed unaligned.
+    pub(crate) fn end(&self, off: usize, v: &Bson) -> usize {
+        if self.len > 0 {
+            align(off, self.align) + self.len as usize
+        } else if self.len == -2 {
+            off + text_of(v).len() + 1
+        } else {
+            self.varlena_end(off, varlena_data(&self.pg_type, self.typmod, v))
+        }
+    }
+
+    /// [`Laid::end`] of a varlena of `data` bytes, its header aside.
+    fn varlena_end(&self, off: usize, data: usize) -> usize {
+        if data < 127 {
+            off + 1 + data
+        } else {
+            align(off, self.align) + 4 + data
+        }
+    }
+
+    /// The bytes `datumCopy` allocates for a value of this type, a varlena
+    /// with its 4-byte header; `None` for one passed by value.
+    pub(crate) fn by_reference_size(&self, v: &Bson) -> Option<usize> {
+        if type_byval(&self.pg_type) {
+            None
+        } else if self.len > 0 {
+            Some(self.len as usize)
+        } else {
+            Some(4 + varlena_data(&self.pg_type, self.typmod, v))
+        }
+    }
 }
 
 /// The length `index_form_tuple` gives an index tuple of these
@@ -447,18 +531,7 @@ pub(crate) fn index_tuple_len(types: &[Option<Laid>], values: &[Bson]) -> usize 
                 &guessed
             }
         };
-        if l.len > 0 {
-            off = align(off, l.align) + l.len as usize;
-        } else if l.len == -2 {
-            off += text_of(v).len() + 1;
-        } else {
-            let data = varlena_data(&l.pg_type, l.typmod, v);
-            if data < 127 {
-                off += 1 + data;
-            } else {
-                off = align(off, l.align) + 4 + data;
-            }
-        }
+        off = l.end(off, v);
     }
     maxalign(hoff + off)
 }
@@ -484,10 +557,36 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
     match stmt {
         S::Select(_)
         | S::SelectConstant(_)
+        | S::ValuesConstant(_)
+        | S::Aggregate(_)
+        | S::SetOp(_)
+        | S::JoinRows(_)
+        | S::CteScan(_)
         | S::Truncate { .. }
         | S::Set { .. }
+        | S::SetLocal { .. }
+        | S::SetDefault { .. }
+        | S::Reset(_)
+        | S::SetTransaction(_)
+        | S::SetSessionCharacteristics(_)
+        | S::SetConstraints { .. }
         | S::Show { .. }
+        | S::DeclareCursor { .. }
+        | S::Fetch { .. }
+        | S::CloseCursor(_)
+        | S::SqlPrepare { .. }
+        | S::Deallocate(_)
+        | S::DeallocateAll
+        | S::Discard(_)
+        | S::Notify { .. }
+        | S::Listen(_)
+        | S::Unlisten(_)
+        | S::LockTable { .. }
+        | S::CopyTo(_)
         | S::Transaction(_) => 0,
+        // What these run counts for itself.
+        S::Explain { .. } | S::SqlExecute { .. } | S::Call { .. } | S::Do { .. } => 0,
+        S::Maintenance { command, .. } if command == "CHECKPOINT" => 0,
         S::CreateTable(def, _) => {
             let serials = def.columns.iter().filter(|c| c.sequence.is_some()).count() as u32;
             let pk = def.columns.iter().any(|c| c.pk);
@@ -802,7 +901,7 @@ impl PgHandler {
         field("__sys_xmin") == Some((xid & 0xFFFF_FFFF) as i64) && field("__sys_cid") == Some(cid)
     }
 
-    fn writer(&self) -> (u64, i64) {
+    pub(crate) fn writer(&self) -> (u64, i64) {
         let pid = self.pid();
         // The xid as the planner's hook (`xids::answer`) assigns it.
         let (xid, cid) = crate::xids::writer(&self.storage, pid);
@@ -1550,7 +1649,8 @@ impl PgHandler {
 
 /// The command ids a statement consumes: a row write (INSERT, UPDATE,
 /// DELETE, MERGE) one, whether or not it wrote a row
-/// (`ExecInitModifyTable` takes it); DDL its measured count. A COPY FROM
+/// (`ExecInitModifyTable` takes it), and so a SELECT that locks rows
+/// (`standard_ExecutorStart`); DDL its measured count. A COPY FROM
 /// takes its one at CopyDone (`on_copy_done`): the statement returns at
 /// CopyInResponse, before any row loads, and advancing then stamped the
 /// rows with the NEXT statement's command id (RP-1069).
@@ -1558,6 +1658,7 @@ pub(crate) fn command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
     use secantus_pgplan::Statement as S;
     match stmt {
         S::Insert(_) | S::Update(_) | S::Delete(_) | S::RuleRewrite(_) => 1,
+        S::Select(_) if PgHandler::row_write(stmt) => 1,
         S::CopyFrom(_) => 0,
         _ => ddl_command_ids(stmt),
     }
@@ -1902,6 +2003,26 @@ mod tests {
         assert_eq!(tuple_len(&def, &bson::doc! {"a": 1}), 32);
         assert_eq!(numeric_bytes("1.50"), 6);
         assert_eq!(numeric_bytes("0"), 2);
+    }
+
+    /// An INSERT the free space map puts on an earlier page lands before
+    /// tuples stored ahead of it (RP-1170): page 0 is left with 152 bytes
+    /// when a 2,000-byte tuple goes past it, page 1 fills, and a 100-byte
+    /// tuple that page 1 cannot hold goes back to page 0, as
+    /// `RelationGetBufferForTuple` places it; a scan then sorts by ctid.
+    #[test]
+    fn an_insert_the_free_space_map_places_earlier_disorders_the_heap() {
+        let mut heap = Heap::default();
+        for _ in 0..4 {
+            heap.insert(1, 800, 2000);
+        }
+        for _ in 0..4 {
+            heap.insert(1, 800, 2000);
+        }
+        assert_eq!(heap.insert(1, 800, 140), tid(1, 5));
+        assert!(!heap.disordered);
+        assert_eq!(heap.insert(1, 800, 100), tid(0, 5));
+        assert!(heap.disordered);
     }
 
     /// An UPDATE moves a tuple out of the stored order; a scan then sorts

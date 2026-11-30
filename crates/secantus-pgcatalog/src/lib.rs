@@ -16,9 +16,11 @@
 use bson::{doc, Bson, Document};
 
 pub const CATALOG_COLLECTION: &str = "__sql_catalog__";
-/// Where sequence state lives: one document per sequence, keyed by name, in
-/// the shape the Python server writes (`last_value` / `is_called` are the two
-/// `nextval` reads and moves).
+/// The sequences' catalog (`pg_sequence`, with each one's `pg_class` name and
+/// owner): one document per sequence, keyed by name. A sequence's STATE
+/// (`last_value` / `log_cnt` / `is_called`, what `nextval` reads and moves)
+/// is not here but in the sequence's own relation, `__sql_seq_<oid>__`, as
+/// PostgreSQL keeps it in the sequence's own file (RP-1076).
 pub const SEQUENCE_COLLECTION: &str = "__sql_sequences__";
 
 /// The sequence document for a fresh `serial` column, owned by `owned_by`
@@ -187,6 +189,21 @@ impl Column {
     /// before that layout keeps the value in `_id`, trimmed.
     pub fn is_written_bpchar_key(&self) -> bool {
         self.pk && self.field_override.as_deref() == Some(self.name.as_str())
+    }
+
+    /// Whether this column's cells hold an unsized `bpchar` value as written,
+    /// trailing blanks and all (`bpcharin` at typmod -1 drops none; RP-693
+    /// step 5): any unsized `bpchar` column but a member of a COMPOSITE key
+    /// or a key kept in `_id` (an ALTER TABLE-added one), whose stored value
+    /// IS the key, trimmed. Every index over such a column keys it trimmed
+    /// (`bcTruelen`): `_id` for a written-`bpchar` key
+    /// (`is_written_bpchar_key`), an expression index for a UNIQUE or a
+    /// CREATE INDEX. A store this server can open (format 13) was written
+    /// after RP-693 step 2 made a UNIQUE that expression index; a plain
+    /// CREATE INDEX made before this layout is a storage index over the
+    /// value, which a filter on the column no longer reads.
+    pub fn keeps_written_bpchar(&self) -> bool {
+        self.pg_type == "bpchar" && self.typmod <= 4 && (!self.pk || self.is_written_bpchar_key())
     }
 
     /// Whether this column is one member of a COMPOSITE primary key, stored

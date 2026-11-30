@@ -252,6 +252,9 @@ pub struct RunningPgServer {
     storage: Option<Arc<Storage>>,
     /// The autovacuum launcher, joined before the store closes.
     autovacuum: Option<std::thread::JoinHandle<()>>,
+    /// The logical replication launcher, stopped before the statistics
+    /// are written: its scans reach them as it exits (RP-1096).
+    logical_launcher: Option<crate::logical_launcher::Launcher>,
     /// Set by `stop` once the store is known to be closed (its last reference
     /// dropped, so the close-checkpoint ran).
     store_closed: bool,
@@ -310,10 +313,16 @@ impl RunningPgServer {
             return;
         }
         self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(storage) = self.storage.as_ref() {
+            crate::background::stop(storage);
+        }
         // The launcher sees the flag within its next 50 ms nap, or once the
         // table its worker is on is done.
         if let Some(launcher) = self.autovacuum.take() {
             let _ = launcher.join();
+        }
+        if let Some(launcher) = self.logical_launcher.take() {
+            launcher.stop();
         }
         // Tell the accept loop and every live connection to finish. Ignore a
         // send error: it only means every receiver is already gone.
@@ -623,6 +632,7 @@ pub fn bind_with(
             Some(config) => Some(crate::tls::LiveTls::new(config)?),
             None => None,
         },
+        launcher: Arc::default(),
     });
     let trust_unknown_users = options.trust_unknown_users;
     // Statements are planned and run on each connection's own thread (see
@@ -687,11 +697,16 @@ pub fn bind_with(
         if handler.select_database("postgres").is_ok() {
             handler.install_user_types();
         }
+        if let Err(e) = handler.ensure_oid_counter() {
+            eprintln!("secantusd-pg: could not create the oid counter: {e}");
+        }
     }
     let stop_flag = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
     let (shutdown, shutdown_rx) = watch::channel(false);
 
+    // The postmaster's children start before it accepts a client (RP-1141).
+    crate::background::start(&storage);
     let databases_for_autovacuum = databases.clone();
     let accept = {
         let storage = storage.clone();
@@ -711,13 +726,26 @@ pub fn bind_with(
         ))
     };
 
+    let logical_launcher = crate::logical_launcher::launch(
+        &storage,
+        databases_for_autovacuum.clone(),
+        live.launcher.clone(),
+        stop_flag.clone(),
+    );
     let autovacuum =
         crate::autovacuum::launch(&storage, databases_for_autovacuum, stop_flag.clone());
+    if logical_launcher.is_none() {
+        crate::background::remove(&storage, crate::background::Kind::LogicalLauncher);
+    }
+    if autovacuum.is_none() {
+        crate::background::remove(&storage, crate::background::Kind::AutovacuumLauncher);
+    }
     Ok(RunningPgServer {
         address,
         runtime: Some(runtime),
         accept: Some(accept),
         autovacuum,
+        logical_launcher,
         stop_flag,
         shutdown,
         active,

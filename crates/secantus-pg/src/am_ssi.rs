@@ -101,9 +101,8 @@ pub(crate) struct GinShape {
     /// Every key column, `field` and `elem` the first: a multi-column
     /// index's pages are modelled, its scans are not.
     pub(crate) cols: Vec<(String, String)>,
-    /// Each key column's collation when it does not order by bytes
-    /// (`en_US`): its text keys compare as `varstr_cmp` does under it.
-    pub(crate) collations: Vec<Option<String>>,
+    /// Each key column's opclass, in `cols`' order.
+    ops: std::sync::Arc<[ElemOps]>,
     /// `fastupdate` (on unless `WITH` turned it off).
     pub(crate) fastupdate: bool,
     /// `gin_pending_list_limit`, kB, when `WITH` set it.
@@ -152,13 +151,33 @@ impl AmShape {
 
 /// `array_ops` over an element type, or `jsonb_ops` (`elem` is `jsonb`):
 /// its keys' comparison, and the sizes they take in an index tuple.
+#[derive(Debug, Clone)]
 pub(crate) struct ElemOps {
     elem: String,
     /// The column's collation, when it does not order by bytes.
     collation: Option<String>,
+    /// How a key lies in an index tuple: its storage type (`text` for
+    /// `jsonb_ops` and `tsvector_ops`, `int4` for `jsonb_path_ops`), with
+    /// the column's typmod, which a `char(n)` is padded to.
+    laid: crate::heap::Laid,
 }
 
 impl ElemOps {
+    fn new(elem: &str, typmod: i32, collation: Option<String>) -> ElemOps {
+        let storage = match elem {
+            "jsonb" | "tsvector" => "text",
+            "jsonb_path" => "int4",
+            // The one spelling `pgtypes` does not resolve to its type.
+            "bit varying" => "varbit",
+            other => other,
+        };
+        ElemOps {
+            elem: elem.to_string(),
+            collation,
+            laid: crate::heap::Laid::of(storage, typmod),
+        }
+    }
+
     fn numeric(v: &Bson) -> Option<f64> {
         match v {
             Bson::Int32(i) => Some(f64::from(*i)),
@@ -199,6 +218,23 @@ impl ElemOps {
                 | "numeric"
                 | "decimal"
                 | "interval"
+                | "time"
+                | "time without time zone"
+                | "timetz"
+                | "time with time zone"
+                | "bytea"
+                | "bpchar"
+                | "name"
+                | "\"char\""
+                | "bit"
+                | "varbit"
+                | "bit varying"
+                | "money"
+                | "uuid"
+                | "inet"
+                | "cidr"
+                | "macaddr"
+                | "macaddr8"
         )
     }
 
@@ -207,25 +243,42 @@ impl ElemOps {
         matches!(self.elem.as_str(), "numeric" | "decimal")
     }
 
-    /// The key's bytes as a varlena's data (its header excluded): a
-    /// string's encoded bytes, or a `numeric`'s digits and header.
-    fn varlena_len(&self, v: &Bson) -> usize {
-        if self.is_numeric() {
-            let text = secantus_pgplan::numeric::numeric_text(v).unwrap_or_else(|| v.to_string());
-            return secantus_pgplan::datum_size::numeric_size(&text) - 4;
-        }
-        match v {
-            Bson::String(s) => secantus_pgplan::server_encoding::bytes(s).len(),
-            other => other.to_string().len(),
-        }
+    /// A stored value as the key its opclass compares: an `inet` as its
+    /// `inet_struct` bytes, `money` as its cents and a `"char"` as its byte,
+    /// each read from its text once rather than at every comparison. Any
+    /// other value is its own key.
+    fn key_datum(&self, v: &Bson) -> Bson {
+        let key = match (self.elem.as_str(), v) {
+            (_, Bson::Null) => None,
+            ("inet" | "cidr", Bson::String(t)) => {
+                secantus_pgplan::hashfn::inet_bytes(t).ok().map(|bytes| {
+                    Bson::Binary(bson::Binary {
+                        subtype: bson::spec::BinarySubtype::Generic,
+                        bytes,
+                    })
+                })
+            }
+            ("money", v) => secantus_pgplan::money::cents_of(v).map(Bson::Int64),
+            ("\"char\"", Bson::String(t)) => {
+                Some(Bson::Int32(i32::from(t.bytes().next().unwrap_or_default())))
+            }
+            _ => None,
+        };
+        key.unwrap_or_else(|| v.clone())
     }
 
-    /// `jsonb_ops`' keys are `text` too: a flag byte, then the string;
-    /// `tsvector_ops`' are each lexeme as a `text`.
-    fn textual(&self) -> bool {
+    /// `index_form_tuple`'s MAXALIGNed size for a tuple whose data before
+    /// the key ends at `start`.
+    fn tuple_size(&self, start: usize, v: &Bson) -> usize {
+        (self.laid.end(start, v) + 7) & !7
+    }
+
+    /// A type with a collation, which its comparison honours. `jsonb_ops`'
+    /// and `tsvector_ops`' `text` keys have none.
+    fn collatable(&self) -> bool {
         matches!(
             self.elem.as_str(),
-            "text" | "varchar" | "character varying" | "jsonb" | "tsvector"
+            "text" | "varchar" | "character varying" | "bpchar" | "name"
         )
     }
 
@@ -235,6 +288,17 @@ impl ElemOps {
 
     fn jsonb(&self) -> bool {
         self.elem == "jsonb"
+    }
+
+    /// `time`'s keys: an 8-byte `TimeADT`, microseconds since midnight.
+    fn is_time(&self) -> bool {
+        matches!(self.elem.as_str(), "time" | "time without time zone")
+    }
+
+    /// `timetz`'s keys: a 12-byte `TimeTzADT`, the microseconds since
+    /// midnight in its zone and the zone in seconds west of Greenwich.
+    fn is_timetz(&self) -> bool {
+        matches!(self.elem.as_str(), "timetz" | "time with time zone")
     }
 
     /// `varstr_cmp`: bytewise, or under the column's collation with a
@@ -258,58 +322,16 @@ impl ElemOps {
     }
 }
 
-impl ElemOps {
-    /// `index_form_tuple`'s size for a key of this column in a
-    /// multi-column index: the 8-byte header, the `int2` attnum, then the
-    /// key aligned as its type is (a short varlena unaligned), MAXALIGNed.
-    fn multi_key_size(&self, v: &Bson) -> usize {
-        const AFTER_ATTNUM: usize = 8 + 2;
-        let align = |n: usize, a: usize| (n + a - 1) & !(a - 1);
-        if self.textual() || self.is_numeric() {
-            let len = self.varlena_len(v);
-            let end = if len < 127 {
-                AFTER_ATTNUM + 1 + len
-            } else {
-                align(AFTER_ATTNUM, 4) + 4 + len
-            };
-            return align(end, 8);
-        }
-        let (size, typalign) = match self.elem.as_str() {
-            "bool" | "boolean" => (1, 1),
-            "int2" | "smallint" => (2, 2),
-            "int8"
-            | "bigint"
-            | "float8"
-            | "double precision"
-            | "timestamp"
-            | "timestamp without time zone"
-            | "timestamptz"
-            | "timestamp with time zone" => (8, 8),
-            "interval" => (16, 8),
-            _ => (4, 4),
-        };
-        align(align(AFTER_ATTNUM, typalign) + size, 8)
-    }
-}
-
 /// A GIN index's key columns, each with its opclass (`GinState`): a key's
 /// `att` picks its column, 0 in a one-column index.
 pub(crate) struct GinOps {
-    cols: Vec<ElemOps>,
+    cols: std::sync::Arc<[ElemOps]>,
 }
 
 impl GinOps {
     fn of(s: &GinShape) -> GinOps {
         GinOps {
-            cols: s
-                .cols
-                .iter()
-                .zip(&s.collations)
-                .map(|((_, elem), collation)| ElemOps {
-                    elem: elem.clone(),
-                    collation: collation.clone(),
-                })
-                .collect(),
+            cols: std::sync::Arc::clone(&s.ops),
         }
     }
 
@@ -350,11 +372,10 @@ impl KeyOps for GinOps {
     }
 
     fn key_size(&self, att: u16, v: &Bson) -> usize {
-        if att == 0 {
-            self.col(att).key_size(0, v)
-        } else {
-            self.col(att).multi_key_size(v)
-        }
+        // `index_form_tuple`'s 8-byte header, and the `int2` attnum a
+        // multi-column index stores before the key.
+        let start = if att == 0 { 8 } else { 8 + 2 };
+        self.col(att).tuple_size(start, v)
     }
 
     fn datum_size(&self, att: u16, v: &Bson) -> Option<usize> {
@@ -372,6 +393,25 @@ impl KeyOps for ElemOps {
         ) {
             return x.comparable_micros().cmp(&y.comparable_micros());
         }
+        if self.is_time() {
+            // `time_cmp`: the microseconds since midnight. A `time` is held
+            // as its text, which orders otherwise only while every value
+            // writes its fraction the same way.
+            let micros = |v: &Bson| secantus_pgplan::hashfn::time_micros(v).ok();
+            if let (Some(x), Some(y)) = (micros(a), micros(b)) {
+                return x.cmp(&y);
+            }
+        }
+        if self.is_timetz() {
+            // `timetz_cmp_internal`: the time in UTC (the time plus the zone
+            // west of Greenwich), then the zone, so the same instant in two
+            // zones is not equal.
+            let parts = |v: &Bson| secantus_pgplan::hashfn::timetz_parts(v).ok();
+            if let (Some((xt, xz)), Some((yt, yz))) = (parts(a), parts(b)) {
+                let utc = |t: i64, z: i32| t + i64::from(z) * 1_000_000;
+                return utc(xt, xz).cmp(&utc(yt, yz)).then(xz.cmp(&yz));
+            }
+        }
         if self.is_numeric() {
             // `cmp_numerics`: NaN equal to itself and above every number.
             let text = |v: &Bson| secantus_pgplan::numeric::numeric_operand_text(v);
@@ -385,7 +425,19 @@ impl KeyOps for ElemOps {
             (Bson::Int32(x), Bson::Int32(y)) => x.cmp(y),
             (Bson::Int64(x), Bson::Int64(y)) => x.cmp(y),
             (Bson::Boolean(x), Bson::Boolean(y)) => x.cmp(y),
+            // `bpcharcmp` leaves out both trailing blanks (`bcTruelen`).
+            (Bson::String(x), Bson::String(y)) if self.elem == "bpchar" => {
+                self.text_cmp(x.trim_end_matches(' '), y.trim_end_matches(' '))
+            }
+            // A `bit` string's digits order as `bit_cmp` orders its bits
+            // (the shorter first when the packed bytes agree), and a
+            // `uuid`'s, `macaddr`'s and `macaddr8`'s hex as their bytes.
             (Bson::String(x), Bson::String(y)) => self.text_cmp(x, y),
+            (Bson::Binary(x), Bson::Binary(y)) if matches!(self.elem.as_str(), "inet" | "cidr") => {
+                secantus_pgplan::network_cmp(&x.bytes, &y.bytes).cmp(&0)
+            }
+            // `byteacmp`: bytewise, then the shorter first.
+            (Bson::Binary(x), Bson::Binary(y)) => x.bytes.cmp(&y.bytes),
             _ => match (Self::numeric(a), Self::numeric(b)) {
                 // `btfloat8cmp`: NaN above everything.
                 (Some(x), Some(y)) => match (x.is_nan(), y.is_nan()) {
@@ -400,21 +452,14 @@ impl KeyOps for ElemOps {
     }
 
     fn key_size(&self, _: u16, v: &Bson) -> usize {
-        if self.textual() || self.is_numeric() {
-            let len = self.varlena_len(v);
-            // A short varlena header when it fits one byte.
-            let data = if len < 127 { 1 + len } else { 4 + len };
-            return (8 + data + 7) & !7;
-        }
-        if self.elem == "interval" {
-            // The 8-byte header, then the 16-byte `Interval`.
-            return 24;
-        }
-        16
+        self.tuple_size(8, v)
     }
 
+    /// `getDatumCopy`: nothing for a by-value key, a fixed-length
+    /// by-reference one's length (an `interval`'s 16, a `macaddr8`'s 8), and
+    /// a varlena with its 4-byte header.
     fn datum_size(&self, _: u16, v: &Bson) -> Option<usize> {
-        (self.textual() || self.is_numeric()).then(|| 4 + self.varlena_len(v))
+        self.laid.by_reference_size(v)
     }
 }
 
@@ -596,8 +641,11 @@ fn gin_keys(ops: &ElemOps, v: Option<&Bson>) -> Vec<GinKey> {
     }
     match v {
         None | Some(Bson::Null) => gin_index::value_keys(ops, None),
-        Some(Bson::Array(a)) => gin_index::value_keys(ops, Some(a)),
-        Some(other) => gin_index::value_keys(ops, Some(std::slice::from_ref(other))),
+        Some(Bson::Array(a)) => {
+            let keys: Vec<Bson> = a.iter().map(|e| ops.key_datum(e)).collect();
+            gin_index::value_keys(ops, Some(&keys))
+        }
+        Some(other) => gin_index::value_keys(ops, Some(&[ops.key_datum(other)])),
     }
 }
 
@@ -995,9 +1043,9 @@ impl crate::PgHandler {
                 }
                 Some(_) => continue,
             };
-            // Each key's field (none for an expression), type, and whether
-            // it carries a collation of its own.
-            let keys: Vec<(String, String, bool, Option<String>)> = match &exprs {
+            // Each key's field (none for an expression), type, typmod, and
+            // whether it carries a collation of its own.
+            let keys: Vec<(String, String, i32, bool, Option<String>)> = match &exprs {
                 Some(exprs) => {
                     // An expression's collation comes from its inputs.
                     let collated = def.columns.iter().any(|c| own_collation_not_bytewise(&c));
@@ -1007,6 +1055,7 @@ impl crate::PgHandler {
                             (
                                 String::new(),
                                 secantus_pgplan::column_expr_type(e).to_string(),
+                                -1,
                                 collated,
                                 None,
                             )
@@ -1029,7 +1078,15 @@ impl crate::PgHandler {
                         continue;
                     };
                     cols.iter()
-                        .map(|c| (c.field(), c.pg_type.clone(), false, own_collation(c)))
+                        .map(|c| {
+                            (
+                                c.field(),
+                                c.pg_type.clone(),
+                                c.typmod,
+                                false,
+                                own_collation(c),
+                            )
+                        })
                         .collect()
                 }
             };
@@ -1049,8 +1106,9 @@ impl crate::PgHandler {
             };
             let shape = if method == "gin" {
                 let mut gin_cols = Vec::with_capacity(keys.len());
-                let mut collations = Vec::with_capacity(keys.len());
-                for ((field, pg_type, collated, collation), path_ops) in keys.iter().zip(&path_ops)
+                let mut ops = Vec::with_capacity(keys.len());
+                for ((field, pg_type, typmod, collated, collation), path_ops) in
+                    keys.iter().zip(&path_ops)
                 {
                     let elem = if *path_ops {
                         if pg_type != "jsonb" {
@@ -1065,26 +1123,21 @@ impl crate::PgHandler {
                         // is the value itself (`gin_extract_value_*`).
                         pg_type.strip_suffix("[]").unwrap_or(pg_type.as_str())
                     };
-                    let textual = ElemOps {
-                        elem: elem.to_string(),
-                        collation: None,
-                    }
-                    .textual();
-                    if !ElemOps::supported(elem) || (*collated && textual) {
+                    let mut elem_ops = ElemOps::new(elem, *typmod, None);
+                    let collatable = elem_ops.collatable();
+                    if !ElemOps::supported(elem) || (*collated && collatable) {
                         break;
                     }
-                    // `jsonb` and `tsvector` keys are uncollated `text`; a
-                    // text key's collation must resolve to one the model
-                    // can order by.
-                    let collation = collation
-                        .clone()
-                        .filter(|_| textual && !matches!(elem, "jsonb" | "tsvector"));
+                    // A key's collation must resolve to one the model can
+                    // order by.
+                    let collation = collation.clone().filter(|_| collatable);
                     if collation.as_deref().is_some_and(|c| {
                         !secantus_pgplan::collation::resolve(c).is_ok_and(|r| r.is_locale())
                     }) {
                         break;
                     }
-                    collations.push(collation);
+                    elem_ops.collation = collation;
+                    ops.push(elem_ops);
                     gin_cols.push((field.clone(), elem.to_string()));
                 }
                 if gin_cols.len() != keys.len() {
@@ -1096,7 +1149,7 @@ impl crate::PgHandler {
                     field: gin_cols[0].0.clone(),
                     elem: gin_cols[0].1.clone(),
                     cols: gin_cols,
-                    collations,
+                    ops: ops.into(),
                     fastupdate: !matches!(
                         reloption("fastupdate").as_deref(),
                         Some("off" | "false" | "no" | "0")
@@ -1542,18 +1595,12 @@ impl crate::PgHandler {
         let oid = path.shape.oid();
         // The scan's pages, and the TIDs it returns in its order.
         let (pages, tids): (Vec<u32>, Vec<u64>) = match &path.shape {
-            AmShape::Gin(s) => {
-                let ops = ElemOps {
-                    elem: s.elem.clone(),
-                    collation: s.collations[0].clone(),
+            AmShape::Gin(s) => self.with_am_model(table, &path.shape, |m| {
+                let Model::Gin(g) = m else {
+                    return (Vec::new(), Vec::new());
                 };
-                self.with_am_model(table, &path.shape, |m| {
-                    let Model::Gin(g) = m else {
-                        return (Vec::new(), Vec::new());
-                    };
-                    gin_scan(g, &ops, &plan.quals, &path.quals)
-                })
-            }
+                gin_scan(g, &s.ops[0], &plan.quals, &path.quals)
+            }),
             AmShape::Gist(s) => {
                 let queries: Vec<Query> = path
                     .quals
@@ -1587,6 +1634,7 @@ impl crate::PgHandler {
             .storage
             .find_matching(self.db(), table, &Document::new())
             .map_err(|e| Self::storage_err("could not read", e))?;
+        let top_xmin = self.top_xmin();
         let mut visible: HashMap<u64, (Option<u64>, Document)> = HashMap::new();
         for b in &rows {
             let Ok(d) = crate::decode_doc(b) else {
@@ -1595,11 +1643,7 @@ impl crate::PgHandler {
             let Some(c) = crate::heap::ctid_of(&d) else {
                 continue;
             };
-            let xmin = d
-                .get("__sys_xmin")
-                .and_then(crate::bson_i64)
-                .map(|x| x as u64);
-            visible.insert(c as u64, (xmin, d));
+            visible.insert(c as u64, (top_xmin(&d), d));
         }
         let empty = secantus_core::vars::Vars::new();
         let passes = |d: &Document| {
@@ -1714,7 +1758,7 @@ fn gin_scan(g: &Gin, ops: &ElemOps, quals: &[OpQual], served: &[usize]) -> (Vec<
             .iter()
             .map(|e| match e {
                 Bson::Null => GinKey::cat(gin_index::Cat::NullKey),
-                v => GinKey::norm(v.clone()),
+                v => GinKey::norm(ops.key_datum(v)),
             })
             .collect();
         for k in &keys {
@@ -1783,10 +1827,7 @@ mod tests {
     }
 
     fn keys_of(elem: &str, text: &str) -> Vec<String> {
-        let ops = ElemOps {
-            elem: elem.into(),
-            collation: None,
-        };
+        let ops = ElemOps::new(elem, -1, None);
         gin_keys(&ops, Some(&Bson::String(text.into())))
             .into_iter()
             .map(|k| match (k.cat, k.val) {
@@ -1794,6 +1835,155 @@ mod tests {
                 (cat, _) => format!("{cat:?}"),
             })
             .collect()
+    }
+
+    /// `btree_gin`'s `time_ops` orders its keys by `time_cmp`, the
+    /// microseconds since midnight, not by the text a `time` is held as.
+    #[test]
+    fn time_keys_order_by_time_cmp() {
+        let ops = ElemOps::new("time", -1, None);
+        let t = |s: &str| Bson::String(s.into());
+        let cmp = |a: &str, b: &str| ops.cmp(0, &t(a), &t(b));
+        assert_eq!(
+            cmp("10:00:00.5", "10:00:00.25"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(cmp("09:59:59.999999", "10:00:00"), std::cmp::Ordering::Less);
+        assert_eq!(cmp("24:00:00", "23:59:59"), std::cmp::Ordering::Greater);
+        assert_eq!(ops.key_size(0, &t("12:00:00")), 16);
+        assert_eq!(ops.tuple_size(8 + 2, &t("12:00:00")), 24);
+    }
+
+    /// `btree_gin`'s `timetz_ops` orders its keys by
+    /// `timetz_cmp_internal`: the time in UTC, then the zone (in seconds
+    /// west of Greenwich), never by the text a `timetz` is held as.
+    #[test]
+    fn timetz_keys_order_by_timetz_cmp_internal() {
+        let ops = ElemOps::new("timetz", -1, None);
+        let t = |s: &str| Bson::String(s.into());
+        let cmp = |a: &str, b: &str| ops.cmp(0, &t(a), &t(b));
+        use std::cmp::Ordering::*;
+        // 10:00+05 is 05:00 UTC, before 06:00+00.
+        assert_eq!(cmp("10:00:00+05", "06:00:00+00"), Less);
+        // The same instant: the zone further west (larger) sorts after.
+        assert_eq!(cmp("10:00:00+05", "05:00:00+00"), Less);
+        assert_eq!(cmp("05:00:00+00", "05:00:00+00"), Equal);
+        assert_eq!(cmp("10:00:00.5+00", "10:00:00.25+00"), Greater);
+        // No wrap at midnight: 23:00-02 is 25:00 UTC, after 00:30+00, and
+        // 00:00-01 is 01:00 UTC, before 23:30+00.
+        assert_eq!(cmp("23:00:00-02", "00:30:00+00"), Greater);
+        assert_eq!(cmp("00:00:00-01", "23:30:00+00"), Less);
+        assert_eq!(ops.key_size(0, &t("12:00:00+01")), 24);
+        assert_eq!(ops.tuple_size(8 + 2, &t("12:00:00+01")), 32);
+    }
+
+    /// `btree_gin`'s other opclasses: each compares its keys as its type's
+    /// B-tree comparison does, not by the form a value is held in.
+    #[test]
+    fn btree_gin_keys_order_as_their_types_do() {
+        use std::cmp::Ordering::*;
+        let cmp = |elem: &str, a: &str, b: &str| {
+            let ops = ElemOps::new(elem, -1, None);
+            let key = |s: &str| ops.key_datum(&Bson::String(s.into()));
+            ops.cmp(0, &key(a), &key(b))
+        };
+        // `network_cmp`: the family, the common prefix, the prefix length,
+        // then the whole address.
+        assert_eq!(cmp("inet", "9.0.0.0/8", "10.0.0.0/8"), Less);
+        assert_eq!(cmp("inet", "10.1.0.0/16", "10.0.0.0/8"), Greater);
+        assert_eq!(cmp("inet", "10.9.0.0/8", "10.1.0.0/16"), Less);
+        assert_eq!(cmp("inet", "10.0.0.2/8", "10.0.0.1/8"), Greater);
+        assert_eq!(cmp("inet", "10.0.0.1", "10.0.0.1/32"), Equal);
+        assert_eq!(cmp("cidr", "255.0.0.0/8", "::/0"), Less);
+        // `bitcmp`: the packed bytes, then the shorter first.
+        assert_eq!(cmp("varbit", "1", "01"), Greater);
+        assert_eq!(cmp("varbit", "10", "1000"), Less);
+        assert_eq!(cmp("varbit", "100", "11"), Less);
+        // `bpcharcmp` leaves out trailing blanks; `bttextcmp` does not.
+        assert_eq!(cmp("bpchar", "ab  ", "ab"), Equal);
+        assert_eq!(cmp("text", "ab  ", "ab"), Greater);
+        // `btcharcmp` is unsigned.
+        assert_eq!(cmp("\"char\"", "é", "z"), Greater);
+        // `cash_cmp`, over the decimal a `money` is held as.
+        let ops = ElemOps::new("money", -1, None);
+        let m = |s: &str| ops.key_datum(&Bson::Decimal128(s.parse().unwrap()));
+        assert_eq!(ops.cmp(0, &m("-9.00"), &m("10.00")), Less);
+        assert_eq!(ops.cmp(0, &m("9.00"), &m("10.00")), Less);
+        assert_eq!(m("1.50"), Bson::Int64(150));
+    }
+
+    /// The tuple a key makes (alone, and after a multi-column index's
+    /// attnum), and the bytes a build's accumulator allocates for it:
+    /// nothing for a by-value key.
+    #[test]
+    fn btree_gin_keys_take_their_types_sizes() {
+        let sizes = |elem: &str, typmod: i32, v: Bson| {
+            let ops = ElemOps::new(elem, typmod, None);
+            let k = ops.key_datum(&v);
+            (
+                ops.key_size(0, &k),
+                ops.tuple_size(8 + 2, &k),
+                ops.datum_size(0, &k),
+            )
+        };
+        let t = |s: &str| Bson::String(s.into());
+        let uuid = "5d41402a-bc4b-2a76-b971-9d911017c592";
+        assert_eq!(sizes("uuid", -1, t(uuid)), (24, 32, Some(16)));
+        assert_eq!(sizes("name", -1, t("a")), (72, 80, Some(64)));
+        assert_eq!(sizes("\"char\"", -1, t("a")), (16, 16, None));
+        assert_eq!(sizes("inet", -1, t("10.0.0.1")), (16, 24, Some(10)));
+        assert_eq!(sizes("inet", -1, t("::1")), (32, 32, Some(22)));
+        assert_eq!(
+            sizes("macaddr", -1, t("08:00:2b:01:02:03")),
+            (16, 24, Some(6))
+        );
+        // 8 bytes, yet by reference.
+        let mac8 = t("08:00:2b:01:02:03:04:05");
+        assert_eq!(sizes("macaddr8", -1, mac8), (16, 24, Some(8)));
+        assert_eq!(sizes("varbit", -1, t("101010101")), (16, 24, Some(10)));
+        // `char(20)`: 20 data bytes whatever its text.
+        assert_eq!(sizes("bpchar", 24, t("ab")), (32, 32, Some(24)));
+        let money = Bson::Decimal128("1.50".parse().unwrap());
+        assert_eq!(sizes("money", -1, money), (16, 24, None));
+        assert_eq!(sizes("timetz", -1, t("12:00:00+01")), (24, 32, Some(12)));
+    }
+
+    /// A type spelled as the grammar spells it makes the same tuple as by
+    /// its `pg_type` name.
+    #[test]
+    fn a_key_types_spellings_take_the_same_size() {
+        for (spelling, name) in [
+            ("smallint", "int2"),
+            ("integer", "int4"),
+            ("bigint", "int8"),
+            ("real", "float4"),
+            ("double precision", "float8"),
+            ("boolean", "bool"),
+            ("character varying", "varchar"),
+            ("decimal", "numeric"),
+            ("timestamp without time zone", "timestamp"),
+            ("timestamp with time zone", "timestamptz"),
+            ("time without time zone", "time"),
+            ("time with time zone", "timetz"),
+            ("bit varying", "varbit"),
+        ] {
+            let sizes = |elem: &str| {
+                let ops = ElemOps::new(elem, -1, None);
+                // Long enough for a varlena's 4-byte header, which is
+                // aligned.
+                let v = Bson::String("1".repeat(1200));
+                (
+                    ops.tuple_size(8, &v),
+                    ops.tuple_size(10, &v),
+                    ops.datum_size(0, &v),
+                )
+            };
+            assert!(ElemOps::supported(spelling) && ElemOps::supported(name));
+            assert_eq!(sizes(spelling), sizes(name), "{spelling}");
+        }
+        let int2 = ElemOps::new("smallint", -1, None);
+        assert_eq!(int2.tuple_size(8 + 2, &Bson::Int32(1)), 16);
+        assert_eq!(int2.datum_size(0, &Bson::Int32(1)), None);
     }
 
     /// `gin_extract_jsonb` through `ginExtractEntries`: object keys flagged
@@ -1808,18 +1998,12 @@ mod tests {
         );
         assert_eq!(keys(r#""s""#), ["\u{1}s"]);
         assert_eq!(keys("{}"), ["EmptyItem"]);
-        let ops = ElemOps {
-            elem: "jsonb".into(),
-            collation: None,
-        };
+        let ops = ElemOps::new("jsonb", -1, None);
         assert_eq!(gin_keys(&ops, None)[0].cat, gin_index::Cat::NullItem);
     }
 
     fn path_keys(text: &str) -> Vec<i32> {
-        let ops = ElemOps {
-            elem: "jsonb_path".into(),
-            collation: None,
-        };
+        let ops = ElemOps::new("jsonb_path", -1, None);
         gin_keys(&ops, Some(&Bson::String(text.into())))
             .into_iter()
             .map(|k| match k.val {

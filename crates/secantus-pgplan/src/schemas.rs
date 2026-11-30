@@ -21,11 +21,11 @@ thread_local! {
     /// The user schemas (`CREATE SCHEMA`), installed per statement.
     static USER_SCHEMAS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// Every relation's catalog key (tables, views, sequences), installed
-    /// per statement: a table the Python server created carries no row-type
-    /// entry, so the regclass list alone does not see it.
-    static RELATION_KEYS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Every table's and view's catalog key, installed per statement: a
+    /// table the Python server created carries no row-type entry, so the
+    /// regclass list alone does not see it.
+    static RELATION_KEYS: std::cell::RefCell<RelationKeys> =
+        std::cell::RefCell::new(RelationKeys::default());
     /// The session's own temporary schema (`pg_temp_N`), installed per
     /// statement. A TEMP relation is stored under `pg_temp_N.name`, so two
     /// sessions' same-named temp tables are distinct relations -- as they
@@ -40,6 +40,30 @@ thread_local! {
     /// unqualified name never resolves into one and nothing is created there.
     static UNUSABLE_SCHEMAS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The names of the user types `pg_catalog` holds (a range's multirange
+    /// among them), installed per catalog version. Almost always empty, so a
+    /// statement's type names cost nothing more to resolve.
+    static CATALOG_USER_TYPES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Install the names of the user types made in `pg_catalog`.
+pub fn set_catalog_user_types(names: std::collections::HashSet<String>) {
+    bump_resolve_epoch();
+    CATALOG_USER_TYPES.with(|t| *t.borrow_mut() = names);
+}
+
+/// Does `pg_catalog` hold any user type?
+pub fn has_catalog_user_types() -> bool {
+    CATALOG_USER_TYPES.with(|t| !t.borrow().is_empty())
+}
+
+/// Does `pg_catalog` hold a user type called `name`?
+pub(crate) fn catalog_user_type(name: &str) -> bool {
+    CATALOG_USER_TYPES.with(|t| {
+        let t = t.borrow();
+        !t.is_empty() && t.contains(crate::pgtypes::user_type_catalog_name(name))
+    })
 }
 
 /// Install the schemas the current role cannot use (no `USAGE`).
@@ -151,7 +175,7 @@ fn session_has_temp() -> bool {
     let has = temp_schema().is_some_and(|t| {
         let prefix = format!("{t}.");
         TEMP_OUTSIDE_KEYS.with(std::cell::Cell::get)
-            || RELATION_KEYS.with(|k| k.borrow().iter().any(|n| n.starts_with(&prefix)))
+            || RELATION_KEYS.with(|k| k.borrow().any_with_prefix(&prefix))
     });
     MEMO.with(|m| m.set(Some((epoch, has))));
     has
@@ -169,10 +193,74 @@ pub(crate) fn set_temp_outside_keys(has: bool) {
     TEMP_OUTSIDE_KEYS.with(|t| t.set(has));
 }
 
-/// Install every relation's catalog key for the statements that follow.
-pub fn set_relation_keys(keys: std::collections::HashSet<String>) {
+/// The relation keys [`relation_exists`] and [`session_has_temp`] ask
+/// about: the catalog version's table definitions as the server shares
+/// them, the views' keys and the keys noted part-way through a statement.
+///
+/// The definitions are held, not copied into a set: a set of every
+/// table's name, built for each catalog version, made the first statement
+/// after any DDL grow with the schema (RP-1073), where PostgreSQL's
+/// `get_relname_relid` reads one `pg_class` row through its name index.
+/// When the server shares the version's sorted index of the tables' names
+/// (`sorted`), a name is found by a binary search over it; otherwise the
+/// set of the tables' names is built at the first lookup.
+#[derive(Default)]
+struct RelationKeys {
+    tables: std::sync::Arc<Vec<std::sync::Arc<TableDef>>>,
+    sorted: Option<std::sync::Arc<Vec<String>>>,
+    views: Vec<String>,
+    noted: std::collections::HashSet<String>,
+    names: std::cell::OnceCell<std::collections::HashSet<String>>,
+}
+
+impl RelationKeys {
+    /// Is `key` a table's or a view's, or one noted since the install?
+    fn contains(&self, key: &str) -> bool {
+        self.noted.contains(key)
+            || self.views.iter().any(|v| v == key)
+            || match &self.sorted {
+                Some(sorted) => sorted.binary_search_by(|n| n.as_str().cmp(key)).is_ok(),
+                None => self
+                    .names
+                    .get_or_init(|| self.tables.iter().map(|t| t.name.clone()).collect())
+                    .contains(key),
+            }
+    }
+
+    /// Does any key start with `prefix`?
+    fn any_with_prefix(&self, prefix: &str) -> bool {
+        self.noted.iter().any(|n| n.starts_with(prefix))
+            || self.views.iter().any(|v| v.starts_with(prefix))
+            || match &self.sorted {
+                // The names under the prefix are one run, from the first
+                // name not below it.
+                Some(sorted) => {
+                    let at = sorted.partition_point(|n| n.as_str() < prefix);
+                    sorted.get(at).is_some_and(|n| n.starts_with(prefix))
+                }
+                None => self.tables.iter().any(|t| t.name.starts_with(prefix)),
+            }
+    }
+}
+
+/// Install every table's and view's catalog key for the statements that
+/// follow: `tables` is the catalog version's shared list of definitions,
+/// `sorted` the version's sorted list of their names when the server
+/// keeps one.
+pub fn set_relation_keys(
+    tables: std::sync::Arc<Vec<std::sync::Arc<TableDef>>>,
+    sorted: Option<std::sync::Arc<Vec<String>>>,
+    views: Vec<String>,
+) {
     bump_resolve_epoch();
-    RELATION_KEYS.with(|k| *k.borrow_mut() = keys);
+    RELATION_KEYS.with(|k| {
+        *k.borrow_mut() = RelationKeys {
+            tables,
+            sorted,
+            views,
+            ..RelationKeys::default()
+        }
+    });
 }
 
 /// Add one relation key to the installed set: a TEMP table a statement
@@ -182,7 +270,7 @@ pub fn set_relation_keys(keys: std::collections::HashSet<String>) {
 pub fn note_relation_key(key: &str) {
     bump_resolve_epoch();
     RELATION_KEYS.with(|k| {
-        k.borrow_mut().insert(key.to_string());
+        k.borrow_mut().noted.insert(key.to_string());
     });
 }
 
@@ -269,10 +357,10 @@ pub fn routine_rank(written: &str, schema: &str, bare: &str, path: &[String]) ->
 }
 
 /// Split a catalog key into `(schema, name)`: `schema.name` when the prefix
-/// is a user schema, else `public`.
+/// is a user schema or `pg_catalog`, else `public`.
 pub fn split_key(key: &str) -> (String, String) {
     if let Some((s, n)) = key.split_once('.') {
-        if is_user_schema(s) || s.starts_with("pg_temp_") {
+        if is_user_schema(s) || s == "pg_catalog" || s.starts_with("pg_temp_") {
             return (s.to_string(), n.to_string());
         }
     }
@@ -301,6 +389,17 @@ pub fn search_path() -> Vec<String> {
             (!p.is_empty() && schema_usable(&p)).then_some(p)
         })
         .collect()
+}
+
+/// The search path a routine is looked up on: `pg_catalog` is searched
+/// first unless the path places it (`recomputeNamespacePath`). The
+/// temporary schema is never searched for one (`FuncnameGetCandidates`).
+pub fn routine_search_path() -> Vec<String> {
+    let mut path = search_path();
+    if !path.iter().any(|s| s == "pg_catalog") {
+        path.insert(0, "pg_catalog".into());
+    }
+    path
 }
 
 /// A stored name (`name` for `public`'s, `schema.name` for another schema's)
@@ -486,21 +585,25 @@ pub fn type_key(parts: &[String]) -> String {
 /// The schemas an unqualified user type name is looked up in, in
 /// `activeSearchPath`'s order (`recomputeNamespacePath`): the session's
 /// temporary schema first, once it exists, unless the path names
-/// `pg_temp` itself, which puts it there; then the path's other schemas.
-/// `pg_catalog` is left out: [`resolve_type_names`] checks a temporary
-/// type ahead of the built-ins, and the path's others after. Relations and types are found in the temporary schema;
-/// functions and operators never are (`FuncnameGetCandidates`).
+/// `pg_temp` itself, which puts it there; then `pg_catalog`, unless the
+/// path names that; then the path. Only `pg_catalog`'s user types are
+/// looked for there ([`type_in`]): [`resolve_type_names`] checks a
+/// temporary type ahead of the built-ins, and every other after. Relations
+/// and types are found in the temporary schema; functions and operators
+/// never are (`FuncnameGetCandidates`).
 pub(crate) fn type_search_order() -> Vec<String> {
     let temp = temp_schema_in_use();
     let path = search_path();
-    let explicit = path.iter().any(|s| s == "pg_temp");
-    let mut out: Vec<String> = Vec::with_capacity(path.len() + 1);
-    if !explicit {
+    let explicit = |name: &str| path.iter().any(|s| s == name);
+    let mut out: Vec<String> = Vec::with_capacity(path.len() + 2);
+    if !explicit("pg_temp") {
         out.extend(temp.clone());
+    }
+    if !explicit("pg_catalog") {
+        out.push("pg_catalog".into());
     }
     for s in path {
         match s.as_str() {
-            "pg_catalog" => {}
             "pg_temp" => out.extend(temp.clone()),
             _ => out.push(s),
         }
@@ -512,9 +615,17 @@ pub(crate) fn type_search_order() -> Vec<String> {
 /// last part) names, as `TypenameGetTypid` finds it: the first in
 /// [`type_search_order`] that has one.
 pub fn type_schema_of(name: &str) -> Option<String> {
-    type_search_order()
-        .into_iter()
-        .find(|s| crate::column_type_exists(&relation_key(s, name)))
+    type_search_order().into_iter().find(|s| type_in(s, name))
+}
+
+/// Does `schema` hold the user type `name`? A built-in's name is one of
+/// `pg_catalog`'s, which is not asked here.
+fn type_in(schema: &str, name: &str) -> bool {
+    if schema == "pg_catalog" {
+        catalog_user_type(name)
+    } else {
+        crate::column_type_exists(&relation_key(schema, name))
+    }
 }
 
 /// A stored user type's name (`name` for `public`'s, `schema.name`
@@ -561,7 +672,11 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
     let path = search_path();
     let public_on_path = path.iter().any(|s| s == "public");
     let temp = temp_schema_in_use();
-    if public_on_path && temp.is_none() && path.iter().all(|s| !is_user_schema(s)) {
+    if public_on_path
+        && temp.is_none()
+        && path.iter().all(|s| !is_user_schema(s))
+        && !has_catalog_user_types()
+    {
         return Ok(());
     }
     let schema_node = |schema: &str| pg_query::protobuf::Node {
@@ -577,52 +692,60 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
             (None, _) => true,
         }
     };
-    let resolve = |tn: &mut pg_query::protobuf::TypeName| -> Result<()> {
-        if tn.pct_type {
-            return Ok(());
-        }
-        // `pg_temp.t` is the session's temporary schema's `t`
-        // (`LookupExplicitNamespace`), keyed under the schema's own name.
-        if let (Some(t), [first, _]) = (temp.as_deref(), tn.names.as_slice()) {
-            if matches!(first.node.as_ref(), Some(N::String(s)) if s.sval == "pg_temp") {
-                tn.names[0] = schema_node(t);
-            }
-            return Ok(());
-        }
-        if tn.names.len() != 1 {
-            return Ok(());
-        }
-        let Some(N::String(name)) = tn.names[0].node.as_ref() else {
-            return Ok(());
-        };
-        let name = name.sval.clone();
-        // The temporary schema is searched ahead of `pg_catalog` unless the
-        // path places `pg_temp` after it (`recomputeNamespacePath`), so a
-        // temporary row type hides a built-in of its name.
-        if let Some(t) = temp.as_deref() {
-            if temp_before_catalog && crate::column_type_exists(&relation_key(t, &name)) {
-                tn.names.insert(0, schema_node(t));
+    // `hidden_is_error`: a `public` type the path does not reach is 42704 at
+    // its name (a column's, a cast's), or with no position (a DDL
+    // statement's object, which otherwise only takes the schema the path
+    // finds, leaving "does not exist" to the statement). A DROP's
+    // IF EXISTS turns the 42704 into its notice, below.
+    let resolve_with =
+        |tn: &mut pg_query::protobuf::TypeName, hidden_is_error: bool| -> Result<()> {
+            if tn.pct_type {
                 return Ok(());
             }
-        }
-        if crate::pgtypes::is_builtin_type(&name) {
-            return Ok(());
-        }
-        if let Some(schema) = type_schema_of(&name) {
-            if schema != "public" {
-                tn.names.insert(0, schema_node(&schema));
+            // `pg_temp.t` is the session's temporary schema's `t`
+            // (`LookupExplicitNamespace`), keyed under the schema's own name.
+            if let (Some(t), [first, _]) = (temp.as_deref(), tn.names.as_slice()) {
+                if matches!(first.node.as_ref(), Some(N::String(s)) if s.sval == "pg_temp") {
+                    tn.names[0] = schema_node(t);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if !public_on_path && AS_SENT.with(std::cell::Cell::get) && crate::column_type_exists(&name)
-        {
-            crate::set_error_location(tn.location);
-            return Err(Error::UndefinedObject(format!(
-                "type \"{name}\" does not exist"
-            )));
-        }
-        Ok(())
-    };
+            if tn.names.len() != 1 {
+                return Ok(());
+            }
+            let Some(N::String(name)) = tn.names[0].node.as_ref() else {
+                return Ok(());
+            };
+            let name = name.sval.clone();
+            // The temporary schema is searched ahead of `pg_catalog` unless the
+            // path places `pg_temp` after it (`recomputeNamespacePath`), so a
+            // temporary row type hides a built-in of its name.
+            if let Some(t) = temp.as_deref() {
+                if temp_before_catalog && crate::column_type_exists(&relation_key(t, &name)) {
+                    tn.names.insert(0, schema_node(t));
+                    return Ok(());
+                }
+            }
+            if crate::pgtypes::is_builtin_type(&name) {
+                return Ok(());
+            }
+            if let Some(schema) = type_schema_of(&name) {
+                if schema != "public" {
+                    tn.names.insert(0, schema_node(&schema));
+                }
+                return Ok(());
+            }
+            // A `public` type the path does not reach: `public` keeps its
+            // types under their bare names, so the bare key would still
+            // find one `LookupTypeName`, searching only the path, does not.
+            if !public_on_path && type_hidden_in_public(&name) {
+                let at = hidden_is_error.then_some(tn.location);
+                return Err(type_not_on_path(&name, at));
+            }
+            Ok(())
+        };
+    let resolve = |tn: &mut pg_query::protobuf::TypeName| resolve_with(tn, true);
+    let object = |tn: &mut pg_query::protobuf::TypeName| resolve_with(tn, false);
     // The walk does not reach a CREATE / ALTER TABLE's own columns.
     let columns = |elts: &mut [pg_query::protobuf::Node]| -> Result<()> {
         for e in elts {
@@ -660,6 +783,47 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
                 }
             }
         }
+        // Nor the type a DROP / ALTER / COMMENT names, which `LookupTypeName`
+        // finds through the path as it does a column's: after `set
+        // search_path = s`, `drop type t` drops `s.t`. A `public` type the
+        // path does not reach is not found: 42704, or under IF EXISTS
+        // `RemoveObjects`'s notice, the type left as it is (RP-1219).
+        N::DropStmt(d) if names_type(d.remove_type) => {
+            let mut kept = Vec::with_capacity(d.objects.len());
+            for mut o in std::mem::take(&mut d.objects) {
+                match type_object(&mut o, &object) {
+                    Ok(()) => kept.push(o),
+                    Err(Error::UndefinedObject(m)) if d.missing_ok => {
+                        crate::fts::planner_notice(&format!("{m}, skipping"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            d.objects = kept;
+        }
+        N::RenameStmt(r) if names_type(r.rename_type) => {
+            if let Some(o) = r.object.as_deref_mut() {
+                type_object(o, &object)?;
+            }
+        }
+        N::AlterOwnerStmt(a) if names_type(a.object_type) => {
+            if let Some(o) = a.object.as_deref_mut() {
+                type_object(o, &object)?;
+            }
+        }
+        N::AlterObjectSchemaStmt(a) if names_type(a.object_type) => {
+            if let Some(o) = a.object.as_deref_mut() {
+                type_object(o, &object)?;
+            }
+        }
+        N::CommentStmt(c) if names_type(c.objtype) => {
+            if let Some(o) = c.object.as_deref_mut() {
+                type_object(o, &object)?;
+            }
+        }
+        N::AlterDomainStmt(a) => type_name_list(&mut a.type_name, &object)?,
+        N::AlterEnumStmt(a) => type_name_list(&mut a.type_name, &object)?,
+        N::AlterTypeStmt(a) => type_name_list(&mut a.type_name, &object)?,
         _ => {}
     }
     // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
@@ -699,8 +863,63 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
     Ok(())
 }
 
+/// Does `public` hold a type named `name` (a type the path's own schemas
+/// do not), in a statement as its client sent it?
+fn type_hidden_in_public(name: &str) -> bool {
+    AS_SENT.with(std::cell::Cell::get) && crate::column_type_exists(name)
+}
+
+/// PostgreSQL's 42704 for a type the path does not reach: at the name's
+/// `location`, or with none for a DDL statement's object, which
+/// `get_object_address_type` looks up outside any expression.
+fn type_not_on_path(name: &str, location: Option<i32>) -> Error {
+    match location {
+        Some(l) => crate::set_error_location(l),
+        None => crate::set_error_unpositioned(),
+    }
+    Error::UndefinedObject(format!("type \"{name}\" does not exist"))
+}
+
+/// Does a DDL statement's object type name a type (`TYPE` or `DOMAIN`)?
+fn names_type(object_type: i32) -> bool {
+    use pg_query::protobuf::ObjectType;
+    matches!(
+        ObjectType::try_from(object_type),
+        Ok(ObjectType::ObjectType | ObjectType::ObjectDomain)
+    )
+}
+
+/// Resolve a DDL statement's type object: a `TypeName` (`DROP TYPE`,
+/// `COMMENT ON TYPE`) or the `any_name` list the grammar keeps for
+/// `ALTER TYPE ... RENAME` / `OWNER TO` / `SET SCHEMA`.
+fn type_object(
+    o: &mut pg_query::protobuf::Node,
+    resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
+) -> Result<()> {
+    match o.node.as_mut() {
+        Some(N::TypeName(tn)) => resolve(tn),
+        Some(N::List(l)) => type_name_list(&mut l.items, resolve),
+        _ => Ok(()),
+    }
+}
+
+/// Resolve an `any_name` list naming a type, as its `TypeName` would be.
+fn type_name_list(
+    names: &mut Vec<pg_query::protobuf::Node>,
+    resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
+) -> Result<()> {
+    let mut tn = pg_query::protobuf::TypeName {
+        names: std::mem::take(names),
+        location: -1,
+        ..Default::default()
+    };
+    let resolved = resolve(&mut tn);
+    *names = tn.names;
+    resolved
+}
+
 /// A bare relation name in a string literal the statement turns into a
-/// `regclass`: a `::regclass` cast of one, or the first argument of the
+/// `regclass`:a `::regclass` cast of one, or the first argument of the
 /// sequence functions, which take a regclass. With its location.
 ///
 /// # Safety
@@ -775,6 +994,18 @@ fn not_on_path(name: &str, location: i32) -> Error {
 }
 
 pub(crate) fn relation_exists(key: &str) -> bool {
+    // Every unqualified name is looked for in the temp schema first, and
+    // nothing is there while the session holds no temp relation: answered
+    // without the lookups below, which a miss makes walk every relation.
+    if let Some(t) = temp_schema() {
+        if key.len() > t.len()
+            && key.starts_with(t.as_str())
+            && key.as_bytes()[t.len()] == b'.'
+            && !session_has_temp()
+        {
+            return false;
+        }
+    }
     RELATION_KEYS.with(|k| k.borrow().contains(key)) || crate::user_relation_named(key)
 }
 
@@ -802,12 +1033,38 @@ pub fn resolve_unqualified(name: &str) -> String {
     name.to_string()
 }
 
-/// The schema an unqualified CREATE lands in.
+/// The schema an unqualified CREATE lands in: the first the path names that
+/// exists (`recomputeNamespacePath`'s `activeCreationNamespace`). That may be
+/// `pg_catalog`, which is skipped only where it is implicit, so not in
+/// [`search_path`]. (`information_schema` is still skipped, RP-1394.)
 pub fn creation_schema() -> Result<String> {
-    search_path()
-        .into_iter()
-        .find(|s| schema_exists(s) && !matches!(s.as_str(), "pg_catalog" | "information_schema"))
+    creation_schema_on(search_path())
         .ok_or_else(|| Error::Sqlstate("3F000", "no schema has been selected to create in".into()))
+}
+
+/// `current_schema()`: the first schema of the path that exists
+/// (`fetch_search_path(false)`), `None` when none does.
+pub fn current_schema() -> Option<String> {
+    search_path().into_iter().find_map(|s| match s.as_str() {
+        "pg_temp" => temp_schema_in_use(),
+        _ => schema_exists(&s).then_some(s),
+    })
+}
+
+fn creation_schema_on(path: Vec<String>) -> Option<String> {
+    path.into_iter()
+        .find(|s| schema_exists(s) && s != "information_schema")
+}
+
+/// The key of a relation to be made in `pg_catalog`. One a system relation
+/// has keeps its bare name, which finds it (42P07); any other is refused
+/// once its name is known to be free, under its own key (`heap_create`).
+fn catalog_target_key(name: &str) -> String {
+    if crate::system_relation("pg_catalog", name).is_some() {
+        name.to_string()
+    } else {
+        relation_key("pg_catalog", name)
+    }
 }
 
 fn qualify_target(r: &mut RangeVar) -> Result<()> {
@@ -833,9 +1090,16 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
     }
     if r.schemaname.is_empty() {
         let schema = creation_schema()?;
-        if schema != "public" {
+        if schema == "pg_catalog" {
+            r.relname = catalog_target_key(&r.relname);
+        } else if schema != "public" {
             r.relname = relation_key(&schema, &r.relname);
         }
+        return Ok(());
+    }
+    if r.schemaname == "pg_catalog" {
+        r.relname = catalog_target_key(&r.relname);
+        r.schemaname.clear();
         return Ok(());
     }
     if is_builtin(&r.schemaname) {
@@ -1083,7 +1347,9 @@ pub fn qualify(node: &mut N) -> Result<()> {
     let path = search_path();
     let trivial = path_is_trivial(&path);
     let has_qualified = node_mentions_schema(node);
-    if trivial && !has_qualified {
+    // A path `pg_catalog` leads has nothing to rewrite but a CREATE's target.
+    let creates_in_catalog = || creation_schema_on(path.clone()).as_deref() == Some("pg_catalog");
+    if trivial && !has_qualified && !creates_in_catalog() {
         return Ok(());
     }
     // The CREATE target, handled first (and skipped by the general walk).
@@ -1104,8 +1370,22 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 }
             }
         }
+        // A foreign table is made in a schema as any table is.
+        N::CreateForeignTableStmt(c) => {
+            if let Some(r) = c.base_stmt.as_mut().and_then(|b| b.relation.as_mut()) {
+                qualify_target(r)?;
+                target = Some(r as *const _);
+            }
+        }
         N::CreateTableAsStmt(c) => {
             if let Some(r) = c.into.as_mut().and_then(|i| i.rel.as_mut()) {
+                qualify_target(r)?;
+                target = Some(r as *const _);
+            }
+        }
+        // `SELECT ... INTO t` is CREATE TABLE AS in other clothes.
+        N::SelectStmt(s) => {
+            if let Some(r) = s.into_clause.as_mut().and_then(|i| i.rel.as_mut()) {
                 qualify_target(r)?;
                 target = Some(r as *const _);
             }
@@ -1487,6 +1767,7 @@ fn node_mentions_schema(node: &N) -> bool {
         | N::RenameStmt(_)
         | N::AlterSeqStmt(_)
         | N::CreateStmt(_)
+        | N::CreateForeignTableStmt(_)
         | N::CreateSeqStmt(_)
         | N::ViewStmt(_)
         | N::CreateTableAsStmt(_)
@@ -1603,6 +1884,22 @@ mod tests {
                 "CREATE TABLE public.t (a int)"
             );
         });
+        // `pg_catalog` counts where the path names it, and only there
+        // (RP-1222); its relation is refused under the key it would have.
+        with_env("pg_catalog, public", &[], &[], || {
+            assert_eq!(creation_schema().unwrap(), "pg_catalog");
+            assert_eq!(
+                deparsed("create table t (a int)"),
+                "CREATE TABLE \"pg_catalog.t\" (a int)"
+            );
+        });
+        with_env("public, pg_catalog", &[], &[], || {
+            assert_eq!(creation_schema().unwrap(), "public");
+            assert_eq!(routine_search_path(), ["public", "pg_catalog"]);
+        });
+        with_env("public", &[], &[], || {
+            assert_eq!(routine_search_path(), ["pg_catalog", "public"]);
+        });
         with_env("nope", &[], &[], || {
             let mut node = pg_query::parse("create table t (a int)")
                 .unwrap()
@@ -1700,5 +1997,60 @@ mod tests {
                 "CREATE TABLE \"s.c\" (a int REFERENCES \"s.p\" (id))"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod relation_keys_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn defs(names: &[&str]) -> Arc<Vec<Arc<TableDef>>> {
+        Arc::new(
+            names
+                .iter()
+                .map(|n| {
+                    Arc::new(TableDef {
+                        name: n.to_string(),
+                        columns: Vec::new(),
+                        temp: n.starts_with("pg_temp_"),
+                        check_constraints: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        unique_constraints: Vec::new(),
+                        extra: bson::Document::new(),
+                        system_columns: Vec::new(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Found by a binary search over the sorted index of the names, and
+    /// by the built set without one, alike, whatever the definitions'
+    /// order (RP-1073).
+    #[test]
+    fn indexed_and_unindexed_definitions_answer_alike() {
+        let sorted = ["a", "pg_temp_3.t", "pg_temp_3.u", "s1.x", "z"];
+        let mut unsorted = sorted;
+        unsorted.reverse();
+        let index = std::sync::Arc::new(sorted.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        for (names, by_name) in [(&unsorted, true), (&unsorted, false), (&sorted, false)] {
+            let keys = RelationKeys {
+                tables: defs(names),
+                sorted: by_name.then(|| std::sync::Arc::clone(&index)),
+                views: vec!["v".into()],
+                ..RelationKeys::default()
+            };
+            for n in sorted.iter().chain(["v"].iter()) {
+                assert!(keys.contains(n), "{n} ({by_name})");
+            }
+            for n in ["b", "pg_temp_3", "pg_temp_4.t", ""] {
+                assert!(!keys.contains(n), "{n} ({by_name})");
+            }
+            assert!(keys.any_with_prefix("pg_temp_3."));
+            assert!(keys.any_with_prefix("s1."));
+            assert!(!keys.any_with_prefix("pg_temp_4."));
+            assert!(!keys.any_with_prefix("s2."));
+        }
     }
 }

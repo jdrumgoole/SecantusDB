@@ -15,8 +15,9 @@
 //! Modelled: the integers, oid, bool, `"char"`, the floats, numeric, date,
 //! time, timetz, the timestamps, interval, uuid, macaddr / macaddr8, inet /
 //! cidr, tid, pg_lsn, name, text / varchar / bpchar, bytea, money, bit /
-//! varbit, jsonb, arrays of any of those but bit / varbit, and
-//! the built-in ranges and multiranges, and named composites.
+//! varbit, json, xml, jsonb, the ranges and multiranges (built-in, or over
+//! a subtype this list holds), named composites, and arrays of any of
+//! those but bit / varbit.
 
 use std::cmp::Ordering;
 
@@ -41,6 +42,63 @@ pub(crate) fn compare(op: &str, a: &Bson, b: &Bson) -> Result<Bson> {
     if matches!(a, Bson::Null) || matches!(b, Bson::Null) {
         return Ok(Bson::Null);
     }
+    Ok(Bson::Boolean(decides(op, order(op, a, b)?)))
+}
+
+/// What `op` answers for two records `record_image_cmp` put in `order`.
+fn decides(op: &str, order: Ordering) -> bool {
+    use Ordering::{Equal, Greater, Less};
+    match op {
+        "*=" => order == Equal,
+        "*<>" => order != Equal,
+        "*<" => order == Less,
+        "*<=" => order != Greater,
+        "*>" => order == Greater,
+        _ => order != Less,
+    }
+}
+
+/// Two ROW constructors compared by `op`, as `make_row_comparison_op`
+/// builds it from each pair's `record op record`: `*=` is the pairs'
+/// `record_image_eq` ANDed, `*<>` their `record_image_ne` ORed, and the
+/// ordering operators a `RowCompareExpr`, which walks the pairs by
+/// `btrecordimagecmp` until one is unequal and is NULL at the first pair
+/// holding a NULL (the support function is strict). The typing has made
+/// every pair a row, or a row beside an untyped NULL (RP-1174).
+pub(crate) fn compare_rows(op: &str, a: &[Bson], b: &[Bson]) -> Result<Bson> {
+    let null = |x: &Bson, y: &Bson| matches!(x, Bson::Null) || matches!(y, Bson::Null);
+    if matches!(op, "*=" | "*<>") {
+        // AND stops at a false, OR at a true; a NULL pair leaves the
+        // answer NULL unless a later pair decides it.
+        let decisive = op == "*<>";
+        let mut unknown = false;
+        for (x, y) in a.iter().zip(b) {
+            if null(x, y) {
+                unknown = true;
+            } else if decides(op, order(op, x, y)?) == decisive {
+                return Ok(Bson::Boolean(decisive));
+            }
+        }
+        return Ok(if unknown {
+            Bson::Null
+        } else {
+            Bson::Boolean(!decisive)
+        });
+    }
+    for (x, y) in a.iter().zip(b) {
+        if null(x, y) {
+            return Ok(Bson::Null);
+        }
+        let o = order(op, x, y)?;
+        if o != Ordering::Equal {
+            return Ok(Bson::Boolean(decides(op, o)));
+        }
+    }
+    Ok(Bson::Boolean(matches!(op, "*<=" | "*>=")))
+}
+
+/// `record_image_cmp` of two non-NULL record values.
+fn order(op: &str, a: &Bson, b: &Bson) -> Result<Ordering> {
     let (Some(fa), Some(fb)) = (record_fields(a), record_fields(b)) else {
         return Err(Error::Unsupported(format!(
             "operator {op} on these operands"
@@ -71,6 +129,17 @@ pub(crate) fn compare(op: &str, a: &Bson, b: &Bson) -> Result<Bson> {
             (Bson::Null, Bson::Null) => Ordering::Equal,
             (Bson::Null, _) => Ordering::Greater,
             (_, Bson::Null) => Ordering::Less,
+            // `record_image_eq` compares a pair by `datum_image_eq`, which
+            // reads an `unknown` field (a bare literal in `row(1, 'a')`, a
+            // cstring of attlen -2) by its strlen; `record_image_cmp` has
+            // no case for one (RP-1174).
+            _ if t1 == "unknown" && matches!(op, "*=" | "*<>") => {
+                if crate::value_text(x) == crate::value_text(y) {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
             _ => match (image(x, &t1)?, image(y, &t2)?) {
                 (Image::ByValue(p), Image::ByValue(q)) => p.cmp(&q),
                 (Image::Bytes(p), Image::Bytes(q)) => {
@@ -89,15 +158,7 @@ pub(crate) fn compare(op: &str, a: &Bson, b: &Bson) -> Result<Bson> {
             "cannot compare record types with different numbers of columns".into(),
         ));
     }
-    use Ordering::{Greater, Less};
-    Ok(Bson::Boolean(match op {
-        "*=" => order == Ordering::Equal,
-        "*<>" => order != Ordering::Equal,
-        "*<" => order == Less,
-        "*<=" => order != Greater,
-        "*>" => order == Greater,
-        _ => order != Less,
-    }))
+    Ok(order)
 }
 
 /// 2000-01-01 00:00:00 UTC in microseconds since the Unix epoch.
@@ -156,6 +217,13 @@ fn image(v: &Bson, ty: &str) -> Result<Image> {
             Bson::String(s) => Image::Bytes(s.as_bytes().to_vec()),
             _ => return Err(refused()),
         },
+        // `json_in` and `xml_in` keep the input text as it was written
+        // (`cstring_to_text`), so `{"a":1}` and `{"a": 1}` differ.
+        "json" | "xml" => Image::Bytes(
+            crate::hashfn::text_of(v, ty)
+                .map_err(|_| refused())?
+                .into_bytes(),
+        ),
         "bytea" => match v {
             Bson::Binary(b) => Image::Bytes(b.bytes.clone()),
             _ => return Err(refused()),
@@ -274,10 +342,8 @@ fn image(v: &Bson, ty: &str) -> Result<Image> {
             let j = crate::json::parse(&t).map_err(|_| refused())?;
             Image::Bytes(jsonb_image(&j).ok_or_else(refused)?)
         }
-        t if RANGE_TYPES.iter().any(|(n, _)| *n == t) => {
-            Image::Bytes(range_image(v, t).ok_or_else(refused)?)
-        }
-        t if MULTIRANGE_TYPES.iter().any(|(n, _)| *n == t) => {
+        t if range_oid(t).is_some() => Image::Bytes(range_image(v, t).ok_or_else(refused)?),
+        t if multirange_oid(t).is_some() => {
             Image::Bytes(multirange_image(v, t).ok_or_else(refused)?)
         }
         t if crate::user_composite_fields(t).is_some() => {
@@ -355,11 +421,13 @@ fn pad_to(out: &mut Vec<u8>, base: usize, align: usize) {
 /// MAXALIGN, then the present elements, each at its type's alignment.
 /// A varlena element keeps the 4-byte header `array_in` and `ARRAY[]` give
 /// it (`(size << 2)`, little-endian), measured on PostgreSQL 15.19:
-/// `row('{b}'::text[]) *< row('{<63 a>}'::text[])` is false.
+/// `row('{b}'::text[]) *< row('{<63 a>}'::text[])` is false. So does a
+/// range, multirange or composite element: `range_serialize`,
+/// `make_multirange` and `heap_form_tuple` build each with a 4-byte header.
 fn array_image(v: &Bson, elem: &str) -> Option<Vec<u8>> {
     let (oid, len, align) = match fixed_element(elem).or_else(|| fixed_byref_element(elem)) {
         Some(f) => f,
-        None => (varlena_element(elem)?, 0, 4),
+        None => (varlena_oid(elem)?, 0, varlena_align(elem)?),
     };
     let dims = crate::arrays::dim_lengths(&crate::arrays::strip(v));
     let lbs = crate::arrays::lower_bounds(v);
@@ -423,9 +491,10 @@ const HEAP_HASVARWIDTH: u16 = 0x0002;
 /// the fields as `heap_fill_tuple` lays them: a by-value or fixed-length
 /// field at its alignment, a varlena of at most 126 data bytes with a
 /// 1-byte header and no alignment, a longer one aligned with its 4-byte
-/// header. Offsets count from the tuple's start. A composite whose type
-/// carries a dropped attribute is not told apart here (the planner keeps
-/// only the live fields).
+/// header. Offsets count from the tuple's start. A type with a dropped
+/// attribute keeps its slot: `t_infomask2` counts it, and the NULL bitmap
+/// always marks it absent, as `heap_form_tuple` builds the value from the
+/// type's whole `TupleDesc` (measured on PostgreSQL 15.20).
 fn composite_image(v: &Bson, ty: &str) -> Option<Vec<u8>> {
     let oid = crate::user_composite_oid(ty)?;
     let defs = crate::user_composite_fields(ty)?;
@@ -433,8 +502,12 @@ fn composite_image(v: &Bson, ty: &str) -> Option<Vec<u8>> {
     if fields.len() != defs.len() {
         return None;
     }
-    let natts = fields.len();
-    let has_nulls = fields.iter().any(|f| matches!(f, Bson::Null));
+    let (attnums, natts) = match crate::user_composite_slots(ty) {
+        Some((attnums, natts)) if attnums.len() == fields.len() => (attnums, natts),
+        Some(_) => return None,
+        None => ((1..=fields.len()).collect(), fields.len()),
+    };
+    let has_nulls = natts > fields.len() || fields.iter().any(|f| matches!(f, Bson::Null));
     let bitmap = if has_nulls { natts.div_ceil(8) } else { 0 };
     let hoff = (23 + bitmap).div_ceil(8) * 8;
     let mut data: Vec<u8> = Vec::new();
@@ -471,9 +544,10 @@ fn composite_image(v: &Bson, ty: &str) -> Option<Vec<u8>> {
     out.push(hoff as u8);
     if has_nulls {
         let mut bits = vec![0u8; bitmap];
-        for (i, f) in fields.iter().enumerate() {
+        for (f, n) in fields.iter().zip(&attnums) {
             if !matches!(f, Bson::Null) {
-                bits[i / 8] |= 1 << (i % 8);
+                let i = n.checked_sub(1)?;
+                *bits.get_mut(i / 8)? |= 1 << (i % 8);
             }
         }
         out.extend(bits);
@@ -498,18 +572,38 @@ fn varlena_align(t: &str) -> Option<usize> {
     if crate::user_composite_fields(t).is_some() {
         return Some(8);
     }
-    // A range or multirange is aligned as its subtype.
-    let is_range = RANGE_TYPES
-        .iter()
-        .chain(MULTIRANGE_TYPES)
-        .any(|(n, _)| *n == t);
-    is_range.then(|| {
-        if t.starts_with("int8") || t.starts_with("ts") {
-            8
-        } else {
-            4
-        }
+    // A range or multirange is double-aligned when its subtype is, else
+    // int-aligned (`DefineRange`).
+    let range = if multirange_oid(t).is_some() {
+        crate::range::multirange_member(t)?
+    } else {
+        t.to_string()
+    };
+    range_oid(&range)?;
+    let (elem, _) = crate::range::range_element(&range)?;
+    Some(if subtype_align(&canonical(&elem))? == 8 {
+        8
+    } else {
+        4
     })
+}
+
+/// A type's `typalign`, for a type whose image `image` models.
+fn subtype_align(t: &str) -> Option<usize> {
+    match fixed_element(t).or_else(|| fixed_byref_element(t)) {
+        Some((_, _, align)) => Some(align),
+        None => varlena_align(t),
+    }
+}
+
+/// The `pg_type` oid of a varlena type whose image `image` models: an
+/// element type of [`varlena_element`], a range or multirange, or a named
+/// composite.
+fn varlena_oid(t: &str) -> Option<u32> {
+    varlena_element(t)
+        .or_else(|| range_oid(t))
+        .or_else(|| multirange_oid(t))
+        .or_else(|| u32::try_from(crate::user_composite_oid(t)?).ok())
 }
 
 /// The `pg_type` oid of a varlena element type with int alignment whose
@@ -524,6 +618,8 @@ fn varlena_element(ty: &str) -> Option<u32> {
         "cidr" => 650,
         "inet" => 869,
         "jsonb" => 3802,
+        "json" => 114,
+        "xml" => 142,
         _ => return None,
     })
 }
@@ -641,12 +737,32 @@ const RANGE_TYPES: &[(&str, u32)] = &[
     ("int8range", 3926),
 ];
 
+/// A range type's oid: a built-in one, or one `CREATE TYPE ... AS RANGE`
+/// made.
+fn range_oid(ty: &str) -> Option<u32> {
+    match RANGE_TYPES.iter().find(|(n, _)| *n == ty) {
+        Some((_, oid)) => Some(*oid),
+        None => u32::try_from(crate::user_range_oid(ty)?).ok(),
+    }
+}
+
+/// A multirange type's oid: a built-in one, or the one made beside a user
+/// range.
+fn multirange_oid(ty: &str) -> Option<u32> {
+    match MULTIRANGE_TYPES.iter().find(|(n, _)| *n == ty) {
+        Some((_, oid)) => Some(*oid),
+        None => u32::try_from(crate::user_multirange_oid(ty)?).ok(),
+    }
+}
+
 /// A `RangeType`'s varlena data (`range_serialize`): the range type's oid,
-/// each finite bound at its subtype's alignment (a numeric bound with a
-/// one-byte short header, unaligned), then the flags byte (`EMPTY` 0x01,
-/// `LB_INC` 0x02, `UB_INC` 0x04, `LB_INF` 0x08, `UB_INF` 0x10).
+/// each finite bound as `datum_write` lays it (a by-value or fixed-length
+/// bound at its subtype's alignment; a varlena one of at most 126 data
+/// bytes with a one-byte short header, unaligned; a longer one aligned with
+/// its 4-byte header), then the flags byte (`EMPTY` 0x01, `LB_INC` 0x02,
+/// `UB_INC` 0x04, `LB_INF` 0x08, `UB_INF` 0x10).
 fn range_image(v: &Bson, ty: &str) -> Option<Vec<u8>> {
-    let oid = RANGE_TYPES.iter().find(|(n, _)| *n == ty)?.1;
+    let oid = range_oid(ty)?;
     let Bson::String(text) = v else { return None };
     let r = crate::range::parse_stored(text).ok()?;
     let mut out = oid.to_le_bytes().to_vec();
@@ -660,6 +776,7 @@ fn range_image(v: &Bson, ty: &str) -> Option<Vec<u8>> {
 /// header), and returns the flags byte.
 fn range_bounds(r: &crate::range::Range, ty: &str, out: &mut Vec<u8>) -> Option<u8> {
     let (elem, _) = crate::range::range_element(ty)?;
+    let elem = canonical(&elem);
     let mut flags = 0u8;
     if r.empty {
         return Some(0x01);
@@ -675,20 +792,35 @@ fn range_bounds(r: &crate::range::Range, ty: &str, out: &mut Vec<u8>) -> Option<
         if inc {
             flags |= inc_flag;
         }
-        if elem == "numeric" {
-            let n = numeric_image(b)?;
-            out.push((((n.len() + 1) << 1) | 1) as u8);
-            out.extend(n);
-        } else {
-            let (_, len, align) = fixed_element(&elem)?;
+        if let Some((_, len, align)) = fixed_element(&elem).or_else(|| fixed_byref_element(&elem)) {
             let value = match elem.as_str() {
                 "int4" | "int8" => Bson::Int64(b.parse().ok()?),
                 "date" => Bson::String(b.clone()),
-                _ => crate::cast_value(Bson::String(b.clone()), "timestamp").ok()?,
+                "timestamp" | "timestamptz" => {
+                    crate::cast_value(Bson::String(b.clone()), "timestamp").ok()?
+                }
+                _ => crate::cast_value(Bson::String(b.clone()), &elem).ok()?,
             };
             pad_to(out, 4, align);
             out.extend(fixed_bytes(&value, &elem, len)?);
+            continue;
         }
+        let data = if elem == "numeric" {
+            numeric_image(b)?
+        } else {
+            let value = crate::cast_value(Bson::String(b.clone()), &elem).ok()?;
+            match image(&value, &elem).ok()? {
+                Image::Bytes(d) => d,
+                Image::ByValue(_) => return None,
+            }
+        };
+        if data.len() < 0x7f {
+            out.push((((data.len() + 1) << 1) | 1) as u8);
+        } else {
+            pad_to(out, 4, varlena_align(&elem)?);
+            out.extend((((data.len() + 4) as u32) << 2).to_le_bytes());
+        }
+        out.extend(data);
     }
     Some(flags)
 }
@@ -714,15 +846,11 @@ const MULTIRANGE_TYPES: &[(&str, u32)] = &[
 fn multirange_image(v: &Bson, ty: &str) -> Option<Vec<u8>> {
     const STRIDE: usize = 4;
     const OFF_BIT: u32 = 0x8000_0000;
-    let oid = MULTIRANGE_TYPES.iter().find(|(n, _)| *n == ty)?.1;
+    let oid = multirange_oid(ty)?;
     let Bson::String(text) = v else { return None };
     let member = crate::range::multirange_member(ty)?;
     let (elem, _) = crate::range::range_element(&member)?;
-    let align = if elem == "numeric" {
-        4
-    } else {
-        fixed_element(&elem)?.2
-    };
+    let align = subtype_align(&canonical(&elem))?;
     let members = crate::range::multirange_from_text(text, ty).ok()?;
     let n = members.len();
     let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(n);
@@ -829,7 +957,7 @@ fn numeric_image(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{jsonb_image, multirange_image, numeric_image};
+    use super::{array_image, composite_image, jsonb_image, multirange_image, numeric_image};
 
     fn jsonb(text: &str) -> Vec<u8> {
         jsonb_image(&crate::json::parse(text).unwrap()).unwrap()
@@ -883,6 +1011,23 @@ mod tests {
         assert_eq!(img, want);
     }
 
+    /// An array of ranges: the int4range oid as its element type, then the
+    /// element with the 4-byte header `range_serialize` gave it -- the
+    /// range's oid, its two int4 bounds and the flags byte.
+    #[test]
+    fn range_array_elements_keep_their_header() {
+        let v = bson::Bson::Array(vec![bson::Bson::String("[1,3)".into())]);
+        let img = array_image(&v, "int4range").unwrap();
+        let mut want: Vec<u8> = [1i32, 0, 3904, 1, 1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        want.extend((((4 + 13) as u32) << 2).to_le_bytes());
+        want.extend([3904u32, 1, 3].iter().flat_map(|w| w.to_le_bytes()));
+        want.push(0x02);
+        assert_eq!(img, want);
+    }
+
     /// The bytes `make_result`'s short format lays out for each value on a
     /// little-endian machine (`numeric.c`'s NUMERIC_SHORT header bits).
     #[test]
@@ -900,5 +1045,77 @@ mod tests {
         );
         // 0.0001: weight -1, digit 1.
         assert_eq!(numeric_image("0.0001"), Some(vec![0x7F, 0x82, 1, 0]));
+    }
+    #[test]
+    fn composite_images_keep_a_dropped_attribute_slot() {
+        // `create type cx as (a int, b int, c text); alter type cx drop
+        // attribute b`: attnums 1 and 3, natts 3.
+        crate::set_user_composites(vec![(
+            "cx".to_string(),
+            90001,
+            vec![
+                ("a".to_string(), "int4".to_string()),
+                ("c".to_string(), "text".to_string()),
+            ],
+        )]);
+        crate::defer_user_composite_slots(|| {
+            [("cx".to_string(), (vec![1, 3], 3))].into_iter().collect()
+        });
+        let record = |a: bson::Bson| {
+            bson::Bson::Document(bson::doc! {
+                crate::RECORD_KEY: [a, "a"],
+            })
+        };
+        let full = composite_image(&record(bson::Bson::Int32(1)), "cx").unwrap();
+        // t_infomask2 counts three attributes; HEAP_HASNULL | HEAP_HASVARWIDTH.
+        assert_eq!(&full[14..16], &3u16.to_le_bytes());
+        assert_eq!(&full[16..18], &3u16.to_le_bytes());
+        // t_hoff 24, and the bitmap marks attnums 1 and 3 only.
+        assert_eq!(full[18], 24);
+        assert_eq!(full[19], 0b101);
+        let null_a = composite_image(&record(bson::Bson::Null), "cx").unwrap();
+        assert_eq!(null_a[19], 0b100);
+        // So `row(null, 'a')::cx` images below `row(1, 'a')::cx`.
+        assert!(null_a < full);
+    }
+
+    /// `make_row_comparison_op` over two ROW constructors whose fields are
+    /// records: `*=` ANDs the pairs' `record_image_eq` (a false decides
+    /// past a NULL), `*<>` ORs their `record_image_ne`, and an ordering
+    /// operator is a RowCompareExpr, NULL at the first pair holding a NULL
+    /// and decided by the first unequal pair before it (RP-1174).
+    #[test]
+    fn row_constructors_compare_pair_by_pair() {
+        use super::compare_rows;
+        use bson::{doc, Bson};
+        let rec = |x: i32| {
+            Bson::Document(doc! {
+                crate::RECORD_KEY: [Bson::Int32(x)],
+                crate::RECORD_TYPES_KEY: ["int4"],
+            })
+        };
+        let (one, two, null) = (rec(1), rec(2), Bson::Null);
+        let go = |op: &str, a: &[&Bson], b: &[&Bson]| {
+            let own = |v: &[&Bson]| v.iter().map(|x| (*x).clone()).collect::<Vec<_>>();
+            compare_rows(op, &own(a), &own(b)).unwrap()
+        };
+        assert_eq!(
+            go("*=", &[&null, &one], &[&one, &two]),
+            Bson::Boolean(false)
+        );
+        assert_eq!(go("*=", &[&null, &one], &[&one, &one]), Bson::Null);
+        assert_eq!(
+            go("*<>", &[&null, &one], &[&one, &two]),
+            Bson::Boolean(true)
+        );
+        assert_eq!(go("*<>", &[&one, &null], &[&one, &one]), Bson::Null);
+        assert_eq!(
+            go("*<", &[&one, &null], &[&two, &null]),
+            Bson::Boolean(true)
+        );
+        assert_eq!(go("*<", &[&one, &null], &[&one, &two]), Bson::Null);
+        assert_eq!(go("*<=", &[&one, &two], &[&one, &two]), Bson::Boolean(true));
+        assert_eq!(go("*<", &[&one, &two], &[&one, &two]), Bson::Boolean(false));
+        assert_eq!(go("*>=", &[&two], &[&one]), Bson::Boolean(true));
     }
 }

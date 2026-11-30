@@ -117,3 +117,29 @@ def test_every_rust_item_has_an_id_and_a_check() -> None:
             seen.add(item.id)
     assert not missing, "items without Backlog-ID / Verify: " + ", ".join(missing)
     assert not dupes, "duplicate Backlog-IDs: " + ", ".join(dupes)
+
+
+# A Verify entry is a pytest node id: a test file under tests/, then
+# `::`-separated names, then at most a parametrize id in brackets at the end.
+NODE_ID = re.compile(r"^tests/[\w/.-]+\.py(::\w+)*(\[[^\]]*\])?$")
+
+
+def test_every_verify_entry_is_a_node_id() -> None:
+    """`Verify:` names gap tests as comma-separated node ids, or says
+    `none -- <reason>`. Prose after an id splits on its commas into ids
+    that collect nothing: RP-1514's `(intermittent: run the whole file
+    serially, repeatedly)` made the verify run collect no tests and report
+    every RP item BROKEN (PR #3329, 2026-11-30)."""
+    import sys
+
+    sys.path.insert(0, str(TASKS.parent))
+    from tools import backlog
+
+    bad = [
+        f"{name}:{item.line} {item.id}: {test!r}"
+        for name in backlog.FILES
+        for item in backlog.parse(name)
+        for test in item.tests
+        if not NODE_ID.match(test)
+    ]
+    assert not bad, "Verify entries that are not node ids:\n" + "\n".join(bad)

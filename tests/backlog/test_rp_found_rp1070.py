@@ -1,0 +1,281 @@
+"""Gap tests of divergences found while working RP-1070 (EXPLAIN over an
+indexed `=` ANDed with a filter), on a `char(5)` column:
+
+- An `IN` list's array was printed as `ARRAY['x1'::bpchar, ...]` where
+  `eval_const_expressions` folds it to one array constant,
+  `'{x1,x2}'::bpchar[]` (RP-1311, fixed).
+- An `ARRAY[...]::bpchar[]` written as such is still printed unfolded,
+  `(ARRAY['x1'::text, 'x2'::text])::bpchar[]` (RP-1312).
+- A range against a constant with trailing blanks is estimated from the
+  constant trimmed, where `convert_string_datum` reads the datum as
+  written: 981 rows where 15.20 estimates 982 (RP-1313).
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8
+(2026-11-29) over the same 2,000 analysed rows.
+
+And, measured the same way on 2026-11-30, while a text key's correlation
+was made to price its index scans (each test names its table's rows):
+
+- A unique index's size was modelled as if its keys had been inserted in
+  order, where the B-tree model holds its real pages (RP-1498, fixed).
+- EXPLAIN does not price a comparison of an indexed `name` column
+  (RP-1499), one of a column under an ICU collation (RP-1500), an indexed
+  array's `=` ANDed with a filter (RP-1501), a join of keys of two
+  collations where one is indexed (RP-1502), or a GROUP BY of an indexed
+  text column (RP-1503).
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+
+import psycopg
+import pytest
+
+from tests.backlog.test_rp_batch26 import _dsn
+
+
+@pytest.fixture(scope="module")
+def dsn(rust_pg: object) -> Iterator[str]:
+    yield _dsn(rust_pg) + " dbname=postgres"
+
+
+def _plans(dsn: str, queries: list[str]) -> list[list[str]]:
+    t = f"cr_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {t} (c char(5), b int)")
+        try:
+            c.execute(f"insert into {t} select 'x'||i, i from generate_series(1, 2000) i")
+            c.execute(f"analyze {t}")
+            return [
+                [r[0] for r in c.execute(f"explain {q.format(t=t)}").fetchall()] for q in queries
+            ]
+        finally:
+            c.execute(f"drop table {t}")
+
+
+@pytest.mark.backlog_fixed("RP-1311")
+def test_explain_folds_a_bpchar_in_list(dsn: str) -> None:
+    """A `char(n)` column's `IN` / `NOT IN` list was folded to one array
+    constant, its blanks and NULLs printed as `array_out` prints them."""
+    plans = _plans(
+        dsn,
+        [
+            "select b from {t} where c in ('x1','x2 ')",
+            "select b from {t} where c not in ('x1','x2')",
+            "(costs off) select b from {t} where c in ('x1', null)",
+        ],
+    )
+    # 15.20.
+    assert [p[1:] for p in plans] == [
+        ["  Filter: (c = ANY ('{x1,\"x2 \"}'::bpchar[]))"],
+        ["  Filter: (c <> ALL ('{x1,x2}'::bpchar[]))"],
+        ["  Filter: (c = ANY ('{x1,NULL}'::bpchar[]))"],
+    ]
+    assert plans[0][0].endswith("(cost=0.00..36.00 rows=2 width=4)")
+    assert plans[1][0].endswith("(cost=0.00..36.00 rows=1998 width=4)")
+
+
+@pytest.mark.backlog("RP-1312")
+def test_explain_folds_an_array_cast_to_bpchar(dsn: str) -> None:
+    """`= any(array[...]::bpchar[])` is one array constant once folded."""
+    [plan] = _plans(dsn, ["select b from {t} where c = any(array['x1','x2']::bpchar[])"])
+    # 15.20.
+    assert plan[1:] == ["  Filter: (c = ANY ('{x1,x2}'::bpchar[]))"]
+
+
+@pytest.mark.backlog("RP-1313")
+def test_range_estimate_reads_the_constant_as_written(dsn: str) -> None:
+    """The constant's trailing blanks place it in its histogram bin."""
+    [plan] = _plans(dsn, ["select b from {t} where c >= 'x19  '"])
+    # 15.20.
+    assert plan == [
+        plan[0].split("  (")[0] + "  (cost=0.00..36.00 rows=982 width=4)",
+        "  Filter: (c >= 'x19  '::bpchar)",
+    ]
+
+
+def _explain(dsn: str, tables: dict[str, list[str]], query: str) -> list[str]:
+    """`query`'s EXPLAIN over `tables` (each name's setup, then ANALYZE);
+    `{a}` and `{b}` are the tables' names, shown as `a` and `b`."""
+    names = {k: f"{k}_{uuid.uuid4().hex[:8]}" for k in tables}
+    with psycopg.connect(dsn, autocommit=True) as c:
+        try:
+            for k, setup in tables.items():
+                for stmt in setup:
+                    c.execute(stmt.format(t=names[k]))
+                c.execute(f"analyze {names[k]}")
+            lines = [r[0] for r in c.execute(f"explain {query.format(**names)}").fetchall()]
+        finally:
+            for name in names.values():
+                c.execute(f"drop table if exists {name}")
+    for k, name in names.items():
+        lines = [line.replace(name, k) for line in lines]
+    return lines
+
+
+_SHUFFLED = [
+    "create table {t} (a int primary key, b int)",
+    "insert into {t} select (i * 7919) % 5003, i from generate_series(1, 5000) i",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1498")
+def test_a_unique_index_is_priced_at_its_real_size(dsn: str) -> None:
+    """A unique index whose keys were not inserted in order has fuller or
+    emptier leaves than `btree_size` assumes, and its scans were priced
+    from that size: the B-tree model's pages are PostgreSQL's."""
+    ranged = _explain(dsn, {"a": _SHUFFLED}, "select b from {a} where a < 500 and b < 0")
+    # 15.20.
+    assert ranged == [
+        "Bitmap Heap Scan on a  (cost=16.03..46.51 rows=1 width=4)",
+        "  Recheck Cond: (a < 500)",
+        "  Filter: (b < 0)",
+        "  ->  Bitmap Index Scan on a_pkey  (cost=0.00..16.02 rows=499 width=0)",
+        "        Index Cond: (a < 500)",
+    ]
+    ordered = _explain(dsn, {"a": _SHUFFLED}, "select b from {a} order by a limit 10")
+    assert ordered == [
+        "Limit  (cost=0.28..0.78 rows=10 width=8)",
+        "  ->  Index Scan using a_pkey on a  (cost=0.28..251.28 rows=5000 width=8)",
+    ]
+
+
+_TEXT_PK = [
+    "create table {t} (a text primary key, b int)",
+    "insert into {t} select 'x'||i, i from generate_series(1, 2000) i",
+]
+_C_TEXT = [
+    'create table {t} (t text collate "C", b int)',
+    "create index on {t}(t)",
+    "insert into {t} select 'x'||lpad(i::text, 5, '0'), i from generate_series(1, 5000) i",
+]
+_TWO_COLLATIONS = "select {a}.b from {a} join {b} on {a}.a = {b}.t where {b}.b = 5"
+
+
+@pytest.mark.backlog_fixed("RP-1070")
+def test_a_join_never_probes_an_index_of_another_collation(dsn: str) -> None:
+    """A join under `"C"` cannot read a default-collation index
+    (`IndexCollMatchesExprColl`): 15.20's plan is a Hash Join, never a
+    nested loop probing the text primary key."""
+    plan = _explain(dsn, {"a": _TEXT_PK, "b": _C_TEXT}, "(costs off) " + _TWO_COLLATIONS)
+    # 15.20.
+    assert plan[0] == "Hash Join"
+    assert plan[2:] == [
+        "  ->  Seq Scan on a",
+        "  ->  Hash",
+        "        ->  Seq Scan on b",
+        "              Filter: (b = 5)",
+    ]
+
+
+@pytest.mark.backlog("RP-1499")
+def test_explain_prices_an_indexed_name_column(dsn: str) -> None:
+    """A `name` column's comparison is estimated from its statistics."""
+    plan = _explain(
+        dsn,
+        {
+            "a": [
+                "create table {t} (n name, b int)",
+                "create index {t}_n on {t}(n)",
+                "insert into {t} select 'n'||(i%200), i from generate_series(1, 2000) i",
+            ]
+        },
+        "select b from {a} where n = 'n1' and b < 0",
+    )
+    # 15.20.
+    assert plan == [
+        "Bitmap Heap Scan on a  (cost=4.35..24.30 rows=1 width=4)",
+        "  Recheck Cond: (n = 'n1'::name)",
+        "  Filter: (b < 0)",
+        "  ->  Bitmap Index Scan on a_n  (cost=0.00..4.35 rows=10 width=0)",
+        "        Index Cond: (n = 'n1'::name)",
+    ]
+
+
+@pytest.mark.backlog("RP-1500")
+def test_explain_prices_an_icu_collated_column(dsn: str) -> None:
+    """A text column under an ICU collation is estimated from its
+    statistics, ordered by that collation."""
+    plan = _explain(
+        dsn,
+        {
+            "a": [
+                'create table {t} (t text collate "en-x-icu", b int)',
+                "create index {t}_t on {t}(t)",
+                "insert into {t} select 'x'||(i%100), i from generate_series(1, 2000) i",
+            ]
+        },
+        "select b from {a} where t = 'x1' and b < 0",
+    )
+    # 15.20.
+    assert plan == [
+        "Bitmap Heap Scan on a  (cost=4.43..13.73 rows=1 width=4)",
+        "  Recheck Cond: (t = 'x1'::text)",
+        "  Filter: (b < 0)",
+        "  ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "        Index Cond: (t = 'x1'::text)",
+    ]
+
+
+@pytest.mark.backlog("RP-1501")
+def test_explain_array_key_with_a_filter(dsn: str) -> None:
+    """An indexed array's `=` ANDed with a filter is a Bitmap Heap Scan,
+    its condition the index's."""
+    plan = _explain(
+        dsn,
+        {
+            "a": [
+                "create table {t} (t int[], b int)",
+                "create index {t}_t on {t}(t)",
+                "insert into {t} select array[i%100, 1], i from generate_series(1, 2000) i",
+            ]
+        },
+        "select b from {a} where t = array[1, 1] and b < 0",
+    )
+    # 15.20.
+    assert plan == [
+        "Bitmap Heap Scan on a  (cost=4.43..22.62 rows=1 width=4)",
+        "  Recheck Cond: (t = '{1,1}'::integer[])",
+        "  Filter: (b < 0)",
+        "  ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "        Index Cond: (t = '{1,1}'::integer[])",
+    ]
+
+
+@pytest.mark.backlog("RP-1502")
+def test_explain_prices_a_join_of_two_collations(dsn: str) -> None:
+    """The join's collation is `"C"`, which only `b`'s index shares."""
+    plan = _explain(dsn, {"a": _TEXT_PK, "b": _C_TEXT}, _TWO_COLLATIONS)
+    # 15.20.
+    assert plan == [
+        "Hash Join  (cost=90.51..129.02 rows=1 width=4)",
+        "  Hash Cond: ((a.a)::text = b.t)",
+        "  ->  Seq Scan on a  (cost=0.00..31.00 rows=2000 width=9)",
+        "  ->  Hash  (cost=90.50..90.50 rows=1 width=7)",
+        "        ->  Seq Scan on b  (cost=0.00..90.50 rows=1 width=7)",
+        "              Filter: (b = 5)",
+    ]
+
+
+@pytest.mark.backlog("RP-1503")
+def test_explain_prices_a_group_by_of_indexed_text(dsn: str) -> None:
+    """A HashAggregate over an indexed text key is priced."""
+    plan = _explain(
+        dsn,
+        {
+            "a": [
+                "create table {t} (t text, b int)",
+                "create index {t}_t on {t}(t)",
+                "insert into {t} select 'x'||(i%100), i from generate_series(1, 2000) i",
+            ]
+        },
+        "select t, count(*) from {a} group by t",
+    )
+    # 15.20.
+    assert plan == [
+        "HashAggregate  (cost=39.00..40.00 rows=100 width=11)",
+        "  Group Key: t",
+        "  ->  Seq Scan on a  (cost=0.00..29.00 rows=2000 width=3)",
+    ]

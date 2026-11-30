@@ -37,11 +37,14 @@ def _count(path: Path, prefix: str) -> int:
     return sum(1 for p in path.iterdir() if p.name.startswith(prefix) and p.suffix == ".wt")
 
 
-@pytest.mark.backlog("RP-1074")
+@pytest.mark.backlog_fixed("RP-1074")
 def test_a_table_is_its_own_collection_table(tmp_path: Path) -> None:
     """A table is stored as mongod stores a collection: its own
     `collection-<UUID>.wt` table, and an `index-<UUID>.wt` table for its
-    PRIMARY KEY (the `_id_` index)."""
+    PRIMARY KEY (the `_id_` index). The first `CREATE TABLE` of a store
+    added three more collections and their indexes (the heap and B-tree
+    page maps and the oid counter), made lazily where PostgreSQL's `initdb`
+    makes every catalog; they are made at server start now."""
     from tests.test_rust_pgserver_slice import _Server
 
     base = tmp_path / "base"
@@ -101,11 +104,12 @@ def test_a_catalog_has_a_file(pg: Any) -> None:
     ) == ("ok", [(True, True)])
 
 
-@pytest.mark.backlog("RP-1076")
+@pytest.mark.backlog_fixed("RP-1076")
 def test_each_sequence_has_its_own_file(pg: Any) -> None:
     """A sequence is a relation of its own in PostgreSQL 15.19, with its own
-    file; here every sequence's state is a row of one shared collection, so
-    two sequences name the same file."""
+    file; every sequence's state was a row of one shared collection, so two
+    sequences named the same file. Each now keeps its state in its own
+    relation, `__sql_seq_<oid>__`."""
     pg.execute("create sequence fp_s1")
     pg.execute("create sequence fp_s2")
     try:
@@ -133,3 +137,20 @@ def test_relation_filenode(pg: Any) -> None:
     finally:
         pg.execute("drop view fp_v")
         pg.execute("drop table fp_t")
+
+
+@pytest.mark.backlog_fixed("RP-1135")
+def test_filepath_of_a_relation_the_open_transaction_created(pg: Any) -> None:
+    """PostgreSQL 15.20 names the file of a table and of its primary key
+    created in the open transaction (the creating transaction sees its own
+    catalog rows); this server answered NULL for both until the CREATE
+    committed, because `pg_relation_filepath` did not read through the open
+    block as the size functions do, and the storage looked the table up in
+    a session of its own."""
+    with pg.transaction(force_rollback=True):
+        pg.execute("create table fp_tx (id int primary key)")
+        assert pg_answer(
+            pg,
+            "select pg_relation_filepath('fp_tx') is not null,"
+            " pg_relation_filepath('fp_tx_pkey') is not null",
+        ) == ("ok", [(True, True)])

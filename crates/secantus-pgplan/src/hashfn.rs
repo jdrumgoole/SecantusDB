@@ -207,13 +207,13 @@ fn clock_micros(s: &str) -> Result<i64> {
 }
 
 /// A `time` as microseconds since midnight.
-pub(crate) fn time_micros(v: &Bson) -> Result<i64> {
+pub fn time_micros(v: &Bson) -> Result<i64> {
     clock_micros(&text_of(v, "time")?)
 }
 
 /// A `timetz` as PostgreSQL holds it: microseconds since midnight in its
 /// own zone, and the zone in seconds WEST of Greenwich.
-pub(crate) fn timetz_parts(v: &Bson) -> Result<(i64, i32)> {
+pub fn timetz_parts(v: &Bson) -> Result<(i64, i32)> {
     let t = text_of(v, "timetz")?;
     let at = t.rfind(['+', '-']).unwrap_or(t.len());
     let (clock, zone) = t.split_at(at);
@@ -235,7 +235,7 @@ fn timestamp_micros(v: &Bson) -> Result<i64> {
 
 /// `inet`'s in-memory bytes: family (2 for IPv4, 3 for IPv6), the prefix
 /// length, then the address.
-pub(crate) fn inet_bytes(text: &str) -> Result<Vec<u8>> {
+pub fn inet_bytes(text: &str) -> Result<Vec<u8>> {
     let (addr, bits) = match text.split_once('/') {
         Some((a, b)) => (a, Some(parse::<u8>(b, "inet")?)),
         None => (text, None),

@@ -29,6 +29,7 @@
 //! subquery's re-scan.
 
 use super::*;
+use secantus_pgplan::SubSource;
 
 /// The bytes of right-side rows a streamed join holds in memory.
 pub(crate) fn join_inner_bytes() -> usize {
@@ -1231,21 +1232,110 @@ impl PgHandler {
         ))))
     }
 
-    /// An aggregate's input when it is a join this streams: the joined rows
-    /// through the aggregate's WHERE, each batch encoded for the bounded
-    /// aggregates' sink. `None` where the materialised path applies.
+    /// An aggregate's input when it is a join this streams, or plain
+    /// subqueries over one: the joined rows through each subquery's WHERE
+    /// and select list, then the aggregate's WHERE. `None` where the
+    /// materialised path applies.
     pub(crate) fn join_aggregate_source<'a>(
         &self,
         agg: &'a secantus_pgplan::Aggregate,
     ) -> PgWireResult<Option<JoinFeed<'a>>> {
-        let Some(sub) = agg.sub.as_ref() else {
-            return Ok(None);
+        let mut layers = Vec::new();
+        let source = if let Some(join) = agg.join.as_ref() {
+            self.narrow_source(join)?
+        } else if let Some(sub) = agg.sub.as_ref() {
+            let mut at: &SubSource = sub;
+            loop {
+                let Statement::Select(sel) = at.plan.as_ref() else {
+                    break self.prepared_join_rows(&at.plan)?.map(FeedSource::General);
+                };
+                if !plain_projection(sel) {
+                    return Ok(None);
+                }
+                if let Some(inner) = sel.sub.as_ref() {
+                    layers.push(self.feed_layer(sel, &inner.def, at));
+                    at = inner;
+                } else if let Some(join) = sel.join.as_ref() {
+                    let def = secantus_pgplan::join_output_def(join, &|n| self.lookup(n))
+                        .map_err(|e| Self::err(&e))?;
+                    layers.push(self.feed_layer(sel, &def, at));
+                    break self.narrow_source(join)?;
+                } else {
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
         };
-        Ok(self.prepared_join_rows(&sub.plan)?.map(|p| JoinFeed {
-            prepared: Some(p),
-            spooled: None,
+        // Innermost first, as the rows pass through them.
+        layers.reverse();
+        Ok(source.map(|source| JoinFeed {
+            source,
+            layers,
             filter: &agg.filter,
         }))
+    }
+
+    fn narrow_source<'a>(
+        &self,
+        join: &'a secantus_pgplan::JoinSelect,
+    ) -> PgWireResult<Option<FeedSource<'a>>> {
+        Ok(self
+            .prepared_narrow(join)?
+            .map(|right| FeedSource::Narrow(join, right)))
+    }
+
+    /// The layer `sel`, reading `input`'s columns, makes of `sub`.
+    fn feed_layer<'a>(
+        &self,
+        sel: &'a secantus_pgplan::Select,
+        input: &TableDef,
+        sub: &'a SubSource,
+    ) -> FeedLayer<'a> {
+        FeedLayer {
+            sel,
+            schema: self.row_schema(input, &sel.columns, &sel.casts),
+            fields: sub_fields(&sub.def, Some(&sub.unread)),
+            in_sets: secantus_core::query::InSets::prepare(&sel.filter),
+        }
+    }
+
+    /// A batch of a layer's input rows as its output rows, computed as
+    /// `select_docs` and `materialise_sub_cells` compute them.
+    fn apply_layer(
+        &self,
+        layer: &FeedLayer<'_>,
+        docs: Vec<Document>,
+        tz: &secantus_pgplan::TimeZoneSetting,
+    ) -> PgWireResult<Vec<Document>> {
+        let sel = layer.sel;
+        let empty = secantus_core::vars::Vars::new();
+        let _in_sets = secantus_core::query::InSetsGuard::install(&layer.in_sets);
+        let mut out = Vec::with_capacity(docs.len());
+        for d in docs {
+            if !sel.filter.is_empty()
+                && !secantus_core::query::matches(&d, &sel.filter, &empty, None).unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(residual) = sel.residual.as_ref() {
+                let v = secantus_pgplan::apply_row_expr(residual, &d).map_err(|e| Self::err(&e))?;
+                if v != Bson::Boolean(true) {
+                    continue;
+                }
+            }
+            let cells = sel
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, (_, field))| {
+                    let cast = sel.casts.get(i).and_then(|c| c.as_ref());
+                    resolve_select_cell(&d, i, field, cast, layer.schema[i].datatype(), tz)
+                })
+                .collect::<PgWireResult<Vec<_>>>()?;
+            out.push(sub_row(&layer.fields, cells));
+        }
+        Ok(out)
     }
 
     /// Run a [`JoinFeed`], handing its rows on as documents.
@@ -1254,38 +1344,82 @@ impl PgHandler {
         feed: &mut JoinFeed<'_>,
         sink: &mut dyn FnMut(RowBatch) -> bool,
     ) -> PgWireResult<()> {
-        if let Some(mut rows) = feed.spooled.take() {
-            loop {
-                self.check_cancel()?;
-                let batch = rows.next_batch(JOIN_BATCH)?;
-                if batch.is_empty() || !sink(RowBatch::Docs(batch)) {
-                    return Ok(());
-                }
-            }
-        }
-        let Some(prepared) = feed.prepared.take() else {
-            return Ok(());
-        };
-        let filter = feed.filter;
+        let source = std::mem::replace(&mut feed.source, FeedSource::Done);
+        let (layers, filter) = (&feed.layers, feed.filter);
+        let tz = self.session_timezone();
         let empty = secantus_core::vars::Vars::new();
         let in_sets = secantus_core::query::InSets::prepare(filter);
-        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
-        self.feed_join(prepared, &mut |mut docs| {
+        let mut through = |mut docs: Vec<Document>| -> PgWireResult<bool> {
+            for layer in layers {
+                docs = self.apply_layer(layer, docs, &tz)?;
+            }
             if !filter.is_empty() {
+                let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
                 docs.retain(|d| {
                     secantus_core::query::matches(d, filter, &empty, None).unwrap_or(false)
                 });
             }
             Ok(sink(RowBatch::Docs(docs)))
-        })
+        };
+        let run = || match source {
+            FeedSource::General(prepared) => self.feed_join(prepared, &mut through),
+            FeedSource::Narrow(join, right) => self.feed_narrow(join, right, &mut through),
+            FeedSource::Spooled(mut rows) => loop {
+                self.check_cancel()?;
+                let batch = rows.next_batch(JOIN_BATCH)?;
+                if batch.is_empty() || !through(batch)? {
+                    return Ok(());
+                }
+            },
+            FeedSource::Done => Ok(()),
+        };
+        if layers.is_empty() {
+            run()
+        } else {
+            // A subquery's select list runs as `rows_with_schema` runs it.
+            self.with_executor_hooks(run)
+        }
     }
+}
+
+/// A select that only filters and projects its source's rows, each on its
+/// own: one a join's rows can pass through a batch at a time.
+fn plain_projection(sel: &secantus_pgplan::Select) -> bool {
+    sel.windows.is_empty()
+        && sel.series.is_none()
+        && sel.distinct == secantus_pgplan::Distinct::None
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && !sel.with_ties
+        && sel.lock.is_none()
+        && sel.lock_clauses.is_empty()
+}
+
+/// Where a [`JoinFeed`]'s rows come from.
+enum FeedSource<'a> {
+    General(Prepared<'a>),
+    Narrow(&'a secantus_pgplan::JoinSelect, NarrowRight),
+    /// Rows read back from a spool, already through any WHERE.
+    Spooled(crate::grace_join::SpoolReader),
+    /// Already run.
+    Done,
+}
+
+/// A plain subquery between a join and the aggregate reading it.
+struct FeedLayer<'a> {
+    sel: &'a secantus_pgplan::Select,
+    schema: Vec<pgwire::api::results::FieldInfo>,
+    fields: Vec<Option<(String, &'a Column)>>,
+    in_sets: secantus_core::query::InSets,
 }
 
 /// A join prepared as an aggregate's input (see `join_aggregate_source`).
 pub(crate) struct JoinFeed<'a> {
-    prepared: Option<Prepared<'a>>,
-    /// Rows read back from a spool instead (`spooled`), already filtered.
-    spooled: Option<crate::grace_join::SpoolReader>,
+    source: FeedSource<'a>,
+    /// The subqueries over the join, innermost first.
+    layers: Vec<FeedLayer<'a>>,
+    /// The aggregate's own WHERE.
     filter: &'a Document,
 }
 
@@ -1294,8 +1428,8 @@ impl JoinFeed<'_> {
     pub(crate) fn spooled(rows: crate::grace_join::SpoolReader) -> JoinFeed<'static> {
         static EMPTY: std::sync::OnceLock<Document> = std::sync::OnceLock::new();
         JoinFeed {
-            prepared: None,
-            spooled: Some(rows),
+            source: FeedSource::Spooled(rows),
+            layers: Vec::new(),
             filter: EMPTY.get_or_init(Document::new),
         }
     }
@@ -1310,12 +1444,17 @@ pub(crate) enum RowBatch {
 }
 
 impl RowBatch {
-    /// The documents and their total size in bytes (a blob's length, or
-    /// [`doc_bytes`] for a document).
-    pub(crate) fn into_docs(self) -> PgWireResult<(Vec<Document>, usize)> {
-        let rows = self.into_sized_docs()?;
-        let n = rows.iter().map(|(_, n)| n).sum();
-        Ok((rows.into_iter().map(|(d, _)| d).collect(), n))
+    /// The documents.
+    pub(crate) fn into_docs(self) -> PgWireResult<Vec<Document>> {
+        match self {
+            RowBatch::Blobs(blobs) => blobs
+                .iter()
+                .map(|b| {
+                    decode_doc(b).map_err(|e| PgHandler::storage_err("could not decode a row", e))
+                })
+                .collect(),
+            RowBatch::Docs(docs) => Ok(docs),
+        }
     }
 
     /// Each document with its size in bytes.
@@ -1356,4 +1495,58 @@ pub(crate) fn doc_bytes(d: &Document) -> usize {
         }
     }
     5 + d.iter().map(|(k, v)| k.len() + 2 + value(v)).sum::<usize>()
+}
+
+/// About the heap memory a decoded value points at, each allocation
+/// rounded to the allocator's 16-byte size classes: what a bound on values
+/// HELD counts. Its encoded size ([`doc_bytes`]) is many times less for a
+/// document, whose every entry is a key, a value, a hash and an index slot
+/// (RP-1227).
+pub(crate) fn value_mem_bytes(v: &Bson) -> usize {
+    use std::mem::size_of;
+    fn alloc(n: usize) -> usize {
+        n.div_ceil(16) * 16
+    }
+    // An entry: the key `String`, the value, its hash, and its slot in the
+    // map's index table (one `usize` and a control byte, at a load of 7/8).
+    const ENTRY: usize = size_of::<String>() + size_of::<Bson>() + 3 * size_of::<usize>();
+    let doc = |d: &Document| {
+        size_of::<Document>()
+            + d.iter()
+                .map(|(k, v)| ENTRY + alloc(k.len()) + value_mem_bytes(v))
+                .sum::<usize>()
+    };
+    match v {
+        Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => alloc(s.len()),
+        Bson::Document(d) => doc(d),
+        Bson::Array(a) => {
+            alloc(a.len() * size_of::<Bson>()) + a.iter().map(value_mem_bytes).sum::<usize>()
+        }
+        Bson::Binary(b) => alloc(b.bytes.len()),
+        Bson::RegularExpression(r) => alloc(r.pattern.len()) + alloc(r.options.len()),
+        Bson::JavaScriptCodeWithScope(c) => alloc(c.code.len()) + doc(&c.scope),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of two `int` and two `text` columns is held decoded at many
+    /// times its encoded size; a bound on values held counts the former.
+    #[test]
+    fn a_held_document_counts_more_than_its_encoding() {
+        let row = bson::doc! {
+            "e\u{1f}a": 7_i32,
+            "e\u{1f}b": "v7",
+            "f\u{1f}a": 3_i32,
+            "f\u{1f}b": "v3",
+        };
+        let encoded = doc_bytes(&row);
+        let held = value_mem_bytes(&Bson::Document(row.clone()));
+        assert!(held >= 8 * encoded, "held {held}, encoded {encoded}");
+        // Nested values count their own entries and heap.
+        assert!(value_mem_bytes(&Bson::Document(bson::doc! { "r": row })) > held);
+    }
 }

@@ -358,8 +358,19 @@ impl Heap {
     /// A new tuple of a transaction `xid`: placed, and remembered as being
     /// inserted until `xid` ends.
     pub(crate) fn insert(&mut self, pid: i32, xid: u64, len: u32) -> i64 {
+        // The heap's last place before this tuple: one the free space map
+        // puts on an earlier page (`RecordAndGetPageWithFreeSpace` hands
+        // back the free space a page was left with when a longer tuple
+        // went past it), or in a line pointer pruning freed, reads before
+        // tuples stored ahead of it (RP-1170).
+        let last = self
+            .pages
+            .iter()
+            .rposition(|p| p.nlp > 0)
+            .map(|b| tid(b as u32, self.pages[b].nlp));
         let (b, off) = self.place(pid, len, true);
         let ctid = tid(b, off);
+        self.disordered |= last.is_some_and(|l| ctid < l);
         self.note_inserting(xid, ctid, len);
         ctid
     }
@@ -429,6 +440,38 @@ impl Heap {
         }
         page.set_prunable(xid);
         self.prunable.insert(b);
+    }
+
+    /// The transaction that inserted the tuple at `ctid` (of `len`) rolled
+    /// back: it is dead whatever the horizon. As in PostgreSQL the page's
+    /// prune xid is not set (`heap_insert` sets none), so the tuple waits
+    /// for a prune something else on its page calls for.
+    pub(crate) fn abort_insert(&mut self, ctid: i64, len: u32) {
+        let Some((b, off)) = untid(ctid) else {
+            return;
+        };
+        let Some(page) = self.pages.get_mut(b as usize) else {
+            return;
+        };
+        if off == 0 || off > page.nlp {
+            return;
+        }
+        match page.lps.get_mut(&off) {
+            Some(Lp::Normal(t)) => t.xmin_aborted = true,
+            Some(_) => {}
+            None => {
+                page.lps.insert(
+                    off,
+                    Lp::Normal(Tuple {
+                        len,
+                        heap_only: false,
+                        hot_next: None,
+                        xmax: None,
+                        xmin_aborted: true,
+                    }),
+                );
+            }
+        }
     }
 
     /// `heap_update`: the tuple at `old` (of `old_len`) marked by `xid`,

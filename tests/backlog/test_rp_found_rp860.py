@@ -11,6 +11,7 @@ PostgreSQL 15.19 cluster with `_SETUP`, which each script runs after.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 
 import psycopg
@@ -125,12 +126,13 @@ def test_a_renamed_partition_key_column_still_routes(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1052")
+@pytest.mark.backlog_fixed("RP-1052")
 def test_pg_get_partkeydef_of_an_expression_key(dsn: str) -> None:
     """`pg_get_partkeydef` prints an expression key as ruleutils does,
     `RANGE (((x + 1)))` on PostgreSQL 15.19 (shared reference, port 5415):
     the key list's parentheses, the expression's own, and the OpExpr's.
-    Here one layer is missing. Found while working RP-1024."""
+    One layer was missing, `RANGE ((x + 1))`. Found while working
+    RP-1024."""
     assert _script(
         dsn,
         [
@@ -273,11 +275,11 @@ def test_a_renamed_column_is_renamed_in_every_index_that_names_it(dsn: str) -> N
     ]
 
 
-@pytest.mark.backlog("RP-1082")
+@pytest.mark.backlog_fixed("RP-1082")
 def test_pg_get_indexdef_quotes_a_key_and_an_include_column(dsn: str) -> None:
     """ruleutils prints a key column and an INCLUDE column through
     `quote_identifier`, on PostgreSQL 15.19 (shared reference, port 5415).
-    Here both are printed bare. Found while working RP-1054."""
+    Both were printed bare. Found while working RP-1054."""
     assert _script(
         dsn,
         [
@@ -294,3 +296,510 @@ def test_pg_get_indexdef_quotes_a_key_and_an_include_column(dsn: str) -> None:
         [('CREATE INDEX q1054a ON public.q1054 USING btree ("Big Y" DESC) INCLUDE ("W w")',)],
         "DROP TABLE",
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1082")
+def test_pg_get_indexdef_quotes_every_name(dsn: str) -> None:
+    """The index, the table, a PRIMARY KEY's and a UNIQUE constraint's
+    columns print through `quote_identifier` too, and a plain key needing
+    quotes in an expression index is a column, not two words; a duplicate
+    names the quoted key. Measured on PostgreSQL 15.19 (shared reference,
+    port 5415). The mixed index failed `column "big" does not exist` and
+    was left behind, so every later INSERT failed the same way."""
+    on = 'ON public."Q t" USING btree'
+    assert _script(
+        dsn,
+        [
+            'drop table if exists "Q t"',
+            'create table "Q t" ("Big Y" int, "W w" text, "P k" int primary key, '
+            '"U u" int, constraint "U c" unique ("U u"))',
+            'create index "I x" on "Q t" ("Big Y")',
+            'create index i2 on "Q t" (lower("W w"), "Big Y")',
+            'create unique index i3 on "Q t" ("Big Y" nulls first)',
+            "select indexdef from pg_indexes where tablename = 'Q t' order by indexname",
+            "insert into \"Q t\" values (1, 'a', 1, 1)",
+            "insert into \"Q t\" values (1, 'a', 2, 2)",
+            'drop table "Q t"',
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "CREATE INDEX",
+        "CREATE INDEX",
+        "CREATE INDEX",
+        [
+            (f'CREATE INDEX "I x" {on} ("Big Y")',),
+            (f'CREATE UNIQUE INDEX "Q t_pkey" {on} ("P k")',),
+            (f'CREATE UNIQUE INDEX "U c" {on} ("U u")',),
+            (f'CREATE INDEX i2 {on} (lower("W w"), "Big Y")',),
+            (f'CREATE UNIQUE INDEX i3 {on} ("Big Y" NULLS FIRST)',),
+        ],
+        "INSERT 0 1",
+        ("error", "23505", 'duplicate key value violates unique constraint "i3"', None),
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1232")
+def test_a_failed_index_build_leaves_no_index(dsn: str) -> None:
+    """A CREATE INDEX whose key errors on a row is rolled back whole: 22012
+    and no index, on PostgreSQL 15.19 (shared reference, port 5415). Here
+    the error was raised but the index stayed. Found while working RP-1082."""
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1082",
+            "create table d1082 (a int)",
+            "insert into d1082 values (1)",
+            "create index d1082z on d1082 ((10 / (a - 1)))",
+            "select indexname from pg_indexes where tablename = 'd1082'",
+            "insert into d1082 values (2)",
+            "drop table d1082",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 1",
+        ("error", "22012", "division by zero", None),
+        [],
+        "INSERT 0 1",
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1232")
+def test_a_failed_index_build_takes_the_keys_it_wrote_with_it(dsn: str) -> None:
+    """The rows before the one whose key errors keep nothing of the build:
+    the table takes the rows the index refused, its name is free, and a
+    UNIQUE index under it is built and enforced over its own keys, on
+    PostgreSQL 15.20 (a private cluster). The leftover index failed every
+    such write 22012 and held the name (42P07), so the UNIQUE index was
+    never made and duplicates went in. An error in the index's predicate
+    left it behind the same way."""
+    names = "select indexname from pg_indexes where tablename = 'd1232'"
+    failed = ("error", "22012", "division by zero", None)
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1232",
+            "create table d1232 (a int, b int)",
+            "insert into d1232 values (3, 1), (3, 2), (1, 3)",
+            "create index d1232z on d1232 ((10 / (a - 1)))",
+            names,
+            "create index d1232z on d1232 ((a + 1)) where 10 / (a - 1) > 0",
+            names,
+            "insert into d1232 values (1, 4)",
+            "update d1232 set a = 1 where b = 1",
+            "create unique index d1232z on d1232 ((b + 0))",
+            "insert into d1232 values (9, 1)",
+            "select a, b from d1232 order by b",
+            "drop table d1232",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 3",
+        failed,
+        [],
+        failed,
+        [],
+        "INSERT 0 1",
+        "UPDATE 1",
+        "CREATE INDEX",
+        ("error", "23505", 'duplicate key value violates unique constraint "d1232z"', None),
+        [(1, 1), (3, 2), (1, 3), (1, 4)],
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1232")
+def test_an_index_build_failing_as_it_fills_its_keys_is_undone(dsn: str) -> None:
+    """The keys are computed once before the index is made and again as the
+    rows take them. A function wrongly declared IMMUTABLE can fail only the
+    second time, after a row took its key: nothing is left of the build
+    then either. (The two passes are this server's own, so PostgreSQL has
+    no answer to match but the rollback: no index, and its name free.)"""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists d1232")
+        c.execute("drop sequence if exists d1232s")
+        c.execute("create table d1232 (a int)")
+        c.execute("insert into d1232 values (1), (2), (3)")
+        c.execute("create sequence d1232s")
+        c.execute(
+            "create or replace function d1232f(x int) returns int language plpgsql immutable"
+            " as $$ begin if nextval('d1232s') > 4 then raise exception 'again'; end if;"
+            " return x; end $$"
+        )
+        with pytest.raises(psycopg.errors.RaiseException, match="again"):
+            c.execute("create index d1232z on d1232 (d1232f(a))")
+        calls = c.execute("select last_value from d1232s").fetchone()
+        left = c.execute("select indexname from pg_indexes where tablename = 'd1232'").fetchall()
+        c.execute("insert into d1232 values (9)")
+        c.execute("create unique index d1232z on d1232 ((a + 0))")
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            c.execute("insert into d1232 values (9)")
+        c.execute("drop table d1232")
+        c.execute("drop function d1232f(int)")
+        c.execute("drop sequence d1232s")
+    # Three calls computed the keys, the fourth filled a row's, the fifth
+    # failed: the undo is what left nothing.
+    assert (calls, left) == ((5,), [])
+
+
+@pytest.mark.backlog_fixed("RP-1458")
+def test_a_null_index_key_does_not_hide_a_later_keys_error(dsn: str) -> None:
+    """Every expression of an index is computed for each row, so one that
+    errors after a NULL is 22012, at a build (UNIQUE or not) and at a write,
+    on PostgreSQL 15.20 (a private cluster). The NULL ended the key, and all
+    three went through. Found while working RP-1232."""
+    failed = ("error", "22012", "division by zero", None)
+    keys = "on d1232 ((b + 0), (10 / (a - 1)))"
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1232",
+            "create table d1232 (a int, b int)",
+            "insert into d1232 values (1, null)",
+            f"create index d1232z {keys}",
+            f"create unique index d1232z {keys}",
+            "delete from d1232",
+            f"create index d1232z {keys}",
+            "insert into d1232 values (1, null)",
+            "insert into d1232 values (2, null)",
+            "drop table d1232",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 1",
+        failed,
+        failed,
+        "DELETE 1",
+        "CREATE INDEX",
+        failed,
+        "INSERT 0 1",
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1453")
+def test_a_unique_build_computes_every_key_before_comparing(dsn: str) -> None:
+    """A UNIQUE index build computes every row's key, then sorts them: a key
+    that errors is 22012 even after two rows that collide, on PostgreSQL
+    15.20 (a private cluster). It was 23505, the duplicate met first. Found
+    while working RP-1232."""
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1232",
+            "create table d1232 (a int)",
+            "insert into d1232 values (3), (3), (1)",
+            "create unique index d1232z on d1232 ((10 / (a - 1)))",
+            "delete from d1232 where a = 1",
+            "create unique index d1232z on d1232 ((10 / (a - 1)))",
+            "drop table d1232",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 3",
+        ("error", "22012", "division by zero", None),
+        "DELETE 1",
+        ("error", "23505", 'could not create unique index "d1232z"', None),
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1456")
+@pytest.mark.parametrize("table", ["d1232", "s1232.d1232"])
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "create index d1232z on {t} (a)",
+        "create unique index d1232z on {t} ((a + 0))",
+        "alter table {t} add column b int",
+        "alter table {t} rename column a to c",
+        "alter table {t} rename to d1232r",
+        "drop table {t}",
+    ],
+)
+def test_ddl_waits_for_a_writer_in_any_schema(dsn: str, ddl: str, table: str) -> None:
+    """DDL waits for a transaction that has written its table, whichever
+    schema the table is in: 55P03 under `lock_timeout`, on PostgreSQL 15.20
+    (a private cluster). A table outside `public` was locked under its bare
+    name, which no write to it holds, so the DDL ran beside the writer. Found
+    while working RP-1232."""
+    with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn) as writer:
+        c.execute("drop schema if exists s1232 cascade")
+        c.execute("drop table if exists d1232")
+        c.execute("create schema s1232")
+        c.execute(f"create table {table} (a int)")
+        writer.execute(f"insert into {table} values (1)")
+        c.execute("set lock_timeout = '300ms'")
+        try:
+            got: object = c.execute(ddl.format(t=table)).statusmessage
+        except psycopg.Error as e:
+            got = (e.sqlstate, e.diag.message_primary)
+        writer.rollback()
+        c.execute("drop schema s1232 cascade")
+        c.execute("drop table if exists d1232, d1232r")
+    assert got == ("55P03", "canceling statement due to lock timeout")
+
+
+@pytest.mark.backlog_fixed("RP-1457")
+def test_a_failed_unique_build_shows_its_key_once_parenthesised(dsn: str) -> None:
+    """A UNIQUE build's 23505 names its expression key as a write's does, in
+    one pair of parentheses of its own: `Key ((a + 0))=(1) is duplicated.`
+    on PostgreSQL 15.20 (a private cluster). It was `Key (((a + 0)))=(1)`.
+    Found while working RP-1232."""
+    details: list[object] = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists d1232")
+        c.execute("create table d1232 (a int, b text)")
+        c.execute("insert into d1232 values (1, 'X'), (1, 'x')")
+        for keys in ("(a + 0)", "lower(b)", "lower(b), (a + 0), a"):
+            try:
+                c.execute(f"create unique index d1232z on d1232 ({keys})")
+                details.append("CREATE INDEX")
+            except psycopg.Error as e:
+                details.append((e.sqlstate, e.diag.message_detail))
+        c.execute("drop table d1232")
+    assert details == [
+        ("23505", "Key ((a + 0))=(1) is duplicated."),
+        ("23505", "Key (lower(b))=(x) is duplicated."),
+        ("23505", "Key (lower(b), (a + 0), a)=(x, 1, 1) is duplicated."),
+    ]
+
+
+@pytest.mark.backlog("RP-1454")
+def test_a_failed_concurrent_build_leaves_an_invalid_index(dsn: str) -> None:
+    """A CREATE INDEX CONCURRENTLY that fails leaves its index invalid and
+    not ready, and writes pass it by, on PostgreSQL 15.20 (a private
+    cluster). Here a failed build leaves no index. Found while working
+    RP-1232."""
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1232",
+            "create table d1232 (a int)",
+            "insert into d1232 values (3), (1)",
+            "create index concurrently d1232z on d1232 ((10 / (a - 1)))",
+            "select indexrelid::regclass::text, indisvalid, indisready, indislive"
+            " from pg_index where indrelid = 'd1232'::regclass",
+            "insert into d1232 values (1)",
+            "drop table d1232",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 2",
+        ("error", "22012", "division by zero", None),
+        [("d1232z", False, False, True)],
+        "INSERT 0 1",
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog("RP-1455")
+def test_a_partial_index_predicate_that_errors_is_raised(dsn: str) -> None:
+    """A partial index's predicate is evaluated for every row the build
+    reads and every row written after it, and an error in it is raised, on
+    PostgreSQL 15.20 (a private cluster). Here an index over plain columns
+    raises neither. Found while working RP-1232."""
+    failed = ("error", "22012", "division by zero", None)
+    create = "create index d1232z on d1232 (a) where 10 / (a - 1) > 0"
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1232",
+            "create table d1232 (a int)",
+            "insert into d1232 values (3), (1)",
+            create,
+            "select indexname from pg_indexes where tablename = 'd1232'",
+            "drop index if exists d1232z",
+            "delete from d1232 where a = 1",
+            create,
+            "insert into d1232 values (1)",
+            "update d1232 set a = 1",
+            "drop table d1232",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 2",
+        failed,
+        [],
+        "DROP INDEX",
+        "DELETE 1",
+        "CREATE INDEX",
+        failed,
+        failed,
+        "DROP TABLE",
+    ]
+
+
+# How each write reaches the table, and the table an index is built on.
+_INDIRECT = {
+    "view": ("insert into z1232.v values (5)", "d"),
+    "plpgsql function": ("select z1232.f(5)", "d"),
+    "sql function": ("select z1232.fs(5)", "d"),
+    "do block": ("do $$ begin insert into z1232.d values (5); end $$", "d"),
+    "trigger": ("insert into z1232.trg values (5)", "d"),
+    "rule": ("insert into z1232.rl values (5)", "d"),
+    "cte": ("with x as (insert into z1232.d values (5) returning a) select * from x", "d"),
+    "fk cascade": ("delete from z1232.par where id = 1", "ch"),
+    "fk set null": ("delete from z1232.par where id = 2", "chn"),
+    "partition through its parent": ("insert into z1232.pt values (5)", "pt1"),
+    "partition of an indexed parent": ("insert into z1232.pt1 values (5)", "pt"),
+    "inheritance child": ("update z1232.inhp set a = 9", "inhc"),
+}
+
+
+@pytest.mark.backlog("RP-1459")
+def test_an_indirect_write_locks_the_table_it_writes(dsn: str) -> None:
+    """A CREATE INDEX waits for a transaction that has written its table,
+    however the write reached it: 55P03 under `lock_timeout` each time, on
+    PostgreSQL 15.20 (a private cluster). Here only a table the client's
+    SQL names is locked: the index is made beside the writer, or, where the
+    writer changed a row it must key, once the writer ends, whatever
+    `lock_timeout` says. Found while working RP-1232."""
+    got: dict[str, object] = {}
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for how, (write, table) in _INDIRECT.items():
+            c.execute("drop schema if exists z1232 cascade")
+            for q in (
+                "create schema z1232",
+                "create table z1232.d (a int)",
+                "create view z1232.v as select a from z1232.d",
+                "create function z1232.f(x int) returns void language plpgsql"
+                " as $$ begin insert into z1232.d values (x); end $$",
+                "create function z1232.fs(x int) returns void language sql"
+                " as $$ insert into z1232.d values (x) $$",
+                "create function z1232.tf() returns trigger language plpgsql"
+                " as $$ begin insert into z1232.d values (new.a); return new; end $$",
+                "create table z1232.trg (a int)",
+                "create trigger t after insert on z1232.trg"
+                " for each row execute function z1232.tf()",
+                "create table z1232.rl (a int)",
+                "create rule r as on insert to z1232.rl do also insert into z1232.d values (new.a)",
+                "create table z1232.par (id int primary key)",
+                "insert into z1232.par values (1), (2)",
+                "create table z1232.ch (a int references z1232.par(id) on delete cascade)",
+                "insert into z1232.ch values (1)",
+                "create table z1232.chn (a int references z1232.par(id) on delete set null)",
+                "insert into z1232.chn values (2)",
+                "create table z1232.pt (a int) partition by range (a)",
+                "create table z1232.pt1 partition of z1232.pt for values from (0) to (100)",
+                "create table z1232.inhp (a int)",
+                "create table z1232.inhc () inherits (z1232.inhp)",
+                "insert into z1232.inhc values (1)",
+                "set lock_timeout = '300ms'",
+            ):
+                c.execute(q)
+            with psycopg.connect(dsn) as writer:
+                try:
+                    writer.execute(write)
+                except psycopg.Error as e:
+                    got[how] = ("write", e.sqlstate)
+                    writer.rollback()
+                    continue
+                # The writer lets go after 2 s, long past the 300 ms: where
+                # it changed a row the build must key, this server waits for
+                # it with no timeout, and the test would never end.
+                release = threading.Timer(2, writer.rollback)
+                release.start()
+                try:
+                    got[how] = c.execute(
+                        f"create index z1232z on z1232.{table} ((a + 0))"
+                    ).statusmessage
+                except psycopg.Error as e:
+                    got[how] = e.sqlstate
+                finally:
+                    release.cancel()
+                    release.join()
+                writer.rollback()
+            c.execute("set lock_timeout = 0")
+        c.execute("drop schema z1232 cascade")
+    assert got == dict.fromkeys(_INDIRECT, "55P03")
+
+
+@pytest.mark.backlog("RP-1460")
+def test_merge_finds_a_target_in_any_schema(dsn: str) -> None:
+    """A MERGE target outside `public` is found, qualified or through the
+    search path: `MERGE 1`, then `MERGE 0` once the row is there, on
+    PostgreSQL 15.20 (a private cluster). Here both are 42P01 `relation "d"
+    does not exist`. Found while working RP-1232."""
+    merge = (
+        "merge into {0}d using {0}src on d.a = src.a when not matched then insert values (src.a)"
+    )
+    assert _script(
+        dsn,
+        [
+            "drop schema if exists z1232 cascade",
+            "create schema z1232",
+            "create table z1232.d (a int)",
+            "create table z1232.src (a int)",
+            "insert into z1232.src values (7)",
+            merge.format("z1232."),
+            "set search_path = z1232",
+            merge.format(""),
+            "drop schema z1232 cascade",
+        ],
+    ) == [
+        "DROP SCHEMA",
+        "CREATE SCHEMA",
+        "CREATE TABLE",
+        "CREATE TABLE",
+        "INSERT 0 1",
+        "MERGE 1",
+        "SET",
+        "MERGE 0",
+        "DROP SCHEMA",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1091")
+def test_pg_get_partkeydef_keeps_a_key_collation_and_opclass(dsn: str) -> None:
+    """A partition key's COLLATE and operator class are part of the key:
+    `partition by range ((x::text) collate "C")` prints `RANGE (((x)::text)
+    COLLATE "C")`, and `((x::text) text_pattern_ops)` prints `RANGE
+    (((x)::text) text_pattern_ops)`, on PostgreSQL 15.19 (shared reference,
+    port 5415). Both printed `RANGE (((x)::text))`: the catalog kept
+    neither. Found while working RP-1052."""
+    assert _script(
+        dsn,
+        [
+            "drop table if exists p1052c",
+            'create table p1052c (x int) partition by range ((x::text) collate "C")',
+            "select pg_get_partkeydef('p1052c'::regclass)",
+            "drop table p1052c",
+            "create table p1052c (x int) partition by range ((x::text) text_pattern_ops)",
+            "select pg_get_partkeydef('p1052c'::regclass)",
+            "drop table p1052c",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        [('RANGE (((x)::text) COLLATE "C")',)],
+        "DROP TABLE",
+        "CREATE TABLE",
+        [("RANGE (((x)::text) text_pattern_ops)",)],
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1092")
+def test_client_min_messages_withholds_a_notice(dsn: str) -> None:
+    """`set client_min_messages = warning` withholds every NOTICE from the
+    client: neither `drop table if exists` of a missing table nor a DO
+    block's `raise notice` sends one on PostgreSQL 15.19 (shared reference,
+    port 5415), while `raise warning` still does. Both NOTICEs arrived here
+    until RP-1092 decided each message at its raise. Found while working
+    RP-1052."""
+    seen: list[tuple[str, str]] = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.add_notice_handler(lambda d: seen.append((d.severity or "", d.message_primary or "")))
+        c.execute("set client_min_messages = warning")
+        c.execute("drop table if exists p1052_missing")
+        c.execute("do $$ begin raise notice 'n1052'; raise warning 'w1052'; end $$")
+    assert seen == [("WARNING", "w1052")]

@@ -524,6 +524,21 @@ pub fn sort_key(collation: &str, text: &str) -> Result<String> {
     })
 }
 
+/// `value` with each string in it, at any depth of an array, replaced by
+/// its [`sort_key`]: two values so keyed compare as the collation does.
+pub fn keyed(collation: &str, value: &Bson) -> Result<Bson> {
+    Ok(match value {
+        Bson::String(s) => Bson::String(sort_key(collation, s)?),
+        Bson::Array(items) => Bson::Array(
+            items
+                .iter()
+                .map(|v| keyed(collation, v))
+                .collect::<Result<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
 /// citext's `lower`: the database's (simple, per-character) case mapping.
 pub fn lower(text: &str) -> String {
     text.chars().map(crate::scalar::simple_lower).collect()

@@ -513,7 +513,16 @@ pub fn ddl_locks(sql: &str) -> Vec<(String, i32)> {
         static MEMO: std::cell::RefCell<TextMemo<Vec<(String, i32)>>> =
             std::cell::RefCell::new(TextMemo::new());
     }
+    // Named as `sql_relations` names them, or a lock on `s.t` and a write to
+    // it would be of two tables and never meet (RP-1456). Only the
+    // parse-tree walk is a function of the text alone.
     memoised(&MEMO, sql, ddl_locks_uncached)
+        .into_iter()
+        .map(|(r, mode)| {
+            let (schema, name) = r.split_once('\u{1f}').unwrap_or(("", r.as_str()));
+            (key_parts(schema, name), mode)
+        })
+        .collect()
 }
 
 fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
@@ -521,7 +530,6 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
     let Ok(parsed) = parse_tree(sql) else {
         return Vec::new();
     };
-    let name = |r: &pg_query::protobuf::RangeVar| r.relname.clone();
     let mut out = Vec::new();
     for raw in &parsed.stmts {
         let Some(node) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) else {
@@ -530,7 +538,7 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
         match node {
             N::AlterTableStmt(a) if a.objtype == ObjectType::ObjectTable as i32 => {
                 if let Some(r) = &a.relation {
-                    out.push((name(r), 8));
+                    out.push((raw_key(r), 8));
                 }
             }
             N::RenameStmt(r)
@@ -540,24 +548,29 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
                 ) =>
             {
                 if let Some(rel) = &r.relation {
-                    out.push((name(rel), 8));
+                    out.push((raw_key(rel), 8));
                 }
             }
             N::ClusterStmt(c) => {
                 if let Some(r) = &c.relation {
-                    out.push((name(r), 8));
+                    out.push((raw_key(r), 8));
                 }
             }
             N::IndexStmt(i) if !i.concurrent => {
                 if let Some(r) = &i.relation {
-                    out.push((name(r), 5));
+                    out.push((raw_key(r), 5));
                 }
             }
             N::DropStmt(d) if d.remove_type == ObjectType::ObjectTable as i32 => {
                 for o in &d.objects {
                     if let Some(N::List(l)) = o.node.as_ref() {
-                        if let Some(N::String(s)) = l.items.last().and_then(|n| n.node.as_ref()) {
-                            out.push((s.sval.clone(), 8));
+                        let mut parts = l.items.iter().rev().filter_map(|n| match &n.node {
+                            Some(N::String(s)) => Some(s.sval.as_str()),
+                            _ => None,
+                        });
+                        if let Some(relname) = parts.next() {
+                            let schema = parts.next().unwrap_or_default();
+                            out.push((format!("{schema}\u{1f}{relname}"), 8));
                         }
                     }
                 }
@@ -668,6 +681,11 @@ pub fn sql_creation_schemas(sql: &str) -> Vec<String> {
             N::CreateSeqStmt(c) => c.sequence.as_ref().and_then(range_var_schema),
             N::CreateTableAsStmt(c) => c
                 .into
+                .as_ref()
+                .and_then(|i| i.rel.as_ref())
+                .and_then(range_var_schema),
+            N::SelectStmt(s) => s
+                .into_clause
                 .as_ref()
                 .and_then(|i| i.rel.as_ref())
                 .and_then(range_var_schema),

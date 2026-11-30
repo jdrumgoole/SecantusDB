@@ -287,6 +287,20 @@ pub fn explicit_cast_cost(source: i64, target: i64) -> Option<usize> {
     }
 }
 
+/// [`explicit_cast_cost`] for the coercion an operator adds to an operand
+/// of type `source` to make it its input type `target`: none where the two
+/// are one type or binary coercible (a RelabelType costs nothing).
+pub fn coercion_cost(source: i64, target: i64) -> Option<usize> {
+    if source == target
+        || BUILTIN_CASTS
+            .iter()
+            .any(|(_, s, t, _, _, m)| *s == source && *t == target && *m == b'b')
+    {
+        return Some(0);
+    }
+    explicit_cast_cost(source, target)
+}
+
 /// Does PostgreSQL refuse `x::target` for an `x` of type `source`, both
 /// spelled as the planner spells them? It does when both are built-in scalar
 /// types, they differ, there is no `pg_cast` row between them, and neither
@@ -322,9 +336,74 @@ pub fn refused(source: &str, target: &str) -> bool {
     !exists(s, t)
 }
 
+/// Is the node `transformTypeCast` builds for `x::target`, over an `x` of
+/// type `source` (a known type, not `unknown`), a FuncExpr at the top?
+/// `typmod` is the declared modifier, -1 for none. `coerce_to_target_type`
+/// reduces both types to their base types and asks `find_coercion_pathway`:
+/// a `pg_cast` row with method `f` is a FuncExpr, `b` a RelabelType, `i` or
+/// no row (an I/O conversion, an array coercion) something else. A modifier
+/// then runs the type's length coercion (its own `pg_cast` row, `varchar`
+/// to `varchar` by `varchar(varchar, int4, bool)`), a FuncExpr above all of
+/// it, and a cast to a domain puts a CoerceToDomain on top. ruleutils'
+/// `get_rule_sortgroupclause` parenthesises a FuncExpr sort item in either
+/// print mode (RP-1094). The caller handles a same-type cast with no
+/// modifier, which builds no node at all.
+pub fn explicit_cast_is_function(source: &str, target: &str, typmod: i32) -> bool {
+    if crate::domains::base_type_and_typmod(target).is_some() {
+        return false;
+    }
+    let oid = crate::user_casts::type_oid;
+    let Some(t) = oid(target) else {
+        return false;
+    };
+    let method = |s: i64, t: i64| {
+        BUILTIN_CASTS
+            .iter()
+            .find(|(_, cs, ct, ..)| *cs == s && *ct == t)
+            .map(|(.., m)| *m as char)
+    };
+    if typmod >= 0 {
+        return method(t, t) == Some('f');
+    }
+    let source =
+        crate::domains::base_type_and_typmod(source).map_or_else(|| source.to_string(), |b| b.0);
+    let Some(s) = oid(&source) else {
+        return false;
+    };
+    if s == t {
+        return false;
+    }
+    match method(s, t) {
+        Some(m) => m == 'f',
+        None => crate::user_casts::find(&source, target).is_some_and(|c| c.method == 'f'),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::explicit_cast_cost;
+
+    /// The casts PostgreSQL 15.20 builds as a FuncExpr, which a view's
+    /// ORDER BY prints parenthesised (RP-1094).
+    #[test]
+    fn explicit_casts_that_are_functions() {
+        use super::explicit_cast_is_function as f;
+        // name to text: `text(name)`; name to varchar: `varchar(name)`.
+        assert!(f("name", "text", -1));
+        assert!(f("name", "varchar", -1));
+        // int2 to int8, float4 to int4: cast functions.
+        assert!(f("int2", "int8", -1));
+        assert!(f("float4", "int4", -1));
+        // "char" to text: `text("char")`.
+        assert!(f("char", "text", -1));
+        // int2 to text: an I/O conversion; oid to regclass: binary.
+        assert!(!f("int2", "text", -1));
+        assert!(!f("oid", "regclass", -1));
+        assert!(!f("text", "varchar", -1));
+        // A modifier runs the length coercion: `varchar(10)`, `numeric(5,1)`.
+        assert!(f("text", "varchar", 14));
+        assert!(f("int2", "numeric", 327_685));
+    }
 
     /// `cost_qual_eval` of a cast, as PostgreSQL 15.19 prices a join
     /// filter holding one (RP-354): a cast function one call, an I/O
@@ -342,5 +421,19 @@ mod tests {
         assert_eq!(explicit_cast_cost(23, 23), None);
         // int4 to date: no cast at all.
         assert_eq!(explicit_cast_cost(23, 1082), None);
+    }
+
+    /// An operator's coercion of its operand: none where the types agree
+    /// or are binary coercible, the cast function's call otherwise.
+    #[test]
+    fn operator_coercion_costs() {
+        use super::coercion_cost;
+        assert_eq!(coercion_cost(23, 23), Some(0));
+        // varchar to text: binary coercible.
+        assert_eq!(coercion_cost(1043, 25), Some(0));
+        // int4 to numeric: `numeric(int4)`.
+        assert_eq!(coercion_cost(23, 1700), Some(1));
+        // int4 to date: no cast at all.
+        assert_eq!(coercion_cost(23, 1082), None);
     }
 }

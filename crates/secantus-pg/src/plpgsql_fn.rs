@@ -343,9 +343,15 @@ pub trait Host {
     /// The CONTEXT label of the function `create_sql` defines, as the
     /// session compiled it: `plpgsql_compile` labels a function once and
     /// keeps the label while the compiled function is cached, whatever the
-    /// search path of a later call (RP-1034). `label` makes it at the first.
-    fn compiled_label(&self, create_sql: &str, label: &dyn Fn() -> String) -> String {
-        let _ = create_sql;
+    /// search path of a later call (RP-1034) -- until its catalog row is
+    /// rewritten, which `row` tells (RP-1051). `label` makes it at a compile.
+    fn compiled_label(
+        &self,
+        create_sql: &str,
+        row: Option<CatalogRow>,
+        label: &dyn Fn() -> String,
+    ) -> String {
+        let _ = (create_sql, row);
         label()
     }
 }
@@ -404,6 +410,20 @@ pub struct Invocation<'a> {
     /// A procedure or DO block, whose body may COMMIT / ROLLBACK; a
     /// function's (or trigger's) may not.
     pub nonatomic: bool,
+    /// The routine's oid and the stamp of its catalog row (the `xmin` and
+    /// `cmin` of the write that made it), which `plpgsql_compile` checks a
+    /// cached compile against; `None` for a DO block, or a row from before
+    /// rows were stamped.
+    pub catalog_row: Option<CatalogRow>,
+}
+
+/// A routine's identity in the session's compile cache: its oid, and the
+/// version of its catalog row the compile was made from (RP-1051).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogRow {
+    pub oid: i64,
+    pub xmin: i64,
+    pub cmin: i64,
 }
 
 /// What a call produced.
@@ -508,6 +528,18 @@ struct Interp<'a> {
 }
 
 impl Interp<'_> {
+    /// The value of the OUT parameter `name`: the first datum of that
+    /// name, ahead of anything the body declares.
+    fn out_param(&self, name: &str) -> Bson {
+        self.datums
+            .iter()
+            .find_map(|d| match d {
+                Datum::Var { name: n, value, .. } if n == name => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or(Bson::Null)
+    }
+
     /// The OUT parameters' values as the function's result: the one value,
     /// or a record of several (named, so `(f()).b` and `select * from f()`
     /// read them). `None` for a function without OUT parameters.
@@ -515,24 +547,15 @@ impl Interp<'_> {
         if self.out_params.is_empty() || self.returns_set {
             return None;
         }
-        let value_of = |name: &str| -> Bson {
-            self.datums
-                .iter()
-                .find_map(|d| match d {
-                    Datum::Var { name: n, value, .. } if n == name => Some(value.clone()),
-                    _ => None,
-                })
-                .unwrap_or(Bson::Null)
-        };
         if let [one] = self.out_params.as_slice() {
-            return Some(value_of(one));
+            return Some(self.out_param(one));
         }
         let mut record = bson::Document::new();
         record.insert(
             secantus_pgplan::RECORD_KEY,
             self.out_params
                 .iter()
-                .map(|n| value_of(n))
+                .map(|n| self.out_param(n))
                 .collect::<Vec<_>>(),
         );
         record.insert(
@@ -1233,6 +1256,10 @@ pub fn declared_type_offset(body: &str, d: &Declared) -> Option<usize> {
 fn canonical_type(raw: &str) -> String {
     let t = raw.trim();
     let t = t.strip_prefix("pg_catalog.").unwrap_or(t);
+    // The one-byte `"char"`, which unquoted is `character`.
+    if t.strip_suffix("[]").unwrap_or(t) == secantus_pgplan::QUOTED_CHAR {
+        return t.to_string();
+    }
     let mut folded = String::with_capacity(t.len());
     let mut chars = t.chars().peekable();
     let mut quoted = false;
@@ -1273,6 +1300,50 @@ fn canonical_type(raw: &str) -> String {
         format!("{base}[]")
     } else {
         base
+    }
+}
+
+/// Is `key`, a type key of the catalog without its `[]`, a user type's? A
+/// built-in's key is lower case, so `Date` is a user type and `date` is not
+/// (`oid_of_name` folds); `"char"` is the built-in's own key, and `"int"`
+/// is kept quoted as a user type's (`pgtypes::user_type_key`).
+fn is_user_type_key(key: &str) -> bool {
+    let base = key.split('(').next().unwrap_or(key).trim_end();
+    if key == secantus_pgplan::QUOTED_CHAR || secantus_pgplan::pgtypes::is_quoted_grammar_name(key)
+    {
+        return false;
+    }
+    base != base.to_ascii_lowercase() || secantus_pgplan::pgtypes::oid_of_name(base).is_none()
+}
+
+/// The catalog's type key `key` as the CREATE text the interpreter parses
+/// writes a parameter's type: a user type's key is ONE quoted identifier
+/// (`S1.T[]` is `"S1.T"[]`).
+///
+/// libpg_query has no catalog. It compiles any type of two name parts
+/// outside `pg_catalog` as a record (`plpgsql_build_datatype`), which no
+/// argument was bound to, and it folds a name that is not quoted. Of one
+/// quoted part it makes the scalar variable PostgreSQL makes, and gives the
+/// key back as it is (RP-1233).
+pub(crate) fn parameter_type(key: &str) -> String {
+    let (base, array) = match key.strip_suffix("[]") {
+        Some(b) => (b, "[]"),
+        None => (key, ""),
+    };
+    if is_user_type_key(base) {
+        format!("\"{}\"{array}", base.replace('"', "\"\""))
+    } else {
+        key.to_string()
+    }
+}
+
+/// The type of a parameter whose catalog key is `key`: a user type's key is
+/// the type's name already, not SQL text to fold (RP-1233).
+fn declared_key(key: &str) -> String {
+    if is_user_type_key(key.strip_suffix("[]").unwrap_or(key)) {
+        key.to_string()
+    } else {
+        canonical_type(key)
     }
 }
 
@@ -1445,7 +1516,7 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
             arg_slots.push(slot);
             *value = inv.args[arg].clone();
             if let Some(declared) = inv.arg_types.get(arg) {
-                *ty = canonical_type(declared);
+                *ty = declared_key(declared);
             }
             arg += 1;
         }
@@ -1493,7 +1564,7 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
         cursor_options: open_cursor::cursor_options(&f),
         cursor_argrows: open_cursor::cursor_argrows(&f),
         expression_types: std::cell::RefCell::default(),
-        label: host.compiled_label(create_sql, &|| function_label(create_sql)),
+        label: host.compiled_label(create_sql, inv.catalog_row, &|| function_label(create_sql)),
         dyn_text: None,
         scopes: block_scope::scopes(&f),
         defaults: f
@@ -1642,6 +1713,15 @@ fn function_label(create_sql: &str) -> String {
                 continue;
             }
             let t = fp.arg_type.as_ref()?;
+            // `format_type_be` of the type the name resolves to: qualified,
+            // each part quoted, when its schema is off the search path
+            // (`s1100.f(s1100.ty)`, RP-1090).
+            if let Some(oid) =
+                secantus_pgplan::user_casts::type_oid(&secantus_pgplan::declared_type_key(t))
+            {
+                args.push(secantus_pgplan::regtype_text(oid));
+                continue;
+            }
             let base = match t.names.last()?.node.as_ref()? {
                 N::String(s) => s.sval.clone(),
                 _ => return None,
@@ -2082,7 +2162,7 @@ impl Interp<'_> {
             }
             let raw = text.get(t.start as usize..t.end as usize)?;
             Some(if raw.starts_with('"') {
-                raw.trim_matches('"').to_string()
+                raw[1..raw.len() - 1].replace("\"\"", "\"")
             } else {
                 raw.to_ascii_lowercase()
             })
@@ -3842,6 +3922,12 @@ impl Interp<'_> {
                         Some(Datum::Var { value, .. }) => self.set_rows.push(vec![value.clone()]),
                         _ => {}
                     }
+                } else if !self.out_params.is_empty() {
+                    // A bare RETURN NEXT returns the OUT parameters (a
+                    // TABLE's columns) as they are now. libpg_query keeps
+                    // no row of them for `retvarno` to name.
+                    let row = self.out_params.iter().map(|n| self.out_param(n)).collect();
+                    self.set_rows.push(row);
                 }
                 Ok(Flow::Next)
             }
@@ -4201,7 +4287,11 @@ impl Interp<'_> {
         if level >= 21 {
             return Err(err);
         }
+        // DEBUG1 and LOG too: `client_min_messages` decides whether the
+        // client sees them (`PgHandler::queue_notice`).
         let severity = match level {
+            14 => "DEBUG",
+            15 => "LOG",
             17 => "INFO",
             18 => "NOTICE",
             19 => "WARNING",
@@ -4252,16 +4342,32 @@ fn sql_type(ty: &str) -> String {
             && w.chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$')
     };
-    let end = ty.find(['(', '[']).unwrap_or(ty.len());
+    let element = ty.strip_suffix("[]").unwrap_or(ty);
+    if element == secantus_pgplan::QUOTED_CHAR
+        || secantus_pgplan::pgtypes::is_quoted_grammar_name(element)
+    {
+        return ty.to_string();
+    }
+    // A user type's name may hold what would end a name here, a space or
+    // a bracket; a type's own spelling (`interval day`, `varchar(3)`) is
+    // no user type's key (RP-1233).
+    let user =
+        is_user_type_key(element) && secantus_pgplan::user_casts::type_oid(element).is_some();
+    let end = if user {
+        element.len()
+    } else {
+        ty.find(['(', '[']).unwrap_or(ty.len())
+    };
     let (name, rest) = ty.split_at(end);
-    let name = name.trim_end();
-    if name.contains(' ') || name.split('.').all(plain) {
+    let name = if user { name } else { name.trim_end() };
+    if !user && (name.contains(' ') || name.split('.').all(plain)) {
         return ty.to_string();
     }
     let quoted: Vec<String> = name
         .split('.')
         .map(|w| {
-            if plain(w) {
+            // A user type's may be a reserved word (`order`).
+            if plain(w) && !user {
                 w.to_string()
             } else {
                 format!("\"{}\"", w.replace('"', "\"\""))
@@ -4308,6 +4414,24 @@ fn call_arguments(text: &str) -> Vec<Option<String>> {
 }
 
 #[cfg(test)]
+mod rp1090_label {
+    use super::function_label;
+
+    /// `format_procedure` prints each argument by `format_type_be`: a type
+    /// whose schema is off the search path keeps its schema, a built-in
+    /// keeps its display name (RP-1090).
+    #[test]
+    fn a_parameter_type_off_the_path_is_qualified() {
+        secantus_pgplan::set_user_types(vec![("s1100.ty".into(), 900_001, vec!["a".into()])]);
+        let sql = "create function s1100.f(x s1100.ty, y int[], z s1100.ty[]) returns int \
+                   language plpgsql as $$ begin return 1; end $$";
+        let label = function_label(sql);
+        secantus_pgplan::set_user_types(Vec::new());
+        assert_eq!(label, "s1100.f(s1100.ty,integer[],s1100.ty[])");
+    }
+}
+
+#[cfg(test)]
 mod rp573_declarations {
     use super::*;
 
@@ -4326,6 +4450,29 @@ mod rp573_declarations {
         assert_eq!(sql_type("public.My\"T[]"), "public.\"My\"\"T\"[]");
         assert_eq!(sql_type("varchar(3)"), "varchar(3)");
         assert_eq!(sql_type("double precision"), "double precision");
+        assert_eq!(canonical_type("\"char\""), "\"char\"");
+        assert_eq!(sql_type("\"char\"[]"), "\"char\"[]");
+    }
+
+    /// A user type's key is one quoted identifier in the CREATE text, which
+    /// libpg_query compiles as a scalar and gives back whole; two name parts
+    /// would be a record (RP-1233).
+    #[test]
+    fn a_parameter_type_is_one_identifier() {
+        assert_eq!(parameter_type("S1.T"), "\"S1.T\"");
+        assert_eq!(parameter_type("s1.t[]"), "\"s1.t\"[]");
+        assert_eq!(parameter_type("q\"q"), "\"q\"\"q\"");
+        for built_in in [
+            "int4[]",
+            "varchar(3)",
+            "double precision",
+            "\"char\"",
+            "\"int\"",
+        ] {
+            assert_eq!(parameter_type(built_in), built_in);
+        }
+        assert_eq!(declared_key("S1.T"), "S1.T");
+        assert_eq!(declared_key("integer"), "int4");
     }
 
     #[test]

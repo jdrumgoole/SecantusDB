@@ -291,6 +291,20 @@ pub(crate) fn loaded(storage: &Arc<Storage>) -> Arc<Vec<FileEntry>> {
     Arc::clone(&map[&key].loaded)
 }
 
+/// A boolean parameter as the postmaster has it: the last value the
+/// configuration files give, as of the start or last reload, or `default`
+/// (a value it cannot read as a boolean is a bad file, which the postmaster
+/// rejects whole and runs on what it had).
+pub(crate) fn server_flag(storage: &Arc<Storage>, name: &str, default: bool) -> bool {
+    loaded(storage)
+        .iter()
+        .rev()
+        .find(|e| canonical_setting(&e.name) == name)
+        .map_or(default, |e| {
+            crate::guc_values::parse_bool(&e.value).unwrap_or(default)
+        })
+}
+
 /// What the server read from the file at its start.
 pub(crate) fn at_start(storage: &Arc<Storage>) -> Arc<Vec<FileEntry>> {
     loaded(storage);

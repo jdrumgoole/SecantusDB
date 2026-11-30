@@ -316,8 +316,14 @@ def _sweep_stale_pytest_tmp(base: str, *, measure: bool = True) -> tuple[int, in
     numbered.sort(key=lambda p: os.stat(p).st_mtime, reverse=True)
 
     reaped = freed = 0
+    procs: list[tuple[int, int, str]] | None = None
+    procs_read = False
     for path in numbered[_PYTEST_TMP_KEEP:]:
         if _pytest_tmp_owner_alive(path):
+            continue
+        if not procs_read:
+            procs, procs_read = _process_table(), True
+        if _held_by_a_process(path, procs):
             continue
         try:
             if measure:
@@ -364,6 +370,8 @@ def _sweep_stale_probe_tmp(base: str) -> tuple[int, int]:
     mtime, the same rule the pytest sweep above uses.
     """
     reaped = freed = 0
+    procs: list[tuple[int, int, str]] | None = None
+    procs_read = False
     for name in os.listdir(base):
         legacy = name.startswith(_LEGACY_MONGOD_TMP_PREFIX)
         if not name.startswith(_PROBE_TMP_PREFIX) and not legacy:
@@ -389,6 +397,10 @@ def _sweep_stale_probe_tmp(base: str) -> tuple[int, int]:
         # ... the process must exit and restart". Ask the STORE whether it is
         # in use before believing the name.
         if _wt_home_in_use(path):
+            continue
+        if not procs_read:
+            procs, procs_read = _process_table(), True
+        if _held_by_a_process(path, procs):
             continue
         try:
             freed += _dir_size(path)
@@ -424,6 +436,8 @@ def _sweep_stale_rust_test_tmp(base: str) -> tuple[int, int]:
     for the grace period (`_wt_home_in_use`), because a name is not proof.
     """
     reaped = freed = 0
+    procs: list[tuple[int, int, str]] | None = None
+    procs_read = False
     for name in os.listdir(base):
         m = _RUST_TMP_RE.fullmatch(name)
         if m is None or name.startswith(_PROBE_TMP_PREFIX) or "-gauge-" in name:
@@ -435,6 +449,10 @@ def _sweep_stale_rust_test_tmp(base: str) -> tuple[int, int]:
         if not os.path.isdir(path) or os.path.islink(path):
             continue
         if _wt_home_in_use(path):
+            continue
+        if not procs_read:
+            procs, procs_read = _process_table(), True
+        if _held_by_a_process(path, procs):
             continue
         try:
             freed += _dir_size(path)
@@ -519,6 +537,70 @@ def _wt_home_in_use(path: str) -> bool:
         except OSError:
             return True
     return False
+
+
+def _process_table() -> list[tuple[int, int, str]] | None:
+    """Every process's ``(pid, ppid, command line)``, or ``None`` when it
+    cannot be read (no ``ps``, or Windows, where an open file cannot be
+    deleted anyway and the question does not arise)."""
+    if os.name == "nt":  # pragma: no cover - exercised only on Windows CI
+        return []
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["ps", "-Ao", "pid=,ppid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table.append((int(parts[0]), int(parts[1]), parts[2]))
+    return table
+
+
+def _held_by_a_process(path: str, procs: list[tuple[int, int, str]] | None) -> bool:
+    """Whether a running process names ``path`` on its command line, as a
+    server names its store: if so, the tree is not garbage, whatever its
+    owner's pid says.
+
+    A test run that dies without stopping its servers leaves them running,
+    reparented to pid 1, and the run's tree then reads as dead. Deleting it
+    took the store from under the orphan, which died on a WiredTiger panic
+    in its log server or checkpoint: 23 of 24 `secantusd-pg` crash reports
+    and 14 of 20 `secantusd-mdb` ones on one Mac (2026-11-24..29) had
+    launchd as parent (RP-1344). An orphan is sent SIGTERM, which shuts its
+    store down cleanly, and the tree is reaped by a later sweep; a server
+    with a live parent belongs to someone and is left alone. An unreadable
+    process table answers held, the safe direction.
+    """
+    if procs is None:
+        return True
+    names = {path, os.path.realpath(path)}
+    me = os.getpid()
+    users = [
+        (pid, ppid)
+        for pid, ppid, cmd in procs
+        if pid != me and any(n + os.sep in cmd or cmd.endswith(n) or n + " " in cmd for n in names)
+    ]
+    if not users:
+        return False
+    if all(ppid == 1 for _pid, ppid in users):
+        import signal
+
+        for pid, _ppid in users:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                continue
+        print(f"stopped {len(users)} orphaned server(s) still using {path}", file=sys.stderr)
+    return True
 
 
 def _pytest_tmp_owner_alive(path: str) -> bool:

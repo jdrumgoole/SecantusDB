@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server_pipes import drain
+from tests.server_pipes import crash_report, drain, watch_server
 
 psycopg = pytest.importorskip("psycopg")
 from psycopg.types.multirange import Multirange  # noqa: E402
@@ -118,6 +118,7 @@ class _Server:
             env=None if self.env is None else {**os.environ, **self.env},
             **_SPAWN_KWARGS,
         )
+        watch_server(self.proc, self.home)
         line = self._readline(timeout=30)
         match = re.search(r"listening on \S+:(\d+)", line)
         if not match:
@@ -149,6 +150,16 @@ class _Server:
 
     def __exit__(self, *exc: object) -> None:
         if self.proc is None:
+            return
+        # A server that crashed while in use (a WiredTiger panic aborts it)
+        # fails its user with the end of its output, which names the cause;
+        # the drained pipe would otherwise discard it (RP-1344).
+        crashed = crash_report(self.proc, f"secantusd-pg on {self.home}")
+        if crashed is not None:
+            if isinstance(exc[1] if len(exc) > 1 else None, BaseException):
+                exc[1].add_note(crashed)  # type: ignore[union-attr]
+            else:
+                raise RuntimeError(crashed)
             return
         # Ask for a GRACEFUL stop, because the store is handed to another
         # server after this. `Popen.terminate()` is SIGTERM on POSIX but
@@ -11853,6 +11864,70 @@ def test_set_operation_type_rules(home: Path) -> None:
         )
 
 
+def test_insert_select_set_operation_types_come_first(home: Path) -> None:
+    """`INSERT ... SELECT` over a set operation analyses the query before it
+    assigns the columns, as PostgreSQL's parse analysis does: the UNION's
+    own 42804 comes before the column's, and a set operation PostgreSQL
+    accepts still writes (RP-1088; answers measured on PostgreSQL 15.20)."""
+    with _Server(home) as server, server.connect() as conn:
+        conn.execute("create table p88 (i int, t text, ia int[])")
+        conn.execute("create table s88 (i int, t text)")
+        conn.execute("insert into s88 values (1, 'x')")
+        for sql, want in [
+            (
+                "insert into p88(i) select t from s88 union select 2",
+                ("42804", "UNION types text and integer cannot be matched", "51"),
+            ),
+            (
+                "insert into p88(i) values (1) union select 'a'::text",
+                ("42804", "UNION types integer and text cannot be matched", "44"),
+            ),
+            (
+                "insert into p88(i) (select 1 union select 2) union select 'x'::text",
+                ("42804", "UNION types integer and text cannot be matched", "59"),
+            ),
+            # A side that does not convert, and a column count, are placed
+            # in the query as in a plain one (RP-1087).
+            (
+                "insert into p88(t) select 1::numeric union select 1::oid",
+                ("42846", "UNION could not convert type oid to numeric", "51"),
+            ),
+            (
+                "insert into p88(i) select 1 union select 2, 3",
+                ("42601", "each UNION query must have the same number of columns", "42"),
+            ),
+            (
+                "insert into p88(i, t) select 1, 'a'::text union select 2, 3",
+                ("42804", "UNION types text and integer cannot be matched", "59"),
+            ),
+            (
+                "insert into p88(i) select 1 union select 'a'::text union select 2",
+                ("42804", "UNION types integer and text cannot be matched", "42"),
+            ),
+            # Both untyped: the query's column is text, which `i` refuses.
+            (
+                "insert into p88(i) select null union select null",
+                ("42804", 'column "i" is of type integer but expression is of type text', "27"),
+            ),
+        ]:
+            try:
+                conn.execute(sql)
+            except psycopg.Error as e:
+                got = (e.sqlstate, e.diag.message_primary, e.diag.statement_position)
+            else:
+                got = None
+            assert got == want, sql
+        for sql, written in [
+            ("insert into p88(i) select null union select 2", 2),
+            ("insert into p88(i) select '1' union select 2", 2),
+            ("insert into p88(i) select 1 union select 2::bigint", 2),
+            ("insert into p88(i) select i from s88 intersect select 1", 1),
+            ("insert into p88(ia) select array[1] union select array[2::bigint]", 2),
+            ("insert into p88(t) select '1' union select '3'", 2),
+        ]:
+            assert conn.execute(sql).rowcount == written, sql
+
+
 def _error_of(conn, sql: str) -> str:
     try:
         conn.execute(sql).fetchall()
@@ -19016,6 +19091,54 @@ def test_batch59_group_by_past_its_memory_budget(home: Path, monkeypatch) -> Non
         a.execute("rollback")
 
 
+def test_a_hash_aggregate_past_its_memory_spills_its_new_groups(home: Path) -> None:
+    """A GROUP BY whose aggregates all have a transition state holds its
+    groups, not its rows (RP-1227). Past the bound a row of a new group is
+    spilled, by its key's hash, and grouped by a later pass, which may spill
+    again: at 2,000 bytes, and at 1 (one group a pass), over a table, a join,
+    a subquery of one, NULL and mixed-scale numeric keys, and grouping sets,
+    the answers are the in-memory ones. The totals are PostgreSQL 15.20's."""
+    total = (
+        "select count(*), sum(c), sum(s) from (select e.a, count(*) as c, sum(f.a) as s"
+        " from hs_e e join hs_f f on e.a > f.a group by e.a) t"
+    )
+    queries = [
+        total,
+        "select a, count(*), sum(a * 2), avg(f), min(b), max(n) from hs_e group by a order by a",
+        "select k, count(*), sum(n), avg(n), bool_or(a > 200) from hs_e group by k "
+        "order by k nulls first",
+        "select round(n, 3) as r, count(*) from hs_e group by n order by n",
+        "select e.a % 40 as m, count(*) filter (where f.a > 5), sum(e.a + f.a), max(f.b) "
+        "from hs_e e join hs_f f on e.a > f.a group by 1 order by 1",
+        "select x, sum(y) from (select e.k as x, e.a + f.a as y from hs_e e "
+        "join hs_f f on e.a > f.a) s where x > 1 group by x order by x",
+        "select x, count(*) from (select e.a as x from hs_e e join hs_f f on e.k = f.a) s "
+        "where x <= 30 group by x order by x",
+        "select k, count(*) filter (where a > 9), sum(a) from hs_e group by rollup (k) "
+        "order by k nulls last, 2",
+    ]
+
+    def run(bound: str | None) -> list[list[tuple]]:
+        env = None if bound is None else {"SECANTUS_PG_GROUP_MEMORY_BYTES": bound}
+        with _Server(home, env=env) as server, server.connect() as a:
+            return [a.execute(q).fetchall() for q in queries]
+
+    with _Server(home) as server, server.connect() as a:
+        a.execute("create table hs_e (a int, b text, k int, n numeric, f float8)")
+        a.execute(
+            "insert into hs_e select g, 'v' || (g % 10), case when g % 9 = 0 then null "
+            "else g % 23 end, ((g % 4) || '.' || repeat('0', g % 3))::numeric, g * 0.1 "
+            "from generate_series(1, 400) g"
+        )
+        a.execute("create table hs_f (a int, b text)")
+        a.execute("insert into hs_f select g, 'w' || (g % 3) from generate_series(1, 20) g")
+    held = run(None)
+    for bound in ("2000", "1"):
+        for q, want, got in zip(queries, held, run(bound), strict=True):
+            assert got == want, (bound, q)
+    assert held[0] == [(399, Decimal("7790"), Decimal("81130"))]
+
+
 def test_batch60_jsonb_compares_by_value(home: Path) -> None:
     """jsonb equality is by VALUE: a number inside compares as a numeric, so
     `{"x": 1}` and `{"x": 1.0}` are one value in WHERE, IN, a join, a
@@ -19065,10 +19188,10 @@ def test_batch60_jsonb_compares_by_value(home: Path) -> None:
 
 
 def test_batch60_ungrouped_aggregates_in_bounded_memory(home: Path, monkeypatch) -> None:
-    """An aggregate with no GROUP BY is computed a chunk at a time and the
-    chunks' partials combined (count, min / max, bool_and / bool_or, an exact
-    sum), outside and inside a block. The budget is lowered so a small table
-    takes many chunks; the answers are PostgreSQL 15.19's."""
+    """An aggregate with no GROUP BY holds no row: each one advances the
+    aggregates' transition states (count, min / max, bool_and / bool_or, an
+    exact sum), outside and inside a block. The answers are PostgreSQL
+    15.19's."""
     monkeypatch.setenv("SECANTUS_PG_GROUP_MEMORY_BYTES", "1000")
     with _Server(home) as server, server.connect() as a:
         a.execute("create table b60_s (id int primary key, i int, b bigint, n numeric, t text)")
@@ -21595,7 +21718,182 @@ def test_relation_filepath_names_each_relations_own_file(home: Path) -> None:
     assert by_name["fp"].startswith("collection-")
     assert by_name["fp_pkey"].startswith("index-")
     assert by_name["fp_name"].startswith("index-")
-    assert len({by_name["fp"], by_name["fp_pkey"], by_name["fp_name"]}) == 3
+    # A sequence is a relation of its own, with its own file (RP-1076).
+    assert by_name["fp_seq"].startswith("collection-")
+    assert len({by_name[r] for r in ("fp", "fp_pkey", "fp_name", "fp_seq")}) == 4
     for rel in ("fp", "fp_pkey", "fp_name", "fp_seq"):
         assert by_name[rel].endswith(".wt"), by_name
         assert (home / by_name[rel]).is_file(), by_name[rel]
+
+
+def test_relation_filepath_sees_what_the_open_block_created(home: Path) -> None:
+    """The transaction that creates a relation sees its own catalog rows,
+    so `pg_relation_filepath` names the file of a table, its primary key,
+    an index and a sequence the open block created, as PostgreSQL 15.20
+    does, and the file it names is the one the relation keeps after COMMIT
+    (RP-1135: all four were NULL until the CREATE committed)."""
+    rels = ("fb", "fb_pkey", "fb_name", "fb_seq")
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE fb (id int PRIMARY KEY, name text)")
+        cur.execute("CREATE INDEX fb_name ON fb (name)")
+        cur.execute("CREATE SEQUENCE fb_seq")
+        cur.execute(
+            "SELECT pg_relation_filepath('fb'), pg_relation_filepath('fb_pkey'),"
+            " pg_relation_filepath('fb_name'), pg_relation_filepath('fb_seq')"
+        )
+        inside = cur.fetchone()
+        conn.commit()
+        cur.execute(
+            "SELECT pg_relation_filepath('fb'), pg_relation_filepath('fb_pkey'),"
+            " pg_relation_filepath('fb_name'), pg_relation_filepath('fb_seq')"
+        )
+        after = cur.fetchone()
+    assert all(f is not None for f in inside), dict(zip(rels, inside, strict=True))
+    assert inside == after
+    assert len(set(inside)) == 4, inside
+
+
+def test_a_sequence_keeps_its_state_in_its_own_file(home: Path) -> None:
+    """A sequence's state is the one row of its own relation, as PostgreSQL
+    keeps it in the sequence's file (RP-1076): each sequence names a file of
+    its own, which holds its state across a restart and stays the same file
+    through a rename, as PostgreSQL's relfilenode does; an advance outlives a
+    rollback, and a DROP removes the file (at the next open, as a dropped
+    table's)."""
+    with _Server(home) as server, server.connect(autocommit=True) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE SEQUENCE ks1")
+        cur.execute("CREATE SEQUENCE ks2 START 10")
+        cur.execute("CREATE TABLE kt (id serial PRIMARY KEY, v int)")
+        cur.execute(
+            "SELECT pg_relation_filepath('ks1'), pg_relation_filepath('ks2'),"
+            " pg_relation_filepath('kt_id_seq')"
+        )
+        files = cur.fetchone()
+        assert len(set(files)) == 3, files
+        assert all((home / f).exists() for f in files), files
+        cur.execute("SELECT nextval('ks1'), nextval('ks1'), nextval('ks2')")
+        assert cur.fetchone() == (1, 2, 10)
+        # An advance is never rolled back; a sequence created in the
+        # rolled-back block goes with it, file and all.
+        cur.execute("BEGIN")
+        cur.execute("SELECT nextval('ks1')")
+        cur.execute("CREATE SEQUENCE ks_gone")
+        cur.execute("SELECT pg_relation_filepath('ks_gone')")
+        cur.execute("INSERT INTO kt (v) VALUES (1), (2)")
+        cur.execute("ROLLBACK")
+        cur.execute("SELECT to_regclass('ks_gone')")
+        assert cur.fetchone() == (None,)
+        cur.execute("ALTER SEQUENCE ks2 RENAME TO ks2r")
+        cur.execute("SELECT pg_relation_filepath('ks2r')")
+        assert cur.fetchone() == (files[1],)
+        cur.execute("CREATE SEQUENCE ks3")
+        cur.execute("SELECT pg_relation_filepath('ks3')")
+        (dropped,) = cur.fetchone()
+        cur.execute("DROP SEQUENCE ks3")
+    with _Server(home) as server, server.connect(autocommit=True) as conn:
+        cur = conn.cursor()
+        # A dropped relation's file is reaped at the next open, a table's
+        # as a sequence's.
+        assert not (home / dropped).exists()
+        cur.execute("SELECT last_value, is_called FROM ks1")
+        assert cur.fetchone() == (3, True)
+        cur.execute("SELECT nextval('ks1'), nextval('ks2r'), nextval('kt_id_seq')")
+        assert cur.fetchone() == (4, 11, 3)
+        cur.execute("ALTER SEQUENCE ks1 RESTART WITH 100")
+        cur.execute("SELECT nextval('ks1'), setval('ks2r', 50), nextval('ks2r')")
+        assert cur.fetchone() == (100, 50, 51)
+
+
+@pytest.mark.skipif(_WINDOWS, reason="a live store's directory cannot be removed on Windows")
+@pytest.mark.skipif(_WINDOWS, reason="no reparenting on Windows: a job's children die with it")
+def test_a_killed_owner_takes_its_server_with_it(tmp_path: Path) -> None:
+    """A test process killed before its teardown used to leave its server
+    running, reparented to PID 1, until the temp sweep deleted its store
+    and it died of a WiredTiger panic (RP-1344). The watchdog `_Server`
+    starts stops it, and removes a store under the temp directory."""
+    home = tmp_path / "owned"
+    home.mkdir()
+    owner = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from tests.test_rust_pgserver_slice import _Server\n"
+            "server = _Server(Path(sys.argv[1])).__enter__()\n"
+            "print(server.proc.pid, flush=True)\n"
+            "time.sleep(600)\n",
+            str(home),
+        ],
+        cwd=REPO,
+        env={**os.environ, "PYTHONPATH": str(REPO)},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert owner.stdout is not None
+        server = int(owner.stdout.readline())
+        owner.kill()
+        owner.wait()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                os.kill(server, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.2)
+        else:
+            os.kill(server, signal.SIGKILL)
+            pytest.fail("the server outlived its owner by 60 s")
+        deadline = time.monotonic() + 10
+        while home.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert not home.exists(), "the dead owner's store under the temp directory was kept"
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait()
+
+
+def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
+    """A WiredTiger panic leaves its message, and the error before it that
+    names the failing file and errno, where someone can read them (RP-1344):
+    in the home's `secantus-panic.log`, and in the harness's report of a
+    server that died while in use. Removing a live store's `journal/` is a
+    panic on demand: WiredTiger's log server lists the directory and panics
+    on its ENOENT. Before, the handler wrote the panic with `eprintln!`,
+    which panics itself when stderr cannot be written, and the harness
+    discarded the server's output."""
+    home = tmp_path / "pgstore"
+    home.mkdir()
+    server = _Server(home)
+    server.__enter__()
+    try:
+        with server.connect() as conn:
+            conn.execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+            shutil.rmtree(home / "journal")
+            deadline = time.monotonic() + 60
+            with contextlib.suppress(psycopg.OperationalError):
+                while time.monotonic() < deadline:
+                    conn.execute("INSERT INTO t SELECT g, 'x' FROM generate_series(1, 100) g")
+                    conn.execute("DELETE FROM t")
+                    conn.execute("CHECKPOINT")
+        server.proc.wait(timeout=30)
+        with pytest.raises(RuntimeError) as crashed:
+            server.__exit__(None, None, None)
+    finally:
+        if server.proc.poll() is None:
+            server.proc.kill()
+            server.proc.wait(timeout=10)
+    report = str(crashed.value)
+    assert "died of SIGABRT" in report, report
+    assert "WiredTiger panic, aborting" in report, report
+    assert "journal: directory-list: opendir: No such file or directory" in report, report
+    assert "event handler failed" not in report, report
+    written = (home / "secantus-panic.log").read_text()
+    assert "journal: directory-list: opendir: No such file or directory" in written, written
+    assert (
+        written.rstrip().splitlines()[-1].startswith("secantus-wt: WiredTiger panic, aborting:")
+    ), written

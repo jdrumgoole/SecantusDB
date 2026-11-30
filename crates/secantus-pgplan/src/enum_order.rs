@@ -514,7 +514,7 @@ fn oidvector_type(
 /// holds carries composites and other user types beside enums, and treating
 /// one of those as an enum with no labels turned every ordering comparison
 /// of it into NULL.
-fn enum_labels(ty: &str) -> Option<Vec<String>> {
+pub(crate) fn enum_labels(ty: &str) -> Option<Vec<String>> {
     if user_composite(ty).is_some() || crate::range::is_range_type(ty) {
         return None;
     }
@@ -569,15 +569,32 @@ fn over_plain_values(s: &pg_query::protobuf::SelectStmt, defs: &[(String, TableD
     if !s.from_clause.iter().all(|f| from_plain(f, &mut quals)) {
         return false;
     }
-    let plain_column = |c: &Column| {
-        c.extra.get_str("enum_type").is_err()
-            && crate::collation::column_collation(c).is_none()
-            && plain_type(&c.pg_type)
-    };
     if !defs.iter().all(|(_, d)| d.columns.iter().all(plain_column)) {
         return false;
     }
-    let opaque = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+    !s.target_list
+        .iter()
+        .chain(s.where_clause.as_deref())
+        .chain(s.having_clause.as_deref())
+        .chain(s.group_clause.iter())
+        .chain(s.sort_clause.iter())
+        .chain(s.distinct_clause.iter())
+        .chain(s.window_clause.iter())
+        .chain(quals.iter())
+        .any(|n| crate::expr_any(n, &opaque))
+}
+
+/// A column [`over_plain_values`] need not look at: a plain type's, with no
+/// collation of its own.
+fn plain_column(c: &Column) -> bool {
+    c.extra.get_str("enum_type").is_err()
+        && crate::collation::column_collation(c).is_none()
+        && plain_type(&c.pg_type)
+}
+
+/// A node that may bring in a value [`plain_column`] says nothing about.
+fn opaque(n: &pg_query::protobuf::Node) -> bool {
+    match n.node.as_ref() {
         // A cast to a plain type gives nothing below a type to act on.
         Some(N::TypeCast(tc)) => !tc
             .type_name
@@ -593,17 +610,32 @@ fn over_plain_values(s: &pg_query::protobuf::SelectStmt, defs: &[(String, TableD
             None => true,
         },
         _ => false,
+    }
+}
+
+/// The comparison rewrite over an expression of one table's columns: a
+/// CHECK, a partial index's predicate, a partition's bound condition. They
+/// compare as a WHERE over the table does (RP-1439). `true` when anything
+/// changed.
+pub(crate) fn rewrite_expression(
+    node: &mut pg_query::protobuf::Node,
+    def: &TableDef,
+) -> Result<bool> {
+    // Read in place first: this runs for each row a constraint checks.
+    if def.columns.iter().all(plain_column) && !crate::expr_any(node, &opaque) {
+        return Ok(false);
+    }
+    let defs = [(def.name.clone(), def.clone())];
+    let mut r = Rewriter {
+        scope: &defs,
+        changed: false,
+        collate_locations: std::cell::RefCell::new(Vec::new()),
+        derived: std::cell::RefCell::new(Vec::new()),
+        in_qual: std::cell::Cell::new(false),
+        stored_expression: true,
     };
-    !s.target_list
-        .iter()
-        .chain(s.where_clause.as_deref())
-        .chain(s.having_clause.as_deref())
-        .chain(s.group_clause.iter())
-        .chain(s.sort_clause.iter())
-        .chain(s.distinct_clause.iter())
-        .chain(s.window_clause.iter())
-        .chain(quals.iter())
-        .any(|n| crate::expr_any(n, &opaque))
+    r.expr(node)?;
+    Ok(r.changed)
 }
 
 fn column_enum(c: &Column) -> Option<(String, Vec<String>)> {
@@ -623,6 +655,11 @@ struct Rewriter<'a> {
     /// Visiting a qual (WHERE / HAVING / ON), where the planner reduces
     /// `x = x` to `x IS NOT NULL` and so compares nothing.
     in_qual: std::cell::Cell<bool>,
+    /// Rewriting a stored expression ([`rewrite_expression`]), not a
+    /// statement. Two conflicting implicit collations fail when the
+    /// comparison runs (`check_collation_set`), not here: a CHECK over them
+    /// is created, and a row with a NULL operand passes it (RP-1439).
+    stored_expression: bool,
 }
 
 impl Rewriter<'_> {
@@ -981,20 +1018,26 @@ impl Rewriter<'_> {
             return Ok(None);
         }
         let winner = self.coll_winner(&found)?;
-        Ok(winner.filter(|name| crate::collation::resolve(name).is_ok_and(|r| r.is_locale())))
+        Ok(winner.filter(|name| {
+            name == crate::collation::INDETERMINATE
+                || crate::collation::resolve(name).is_ok_and(|r| r.is_locale())
+        }))
     }
 
     fn coll_winner(&self, found: &[(String, bool)]) -> Result<Option<String>> {
         let explicit: Vec<&String> = found.iter().filter(|(_, e)| *e).map(|(n, _)| n).collect();
         if let Some(first) = explicit.first() {
             if let Some(other) = explicit.iter().find(|n| *n != first) {
-                // PostgreSQL's cursor is at the conflicting clause.
+                // PostgreSQL's cursor is at the conflicting clause. A stored
+                // expression's locations are in its own text, not the
+                // statement's (RP-1435).
                 if let Some((_, loc)) = self
                     .collate_locations
                     .borrow()
                     .iter()
                     .rev()
                     .find(|(n, _)| n == *other)
+                    .filter(|_| !self.stored_expression)
                 {
                     set_error_location(*loc);
                 }
@@ -1008,6 +1051,9 @@ impl Rewriter<'_> {
         let implicit: Vec<&String> = found.iter().map(|(n, _)| n).collect();
         if let Some(first) = implicit.first() {
             if implicit.iter().any(|n| n != first) {
+                if self.stored_expression {
+                    return Ok(Some(crate::collation::INDETERMINATE.to_string()));
+                }
                 return Err(Error::Sqlstate(
                     "42P22",
                     "could not determine which collation to use for string comparison".into(),
@@ -1077,6 +1123,92 @@ impl Rewriter<'_> {
     /// `__coll_key('collation', node)`, the `COLLATE` wrapper stripped.
     fn coll_key(node: &pg_query::protobuf::Node, collation: &str) -> pg_query::protobuf::Node {
         Self::coll_call("__coll_key", node, collation)
+    }
+
+    /// The type `node` statically has: a column's, a cast's, or that of
+    /// what a `COLLATE` is over.
+    fn static_type(&self, node: &pg_query::protobuf::Node) -> Option<String> {
+        match node.node.as_ref()? {
+            N::CollateClause(cc) => self.static_type(cc.arg.as_deref()?),
+            N::ColumnRef(c) => self.column_of(c).map(|c| c.pg_type.clone()),
+            N::TypeCast(tc) => tc.type_name.as_ref().map(type_name_of),
+            _ => None,
+        }
+    }
+
+    /// Is `node` statically an array?
+    fn array_of(&self, node: &pg_query::protobuf::Node) -> bool {
+        match node.node.as_ref() {
+            Some(N::CollateClause(cc)) => cc.arg.as_deref().is_some_and(|a| self.array_of(a)),
+            Some(N::AArrayExpr(_)) => true,
+            _ => self.static_type(node).is_some_and(|t| t.ends_with("[]")),
+        }
+    }
+
+    /// One side of a string comparison as its sort key. A `char(n)`'s
+    /// padding takes no part (`bpcharcmp` compares `bcTruelen` bytes), and
+    /// its cast to `text` drops it.
+    fn coll_side(
+        &self,
+        node: &pg_query::protobuf::Node,
+        collation: &str,
+    ) -> pg_query::protobuf::Node {
+        let padded = self.static_type(node).is_some_and(|t| {
+            let base = t.split('(').next().unwrap_or_default().trim();
+            matches!(base, "bpchar" | "char" | "character")
+        });
+        if !padded {
+            return Self::coll_key(node, collation);
+        }
+        let bare = match node.node.as_ref() {
+            Some(N::CollateClause(cc)) => cc.arg.as_deref().unwrap_or(node),
+            _ => node,
+        };
+        Self::coll_key(&Self::cast_to(bare, "text"), collation)
+    }
+
+    /// One side of an array comparison, each element its sort key, as
+    /// `array_cmp` compares the elements under the operator's collation. A
+    /// side of no known type (a literal) is a `text[]`.
+    fn coll_array_side(
+        &self,
+        node: &pg_query::protobuf::Node,
+        collation: &str,
+    ) -> pg_query::protobuf::Node {
+        if self.array_of(node) {
+            return Self::coll_call("__coll_keys", node, collation);
+        }
+        let bare = match node.node.as_ref() {
+            Some(N::CollateClause(cc)) => cc.arg.as_deref().unwrap_or(node),
+            _ => node,
+        };
+        Self::coll_call("__coll_keys", &Self::cast_to(bare, "text[]"), collation)
+    }
+
+    /// `l op r` with no collation to compare by: the operator is strict, so
+    /// NULL when either side is, and 42P22 otherwise. `l || r` is NULL in
+    /// exactly those cases, and `__coll_keyv` reads its text only when it
+    /// is not.
+    fn undetermined(
+        l: &pg_query::protobuf::Node,
+        r: &pg_query::protobuf::Node,
+    ) -> pg_query::protobuf::Node {
+        let both = op_expr("||", Self::cast_to(l, "text"), Self::cast_to(r, "text"));
+        op_expr(
+            "=",
+            Self::coll_keyv(&both, crate::collation::INDETERMINATE),
+            Self::cast_to(&string_const(""), "text"),
+        )
+    }
+
+    fn cast_to(node: &pg_query::protobuf::Node, ty: &str) -> pg_query::protobuf::Node {
+        pg_query::protobuf::Node {
+            node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                arg: Some(Box::new(node.clone())),
+                type_name: Some(type_name_node(ty)),
+                location: -1,
+            }))),
+        }
     }
 
     /// `__coll_keyv(...)`: the key with its text, for an extreme.
@@ -1389,7 +1521,11 @@ impl Rewriter<'_> {
                 let Some(i) = labels.iter().position(|l| *l == sv.sval) else {
                     return Err(Error::Sqlstate(
                         "22P02",
-                        format!("invalid input value for enum {ty}: \"{}\"", sv.sval),
+                        format!(
+                            "invalid input value for enum {}: \"{}\"",
+                            crate::schemas::type_visible_name(ty),
+                            sv.sval
+                        ),
                     ));
                 };
                 return Ok(int_const((i + 1) as i64));
@@ -1560,8 +1696,19 @@ impl Rewriter<'_> {
             if kind == Ok(AExprKind::AexprOp) && (ordered || equality) {
                 if let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) {
                     if let Some(collation) = self.coll_between(&[l, r])? {
-                        let (nl, nr) =
-                            (Self::coll_key(l, &collation), Self::coll_key(r, &collation));
+                        if collation == crate::collation::INDETERMINATE {
+                            *node = Self::undetermined(l, r);
+                            self.changed = true;
+                            return Ok(());
+                        }
+                        let (nl, nr) = if self.array_of(l) || self.array_of(r) {
+                            (
+                                self.coll_array_side(l, &collation),
+                                self.coll_array_side(r, &collation),
+                            )
+                        } else {
+                            (self.coll_side(l, &collation), self.coll_side(r, &collation))
+                        };
                         if let Some(N::AExpr(e)) = node.node.as_mut() {
                             e.lexpr = Some(Box::new(nl));
                             e.rexpr = Some(Box::new(nr));
@@ -1606,6 +1753,7 @@ impl Rewriter<'_> {
                 if let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) {
                     if let Some(collation) = self.coll_between(&[l, r])? {
                         if collation != crate::collation::CITEXT
+                            && collation != crate::collation::INDETERMINATE
                             && !crate::collation::resolve(&collation)?.deterministic()
                         {
                             return Err(Error::FeatureNotSupported(
@@ -1642,12 +1790,17 @@ impl Rewriter<'_> {
                     let mut all: Vec<&pg_query::protobuf::Node> = vec![l];
                     all.extend(items.items.iter());
                     if let Some(collation) = self.coll_between(&all)? {
-                        let items: Vec<pg_query::protobuf::Node> = items
-                            .items
-                            .iter()
-                            .map(|i| Self::coll_key(i, &collation))
-                            .collect();
-                        let lkey = Self::coll_key(l, &collation);
+                        let arrays = all.iter().any(|n| self.array_of(n));
+                        let key = |n: &pg_query::protobuf::Node| {
+                            if arrays {
+                                self.coll_array_side(n, &collation)
+                            } else {
+                                self.coll_side(n, &collation)
+                            }
+                        };
+                        let items: Vec<pg_query::protobuf::Node> =
+                            items.items.iter().map(key).collect();
+                        let lkey = key(l);
                         if let Some(N::AExpr(e)) = node.node.as_mut() {
                             e.lexpr = Some(Box::new(lkey));
                             e.rexpr = Some(Box::new(pg_query::protobuf::Node {
@@ -2459,6 +2612,18 @@ fn bool_expr(op: BoolExprType, args: Vec<pg_query::protobuf::Node>) -> pg_query:
     }
 }
 
+fn string_const(v: &str) -> pg_query::protobuf::Node {
+    pg_query::protobuf::Node {
+        node: Some(N::AConst(pg_query::protobuf::AConst {
+            isnull: false,
+            location: -1,
+            val: Some(a_const::Val::Sval(pg_query::protobuf::String {
+                sval: v.into(),
+            })),
+        })),
+    }
+}
+
 fn int_const(v: i64) -> pg_query::protobuf::Node {
     pg_query::protobuf::Node {
         node: Some(N::AConst(pg_query::protobuf::AConst {
@@ -2547,6 +2712,7 @@ pub(crate) fn rewrite(
         collate_locations: std::cell::RefCell::new(Vec::new()),
         derived: std::cell::RefCell::new(Vec::new()),
         in_qual: std::cell::Cell::new(false),
+        stored_expression: false,
     };
     // `ORDER BY <position>` / `ORDER BY <output name>` naming a plain enum
     // column: the sort is over the target's expression.
@@ -2899,6 +3065,7 @@ pub(crate) fn rewrite_dml(
         collate_locations: std::cell::RefCell::new(Vec::new()),
         derived: std::cell::RefCell::new(Vec::new()),
         in_qual: std::cell::Cell::new(false),
+        stored_expression: false,
     };
     r.in_qual.set(true);
     r.expr(where_clause)?;
@@ -2947,6 +3114,7 @@ pub(crate) fn check_collate_operands(
         collate_locations: std::cell::RefCell::new(Vec::new()),
         derived: std::cell::RefCell::new(Vec::new()),
         in_qual: std::cell::Cell::new(false),
+        stored_expression: false,
     };
     let exprs = s
         .sort_clause

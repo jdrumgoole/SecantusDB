@@ -53,10 +53,22 @@ pub(crate) fn restore_store(
 ) -> Result<(), String> {
     let key = std::sync::Arc::as_ptr(storage) as usize;
     with_shared(key, |s| *s = Shared::default());
+    // A start removes the relation cache init files (RP-292).
+    crate::catcache::init_files_removed(key);
     if !storage
         .collection_exists(STATS_NAMESPACE, STATS_COLLECTION)
         .map_err(|e| e.to_string())?
     {
+        // A new store: its first start reads the statistics file `initdb`
+        // left (RP-1142), as a fresh cluster's does. Making the collection
+        // stands for that file having been read and removed, so a crash
+        // before the first clean shutdown starts from nothing, as it does
+        // on PostgreSQL.
+        let seed = initdb_stats(SystemTime::now());
+        with_shared(key, |s| restore(s, &seed));
+        storage
+            .create_collection(STATS_NAMESPACE, STATS_COLLECTION)
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
     let docs = storage
@@ -79,6 +91,44 @@ pub(crate) fn restore_store(
     Ok(())
 }
 
+/// The statistics file `initdb` leaves (`pg_stat/pgstat.stat`, written as
+/// its single-user backend exits): the scans, tuples and blocks of its own
+/// work, under database 0 for a shared catalog and database 1 for the rest
+/// of `template1`, and the VACUUM FREEZE and ANALYZE it ends with, timed at
+/// `created`. Read from PostgreSQL 15.20 by
+/// `tools/probes/pg15_initdb_stats_dump.py`, in the shape [`Stats::dump`]
+/// writes.
+fn initdb_stats(created: SystemTime) -> Document {
+    let at = Bson::DateTime(bson::DateTime::from_system_time(created));
+    let mut rels = Vec::new();
+    let mut dbs = Vec::new();
+    for line in include_str!("pg15_initdb_stats.txt").lines() {
+        let mut f = line.split(' ');
+        match f.next() {
+            Some("rel") => {
+                let v: Vec<i64> = f.map(|x| x.parse().unwrap_or(0)).collect();
+                let t: Vec<Bson> = v[19..23]
+                    .iter()
+                    .map(|&set| if set == 1 { at.clone() } else { Bson::Null })
+                    .collect();
+                rels.push(Bson::Document(doc! {
+                    "db": v[0], "rel": v[1], "c": v[2..19].to_vec(), "t": t,
+                }));
+            }
+            Some("db") => {
+                let v: Vec<&str> = f.collect();
+                let c: Vec<i64> = v[1..15].iter().map(|x| x.parse().unwrap_or(0)).collect();
+                let t: Vec<f64> = v[15..18].iter().map(|x| x.parse().unwrap_or(0.0)).collect();
+                dbs.push(Bson::Document(doc! {
+                    "db": v[0].parse::<i64>().unwrap_or(0), "c": c, "f": t, "t": Bson::Null,
+                }));
+            }
+            _ => {}
+        }
+    }
+    doc! { "_id": "stats", "rels": rels, "funcs": [], "dbs": dbs }
+}
+
 /// At a clean shutdown: every backend's counts folded in, and the shared
 /// ones written for the next start (`pgstat_write_statsfile`).
 pub(crate) fn save_store(
@@ -90,6 +140,8 @@ pub(crate) fn save_store(
     Stats::forget_store(key);
     // The shared invalidation queue goes with the server (RP-225).
     crate::catcache::forget_store(key);
+    // And where its databases' DDL put catalog rows (RP-291).
+    crate::catalog_places::forget_store(key);
     if !storage
         .collection_exists(STATS_NAMESPACE, STATS_COLLECTION)
         .map_err(|e| e.to_string())?
@@ -992,9 +1044,16 @@ impl Stats {
         });
     }
 
-    /// The live sessions connected to `dboid`.
+    /// The live sessions connected to `dboid`. The logical replication
+    /// launcher's pending counts are no session's: it is counted with the
+    /// server's other background processes (`background::running`).
     pub(crate) fn numbackends(&self, dboid: i64) -> i32 {
-        self.with(|s| s.backends.values().filter(|b| b.db == dboid).count() as i32)
+        self.with(|s| {
+            s.backends
+                .iter()
+                .filter(|(pid, b)| b.db == dboid && **pid != crate::logical_launcher::LAUNCHER_PID)
+                .count() as i32
+        })
     }
 
     /// The shared counts as one document, for the store at shutdown.
@@ -1237,6 +1296,33 @@ fn time(v: &Bson) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_store_starts_from_initdbs_statistics() {
+        let created = SystemTime::now();
+        let mut s = Shared::default();
+        restore(&mut s, &initdb_stats(created));
+        // Every line of the file is an entry.
+        let lines = include_str!("pg15_initdb_stats.txt");
+        let rels = lines.lines().filter(|l| l.starts_with("rel ")).count();
+        let dbs = lines.lines().filter(|l| l.starts_with("db ")).count();
+        assert_eq!((s.rels.len(), s.dbs.len()), (rels, dbs));
+        // pg_subscription, a shared catalog, scanned twice by initdb and
+        // vacuumed and analyzed by its VACUUM FREEZE and ANALYZE.
+        let sub = &s.rels[&(0, 6100)];
+        assert_eq!(sub.numscans, 2);
+        assert_eq!((sub.vacuum_count, sub.analyze_count), (1, 1));
+        assert_eq!(
+            sub.vacuum_timestamp,
+            Some(bson::DateTime::from_system_time(created).to_system_time())
+        );
+        assert_eq!(sub.autovac_vacuum_timestamp, None);
+        // template1's pg_class, not the postgres database's.
+        assert!(s.rels[&(1, 1259)].numscans > 0);
+        assert!(!s.rels.contains_key(&(5, 1259)));
+        assert!(s.dbs[&1].xact_commit > 0);
+        assert_eq!(s.dbs[&0].xact_commit, 0);
+    }
 
     fn stats(store: usize) -> Stats {
         Stats {

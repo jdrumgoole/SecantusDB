@@ -247,6 +247,18 @@ impl Backend {
         true
     }
 
+    /// `SearchCatCache` when `IndexScanOK` refuses the index (a backend
+    /// building its relation cache init files, RP-292): a miss is a heap
+    /// scan of the cache's catalog.
+    pub(crate) fn search_heap(&mut self, st: &Counter, cache: Cache, key: Key, found: i64) -> bool {
+        if self.entries.contains(&(cache, key.clone())) {
+            return false;
+        }
+        st.seq(cache.relations().0, found);
+        self.entries.insert((cache, key));
+        true
+    }
+
     /// Whether `search` would hit.
     pub(crate) fn cached(&self, cache: Cache, key: &Key) -> bool {
         self.entries.contains(&(cache, key.clone()))
@@ -422,6 +434,9 @@ pub(crate) enum PageScan {
     /// are the key; no key for the planner's look at a B-tree's height
     /// (`_bt_getrootheight`), which reads its metapage alone.
     Index(i64, Option<Key>),
+    /// [`PageScan::Index`] for the rows whose next key column is above the
+    /// number (`RelationBuildTupleDesc`'s `attnum > 0`).
+    IndexAbove(i64, Key, i64),
     /// An index-only scan of the index for the rows whose leading key
     /// columns are the key, returning the count of rows: the visibility
     /// map, then the heap only for a tuple whose block it does not mark
@@ -464,8 +479,9 @@ impl Counter {
     pub(crate) fn index_only(&self, index: i64, key: Key, rows: i64) {
         if let Some(s) = &self.stats {
             let n = usize::try_from(rows).unwrap_or(0);
-            let fetched = crate::catalog_btree::index_only_heap_fetches(index, &key, n)
-                .map_or(rows, |f| f as i64);
+            let fetched =
+                crate::catalog_btree::index_only_heap_fetches(self.store, s.db, index, &key, n)
+                    .map_or(rows, |f| f as i64);
             s.index_scan(index, rows, fetched);
             self.scans
                 .borrow_mut()
@@ -490,6 +506,21 @@ impl Counter {
     /// which it returns once and then marks killed (`_bt_killitems`), so
     /// that no later scan returns them.
     pub(crate) fn index_key(&self, index: i64, key: &Key, rows: i64) {
+        self.index_key_scan(index, key, rows, PageScan::Index(index, Some(key.clone())));
+    }
+
+    /// [`Self::index_key`] for the rows whose next key column is above
+    /// `floor` (`RelationBuildTupleDesc`'s `attnum > 0`).
+    pub(crate) fn index_key_above(&self, index: i64, key: &Key, floor: i64, rows: i64) {
+        self.index_key_scan(
+            index,
+            key,
+            rows,
+            PageScan::IndexAbove(index, key.clone(), floor),
+        );
+    }
+
+    fn index_key_scan(&self, index: i64, key: &Key, rows: i64, scan: PageScan) {
         let own = self
             .own_dead
             .borrow()
@@ -499,9 +530,7 @@ impl Counter {
         let dead = take_dead(self.store, index, key) + own;
         if let Some(s) = &self.stats {
             s.index_scan(index, rows + dead, rows);
-            self.scans
-                .borrow_mut()
-                .push(PageScan::Index(index, Some(key.clone())));
+            self.scans.borrow_mut().push(scan);
         }
     }
 
@@ -647,7 +676,7 @@ impl Backend {
     /// The transaction ended: a commit sends its messages; an abort
     /// applies them again here (the cached rows it read may be the
     /// aborted ones) and sends nothing.
-    pub(crate) fn end_xact(&mut self, store: usize, pid: i32, commit: bool) {
+    pub(crate) fn end_xact(&mut self, store: usize, db: i64, pid: i32, commit: bool) {
         let pending = std::mem::take(&mut self.pending);
         let dead = std::mem::take(&mut self.pending_dead);
         if commit && !dead.is_empty() {
@@ -662,6 +691,13 @@ impl Backend {
                 self.apply(m);
             }
             return;
+        }
+        // `AtEOXact_Inval`: a relation an init file holds was invalidated
+        // (`RegisterRelcacheInvalidation` set `RelcacheInitFileInval`), so
+        // the files go before the messages are sent
+        // (`RelationCacheInitFilePreInvalidate`, RP-1097).
+        if pending.iter().any(invalidates_init_file) {
+            init_files_invalidated(store, db);
         }
         let mut q = queues().lock().unwrap_or_else(|e| e.into_inner());
         let q = q.entry(store).or_default();
@@ -679,6 +715,76 @@ impl Backend {
 /// Forget a store's queue (its server stopped).
 pub(crate) fn forget_store(store: usize) {
     queues()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&store);
+    init_files_removed(store);
+}
+
+// ------------------------------------------- the relation cache init files
+
+/// The relation cache init files a store's server holds (RP-292): the
+/// shared one (`global/pg_internal.init`) and each database's
+/// (`base/<oid>/pg_internal.init`). A start removes them all
+/// (`RelationCacheInitFileRemove` in `StartupXLOG`), and the first backend
+/// that finds one missing builds every relation it would hold and writes it
+/// (`RelationCacheInitializePhase3`).
+#[derive(Debug, Default)]
+struct InitFiles {
+    shared: bool,
+    local: HashSet<i64>,
+}
+
+fn init_files() -> &'static Mutex<HashMap<usize, InitFiles>> {
+    static F: OnceLock<Mutex<HashMap<usize, InitFiles>>> = OnceLock::new();
+    F.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Which of the init files a backend starting in `db` finds missing:
+/// `(shared, local)`.
+pub(crate) fn init_files_missing(store: usize, db: i64) -> (bool, bool) {
+    let f = init_files().lock().unwrap_or_else(|e| e.into_inner());
+    f.get(&store)
+        .map_or((true, true), |f| (!f.shared, !f.local.contains(&db)))
+}
+
+/// A backend in `db` wrote both init files (`write_relcache_init_file`).
+pub(crate) fn init_files_written(store: usize, db: i64) {
+    let mut f = init_files().lock().unwrap_or_else(|e| e.into_inner());
+    let f = f.entry(store).or_default();
+    f.shared = true;
+    f.local.insert(db);
+}
+
+/// Whether a committed message makes the init files go
+/// (`RegisterRelcacheInvalidation`): a relation cache invalidation of a
+/// relation an init file holds (`RelationIdIsInInitFile`).
+fn invalidates_init_file(msg: &Inval) -> bool {
+    match msg {
+        Inval::Rel(rel) => crate::catalog_facts::builtin()
+            .relations
+            .get(rel)
+            .is_some_and(|c| c.in_init_file),
+        _ => false,
+    }
+}
+
+/// `RelationCacheInitFilePreInvalidate`: a backend in `db` committed an
+/// invalidation of a relation an init file holds. The database's file goes,
+/// and the shared one with it whichever file held the relation ("for
+/// simplicity invalidations for a specific database always invalidate the
+/// shared file as well"); another database's file stays.
+pub(crate) fn init_files_invalidated(store: usize, db: i64) {
+    let mut f = init_files().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = f.get_mut(&store) {
+        f.shared = false;
+        f.local.remove(&db);
+    }
+}
+
+/// The server started, or stopped: no init file is there.
+pub(crate) fn init_files_removed(store: usize) {
+    init_files()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&store);
@@ -740,7 +846,7 @@ mod tests {
         ]);
         b.accept(store, 2);
         assert!(b.has_relation(16384));
-        a.end_xact(store, 1, true);
+        a.end_xact(store, 5, 1, true);
         b.accept(store, 2);
         assert!(!b.has_relation(16384));
         assert!(!b.cached(Cache::RelOid, &vec![K::O(16384)]));
@@ -756,11 +862,51 @@ mod tests {
         a.left_dead(vec![(2659, key.clone())]);
         // Not killable while its transaction is open.
         assert_eq!(take_dead(store, 2659, &vec![K::O(16384)]), 0);
-        a.end_xact(store, 1, true);
+        a.end_xact(store, 5, 1, true);
         // A scan of the relation's attributes meets it once.
         assert_eq!(take_dead(store, 2659, &vec![K::O(16385)]), 0);
         assert_eq!(take_dead(store, 2659, &vec![K::O(16384)]), 1);
         assert_eq!(take_dead(store, 2659, &vec![K::O(16384)]), 0);
+        forget_store(store);
+    }
+
+    #[test]
+    fn a_start_leaves_no_init_file_until_a_backend_writes_them() {
+        let store = 0xfef0;
+        assert_eq!(init_files_missing(store, 5), (true, true));
+        init_files_written(store, 5);
+        assert_eq!(init_files_missing(store, 5), (false, false));
+        // Another database's backend finds only the shared file.
+        assert_eq!(init_files_missing(store, 16384), (false, true));
+        // The server stopped: the next start finds neither.
+        forget_store(store);
+        assert_eq!(init_files_missing(store, 5), (true, true));
+    }
+
+    #[test]
+    fn a_committed_invalidation_of_an_init_file_relation_removes_the_files() {
+        let store = 0xfef1;
+        let mut a = Backend::default();
+        a.attach(store);
+        init_files_written(store, 5);
+        init_files_written(store, 16384);
+        // A user table's invalidation, and an aborted one of `pg_database`:
+        // the files stay.
+        a.local(vec![Inval::Rel(70000)]);
+        a.end_xact(store, 5, 1, true);
+        a.local(vec![Inval::Rel(1262)]);
+        a.end_xact(store, 5, 1, false);
+        assert_eq!(init_files_missing(store, 5), (false, false));
+        // `pg_am_name_index` is a catalog index no init file holds.
+        a.local(vec![Inval::Rel(2651)]);
+        a.end_xact(store, 5, 1, true);
+        assert_eq!(init_files_missing(store, 5), (false, false));
+        // A committed one of `pg_database` (shared): the shared file and
+        // this database's go, the other database's stays.
+        a.local(vec![Inval::Rel(1262)]);
+        a.end_xact(store, 5, 1, true);
+        assert_eq!(init_files_missing(store, 5), (true, true));
+        assert_eq!(init_files_missing(store, 16384), (true, false));
         forget_store(store);
     }
 
@@ -775,7 +921,7 @@ mod tests {
         b.build_relation(16384);
         b.search(&c, Cache::RelOid, vec![K::O(16384)], 1);
         a.local(vec![Inval::Rel(16384)]);
-        a.end_xact(store, 1, false);
+        a.end_xact(store, 5, 1, false);
         b.accept(store, 2);
         assert!(b.has_relation(16384));
         forget_store(store);

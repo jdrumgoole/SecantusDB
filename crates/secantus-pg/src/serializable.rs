@@ -303,6 +303,30 @@ impl PgHandler {
         self.ssi(|s| s.release(pid, committed, false));
     }
 
+    /// Reads a tuple's inserter for `PredicateLockTID`: its xmin, or this
+    /// transaction's top-level xid for one a subtransaction of it wrote
+    /// (`TransactionIdIsCurrentTransactionId`). SSI knows a transaction by
+    /// its top-level xid alone.
+    pub(crate) fn top_xmin(&self) -> impl Fn(&Document) -> Option<u64> {
+        let pid = self.ssi_pid();
+        let subs: Vec<u64> = xids::sub_xids(&self.storage, pid)
+            .into_iter()
+            .map(|x| x & 0xFFFF_FFFF)
+            .collect();
+        let top = xids::xid_of(&self.storage, pid);
+        move |d| {
+            let xmin = d
+                .get("__sys_xmin")
+                .and_then(crate::bson_i64)
+                .map(|x| x as u64)?;
+            if subs.contains(&xmin) {
+                top
+            } else {
+                Some(xmin)
+            }
+        }
+    }
+
     /// The transaction's xid, registered once it has one.
     fn ssi_xid(&self) {
         let pid = self.ssi_pid();
@@ -389,16 +413,13 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), table, &index_filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
+        let top_xmin = self.top_xmin();
         let mut tuples: Vec<(i64, Option<u64>)> = rows
             .iter()
             .filter_map(|b| {
                 let d = crate::decode_doc(b).ok()?;
                 let ctid = crate::heap::ctid_of(&d)?;
-                let xmin = d
-                    .get("__sys_xmin")
-                    .and_then(crate::bson_i64)
-                    .map(|x| x as u64);
-                Some((ctid, xmin))
+                Some((ctid, top_xmin(&d)))
             })
             .collect();
         tuples.sort_unstable();
@@ -438,6 +459,33 @@ impl PgHandler {
     /// (`filter` holds what the model does not estimate).
     pub(crate) fn priced_scan(&self, table: &str, filter: &Document) -> Option<PricedScan> {
         self.priced_scan_am(table, filter, false)
+    }
+
+    /// The scan the executor reads `filter` over `table` with: the path
+    /// EXPLAIN prints for an analysed table (`executor_scan_path`, priced
+    /// from its statistics: its histograms and its columns' correlation),
+    /// and otherwise [`Self::priced_scan`]'s, which prices a table never
+    /// analysed. Before RP-1120 the executor always took the latter, which
+    /// prices every index as uncorrelated, so a range EXPLAIN printed as an
+    /// index scan was read as a bitmap scan, in heap order and marking no
+    /// dead entries (`_bt_killitems`).
+    pub(crate) fn executor_scan(&self, table: &str, filter: &Document) -> Option<PricedScan> {
+        let modelled = match self.executor_scan_path(table, filter) {
+            Some(None) => Some(PricedScan::Seq),
+            Some(Some(ix)) => self
+                .btree_shapes(table)
+                .into_iter()
+                .find(|s| s.name == ix.name)
+                .map(|shape| {
+                    if ix.bitmap.is_some() || !ix.or_arms.is_empty() {
+                        PricedScan::Bitmap(ScanIndex::Btree(shape))
+                    } else {
+                        PricedScan::Index(ScanIndex::Btree(shape))
+                    }
+                }),
+            None => None,
+        };
+        modelled.or_else(|| self.priced_scan(table, filter))
     }
 
     /// [`Self::priced_scan`], with the GIN and GiST paths the reading
@@ -549,7 +597,7 @@ impl PgHandler {
                 pages,
                 height: 0,
                 columns: vec![h.field.clone()],
-                correlation: 0.0,
+                correlation: Some(0.0),
                 visible: 0.0,
                 tuples: None,
                 predicate: None,
@@ -728,7 +776,7 @@ impl PgHandler {
                     pages: f64::from(pages),
                     height,
                     columns,
-                    correlation: 0.0,
+                    correlation: Some(0.0),
                     visible: 0.0,
                     tuples: Some(tuples),
                     predicate: Some(selectivity),
@@ -786,16 +834,13 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), table, &index_filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
+        let top_xmin = self.top_xmin();
         let mut tuples: Vec<(i64, Option<u64>)> = rows
             .iter()
             .filter_map(|b| {
                 let d = crate::decode_doc(b).ok()?;
                 let ctid = crate::heap::ctid_of(&d)?;
-                let xmin = d
-                    .get("__sys_xmin")
-                    .and_then(crate::bson_i64)
-                    .map(|x| x as u64);
-                Some((ctid, xmin))
+                Some((ctid, top_xmin(&d)))
             })
             .collect();
         tuples.sort_unstable();

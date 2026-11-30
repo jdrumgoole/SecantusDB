@@ -1,0 +1,563 @@
+"""`pg_catalog` as the creation namespace (RP-1222) and what was found
+while working it: RP-1404..RP-1407, fixed with it, and the gap tests of
+RP-1394..RP-1403.
+
+Each scenario's statements run in one autocommit connection and clean up
+after themselves. An answer is the rows for a query, the command tag for a
+statement that returns none, or `(sqlstate, message, position)` for an
+error. The expected answers were measured on a private PostgreSQL 15.20
+cluster.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import psycopg
+import pytest
+
+from tests.backlog.test_rp_batch26 import _dsn
+
+
+def check(server: Any, scenario: list[tuple[str, Any]]) -> None:
+    """Each statement's answer is PostgreSQL's."""
+    got: list[tuple[str, Any]] = []
+    with psycopg.connect(_dsn(server) + " dbname=postgres", autocommit=True) as c:
+        for q, _ in scenario:
+            try:
+                cur = c.execute(q)
+                got.append((q, cur.fetchall() if cur.description else cur.statusmessage))
+            except psycopg.Error as e:
+                got.append((q, (e.sqlstate, e.diag.message_primary, e.diag.statement_position)))
+    assert got == scenario
+
+
+@pytest.mark.backlog_fixed("RP-1222")
+def test_unqualified_types_land_in_pg_catalog(rust_pg: Any) -> None:
+    """Each kind of type made unqualified under `pg_catalog, public` is made in
+    `pg_catalog`, and its bare name finds it on every path (each went to `public`)."""
+    check(
+        rust_pg,
+        [
+            ("set search_path = pg_catalog, public", "SET"),
+            ("create type e22x as enum ('a')", "CREATE TYPE"),
+            ("create domain d22x as int check (value > 0)", "CREATE DOMAIN"),
+            ("create type r22x as range (subtype = int4)", "CREATE TYPE"),
+            ("create type sh22x", "CREATE TYPE"),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'e22x'",
+                [("pg_catalog",)],
+            ),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'd22x'",
+                [("pg_catalog",)],
+            ),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'r22x'",
+                [("pg_catalog",)],
+            ),
+            (
+                "select typnamespace::regnamespace::text from pg_type"
+                " where typname = 'r22x_multirange'",
+                [("pg_catalog",)],
+            ),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'sh22x'",
+                [("pg_catalog",)],
+            ),
+            ("reset search_path", "RESET"),
+            ("select 'a'::e22x, pg_typeof('a'::e22x)::text", [("a", "e22x")]),
+            (
+                "select (-1)::d22x",
+                ("23514", 'value for domain d22x violates check constraint "d22x_check"', None),
+            ),
+            ("select '[1,2)'::r22x::text", [("[1,2)",)]),
+            ("create table public.t22x (a e22x, b d22x)", "CREATE TABLE"),
+            ("insert into public.t22x values ('a', 1)", "INSERT 0 1"),
+            ("select a, b from public.t22x", [("a", 1)]),
+            ("drop table public.t22x", "DROP TABLE"),
+            ("alter type e22x add value 'b'", "ALTER TYPE"),
+            ("select enum_range(null::e22x)::text", [("{a,b}",)]),
+            ("drop type e22x", "DROP TYPE"),
+            ("drop domain d22x", "DROP DOMAIN"),
+            ("drop type r22x", "DROP TYPE"),
+            ("drop type sh22x", "DROP TYPE"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1222")
+def test_unqualified_function_lands_in_pg_catalog(rust_pg: Any) -> None:
+    """So is a function, found bare and qualified (it went to `public`)."""
+    check(
+        rust_pg,
+        [
+            ("set search_path = pg_catalog, public", "SET"),
+            ("create function f22x() returns int language sql as 'select 1'", "CREATE FUNCTION"),
+            (
+                "select pronamespace::regnamespace::text from pg_proc where proname = 'f22x'",
+                [("pg_catalog",)],
+            ),
+            ("select f22x()", [(1,)]),
+            ("reset search_path", "RESET"),
+            ("select f22x()", [(1,)]),
+            ("select pg_catalog.f22x()", [(1,)]),
+            ("select 'f22x'::regproc::text", [("f22x",)]),
+            ("drop function pg_catalog.f22x()", "DROP FUNCTION"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1222")
+def test_unqualified_relation_refused_in_pg_catalog(rust_pg: Any) -> None:
+    """No relation is made there: 42501 once its name is free, a serial or identity column's
+    sequence named first; a temporary one is not refused (each was made in `public`)."""
+    check(
+        rust_pg,
+        [
+            ("set search_path = pg_catalog, public", "SET"),
+            (
+                "create table t22x (a int)",
+                ("42501", 'permission denied to create "pg_catalog.t22x"', None),
+            ),
+            (
+                "create table if not exists t22x (a int)",
+                ("42501", 'permission denied to create "pg_catalog.t22x"', None),
+            ),
+            (
+                "create table t22x as select 1 a",
+                ("42501", 'permission denied to create "pg_catalog.t22x"', None),
+            ),
+            (
+                "create view v22x as select 1 a",
+                ("42501", 'permission denied to create "pg_catalog.v22x"', None),
+            ),
+            (
+                "create materialized view m22x as select 1 a",
+                ("42501", 'permission denied to create "pg_catalog.m22x"', None),
+            ),
+            (
+                "create sequence q22x",
+                ("42501", 'permission denied to create "pg_catalog.q22x"', None),
+            ),
+            (
+                "create type c22x as (a int)",
+                ("42501", 'permission denied to create "pg_catalog.c22x"', None),
+            ),
+            (
+                "create table t22x (a serial)",
+                ("42501", 'permission denied to create "pg_catalog.t22x_a_seq"', None),
+            ),
+            (
+                "create table t22x (a int generated always as identity)",
+                ("42501", 'permission denied to create "pg_catalog.t22x_a_seq"', None),
+            ),
+            (
+                "create table pg_class (a int)",
+                ("42P07", 'relation "pg_class" already exists', None),
+            ),
+            ("create table if not exists pg_class (a int)", "CREATE TABLE"),
+            ("create table int4 (a int)", ("42710", 'type "int4" already exists', None)),
+            ("create temp table t22x (a int)", "CREATE TABLE"),
+            ("drop table t22x", "DROP TABLE"),
+            ("select count(*) from pg_class where relname like '_22x%'", [(0,)]),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1222")
+def test_only_an_explicit_pg_catalog_counts(rust_pg: Any) -> None:
+    """`pg_catalog` counts only where the path names it, and after an earlier schema only
+    once that is gone."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x, pg_catalog", "SET"),
+            ("create type e22x as enum ('a')", "CREATE TYPE"),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'e22x'",
+                [("s22x",)],
+            ),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+            ("create domain d22x as int", "CREATE DOMAIN"),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'd22x'",
+                [("pg_catalog",)],
+            ),
+            ("drop domain d22x", "DROP DOMAIN"),
+            ("set search_path = ''", "SET"),
+            (
+                "create type e22x as enum ('a')",
+                ("3F000", "no schema has been selected to create in", None),
+            ),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1222")
+def test_role_needs_create_on_pg_catalog(rust_pg: Any) -> None:
+    """A role needs CREATE on `pg_catalog`, the schema it would create in (`public` was
+    asked)."""
+    check(
+        rust_pg,
+        [
+            ("create role r22x", "CREATE ROLE"),
+            ("set role r22x", "SET"),
+            ("set search_path = pg_catalog, public", "SET"),
+            (
+                "create type e22x as enum ('a')",
+                ("42501", "permission denied for schema pg_catalog", None),
+            ),
+            (
+                "create function f22x() returns int language sql as 'select 1'",
+                ("42501", "permission denied for schema pg_catalog", None),
+            ),
+            ("reset role", "RESET"),
+            ("drop role r22x", "DROP ROLE"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1222")
+def test_builtin_type_names_are_taken(rust_pg: Any) -> None:
+    """A built-in type's name, a catalog's row type included, is taken in `pg_catalog` (each
+    was made)."""
+    check(
+        rust_pg,
+        [
+            ("set search_path = pg_catalog, public", "SET"),
+            ("create type int4 as enum ('a')", ("42710", 'type "int4" already exists', None)),
+            ("create domain text as int", ("42710", 'type "text" already exists', None)),
+            (
+                "create type pg_class as enum ('a')",
+                ("42710", 'type "pg_class" already exists', None),
+            ),
+            (
+                "create type pg_catalog.int4range as range (subtype = int4)",
+                ("42710", 'type "int4range" already exists', None),
+            ),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1404")
+def test_qualified_objects_are_found(rust_pg: Any) -> None:
+    """A type or function made as `pg_catalog.x` was found by no name, and a relation was
+    made in `public`."""
+    check(
+        rust_pg,
+        [
+            ("create type pg_catalog.e22x as enum ('a')", "CREATE TYPE"),
+            ("create type public.e22x as enum ('p')", "CREATE TYPE"),
+            ("select 'a'::e22x::text", [("a",)]),
+            ("select 'a'::pg_catalog.e22x::text", [("a",)]),
+            (
+                "select 'e22x'::regtype::text, 'public.e22x'::regtype::text",
+                [("e22x", "public.e22x")],
+            ),
+            ("set search_path = public, pg_catalog", "SET"),
+            ("select 'p'::e22x::text", [("p",)]),
+            ("reset search_path", "RESET"),
+            ("drop type pg_catalog.e22x", "DROP TYPE"),
+            ("select 'p'::e22x::text", [("p",)]),
+            ("drop type public.e22x", "DROP TYPE"),
+            (
+                "create function pg_catalog.f22x(int) returns int language sql as 'select $1 + 1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function public.f22x(int) returns int language sql as 'select $1 + 100'",
+                "CREATE FUNCTION",
+            ),
+            ("select f22x(1), public.f22x(1)", [(2, 101)]),
+            ("set search_path = public, pg_catalog", "SET"),
+            ("select f22x(1)", [(101,)]),
+            ("reset search_path", "RESET"),
+            ("drop function pg_catalog.f22x(int)", "DROP FUNCTION"),
+            ("drop function public.f22x(int)", "DROP FUNCTION"),
+            (
+                "create table pg_catalog.t22x (a int)",
+                ("42501", 'permission denied to create "pg_catalog.t22x"', None),
+            ),
+            (
+                "create view pg_catalog.v22x as select 1 a",
+                ("42501", 'permission denied to create "pg_catalog.v22x"', None),
+            ),
+            (
+                "create sequence pg_catalog.q22x",
+                ("42501", 'permission denied to create "pg_catalog.q22x"', None),
+            ),
+            (
+                "create type pg_catalog.c22x as (a int)",
+                ("42501", 'permission denied to create "pg_catalog.c22x"', None),
+            ),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1405")
+def test_select_into_follows_the_path(rust_pg: Any) -> None:
+    """`SELECT ... INTO` made its table in `public`, whatever the path, the schema it named
+    or TEMP."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x, public", "SET"),
+            ("select 1 a into i22x", "SELECT 1"),
+            (
+                "select relnamespace::regnamespace::text from pg_class where relname = 'i22x'",
+                [("s22x",)],
+            ),
+            ("select 1 a into public.j22x", "SELECT 1"),
+            (
+                "select relnamespace::regnamespace::text from pg_class where relname = 'j22x'",
+                [("public",)],
+            ),
+            ("select 1 a into s22x.k22x", "SELECT 1"),
+            (
+                "select relnamespace::regnamespace::text from pg_class where relname = 'k22x'",
+                [("s22x",)],
+            ),
+            ("select 1 a into temp l22x", "SELECT 1"),
+            ("select relpersistence::text from pg_class where relname = 'l22x'", [("t",)]),
+            ("select 1 a into i22x", ("42P07", 'relation "i22x" already exists', None)),
+            ("drop table l22x", "DROP TABLE"),
+            ("drop table public.j22x", "DROP TABLE"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+            ("set search_path = pg_catalog", "SET"),
+            (
+                "select 1 a into i22x",
+                ("42501", 'permission denied to create "pg_catalog.i22x"', None),
+            ),
+            (
+                "with q as (select 1 a) select * into i22x from q",
+                ("42501", 'permission denied to create "pg_catalog.i22x"', None),
+            ),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1406")
+def test_current_schema_follows_the_path(rust_pg: Any) -> None:
+    """`current_schema` was always `public`."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x, public", "SET"),
+            ("select current_schema(), current_schema", [("s22x", "s22x")]),
+            ("set search_path = pg_catalog", "SET"),
+            ("select current_schema(), current_schema", [("pg_catalog", "pg_catalog")]),
+            ("set search_path = ''", "SET"),
+            ("select current_schema() is null, current_schema is null", [(True, True)]),
+            ("set search_path = nosuch22x, public", "SET"),
+            ("select current_schema()", [("public",)]),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1407")
+def test_enum_input_error_names_a_visible_type_bare(rust_pg: Any) -> None:
+    """An enum's 22P02 named a type the path reaches with its schema."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("create type s22x.e22x as enum ('a')", "CREATE TYPE"),
+            ("create table s22x.t22x (a s22x.e22x)", "CREATE TABLE"),
+            (
+                "select 'z'::s22x.e22x",
+                ("22P02", 'invalid input value for enum s22x.e22x: "z"', "8"),
+            ),
+            ("set search_path = s22x", "SET"),
+            ("select 'z'::e22x", ("22P02", 'invalid input value for enum e22x: "z"', "8")),
+            (
+                "insert into t22x values ('z')",
+                ("22P02", 'invalid input value for enum e22x: "z"', "26"),
+            ),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1394")
+def test_information_schema_is_creation_namespace(rust_pg: Any) -> None:
+    """An `information_schema` written first on the path is where an unqualified CREATE
+    lands."""
+    check(
+        rust_pg,
+        [
+            ("set search_path = information_schema", "SET"),
+            ("create type e22x as enum ('a')", "CREATE TYPE"),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'e22x'",
+                [("information_schema",)],
+            ),
+            ("drop type if exists information_schema.e22x", "DROP TYPE"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1395")
+def test_non_superuser_reads_bare_catalog(rust_pg: Any) -> None:
+    """A role that is not a superuser reads a system catalog by its bare name."""
+    check(
+        rust_pg,
+        [
+            ("create role r22x", "CREATE ROLE"),
+            ("set role r22x", "SET"),
+            ("select count(*) > 0 from pg_class", [(True,)]),
+            ("select count(*) > 0 from pg_type", [(True,)]),
+            ("reset role", "RESET"),
+            ("drop role r22x", "DROP ROLE"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1396")
+def test_path_type_in_array_and_signature(rust_pg: Any) -> None:
+    """A type of a non-public path is found in `ARRAY[...]` and in a DROP FUNCTION's
+    signature."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x", "SET"),
+            ("create type e22x as enum ('a')", "CREATE TYPE"),
+            ("select array['a'::e22x]::text", [("{a}",)]),
+            (
+                "create function f22x(e22x) returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            ("drop function f22x(e22x)", "DROP FUNCTION"),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1397")
+def test_range_constructor_on_the_path(rust_pg: Any) -> None:
+    """A range type of a non-public path has its constructor by its bare name."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x", "SET"),
+            ("create type r22x as range (subtype = int4)", "CREATE TYPE"),
+            ("select r22x(1, 2)::text", [("[1,2)",)]),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1398")
+def test_function_arguments_print_visible_type_bare(rust_pg: Any) -> None:
+    """`pg_get_function_arguments` prints a type the path reaches bare."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x", "SET"),
+            ("create type e22x as enum ('a')", "CREATE TYPE"),
+            (
+                "create function f22x(e22x) returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            ("select pg_get_function_arguments('f22x'::regproc)", [("e22x",)]),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1399")
+def test_comment_on_a_schema_type_is_read_back(rust_pg: Any) -> None:
+    """A comment on a type outside `public` is read back."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("create type s22x.e22x as enum ('a')", "CREATE TYPE"),
+            ("comment on type s22x.e22x is 'hi'", "COMMENT"),
+            ("select obj_description('s22x.e22x'::regtype, 'pg_type')", [("hi",)]),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1400")
+def test_shell_regtype_on_the_path(rust_pg: Any) -> None:
+    """`regtype` of a shell type on a non-public path says it is only a shell."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x", "SET"),
+            ("create type sh22x", "CREATE TYPE"),
+            ("select 'sh22x'::regtype::text", ("42704", 'type "sh22x" is only a shell', "8")),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1401")
+def test_regprocedure_on_the_path(rust_pg: Any) -> None:
+    """`regprocedure` finds a function of a non-public path."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set search_path = s22x", "SET"),
+            ("create function f22x(int) returns int language sql as 'select 1'", "CREATE FUNCTION"),
+            ("select 'f22x(int)'::regprocedure::text", [("f22x(integer)",)]),
+            ("reset search_path", "RESET"),
+            ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1402")
+def test_schema_create_refusal_is_positioned(rust_pg: Any) -> None:
+    """CREATE TABLE's 42501 for its schema is at the relation's name."""
+    check(
+        rust_pg,
+        [
+            ("create role r22x", "CREATE ROLE"),
+            ("create schema s22x", "CREATE SCHEMA"),
+            ("set role r22x", "SET"),
+            (
+                "create table s22x.t22x (a int)",
+                ("42501", "permission denied for schema s22x", "14"),
+            ),
+            ("reset role", "RESET"),
+            ("drop schema s22x", "DROP SCHEMA"),
+            ("drop role r22x", "DROP ROLE"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1403")
+def test_pg_catalog_call_does_not_reach_public(rust_pg: Any) -> None:
+    """A call qualified with `pg_catalog` does not reach a function of `public`."""
+    check(
+        rust_pg,
+        [
+            (
+                "create function public.f22x() returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "select pg_catalog.f22x()",
+                ("42883", "function pg_catalog.f22x() does not exist", "8"),
+            ),
+            ("drop function public.f22x()", "DROP FUNCTION"),
+        ],
+    )

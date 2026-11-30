@@ -129,12 +129,13 @@ def test_bpchar_assigned_to_a_string_column_drops_its_blanks(dsn: str) -> None:
         ) == [("ab", 2, "cd", 2), ("e", 1, "f", 1), ("xy", 2, "xy", 2)]
 
 
-@pytest.mark.backlog("RP-693")
+@pytest.mark.backlog_fixed("RP-693")
 def test_create_table_as_of_an_unsized_bpchar_keeps_its_blanks(dsn: str) -> None:
     """`create table ... as select 'xy '::bpchar a` makes a `bpchar` column
     with no modifier on PostgreSQL 15.19 and stores the value as it is:
     `octet_length(a)` is 3. So does one over a `char(3)` column UNIONed
-    with `text`. Here the column holds `xy`, 2 bytes, in both."""
+    with `text`. Here the column held `xy`, 2 bytes, in both: every
+    `bpchar` was stored trimmed."""
     with _connect(dsn) as c:
         c.execute("create table t672ctas as select 'xy '::bpchar a")
         c.execute("insert into t672ctas select a from t672c union all select 'e'::text")

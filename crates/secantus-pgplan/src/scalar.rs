@@ -450,19 +450,47 @@ fn substring(s: &str, start: i64, len: Option<i64>) -> String {
 /// where PostgreSQL under a UTF-8 locale counts `é` as a letter; `[:digit:]`
 /// stays ASCII, as PostgreSQL's does (measured on 14 under `C.UTF-8`).
 pub fn pg_regex_source(pattern: &str) -> String {
+    pg_regex_source_nl(pattern, false)
+}
+
+/// [`pg_regex_source`], with every negated bracket missing the newline
+/// when `nlstop` (`REG_NLSTOP`: `select E'a\nb' ~ '(?n)a[^x]b'` is `f` on
+/// 15.20, where `\D` and `\W` still match it).
+pub fn pg_regex_source_nl(pattern: &str, nlstop: bool) -> String {
+    const WORD: &str = r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}";
+    // A word boundary as `regcomp` builds one: a word character, or none
+    // (the string's end included), behind and ahead. Spelled out for the
+    // same reason as the class escapes below: `secantus-core` reads `\b`
+    // as mongod does, over ASCII word characters.
+    let boundary = |behind: bool, ahead: bool| {
+        let side = |word: bool| if word { '=' } else { '!' };
+        format!("(?<{}[{WORD}])(?{}[{WORD}])", side(behind), side(ahead))
+    };
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
     let mut in_bracket = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        // `[[:<:]]` and `[[:>:]]`, the older spellings of `\m` and `\M`.
+        if !in_bracket && c == '[' {
+            let word = match chars.get(i..i + 7) {
+                Some(['[', '[', ':', '<', ':', ']', ']']) => Some(boundary(false, true)),
+                Some(['[', '[', ':', '>', ':', ']', ']']) => Some(boundary(true, false)),
+                _ => None,
+            };
+            if let Some(word) = word {
+                out.push_str(&word);
+                i += 7;
+                continue;
+            }
+        }
         if c == '\\' {
             // The class escapes are spelled out as the `regex` crate's own
             // Unicode definitions. A pattern lowered to a MongoDB `$regex`
             // filter is compiled by `secantus-core`, which reads `\w`, `\d`
             // and `\s` as mongod's ASCII classes; spelled out, they mean the
             // same on every path here.
-            const WORD: &str = r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}";
             let spelled = match chars.get(i + 1) {
                 Some('w') if in_bracket => Some(WORD.to_string()),
                 Some('w') => Some(format!("[{WORD}]")),
@@ -471,6 +499,18 @@ pub fn pg_regex_source(pattern: &str) -> String {
                 Some('D') => Some(r"\P{Nd}".to_string()),
                 Some('s') => Some(r"\p{White_Space}".to_string()),
                 Some('S') => Some(r"\P{White_Space}".to_string()),
+                Some('m') if !in_bracket => Some(boundary(false, true)),
+                Some('M') if !in_bracket => Some(boundary(true, false)),
+                Some('y') if !in_bracket => Some(format!(
+                    "(?:{}|{})",
+                    boundary(false, true),
+                    boundary(true, false)
+                )),
+                Some('Y') if !in_bracket => Some(format!(
+                    "(?:{}|{})",
+                    boundary(true, true),
+                    boundary(false, false)
+                )),
                 _ => None,
             };
             if let Some(spelled) = spelled {
@@ -508,13 +548,17 @@ pub fn pg_regex_source(pattern: &str) -> String {
             out.push(c);
             i += 1;
             // A leading `^` and a leading `]` belong to the bracket.
-            if chars.get(i) == Some(&'^') {
+            let negated = chars.get(i) == Some(&'^');
+            if negated {
                 out.push('^');
                 i += 1;
             }
             if chars.get(i) == Some(&']') {
                 out.push(']');
                 i += 1;
+            }
+            if negated && nlstop {
+                out.push_str("\\n");
             }
             continue;
         }
@@ -567,18 +611,21 @@ fn regexp_function(name: &str, args: &[Bson]) -> Result<Bson> {
         _ => 4,
     };
     let flags = text(flags_at).unwrap_or_default();
+    // The numbers are checked first, then the options, then the regex
+    // compiled (measured on 15.20: `regexp_count('a', '(', 0)` is the
+    // start's 22023).
+    crate::builtins_regex::check_regex_numbers(name, args)?;
     if flags.contains('g') {
         return Err(Error::Sqlstate(
             "22023",
             format!("{name}() does not support the \"global\" option"),
         ));
     }
-    let source = pg_regex_source(&pattern);
-    let source = if flags.contains('i') {
-        format!("(?i){source}")
-    } else {
-        source
-    };
+    crate::regcomp::check(&pattern, crate::regcomp::options_cflags(&flags))?;
+    let source = crate::regex_flavour::compile_source(
+        &pattern,
+        crate::regex_flavour::ReFlags::options(&flags),
+    );
     let re = crate::pg_regex::PgRegex::new(&source)
         .map_err(|e| Error::InvalidRegex(format!("invalid regular expression: {e}")))?;
     if name == "regexp_like" {
@@ -655,8 +702,12 @@ fn substring_pattern(subject: &str, pattern: &str, escape: Option<String>) -> Re
         // `similar_escape(p, e)`: an empty escape is none, a longer one 22025.
         Some(esc) => similar_escape(pattern, Some(esc))?,
     };
-    let re = crate::pg_regex::PgRegex::new(&pg_regex_source(&source))
-        .map_err(|e| Error::InvalidText(format!("invalid regular expression: {e}")))?;
+    crate::regcomp::check(&source, crate::regcomp::ADVANCED)?;
+    let re = crate::pg_regex::PgRegex::new(&crate::regex_flavour::compile_source(
+        &source,
+        crate::regex_flavour::ReFlags::operator(false),
+    ))
+    .map_err(|e| Error::InvalidText(format!("invalid regular expression: {e}")))?;
     let Some(caps) = re.captures(subject)? else {
         return Ok(Bson::Null);
     };
@@ -887,14 +938,7 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
             // (collation, array): each element's key, a NULL kept NULL.
             need(2)?;
             match arg(1) {
-                Bson::Array(items) => items
-                    .iter()
-                    .map(|v| match v {
-                        Bson::String(t) => crate::collation::sort_key(&s(0), t).map(Bson::String),
-                        other => Ok(other.clone()),
-                    })
-                    .collect::<Result<Vec<_>>>()
-                    .map(Bson::Array),
+                v @ Bson::Array(_) => crate::collation::keyed(&s(0), &v),
                 other => Ok(other),
             }
         }
@@ -1660,23 +1704,29 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
                 return Err(wrong_args(name));
             }
             let flags = if args.len() == 3 { s(2) } else { String::new() };
-            let re = regex::RegexBuilder::new(&pg_regex_source(&s(1)))
-                .case_insensitive(flags.contains('i'))
-                .build()
-                .map_err(|e| Error::InvalidText(format!("invalid regular expression: {e}")))?;
+            crate::regcomp::check(&s(1), crate::regcomp::options_cflags(&flags))?;
+            let re = crate::pg_regex::PgRegex::new(&crate::regex_flavour::compile_source(
+                &s(1),
+                crate::regex_flavour::ReFlags::options(&flags),
+            ))
+            .map_err(|e| Error::InvalidRegex(format!("invalid regular expression: {e}")))?;
             let subject = s(0);
-            // An EMPTY pattern splits into characters, as PostgreSQL does;
-            // Rust's own split on an empty match yields empty edge pieces.
-            let parts: Vec<Bson> = if re.as_str().is_empty() {
-                subject
-                    .chars()
-                    .map(|c| Bson::String(c.to_string()))
-                    .collect()
-            } else {
-                re.split(&subject)
-                    .map(|p| Bson::String(p.to_string()))
-                    .collect()
-            };
+            // `setup_regexp_matches` with `ignore_degenerate`: an empty
+            // match at the start or the end of the string, or just after
+            // the match before it, splits nothing.
+            let mut parts: Vec<Bson> = Vec::new();
+            let (mut piece, mut prev_end) = (0, 0);
+            for groups in re.captures_all(&subject)? {
+                let Some((start, end)) = groups.first().copied().flatten() else {
+                    continue;
+                };
+                if start < subject.len() && end > prev_end {
+                    parts.push(Bson::String(subject[piece..start].to_string()));
+                    piece = end;
+                }
+                prev_end = end;
+            }
+            parts.push(Bson::String(subject[piece..].to_string()));
             Ok(Bson::Array(parts))
         }
         "unistr" => {

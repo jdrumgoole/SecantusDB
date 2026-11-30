@@ -32,11 +32,13 @@
 
 mod access_methods;
 mod advisory;
+mod agg_state;
 mod aggregates;
 mod alter_system;
 mod am_ssi;
 mod array_selfuncs;
 mod autovacuum;
+mod background;
 mod binary_recv;
 mod btree;
 mod btree_model;
@@ -48,8 +50,10 @@ mod catalog_heap;
 mod catalog_meta;
 mod catalog_objects;
 mod catalog_order;
+mod catalog_places;
 mod catalog_reads;
 mod catcache;
+mod client_messages;
 mod collations;
 mod composite_alter;
 mod config_views;
@@ -78,6 +82,7 @@ mod gin_index;
 mod gist_index;
 mod grace_join;
 mod guc_values;
+mod hash_batches;
 mod hash_index;
 mod hba;
 mod heap;
@@ -92,7 +97,9 @@ mod largeobjects;
 mod live;
 mod live_notices;
 mod lock_manager;
+mod logical_launcher;
 mod merge;
+mod nested_join;
 mod objaddr;
 mod object_acl;
 mod opclasses;
@@ -101,6 +108,7 @@ mod parameter_acl;
 mod partition;
 mod pg15_settings;
 mod pg_type_facts;
+mod pglz;
 mod pgstat;
 mod pgstat_sql;
 mod plan_cache;
@@ -131,6 +139,7 @@ mod stream_join;
 mod subscriptions;
 mod system_catalogs;
 mod table_locks;
+mod tidbitmap;
 mod tls;
 mod transforms;
 mod triggers;
@@ -141,9 +150,11 @@ mod tuplesort;
 mod txn_gucs;
 mod txn_state;
 mod type_depend;
+mod type_names;
 mod window_order;
 mod wire_portals;
 mod x509;
+mod xact;
 mod xids;
 
 pub use embedded::{Error, PgBuilder, PgServer, DEFAULT_CACHE_SIZE, DEFAULT_DATABASE};
@@ -284,7 +295,9 @@ type ColumnTypes = Vec<(String, String)>;
 /// (RP-911).
 struct RelationSources {
     docs: Option<CatalogDocs>,
-    defs: TableDefs,
+    /// The temporary tables' names (`SpecialTables::temp`), not every
+    /// definition (RP-1073).
+    temps: std::collections::HashSet<String>,
     indexes: Vec<IndexRelation>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
@@ -303,7 +316,7 @@ impl RelationSources {
     }
 
     fn is_temp(&self, table: &str) -> bool {
-        self.defs.iter().any(|d| d.temp && d.name == table)
+        self.temps.contains(table)
     }
 
     /// Every relation, `(stored name, oid, temp)`: the standalone and
@@ -312,12 +325,7 @@ impl RelationSources {
         let Some(docs) = &self.docs else {
             return Vec::new();
         };
-        let temps: std::collections::HashSet<&str> = self
-            .defs
-            .iter()
-            .filter(|d| d.temp)
-            .map(|d| d.name.as_str())
-            .collect();
+        let temps = &self.temps;
         // A standalone composite (`CREATE TYPE t AS (...)`) is a relation
         // too, relkind `c`, under its own oid (`typrelid`).
         docs.iter()
@@ -343,7 +351,7 @@ impl RelationSources {
     /// asked, that temp-ness), without listing the others.
     fn find(&self, name: &str, temp: Option<bool>) -> Option<i64> {
         let docs = self.docs.as_ref()?;
-        let wanted = |is_temp: bool| temp.is_none_or(|want| want == is_temp);
+        let wanted = |is_temp: &dyn Fn() -> bool| temp.is_none_or(|want| want == is_temp());
         fn id(d: &Document) -> Option<&str> {
             d.get_str("_id").ok()
         }
@@ -355,16 +363,16 @@ impl RelationSources {
             .take_while(|d| id(d) == Some(name))
             .find_map(|d| PgHandler::composite_relid(d));
         if let Some(oid) = hit {
-            if wanted(self.is_temp(name)) {
+            if wanted(&|| self.is_temp(name)) {
                 return Some(oid);
             }
         }
         self.indexes
             .iter()
-            .find(|ix| Self::index_key(ix) == name && wanted(self.is_temp(&ix.table.name)))
+            .find(|ix| Self::index_key(ix) == name && wanted(&|| self.is_temp(&ix.table.name)))
             .map(|ix| ix.oid)
             .or_else(|| {
-                wanted(false)
+                wanted(&|| false)
                     .then(|| {
                         self.views
                             .iter()
@@ -394,6 +402,20 @@ struct IndexRelation {
     /// index's name there, whose stored definition the copy builds from
     /// (`DefineIndex` recursing to each partition).
     origin: Option<(String, String)>,
+}
+
+/// One set-operation node's column types (`PgHandler::set_op_types`).
+struct SetOpTypes {
+    /// The output columns: the left side's names, the unified types.
+    schema: Vec<FieldInfo>,
+    /// Where each output column is, for the node above.
+    located: Vec<Option<i32>>,
+    /// The columns whose untyped literal side is read as the other side's
+    /// type: (column, the side holding the literal is the left, type name).
+    retype: Vec<(usize, bool, String)>,
+    /// The columns whose typed side is converted to the unified type:
+    /// (column, the left side, from type, to type).
+    convert: Vec<(usize, bool, Type, Type)>,
 }
 
 /// One queued `NotificationResponse`.
@@ -472,13 +494,14 @@ thread_local! {
     /// With `GENERAL_JOIN_LIMIT`, the joined-row key of the ORDER BY's
     /// first column over the join (a plain column; descending, and NULLs
     /// against the direction's default), and the joined-row keys of its
-    /// plain columns after it, which only the join order search plans for
+    /// plain columns after it (each descending or not), which only the
+    /// join order search plans for
     /// (`four_table_join`); and, once it has, how many of the ORDER BY's
     /// keys the plan it picked returns its rows in the order of already
     /// (`usize::MAX` for all), so that the select runs no Sort of its own,
     /// or an Incremental Sort (`create_ordered_paths`).
     #[allow(clippy::type_complexity)]
-    static GENERAL_JOIN_ORDER: std::cell::RefCell<Option<(String, bool, bool, Vec<String>)>> =
+    static GENERAL_JOIN_ORDER: std::cell::RefCell<Option<(String, bool, bool, Vec<(String, bool)>)>> =
         const { std::cell::RefCell::new(None) };
     static GENERAL_JOIN_PRESORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1021,6 +1044,182 @@ type CommentsDerivation = Box<dyn FnOnce() -> Vec<(i64, i32, String)>>;
 /// them (RP-911).
 type TableDefs = Arc<Vec<Arc<TableDef>>>;
 
+/// A committed catalog version's index of its table definitions, which
+/// stay in the catalog's own order (its RecordIds, the order a table was
+/// created or last rewritten in) as PostgreSQL's sequential scan of
+/// `pg_class` returns its rows in the heap's order: every `_id`, sorted,
+/// with the place of its definition, as PostgreSQL finds a relation by
+/// name through `pg_class`'s name index (RP-1073). Kept with the version
+/// and patched from the documents a commit changed, never rebuilt by a
+/// walk over every table.
+#[derive(Clone, Default)]
+struct TableIds {
+    /// Every definition's `_id`, sorted.
+    sorted: Arc<Vec<String>>,
+    /// The place in the definitions of the `_id` at the same place in
+    /// `sorted`.
+    at: Vec<u32>,
+    /// Each definition's RecordId, in the definitions' order (ascending).
+    rids: Vec<i64>,
+    /// Whether every definition's name is its `_id`, as this server writes
+    /// them: then `sorted` holds the tables' names.
+    by_name: bool,
+}
+
+impl TableIds {
+    /// The index of definitions `defs`, stored as `raw` at RecordIds
+    /// `rids`, in the catalog's order. `None` when an `_id` is no string
+    /// or the RecordIds do not ascend (a commit landed between the reads),
+    /// which a patch would need.
+    fn of(defs: &[Arc<TableDef>], raw: &[Arc<[u8]>], rids: Vec<i64>) -> Option<Self> {
+        if rids.len() != defs.len() || rids.windows(2).any(|w| w[0] >= w[1]) {
+            return None;
+        }
+        let ids: Vec<String> = raw
+            .iter()
+            .map(|b| raw_string_id(b))
+            .collect::<Option<_>>()?;
+        let by_name = defs.iter().zip(&ids).all(|(d, id)| d.name == *id);
+        let mut order: Vec<u32> = (0..ids.len() as u32).collect();
+        order.sort_by(|a, b| ids[*a as usize].cmp(&ids[*b as usize]));
+        if order
+            .windows(2)
+            .any(|w| ids[w[0] as usize] == ids[w[1] as usize])
+        {
+            return None;
+        }
+        let sorted = order.iter().map(|i| ids[*i as usize].clone()).collect();
+        Some(Self {
+            sorted: Arc::new(sorted),
+            at: order,
+            rids,
+            by_name,
+        })
+    }
+
+    /// The place in the definitions of the one stored under `id`.
+    fn position(&self, id: &str) -> Option<usize> {
+        let i = self.sorted.binary_search_by(|s| s.as_str().cmp(id)).ok()?;
+        Some(self.at[i] as usize)
+    }
+
+    /// Take the entry at `id` out, returning its place.
+    fn remove(&mut self, id: &str) -> Option<usize> {
+        let i = self.sorted.binary_search_by(|s| s.as_str().cmp(id)).ok()?;
+        let p = self.at[i] as usize;
+        Arc::make_mut(&mut self.sorted).remove(i);
+        self.at.remove(i);
+        self.rids.remove(p);
+        for a in &mut self.at {
+            if *a as usize > p {
+                *a -= 1;
+            }
+        }
+        Some(p)
+    }
+
+    /// Enter `id`, stored at RecordId `rid`, returning the place its
+    /// definition takes: after every lower RecordId. `None` when `id` is
+    /// already held.
+    fn insert(&mut self, id: String, rid: i64) -> Option<usize> {
+        let i = self.sorted.binary_search(&id).err()?;
+        let p = self.rids.partition_point(|r| *r < rid);
+        for a in &mut self.at {
+            if *a as usize >= p {
+                *a += 1;
+            }
+        }
+        self.rids.insert(p, rid);
+        Arc::make_mut(&mut self.sorted).insert(i, id);
+        self.at.insert(i, p as u32);
+        Some(p)
+    }
+}
+
+/// The few definitions of a catalog version that the planner's tables
+/// list on their own, each list in the definitions' order: kept with the
+/// committed definitions and patched from the ones a commit changed, so a
+/// statement after DDL does not walk every table to find them (RP-1073),
+/// as PostgreSQL reads `pg_inherits` or a relation's `relpartbound` for
+/// the relations it is asked about rather than scanning `pg_class`.
+#[derive(Default)]
+struct SpecialTables {
+    /// Partitions (`partition::parent_of`).
+    partitions: Vec<Arc<TableDef>>,
+    /// Partitioned tables (`partition::is_partitioned`).
+    partitioned: Vec<Arc<TableDef>>,
+    /// Tables that inherit from another (`INHERITS`).
+    inheriting: Vec<Arc<TableDef>>,
+    /// Temporary tables.
+    temp: Vec<Arc<TableDef>>,
+    /// Tables a column of which declares a collation.
+    collating: Vec<Arc<TableDef>>,
+}
+
+impl SpecialTables {
+    fn note(&mut self, t: &Arc<TableDef>) {
+        if partition::parent_of(t).is_some() {
+            self.partitions.push(Arc::clone(t));
+        }
+        if partition::is_partitioned(t) {
+            self.partitioned.push(Arc::clone(t));
+        }
+        if PgHandler::inherits_any(t) {
+            self.inheriting.push(Arc::clone(t));
+        }
+        if t.temp {
+            self.temp.push(Arc::clone(t));
+        }
+        if PgHandler::declares_collation(t) {
+            self.collating.push(Arc::clone(t));
+        }
+    }
+
+    /// Every list, walking `defs`.
+    fn of(defs: &[Arc<TableDef>]) -> Self {
+        let mut out = Self::default();
+        for t in defs {
+            out.note(t);
+        }
+        out
+    }
+
+    /// `self` with the definitions named by `changed` taken from `defs`,
+    /// whose names `ids` finds: a changed name's old entries leave every
+    /// list and its new definition, if any, enters them, each list kept in
+    /// the definitions' order.
+    fn patched(&self, defs: &[Arc<TableDef>], ids: &TableIds, changed: &[String]) -> Self {
+        let keep = |list: &[Arc<TableDef>]| -> Vec<Arc<TableDef>> {
+            list.iter()
+                .filter(|t| !changed.contains(&t.name))
+                .cloned()
+                .collect()
+        };
+        let mut out = Self {
+            partitions: keep(&self.partitions),
+            partitioned: keep(&self.partitioned),
+            inheriting: keep(&self.inheriting),
+            temp: keep(&self.temp),
+            collating: keep(&self.collating),
+        };
+        for id in changed {
+            if let Some(i) = ids.position(id) {
+                out.note(&defs[i]);
+            }
+        }
+        for list in [
+            &mut out.partitions,
+            &mut out.partitioned,
+            &mut out.inheriting,
+            &mut out.temp,
+            &mut out.collating,
+        ] {
+            list.sort_by_key(|t| ids.position(&t.name));
+        }
+        out
+    }
+}
+
 /// A composite type's fields: `(field name, field type name)`, in order.
 type CompositeFields = Vec<(String, String)>;
 /// One composite as `(schema, bare_name, oid, fields)`.
@@ -1100,6 +1299,13 @@ enum WhereClause {
     Pattern(String, String, bool, bool, bool),
     /// An `OR` of conjunctions.
     Or(Vec<Vec<WhereClause>>),
+    /// A column compared with an InitPlan's output, a value unknown at
+    /// plan time (RP-440), and which operand is coerced.
+    Param(
+        String,
+        secantus_pgplan::colstats::Op,
+        secantus_pgplan::Coercion,
+    ),
 }
 
 /// The conjunction a lowered WHERE holds (`lower_where`): `$and` arrays
@@ -1176,6 +1382,46 @@ fn where_or(arms: Vec<Vec<WhereClause>>) -> Option<Vec<WhereClause>> {
     }
     winners.push(WhereClause::Or(rest));
     Some(winners)
+}
+
+/// Is the stored index `ix` partial: made by a `CREATE INDEX ... WHERE`?
+fn has_sql_predicate(ix: &Document) -> bool {
+    ix.contains_key("sqlPredicate")
+        || ix
+            .get_document("options")
+            .is_ok_and(|o| o.contains_key("sqlPredicate"))
+}
+
+/// What a comparison with an InitPlan's output costs a row
+/// (`cost_qual_eval`): the operator, and the coercion's call; the
+/// parameter it reads costs nothing. `None` where the coercion is not
+/// modelled.
+fn param_operators(coercion: secantus_pgplan::Coercion) -> Option<f64> {
+    use secantus_pgplan::Coercion;
+    match coercion {
+        Coercion::None => Some(1.0),
+        Coercion::Column | Coercion::Param => Some(2.0),
+        Coercion::Unknown => None,
+    }
+}
+
+/// How many operators a conjunction costs a row (`cost_qual_eval`), each
+/// arm of an `OR` in it counted: `None` for a hashed list (nine or more
+/// values), whose startup is not modelled here.
+fn clause_operators(items: &[WhereClause]) -> Option<f64> {
+    items
+        .iter()
+        .map(|c| match c {
+            WhereClause::Cmp(..) => Some(1.0),
+            WhereClause::Param(_, _, coercion) => param_operators(*coercion),
+            WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
+            WhereClause::In(_, v) | WhereClause::NotIn(_, v) => Some(v.len() as f64 * 0.5),
+            WhereClause::Null(..) => Some(0.0),
+            // `textlike`, `textregexeq` and their kin, `procost` 1.
+            WhereClause::Pattern(..) => Some(1.0),
+            WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
+        })
+        .sum()
 }
 
 /// `where_clauses` before the `OR`s are canonicalized.
@@ -1359,6 +1605,56 @@ struct RowEnv {
 /// operation contributes, and what `rows_with_schema` returns.
 type SchemaAndRows = (Vec<FieldInfo>, Vec<Vec<Option<Bson>>>);
 
+/// The rows each materialised CTE's body produced (RP-1158), by
+/// `CteScan::id`: PostgreSQL's CTE tuplestore, which every `CTE Scan` of
+/// one CTE reads. Kept for one top-level execution: emptied when the
+/// outermost `execute` returns, so a cached plan run again runs its CTEs
+/// again. A planning-time run (an uncorrelated subquery) of the same
+/// statement fills it before execution starts and execution reads it.
+mod cte_rows {
+    use super::SchemaAndRows;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ROWS: RefCell<Vec<(u64, SchemaAndRows)>> = const { RefCell::new(Vec::new()) };
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn get(id: u64) -> Option<SchemaAndRows> {
+        ROWS.with(|r| {
+            r.borrow()
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, rows)| rows.clone())
+        })
+    }
+
+    pub(super) fn put(id: u64, rows: SchemaAndRows) {
+        ROWS.with(|r| r.borrow_mut().push((id, rows)));
+    }
+
+    /// One `execute`; the outermost one empties the store as it ends.
+    pub(super) struct Execution;
+
+    impl Execution {
+        pub(super) fn enter() -> Self {
+            DEPTH.with(|d| d.set(d.get() + 1));
+            Execution
+        }
+    }
+
+    impl Drop for Execution {
+        fn drop(&mut self) {
+            if DEPTH.with(|d| {
+                d.set(d.get().saturating_sub(1));
+                d.get() == 0
+            }) {
+                ROWS.with(|r| r.borrow_mut().clear());
+            }
+        }
+    }
+}
+
 /// An integer sequence field, whichever BSON width it was written at.
 /// Decode a stored document, FLATTENING a subdocument `_id` into
 /// `_id.<name>` keys at the same position -- a composite primary key's
@@ -1454,7 +1750,30 @@ fn row_id(d: &Document) -> Bson {
 /// through `$getField` (a composite key's `_id.a` is a real path, and is
 /// not); and the value goes in `$eq`, because a document value
 /// such as `{"$regex": ...}` beside a bare name is read as operators too.
+///
+/// A `bpchar` key is matched by `bpchareq`, which ignores trailing blanks
+/// (RP-693): the value is trimmed, and a column keeping its values as
+/// written (`Column::keeps_written_bpchar`) is matched with any run of
+/// trailing blanks after it.
 fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bson) {
+    let bpchar = def.columns.iter().find(|c| {
+        c.pg_type == "bpchar"
+            && (c.field() == field || (field == "_id" && c.is_written_bpchar_key()))
+    });
+    if let (Some(c), Bson::String(v)) = (bpchar, value) {
+        let trimmed = v.trim_end_matches(' ');
+        if c.keeps_written_bpchar()
+            && field != "_id"
+            && !secantus_pgplan::is_literal_only_column_field(def, field)
+        {
+            let pattern = format!("^{} *$", regex::escape(trimmed));
+            filter.insert(field, bson::doc! { "$regex": pattern });
+            return;
+        }
+        if trimmed.len() != v.len() {
+            return insert_key_eq(def, filter, field, &Bson::String(trimmed.to_string()));
+        }
+    }
     if secantus_pgplan::is_literal_only_column_field(def, field) {
         let clause = bson::doc! { "$expr": { "$eq": [
             { "$getField": { "field": { "$literal": field }, "input": "$$ROOT" } },
@@ -1485,7 +1804,18 @@ thread_local! {
 
 /// The CREATE text PL/pgSQL's parser needs, rebuilt from a stored function
 /// document -- the parameters are what give the body's variables their names.
+///
+/// A parameter's name is quoted, so it is the name the catalog has, and its
+/// type is written by [`plpgsql_fn::parameter_type`] (RP-1233).
 fn plpgsql_create_sql(doc: &Document) -> String {
+    let declare = |mode: &str, name: &str, ty: &str| {
+        let ty = plpgsql_fn::parameter_type(ty);
+        if name.is_empty() {
+            format!("{mode}{ty}")
+        } else {
+            format!("{mode}{} {ty}", quote_ident(name))
+        }
+    };
     let strings = |key: &str| -> Vec<String> {
         doc.get_array(key)
             .map(|a| {
@@ -1500,13 +1830,7 @@ fn plpgsql_create_sql(doc: &Document) -> String {
     let mut params: Vec<String> = names
         .iter()
         .zip(&types)
-        .map(|(n, t)| {
-            if n.is_empty() {
-                t.clone()
-            } else {
-                format!("{n} {t}")
-            }
-        })
+        .map(|(n, t)| declare("", n, t))
         .collect();
     let columns: Vec<(String, String)> = doc
         .get_array("table_columns")
@@ -1522,18 +1846,19 @@ fn plpgsql_create_sql(doc: &Document) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let ret = doc.get_str("return_tag").unwrap_or("void");
+    let ret = plpgsql_fn::parameter_type(doc.get_str("return_tag").unwrap_or("void"));
     // The function's own name: CONTEXT lines and the outer block's label
     // carry it.
-    let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
     let fname = match doc.get_str("name") {
-        Ok(n) if !n.is_empty() => quote(n),
+        Ok(n) if !n.is_empty() => quote_ident(n),
         _ => "f".to_string(),
     };
     // Qualified by its schema, so the CONTEXT label can name one that is
     // not visible (`format_procedure`).
     let fname = match doc.get_str("schema") {
-        Ok(s) if !s.is_empty() && s != "public" && fname != "f" => format!("{}.{fname}", quote(s)),
+        Ok(s) if !s.is_empty() && s != "public" && fname != "f" => {
+            format!("{}.{fname}", quote_ident(s))
+        }
         _ => fname,
     };
     // A document with every parameter's MODE renders them as declared, in
@@ -1555,8 +1880,8 @@ fn plpgsql_create_sql(doc: &Document) -> String {
                     "v" => "VARIADIC ",
                     _ => "",
                 };
-                let n = all_names.get(i).cloned().unwrap_or_default();
-                format!("{mode}{n} {}", all_types[i]).replace("  ", " ")
+                let n = all_names.get(i).map_or("", String::as_str);
+                declare(mode, n, &all_types[i])
             })
             .collect();
         let body = doc.get_str("body").unwrap_or_default();
@@ -1577,13 +1902,13 @@ fn plpgsql_create_sql(doc: &Document) -> String {
         );
     }
     let returns = if doc.get_bool("is_table").unwrap_or(false) && !columns.is_empty() {
-        let cols: Vec<String> = columns.iter().map(|(n, t)| format!("{n} {t}")).collect();
+        let cols: Vec<String> = columns.iter().map(|(n, t)| declare("", n, t)).collect();
         format!("TABLE ({})", cols.join(", "))
     } else if doc.get_bool("returns_set").unwrap_or(false) {
         format!("SETOF {ret}")
     } else {
         if !columns.is_empty() {
-            params.extend(columns.iter().map(|(n, t)| format!("OUT {n} {t}")));
+            params.extend(columns.iter().map(|(n, t)| declare("OUT ", n, t)));
         }
         ret.to_string()
     };
@@ -1781,6 +2106,29 @@ fn inlines_to_constant(d: &Document) -> bool {
     match target.node.as_ref() {
         Some(N::ResTarget(r)) => constant(r.val.as_ref().and_then(|v| v.node.as_ref())),
         _ => false,
+    }
+}
+
+/// A catalog read in `publish_user_types`: its value, or on an error the
+/// empty default with the publication marked incomplete, so the empty
+/// table is never recorded as this catalog version's (RP-1231).
+trait OrIncomplete<T> {
+    fn or_incomplete(self, complete: &std::cell::Cell<bool>) -> T;
+}
+
+impl<T: Default, E> OrIncomplete<T> for Result<T, E> {
+    fn or_incomplete(self, complete: &std::cell::Cell<bool>) -> T {
+        self.unwrap_or_else(|_| {
+            complete.set(false);
+            T::default()
+        })
+    }
+}
+
+/// `None` is a failed read too (`relation_oids`).
+impl<T: Default> OrIncomplete<T> for Option<T> {
+    fn or_incomplete(self, complete: &std::cell::Cell<bool>) -> T {
+        self.ok_or(()).or_incomplete(complete)
     }
 }
 
@@ -2398,12 +2746,25 @@ impl PgHandler {
 }
 
 impl plpgsql_fn::Host for PlHost<'_> {
-    fn compiled_label(&self, create_sql: &str, label: &dyn Fn() -> String) -> String {
+    fn compiled_label(
+        &self,
+        create_sql: &str,
+        row: Option<plpgsql_fn::CatalogRow>,
+        label: &dyn Fn() -> String,
+    ) -> String {
         let mut labels = self.h.pl_labels.lock().unwrap_or_else(|e| e.into_inner());
-        labels
-            .entry(create_sql.to_string())
-            .or_insert_with(label)
-            .clone()
+        // Cached by the routine's oid, and kept while its catalog row is the
+        // one the compile read (`plpgsql_compile`'s `fn_xmin` / `fn_tid`
+        // check); a routine with no stamped row by its CREATE text.
+        let key = row.map_or_else(|| create_sql.to_string(), |r| format!("oid:{}", r.oid));
+        match labels.get(&key) {
+            Some((stamp, label)) if *stamp == row => label.clone(),
+            _ => {
+                let fresh = label();
+                labels.insert(key, (row, fresh.clone()));
+                fresh
+            }
+        }
     }
     fn push_frame(&self, frame: String) {
         self.h.push_pl_frame(frame);
@@ -2772,6 +3133,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         self.h
             .savepoint_op(&TransactionControl::Savepoint(Self::subtxn_name(token)))
             .map_err(|e| pl_error(&e))?;
+        self.h.xact(|x, env| x.begin_internal_sub(env));
         Ok(token)
     }
 
@@ -2785,6 +3147,13 @@ impl plpgsql_fn::Host for PlHost<'_> {
         self.h
             .savepoint_op(&TransactionControl::Release(name))
             .map_err(|e| pl_error(&e))?;
+        self.h.xact(|x, env| {
+            if rollback {
+                x.rollback_current_sub(env)
+            } else {
+                x.release_current_sub(env)
+            }
+        });
         Ok(())
     }
 
@@ -2821,11 +3190,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         // `plpgsql_exec_error_callback` frames every `ereport`, a notice's
         // too: the statement raising it, then each caller's.
         info.where_context = self.h.pl_context(None);
-        self.h
-            .pending_notices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(info);
+        self.h.queue_notice(info);
         // Out at once, as PostgreSQL sends a RAISE: a function that then
         // runs on (a loop, a long query) does not hold it back.
         self.h.send_live_notices();
@@ -3043,6 +3408,41 @@ fn group_slim_rows(
         .collect()
 }
 
+/// The field each column of a subquery's `def` is kept under, once rather
+/// than once a row; `None` for a column `skip` marks (by position).
+fn sub_fields<'a>(def: &'a TableDef, skip: Option<&[bool]>) -> Vec<Option<(String, &'a Column)>> {
+    def.columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            (!skip.is_some_and(|s| s.get(i).copied().unwrap_or(false))).then(|| (c.field(), c))
+        })
+        .collect()
+}
+
+/// A subquery's output row as the document the query over it reads
+/// (`fields`: `sub_fields`).
+fn sub_row(fields: &[Option<(String, &Column)>], cells: Vec<Option<Bson>>) -> Document {
+    let mut d = Document::new();
+    let mut cells = cells.into_iter();
+    for field in fields {
+        let value = cells.next().flatten();
+        let Some((field, column)) = field else {
+            continue;
+        };
+        // A NULL cell is stored as an explicit `Bson::Null` rather than left
+        // out: the outer query's `col IS NULL` and its ORDER BY both read
+        // the field, and a missing one is not the same thing as a null one
+        // to an MQL filter.
+        let value = value.unwrap_or(Bson::Null);
+        d.insert(
+            field.clone(),
+            secantus_pgplan::stored_bpchar_cell(value, column),
+        );
+    }
+    d
+}
+
 /// The identity GROUP BY, DISTINCT and PARTITION BY match a value of type
 /// `ty` on: `group_key_ident`, a `jsonb` one by its number-normalised value
 /// (`jsonb_ident`), and a `char(n)` or `char(n)[]` one without its trailing
@@ -3122,11 +3522,14 @@ fn set_op_ident(v: &Option<Bson>) -> Option<Bson> {
 
 /// A GROUP BY's input read with its memory bounded (`grouped_in_bounded_memory`).
 enum Bounded {
-    /// The input fitted: grouped as always, from these rows.
+    /// An aggregate has no transition state, and the input fitted: grouped
+    /// from these rows.
     Small(Vec<Document>),
     /// It did not: grouped from sorted runs, one group at a time.
     #[allow(clippy::type_complexity)]
     Grouped(Vec<(Vec<Option<Bson>>, Vec<Bson>)>),
+    /// Every aggregate has a transition state: hashed, whatever its size.
+    Hashed(agg_state::HashedGroups),
 }
 
 /// What `grouping_sets_in_bounded_memory` made of an input.
@@ -4562,6 +4965,14 @@ pub struct PgHandler {
     /// `RAISE NOTICE` / `WARNING` / `INFO`), sent to the client by the query
     /// handlers before the statement's own result or error.
     pending_notices: Mutex<Vec<ErrorInfo>>,
+    /// The session's transaction state, as xact.c keeps it.
+    xact: Mutex<xact::Xact>,
+    /// How many statements have advanced the command counter since the
+    /// client's statement began, those it runs included.
+    command_advances: std::sync::atomic::AtomicUsize,
+    /// The last advance closed a client's row write: see
+    /// [`PgHandler::trace_command`].
+    closing_command: AtomicBool,
     /// The PL/pgSQL statements running, outermost first, each as its
     /// CONTEXT lines (`SQL statement "..."` then `PL/pgSQL function ...
     /// line N at ...`): the `error_context_stack` a notice is framed by.
@@ -4800,8 +5211,9 @@ pub struct PgHandler {
     /// `begin_message_cycle`.
     cycle_open: Arc<AtomicBool>,
     /// Counts message cycles: the catalog rows `virtual_rows` computed are
-    /// kept for the rest of the cycle that computed them.
-    message_cycle: std::sync::atomic::AtomicU64,
+    /// kept for the rest of the cycle that computed them. Shared with the
+    /// session's `MessageStartHook`, which opens the cycle.
+    message_cycle: Arc<std::sync::atomic::AtomicU64>,
     /// `virtual_rows`' unfiltered rows per relation, for one message cycle,
     /// catalog version and settings generation.
     virtual_cache: Mutex<HashMap<String, CachedRows>>,
@@ -4846,9 +5258,10 @@ pub struct PgHandler {
     /// savepoint level of the transaction that made it while that is
     /// open (`myTempNamespaceSubID`), `Some(None)` once committed.
     temp_namespace: Mutex<Option<Option<usize>>>,
-    /// The CONTEXT label each PL/pgSQL function got at the session's first
-    /// compile of it, by its CREATE text (`plpgsql_compile`'s cache).
-    pl_labels: Mutex<HashMap<String, String>>,
+    /// The CONTEXT label each PL/pgSQL function got at the session's
+    /// compile of it, by its oid (or, unstamped, its CREATE text), with the
+    /// catalog row the compile read (`plpgsql_compile`'s cache).
+    pl_labels: Mutex<HashMap<String, (Option<plpgsql_fn::CatalogRow>, String)>>,
     /// The open block declared a `WITH HOLD` cursor: another thing
     /// PostgreSQL refuses to PREPARE.
     holdable_declared: AtomicBool,
@@ -5435,6 +5848,9 @@ impl PgHandler {
             block_scans: Mutex::new(Vec::new()),
             settings: Arc::new(Mutex::new(GucMap::from(default_settings()))),
             pending_notices: Mutex::new(Vec::new()),
+            xact: Mutex::new(xact::Xact::default()),
+            command_advances: std::sync::atomic::AtomicUsize::new(0),
+            closing_command: AtomicBool::new(false),
             pl_frames: Mutex::new(Vec::new()),
             string_maps: Mutex::new(Vec::new()),
             live_notices: Mutex::new(None),
@@ -5489,7 +5905,7 @@ impl PgHandler {
             commit_failed: AtomicBool::new(false),
             implicit_extended: AtomicBool::new(false),
             cycle_open: Arc::new(AtomicBool::new(false)),
-            message_cycle: std::sync::atomic::AtomicU64::new(0),
+            message_cycle: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             virtual_cache: Mutex::new(HashMap::new()),
             group_failed: AtomicBool::new(false),
             pending_notifies: Mutex::new(Vec::new()),
@@ -6218,14 +6634,11 @@ impl PgHandler {
             secantus_pgplan::ts_catalog::set_user_dicts(self.user_ts_dicts());
             secantus_pgplan::misc_alter::set_user_opclasses(self.user_opclasses());
             secantus_pgplan::ts_catalog::set_dropped_builtins(self.dropped_builtin_ts_configs());
-            secantus_pgplan::collation::set_declared_collations(self.shared_table_defs().map_or(
-                true,
-                |defs| {
-                    Self::table_flags(&defs, Self::declares_collation)
-                        .into_iter()
-                        .any(|f| f)
-                },
-            ));
+            secantus_pgplan::collation::set_declared_collations(
+                self.shared_table_defs().map_or(true, |defs| {
+                    !self.special_tables(&defs).collating.is_empty()
+                }),
+            );
             let (pairs, columns) = self.inheritance();
             secantus_pgplan::inherit::set_inheritance(pairs, columns);
             // In the open block's transaction: a policy it created, or the
@@ -6346,9 +6759,11 @@ impl PgHandler {
 
     /// Build the planner's user-type tables from the catalog and publish
     /// them to this thread. `install_user_types` is the gate in front.
-    /// False when a read the publication needs failed: the planner then holds
-    /// that error where the table would be (the comments, so far), and the
-    /// publication must not be recorded as current.
+    /// False when a read the publication needs failed, and the publication
+    /// must then not be recorded as current: the next statement reads
+    /// again. The comments' read publishes its error where the table would
+    /// be; every other read publishes its table empty for this statement
+    /// alone (raising those errors too is RP-1231's remainder).
     ///
     /// The error is published rather than returned: several of the callers
     /// that install the tables can carry no error (preparing a statement's
@@ -6359,19 +6774,22 @@ impl PgHandler {
     /// outside `install_user_types` records nothing, so it may ignore the
     /// flag: the failure stays published for a reader to raise.
     fn publish_user_types(&self) -> bool {
-        let mut complete = true;
+        // Cleared by any catalog read below that fails: the table it fed is
+        // published empty, and an empty table recorded as current would
+        // answer for this catalog version until the next DDL (RP-1231).
+        let complete = std::cell::Cell::new(true);
         // Views ride the same per-version gate: a view is expanded by the
         // planner, which cannot read the catalog itself.
         // A partition is read and written as a view over its parent (see
         // `partition`), checked CASCADED against its bound.
         let partitions = self.partition_views();
-        let mut checked = self.checked_views().unwrap_or_default();
+        let mut checked = self.checked_views().or_incomplete(&complete);
         checked.extend(
             partitions
                 .iter()
                 .map(|(n, _)| (n.clone(), "CASCADED".into())),
         );
-        let mut views = self.views().unwrap_or_default();
+        let mut views = self.views().or_incomplete(&complete);
         views.extend(partitions);
         secantus_pgplan::set_view_oids(
             views
@@ -6380,6 +6798,7 @@ impl PgHandler {
                 .collect(),
         );
         secantus_pgplan::set_views(views);
+        secantus_pgplan::set_security_barrier_views(self.security_barrier_views());
         secantus_pgplan::view_dml::set_checked_views(checked);
         secantus_pgplan::view_dml::set_view_defaults(self.view_column_defaults());
         self.publish_tableoids();
@@ -6409,7 +6828,7 @@ impl PgHandler {
             std::iter::once((self.session_user_name(), 10i64))
                 .chain(
                     roles
-                        .unwrap_or_default()
+                        .or_incomplete(&complete)
                         .into_iter()
                         .map(|r| (r.name, r.oid)),
                 )
@@ -6418,7 +6837,7 @@ impl PgHandler {
         // A function outside `public` is named `schema.name`, as a relation is.
         let function_schemas: HashMap<String, String> = self
             .type_catalog_docs(Self::FUNCTION_COLLECTION)
-            .unwrap_or_default()
+            .or_incomplete(&complete)
             .iter()
             .filter_map(|d| {
                 Some((
@@ -6429,7 +6848,7 @@ impl PgHandler {
             .collect();
         secantus_pgplan::regobj::set_procs(
             self.functions()
-                .unwrap_or_default()
+                .or_incomplete(&complete)
                 .iter()
                 .map(|f| {
                     let args: Vec<String> = f
@@ -6469,7 +6888,7 @@ impl PgHandler {
         );
         secantus_pgplan::instead_of::set_instead_of_triggers(
             self.trigger_docs()
-                .unwrap_or_default()
+                .or_incomplete(&complete)
                 .iter()
                 .filter(|d| d.get_str("timing") == Ok("INSTEAD OF"))
                 .flat_map(|d| {
@@ -6513,17 +6932,11 @@ impl PgHandler {
                 });
             }
             _ => {
-                let mut constraint_defs = self.constraint_defs().unwrap_or_default();
+                let mut constraint_defs = self.constraint_defs().or_incomplete(&complete);
                 constraint_defs.extend(builtin_constraint_defs.iter().cloned());
                 secantus_pgplan::set_constraint_defs(constraint_defs);
             }
         }
-        secantus_pgplan::set_view_defs(self.view_defs());
-        secantus_pgplan::set_view_defs_pretty(self.view_defs_as(1));
-        secantus_pgplan::set_view_defs_marked(self.view_defs_as(2));
-        secantus_pgplan::set_index_defs(self.read_in_block(|| self.index_defs()));
-        secantus_pgplan::set_trigger_defs(self.trigger_defs());
-        secantus_pgplan::set_statistics_defs(self.statistics_defs());
         let mut sigs = self.function_sigs();
         // A range's constructors, as `\df` prints them.
         for (oid, _, args, ret, _, _, variadic) in self.range_constructors() {
@@ -6566,17 +6979,21 @@ impl PgHandler {
         // Read in place, every oid from one map: a copy of every definition
         // and a map fetch per relation, for each listing below, made the
         // statement after any DDL grow with the schema (RP-911).
-        let table_defs = self.shared_table_defs().unwrap_or_default();
+        let table_defs = self.shared_table_defs().or_incomplete(&complete);
         // Built only when a partitioned table or a partition asks for it.
         let oids = std::cell::OnceCell::new();
         let oid = |name: &str| {
             Self::oid_in(
-                oids.get_or_init(|| self.relation_oids().unwrap_or_default()),
+                oids.get_or_init(|| self.relation_oids().or_incomplete(&complete)),
                 name,
             )
         };
+        // The partitioned tables and the partitions alone, not every
+        // table (RP-1073).
+        let special = self.special_tables(&table_defs);
         secantus_pgplan::set_partkey_defs(
-            table_defs
+            special
+                .partitioned
                 .iter()
                 .filter_map(|t| {
                     let key = partition::partkey_text(t)?;
@@ -6585,7 +7002,8 @@ impl PgHandler {
                 .collect(),
         );
         secantus_pgplan::set_partition_parents(
-            table_defs
+            special
+                .partitions
                 .iter()
                 .filter_map(|t| {
                     let parent = partition::parent_of(t)?;
@@ -6599,17 +7017,22 @@ impl PgHandler {
         match self.read_in_block(|| self.object_comments_builder()) {
             Ok(build) => secantus_pgplan::defer_object_comments(build),
             Err(e) => {
-                complete = false;
+                complete.set(false);
                 secantus_pgplan::set_object_comments(Err(Self::plan_error_of(e)));
             }
         }
         secantus_pgplan::set_shared_comments(self.read_in_block(|| self.shared_comments()));
-        secantus_pgplan::domains::set_user_domains(self.domains().unwrap_or_default());
-        secantus_pgplan::user_agg::set_user_aggregates(self.user_aggregates().unwrap_or_default());
+        secantus_pgplan::domains::set_user_domains(self.domains().or_incomplete(&complete));
+        secantus_pgplan::schemas::set_catalog_user_types(
+            self.catalog_user_types().or_incomplete(&complete),
+        );
+        secantus_pgplan::user_agg::set_user_aggregates(
+            self.user_aggregates().or_incomplete(&complete),
+        );
         // User-defined functions, so the planner can type and route a call.
         secantus_pgplan::rule_rewrite::set_rules(self.enabled_rules());
         catalog_meta::install_system_relations();
-        let routines = self.user_function_docs().unwrap_or_default();
+        let routines = self.user_function_docs().or_incomplete(&complete);
         // Each routine's `pg_proc` oid and language, for the validators.
         secantus_pgplan::validators::set_user_function_languages(
             routines
@@ -6652,7 +7075,7 @@ impl PgHandler {
         // resolves only as `schema.name`, exactly like composites and ranges.
         let enums: Vec<(String, i64, Vec<String>)> = self
             .enums_with_schema()
-            .unwrap_or_default()
+            .or_incomplete(&complete)
             .into_iter()
             .map(|(schema, name, oid, labels)| (Self::type_resolution(&schema, &name), oid, labels))
             .collect();
@@ -6661,7 +7084,7 @@ impl PgHandler {
         let mut view_rows: Vec<secantus_pgplan::CompositeType> = Vec::new();
         for d in self
             .type_catalog_docs(Self::VIEW_COLLECTION)
-            .unwrap_or_default()
+            .or_incomplete(&complete)
             .iter()
         {
             let (Ok(view), Ok(row)) = (d.get_str("_id"), d.get_array("row_fields")) else {
@@ -6687,7 +7110,7 @@ impl PgHandler {
         // now, so what is derived is what this catalog version holds.
         let composite_docs = self
             .type_catalog_docs(Self::COMPOSITE_COLLECTION)
-            .unwrap_or_default();
+            .or_incomplete(&complete);
         // Composites resolve by name too; they have no labels, so an empty
         // label list stands in. A `public` composite resolves by its bare name
         // (public is on the default search_path); a schema-qualified one
@@ -6752,6 +7175,53 @@ impl PgHandler {
                     .collect()
             });
         }
+        // The attnums of a composite with a dropped attribute, which its
+        // binary image keeps a slot for (`record_image`, RP-976): a
+        // standalone type's from its document, a table row type's from the
+        // table's definition.
+        {
+            let docs = Arc::clone(&composite_docs);
+            let tables = Arc::clone(&table_defs);
+            secantus_pgplan::defer_user_composite_slots(move || {
+                let altered: HashMap<&str, &TableDef> = tables
+                    .iter()
+                    .filter(|t| !t.dropped_attnums().is_empty())
+                    .map(|t| (t.name.as_str(), t.as_ref()))
+                    .collect();
+                docs.iter()
+                    .filter_map(|d| {
+                        let schema = d.get_str("schema").unwrap_or("public");
+                        let name = d.get_str("composite").ok()?;
+                        let slots = if d.get_bool("relation").unwrap_or(false) {
+                            let def = altered.get(d.get_str("_id").ok()?)?;
+                            let attnums = (0..def.columns.len())
+                                .map(|i| usize::try_from(def.attnum(i)).ok())
+                                .collect::<Option<Vec<_>>>()?;
+                            (attnums, usize::try_from(def.natts()).ok()?)
+                        } else {
+                            let ints = |k: &str| -> Vec<usize> {
+                                d.get_array(k)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(bson_i64)
+                                            .filter_map(|n| usize::try_from(n).ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let dropped = ints("dropped");
+                            if dropped.is_empty() {
+                                return None;
+                            }
+                            let attnums = ints("attnums");
+                            let natts = attnums.iter().chain(&dropped).copied().max()?;
+                            (attnums, natts)
+                        };
+                        Some((Self::type_resolution(schema, name), slots))
+                    })
+                    .collect()
+            });
+        }
         secantus_pgplan::defer_standalone_composites(move || {
             composite_docs
                 .iter()
@@ -6770,7 +7240,7 @@ impl PgHandler {
         // A schema-qualified range resolves as `schema.name`, so
         // `to_regtype('testschema.testrange')` reaches it and a bare
         // `to_regtype('testrange')` reaches only the public one.
-        let ranges_with_schema = self.ranges_with_schema().unwrap_or_default();
+        let ranges_with_schema = self.ranges_with_schema().or_incomplete(&complete);
         let ranges: Vec<(String, String, i64)> = ranges_with_schema
             .iter()
             .map(|(schema, name, oid, subtype)| {
@@ -6798,7 +7268,7 @@ impl PgHandler {
         // the planner refuses a cast to a shell and hides it from to_regtype.
         let base_types: Vec<(String, i64, bool)> = self
             .base_types()
-            .unwrap_or_default()
+            .or_incomplete(&complete)
             .into_iter()
             .map(|b| (Self::type_resolution(&b.schema, &b.name), b.oid, b.defined))
             // An extension's own internal types (RP-105).
@@ -6813,7 +7283,7 @@ impl PgHandler {
         // parses and renders their text forms itself.
         let extension_types: Vec<String> = self
             .base_types()
-            .unwrap_or_default()
+            .or_incomplete(&complete)
             .into_iter()
             .filter(|b| b.extension.is_some())
             .map(|b| Self::type_resolution(&b.schema, &b.name))
@@ -6844,7 +7314,7 @@ impl PgHandler {
         {
             let matviews: Vec<String> = self
                 .matviews()
-                .unwrap_or_default()
+                .or_incomplete(&complete)
                 .into_iter()
                 .map(|(n, _, _)| n)
                 .collect();
@@ -6866,14 +7336,36 @@ impl PgHandler {
                 )),
             }
         }
+        // The shared definitions themselves and the version's sorted
+        // index of their names, not a set of every name copied out of them
+        // (RP-1073).
+        let names = self
+            .table_names_index(&table_defs)
+            .map(|ids| Arc::clone(&ids.sorted));
         secantus_pgplan::schemas::set_relation_keys(
-            table_defs
-                .iter()
-                .map(|t| t.name.clone())
-                .chain(self.views().unwrap_or_default().into_iter().map(|(n, _)| n))
+            table_defs,
+            names,
+            self.views()
+                .or_incomplete(&complete)
+                .into_iter()
+                .map(|(n, _)| n)
                 .collect(),
         );
-        complete
+        // The texts printed now, not when a statement asks, LAST: the
+        // printer reads this thread's published tables (a column of a user
+        // domain is relabelled only when `domain_base` finds the domain),
+        // and printed before them it read the tables this thread published
+        // for an earlier catalog, or another database, or none on a new
+        // connection's thread. A view over a domain made since then lost
+        // its `(t.dd)::integer` relabel, and the publication was recorded
+        // as current (RP-1231).
+        secantus_pgplan::set_view_defs(self.view_defs());
+        secantus_pgplan::set_view_defs_pretty(self.view_defs_as(1));
+        secantus_pgplan::set_view_defs_marked(self.view_defs_as(2));
+        secantus_pgplan::set_index_defs(self.read_in_block(|| self.index_defs()));
+        secantus_pgplan::set_trigger_defs(self.trigger_defs());
+        secantus_pgplan::set_statistics_defs(self.statistics_defs());
+        complete.get()
     }
 
     /// `pg_relation_is_publishable`'s tables: an ordinary or partitioned
@@ -7970,8 +8462,9 @@ impl PgHandler {
         // (RP-028): a sequential scan's is the heap's; a bitmap heap
         // scan's is the TIDs its index holds, each a HOT chain's root
         // (where a scan reaches a version an update left on the page); a
-        // B-tree index scan's is the index's, ties in their roots' order.
-        // A lookup of one row by a unique key: an index scan whenever the
+        // B-tree index scan's is the index's, ties in their roots' order --
+        // the path EXPLAIN prints, from the table's statistics once analysed
+        // (RP-1120). A lookup of one row by a unique key: an index scan whenever the
         // planner prices it so, which marks the dead versions of that key it
         // passes (RP-196).
         if rows.len() <= 1 && !filter.is_empty() && self.has_heap(table) {
@@ -7988,7 +8481,7 @@ impl PgHandler {
         }
         if rows.len() > 1 && !filter.is_empty() && self.has_heap(table) {
             use serializable::{PricedScan, ScanIndex};
-            match self.priced_scan(table, filter) {
+            match self.executor_scan(table, filter) {
                 Some(PricedScan::Seq) => return Ok(heap::in_ctid_order(rows)),
                 Some(PricedScan::Bitmap(_)) => return self.in_root_order(table, rows),
                 Some(PricedScan::Index(ScanIndex::Btree(shape))) => {
@@ -8254,11 +8747,9 @@ impl PgHandler {
             // this arm `count(*) from pg_type` fell through to storage,
             // found no such collection, and answered 0 -- the right
             // shape and the wrong number, which no error would flag.
-            // A joined subquery's rows, already keyed by output name.
-            _ if agg.join.is_some() => self.join_docs(agg.join.as_ref().expect("checked"))?,
-            // A FROM-subquery or inlined CTE under the aggregate: materialise
-            // it, then group its rows exactly as a table's.
-            _ if agg.sub.is_some() => {
+            // A joined subquery, a FROM-subquery or an inlined CTE under the
+            // aggregate: its rows, grouped exactly as a table's.
+            _ if agg.join.is_some() || agg.sub.is_some() => {
                 // A join under the aggregate is read in bounded memory
                 // where it can be (`stream_join`), into the same bounded
                 // aggregates a stored table's rows go to.
@@ -8272,15 +8763,21 @@ impl PgHandler {
                         None => {}
                     }
                 }
+                let ungrouped = agg.group_by.is_empty() && agg.grouping_sets.is_none();
                 let streamed = match read_once {
                     Some(docs) => Some(Bounded::Small(docs)),
+                    // Nothing below would fold its rows: not prepared, which
+                    // would read its right sides only to read them again.
+                    None if ungrouped
+                        && (agg.items.is_empty()
+                            || agg_state::initial_states(&agg.items).is_none()) =>
+                    {
+                        None
+                    }
                     None => match self.join_aggregate_source(agg)? {
-                        Some(mut feed)
-                            if agg.group_by.is_empty() && agg.grouping_sets.is_none() =>
-                        {
-                            self.ungrouped_in_bounded_memory_from(agg, Some(&mut feed))?
-                                .map(|vals| Bounded::Grouped(vec![(Vec::new(), vals)]))
-                        }
+                        Some(mut feed) if ungrouped => self
+                            .ungrouped_in_bounded_memory_from(agg, Some(&mut feed))?
+                            .map(|vals| Bounded::Grouped(vec![(Vec::new(), vals)])),
                         Some(mut feed) => {
                             self.grouped_in_bounded_memory_from(agg, Some(&mut feed))?
                         }
@@ -8292,9 +8789,26 @@ impl PgHandler {
                     Some(Bounded::Grouped(groups)) => {
                         return self.finish_groups(agg, groups, max_rows);
                     }
-                    None => {
-                        self.sub_source_docs(agg.sub.as_ref().expect("checked"), &agg.filter)?
+                    Some(Bounded::Hashed(hashed)) => {
+                        return self.finish_hashed(agg, hashed, max_rows);
                     }
+                    None => match (&agg.join, &agg.sub) {
+                        // The outer WHERE over a joined subquery's rows,
+                        // already keyed by output name. Without it every
+                        // joined row was aggregated.
+                        (Some(join), _) => {
+                            let mut docs = self.join_docs(join)?;
+                            if !agg.filter.is_empty() {
+                                docs.retain(|d| {
+                                    secantus_core::query::matches(d, &agg.filter, &empty, None)
+                                        .unwrap_or(false)
+                                });
+                            }
+                            docs
+                        }
+                        (None, Some(sub)) => self.sub_source_docs(sub, &agg.filter)?,
+                        (None, None) => unreachable!("checked"),
+                    },
                 }
             }
             None if Self::virtual_table(&agg.table).is_some() => self
@@ -8334,6 +8848,9 @@ impl PgHandler {
                 Some(Bounded::Grouped(groups)) => {
                     return self.finish_groups(agg, groups, max_rows);
                 }
+                Some(Bounded::Hashed(hashed)) => {
+                    return self.finish_hashed(agg, hashed, max_rows);
+                }
                 None => {
                     let raw = self.scan_table(&agg.table, &agg.filter, true)?;
                     raw.iter()
@@ -8348,20 +8865,9 @@ impl PgHandler {
         // (`__aggN`), filled here so the aggregate itself only ever sees a
         // field.
         let mut docs = docs;
-        for item in &agg.items {
-            for (expr, slot) in [
-                (item.expr.as_ref(), item.field.as_deref()),
-                (item.expr2.as_ref(), item.field2.as_deref()),
-                (item.filter_expr.as_ref(), item.filter_field.as_deref()),
-            ] {
-                let (Some(expr), Some(slot)) = (expr, slot) else {
-                    continue;
-                };
-                for d in docs.iter_mut() {
-                    let v = secantus_pgplan::apply_row_expr(expr, d).map_err(|e| Self::err(&e))?;
-                    d.insert(slot, v);
-                }
-            }
+        let input = agg_state::AggInput::new(&agg.items);
+        for d in &mut docs {
+            input.fill_slots(d).map_err(|e| Self::err(&e))?;
         }
         // Group, preserving first-seen order so output is deterministic
         // even with no ORDER BY.
@@ -8510,16 +9016,45 @@ impl PgHandler {
         // plan one (`hash_agg_order`): that is the order with no ORDER BY,
         // and the order an ORDER BY's ties keep.
         let rows: usize = buckets.iter().map(Vec::len).sum();
-        let mut groups = groups;
-        let hashed = match self.hash_agg_order(agg, &keys, rows, trailing_rows) {
-            Some(order) => {
-                let mut slots: Vec<Option<_>> = groups.into_iter().map(Some).collect();
-                groups = order.into_iter().filter_map(|i| slots[i].take()).collect();
-                true
-            }
-            None => false,
+        self.finish_hashed(
+            agg,
+            agg_state::HashedGroups {
+                groups,
+                rows,
+                trailing_rows,
+                spilled: false,
+            },
+            max_rows,
+        )
+    }
+
+    /// `finish_groups` over groups in first-seen order, put first in the
+    /// order PostgreSQL's HashAggregate emits them where that is modelled
+    /// (`hash_agg_order`; not the order of one that spilled).
+    fn finish_hashed(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        hashed: agg_state::HashedGroups,
+        max_rows: usize,
+    ) -> PgWireResult<agg_state::Groups> {
+        let agg_state::HashedGroups {
+            mut groups,
+            rows,
+            trailing_rows,
+            spilled,
+        } = hashed;
+        let order = if spilled {
+            None
+        } else {
+            let keys: Vec<Vec<Option<Bson>>> = groups.iter().map(|(k, _)| k.clone()).collect();
+            self.hash_agg_order(agg, &keys, rows, trailing_rows)
         };
-        self.finish_groups_from(agg, groups, max_rows, hashed)
+        let in_order = order.is_some();
+        if let Some(order) = order {
+            let mut slots: Vec<Option<_>> = groups.into_iter().map(Some).collect();
+            groups = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        }
+        self.finish_groups_from(agg, groups, max_rows, in_order)
     }
 
     /// The order PostgreSQL 15's HashAggregate would emit these groups in,
@@ -8796,7 +9331,7 @@ impl PgHandler {
                     // Over a measured table each index's quals are what the
                     // statistics give them, and its scan's cost reads the
                     // leading column's correlation.
-                    let correlations = Self::stats_correlations(&def, stats);
+                    let correlations = self.stats_correlations(&def, stats);
                     let index_sel = |f: &str| {
                         measured_where
                             .as_ref()
@@ -8811,7 +9346,7 @@ impl PgHandler {
                             }
                             _ => 0.0,
                         };
-                        ix.correlation = if ix.columns.len() > 1 { c * 0.75 } else { c };
+                        ix.correlation = Some(if ix.columns.len() > 1 { c * 0.75 } else { c });
                         // An index holding every column read is scanned
                         // index-only, skipping the pages all-visible.
                         if allvisfrac > 0.0 {
@@ -9199,6 +9734,20 @@ impl PgHandler {
         }
     }
 
+    /// The collation a column's values compare under, `None` for a type
+    /// that has none: its own, `C` for `name` (its `typcollation`), else
+    /// the database's, which is `default`.
+    pub(crate) fn column_collation(c: &secantus_pgcatalog::Column) -> Option<String> {
+        let own = c.extra.get_str("collation").ok();
+        match c.pg_type.trim_start_matches("pg_catalog.") {
+            "text" | "varchar" | "character varying" | "bpchar" | "character" => {
+                Some(own.unwrap_or("default").trim_matches('"').to_string())
+            }
+            "name" => Some(own.unwrap_or("C").trim_matches('"').to_string()),
+            _ => None,
+        }
+    }
+
     /// How a column's statistics keys order (`colstats::Column`): whether
     /// they are integers (`convert_to_scalar`), and whether they order
     /// bytewise as the column compares -- `name` and `"char"` always, a
@@ -9216,7 +9765,11 @@ impl PgHandler {
         let ordered = match elem.unwrap_or(base) {
             "name" | "char" | "\"char\"" => true,
             "int2" | "int4" | "int8" | "oid" => elem.is_some(),
-            "text" | "varchar" | "character varying" => match c.extra.get_str("collation") {
+            // A `bpchar`'s keys are trimmed, as `bpcharcmp` compares.
+            "text" | "varchar" | "character varying" | "bpchar" | "character" => match c
+                .extra
+                .get_str("collation")
+            {
                 Ok(coll) if coll.trim_matches('"') != "default" => bytewise(coll.trim_matches('"')),
                 _ => self
                     .databases
@@ -9311,7 +9864,101 @@ impl PgHandler {
             key_ops,
             width: None,
             extra: joincost::ExtraKeys::default(),
+            null_frac: 0.0,
+            mcv_freq: 0.0,
+            markable: true,
         })
+    }
+
+    /// [`PgHandler::explain_ordered_limit`]'s plan in place of `tree`'s
+    /// `Limit` over a `Sort` over the join the plan without the search drew
+    /// (RP-1099), each node priced. Anything else is left as it is.
+    fn explain_join_limit_order(
+        &self,
+        sel: &secantus_pgplan::Select,
+        tree: &mut explain::PlanNode,
+    ) {
+        let Some(sub) = sel.sub.as_ref() else {
+            return;
+        };
+        let Statement::JoinRows(j) = sub.plan.as_ref() else {
+            return;
+        };
+        let [k] = sel.order.as_slice() else {
+            return;
+        };
+        if k.expr.is_some()
+            || k.jsonb
+            || !sel.filter.is_empty()
+            || sel.residual.is_some()
+            || !sel.windows.is_empty()
+            || sel.offset < 0
+            || sel.limit.is_none_or(|l| l < 0)
+            || sel.casts.iter().any(Option::is_some)
+            || sel.lock.is_some()
+            || !j.where_span_aliases.is_empty()
+        {
+            return;
+        }
+        let Some(rows) = sort_bound(sel) else {
+            return;
+        };
+        let plain = |n: &explain::PlanNode| n.estimate.is_none() && n.children.len() == 1;
+        if tree.name != "Limit"
+            || !tree.details.is_empty()
+            || !plain(tree)
+            || tree.children[0].name != "Sort"
+            || !plain(&tree.children[0])
+            || tree.children[0].details.len() != 1
+            || tree.children[0].details[0].0 != "Sort Key"
+        {
+            return;
+        }
+        // The tables' scans as the plan without the search drew them, by
+        // the alias each scan node ends with.
+        fn scans(n: &explain::PlanNode, out: &mut Vec<(String, explain::PlanNode)>) {
+            if n.children.is_empty() {
+                if let Some((_, rel)) = n.name.split_once(" on ") {
+                    let alias = rel.rsplit(' ').next().unwrap_or(rel).to_string();
+                    out.push((alias, n.clone()));
+                }
+                return;
+            }
+            for c in &n.children {
+                scans(c, out);
+            }
+        }
+        let mut found = Vec::new();
+        scans(&tree.children[0].children[0], &mut found);
+        let nulls_first = matches!(k.nulls, secantus_pgplan::Nulls::First);
+        let order = (k.field.as_str(), !k.ascending, k.ascending == nulls_first);
+        let offset = usize::try_from(sel.offset).unwrap_or(0);
+        let Some((join, how)) = join_search::with_join_where(j, || {
+            self.explain_ordered_limit(&j.tree, (rows, offset), order, &found)
+        }) else {
+            return;
+        };
+        let Some(top) = join.estimate else {
+            return;
+        };
+        let count = sel.limit.unwrap_or(0).max(1);
+        let mut sort = tree.children.pop().expect("one child");
+        let input = match how {
+            secantus_pgplan::joincost::OrderedBy::Sort => {
+                let (startup, total) =
+                    secantus_pgplan::joincost::cost_sort(top.1, top.2, top.3, Some(rows as f64));
+                sort.children = vec![join];
+                sort.estimate = Some((startup, total, top.2, top.3));
+                sort
+            }
+            _ => join,
+        };
+        tree.estimate = Some(scan_estimate::limit_estimate(
+            input.estimate.expect("priced"),
+            sel.offset,
+            count,
+        ));
+        tree.children.push(input);
     }
 
     /// A base table's paths for a LIMIT's join search, in the order
@@ -9338,7 +9985,7 @@ impl PgHandler {
         columns: &[(String, String)],
         keys: &[(usize, String, u32, f64, secantus_pgplan::joincost::MemoKey)],
         order_col: Option<(usize, String)>,
-    ) -> Option<Vec<(secantus_pgplan::joincost::InPath, Option<String>)>> {
+    ) -> Option<Vec<(secantus_pgplan::joincost::InPath, Option<String>, bool)>> {
         use secantus_pgplan::costsize;
         use secantus_pgplan::joincost::InPath;
         let count = self
@@ -9506,8 +10153,9 @@ impl PgHandler {
                 InPath::scan(s, t, rows, None)
             },
             None,
+            false,
         )];
-        let mut bitmaps: Vec<(InPath, Option<String>)> = Vec::new();
+        let mut bitmaps: Vec<(InPath, Option<String>, bool)> = Vec::new();
         let mut param_bitmaps: Vec<(u32, InPath)> = Vec::new();
         for ix in &indexes {
             if qual_fields.contains(&ix.field) {
@@ -9522,11 +10170,13 @@ impl PgHandler {
                 );
                 for (kind, (s, t)) in paths {
                     match kind {
-                        costsize::ScanKind::Index(_) => {
-                            out.push((InPath::scan(s, t, rows, None), Some(joined_key(&ix.field)?)))
-                        }
+                        costsize::ScanKind::Index(_) => out.push((
+                            InPath::scan(s, t, rows, None),
+                            Some(joined_key(&ix.field)?),
+                            false,
+                        )),
                         costsize::ScanKind::Bitmap(_) => {
-                            bitmaps.push((InPath::scan(s, t, rows, None), None))
+                            bitmaps.push((InPath::scan(s, t, rows, None), None, true))
                         }
                         costsize::ScanKind::Seq => {}
                     }
@@ -9541,6 +10191,7 @@ impl PgHandler {
                     out.push((
                         InPath::scan(s, t, rows, Some(*class)),
                         Some(joined_key(&ix.field)?),
+                        false,
                     ));
                     continue;
                 }
@@ -9560,6 +10211,7 @@ impl PgHandler {
             out.push((
                 InPath::scan(s, t, rows, Some(ends[0].0)),
                 Some(joined_key(&ix.field)?),
+                false,
             ));
             for (_, _, outer, loop_count, memo_key) in ends {
                 // A clause that cannot move into this table's scan (an
@@ -9580,10 +10232,17 @@ impl PgHandler {
                     indexed: true,
                     memo_key: Some(*memo_key),
                 };
-                let scan = costsize::param_index_scan(&rel, ix, &quals, nd, *loop_count)?;
-                out.push((param(scan), None));
-                let bitmap =
-                    costsize::param_bitmap_heap_scan(&rel, ix, &quals, nd, *loop_count, ppi_rows)?;
+                let scan = costsize::param_index_scan(&rel, ix, &quals, nd, 0.0, *loop_count)?;
+                out.push((param(scan), None, false));
+                let bitmap = costsize::param_bitmap_heap_scan(
+                    &rel,
+                    ix,
+                    &quals,
+                    nd,
+                    0.0,
+                    *loop_count,
+                    ppi_rows,
+                )?;
                 // One bitmap heap scan a parameterization, over the cheapest
                 // of its index paths (`choose_bitmap_and`).
                 match param_bitmaps.iter_mut().find(|(o, _)| o == outer) {
@@ -9599,7 +10258,7 @@ impl PgHandler {
             return None;
         }
         out.extend(bitmaps);
-        out.extend(param_bitmaps.into_iter().map(|(_, b)| (b, None)));
+        out.extend(param_bitmaps.into_iter().map(|(_, b)| (b, None, true)));
         Some(out)
     }
 
@@ -9647,9 +10306,33 @@ impl PgHandler {
         filter: &Document,
         indexes: &[secantus_pgplan::costsize::Index],
     ) -> Option<MeasuredWhere> {
+        self.analyzed_where_with(table, def, unique, stats, tuples, filter, &[], indexes)
+    }
+
+    /// [`Self::analyzed_where`] of a WHERE that also compares columns with
+    /// the outputs of `inits` (RP-440): each a clause of its own, an index
+    /// qual where its column is bare.
+    #[allow(clippy::too_many_arguments)]
+    fn analyzed_where_with(
+        &self,
+        table: &str,
+        def: &secantus_pgcatalog::TableDef,
+        unique: &[String],
+        stats: &HashMap<String, Option<AnalyzedColumn>>,
+        tuples: f64,
+        filter: &Document,
+        inits: &[secantus_pgplan::InitPlan],
+        indexes: &[secantus_pgplan::costsize::Index],
+    ) -> Option<MeasuredWhere> {
         use secantus_pgplan::colstats::{self, Op};
         use secantus_pgplan::costsize::Qual;
-        let clauses = where_clauses(filter)?;
+        use secantus_pgplan::Coercion;
+        let mut clauses = where_clauses(filter)?;
+        clauses.extend(
+            inits
+                .iter()
+                .map(|ip| WhereClause::Param(ip.field.clone(), ip.op, ip.coercion)),
+        );
         // Every column a clause names, at any depth.
         fn fields_of<'a>(items: &'a [WhereClause], out: &mut Vec<&'a str>) {
             for item in items {
@@ -9658,6 +10341,7 @@ impl PgHandler {
                     | WhereClause::In(f, _)
                     | WhereClause::NotIn(f, _)
                     | WhereClause::Null(f, _)
+                    | WhereClause::Param(f, ..)
                     | WhereClause::Pattern(f, ..) => {
                         if !out.contains(&f.as_str()) {
                             out.push(f);
@@ -9677,6 +10361,18 @@ impl PgHandler {
         } else {
             self.table_docs(table).ok()?
         };
+        // A parameter coerced by a call costs an index scan its evaluation
+        // (`genericcostestimate`'s `qual_arg_cost`), which is not modelled;
+        // two of a coerced column's clauses could pair as a range.
+        let coerced = |k: Coercion| {
+            clauses.iter().filter_map(move |c| match c {
+                WhereClause::Param(f, _, with) if *with == k => Some(f.as_str()),
+                _ => None,
+            })
+        };
+        if coerced(Coercion::Param).any(indexed) || coerced(Coercion::Column).count() > 1 {
+            return None;
+        }
         let mut columns = Vec::with_capacity(fields.len());
         let mut bases = Vec::with_capacity(fields.len());
         for f in &fields {
@@ -9685,7 +10381,14 @@ impl PgHandler {
             let (numeric, ordered) = self.column_key_order(c);
             let string = matches!(
                 base,
-                "text" | "varchar" | "character varying" | "name" | "char" | "\"char\""
+                "text"
+                    | "varchar"
+                    | "character varying"
+                    | "bpchar"
+                    | "character"
+                    | "name"
+                    | "char"
+                    | "\"char\""
             );
             let c_collation = self.column_is_c_collation(c);
             // A pattern over a column an index holds is also an index path
@@ -9726,6 +10429,11 @@ impl PgHandler {
                 string,
                 c_collation,
                 actual,
+                pad: if matches!(base, "bpchar" | "character") && c.typmod > 4 {
+                    c.typmod as usize - 4
+                } else {
+                    0
+                },
                 tuples,
             });
             bases.push(base);
@@ -9752,6 +10460,14 @@ impl PgHandler {
                     Qual::In(v.len(), v.iter().filter(|x| **x != Bson::Null).count()),
                 )),
                 WhereClause::Null(f, is_null) => Some((f, Qual::IsNull(*is_null))),
+                WhereClause::Param(f, op, Coercion::None) if *op != Op::Ne => Some((
+                    f,
+                    match op {
+                        Op::Gt | Op::Ge => Qual::Range(true),
+                        Op::Lt | Op::Le => Qual::Range(false),
+                        _ => Qual::Eq,
+                    },
+                )),
                 _ => None,
             }
         }
@@ -9764,7 +10480,7 @@ impl PgHandler {
             key: &dyn Fn(usize, &Bson) -> Option<Vec<u8>>,
             only: Option<usize>,
         ) -> Option<f64> {
-            let mut cmps: Vec<(&colstats::Column, Op, Vec<u8>)> = Vec::new();
+            let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
             let mut others: Vec<f64> = Vec::new();
             for item in items {
                 if let Some(o) = only {
@@ -9776,7 +10492,23 @@ impl PgHandler {
                 match item {
                     WhereClause::Cmp(f, op, v) => {
                         let i = at(f)?;
-                        cmps.push((&columns[i], *op, key(i, v)?));
+                        let sel = columns[i].clause_sel(*op, &key(i, v)?)?;
+                        cmps.push((&columns[i], *op, sel));
+                    }
+                    // An expression over the column has no statistics.
+                    WhereClause::Param(f, op, Coercion::Column) => {
+                        let expr = colstats::Column {
+                            stats: None,
+                            unique: false,
+                            boolean: false,
+                            ..columns[at(f)?].clone()
+                        };
+                        others.push(expr.non_const_sel(*op));
+                    }
+                    WhereClause::Param(_, _, Coercion::Unknown) => return None,
+                    WhereClause::Param(f, op, _) => {
+                        let i = at(f)?;
+                        cmps.push((&columns[i], *op, columns[i].non_const_sel(*op)));
                     }
                     WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
                         let i = at(f)?;
@@ -9814,7 +10546,7 @@ impl PgHandler {
             if cmps.is_empty() && others.is_empty() {
                 return Some(1.0);
             }
-            colstats::clauselist_with(&cmps, &others)
+            Some(colstats::clauselist_of(&cmps, &others))
         }
         let selectivity = conjunction(&clauses, &columns, &at, &key, None)?;
         let mut index_selectivity = HashMap::new();
@@ -9911,32 +10643,25 @@ impl PgHandler {
             bitmap_ors.push((pos, per_arm));
         }
         // The quals as the cost model sees them: an `OR` is a filter no index
-        // serves here, costing its comparisons (a hashed list inside one is
-        // declined: its startup is not modelled there).
-        fn ops(items: &[WhereClause]) -> Option<f64> {
-            items
-                .iter()
-                .map(|c| match c {
-                    WhereClause::Cmp(..) => Some(1.0),
-                    WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
-                    WhereClause::In(_, v) | WhereClause::NotIn(_, v) => Some(v.len() as f64 * 0.5),
-                    WhereClause::Null(..) => Some(0.0),
-                    // `textlike`, `textregexeq` and their kin, `procost` 1.
-                    WhereClause::Pattern(..) => Some(1.0),
-                    WhereClause::Or(arms) => arms.iter().map(|a| ops(a)).sum(),
-                })
-                .sum()
-        }
+        // serves here, costing its comparisons ([`clause_operators`]).
         let quals: Vec<(String, Qual)> = clauses
             .iter()
             .map(|c| {
                 Some(match c {
-                    WhereClause::Cmp(f, Op::Ne, _) => (f.clone(), Qual::Ne),
+                    WhereClause::Cmp(f, Op::Ne, _)
+                    | WhereClause::Param(f, Op::Ne, Coercion::None) => (f.clone(), Qual::Ne),
+                    WhereClause::Param(_, _, k) if *k != Coercion::None => {
+                        (String::new(), Qual::Filter(param_operators(*k)?))
+                    }
                     WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
                     WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
                     WhereClause::Or(arms) => (
                         String::new(),
-                        Qual::Filter(arms.iter().map(|a| ops(a)).sum::<Option<f64>>()?),
+                        Qual::Filter(
+                            arms.iter()
+                                .map(|a| clause_operators(a))
+                                .sum::<Option<f64>>()?,
+                        ),
                     ),
                     c => {
                         let (f, q) = index_qual(c)?;
@@ -9956,24 +10681,30 @@ impl PgHandler {
 
     /// Each measured column's ANALYZE correlation (`btcostestimate` reads
     /// the leading column's), by stored field: 0 where none was stored (one
-    /// value), `None` where it was measured in an order not modelled (text,
-    /// in the reference's locale; a column whose statistics are not).
+    /// value), `None` where it was measured in an order that is not the
+    /// column's (a string in a collation that does not compare by bytes;
+    /// a column whose statistics are not modelled), or where the index
+    /// scan's conditions are not printed (an array).
     fn stats_correlations(
+        &self,
         def: &secantus_pgcatalog::TableDef,
         stats: &HashMap<String, Option<AnalyzedColumn>>,
     ) -> HashMap<String, Option<f64>> {
         stats
             .iter()
             .map(|(f, a)| {
-                let ordered = def.columns.iter().any(|c| {
-                    &c.field() == f
-                        && matches!(
-                            c.pg_type.trim_start_matches("pg_catalog."),
-                            "int2" | "int4" | "int8" | "bool"
-                        )
-                });
+                let in_order = def
+                    .columns
+                    .iter()
+                    .find(|c| &c.field() == f)
+                    .is_some_and(|c| {
+                        let base = c.pg_type.trim_start_matches("pg_catalog.");
+                        let (numeric, ordered) = self.column_key_order(c);
+                        statistic::array_element(base).is_none()
+                            && (numeric || ordered || base == "bool")
+                    });
                 let c = match a.as_ref().map(|a| a.slots.as_ref().map(|s| s.correlation)) {
-                    Some(Some(Some(c))) if ordered => Some(f64::from(c)),
+                    Some(Some(Some(c))) if in_order => Some(f64::from(c)),
                     Some(Some(None)) => Some(0.0),
                     _ => None,
                 };
@@ -10017,6 +10748,11 @@ impl PgHandler {
                 "text" | "varchar" | "character varying" | "name" | "char" | "\"char\"",
                 Bson::String(s),
             ) => Some(s.as_bytes().to_vec()),
+            // `bpchareq` / `bpcharcmp` compare without the trailing blanks,
+            // and ANALYZE keys the value trimmed (`analyze_sample`).
+            ("bpchar" | "character", Bson::String(s)) => {
+                Some(s.trim_end_matches(' ').as_bytes().to_vec())
+            }
             ("bool", Bson::Boolean(b)) => Some(vec![u8::from(*b)]),
             _ => None,
         }
@@ -10304,7 +11040,7 @@ impl PgHandler {
                     }
                     Some(Bson::Binary(b)) => Some(b.bytes.len()),
                     Some(a @ Bson::Array(_)) => match c.pg_type.strip_suffix("[]") {
-                        Some(elem) => Some(heap::array_datum_len(elem, a)? - 4),
+                        Some(elem) => Some(heap::array_datum_len(elem, c.typmod, a)? - 4),
                         None => Some(0),
                     },
                     Some(_) => Some(0),
@@ -10520,7 +11256,7 @@ impl PgHandler {
                 pages,
                 height,
                 columns: fields.clone(),
-                correlation: 0.0,
+                correlation: Some(0.0),
                 visible: 0.0,
                 tuples: None,
                 predicate: None,
@@ -10554,10 +11290,7 @@ impl PgHandler {
                 .and_then(|o| o.get_bool("unique").ok())
                 .or_else(|| ix.get_bool("unique").ok())
                 .unwrap_or(false);
-            let sql_predicate = ix.contains_key("sqlPredicate")
-                || ix
-                    .get_document("options")
-                    .is_ok_and(|o| o.contains_key("sqlPredicate"));
+            let sql_predicate = has_sql_predicate(&ix);
             // Without `partial` (SSI's scan choice), only full B-trees: the
             // other kinds are costed as what they are by the caller.
             let method = ix.get_str("sqlMethod").ok().or_else(|| {
@@ -10987,38 +11720,8 @@ impl PgHandler {
             return join_search::with_join_where(join, || self.join_rows(&join.tree));
         }
         let (_, rows) = self.rows_with_schema(stmt)?;
-        // Each column's field name, once rather than once a row.
-        let fields: Vec<Option<(String, &Column)>> = def
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                (!skip.is_some_and(|s| s.get(i).copied().unwrap_or(false))).then(|| (c.field(), c))
-            })
-            .collect();
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let mut d = Document::new();
-                let mut values = r.into_iter();
-                for field in &fields {
-                    let value = values.next().flatten();
-                    let Some((field, column)) = field else {
-                        continue;
-                    };
-                    // A NULL cell is stored as an explicit `Bson::Null` rather
-                    // than left out: the outer query's `col IS NULL` and its
-                    // ORDER BY both read the field, and a missing one is not
-                    // the same thing as a null one to an MQL filter.
-                    let value = value.unwrap_or(Bson::Null);
-                    d.insert(
-                        field.clone(),
-                        secantus_pgplan::stored_bpchar_cell(value, column),
-                    );
-                }
-                d
-            })
-            .collect())
+        let fields = sub_fields(def, skip);
+        Ok(rows.into_iter().map(|r| sub_row(&fields, r)).collect())
     }
 
     /// The rows of a general JOIN (see `secantus_pgplan::joins`), keyed by
@@ -11275,11 +11978,31 @@ impl PgHandler {
                 if let GeneralOrder::MergeFull {
                     outer_key,
                     inner_key,
-                    ..
+                    swap,
                 } = &order
                 {
                     let tail = out.split_off(last);
-                    out = merge_full_place(out, tail, outer_key, inner_key, inner_max.as_ref());
+                    out = match (outer_key == EXPR_JOIN_KEY, &expr_keys[..]) {
+                        // On an expression key, each side's value of its
+                        // expression, which the joined rows do not carry:
+                        // evaluated over them (RP-1297). Only a row's own
+                        // side is read, never a NULL-extended one's.
+                        (true, [e]) => {
+                            let (outer, inner) = if *swap {
+                                (&e.right, &e.left)
+                            } else {
+                                (&e.left, &e.right)
+                            };
+                            merge_full_place_by(
+                                out,
+                                tail,
+                                &|d| secantus_pgplan::apply_row_expr(outer, d).ok(),
+                                &|d| secantus_pgplan::apply_row_expr(inner, d).ok(),
+                                inner_max.as_ref(),
+                            )
+                        }
+                        _ => merge_full_place(out, tail, outer_key, inner_key, inner_max.as_ref()),
+                    };
                 }
                 Ok(out)
             }
@@ -11982,16 +12705,37 @@ impl PgHandler {
             ec,
             limit,
         ) {
+            // A side's key type: its column's, or its expression's value's
+            // (RP-1297).
+            let key_type =
+                |node: &secantus_pgplan::joins::JoinNode, key: &str, left_side: bool| match (
+                    key == EXPR_JOIN_KEY,
+                    expr_keys,
+                ) {
+                    (true, [e]) => {
+                        let (column, value) = if left_side {
+                            (&e.left_column, &e.left)
+                        } else {
+                            (&e.right_column, &e.right)
+                        };
+                        match column {
+                            Some(c) => leaf_key_type(node, c),
+                            None => Some(secantus_pgplan::column_expr_type(value).to_string()),
+                        }
+                    }
+                    (true, _) => None,
+                    (false, _) => leaf_key_type(node, key),
+                };
             // A hash full join: the probes' matches and the hashed rows
             // nothing matched both in the hash table's order.
             if method == JoinMethod::HashFullA {
-                if let Some(ty) = leaf_key_type(right, &rk) {
+                if let Some(ty) = key_type(right, &rk, false) {
                     hash_table_order(rrows, &rk, &ty, b_rows);
                 }
                 return GeneralOrder::Keep;
             }
             if method == JoinMethod::HashFullB {
-                if let Some(ty) = leaf_key_type(left, &lk) {
+                if let Some(ty) = key_type(left, &lk, true) {
                     hash_table_order(lrows, &lk, &ty, a_rows);
                 }
                 return GeneralOrder::Swap;
@@ -12071,18 +12815,23 @@ impl PgHandler {
             _ => (equi, &[]),
         };
         // A FULL join on one column equality: its ON is its join clause,
-        // which PostgreSQL merges or hashes on (RP-028).
+        // which PostgreSQL merges or hashes on (RP-028); or on one
+        // equality over an expression, merged or hashed on its value
+        // (RP-1297).
         if !(matches!(kind, JoinKind::Inner | JoinKind::Left)
-            || (full && ec.is_none() && expr_keys.is_empty() && equi.len() == 1))
+            || (full
+                && ec.is_none()
+                && ((expr_keys.is_empty() && equi.len() == 1)
+                    || (equi.is_empty() && expr_keys.len() == 1))))
         {
             return None;
         }
         // One join key: a column equality, or one over an expression; or,
         // under equivalence classes, the one join clause they leave or none.
         let column = |k: &str| k.split(SEP).nth(1).map(str::to_string);
-        let side_key = |col: &Option<String>, ops: u32| match col {
+        let side_key = |col: &Option<String>, ops: Option<u32>| match col {
             Some(k) => column(k).map(Ok),
-            None => Some(Err(ops)),
+            None => Some(Err(ops?)),
         };
         let mut restrict = (0, 0);
         let (lkey, rkey, order) = match (ec, equi, expr_keys) {
@@ -12270,6 +13019,10 @@ impl PgHandler {
     /// (`reconsider_outer_join_clauses`), and the ON stays its join clause.
     /// With it, what the constant leaves of the join clause; `None` when
     /// the class is not one modelled (two constants, keys of two types).
+    /// A `col = const` the WHERE repeats is one member of its class
+    /// (`process_equivalence` finds both sides already in it and only
+    /// records the source), which `generate_base_implied_equalities_const`
+    /// makes one qual of the scan: the repeat is folded away (RP-1150).
     fn narrow_with_implied<'a>(
         &self,
         join: &'a secantus_pgplan::JoinSelect,
@@ -12278,6 +13031,16 @@ impl PgHandler {
         NarrowImplied,
     )> {
         use secantus_pgplan::{JoinOp, JoinPred};
+        let folded = fold_repeated_equalities(&join.filter);
+        let join: std::borrow::Cow<'a, secantus_pgplan::JoinSelect> =
+            if folded.len() == join.filter.len() {
+                std::borrow::Cow::Borrowed(join)
+            } else {
+                std::borrow::Cow::Owned(secantus_pgplan::JoinSelect {
+                    filter: folded,
+                    ..join.clone()
+                })
+            };
         let ((la, lc), (ra, rc)) = join.on.as_ref().map(|(a, b)| {
             if a.0 == join.left.1 {
                 (a.clone(), b.clone())
@@ -12290,7 +13053,7 @@ impl PgHandler {
         };
         let consts: Vec<&JoinPred> = join.filter.iter().filter(|p| on_key(p)).collect();
         let Some(first) = consts.first() else {
-            return Some((std::borrow::Cow::Borrowed(join), NarrowImplied::Nothing));
+            return Some((join, NarrowImplied::Nothing));
         };
         if first.value == Bson::Null
             || consts.iter().any(|p| {
@@ -12307,7 +13070,7 @@ impl PgHandler {
         if ty(&join.left.0, &lc)? != ty(&join.right.0, &rc)? {
             return None;
         }
-        let mut implied = join.clone();
+        let mut implied = join.as_ref().clone();
         for (alias, col, outer) in [(&la, &lc, true), (&ra, &rc, false)] {
             let has = consts.iter().any(|p| p.alias == *alias);
             let from_outer = consts.iter().any(|p| p.alias == la);
@@ -12487,7 +13250,14 @@ impl PgHandler {
     /// `__sql_relstats__` too: the first CREATE TABLE of each of several
     /// sessions records its table's size there, and on a fresh store they
     /// raced to register it (RP-269).
-    const CATALOG_COLLECTIONS: [&'static str; 10] = [
+    ///
+    /// The saved heap and B-tree pages too: PostgreSQL's `initdb` makes every
+    /// catalog, so a `CREATE TABLE` adds only its own relation's file (and
+    /// its index's), which here is its own collection and `_id_` index. The
+    /// checkpointer made these two at the first table's first save, so the
+    /// first `CREATE TABLE` of a store added three collections besides its
+    /// own (RP-1074).
+    const CATALOG_COLLECTIONS: [&'static str; 12] = [
         CATALOG_COLLECTION,
         Self::RELSTATS_COLLECTION,
         Self::DOMAIN_COLLECTION,
@@ -12498,6 +13268,8 @@ impl PgHandler {
         Self::ENUM_COLLECTION,
         Self::ENUM_META_COLLECTION,
         Self::RANGE_COLLECTION,
+        crate::heap_store::COLLECTION,
+        crate::btree::COLLECTION,
     ];
 
     /// Open a transaction handle, with every catalog collection registered
@@ -13319,6 +14091,9 @@ impl PgHandler {
         struct Index {
             docs: CatalogDocs,
             by: By,
+            /// The catalog key log's position `docs` are current to, when
+            /// they are a committed read (`type_catalog_bases`).
+            serial: Option<u64>,
         }
         type Key = (usize, String, usize);
         static INDEXES: OnceLock<Mutex<HashMap<Key, Index>>> = OnceLock::new();
@@ -13354,8 +14129,48 @@ impl PgHandler {
         let index = indexes.entry(key).or_insert_with(|| Index {
             docs: Arc::new(Vec::new()),
             by: HashMap::new(),
+            serial: None,
         });
-        if !Arc::ptr_eq(&index.docs, comps) {
+        // The position `comps` are current to, when they are the committed
+        // read the type catalog last recorded.
+        let serial = catalog_patch_base(
+            type_catalog_bases(),
+            &(
+                Arc::as_ptr(&self.storage) as usize,
+                self.db().to_string(),
+                Self::COMPOSITE_COLLECTION,
+            ),
+        )
+        .filter(|(_, docs)| Arc::ptr_eq(docs, comps))
+        .map(|(serial, _)| serial);
+        // Both committed reads: only the documents the catalog key log says
+        // a commit changed since the index's are looked at, by `_id`, rather
+        // than a walk over every composite (RP-1073). The log may run past
+        // `comps`; an id changed later is set to what `comps` holds for it,
+        // which is still `comps`' index.
+        let changed = match (index.serial, serial) {
+            (Some(since), Some(_)) if !Arc::ptr_eq(&index.docs, comps) => {
+                self.changed_catalog_ids(since, Self::COMPOSITE_COLLECTION)
+            }
+            _ => None,
+        };
+        if let Some((_, changed)) = changed {
+            let run = |docs: &CatalogDocs, want: &str| {
+                let at = docs.partition_point(|d| id(d) < want);
+                let len = docs[at..].iter().take_while(|d| id(d) == want).count();
+                at..at + len
+            };
+            let old = Arc::clone(&index.docs);
+            for want in &changed {
+                for d in &old[run(&old, want)] {
+                    remove(&mut index.by, d);
+                }
+                for d in &comps[run(comps, want)] {
+                    add(&mut index.by, d);
+                }
+            }
+            index.docs = Arc::clone(comps);
+        } else if !Arc::ptr_eq(&index.docs, comps) {
             // Both lists are `_id`-sorted: a merge walk pairs the shared
             // documents and visits only the ones added, removed or changed.
             let (old, new) = (&index.docs, comps);
@@ -13396,6 +14211,7 @@ impl PgHandler {
             }
             index.docs = Arc::clone(comps);
         }
+        index.serial = serial;
         index.by.get(&oid).cloned().unwrap_or_default()
     }
 
@@ -13501,6 +14317,12 @@ impl PgHandler {
     ) {
         let docs = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok();
         let defs = self.shared_table_defs().unwrap_or_default();
+        let temps: std::collections::HashSet<String> = self
+            .special_tables(&defs)
+            .temp
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
         let indexes = self.index_relations();
         let views: Vec<(String, i64)> = self
             .views()
@@ -13531,11 +14353,11 @@ impl PgHandler {
                     .iter()
                     .map(id)
                     .take_while(|n| n.starts_with(&temp_prefix))
-                    .any(|n| !defs.iter().any(|t| t.name == n))
+                    .any(|n| !temps.contains(&n))
             });
         let sources = Rc::new(RelationSources {
             docs,
-            defs,
+            temps,
             indexes,
             views,
             sequences,
@@ -13576,6 +14398,19 @@ impl PgHandler {
             }
         }
         names.into_iter().collect()
+    }
+
+    /// A routine's identity for the session's compile cache: its oid and
+    /// the stamp its catalog row was written with (RP-1051). `None` for a
+    /// row written before rows were stamped.
+    pub(crate) fn catalog_row(&self, doc: &Document) -> Option<plpgsql_fn::CatalogRow> {
+        let xmin = doc.get("__sys_xmin").and_then(bson_i64)?;
+        let cmin = doc.get("__sys_cid").and_then(bson_i64)?;
+        let oid = doc
+            .get("oid")
+            .and_then(bson_i64)
+            .unwrap_or_else(|| self.function_oid(doc.get_str("_id").unwrap_or_default()));
+        Some(plpgsql_fn::CatalogRow { oid, xmin, cmin })
     }
 
     /// A user function's oid: the one its CREATE drew (RP-137), else -- a
@@ -13743,72 +14578,228 @@ impl PgHandler {
         Ok(drew)
     }
 
-    /// Every index relation, as PostgreSQL's `pg_index` lists them: a table's
-    /// primary key (`<t>_pkey`, which storage keeps as `_id_`), each storage
-    /// index (CREATE INDEX and every UNIQUE constraint), and an EXCLUDE
-    /// constraint enforced row by row, which has no storage index.
     /// What a scan of user table `table` through its B-tree `index` reaches
     /// under `filter`'s quals on the index's columns (its index quals):
     /// `(index tuples, of those on a page the visibility map leaves
-    /// unmarked, distinct heap pages)` -- an index-only scan's `Heap
-    /// Fetches`, a Bitmap Index Scan's rows and its heap scan's exact pages
-    /// (RP-383). `None` where the index tuples are not the live rows the
-    /// quals match: a heap still holding dead versions, dead line pointers or HOT
-    /// chains (their index entries are visited too), a qual not a plain conjunct of
+    /// unmarked)` -- an index-only scan's `Heap Fetches` (RP-383). `None`
+    /// where `user_index_ctids` refuses: a qual not a plain conjunct of
     /// column conditions, a table without a modelled heap.
     fn user_index_tids(
         &self,
         table: &str,
         index: &str,
         filter: &Document,
-    ) -> Option<(usize, usize, usize)> {
+    ) -> Option<(usize, usize)> {
         let (ctids, not_visible) = self.user_index_ctids(table, index, filter)?;
-        let pages: std::collections::BTreeSet<i64> = ctids.iter().map(|c| c / 65536).collect();
-        Some((ctids.len(), not_visible, pages.len()))
+        Some((ctids.len(), not_visible))
     }
 
     /// A Bitmap Heap Scan over a BitmapOr of one Bitmap Index Scan per arm
-    /// of `filter`'s `$or` (RP-384): each arm's index tuples, in the
-    /// BitmapOr's order, and the distinct heap pages of their union -- the
-    /// heap scan's `exact_pages`, as `tbm_union` merges the arms' bitmaps.
-    /// `None` where `user_index_tids` would refuse an arm, or the arms are
-    /// not the WHERE's `$or` one for one.
+    /// of `filter`'s `$or` (RP-384): see [`Self::user_bitmap_heap`]. The
+    /// `$or` is the WHERE, or one conjunct of it whose others are the
+    /// scan's Filter (RP-1298). `None` where the arms are not that `$or`'s
+    /// one for one.
     fn user_bitmap_or_tids(
         &self,
         table: &str,
         indexes: &[String],
         filter: &Document,
-    ) -> Option<(Vec<usize>, usize)> {
-        let arms = match filter.get("$or") {
-            Some(Bson::Array(arms)) if filter.len() == 1 && arms.len() == indexes.len() => arms,
-            _ => return None,
+        with_filter: bool,
+    ) -> Option<BitmapCounts> {
+        let or_of = |d: &Document| match d.get("$or") {
+            Some(Bson::Array(arms)) if d.len() == 1 && arms.len() == indexes.len() => {
+                Some(arms.clone())
+            }
+            _ => None,
         };
-        let mut tuples = Vec::with_capacity(arms.len());
-        let mut pages = std::collections::BTreeSet::new();
-        for (index, arm) in indexes.iter().zip(arms) {
-            let (ctids, _) = self.user_index_ctids(table, index, arm.as_document()?)?;
-            tuples.push(ctids.len());
-            pages.extend(ctids.iter().map(|c| c / 65536));
+        let arms = match filter.get("$and") {
+            Some(Bson::Array(conjuncts)) if filter.len() == 1 => {
+                let mut ors = conjuncts
+                    .iter()
+                    .filter_map(|c| c.as_document().and_then(or_of));
+                match (ors.next(), ors.next()) {
+                    (Some(arms), None) => arms,
+                    _ => return None,
+                }
+            }
+            _ => or_of(filter)?,
+        };
+        let pairs: Vec<(&str, &Document)> = indexes
+            .iter()
+            .zip(&arms)
+            .map(|(i, a)| Some((i.as_str(), a.as_document()?)))
+            .collect::<Option<_>>()?;
+        self.user_bitmap_heap(table, &pairs, with_filter)
+    }
+
+    /// A Bitmap Heap Scan of user table `table` over one bitmap that each
+    /// of `arms`' Bitmap Index Scans (`(index, its arm of the WHERE)`)
+    /// adds its TIDs to, in turn -- a lone Bitmap Index Scan, or a
+    /// BitmapOr's, which hands its first bitmap to every arm
+    /// (`MultiExecBitmapOr`). Each arm's index tuples, and the heap scan's
+    /// pages: the bitmap is `tidbitmap.c`'s, of `work_mem`, so past its
+    /// `maxentries` pages go lossy as `tbm_lossify` folds them, and every
+    /// live tuple of a lossy page the Recheck Cond rejects is `Rows Removed
+    /// by Index Recheck` (RP-384). Which pages fold depends on the order
+    /// the TIDs arrive, the B-tree's, so past `maxentries` they are read
+    /// from the index's page model; `None` where that model, or
+    /// `user_index_ctids`, refuses. `with_filter`: the scan has a Filter,
+    /// which sees every live row its Recheck Cond keeps (RP-1298).
+    fn user_bitmap_heap(
+        &self,
+        table: &str,
+        arms: &[(&str, &Document)],
+        with_filter: bool,
+    ) -> Option<BitmapCounts> {
+        let mut tids = Vec::with_capacity(arms.len());
+        for (index, filter) in arms {
+            tids.push(self.user_index_ctids(table, index, filter)?.0);
         }
-        Some((tuples, pages.len()))
+        let tuples: Vec<usize> = tids.iter().map(Vec::len).collect();
+        let rechecked = if with_filter {
+            let mut live = std::collections::BTreeSet::new();
+            for (index, filter) in arms {
+                let quals = self.user_index_quals(index, filter)?;
+                live.extend(self.user_index_live_ctids(table, &quals)?);
+            }
+            Some(live.len())
+        } else {
+            None
+        };
+        let maxbytes = self.kb_setting("work_mem", 4096) as f64 * 1024.0;
+        let pages: std::collections::BTreeSet<i64> =
+            tids.iter().flatten().map(|c| c / 65536).collect();
+        // Within `maxentries` no page ever goes lossy, in any order.
+        if pages.len() <= usize::try_from(tidbitmap::calculate_entries(maxbytes)).ok()? {
+            let blocks = explain::HeapBlocks {
+                exact: pages.len(),
+                ..Default::default()
+            };
+            return Some(BitmapCounts {
+                tuples,
+                blocks,
+                rechecked,
+            });
+        }
+        let dead = self.with_heap_read(table, |h| h.has_dead_entries()).ok()?;
+        let mut quals = Vec::with_capacity(arms.len());
+        for (i, (index, filter)) in arms.iter().enumerate() {
+            let q = self.user_index_quals(index, filter)?;
+            // `user_index_ctids` read a dead heap's from the model already.
+            if !dead {
+                tids[i] = self.user_index_entry_tids(table, index, &q)?;
+            }
+            quals.push(q);
+        }
+        let mut tbm = tidbitmap::TidBitmap::new(maxbytes);
+        for c in tids.iter().flatten() {
+            tbm.add(u32::try_from(c / 65536).ok()?);
+        }
+        let (exact, lossy) = tbm.pages();
+        // The Recheck Cond: the arms' index quals, OR'd across a BitmapOr.
+        let and = |q: &[Document]| {
+            let mut d = Document::new();
+            d.insert(
+                "$and",
+                q.iter().cloned().map(Bson::Document).collect::<Vec<_>>(),
+            );
+            d
+        };
+        let cond = if quals.len() == 1 {
+            and(&quals[0])
+        } else {
+            let mut d = Document::new();
+            d.insert(
+                "$or",
+                quals
+                    .iter()
+                    .map(|q| Bson::Document(and(q)))
+                    .collect::<Vec<_>>(),
+            );
+            d
+        };
+        let lossy_set: std::collections::HashSet<i64> =
+            lossy.iter().map(|b| i64::from(*b)).collect();
+        let empty = secantus_core::vars::Vars::new();
+        let mut recheck_removed = 0;
+        for d in self.table_docs(table).ok()? {
+            if lossy_set.contains(&(heap::ctid_of(&d)? / 65536))
+                && !secantus_core::query::matches(&d, &cond, &empty, None).ok()?
+            {
+                recheck_removed += 1;
+            }
+        }
+        let blocks = explain::HeapBlocks {
+            exact: exact.len(),
+            lossy: lossy.len(),
+            recheck_removed,
+        };
+        Some(BitmapCounts {
+            tuples,
+            blocks,
+            rechecked,
+        })
     }
 
     /// The heap ctids a scan of `table`'s B-tree `index` reaches under
     /// `filter`'s index quals, and how many of them sit on a page the
-    /// visibility map leaves unmarked (see `user_index_tids`).
+    /// visibility map leaves unmarked (see `user_index_tids`). While the
+    /// heap holds no dead version, dead line pointer or HOT chain these
+    /// are the live rows the quals match; otherwise they are the index's
+    /// own tuples (RP-384): a dead version's entry, until VACUUM's index
+    /// pass removes it or a scan marks it dead to all, is read and its
+    /// heap page fetched as a live row's is.
     fn user_index_ctids(
         &self,
         table: &str,
         index: &str,
         filter: &Document,
     ) -> Option<(Vec<i64>, usize)> {
-        if !self.has_heap(table)
-            || self
-                .with_heap_read(table, |h| h.has_dead_entries())
-                .unwrap_or(true)
-        {
+        if !self.has_heap(table) {
             return None;
         }
+        let dead = self.with_heap_read(table, |h| h.has_dead_entries()).ok()?;
+        // With no WHERE the scan reads the whole index, for an ORDER BY its
+        // order gives (RP-1066).
+        let quals = if filter.is_empty() {
+            Vec::new()
+        } else {
+            self.user_index_quals(index, filter)?
+        };
+        let ctids = if dead {
+            self.user_index_entry_tids(table, index, &quals)?
+        } else {
+            self.user_index_live_ctids(table, &quals)?
+        };
+        let visible = self
+            .with_heap_read(table, |h| {
+                ctids
+                    .iter()
+                    .map(|c| h.all_visible(*c))
+                    .collect::<Vec<bool>>()
+            })
+            .ok()?;
+        let not_visible = visible.iter().filter(|v| !**v).count();
+        Some((ctids, not_visible))
+    }
+
+    /// The live rows of user table `table` its B-tree `index`'s quals in
+    /// `filter` match -- the tuples an index scan's heap fetches return,
+    /// which its Filter then sees (`Rows Removed by Filter`, RP-384). A
+    /// dead version's entry fetches nothing visible, so it is not among
+    /// them. `None` where `user_index_quals` refuses.
+    fn user_index_live_rows(&self, table: &str, index: &str, filter: &Document) -> Option<usize> {
+        if !self.has_heap(table) {
+            return None;
+        }
+        let quals = self.user_index_quals(index, filter)?;
+        Some(self.user_index_live_ctids(table, &quals)?.len())
+    }
+
+    /// `filter`'s conjuncts on `index`'s columns, its index quals, one
+    /// single-field document each. `None` for a qual not a plain conjunct
+    /// of column conditions, or none on the index's columns.
+    fn user_index_quals(&self, index: &str, filter: &Document) -> Option<Vec<Document>> {
         // A WHERE of several conjuncts arrives as one `$and`; its
         // conjuncts on other columns are the scan's Filter, not its Index
         // Cond (RP-384). Any other operator key is refused.
@@ -13835,38 +14826,113 @@ impl PgHandler {
                 ix.table.field_of(&ix.table.columns.get(i)?.name)
             })
             .collect::<Option<_>>()?;
-        let arms: Vec<Bson> = conjuncts
+        let arms: Vec<Document> = conjuncts
             .iter()
             .flat_map(|c| c.iter())
             .filter(|(k, _)| columns.contains(k))
             .map(|(k, v)| {
                 let mut d = Document::new();
                 d.insert(k.clone(), v.clone());
-                Bson::Document(d)
+                d
             })
             .collect();
-        if arms.is_empty() {
-            return None;
+        (!arms.is_empty()).then_some(arms)
+    }
+
+    /// The ctids of `table`'s live rows `quals` match.
+    fn user_index_live_ctids(&self, table: &str, quals: &[Document]) -> Option<Vec<i64>> {
+        let mut all = Document::new();
+        if !quals.is_empty() {
+            all.insert(
+                "$and",
+                quals
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            );
         }
-        let mut quals = Document::new();
-        quals.insert("$and", arms);
         let empty = secantus_core::vars::Vars::new();
         let mut ctids = Vec::new();
         for d in self.table_docs(table).ok()? {
-            if secantus_core::query::matches(&d, &quals, &empty, None).ok()? {
+            if secantus_core::query::matches(&d, &all, &empty, None).ok()? {
                 ctids.push(heap::ctid_of(&d)?);
             }
         }
-        let visible = self
-            .with_heap_read(table, |h| {
-                ctids
-                    .iter()
-                    .map(|c| h.all_visible(*c))
-                    .collect::<Vec<bool>>()
+        Some(ctids)
+    }
+
+    /// The heap TIDs of the index tuples a scan of `table`'s B-tree
+    /// `index` returns under `quals`, read from the index's page model
+    /// (RP-196): from where its leading column's bounds put it, each tuple
+    /// not yet marked dead (`_bt_readpage` skips those) whose key meets
+    /// every qual (`_bt_checkkeys`) -- a dead version's by its own key, the
+    /// one it was indexed under. A HOT chain's tuple is its root's. `None`
+    /// for an index the model does not follow (over an expression, or one
+    /// with a predicate it cannot evaluate), or a qual on no key column.
+    fn user_index_entry_tids(
+        &self,
+        table: &str,
+        index: &str,
+        quals: &[Document],
+    ) -> Option<Vec<i64>> {
+        let shape = self
+            .btree_shapes(table)
+            .into_iter()
+            .find(|s| s.name == index)?;
+        if !shape.is_plain() && shape.plain_predicate().is_none() {
+            return None;
+        }
+        // Each qual as `(key position, condition on "v")`.
+        let checks: Vec<(usize, Document)> = quals
+            .iter()
+            .map(|q| {
+                let (field, cond) = q.iter().next()?;
+                let at = shape.key_fields().iter().position(|f| f == field)?;
+                let mut d = Document::new();
+                d.insert("v", cond.clone());
+                Some((at, d))
             })
-            .ok()?;
-        let not_visible = visible.iter().filter(|v| !**v).count();
-        Some((ctids, not_visible))
+            .collect::<Option<_>>()?;
+        let mut all = Document::new();
+        if !quals.is_empty() {
+            all.insert(
+                "$and",
+                quals
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let ranges = serializable::index_scan_ranges(&shape, &all);
+        let empty = secantus_core::vars::Vars::new();
+        self.with_btree(table, &shape, |t| {
+            let mut out = Vec::new();
+            for (lo, hi) in &ranges {
+                for (key, tid) in t.entries_in(
+                    &*shape,
+                    lo.as_ref().map(|(v, i)| (v, *i)),
+                    hi.as_ref().map(|(v, i)| (v, *i)),
+                ) {
+                    let mut meets = true;
+                    for (at, cond) in &checks {
+                        let mut v = Document::new();
+                        v.insert("v", key.get(*at)?.clone());
+                        if !secantus_core::query::matches(&v, cond, &empty, None).ok()? {
+                            meets = false;
+                            break;
+                        }
+                    }
+                    if meets {
+                        out.push(tid);
+                    }
+                }
+            }
+            Some(out)
+        })
+        .ok()
+        .flatten()
     }
 
     /// [`Self::try_index_relations`], a failed catalog or index-list read
@@ -14570,7 +15636,7 @@ impl PgHandler {
         // tables are in `pg_class` for everyone, as PostgreSQL lists them
         // (only resolving them by name is the owning session's).
         if let Ok(defs) = self.shared_table_defs() {
-            for d in defs.iter().filter(|d| d.temp) {
+            for d in self.special_tables(&defs).temp.iter() {
                 if let Some((schema, _)) = d.name.split_once('.') {
                     if schema.starts_with("pg_temp_") && !out.iter().any(|(n, _)| n == schema) {
                         out.push((schema.to_string(), Self::index_oid(&format!("ns:{schema}"))));
@@ -14613,7 +15679,7 @@ impl PgHandler {
         // `format_procedure` writes it.
         let name = if f.schema == "public"
             || f.schema.starts_with("pg_temp")
-            || secantus_pgplan::schemas::search_path().contains(&f.schema)
+            || secantus_pgplan::schemas::routine_search_path().contains(&f.schema)
         {
             f.name.clone()
         } else {
@@ -14709,7 +15775,7 @@ impl PgHandler {
                 .filter(|f| keep(f) && f.name == bare && f.schema.starts_with("pg_temp"))
                 .collect();
         }
-        let path = secantus_pgplan::schemas::search_path();
+        let path = secantus_pgplan::schemas::routine_search_path();
         let ranked: Vec<(usize, &UserFunction)> = functions
             .iter()
             .filter(|f| keep(f))
@@ -14997,17 +16063,6 @@ impl PgHandler {
             && !secantus_pgplan::pgtypes::shadowed_by_catalog(name)
     }
 
-    /// Is `name` taken by ANY type in the default search_path -- an enum, a
-    /// composite, a range, a base type (shell or not), or a builtin? The
-    /// 42710 `type "x" already exists` gate every CREATE TYPE shares.
-    fn type_name_taken(&self, name: &str) -> PgWireResult<bool> {
-        Ok(self.composites()?.iter().any(|(n, _, _)| n == name)
-            || self.enums()?.iter().any(|(n, _, _)| n == name)
-            || self.ranges()?.iter().any(|(n, _, _)| n == name)
-            || self.base_types()?.iter().any(|b| b.name == name)
-            || Self::builtin_name_taken(name))
-    }
-
     /// Raise a NOTICE for the statement in flight: sent at once when a
     /// client is listening (as PostgreSQL sends one -- a DROP's CASCADE list
     /// arrives before the statement's long tail), else at its end.
@@ -15034,10 +16089,7 @@ impl PgHandler {
         }
         let mut info = ErrorInfo::new("NOTICE".into(), sqlstate.into(), message);
         info.detail = detail;
-        self.pending_notices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(info);
+        self.queue_notice(info);
         self.send_live_notices();
     }
 
@@ -15083,10 +16135,13 @@ impl PgHandler {
             let col = t.columns.iter().find(|c| &c.field() == field)?;
             let desc = matches!(dir, Bson::Int32(-1) | Bson::Int64(-1))
                 || matches!(dir, Bson::Double(d) if *d < 0.0);
+            // ruleutils prints a column key through `quote_identifier`, as
+            // it does the index, the table and an INCLUDE column (RP-1082).
+            let quoted = secantus_pgplan::scalar::quote_identifier(&col.name);
             cols.push(if desc {
-                format!("{} DESC", col.name)
+                format!("{quoted} DESC")
             } else {
-                col.name.clone()
+                quoted
             });
         }
         if let Some(keys) = recorded {
@@ -15098,13 +16153,16 @@ impl PgHandler {
             ""
         };
         let method = ix.get_str("sqlMethod").unwrap_or("btree");
+        let quote = secantus_pgplan::scalar::quote_identifier;
         let mut out = format!(
-            "CREATE {unique}INDEX {name} ON {schema}.{} USING {method} ({})",
-            t.name,
+            "CREATE {unique}INDEX {} ON {}.{} USING {method} ({})",
+            quote(name),
+            quote(schema),
+            quote(&t.name),
             cols.join(", ")
         );
         if let Ok(include) = ix.get_array("include") {
-            let names: Vec<&str> = include.iter().filter_map(Bson::as_str).collect();
+            let names: Vec<String> = include.iter().filter_map(Bson::as_str).map(quote).collect();
             if !names.is_empty() {
                 out.push_str(&format!(" INCLUDE ({})", names.join(", ")));
             }
@@ -15531,7 +16589,7 @@ impl PgHandler {
             if let Err(e) = self.check_sql_function_body(&def.name, &read_back, def.sql_standard) {
                 self.delete_type_doc(Self::FUNCTION_COLLECTION, &key)?;
                 if let Some(old) = replaced {
-                    self.insert_type_doc(Self::FUNCTION_COLLECTION, &key, old)?;
+                    self.reinsert_type_doc(Self::FUNCTION_COLLECTION, &key, old)?;
                 }
                 bump_catalog_version();
                 return Err(e);
@@ -16070,64 +17128,119 @@ impl PgHandler {
                     }
                     doc.insert("defaults", defaults);
                 }
-                A::Options(opts) => {
-                    let mut options = doc.get_document("options").cloned().unwrap_or_default();
-                    for (name, value) in opts {
-                        match name.as_str() {
-                            "check_option" => match value.as_deref().map(str::to_ascii_lowercase) {
-                                None => {
-                                    doc.insert("check_option", Bson::Null);
-                                }
-                                Some(v) if v == "local" || v == "cascaded" => {
-                                    doc.insert("check_option", v.to_ascii_uppercase());
-                                }
-                                Some(v) => {
-                                    let mut info = ErrorInfo::new(
-                                        "ERROR".into(),
-                                        "22023".into(),
-                                        format!(
-                                            "invalid value for enum option \"check_option\": {v}"
-                                        ),
-                                    );
-                                    info.detail =
-                                        Some("Valid values are \"local\" and \"cascaded\".".into());
-                                    return Err(PgWireError::UserError(Box::new(info)));
-                                }
-                            },
-                            "security_barrier" | "security_invoker" => match value {
-                                None => {
-                                    options.remove(&name);
-                                }
-                                Some(v) => {
-                                    let b = match v.to_ascii_lowercase().as_str() {
-                                        "true" | "on" | "yes" | "1" => "true",
-                                        "false" | "off" | "no" | "0" => "false",
-                                        _ => {
-                                            return Err(Self::user_error(
-                                                "22023",
-                                                format!(
-                                                "invalid value for boolean option \"{name}\": {v}"
-                                            ),
-                                            ))
-                                        }
-                                    };
-                                    options.insert(name, b);
-                                }
-                            },
-                            other => {
-                                return Err(Self::user_error(
-                                    "22023",
-                                    format!("unrecognized parameter \"{other}\""),
-                                ))
-                            }
-                        }
-                    }
-                    doc.insert("options", options);
-                }
+                A::Options(opts) => Self::apply_view_options(&mut doc, opts)?,
             }
         }
         self.replace_view_doc(view, doc)?;
         Ok(vec![Response::Execution(Tag::new(tag))])
+    }
+
+    /// Set (`Some`) or reset (`None`) a view's reloptions on its catalog
+    /// document, each validated as `heap_reloptions` validates a view's:
+    /// `check_option` an enum of `local` / `cascaded`, `security_barrier`
+    /// and `security_invoker` booleans, anything else unrecognized, and no
+    /// option set twice in one list. A RESET of a name the view does not
+    /// carry, recognized or not, removes nothing and is no error.
+    ///
+    /// `pg_class.reloptions` is kept beside them as `transformRelOptions`
+    /// builds it: the options already set that this list does not name, in
+    /// their order, then this list's settings as `name=value`, each value
+    /// the text it was written as (`security_barrier=on`).
+    fn apply_view_options(
+        doc: &mut Document,
+        opts: Vec<(String, Option<String>)>,
+    ) -> PgWireResult<()> {
+        let mut options = doc.get_document("options").cloned().unwrap_or_default();
+        let mut reloptions = Self::view_reloptions(doc);
+        reloptions.retain(|o| {
+            let n = o.split_once('=').map_or(o.as_str(), |(n, _)| n);
+            !opts.iter().any(|(name, _)| name == n)
+        });
+        let mut set: Vec<String> = Vec::new();
+        for (name, value) in opts {
+            let known = matches!(
+                name.as_str(),
+                "check_option" | "security_barrier" | "security_invoker"
+            );
+            if !known && value.is_none() {
+                continue;
+            }
+            if !known {
+                return Err(Self::user_error(
+                    "22023",
+                    format!("unrecognized parameter \"{name}\""),
+                ));
+            }
+            if value.is_some() {
+                if set.contains(&name) {
+                    return Err(Self::user_error(
+                        "22023",
+                        format!("parameter \"{name}\" specified more than once"),
+                    ));
+                }
+                set.push(name.clone());
+            }
+            if let Some(v) = &value {
+                reloptions.push(format!("{name}={v}"));
+            }
+            match (name.as_str(), value) {
+                ("check_option", None) => {
+                    doc.insert("check_option", Bson::Null);
+                }
+                ("check_option", Some(v)) => {
+                    let lower = v.to_ascii_lowercase();
+                    if lower != "local" && lower != "cascaded" {
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "22023".into(),
+                            format!("invalid value for enum option \"check_option\": {v}"),
+                        );
+                        info.detail = Some("Valid values are \"local\" and \"cascaded\".".into());
+                        return Err(PgWireError::UserError(Box::new(info)));
+                    }
+                    doc.insert("check_option", lower.to_ascii_uppercase());
+                }
+                (_, None) => {
+                    options.remove(&name);
+                }
+                (_, Some(v)) => {
+                    let Some(b) = crate::guc_values::parse_bool(&v) else {
+                        return Err(Self::user_error(
+                            "22023",
+                            format!("invalid value for boolean option \"{name}\": {v}"),
+                        ));
+                    };
+                    options.insert(name, if b { "true" } else { "false" });
+                }
+            }
+        }
+        doc.insert("options", options);
+        doc.insert("reloptions", reloptions);
+        Ok(())
+    }
+
+    /// A view's `pg_class.reloptions`, in the order they were set. A view
+    /// stored before the list was kept has it rebuilt from its options,
+    /// then its check option.
+    fn view_reloptions(doc: &Document) -> Vec<String> {
+        if let Ok(list) = doc.get_array("reloptions") {
+            return list
+                .iter()
+                .filter_map(|o| o.as_str().map(str::to_string))
+                .collect();
+        }
+        let mut list: Vec<String> = doc
+            .get_document("options")
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(kind) = doc.get_str("check_option") {
+            list.push(format!("check_option={}", kind.to_ascii_lowercase()));
+        }
+        list
     }
 
     fn rename_view(
@@ -16145,12 +17258,7 @@ impl PgHandler {
         let Some(mut doc) = self.view_to_alter(view, missing_ok)? else {
             return Ok(vec![Response::Execution(Tag::new(tag))]);
         };
-        if self.relation_exists(to)? {
-            return Err(Self::user_error(
-                "42P07",
-                format!("relation \"{to}\" already exists"),
-            ));
-        }
+        self.check_relation_rename(to)?;
         doc.insert("_id", to);
         doc.insert("view", to);
         self.replace_view_doc(view, doc)?;
@@ -16553,6 +17661,7 @@ impl PgHandler {
                         out_params: &u.columns.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
                         procedure: false,
                         nonatomic: false,
+                        catalog_row: self.catalog_row(doc),
                     },
                     &host,
                 )
@@ -17187,7 +18296,7 @@ impl PgHandler {
         members: &[String],
     ) -> PgWireResult<Vec<(String, String)>> {
         match kind {
-            "table" => {
+            "table" | "foreign table" => {
                 let children: Vec<String> = self
                     .partitions_of(key)?
                     .into_iter()
@@ -17933,15 +19042,6 @@ impl PgHandler {
             .unwrap_or_default()
     }
 
-    /// The tables of `defs` that inherit from another, in `defs`' order.
-    fn inheriting_tables(defs: &TableDefs) -> Vec<Arc<TableDef>> {
-        defs.iter()
-            .zip(Self::table_flags(defs, Self::inherits_any))
-            .filter(|(_, f)| *f)
-            .map(|(t, _)| Arc::clone(t))
-            .collect()
-    }
-
     fn inherits_any(t: &TableDef) -> bool {
         !Self::inherited_parents(t).is_empty()
     }
@@ -17951,44 +19051,6 @@ impl PgHandler {
         t.columns
             .iter()
             .any(|c| c.extra.get_str("collation").is_ok())
-    }
-
-    /// `flag` of each of `defs`. Successive catalog versions share every
-    /// unchanged definition, so a flag is carried over from the previous
-    /// call's list for the same definition and computed anew only for one
-    /// a commit changed, as PostgreSQL rebuilds only the relcache entries
-    /// an invalidation names (RP-911).
-    fn table_flags(defs: &TableDefs, flag: fn(&TableDef) -> bool) -> Vec<bool> {
-        type Memo = HashMap<usize, (TableDefs, Vec<bool>)>;
-        static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
-        let mut memo = MEMO
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = memo.get(&(flag as usize));
-        if let Some((_, flags)) = prev.filter(|(old, _)| Arc::ptr_eq(old, defs)) {
-            return flags.clone();
-        }
-        let (old, old_flags): (&[Arc<TableDef>], &[bool]) = match prev {
-            Some((o, f)) => (o, f),
-            None => (&[], &[]),
-        };
-        let mut cursor = 0;
-        let flags: Vec<bool> = defs
-            .iter()
-            .map(|t| {
-                let end = old.len().min(cursor + 3);
-                match (cursor..end).find(|&i| Arc::ptr_eq(&old[i], t)) {
-                    Some(i) => {
-                        cursor = i + 1;
-                        old_flags[i]
-                    }
-                    None => flag(t),
-                }
-            })
-            .collect();
-        memo.insert(flag as usize, (Arc::clone(defs), flags.clone()));
-        flags
     }
 
     /// The inheritance tree, for the planner: `(child, parent)` pairs and
@@ -18001,8 +19063,8 @@ impl PgHandler {
         let defs = self.shared_table_defs().unwrap_or_default();
         let mut pairs = Vec::new();
         let mut columns: Vec<(String, Vec<String>)> = Vec::new();
-        for t in Self::inheriting_tables(&defs) {
-            for p in Self::inherited_parents(&t) {
+        for t in self.special_tables(&defs).inheriting.iter() {
+            for p in Self::inherited_parents(t) {
                 if !columns.iter().any(|(n, _)| *n == p) {
                     if let Some(pd) = defs.iter().find(|d| d.name == p) {
                         columns.push((
@@ -18034,6 +19096,23 @@ impl PgHandler {
             })
             .chain(self.partition_defaults())
             .collect()
+    }
+
+    /// The views whose options mark them `security_barrier`, which the
+    /// planner does not pull up into a query that reads them (RP-1106).
+    fn security_barrier_views(&self) -> Vec<String> {
+        self.type_catalog_docs(Self::VIEW_COLLECTION)
+            .map(|docs| {
+                docs.iter()
+                    .filter(|d| {
+                        d.get_document("options")
+                            .is_ok_and(|o| o.get_str("security_barrier") == Ok("true"))
+                    })
+                    .filter_map(|d| d.get_str("view").or_else(|_| d.get_str("_id")).ok())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// `ALTER VIEW ... SET (security_invoker = true)`: the view's reads are
@@ -18515,43 +19594,80 @@ impl PgHandler {
             options.insert("include", ci.include.clone());
         }
         options.insert("sqlOid", self.mint_index_oid()?);
-        // A UNIQUE index cannot be built over rows that already collide.
-        if ci.unique {
+        // Every row's key is computed before anything is written: one that
+        // errors leaves no index behind (RP-1232). A UNIQUE index cannot be
+        // built over rows that already collide either.
+        let index = Self::expression_index_doc(name, &options);
+        if !ci.unique {
+            self.check_expr_keys(def, &index)?;
+        } else {
             let rows = self
                 .storage
                 .find_matching(self.db(), &def.name, &Document::new())
                 .map_err(|e| Self::storage_err("could not read", e))?;
-            let index = Self::expression_index_doc(name, &options);
             let mut seen: Vec<(Vec<Bson>, String)> = Vec::new();
+            let mut duplicate: Option<String> = None;
             for raw in rows {
                 let row = secantus_core::bsondoc::from_bytes(&raw)
                     .map_err(|e| Self::storage_err("could not decode a row", e))?;
-                if let Some((key, text)) = self.expression_key(def, &index, &row)? {
-                    // The row it collides with is the one shown: identical to
-                    // this one for a plain duplicate, and PostgreSQL's choice
-                    // (the first) when a collation calls two texts equal.
-                    if let Some((_, first)) = seen.iter().find(|(k, _)| *k == key) {
-                        let mut info = ErrorInfo::new(
-                            "ERROR".into(),
-                            "23505".into(),
-                            format!("could not create unique index \"{name}\""),
-                        );
-                        info.detail = Some(format!(
-                            "Key ({})=({first}) is duplicated.",
-                            ci.key_sql.join(", ")
-                        ));
-                        return Err(PgWireError::UserError(Box::new(info)));
-                    }
-                    seen.push((key, text));
+                // Every row's key is computed before any two are compared
+                // (the heap scan feeds the sort that finds duplicates), so a
+                // key that errors is the answer even past a duplicate
+                // (RP-1453).
+                let Some((key, text)) = self.expression_key(def, &index, &row)? else {
+                    continue;
+                };
+                if duplicate.is_some() {
+                    continue;
                 }
+                // The row it collides with is the one shown: identical to
+                // this one for a plain duplicate, and PostgreSQL's choice
+                // (the first) when a collation calls two texts equal.
+                match seen.iter().find(|(k, _)| *k == key) {
+                    Some((_, first)) => duplicate = Some(first.clone()),
+                    None => seen.push((key, text)),
+                }
+            }
+            if let Some(first) = duplicate {
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "23505".into(),
+                    format!("could not create unique index \"{name}\""),
+                );
+                info.detail = Some(format!(
+                    "Key ({})=({first}) is duplicated.",
+                    error_key_columns(&ci.key_sql).join(", ")
+                ));
+                return Err(PgWireError::UserError(Box::new(info)));
             }
         }
         let key_spec = bson::doc! { field: 1_i32 };
         self.storage
             .create_index(self.db(), &def.name, name, &key_spec, &options)
             .map_err(|e| Self::storage_err("could not create the index", e))?;
-        // The existing rows take their computed key.
-        self.refresh_expr_fields(&def.name, &Document::new())?;
+        // The existing rows take their computed key. The index is committed
+        // first, not in one transaction with them: a writer that could not
+        // see it would leave its rows without a key, and a write that
+        // reaches the table indirectly (a view's, a trigger's) does not wait
+        // for this statement's SHARE lock (RP-1459). So a key that errors
+        // only now, on a row such a write put in since the keys were
+        // computed above, takes the index and its keys back. Inside a
+        // transaction, that transaction's rollback does.
+        if let Err(e) = self.refresh_expr_fields(&def.name, &Document::new()) {
+            if !self.storage.in_user_txn() {
+                let undone = self
+                    .storage
+                    .drop_index(self.db(), &def.name, name)
+                    .map_err(|e| Self::storage_err("could not drop the index", e))
+                    .and_then(|_| {
+                        self.clear_expr_field(&def.name, &Self::expression_index_field(name))
+                    });
+                if let Err(u) = undone {
+                    eprintln!("secantusd-pg: undoing the failed build of index \"{name}\": {u}");
+                }
+            }
+            return Err(e);
+        }
         Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
     }
 
@@ -18599,25 +19715,42 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), &def.name, &Document::new())
             .map_err(|e| Self::storage_err("could not read", e))?;
+        // A `bpchar` key is compared by `bpchareq`, without the trailing
+        // blanks an unsized value keeps (RP-693); the DETAIL shows it as
+        // written.
+        let bpchar: Vec<bool> = u
+            .columns
+            .iter()
+            .map(|c| def.column(c).is_some_and(|c| c.pg_type == "bpchar"))
+            .collect();
         let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
         for raw in &rows {
             let row: Document =
                 decode_doc(raw).map_err(|e| Self::storage_err("could not decode", e))?;
             let mut key = Vec::with_capacity(fields.len());
+            let mut compared = Vec::with_capacity(fields.len());
             let mut has_null = false;
-            for f in &fields {
+            for (f, bp) in fields.iter().zip(&bpchar) {
                 match row.get(f) {
                     None | Some(Bson::Null) => {
                         has_null = true;
                         break;
                     }
-                    Some(v) => key.push(secantus_pgplan::value_text(v)),
+                    Some(v) => {
+                        let text = secantus_pgplan::value_text(v);
+                        compared.push(if *bp {
+                            text.trim_end_matches(' ').to_string()
+                        } else {
+                            text.clone()
+                        });
+                        key.push(text);
+                    }
                 }
             }
             if has_null {
                 continue;
             }
-            if !seen.insert(key.clone()) {
+            if !seen.insert(compared) {
                 return Err(Self::constraint_error(
                     "23505",
                     format!(
@@ -18785,12 +19918,13 @@ impl PgHandler {
         };
         let mut key = Vec::new();
         let mut shown = Vec::new();
+        let mut no_key = false;
         for e in exprs.iter().filter_map(Bson::as_str) {
             let expr = secantus_pgplan::plan_check_expression(e, def).map_err(|e| Self::err(&e))?;
             let v = secantus_pgplan::apply_row_expr(&expr, row).map_err(|e| Self::err(&e))?;
-            if v == Bson::Null && !nulls_not_distinct(ix) {
-                return Ok(None);
-            }
+            // A NULL makes no key, but the expressions after it are still
+            // computed, and may error (RP-1458).
+            no_key |= v == Bson::Null && !nulls_not_distinct(ix);
             // A `bpchar` key is keyed by `bcTruelen`, as `ExprIndex` keys it,
             // and shown as written (RP-693).
             let (v, as_written) = match v {
@@ -18817,7 +19951,7 @@ impl PgHandler {
             shown.push(secantus_pgplan::value_text(&display));
             key.push(v);
         }
-        Ok(Some((key, shown.join(", "))))
+        Ok((!no_key).then(|| (key, shown.join(", "))))
     }
 
     /// Enforce every EXCLUDE constraint with a non-`=` operator: no two rows
@@ -19211,6 +20345,17 @@ impl PgHandler {
             ci.expressions = ci.columns.iter().map(|(c, _)| quote_ident(c)).collect();
             return self.create_expression_index(&def, &name, &ci);
         }
+        if ci.columns.iter().any(|(c, _)| {
+            def.column(c)
+                .is_some_and(secantus_pgcatalog::Column::keeps_written_bpchar)
+        }) {
+            // A column keeping its `bpchar` value as written: a btree over
+            // `bpcharcmp` keys it with its trailing blanks trimmed, which
+            // the expression index's field holds (RP-693).
+            let mut ci = ci;
+            ci.expressions = ci.columns.iter().map(|(c, _)| quote_ident(c)).collect();
+            return self.create_expression_index(&def, &name, &ci);
+        }
         let mut key_spec = Document::new();
         let mut fields = Vec::new();
         for (col, desc) in &ci.columns {
@@ -19349,7 +20494,15 @@ impl PgHandler {
             .into_iter()
             .find(|(n, _)| *n == name)
             .map(|(_, d)| d);
-        if existing.is_none() && self.relation_exists(&name)? {
+        let (schema, bare) = secantus_pgplan::schemas::split_key(&name);
+        if existing.is_none() && self.relation_exists_in(&schema, &bare)? {
+            // `DefineVirtualRelation`: OR REPLACE replaces only a view.
+            if cv.replace {
+                return Err(Self::user_error(
+                    "42809",
+                    format!("\"{bare}\" is not a view"),
+                ));
+            }
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42P07".into(),
@@ -19366,7 +20519,11 @@ impl PgHandler {
         // `DefineView` parse-analyses the query and plans nothing: a constant
         // is not folded, so `select 1/0` makes a view (RP-968).
         let analyse = |q: &str| secantus_pgplan::analysing_only(|| self.describe_fields(q, 0, &[]));
-        let body_fields = analyse(&cv.body)?.unwrap_or_default();
+        // Positioned in the query as the client wrote it: a location found
+        // in the deparsed `body` is not one in the statement (RP-1089).
+        let body_fields = analyse(&cv.body)
+            .map_err(|e| self.prepare_error_in_source(e, cv.source.as_ref(), 0, &[]))?
+            .unwrap_or_default();
         if cv.columns.len() > body_fields.len() {
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
@@ -19463,7 +20620,6 @@ impl PgHandler {
         };
         let definition = secantus_pgplan::view_deps::expand_stars(&cv.definition, &columns_of)
             .map_err(|e| Self::err(&e))?;
-        let check = cv.check_option.as_deref().map_or(Bson::Null, Bson::from);
         // The owner is whoever created it; `CREATE OR REPLACE` keeps it.
         let owner = self
             .view_owner(&name)
@@ -19471,18 +20627,26 @@ impl PgHandler {
         // Its oids: the relation, its array type, its row type and its
         // `_RETURN` rule, drawn in that order as `DefineView` draws them
         // (RP-137); `CREATE OR REPLACE` keeps them.
+        // A new view's row type needs its name, checked once its query is
+        // analysed; a shell's oid goes on to the row type that completes it.
+        let mut shell = None;
         let (relid, type_oid, rule_oid) = match self.view_oids(&name) {
             Some(kept) => kept,
             None => {
+                // A view recorded before oids were drawn is not new.
+                if existing.is_none() {
+                    shell = self.check_new_relation_type_name(&name)?;
+                }
                 let first = self.mint_global_oids(4)?;
-                (first, first + 2, first + 3)
+                let type_oid = shell.as_ref().map_or(first + 2, |(_, oid)| *oid);
+                (first, type_oid, first + 3)
             }
         };
         let mut doc = bson::doc! {
             "_id": &name,
             "view": &name,
             "definition": &definition,
-            "check_option": check,
+            "check_option": Bson::Null,
             "owner": owner,
             "row_fields": Self::view_row_fields(&fields),
             "oid": relid,
@@ -19492,6 +20656,10 @@ impl PgHandler {
             // ruleutils (the text cannot say).
             "written_aliases": cv.written_aliases.clone(),
         };
+        // Its reloptions: the `WITH (...)` list and any `WITH CHECK
+        // OPTION`; `CREATE OR REPLACE` replaces them all
+        // (`AT_ReplaceRelOptions`).
+        Self::apply_view_options(&mut doc, cv.options.clone())?;
         // Its `_RETURN` rule's trees, analysed now as `DefineView` does
         // (RP-203).
         let bare = name.rsplit('.').next().unwrap_or(&name).to_string();
@@ -19499,6 +20667,7 @@ impl PgHandler {
             doc.insert("ev_qual", qual);
             doc.insert("ev_action", action);
         }
+        self.take_shell(shell)?;
         if existing.is_some() {
             self.storage
                 .delete_matching(
@@ -19672,6 +20841,28 @@ impl PgHandler {
 
     /// Insert one catalog doc and note it for the open transaction.
     fn insert_type_doc(
+        &self,
+        collection: &'static str,
+        id: &str,
+        mut doc: Document,
+    ) -> PgWireResult<()> {
+        // A function's row carries the xid and command id that wrote it, as
+        // a `pg_proc` tuple its `xmin`: a compiled function is cached while
+        // that stamp holds (`plpgsql_compile`), so any rewrite of the row
+        // recompiles it (RP-1051). The write assigns the xid, as
+        // `ProcedureCreate`'s does.
+        if collection == Self::FUNCTION_COLLECTION {
+            let (xid, cid) = self.writer();
+            doc.insert("__sys_xmin", Bson::Int64((xid & 0xFFFF_FFFF) as i64));
+            doc.insert("__sys_cid", Bson::Int64(cid));
+        }
+        self.reinsert_type_doc(collection, id, doc)
+    }
+
+    /// Write a catalog doc with the stamp it carries: the row a failed
+    /// statement replaced, which PostgreSQL's abort leaves as it was, or a
+    /// function whose change PostgreSQL keeps outside its `pg_proc` row.
+    fn reinsert_type_doc(
         &self,
         collection: &'static str,
         id: &str,
@@ -20612,9 +21803,11 @@ impl PgHandler {
                 }
                 // Through the transaction's catalog overlay, which the
                 // function catalog is read through: `pg_description` is
-                // read under the transaction's snapshot (RP-518).
+                // read under the transaction's snapshot (RP-518). The
+                // comment is not in `pg_proc`, so the row keeps its stamp
+                // and a compiled function its label (RP-1051).
                 self.delete_type_doc(Self::FUNCTION_COLLECTION, &id)?;
-                self.insert_type_doc(Self::FUNCTION_COLLECTION, &id, doc)
+                self.reinsert_type_doc(Self::FUNCTION_COLLECTION, &id, doc)
             }
             "operator" | "access method" => {
                 let name = names.first().map_or("", String::as_str);
@@ -21733,20 +22926,11 @@ impl PgHandler {
 
     fn create_domain(&self, mut d: secantus_pgplan::domains::Domain) -> PgWireResult<()> {
         self.ensure_collection(Self::DOMAIN_COLLECTION)?;
-        let taken = self.domains()?.iter().any(|x| x.name == d.name)
-            || self.enums()?.iter().any(|(n, _, _)| *n == d.name)
-            || self.composites()?.iter().any(|(n, _, _)| *n == d.name)
-            || Self::builtin_name_taken(&d.name);
-        if taken {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".into(),
-                "42710".into(),
-                format!(
-                    "type \"{}\" already exists",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(&d.name)
-                ),
-            ))));
+        if Self::builtin_name_taken(&d.name) {
+            return Err(Self::type_exists(&d.name));
         }
+        let (schema, bare) = secantus_pgplan::schemas::split_key(&d.name);
+        let shell = self.check_new_type_name(&schema, &bare)?;
         let base_domain = self.domains()?.into_iter().find(|x| x.name == d.base);
         // `typenameType`: a base written `t[]` is `t`'s array type, which
         // a user type (a domain or an enum) has as well as a built-in.
@@ -21768,7 +22952,7 @@ impl PgHandler {
         if d.default_sql.is_none() {
             d.default_sql = base_domain.and_then(|b| b.default_sql);
         }
-        d.oid = self.mint_composite_oid()?;
+        d.oid = self.complete_shell(shell, || self.mint_composite_oid())?;
         self.insert_type_doc(
             Self::DOMAIN_COLLECTION,
             &d.name.clone(),
@@ -22607,88 +23791,96 @@ impl PgHandler {
                 )),
                 _ => Ok(Bson::Null),
             },
-            // The WiredTiger file a relation's rows are in, relative to the
-            // data directory; NULL for one with no storage (a view, a
-            // catalog this server computes).
-            _ => {
-                let oid = match arg(0) {
-                    Bson::Null => return Ok(Bson::Null),
-                    Bson::Int32(i) => i64::from(i),
-                    Bson::Int64(i) => i,
-                    // The argument is a `regclass`: a name is read as
-                    // `regclassin` reads it, an index's, a sequence's and a
-                    // catalog's included, and a missing one is its 42P01.
-                    other => match secantus_pgplan::regclass_oid(&other) {
-                        Some(o) => o,
-                        None => {
-                            let n = secantus_pgplan::value_text(&other);
-                            match self
-                                .relations()
-                                .into_iter()
-                                .find(|(r, _, _)| *r == n)
-                                .map(|(_, o, _)| o)
-                            {
-                                Some(o) => o,
-                                None => match self
-                                    .run_sql_rows("select $1::regclass::oid", &[Bson::String(n)])?
-                                    .first()
-                                    .and_then(|row| row.first())
-                                    .and_then(bson_i64)
-                                {
-                                    Some(o) => o,
-                                    None => return Ok(Bson::Null),
-                                },
-                            }
-                        }
-                    },
-                };
-                let Some(rel) = self
-                    .relations()
-                    .into_iter()
-                    .find(|(_, o, _)| *o == oid)
-                    .map(|(n, _, _)| n)
-                else {
-                    // No relation of this database's (a catalog this server
-                    // computes, an oid nothing has): no file.
-                    return Ok(Bson::Null);
-                };
-                let table = if let Some(ix) =
-                    self.index_relations().into_iter().find(|ix| ix.oid == oid)
-                {
-                    // The index's own WiredTiger table (`index-<UUID>`);
-                    // the primary key is the storage's `_id_` index.
-                    let storage_index = if ix.primary { "_id_" } else { ix.name.as_str() };
-                    match self
-                        .storage
-                        .index_table_name(self.db(), &ix.table.name, storage_index)
-                    {
-                        Ok(Some(t)) => t,
-                        _ => return Ok(Bson::Null),
-                    }
-                } else if self.sequence_names().contains(&rel) {
-                    match self
-                        .storage
-                        .collection_table_name(self.db(), SEQUENCE_COLLECTION)
-                    {
-                        Ok(Some(t)) => t,
-                        _ => return Ok(Bson::Null),
-                    }
-                } else if self.lookup(&rel).is_some() && Self::virtual_table(&rel).is_none() {
-                    // The table's own WiredTiger table, named by its ident
-                    // (`collection-<UUID>`), as mongod names a collection's.
-                    match self.storage.collection_table_name(self.db(), &rel) {
-                        Ok(Some(t)) => t,
-                        _ => return Ok(Bson::Null),
-                    }
-                } else {
-                    return Ok(Bson::Null);
-                };
-                Ok(Bson::String(format!(
-                    "{}.wt",
-                    table.strip_prefix("table:").unwrap_or(&table)
-                )))
-            }
+            _ => self.read_in_block(|| self.relation_filepath(args)),
         }
+    }
+
+    /// `pg_relation_filepath`: the WiredTiger file a relation's rows are
+    /// in, relative to the data directory; NULL for one with no storage (a
+    /// view, a catalog this server computes). Read through the open block's
+    /// transaction (`read_in_block`), as the size functions are: the
+    /// planner calls it with the block unbound, and a relation the block
+    /// created is one, with its file, to the block (RP-1135).
+    fn relation_filepath(&self, args: &[Bson]) -> PgWireResult<Bson> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
+        let oid = match arg(0) {
+            Bson::Null => return Ok(Bson::Null),
+            Bson::Int32(i) => i64::from(i),
+            Bson::Int64(i) => i,
+            // The argument is a `regclass`: a name is read as
+            // `regclassin` reads it, an index's, a sequence's and a
+            // catalog's included, and a missing one is its 42P01.
+            other => match secantus_pgplan::regclass_oid(&other) {
+                Some(o) => o,
+                None => {
+                    let n = secantus_pgplan::value_text(&other);
+                    match self
+                        .relations()
+                        .into_iter()
+                        .find(|(r, _, _)| *r == n)
+                        .map(|(_, o, _)| o)
+                    {
+                        Some(o) => o,
+                        None => match self
+                            .run_sql_rows("select $1::regclass::oid", &[Bson::String(n)])?
+                            .first()
+                            .and_then(|row| row.first())
+                            .and_then(bson_i64)
+                        {
+                            Some(o) => o,
+                            None => return Ok(Bson::Null),
+                        },
+                    }
+                }
+            },
+        };
+        let Some(rel) = self
+            .relations()
+            .into_iter()
+            .find(|(_, o, _)| *o == oid)
+            .map(|(n, _, _)| n)
+        else {
+            // No relation of this database's (a catalog this server
+            // computes, an oid nothing has): no file.
+            return Ok(Bson::Null);
+        };
+        let table = if let Some(ix) = self.index_relations().into_iter().find(|ix| ix.oid == oid) {
+            // The index's own WiredTiger table (`index-<UUID>`);
+            // the primary key is the storage's `_id_` index.
+            let storage_index = if ix.primary { "_id_" } else { ix.name.as_str() };
+            match self
+                .storage
+                .index_table_name(self.db(), &ix.table.name, storage_index)
+            {
+                Ok(Some(t)) => t,
+                _ => return Ok(Bson::Null),
+            }
+        } else if self.sequence_names().contains(&rel) {
+            // The sequence's own relation (RP-1076).
+            let Some(own) = self
+                .sequence_doc(&rel)?
+                .and_then(|d| Self::sequence_relation_of(&d).ok())
+            else {
+                return Ok(Bson::Null);
+            };
+            match self.storage.collection_table_name(self.db(), &own) {
+                Ok(Some(t)) => t,
+                _ => return Ok(Bson::Null),
+            }
+        } else if self.lookup(&rel).is_some() && Self::virtual_table(&rel).is_none() {
+            // The table's own WiredTiger table, named by its ident
+            // (`collection-<UUID>`), as mongod names a collection's.
+            match self.storage.collection_table_name(self.db(), &rel) {
+                Ok(Some(t)) => t,
+                _ => return Ok(Bson::Null),
+            }
+        } else {
+            return Ok(Bson::Null);
+        };
+        Ok(Bson::String(format!(
+            "{}.wt",
+            table.strip_prefix("table:").unwrap_or(&table)
+        )))
     }
 
     /// The storage-size functions. A table's main fork is its heap's pages
@@ -23219,6 +24411,26 @@ impl PgHandler {
     /// and no two objects share one (RP-137). Each kind of object once drew
     /// from a band of its own, per database: the counter starts above every
     /// oid those handed out.
+    /// The oid counter's collection, made if missing: at server start, as
+    /// PostgreSQL's `initdb` leaves its counter in `pg_control`, so the
+    /// first object a store creates adds no collection but its own
+    /// (RP-1074).
+    pub(crate) fn ensure_oid_counter(&self) -> PgWireResult<()> {
+        let ns = Self::OID_COUNTER_NAMESPACE;
+        let coll = Self::OID_COUNTER_COLLECTION;
+        let err = |e: secantus_storage::StorageError| {
+            Self::storage_err("could not create the oid counter", e)
+        };
+        self.storage
+            .outside_user_transaction(|| -> secantus_storage::Result<()> {
+                if !self.storage.collection_exists(ns, coll)? {
+                    self.storage.create_collection(ns, coll)?;
+                }
+                Ok(())
+            })
+            .map_err(err)
+    }
+
     pub(crate) fn mint_global_oids(&self, n: usize) -> PgWireResult<i64> {
         let ns = Self::OID_COUNTER_NAMESPACE;
         let coll = Self::OID_COUNTER_COLLECTION;
@@ -23713,6 +24925,8 @@ impl PgHandler {
                     secantus_pgcatalog::Column::new("partnatts", "int2", false),
                     secantus_pgcatalog::Column::new("partdefid", "oid", false),
                     secantus_pgcatalog::Column::new("partattrs", "int2vector", false),
+                    secantus_pgcatalog::Column::new("partclass", "oidvector", false),
+                    secantus_pgcatalog::Column::new("partcollation", "oidvector", false),
                 ],
             )),
             "pg_views" => Some(TableDef::new(
@@ -25586,16 +26800,21 @@ impl PgHandler {
                         d.insert(f("indexname"), pk_constraint_name(t));
                         d.insert(f("tablespace"), Bson::Null);
                         d.insert(f("indexdef"), {
-                            let include: Vec<&str> = t
+                            // Every name through `quote_identifier`, as
+                            // ruleutils prints it (RP-1082).
+                            let quote = secantus_pgplan::scalar::quote_identifier;
+                            let include: Vec<String> = t
                                 .extra
                                 .get_array("pk_include")
-                                .map(|a| a.iter().filter_map(Bson::as_str).collect())
+                                .map(|a| a.iter().filter_map(Bson::as_str).map(quote).collect())
                                 .unwrap_or_default();
+                            let keys: Vec<String> = pk.iter().map(|c| quote(c)).collect();
                             let mut def = format!(
-                                "CREATE UNIQUE INDEX {} ON {schema}.{} USING btree ({})",
-                                pk_constraint_name(t),
-                                t.name,
-                                pk.join(", ")
+                                "CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})",
+                                quote(&pk_constraint_name(t)),
+                                quote(&schema),
+                                quote(&t.name),
+                                keys.join(", ")
                             );
                             if !include.is_empty() {
                                 def.push_str(&format!(" INCLUDE ({})", include.join(", ")));
@@ -25627,13 +26846,16 @@ impl PgHandler {
                         d.insert(f("tablename"), t.name.as_str());
                         d.insert(f("indexname"), u.name.as_str());
                         d.insert(f("tablespace"), Bson::Null);
+                        let quote = secantus_pgplan::scalar::quote_identifier;
+                        let keys: Vec<String> = u.columns.iter().map(|c| quote(c)).collect();
                         d.insert(
                             f("indexdef"),
                             format!(
-                                "CREATE UNIQUE INDEX {} ON {schema}.{} USING btree ({}){}{}",
-                                u.name,
-                                t.name,
-                                u.columns.join(", "),
+                                "CREATE UNIQUE INDEX {} ON {}.{} USING btree ({}){}{}",
+                                quote(&u.name),
+                                quote(&schema),
+                                quote(&t.name),
+                                keys.join(", "),
                                 if u.nulls_not_distinct {
                                     " NULLS NOT DISTINCT"
                                 } else {
@@ -26570,6 +27792,12 @@ impl PgHandler {
                             f("partattrs"),
                             Bson::Array(attrs.into_iter().map(|a| Bson::Int32(a.into())).collect()),
                         );
+                        let (classes, collations) =
+                            secantus_pgplan::partitions::key_class_and_collation(t);
+                        let oids =
+                            |v: Vec<i64>| Bson::Array(v.into_iter().map(Bson::Int64).collect());
+                        d.insert(f("partclass"), oids(classes));
+                        d.insert(f("partcollation"), oids(collations));
                         Some(d)
                     })
                     .collect()
@@ -26785,17 +28013,29 @@ impl PgHandler {
                     Some(_) => None,
                     None => Some(self.relation_oids().unwrap_or_default()),
                 };
-                for t in defs.iter() {
+                // The definitions to read: keyed, only those of the names
+                // the oid can be, each found through the version's name
+                // index, in the definitions' own order. Walking every
+                // definition to compare its name cost about 0.7 ms at 3,200
+                // tables on CI's x86_64 runner (RP-1100).
+                let candidates: Vec<&Arc<TableDef>> = match &named {
+                    Some((names, _)) => {
+                        let mut at: Vec<usize> = names
+                            .iter()
+                            .filter_map(|n| self.table_def_position(&defs, n))
+                            .collect();
+                        at.sort_unstable();
+                        at.dedup();
+                        at.into_iter().map(|p| &defs[p]).collect()
+                    }
+                    None => defs.iter().collect(),
+                };
+                for t in candidates {
                     let relid = match (&named, &oids) {
-                        (Some((names, k)), _) => {
-                            if !names.iter().any(|n| *n == t.name) {
-                                continue;
-                            }
-                            match self.relation_oid(&t.name) {
-                                Some(oid) if oid == *k => oid,
-                                _ => continue,
-                            }
-                        }
+                        (Some((_, k)), _) => match self.relation_oid(&t.name) {
+                            Some(oid) if oid == *k => oid,
+                            _ => continue,
+                        },
                         (None, Some(oids)) => Self::oid_in(oids, &t.name).unwrap_or(0),
                         (None, None) => continue,
                     };
@@ -27363,46 +28603,88 @@ impl PgHandler {
                     .collect();
                 let field = |name: &str| def.field_of(name).expect("column");
                 let opt_time = |t: Option<bson::DateTime>| t.map_or(Bson::Null, Bson::DateTime);
-                backends
+                // The server's background processes (RP-1141), in their
+                // status slots: the two launchers before every client, the
+                // auxiliary processes after.
+                let (aux, launchers): (Vec<_>, Vec<_>) = background::running(&self.storage)
                     .into_iter()
-                    .map(|(pid, a)| {
-                        let mut d = Document::new();
-                        d.insert(field("datid"), Bson::Int64(0));
-                        d.insert(field("datname"), a.datname);
-                        d.insert(field("pid"), Bson::Int32(pid));
-                        d.insert(field("leader_pid"), Bson::Null);
-                        d.insert(field("usesysid"), Bson::Int64(10));
-                        d.insert(field("usename"), a.usename);
-                        d.insert(field("application_name"), a.application_name);
-                        d.insert(field("client_addr"), Bson::Null);
-                        d.insert(field("client_hostname"), Bson::Null);
-                        d.insert(field("client_port"), Bson::Null);
-                        d.insert(field("backend_start"), Bson::DateTime(a.backend_start));
-                        d.insert(field("xact_start"), Bson::Null);
-                        d.insert(field("query_start"), opt_time(a.query_start));
-                        d.insert(field("state_change"), opt_time(a.state_change));
-                        // A backend in a lock wait reports it, as
-                        // PostgreSQL's `pg_stat_activity` does: type `Lock`,
-                        // the wait's kind (RP-047).
-                        match lock_manager::wait_kind(pid) {
-                            Some(kind) => {
-                                d.insert(field("wait_event_type"), "Lock");
-                                d.insert(field("wait_event"), kind.wait_event());
-                            }
-                            None => {
-                                d.insert(field("wait_event_type"), Bson::Null);
-                                d.insert(field("wait_event"), Bson::Null);
-                            }
+                    .partition(|p| p.kind.auxiliary());
+                let bootstrap = || Bson::String(Self::bootstrap_role_name());
+                let background_row = |p: background::Process| {
+                    let mut d = Document::new();
+                    // No database; only a background worker has a user,
+                    // the one it connects as (the bootstrap superuser).
+                    let worker = p.kind == background::Kind::LogicalLauncher;
+                    d.insert(field("datid"), Bson::Null);
+                    d.insert(field("datname"), Bson::Null);
+                    d.insert(field("pid"), Bson::Int32(p.pid));
+                    d.insert(field("leader_pid"), Bson::Null);
+                    d.insert(
+                        field("usesysid"),
+                        if worker { Bson::Int64(10) } else { Bson::Null },
+                    );
+                    d.insert(
+                        field("usename"),
+                        if worker { bootstrap() } else { Bson::Null },
+                    );
+                    d.insert(field("application_name"), "");
+                    d.insert(field("client_addr"), Bson::Null);
+                    d.insert(field("client_hostname"), Bson::Null);
+                    d.insert(field("client_port"), Bson::Null);
+                    d.insert(field("backend_start"), Bson::DateTime(p.start));
+                    d.insert(field("xact_start"), Bson::Null);
+                    d.insert(field("query_start"), Bson::Null);
+                    d.insert(field("state_change"), Bson::Null);
+                    d.insert(field("wait_event_type"), "Activity");
+                    d.insert(field("wait_event"), p.kind.wait_event());
+                    d.insert(field("state"), Bson::Null);
+                    d.insert(field("backend_xid"), Bson::Null);
+                    d.insert(field("backend_xmin"), Bson::Null);
+                    d.insert(field("query_id"), Bson::Null);
+                    d.insert(field("query"), "");
+                    d.insert(field("backend_type"), p.kind.backend_type());
+                    d
+                };
+                let mut rows: Vec<Document> = launchers.into_iter().map(background_row).collect();
+                rows.extend(backends.into_iter().map(|(pid, a)| {
+                    let mut d = Document::new();
+                    d.insert(field("datid"), Bson::Int64(0));
+                    d.insert(field("datname"), a.datname);
+                    d.insert(field("pid"), Bson::Int32(pid));
+                    d.insert(field("leader_pid"), Bson::Null);
+                    d.insert(field("usesysid"), Bson::Int64(10));
+                    d.insert(field("usename"), a.usename);
+                    d.insert(field("application_name"), a.application_name);
+                    d.insert(field("client_addr"), Bson::Null);
+                    d.insert(field("client_hostname"), Bson::Null);
+                    d.insert(field("client_port"), Bson::Null);
+                    d.insert(field("backend_start"), Bson::DateTime(a.backend_start));
+                    d.insert(field("xact_start"), Bson::Null);
+                    d.insert(field("query_start"), opt_time(a.query_start));
+                    d.insert(field("state_change"), opt_time(a.state_change));
+                    // A backend in a lock wait reports it, as
+                    // PostgreSQL's `pg_stat_activity` does: type `Lock`,
+                    // the wait's kind (RP-047).
+                    match lock_manager::wait_kind(pid) {
+                        Some(kind) => {
+                            d.insert(field("wait_event_type"), "Lock");
+                            d.insert(field("wait_event"), kind.wait_event());
                         }
-                        d.insert(field("state"), a.state);
-                        d.insert(field("backend_xid"), Bson::Null);
-                        d.insert(field("backend_xmin"), Bson::Null);
-                        d.insert(field("query_id"), Bson::Null);
-                        d.insert(field("query"), a.query);
-                        d.insert(field("backend_type"), "client backend");
-                        d
-                    })
-                    .collect()
+                        None => {
+                            d.insert(field("wait_event_type"), Bson::Null);
+                            d.insert(field("wait_event"), Bson::Null);
+                        }
+                    }
+                    d.insert(field("state"), a.state);
+                    d.insert(field("backend_xid"), Bson::Null);
+                    d.insert(field("backend_xmin"), Bson::Null);
+                    d.insert(field("query_id"), Bson::Null);
+                    d.insert(field("query"), a.query);
+                    d.insert(field("backend_type"), "client backend");
+                    d
+                }));
+                rows.extend(aux.into_iter().map(background_row));
+                rows
             }
             "pg_tables" => {
                 let field = |name: &str| def.field_of(name).expect("column");
@@ -28437,8 +29719,19 @@ impl PgHandler {
                     continue;
                 }
             }
-            let (set, unset) = secantus_pgplan::on_conflict_row_sets(set_exprs, &env)
-                .map_err(|e| Self::err(&e))?;
+            // A column keeping its `bpchar` value as written keeps an
+            // assigned one's blanks, and a written key's `_id` follows it,
+            // trimmed (RP-693).
+            let as_written: Vec<String> = def
+                .columns
+                .iter()
+                .filter(|c| c.keeps_written_bpchar())
+                .map(|c| c.field())
+                .collect();
+            let (mut set, unset) =
+                secantus_pgplan::on_conflict_row_sets(set_exprs, &env, &as_written)
+                    .map_err(|e| Self::err(&e))?;
+            def.derive_bpchar_keys(&mut set);
             let mut after = existing.clone();
             for (k, v) in &set {
                 after.insert(k.clone(), v.clone());
@@ -28893,27 +30186,36 @@ impl PgHandler {
                     Some(v) => secantus_pgplan::value_text(v),
                     None => String::new(),
                 };
-                let mut info = ErrorInfo::new(
-                    "ERROR".into(),
-                    "23505".into(),
-                    format!("duplicate key value violates unique constraint \"{name}\""),
-                );
-                // The key SQL is `pg_get_indexdef`'s, which wraps a bare
-                // expression in a second pair of parentheses; the error's
-                // key list shows it with one (`Key ((a + b))=...`).
-                let keys: Vec<&str> = keys
+                // An all-`=` EXCLUDE over a column keyed through an
+                // expression index (an unsized `bpchar`, RP-693) is reported
+                // as the exclusion constraint it is (23P01), as the plain
+                // index's violation is.
+                let exclusion = def
+                    .unique_constraints
                     .iter()
-                    .map(|k| {
-                        k.strip_prefix('(')
-                            .and_then(|k| k.strip_suffix(')'))
-                            .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
-                            .unwrap_or(k)
-                    })
-                    .collect();
-                info.detail = Some(format!(
-                    "Key ({})=({shown}) already exists.",
-                    keys.join(", ")
-                ));
+                    .any(|u| u.name == name && u.exclusion);
+                let mut info = if exclusion {
+                    ErrorInfo::new(
+                        "ERROR".into(),
+                        "23P01".into(),
+                        format!("conflicting key value violates exclusion constraint \"{name}\""),
+                    )
+                } else {
+                    ErrorInfo::new(
+                        "ERROR".into(),
+                        "23505".into(),
+                        format!("duplicate key value violates unique constraint \"{name}\""),
+                    )
+                };
+                let keys = error_key_columns(&keys);
+                info.detail = Some(if exclusion {
+                    format!(
+                        "Key ({cols})=({shown}) conflicts with existing key ({cols})=({shown}).",
+                        cols = keys.join(", ")
+                    )
+                } else {
+                    format!("Key ({})=({shown}) already exists.", keys.join(", "))
+                });
                 info.schema = Some(Self::schema_of(def));
                 info.table = Some(table.split_once('.').map_or(table, |(_, n)| n).to_string());
                 info.constraint = Some(name);
@@ -28949,7 +30251,8 @@ impl PgHandler {
             .map(|f| {
                 def.columns
                     .iter()
-                    .find(|c| &c.field() == f)
+                    // A written-`bpchar` key is `_id`, trimmed (RP-693).
+                    .find(|c| &c.field() == f || (f == "_id" && c.is_written_bpchar_key()))
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| f.clone())
             })
@@ -30111,6 +31414,28 @@ fn assignment_target_oid(pg_type: &str) -> Option<i64> {
     oid_of_name(&format!("{base}[]"))
 }
 
+/// Does a `record` (`source` 2249) or `record[]` (2287) have an ASSIGNMENT
+/// coercion to the built-in `target` (a domain's base type)? Only by I/O
+/// conversion into the string category (`text`, `varchar`, `bpchar`,
+/// `name`); a `record[]` also into an array of one, by its elements
+/// (`find_coercion_pathway`). `None` is a type of no built-in oid -- an
+/// enum, a range, an array of a user type -- which has none.
+fn record_assignable(source: i64, target: Option<i64>) -> bool {
+    const RECORD_ARRAY: i64 = 2287;
+    let string = |oid: i64| matches!(oid, 25 | 1043 | 1042 | 19);
+    let Some(target) = target else {
+        return false;
+    };
+    if string(target) {
+        return true;
+    }
+    source == RECORD_ARRAY
+        && secantus_pgplan::pgtypes::BUILTIN_TYPES
+            .iter()
+            .find(|(_, _, arr)| *arr == target)
+            .is_some_and(|(_, el, _)| string(*el))
+}
+
 fn wire_typmod(pg_type: &str, typmod: i32) -> i32 {
     secantus_pgplan::domains::base_type_and_typmod(pg_type).map_or(typmod, |(_, m, _)| m)
 }
@@ -30340,6 +31665,11 @@ fn wire_type(pg_type: &str) -> Type {
 
 static PID_GENERATOR: std::sync::LazyLock<RandomPidSecretKeyGenerator> =
     std::sync::LazyLock::new(RandomPidSecretKeyGenerator::default);
+
+/// A pid no client backend has or will have: a background process's.
+pub(crate) fn next_backend_pid() -> i32 {
+    PID_GENERATOR.next_pid()
+}
 
 #[async_trait]
 impl StartupHandler for PgHandler {
@@ -31196,14 +32526,18 @@ impl PgHandler {
         // lands while a long statement is still arriving is kept, as
         // PostgreSQL keeps it; one from before the message is stale and is
         // cleared (`begin_message_cycle`).
+        // The hook does everything a cycle's start does, since
+        // `begin_message_cycle` finds the cycle already open: before RP-1116
+        // it only cleared the cancel, so the idle timer was never stopped and
+        // another backend's report flushed a busy one's held counts.
         let cycle = Arc::clone(&self.cycle_open);
         let backend = Arc::clone(&self.backend);
+        let message_cycle = Arc::clone(&self.message_cycle);
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        let stats = self.stats();
         _c.session_extensions()
             .insert(pgwire::api::MessageStartHook(Arc::new(move || {
-                use std::sync::atomic::Ordering::Relaxed;
-                if !cycle.swap(true, Relaxed) {
-                    backend.cancel.store(false, Relaxed);
-                }
+                open_message_cycle(&cycle, &backend, &message_cycle, pid, || stats);
             })));
         let settings = Arc::clone(&self.settings);
         _c.session_extensions()
@@ -31411,7 +32745,10 @@ impl Drop for PgHandler {
         self.ssi_end(false);
         xids::end(&self.storage, pid);
         heap::forget_backend(pid);
-        if pid != 0 {
+        // The logical replication launcher's session is no client's: its
+        // counts stay pending until it exits, at a clean shutdown
+        // (RP-1096), and it reports no session's end.
+        if pid != 0 && pid != logical_launcher::LAUNCHER_PID {
             self.stat_end_session(in_block);
             backend_registry()
                 .lock()
@@ -31435,6 +32772,16 @@ impl SimpleQueryHandler for PgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         self.fastpath_call(client, call).await
+    }
+
+    async fn before_empty_query<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.xact_start();
+        self.xact_finish();
+        self.flush_notices(client).await
     }
 
     async fn before_ready_for_query<C>(&self, client: &mut C) -> PgWireResult<()>
@@ -31492,12 +32839,15 @@ impl SimpleQueryHandler for PgHandler {
         // The simple protocol carries no `Bind`, so its results are always text.
         self.binary_results
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        // `exec_simple_query` opens its transaction before it parses: a
+        // syntax error is one's error too.
+        self.xact_start();
         // A syntax error caught while splitting (`meh`) is where a simple-query
         // statement fails BEFORE `run_typed` ever sees it -- and inside a
         // transaction PostgreSQL poisons the block on it exactly as on any
         // other error, so the next statement gets `25P02`. Recording it here
         // is the simple-protocol twin of the `Describe` note in
-        // `describe_fields`.
+        // `on_describe`.
         // The text is read under the session's string syntax first (see
         // `apply_string_syntax`); an error there is a syntax error like any
         // other, and the scanner's warnings precede the error they led up to.
@@ -31595,6 +32945,11 @@ impl SimpleQueryHandler for PgHandler {
             Ok(()) => out,
             Err(e) => out.and(Err(e)),
         };
+        match &out {
+            Err(_) => self.xact_abort(),
+            Ok(_) if self.copy_in_open() => {}
+            Ok(_) => self.xact_finish(),
+        }
         self.flush_notices(_c).await?;
         // A GUC change (TimeZone, ...) is reported after the command tags,
         // just before ReadyForQuery (`before_ready_for_query`), as
@@ -31636,6 +32991,86 @@ impl SimpleQueryHandler for PgHandler {
             }
             out => out,
         }
+    }
+}
+
+/// An index's keys as an error's `Key (...)` lists them. The key SQL is
+/// `pg_get_indexdef`'s, which wraps a bare expression in a second pair of
+/// parentheses; the error shows it with one (`Key ((a + b))=...`), whether a
+/// write or the index's build reports it (RP-1457).
+fn error_key_columns(keys: &[String]) -> Vec<&str> {
+    keys.iter()
+        .map(|k| {
+            k.strip_prefix('(')
+                .and_then(|k| k.strip_suffix(')'))
+                .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
+                .unwrap_or(k)
+        })
+        .collect()
+}
+
+/// Opens a message cycle, if this is its first message: the first message
+/// after a `ReadyForQuery`. A cancel pending from before it targeted nothing
+/// and is dropped, the cycle count moves (the per-cycle catalog cache), and the
+/// backend's idle timer stops -- PostgreSQL's `disable_timeout` of
+/// IDLE_STATS_UPDATE_TIMEOUT as it reads the next command -- so counts it held
+/// for that timer wait until it is idle again (RP-1116). The session's
+/// `MessageStartHook` calls it at the message's first byte, and
+/// `begin_message_cycle` again once the message is whole, for a session
+/// without the hook.
+fn open_message_cycle(
+    cycle_open: &AtomicBool,
+    backend: &BackendEntry,
+    message_cycle: &std::sync::atomic::AtomicU64,
+    pid: i32,
+    stats: impl FnOnce() -> pgstat::Stats,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if cycle_open.swap(true, Relaxed) {
+        return;
+    }
+    let dropped = backend.cancel.swap(false, Relaxed);
+    secantus_pgplan::cancel::trace(format_args!(
+        "pid {pid} cycle start{}",
+        if dropped {
+            ", a pending cancel dropped"
+        } else {
+            ""
+        }
+    ));
+    message_cycle.fetch_add(1, Relaxed);
+    if pid != 0 {
+        stats().wake();
+    }
+}
+
+#[cfg(test)]
+mod message_cycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The hook opens the cycle at the first byte and `begin_message_cycle`
+    /// then finds it open: the cycle's start happens once, in the hook, and a
+    /// cancel landing between the two is kept (RP-1116).
+    #[test]
+    fn a_cycle_starts_once_whichever_opener_comes_first() {
+        let (open, backend, cycles) = (
+            AtomicBool::new(false),
+            BackendEntry::new(""),
+            AtomicU64::new(0),
+        );
+        let no_stats = || -> pgstat::Stats { unreachable!("pid 0 keeps no statistics") };
+        backend.cancel.store(true, Relaxed); // sent while idle: stale
+        open_message_cycle(&open, &backend, &cycles, 0, no_stats);
+        assert!(!backend.cancel.load(Relaxed));
+        assert_eq!(cycles.load(Relaxed), 1);
+        backend.cancel.store(true, Relaxed); // sent while the message arrives
+        open_message_cycle(&open, &backend, &cycles, 0, no_stats);
+        assert!(backend.cancel.load(Relaxed));
+        assert_eq!(cycles.load(Relaxed), 1);
+        open.store(false, Relaxed); // ReadyForQuery
+        open_message_cycle(&open, &backend, &cycles, 0, no_stats);
+        assert_eq!(cycles.load(Relaxed), 2);
     }
 }
 
@@ -31703,6 +33138,12 @@ impl PgHandler {
                 std::sync::atomic::Ordering::Relaxed,
             );
             self.set_statement_source(whole, i);
+            self.xact(|x, env| {
+                x.start(env);
+                if stmts.len() > 1 {
+                    x.begin_implicit();
+                }
+            });
             let ran = self.run(sql, &[], 0).await;
             self.sole_implicit
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -31755,6 +33196,7 @@ impl PgHandler {
             }
         }
 
+        self.xact(|x, _| x.end_implicit());
         if implicit {
             // The implicit transaction's locks end with it, as the extended
             // group's do at `Sync`: a `LOCK TABLE` run by a function called
@@ -32033,6 +33475,12 @@ impl PgHandler {
         ins: &secantus_pgplan::Insert,
         source: &Statement,
     ) -> PgWireResult<Vec<String>> {
+        // Parse analysis of the query comes first: a set operation's
+        // unmatched column types are refused before any column is assigned
+        // (RP-1088).
+        if let Statement::SetOp(set) = source {
+            self.set_op_analysed(set)?;
+        }
         let Ok(fields) = self.copy_query_fields(source) else {
             return Ok(Vec::new());
         };
@@ -32082,6 +33530,29 @@ impl PgHandler {
             if source_oid == RECORD && secantus_pgplan::user_composite_oid(&col.pg_type).is_some() {
                 return Err(Self::err(&secantus_pgplan::record_to_composite_mismatch(
                     col,
+                    entry.map_or(-1, |t| t.location),
+                )));
+            }
+            // A `record` (or `record[]`) into anything else: `record` is a
+            // pseudo-type, so no `pg_cast` row and no user cast starts from
+            // it (CREATE CAST refuses one, 42809). What is left of
+            // `find_coercion_pathway` under ASSIGNMENT is the I/O conversion
+            // into the string category, element by element for an array, so
+            // an `int`, `"char"`, `jsonb`, enum, range or array column is
+            // 42804 before a row is read (RP-1086).
+            const RECORD_ARRAY: i64 = 2287;
+            if source_oid == RECORD || source_oid == RECORD_ARRAY {
+                if record_assignable(source_oid, assignment_target_oid(&col.pg_type)) {
+                    continue;
+                }
+                let source_name = if source_oid == RECORD {
+                    "record"
+                } else {
+                    "record[]"
+                };
+                return Err(Self::err(&secantus_pgplan::assignment_mismatch(
+                    col,
+                    source_name,
                     entry.map_or(-1, |t| t.location),
                 )));
             }
@@ -32806,7 +34277,7 @@ impl PgHandler {
         coll: &str,
         rows: &[&secantus_storage::UndoRow],
     ) -> PgWireResult<()> {
-        let sequence = db == self.db() && coll == SEQUENCE_COLLECTION;
+        let sequence = db == self.db() && Self::is_sequence_collection(coll);
         let key_of = |id: &Bson| -> PgWireResult<Vec<u8>> {
             bson::to_vec(&bson::doc! { "k": id.clone() })
                 .map_err(|e| Self::storage_err("could not encode a key", e))
@@ -33374,17 +34845,10 @@ impl PgHandler {
                 o.sequence_name = None;
                 o.owned_by = Some(format!("{table}.{column}"));
                 o.data_type = Some(ty);
-                self.ensure_collection(SEQUENCE_COLLECTION)?;
                 let mut doc = Self::new_sequence_doc(&seq, &o)?;
                 doc.insert("oid", self.mint_global_oids(1)?);
                 doc.insert("owner", self.current_role_name());
-                let bytes = encode_doc(&doc)
-                    .map_err(|e| Self::storage_err("could not encode the sequence", e))?;
-                self.insert_checked(
-                    SEQUENCE_COLLECTION,
-                    vec![bytes],
-                    "could not create the sequence",
-                )?;
+                self.create_sequence_storage(doc, "could not create the sequence")?;
                 Ok(())
             }
             A::ValidateConstraint(name) => {
@@ -33471,14 +34935,7 @@ impl PgHandler {
                         &format!("{table}.{}", column.name),
                         max_value,
                     );
-                    let bytes = encode_doc(&doc)
-                        .map_err(|e| Self::storage_err("could not encode a sequence", e))?;
-                    self.ensure_collection(SEQUENCE_COLLECTION)?;
-                    self.insert_checked(
-                        SEQUENCE_COLLECTION,
-                        vec![bytes],
-                        "could not record the sequence",
-                    )?;
+                    self.create_sequence_storage(doc, "could not record the sequence")?;
                     let field = column.field();
                     let wide = column.pg_type == "int8";
                     // A volatile default rewrites the table (RP-069).
@@ -33966,7 +35423,22 @@ impl PgHandler {
             let mut key = Document::new();
             let mut single = Bson::Null;
             for (col, field) in &old {
-                let v = d.remove(field).unwrap_or(Bson::Null);
+                // A written-`bpchar` key keeps its value as written in its
+                // field; every `bpchar` key is `_id` trimmed, the key
+                // `bpchareq` compares (RP-693). A column kept as written
+                // brings its blanks to a key that is not.
+                let column = def.column(col);
+                let v = if column.is_some_and(|c| c.is_written_bpchar_key()) {
+                    d.get(field).cloned().unwrap_or(Bson::Null)
+                } else {
+                    d.remove(field).unwrap_or(Bson::Null)
+                };
+                let v = match v {
+                    Bson::String(s) if column.is_some_and(|c| c.pg_type == "bpchar") => {
+                        Bson::String(s.trim_end_matches(' ').to_string())
+                    }
+                    v => v,
+                };
                 if composite {
                     key.insert(col.clone(), v);
                 } else {
@@ -34500,7 +35972,10 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), SEQUENCE_COLLECTION, &Document::new())
             .map_err(|e| Self::storage_err("could not read the sequences", e))?;
-        Ok(raw.iter().filter_map(|b| decode_doc(b).ok()).collect())
+        raw.iter()
+            .filter_map(|b| decode_doc(b).ok())
+            .map(|d| self.with_sequence_state(d))
+            .collect()
     }
 
     /// A column's DEFAULT as PostgreSQL renders it in the catalog -- a
@@ -34701,11 +36176,174 @@ impl PgHandler {
         match raw.first() {
             None => Ok(None),
             Some(bytes) => {
-                Ok(Some(decode_doc(bytes).map_err(|e| {
-                    Self::storage_err("could not decode the sequence", e)
-                })?))
+                let doc = decode_doc(bytes)
+                    .map_err(|e| Self::storage_err("could not decode the sequence", e))?;
+                Ok(Some(self.with_sequence_state(doc)?))
             }
         }
+    }
+
+    /// The fields of a sequence's own relation: the one row PostgreSQL's
+    /// sequence file holds (`FormData_pg_sequence_data`). Everything else
+    /// about a sequence is its catalog row in [`SEQUENCE_COLLECTION`]
+    /// (`pg_sequence`, with the `pg_class` name and owner).
+    const SEQUENCE_STATE_FIELDS: [&'static str; 3] = ["last_value", "log_cnt", "is_called"];
+
+    /// The prefix of a sequence's own relation, `__sql_seq_<oid>__`.
+    const SEQUENCE_RELATION_PREFIX: &'static str = "__sql_seq_";
+
+    /// The collection holding a sequence's state, named by the oid its
+    /// CREATE drew, so a rename leaves it where it is, as a rename keeps a
+    /// PostgreSQL relation's file (RP-1076).
+    pub(crate) fn sequence_relation(oid: i64) -> String {
+        format!("{}{oid}__", Self::SEQUENCE_RELATION_PREFIX)
+    }
+
+    /// Is `coll` a sequence's own relation?
+    pub(crate) fn is_sequence_relation(coll: &str) -> bool {
+        coll.strip_prefix(Self::SEQUENCE_RELATION_PREFIX)
+            .and_then(|rest| rest.strip_suffix("__"))
+            .is_some_and(|oid| !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Does `coll` hold sequence rows whose advances no rollback undoes: the
+    /// sequences' catalog, or one sequence's own relation?
+    pub(crate) fn is_sequence_collection(coll: &str) -> bool {
+        coll == SEQUENCE_COLLECTION || Self::is_sequence_relation(coll)
+    }
+
+    /// The relation of a sequence's catalog row.
+    fn sequence_relation_of(doc: &Document) -> PgWireResult<String> {
+        doc.get("oid")
+            .and_then(bson_i64)
+            .map(Self::sequence_relation)
+            .ok_or_else(|| {
+                Self::storage_err(
+                    "could not read the sequence",
+                    format!(
+                        "sequence \"{}\" has no oid to name its relation",
+                        doc.get_str("_id").unwrap_or_default()
+                    ),
+                )
+            })
+    }
+
+    /// A sequence's catalog row with its state, read from its own relation,
+    /// merged in: the whole sequence as one document, as callers read it.
+    fn with_sequence_state(&self, mut doc: Document) -> PgWireResult<Document> {
+        let rel = Self::sequence_relation_of(&doc)?;
+        let raw = self
+            .storage
+            .find_matching(self.db(), &rel, &Document::new())
+            .map_err(|e| Self::storage_err("could not read the sequence", e))?;
+        let Some(bytes) = raw.first() else {
+            return Err(Self::storage_err(
+                "could not read the sequence",
+                format!(
+                    "the relation of sequence \"{}\" holds no row",
+                    doc.get_str("_id").unwrap_or_default()
+                ),
+            ));
+        };
+        let state =
+            decode_doc(bytes).map_err(|e| Self::storage_err("could not decode the sequence", e))?;
+        for k in Self::SEQUENCE_STATE_FIELDS {
+            if let Some(v) = state.get(k) {
+                doc.insert(k, v.clone());
+            }
+        }
+        Ok(doc)
+    }
+
+    /// Write `doc` (a whole sequence, as [`Self::sequence_doc`] reads it) as
+    /// its catalog row, without the state its relation holds.
+    fn insert_sequence_catalog(&self, doc: &Document, context: &str) -> PgWireResult<()> {
+        let mut row = doc.clone();
+        for k in Self::SEQUENCE_STATE_FIELDS {
+            row.remove(k);
+        }
+        let bytes = encode_doc(&row).map_err(|e| Self::storage_err(context, e))?;
+        self.ensure_collection(SEQUENCE_COLLECTION)?;
+        self.insert_checked(SEQUENCE_COLLECTION, vec![bytes], context)?;
+        Ok(())
+    }
+
+    /// Create a sequence: its catalog row, and its own relation holding its
+    /// one state row, as `DefineSequence` writes `pg_sequence` and the
+    /// sequence's file (RP-1076). A `doc` without an oid draws one. Returns
+    /// the document as written, oid included.
+    fn create_sequence_storage(&self, mut doc: Document, context: &str) -> PgWireResult<Document> {
+        if doc.get("oid").and_then(bson_i64).is_none() {
+            doc.insert("oid", self.mint_global_oids(1)?);
+        }
+        let rel = Self::sequence_relation_of(&doc)?;
+        self.insert_sequence_catalog(&doc, context)?;
+        self.storage
+            .create_collection(self.db(), &rel)
+            .map_err(|e| Self::storage_err(context, e))?;
+        let state = bson::doc! {
+            "_id": 1i32,
+            "last_value": doc.get("last_value").and_then(bson_i64).unwrap_or(1),
+            "log_cnt": 0i64,
+            "is_called": doc.get_bool("is_called").unwrap_or(false),
+        };
+        let bytes = encode_doc(&state).map_err(|e| Self::storage_err(context, e))?;
+        self.insert_checked(&rel, vec![bytes], context)?;
+        Ok(doc)
+    }
+
+    /// Set a sequence's state, in its own relation.
+    fn write_sequence_state(
+        &self,
+        doc: &Document,
+        last_value: i64,
+        is_called: bool,
+        context: &str,
+    ) -> PgWireResult<()> {
+        let rel = Self::sequence_relation_of(doc)?;
+        self.storage
+            .update_matching(
+                self.db(),
+                &rel,
+                &bson::doc! { "_id": 1i32 },
+                &bson::doc! { "$set": { "last_value": last_value, "is_called": is_called } },
+                false,
+                false,
+                &[],
+                &secantus_core::vars::Vars::new(),
+                None,
+                None,
+                false,
+            )
+            .map_err(|e| Self::storage_err(context, e))?;
+        Ok(())
+    }
+
+    /// Drop a sequence's catalog row and its relation. `false` when there is
+    /// no such sequence.
+    fn drop_sequence_storage(&self, name: &str, context: &str) -> PgWireResult<bool> {
+        let raw = self
+            .storage
+            .find_matching(self.db(), SEQUENCE_COLLECTION, &bson::doc! { "_id": name })
+            .map_err(|e| Self::storage_err(context, e))?;
+        let Some(bytes) = raw.first() else {
+            return Ok(false);
+        };
+        let doc = decode_doc(bytes).map_err(|e| Self::storage_err(context, e))?;
+        self.storage
+            .delete_matching(
+                self.db(),
+                SEQUENCE_COLLECTION,
+                &bson::doc! { "_id": name },
+                0,
+                &secantus_core::vars::Vars::new(),
+                None,
+            )
+            .map_err(|e| Self::storage_err(context, e))?;
+        self.storage
+            .drop_collection(self.db(), &Self::sequence_relation_of(&doc)?)
+            .map_err(|e| Self::storage_err(context, e))?;
+        Ok(true)
     }
 
     /// A new sequence's document, with PostgreSQL's defaults filled in.
@@ -34966,21 +36604,7 @@ impl PgHandler {
             ))));
         }
         self.note_txn_sequence(name);
-        self.storage
-            .update_matching(
-                self.db(),
-                SEQUENCE_COLLECTION,
-                &bson::doc! { "_id": name },
-                &bson::doc! { "$set": { "last_value": value, "is_called": called } },
-                false,
-                false,
-                &[],
-                &secantus_core::vars::Vars::new(),
-                None,
-                None,
-                false,
-            )
-            .map_err(|e| Self::storage_err("could not set the sequence", e))?;
+        self.write_sequence_state(&doc, value, called, "could not set the sequence")?;
         Ok(value)
     }
 
@@ -35924,6 +37548,7 @@ impl PgHandler {
     }
 
     fn commit_implicit(&self) -> PgWireResult<()> {
+        self.xact_finish();
         // The deferred checks ran inside the commit; whichever way it ended,
         // the transaction's deferred state and `SET CONSTRAINTS` modes end
         // with it.
@@ -36068,6 +37693,16 @@ impl PgHandler {
             self.note_failure();
         }
         self.note_activity("active", Some(query));
+        if self
+            .statement_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            self.closing_command
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.command_advances
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         // Outside a block the statement is in the message cycle's implicit
         // transaction, which the statistics end with the cycle (RP-070).
         let outside = !self
@@ -36134,6 +37769,9 @@ impl PgHandler {
                 .implicit_extended
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
+            if result.is_ok() {
+                self.xact_finish_statement(0);
+            }
             self.ssi_end(false);
             xids::end(
                 &self.storage,
@@ -36279,23 +37917,13 @@ impl PgHandler {
     /// statement slow to parse, PostgreSQL answered 57014 at every offset and
     /// this server ran the statement to completion.
     fn begin_message_cycle(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if !self.cycle_open.swap(true, Relaxed) {
-            let dropped = self.backend.cancel.swap(false, Relaxed);
-            secantus_pgplan::cancel::trace(format_args!(
-                "pid {} cycle start{}",
-                self.backend_pid.load(Relaxed),
-                if dropped {
-                    ", a pending cancel dropped"
-                } else {
-                    ""
-                }
-            ));
-            self.message_cycle.fetch_add(1, Relaxed);
-            if self.backend_pid.load(Relaxed) != 0 {
-                self.stats().wake();
-            }
-        }
+        open_message_cycle(
+            &self.cycle_open,
+            &self.backend,
+            &self.message_cycle,
+            self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+            || self.stats(),
+        );
         // A reload is taken between messages, as a backend takes the
         // postmaster's SIGHUP.
         self.apply_config_reload();
@@ -36687,14 +38315,18 @@ impl PgHandler {
         // COMMIT and ROLLBACK are: rolling back to a savepoint is how a client
         // RECOVERS from the error that poisoned the block.
         if let Statement::Transaction(control) = &stmt {
-            // AND CHAIN in an implicit block is `EndTransactionBlock` /
-            // `UserAbortTransactionBlock`'s 25P01, before anything ends.
+            // AND CHAIN in an implicit block, or in none, is
+            // `EndTransactionBlock` / `UserAbortTransactionBlock`'s 25P01,
+            // before anything ends. With no block it opened one.
             let chain_word = match control {
                 TransactionControl::Commit { chain: true } => Some("COMMIT AND CHAIN"),
                 TransactionControl::Rollback { chain: true } => Some("ROLLBACK AND CHAIN"),
                 _ => None,
             };
-            if let Some(word) = chain_word.filter(|_| self.in_implicit_block()) {
+            let in_block = self
+                .in_transaction
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(word) = chain_word.filter(|_| !in_block || self.in_implicit_block()) {
                 self.note_failure();
                 return Err(Self::user_error(
                     "25P01",
@@ -37866,6 +39498,9 @@ impl PgHandler {
             .storage
             .rollback_user_transaction(&mut handle)
             .map_err(|re| eprintln!("secantusd-pg: rolling back a failed statement: {re}"));
+        if out.is_ok() {
+            self.xact_finish_statement(1);
+        }
         row_waits::forget(pid);
         self.ssi_end(false);
         xids::end(&self.storage, pid);
@@ -37981,21 +39616,15 @@ impl PgHandler {
                 maps.push(Arc::new((text.clone(), sql.to_string(), map)));
             }
         }
-        if !warnings.is_empty() {
-            let mut pending = self
-                .pending_notices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for w in warnings {
-                let mut info = ErrorInfo::new(
-                    "WARNING".into(),
-                    secantus_pgplan::escape_strings::SQLSTATE.into(),
-                    w.message,
-                );
-                info.hint = Some(w.hint);
-                info.position = Some(w.position.to_string());
-                pending.push(info);
-            }
+        for w in warnings {
+            let mut info = ErrorInfo::new(
+                "WARNING".into(),
+                secantus_pgplan::escape_strings::SQLSTATE.into(),
+                w.message,
+            );
+            info.hint = Some(w.hint);
+            info.position = Some(w.position.to_string());
+            self.queue_notice(info);
         }
         rewritten.map_err(|e| {
             let mut out = Self::err(&e);
@@ -38033,16 +39662,8 @@ impl PgHandler {
     }
 
     fn collect_planner_warnings(&self) {
-        let warnings = secantus_pgplan::take_warnings();
-        if warnings.is_empty() {
-            return;
-        }
-        let mut pending = self
-            .pending_notices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (sqlstate, message) in warnings {
-            pending.push(ErrorInfo::new("WARNING".into(), sqlstate, message));
+        for (sqlstate, message) in secantus_pgplan::take_warnings() {
+            self.queue_notice(ErrorInfo::new("WARNING".into(), sqlstate, message));
         }
     }
 
@@ -38420,10 +40041,7 @@ impl PgHandler {
                         format!("PID {target} is not a PostgreSQL backend process"),
                     );
                     info.routine = Some("pg_signal_backend".into());
-                    self.pending_notices
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(info);
+                    self.queue_notice(info);
                 }
                 Ok(Bson::Boolean(armed))
             }
@@ -38559,7 +40177,20 @@ impl PgHandler {
                     !secantus_storage::Storage::no_commit_touching_since(
                         handle.snapshot_epoch(),
                         &|db, coll| {
-                            if coll == SEQUENCE_COLLECTION && !own_sequences {
+                            if Self::is_sequence_collection(coll) && !own_sequences {
+                                return secantus_storage::NsRead::No;
+                            }
+                            // The oid counter is read and advanced only
+                            // outside the block (`mint_global_oids`), as
+                            // PostgreSQL's `GetNewObjectId` reads shared
+                            // memory, never a snapshot: its commits, one or
+                            // two for every relation, type or constraint a
+                            // statement creates, change no answer. Counted,
+                            // each DDL statement in a block replayed every
+                            // write the block had made (RP-1112).
+                            if db == Self::OID_COUNTER_NAMESPACE
+                                && coll == Self::OID_COUNTER_COLLECTION
+                            {
                                 return secantus_storage::NsRead::No;
                             }
                             match &narrow {
@@ -39294,8 +40925,10 @@ impl PgHandler {
         if commit {
             self.commit_implicit()?;
         } else {
+            self.xact_abort();
             self.rollback_implicit()?;
         }
+        self.xact_start();
         let pid = self.backend_pid.load(Relaxed);
         advisory::release_xact(pid);
         table_locks::release(pid);
@@ -39551,7 +41184,19 @@ impl PgHandler {
                 format!("{word} can only be used in transaction blocks"),
             ))));
         }
-        self.savepoint_op(control)
+        let out = self.savepoint_op(control)?;
+        // The statement's finish is what starts, commits or aborts the
+        // subtransactions, before any command after it runs.
+        self.xact(|x, env| {
+            match control {
+                TransactionControl::Savepoint(name) => x.define_savepoint(name),
+                TransactionControl::Release(name) => x.release_savepoint(name),
+                TransactionControl::RollbackTo(name) => x.rollback_to_savepoint(name),
+                _ => {}
+            }
+            x.finish(env);
+        });
+        Ok(out)
     }
 
     /// The open block's write-set position (`UserTransactionHandle::
@@ -39636,13 +41281,21 @@ impl PgHandler {
         let (Some(pos), Some(lock_pos)) = (write_pos, lock_pos) else {
             return Ok(false);
         };
-        let sequences = format!("{}.{SEQUENCE_COLLECTION}", self.db());
+        // A sequence's rows: its catalog row, and the state row of its own
+        // relation (RP-1076).
+        let db_prefix = format!("{}.", self.db());
+        let sequence_ns = |ns: &str| -> bool {
+            ns.strip_prefix(db_prefix.as_str())
+                .is_some_and(Self::is_sequence_collection)
+        };
         // The sequences created since the savepoint, met in write order
-        // (a sequence's insert comes before any advance of it).
-        let created: std::cell::RefCell<HashSet<Vec<u8>>> = Default::default();
-        let id_key = |op: &Document, field: &str| -> Option<Vec<u8>> {
+        // (a sequence's insert comes before any advance of it), by
+        // namespace and key.
+        let created: std::cell::RefCell<HashSet<(String, Vec<u8>)>> = Default::default();
+        let id_key = |op: &Document, field: &str| -> Option<(String, Vec<u8>)> {
             let id = op.get_document(field).ok()?.get("_id")?.clone();
-            bson::to_vec(&bson::doc! { "k": id }).ok()
+            let ns = op.get_str("ns").ok()?.to_string();
+            Some((ns, bson::to_vec(&bson::doc! { "k": id }).ok()?))
         };
         // Everything written since the savepoint is undone -- a command (a
         // CREATE: the move refuses any other) included -- but a sequence's
@@ -39651,7 +41304,7 @@ impl PgHandler {
             if i < pos {
                 return true;
             }
-            if op.get_str("ns") != Ok(sequences.as_str()) {
+            if !op.get_str("ns").is_ok_and(sequence_ns) {
                 return false;
             }
             match op.get_str("op") {
@@ -40141,6 +41794,13 @@ impl PgHandler {
             if !opens {
                 self.warning("25P01", "there is no transaction in progress".into());
             }
+        } else if !opens
+            && !self
+                .in_transaction
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // Nothing to end (TBLOCK_STARTED): the same WARNING.
+            self.warning("25P01", "there is no transaction in progress".into());
         } else if nested {
             self.warning("25001", "there is already a transaction in progress".into());
         }
@@ -40211,6 +41871,7 @@ impl PgHandler {
             // A BEGIN inside a transaction is a WARNING in PostgreSQL, not an
             // error, and the existing transaction continues.
             TransactionControl::Begin(modes) => {
+                self.xact(|x, _| x.begin_block());
                 begin(&mut guard)?;
                 // The modes are SET through their GUCs' check hooks: a
                 // BEGIN continuing a transaction that has taken a snapshot
@@ -40222,6 +41883,7 @@ impl PgHandler {
             // Same statement, different word: the tag is what a client reads
             // back, and `START TRANSACTION` answers with its own.
             TransactionControl::Start(modes) => {
+                self.xact(|x, _| x.begin_block());
                 begin(&mut guard)?;
                 // The modes are SET through their GUCs' check hooks: a
                 // BEGIN continuing a transaction that has taken a snapshot
@@ -40231,6 +41893,11 @@ impl PgHandler {
                 ("START TRANSACTION", false)
             }
             TransactionControl::Commit { chain } => {
+                // The commit's trace comes ahead of anything it does.
+                self.xact(|x, env| {
+                    x.end_block();
+                    x.finish(env);
+                });
                 self.reset_transaction_gucs();
                 self.end_txn_gucs(true);
                 self.lo_close_all();
@@ -40295,6 +41962,10 @@ impl PgHandler {
                 ("COMMIT", chain)
             }
             TransactionControl::Rollback { chain } => {
+                self.xact(|x, env| {
+                    x.abort_block();
+                    x.finish(env);
+                });
                 self.reset_transaction_gucs();
                 self.end_txn_gucs(false);
                 self.lo_close_all();
@@ -40317,6 +41988,10 @@ impl PgHandler {
                 ("ROLLBACK", chain)
             }
             TransactionControl::Prepare(gid) => {
+                self.xact(|x, env| {
+                    x.prepare_block();
+                    x.finish(env);
+                });
                 self.reset_transaction_gucs();
                 self.end_txn_gucs(true);
                 self.implicit_extended
@@ -40363,7 +42038,10 @@ impl PgHandler {
         // autocommitted one by one.
         if chain {
             begin(&mut guard)?;
+            self.xact(|x, env| x.chain(env));
         }
+        // A BEGIN's finish makes the block the one in progress.
+        self.xact_finish();
 
         // Not `Execution`: pgwire tracks the transaction status that rides on
         // every `ReadyForQuery` from these two responses, and a plain
@@ -40378,10 +42056,7 @@ impl PgHandler {
 
     /// Raise a WARNING for the statement in flight (sent as `notice` is).
     pub(crate) fn warning(&self, sqlstate: &str, message: String) {
-        self.pending_notices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(ErrorInfo::new("WARNING".into(), sqlstate.into(), message));
+        self.queue_notice(ErrorInfo::new("WARNING".into(), sqlstate.into(), message));
         self.send_live_notices();
     }
 
@@ -40585,20 +42260,13 @@ impl PgHandler {
     }
 
     fn nextval_in_scope(&self, name: &str, count: usize) -> PgWireResult<Vec<i64>> {
-        let filter = bson::doc! { "_id": name };
-        let raw = self
-            .storage
-            .find_matching(self.db(), SEQUENCE_COLLECTION, &filter)
-            .map_err(|e| Self::storage_err("could not read the sequence", e))?;
-        let Some(raw) = raw.first() else {
+        let Some(seq) = self.sequence_doc_here(name)? else {
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42P01".into(), // undefined_table
                 format!("relation \"{name}\" does not exist"),
             ))));
         };
-        let seq: Document =
-            decode_doc(raw).map_err(|e| Self::storage_err("could not decode the sequence", e))?;
         let int = |key: &str| seq.get(key).and_then(bson_i64);
         let mut last = int("last_value").unwrap_or(1);
         let increment = int("increment").unwrap_or(1);
@@ -40651,21 +42319,7 @@ impl PgHandler {
             called = true;
         }
         if !values.is_empty() {
-            self.storage
-                .update_matching(
-                    self.db(),
-                    SEQUENCE_COLLECTION,
-                    &filter,
-                    &bson::doc! { "$set": { "last_value": last, "is_called": true } },
-                    false,
-                    false,
-                    &[],
-                    &secantus_core::vars::Vars::new(),
-                    None,
-                    None,
-                    false,
-                )
-                .map_err(|e| Self::storage_err("could not advance the sequence", e))?;
+            self.write_sequence_state(&seq, last, true, "could not advance the sequence")?;
         }
         Ok(values)
     }
@@ -41112,7 +42766,10 @@ impl PgHandler {
                         // NULLs against the default: first in the ascending
                         // comparator a descending order reverses.
                         let nulls_first = matches!(k.nulls, secantus_pgplan::Nulls::First);
-                        let later = later.iter().map(|k| k.field.clone()).collect();
+                        let later = later
+                            .iter()
+                            .map(|k| (k.field.clone(), !k.ascending))
+                            .collect();
                         Some((
                             k.field.clone(),
                             !k.ascending,
@@ -41873,6 +43530,15 @@ impl PgHandler {
             .map(|(t, _, _)| format!("{t}[]"))
     }
 
+    /// `format_type_be`'s name for a wire type: an array is named by its
+    /// element and `[]` (`integer[]`), never by its internal `_int4`.
+    fn format_wire_type(ty: &Type) -> String {
+        match ty.kind() {
+            postgres_types::Kind::Array(e) => format!("{}[]", Self::format_wire_type(e)),
+            _ => secantus_pgplan::display_type(ty.name()),
+        }
+    }
+
     /// The result type of one set-operation column, or 42804:
     /// PostgreSQL's `select_common_type` for the two sides. Both must be of
     /// one type category (`text UNION integer` is 42804); the left type stands
@@ -41898,8 +43564,8 @@ impl PgHandler {
                 "42804".into(), // datatype_mismatch
                 format!(
                     "{kind} types {} and {} cannot be matched",
-                    secantus_pgplan::display_type(left.name()),
-                    secantus_pgplan::display_type(right.name()),
+                    Self::format_wire_type(left),
+                    Self::format_wire_type(right),
                 ),
             )))
         };
@@ -41949,8 +43615,8 @@ impl PgHandler {
             "42846".into(), // cannot_coerce
             format!(
                 "{kind} could not convert type {} to {}",
-                secantus_pgplan::display_type(from.name()),
-                secantus_pgplan::display_type(to.name()),
+                Self::format_wire_type(from),
+                Self::format_wire_type(to),
             ),
         ))))
     }
@@ -42287,6 +43953,17 @@ impl PgHandler {
                 Ok((schema, rows))
             }
             Statement::SetOp(set) => self.set_op_rows(set),
+            // A CTE PostgreSQL does not inline runs once per execution, and
+            // every reference reads the rows it made (`ExecCteScan`'s shared
+            // tuplestore; RP-1158).
+            Statement::CteScan(cte) => {
+                if let Some(done) = cte_rows::get(cte.id) {
+                    return Ok(done);
+                }
+                let done = self.rows_with_schema(&cte.plan)?;
+                cte_rows::put(cte.id, done.clone());
+                Ok(done)
+            }
             Statement::Aggregate(agg) => {
                 let def = secantus_pgplan::aggregate_output_def(agg).map_err(|e| Self::err(&e))?;
                 let schema = def
@@ -42326,106 +44003,31 @@ impl PgHandler {
     /// one row as PostgreSQL has it. `ALL` keeps duplicates, and for INTERSECT
     /// / EXCEPT it keeps multiplicities -- `min(l, r)` and `l - r` copies.
     fn set_op_rows(&self, set: &secantus_pgplan::SetOpSelect) -> PgWireResult<SchemaAndRows> {
-        let (left_schema, left) = self.rows_with_schema(&set.left)?;
-        let (right_schema, right) = self.rows_with_schema(&set.right)?;
-        let op = match set.kind {
-            secantus_pgplan::SetOpKind::Union => "UNION",
-            secantus_pgplan::SetOpKind::Intersect => "INTERSECT",
-            secantus_pgplan::SetOpKind::Except => "EXCEPT",
+        Ok(self.set_op_rows_located(set)?.0)
+    }
+
+    /// `set_op_rows`, with where each output column is: the location of
+    /// the side's expression its common type was taken from, as
+    /// `transformSetOperationTree` gives a set operation's column to the
+    /// node above it (`None` when not known). The 42804 of two column types
+    /// that do not match points at the right side's column there, after
+    /// the left side and then the right side have been checked (RP-1087).
+    fn set_op_rows_located(
+        &self,
+        set: &secantus_pgplan::SetOpSelect,
+    ) -> PgWireResult<(SchemaAndRows, Vec<Option<i32>>)> {
+        let side_rows = |stmt: &Statement, planned: &[Option<i32>]| match stmt {
+            Statement::SetOp(inner) => self.set_op_rows_located(inner),
+            other => Ok((self.rows_with_schema(other)?, planned.to_vec())),
         };
-        if left_schema.len() != right_schema.len() {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".into(),
-                "42601".into(), // syntax_error
-                format!("each {op} query must have the same number of columns"),
-            ))));
-        }
-        // The column NAMES are the left side's; each TYPE is the two sides
-        // unified, which is also where mismatched types are refused.
-        // A constant side knows its own untyped columns (a bound parameter's
-        // value is typed); any other leaf side is read from the parse tree,
-        // which is where PostgreSQL decides a column is `unknown`.
-        let side = |stmt: &Statement, parsed: &[bool], own: fn(&Statement) -> Vec<bool>| {
-            if matches!(stmt, Statement::SelectConstant(_)) {
-                own(stmt)
-            } else {
-                parsed.to_vec()
-            }
-        };
-        let left_nulls = side(
-            &set.left,
-            &set.left_untyped.nulls,
-            Self::null_constant_columns,
-        );
-        let right_nulls = side(
-            &set.right,
-            &set.right_untyped.nulls,
-            Self::null_constant_columns,
-        );
-        let left_strs = side(
-            &set.left,
-            &set.left_untyped.strings,
-            Self::untyped_string_columns,
-        );
-        let right_strs = side(
-            &set.right,
-            &set.right_untyped.strings,
-            Self::untyped_string_columns,
-        );
-        let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
-        let mut schema = Vec::with_capacity(left_schema.len());
-        // The columns whose untyped literal side is read as the other side's
-        // type: (column, the side holding the literal is the left, type name).
-        let mut retype: Vec<(usize, bool, String)> = Vec::new();
-        // The columns whose typed side is converted to the unified type:
-        // (column, the left side, from type, to type).
-        let mut convert: Vec<(usize, bool, Type, Type)> = Vec::new();
-        for (i, (l, r)) in left_schema.iter().zip(&right_schema).enumerate() {
-            let ty = if flag(&right_nulls, i) {
-                l.datatype().clone()
-            } else if flag(&left_nulls, i) {
-                r.datatype().clone()
-            } else if flag(&right_strs, i) && !flag(&left_strs, i) {
-                if let Some(name) = Self::planner_type_name(l.datatype()) {
-                    retype.push((i, false, name));
-                }
-                l.datatype().clone()
-            } else if flag(&left_strs, i) && !flag(&right_strs, i) {
-                if let Some(name) = Self::planner_type_name(r.datatype()) {
-                    retype.push((i, true, name));
-                }
-                r.datatype().clone()
-            } else {
-                let ty = Self::unify_set_op_type(op, l.datatype(), r.datatype())?;
-                for (on_left, side) in [(true, l.datatype()), (false, r.datatype())] {
-                    if *side != ty {
-                        Self::check_set_op_conversion(op, side, &ty)?;
-                        convert.push((i, on_left, side.clone(), ty.clone()));
-                    }
-                }
-                ty
-            };
-            // `select_common_typmod`: the sides' shared modifier when both
-            // already have the column's type; an untyped literal side, or
-            // one converted to the common type, has none (RP-493).
-            let typed_mod = |f: &FieldInfo, untyped: bool| {
-                (!untyped && *f.datatype() == ty).then(|| f.type_modifier())
-            };
-            // A side of a domain is of the domain, which the common type
-            // keeps only when both sides are of it (RP-660).
-            let (ld, rd) = (
-                set.left_domains.get(i).cloned().flatten(),
-                set.right_domains.get(i).cloned().flatten(),
-            );
-            let typmod = match (
-                typed_mod(l, flag(&left_nulls, i) || flag(&left_strs, i)),
-                typed_mod(r, flag(&right_nulls, i) || flag(&right_strs, i)),
-            ) {
-                (Some(a), Some(b)) if a == b && ld == rd => a,
-                _ => -1,
-            };
-            schema.push(self.field_mod(l.name().to_string(), ty, typmod));
-        }
+        let ((left_schema, left), left_at) = side_rows(&set.left, &set.left_locations)?;
+        let ((right_schema, right), right_at) = side_rows(&set.right, &set.right_locations)?;
+        let SetOpTypes {
+            schema,
+            located,
+            retype,
+            convert,
+        } = self.set_op_types(set, &left_schema, &left_at, &right_schema, &right_at)?;
         let (mut left, mut right) = (left, right);
         if !retype.is_empty() {
             let tz = self.session_timezone();
@@ -42726,7 +44328,236 @@ impl PgHandler {
             };
             out.truncate(take);
         }
-        Ok((schema, out))
+        Ok(((schema, out), located))
+    }
+
+    /// The column types of a set operation from its two sides' schemas, as
+    /// `transformSetOperationTree` decides them for one node: the column
+    /// counts must agree (42601), each column's types unify
+    /// (`select_common_type`, 42804) and each side converts to the common
+    /// type (`coerce_to_common_type`, 42846), with where each output column
+    /// is for the node above. The 42804 / 42846 point at the side's column
+    /// (RP-1087). Used on the sides' rows when the set operation runs, and
+    /// on their descriptions when a statement only analyses it (RP-1089).
+    fn set_op_types(
+        &self,
+        set: &secantus_pgplan::SetOpSelect,
+        left_schema: &[FieldInfo],
+        left_at: &[Option<i32>],
+        right_schema: &[FieldInfo],
+        right_at: &[Option<i32>],
+    ) -> PgWireResult<SetOpTypes> {
+        let op = match set.kind {
+            secantus_pgplan::SetOpKind::Union => "UNION",
+            secantus_pgplan::SetOpKind::Intersect => "INTERSECT",
+            secantus_pgplan::SetOpKind::Except => "EXCEPT",
+        };
+        if left_schema.len() != right_schema.len() {
+            // At `exprLocation` of the right side's target list: its first
+            // column that has a location (none for a `VALUES` side).
+            let first = if right_at.is_empty() {
+                None
+            } else {
+                right_at
+                    .iter()
+                    .find(|l| **l != Some(-1))
+                    .copied()
+                    .unwrap_or(Some(-1))
+            };
+            Self::locate_set_op_error(first);
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".into(),
+                "42601".into(), // syntax_error
+                format!("each {op} query must have the same number of columns"),
+            ))));
+        }
+        // The column NAMES are the left side's; each TYPE is the two sides
+        // unified, which is also where mismatched types are refused.
+        // A constant side knows its own untyped columns (a bound parameter's
+        // value is typed); any other leaf side is read from the parse tree,
+        // which is where PostgreSQL decides a column is `unknown`.
+        let side = |stmt: &Statement, parsed: &[bool], own: fn(&Statement) -> Vec<bool>| {
+            if matches!(stmt, Statement::SelectConstant(_)) {
+                own(stmt)
+            } else {
+                parsed.to_vec()
+            }
+        };
+        let left_nulls = side(
+            &set.left,
+            &set.left_untyped.nulls,
+            Self::null_constant_columns,
+        );
+        let right_nulls = side(
+            &set.right,
+            &set.right_untyped.nulls,
+            Self::null_constant_columns,
+        );
+        let left_strs = side(
+            &set.left,
+            &set.left_untyped.strings,
+            Self::untyped_string_columns,
+        );
+        let right_strs = side(
+            &set.right,
+            &set.right_untyped.strings,
+            Self::untyped_string_columns,
+        );
+        let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+        let at = |v: &[Option<i32>], i: usize| v.get(i).copied().flatten();
+        // Where each output column is, for the set operation above this one.
+        let mut located = Vec::with_capacity(left_schema.len());
+        let mut schema = Vec::with_capacity(left_schema.len());
+        // The columns whose untyped literal side is read as the other side's
+        // type: (column, the side holding the literal is the left, type name).
+        let mut retype: Vec<(usize, bool, String)> = Vec::new();
+        // The columns whose typed side is converted to the unified type:
+        // (column, the left side, from type, to type).
+        let mut convert: Vec<(usize, bool, Type, Type)> = Vec::new();
+        for (i, (l, r)) in left_schema.iter().zip(right_schema).enumerate() {
+            // `select_common_type` keeps the left side's expression unless
+            // it takes the right side's type (an untyped left side, or a
+            // type the left casts to implicitly).
+            let (lat, rat) = (at(left_at, i), at(right_at, i));
+            let ty = if flag(&right_nulls, i) {
+                located.push(lat);
+                l.datatype().clone()
+            } else if flag(&left_nulls, i) {
+                located.push(rat);
+                r.datatype().clone()
+            } else if flag(&right_strs, i) && !flag(&left_strs, i) {
+                if let Some(name) = Self::planner_type_name(l.datatype()) {
+                    self.read_set_op_literal(&set.right_untyped, i, &name)?;
+                    retype.push((i, false, name));
+                }
+                located.push(lat);
+                l.datatype().clone()
+            } else if flag(&left_strs, i) && !flag(&right_strs, i) {
+                if let Some(name) = Self::planner_type_name(r.datatype()) {
+                    self.read_set_op_literal(&set.left_untyped, i, &name)?;
+                    retype.push((i, true, name));
+                }
+                located.push(rat);
+                r.datatype().clone()
+            } else {
+                let ty = Self::unify_set_op_type(op, l.datatype(), r.datatype())
+                    .inspect_err(|_| Self::locate_set_op_error(rat))?;
+                located.push(if *l.datatype() == ty { lat } else { rat });
+                for (on_left, side, side_at) in
+                    [(true, l.datatype(), lat), (false, r.datatype(), rat)]
+                {
+                    if *side != ty {
+                        // `coerce_to_common_type` refuses the side's own
+                        // expression.
+                        Self::check_set_op_conversion(op, side, &ty)
+                            .inspect_err(|_| Self::locate_set_op_error(side_at))?;
+                        convert.push((i, on_left, side.clone(), ty.clone()));
+                    }
+                }
+                ty
+            };
+            // `select_common_typmod`: the sides' shared modifier when both
+            // already have the column's type; an untyped literal side, or
+            // one converted to the common type, has none (RP-493).
+            let typed_mod = |f: &FieldInfo, untyped: bool| {
+                (!untyped && *f.datatype() == ty).then(|| f.type_modifier())
+            };
+            // A side of a domain is of the domain, which the common type
+            // keeps only when both sides are of it (RP-660).
+            let (ld, rd) = (
+                set.left_domains.get(i).cloned().flatten(),
+                set.right_domains.get(i).cloned().flatten(),
+            );
+            let typmod = match (
+                typed_mod(l, flag(&left_nulls, i) || flag(&left_strs, i)),
+                typed_mod(r, flag(&right_nulls, i) || flag(&right_strs, i)),
+            ) {
+                (Some(a), Some(b)) if a == b && ld == rd => a,
+                _ => -1,
+            };
+            schema.push(self.field_mod(l.name().to_string(), ty, typmod));
+        }
+        Ok(SetOpTypes {
+            schema,
+            located,
+            retype,
+            convert,
+        })
+    }
+
+    /// A set operation's output columns and where each is, decided as
+    /// parse analysis decides them, from each side's description: nothing
+    /// in it runs. PostgreSQL checks the sides' column counts and types in
+    /// `transformSetOperationTree`, so a statement that only analyses its
+    /// query refuses a mismatch too -- `explain` or `prepare ... as select
+    /// null::text union select 1` is 42804 at the `1` (RP-1089), where the
+    /// check ran only when the set operation executed -- and an `INSERT ...
+    /// SELECT` refuses it before any column is assigned (RP-1088). `None`
+    /// when a side
+    /// cannot be described without running it: the check is then left to
+    /// execution, which makes it on the sides' rows.
+    fn set_op_analysed(
+        &self,
+        set: &secantus_pgplan::SetOpSelect,
+    ) -> PgWireResult<Option<SetOpTypes>> {
+        let side = |stmt: &Statement, planned: &[Option<i32>]| match stmt {
+            Statement::SetOp(inner) => {
+                PgWireResult::Ok(self.set_op_analysed(inner)?.map(|t| (t.schema, t.located)))
+            }
+            other => match self.describe_planned(other.clone()) {
+                Ok(Some(fields)) => Ok(Some((fields, planned.to_vec()))),
+                // What execution would refuse, it refuses there.
+                Ok(None) | Err(_) => {
+                    let _ = secantus_pgplan::take_error_location();
+                    Ok(None)
+                }
+            },
+        };
+        let Some((left_schema, left_at)) = side(&set.left, &set.left_locations)? else {
+            return Ok(None);
+        };
+        let Some((right_schema, right_at)) = side(&set.right, &set.right_locations)? else {
+            return Ok(None);
+        };
+        self.set_op_types(set, &left_schema, &left_at, &right_schema, &right_at)
+            .map(Some)
+    }
+
+    /// Read a set-operation side's untyped string literal in column `i`
+    /// as the column's common type `name`, as `coerce_to_common_type`
+    /// does at parse analysis: the type's input function runs there, so
+    /// `explain`, `prepare` or `create view` of `select 'a' union select
+    /// 1` is 22P02 at the `'a'` (RP-1216), and it is refused before a
+    /// later column's 42804 (`transformSetOperationTree` coerces each
+    /// column in turn). Nothing to read when the parse tree does not have
+    /// the literal (a `*` side): the rows are read when the set operation
+    /// runs.
+    fn read_set_op_literal(
+        &self,
+        side: &secantus_pgplan::UntypedTargets,
+        i: usize,
+        name: &str,
+    ) -> PgWireResult<()> {
+        let Some(Some((text, location))) = side.literals.get(i) else {
+            return Ok(());
+        };
+        secantus_pgplan::cast_unknown_text_to(text, name, &self.session_timezone())
+            .map(|_| ())
+            .map_err(|e| {
+                secantus_pgplan::set_error_location(*location);
+                Self::err(&e)
+            })
+    }
+
+    /// Record where a set operation's 42804 points: the right side's
+    /// column, or no position at all where PostgreSQL has none (a `VALUES`
+    /// side). Not known: left to `error_position`.
+    fn locate_set_op_error(location: Option<i32>) {
+        match location {
+            Some(l) if l >= 0 => secantus_pgplan::set_error_location(l),
+            Some(_) => secantus_pgplan::set_error_unpositioned(),
+            None => {}
+        }
     }
 
     /// Every row of a row-producing statement as resolved values, in output
@@ -43256,6 +45087,9 @@ impl PgHandler {
     /// it, and that INSERT's lookup must not find the "no such table" the
     /// CTAS itself cached a moment earlier (see `CatalogCache`).
     fn execute(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
+        // The rows of the statement's materialised CTEs last as long as its
+        // execution (RP-1158).
+        let _ctes = cte_rows::Execution::enter();
         let out = self.execute_unflushed(stmt, max_rows);
         self.ssi_flush_unique(out)
     }
@@ -43611,6 +45445,8 @@ impl PgHandler {
             _ => None,
         };
         let command_ids = heap::command_ids(&stmt);
+        let closes = Self::row_write(&stmt);
+        let explains = matches!(stmt, Statement::Explain { .. });
         // The heap a row write reads and leaves (RP-069, RP-193): the pages
         // a sequential scan meets are pruned as it reads them, and the rows
         // a delete removes are its dead tuples.
@@ -43657,6 +45493,27 @@ impl PgHandler {
                 self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
                 command_ids,
             );
+            // `ExplainOnePlan` closes the statement EXPLAIN ANALYZE ran.
+            if explains {
+                self.closing_command
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // A client's row write that ran no other leaves its last
+            // `CommandCounterIncrement` to whatever ends its command.
+            if command_ids > 0 {
+                let first = self
+                    .command_advances
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    == 0;
+                let top_level = self
+                    .nested_statements
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0;
+                self.closing_command.store(
+                    closes && first && top_level,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
         if let (Some(table), Ok(_)) = (&written, &out) {
             if let Err(e) = self.check_deferrable_uniques(table) {
@@ -43918,11 +45775,10 @@ impl PgHandler {
                 if self.lookup(&def.name).is_some()
                     || self.views()?.iter().any(|(n, _)| *n == def.name)
                     || {
-                        // An index is named bare in its table's schema.
+                        // An index is named bare in its table's schema, and
+                        // a composite type is a relation too.
                         let (schema, bare) = secantus_pgplan::schemas::split_key(&def.name);
-                        self.index_owners(&bare)?
-                            .iter()
-                            .any(|t| secantus_pgplan::schemas::split_key(t).0 == schema)
+                        self.relation_exists_in(&schema, &bare)?
                     }
                 {
                     // `IF NOT EXISTS` is a NO-OP on an existing table, tag and
@@ -43939,36 +45795,17 @@ impl PgHandler {
                     ))));
                 }
                 // The table's name is also its ROW TYPE's, so it must be free
-                // as a type IN ITS SCHEMA. Measured on 16: over a composite
-                // (which is a relation too) it is 42P07; over an enum or a
-                // range it is 42710 with the hint. A built-in type is in
-                // `pg_catalog`, so `create table int4 (...)` or `tid` is a
-                // new type in `public` and succeeds (15.19).
-                if self.composite_keyed(&def.name)? {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42P07".into(),
-                        format!("relation \"{}\" already exists", def.name),
-                    ))));
+                // as a type IN ITS SCHEMA (42710 with the hint). A built-in
+                // type is in `pg_catalog`, so `create table int4 (...)` or
+                // `tid` is a new type in `public` and succeeds (15.19).
+                // `transformCreateStmt` makes a serial or identity column's
+                // sequence ahead of the table, so it is what is refused.
+                if let Some(seq) = def.columns.iter().find_map(|c| c.sequence.as_deref()) {
+                    let schema = secantus_pgplan::schemas::split_key(&def.name).0;
+                    let seq = secantus_pgplan::schemas::split_key(seq).1;
+                    Self::refuse_catalog_relation(&schema, &seq)?;
                 }
-                if self.enums()?.iter().any(|(n, _, _)| *n == def.name)
-                    || self.ranges()?.iter().any(|(n, _, _)| *n == def.name)
-                {
-                    let mut info = ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(),
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&def.name)
-                        ),
-                    );
-                    info.hint = Some(
-                        "A relation has an associated type of the same name, so you must \
-                         use a name that doesn't conflict with any existing type."
-                            .into(),
-                    );
-                    return Err(PgWireError::UserError(Box::new(info)));
-                }
+                let shell = self.check_new_relation_type_name(&def.name)?;
                 // A column may not be typed as a SHELL: 42704 `is only a
                 // shell` (measured on 16), the same refusal a cast gets.
                 for col in &def.columns {
@@ -44017,6 +45854,7 @@ impl PgHandler {
                 }
                 // The creating role owns the table.
                 def.extra.insert("owner", self.current_role_name());
+                let shell_oid = self.take_shell(shell)?;
                 self.storage
                     .create_collection(self.db(), &def.name)
                     .map_err(|e| Self::storage_err("could not create the table", e))?;
@@ -44055,8 +45893,7 @@ impl PgHandler {
                             // Drawn before the table's, as PostgreSQL makes
                             // a serial's sequence first (RP-137).
                             doc.insert("oid", self.mint_global_oids(1)?);
-                            return encode_doc(&doc)
-                                .map_err(|e| Self::storage_err("could not encode a sequence", e));
+                            return Ok(doc);
                         };
                         // The bounds a sequence of the column's type takes by
                         // default, for the direction its increment runs.
@@ -44091,8 +45928,7 @@ impl PgHandler {
                         };
                         let mut doc = Self::new_sequence_doc(seq, &options)?;
                         doc.insert("oid", self.mint_global_oids(1)?);
-                        encode_doc(&doc)
-                            .map_err(|e| Self::storage_err("could not encode a sequence", e))
+                        Ok(doc)
                     })
                     .collect::<PgWireResult<Vec<_>>>()?;
                 if !sequences.is_empty() {
@@ -44102,22 +45938,11 @@ impl PgHandler {
                     // otherwise collide on `_id`.
                     for seq in def.columns.iter().filter_map(|c| c.sequence.as_deref()) {
                         self.note_txn_sequence(seq);
-                        self.storage
-                            .delete_matching(
-                                self.db(),
-                                SEQUENCE_COLLECTION,
-                                &bson::doc! { "_id": seq },
-                                0,
-                                &secantus_core::vars::Vars::new(),
-                                None,
-                            )
-                            .map_err(|e| Self::storage_err("could not reset a sequence", e))?;
+                        self.drop_sequence_storage(seq, "could not reset a sequence")?;
                     }
-                    self.insert_checked(
-                        SEQUENCE_COLLECTION,
-                        sequences,
-                        "could not record a sequence",
-                    )?;
+                    for doc in sequences {
+                        self.create_sequence_storage(doc, "could not record a sequence")?;
+                    }
                 }
                 // The table's ROW TYPE: a composite of its columns, in the
                 // type catalog like any other so `'(foo)'::mytype`,
@@ -44126,7 +45951,11 @@ impl PgHandler {
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
                 let relid = self.mint_composite_oid()?;
-                let oid = self.mint_composite_oid()?;
+                // A shell's oid goes on to the row type that completes it.
+                let oid = match shell_oid {
+                    Some(oid) => oid,
+                    None => self.mint_composite_oid()?,
+                };
                 let (field_docs, widths) = Self::row_type_fields(&def);
                 let row_type = bson::doc! {
                     "_id": &def.name,
@@ -44199,9 +46028,17 @@ impl PgHandler {
                     let bare = table.rsplit('.').next().unwrap_or(&table);
                     self.statement_rule_refusal('m', bare, "_RETURN", 0)?;
                 }
-                if self.lookup(&table).is_some() {
+                // `CreateTableAsRelExists`: any relation, in its schema.
+                let (schema, bare) = secantus_pgplan::schemas::split_key(&table);
+                if self.relation_exists_in(&schema, &bare)? {
                     if if_not_exists {
-                        return Ok(vec![Response::Execution(Tag::new("CREATE TABLE AS"))]);
+                        return Ok(vec![Response::Execution(Tag::new(
+                            if matview_sql.is_some() {
+                                "CREATE MATERIALIZED VIEW"
+                            } else {
+                                "CREATE TABLE AS"
+                            },
+                        ))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -44286,6 +46123,9 @@ impl PgHandler {
                 }
                 let targets: Vec<String> = def.columns.iter().map(|c| c.name.clone()).collect();
                 let written_width = targets.len();
+                // `intorel_startup` makes the table, and so checks its name
+                // as a type's, before the query runs.
+                self.check_new_relation_type_name(&table)?;
                 // The rows are read BEFORE the table exists so a query that
                 // fails leaves nothing behind, as PostgreSQL's single
                 // transaction would.
@@ -44670,14 +46510,11 @@ impl PgHandler {
                 self.refuse_in_transaction_block("DROP DATABASE")?;
                 let Some(info) = self.databases.lookup(&self.storage, &name)? else {
                     if if_exists {
-                        self.pending_notices
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(ErrorInfo::new(
-                                "NOTICE".into(),
-                                "00000".into(),
-                                format!("database \"{name}\" does not exist, skipping"),
-                            ));
+                        self.queue_notice(ErrorInfo::new(
+                            "NOTICE".into(),
+                            "00000".into(),
+                            format!("database \"{name}\" does not exist, skipping"),
+                        ));
                         return Ok(vec![Response::Execution(Tag::new("DROP DATABASE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -45038,34 +46875,26 @@ impl PgHandler {
             } => {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t`) is a distinct type
-                // from a bare `t`; unqualified lands in `public`. A duplicate is
-                // 42710, checked per (schema, name): a composite collides only
-                // with another composite in the same schema, and an unqualified
-                // name additionally collides with an enum or builtin (those live
-                // in the default search_path).
+                // from a bare `t`; unqualified lands in `public`. Its name
+                // must be free as a type's (42710), then, a composite being
+                // a relation too, as a relation's (42P07).
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
-                let composite_dup = self
-                    .composites_with_schema()?
-                    .iter()
-                    .any(|(s, n, _, _)| *s == schema_name && *n == name);
                 let unqualified = schema.is_none();
-                let taken = composite_dup
-                    || (unqualified
-                        && (self.enums()?.iter().any(|(n, _, _)| *n == name)
-                            || Self::builtin_name_taken(&name)));
-                if taken {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(),
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if unqualified && Self::builtin_name_taken(&name) {
+                    return Err(Self::type_exists(&name));
                 }
+                let shell = self.check_new_type_name(&schema_name, &name)?;
+                let relname = secantus_pgplan::pgtypes::user_type_catalog_name(&name);
+                if self.relation_exists_in(&schema_name, relname)? {
+                    return Err(Self::user_error(
+                        "42P07",
+                        format!("relation \"{relname}\" already exists"),
+                    ));
+                }
+                Self::refuse_catalog_relation(&schema_name, relname)?;
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
-                let oid = self.mint_composite_oid()?;
+                let oid = self.complete_shell(shell, || self.mint_composite_oid())?;
                 // Fields as the Python server writes them: [name, tag, null].
                 let field_docs: Vec<Bson> = fields
                     .iter()
@@ -45127,33 +46956,15 @@ impl PgHandler {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t AS RANGE`) is a
                 // distinct type from a bare `t`; unqualified lands in `public`.
-                // A duplicate is 42710, checked per (schema, name): a range
-                // collides with another range in the same schema, and an
-                // unqualified name additionally collides with a composite, enum
-                // or builtin (those live in the default search_path).
+                // Its name, and its multirange's, must be free (42710).
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
-                let unqualified = schema.is_none();
-                let range_dup = self
-                    .ranges_with_schema()?
-                    .iter()
-                    .any(|(s, n, _, _)| *s == schema_name && *n == name);
-                let taken = range_dup
-                    || (unqualified
-                        && (self.composites()?.iter().any(|(n2, _, _)| *n2 == name)
-                            || self.enums()?.iter().any(|(n2, _, _)| *n2 == name)
-                            || Self::builtin_name_taken(&name)));
-                if taken {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(),
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if schema.is_none() && Self::builtin_name_taken(&name) {
+                    return Err(Self::type_exists(&name));
                 }
+                let shell = self.check_new_type_name(&schema_name, &name)?;
+                self.check_multirange_name(&schema_name, &name)?;
                 self.ensure_collection(Self::RANGE_COLLECTION)?;
-                let oid = self.mint_range_oid()?;
+                let oid = self.complete_shell(shell, || self.mint_range_oid())?;
                 // `_id` is keyed on (schema, name) so a bare `t` and a `schema.t`
                 // do not collide; `range` stays the BARE name (pg_type.typname is
                 // unqualified, as in PostgreSQL).
@@ -45182,19 +46993,19 @@ impl PgHandler {
                 // 16). It exists so `CREATE FUNCTION ... RETURNS "a-b"` can
                 // name it; a value cannot be cast to it until the full
                 // CREATE TYPE completes it.
+                // `DefineType` asks this before it looks at the name.
+                if !self.is_superuser(&self.current_role_name()) {
+                    return Err(Self::user_error(
+                        "42501",
+                        "must be superuser to create a base type".into(),
+                    ));
+                }
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
                 let id_key = Self::type_resolution(&schema_name, &name);
-                let taken = self.base_type_named(&id_key)?.is_some()
-                    || (schema.is_none() && self.type_name_taken(&name)?);
-                if taken {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(), // duplicate_object
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if (schema.is_none() && Self::builtin_name_taken(&name))
+                    || self.type_name_held(&schema_name, &name)?.is_some()
+                {
+                    return Err(Self::type_exists(&name));
                 }
                 self.ensure_collection(Self::BASE_TYPE_COLLECTION)?;
                 let oid = self.mint_base_type_oid()?;
@@ -45221,6 +47032,13 @@ impl PgHandler {
                 // (42710 + hint), both I/O functions must be named (42P17),
                 // each must exist with the exact signature (42883), and each
                 // must return the right type (42P17).
+                // `DefineType` asks this before it looks at the name.
+                if !self.is_superuser(&self.current_role_name()) {
+                    return Err(Self::user_error(
+                        "42501",
+                        "must be superuser to create a base type".into(),
+                    ));
+                }
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
                 let id_key = Self::type_resolution(&schema_name, &name);
                 let quoted = secantus_pgplan::scalar::quote_identifier(&name);
@@ -45237,15 +47055,10 @@ impl PgHandler {
                     }
                     Some(b) => b,
                     None => {
-                        if schema.is_none() && self.type_name_taken(&name)? {
-                            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                                "ERROR".into(),
-                                "42710".into(),
-                                format!(
-                                    "type \"{}\" already exists",
-                                    secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                                ),
-                            ))));
+                        if (schema.is_none() && Self::builtin_name_taken(&name))
+                            || self.type_name_held(&schema_name, &name)?.is_some()
+                        {
+                            return Err(Self::type_exists(&name));
                         }
                         // 42710 (not 42704) with a hint: measured on 16.
                         let mut info = ErrorInfo::new(
@@ -46048,34 +47861,16 @@ impl PgHandler {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t AS ENUM`) is a
                 // distinct type from a bare `t`; unqualified lands in `public`.
-                // A duplicate is 42710, distinct from a table's 42P07, checked
-                // per (schema, name): an enum collides with another enum in the
-                // same schema, and an unqualified name additionally collides with
-                // a builtin (`create type text as enum ...` is the same refusal).
+                // A duplicate is 42710, distinct from a table's 42P07; a
+                // grammar spelling collides in `public` too.
                 let schema_name = schema.clone().unwrap_or_else(|| "public".to_string());
-                let unqualified = schema.is_none();
-                let enum_dup = self
-                    .enums_with_schema()?
-                    .iter()
-                    .any(|(s, n, _, _)| *s == schema_name && *n == name);
-                let exists = enum_dup
-                    || (unqualified
-                        && (Self::builtin_name_taken(&name)
-                            || self.composites()?.iter().any(|(n, _, _)| *n == name)
-                            || self.ranges()?.iter().any(|(n, _, _)| *n == name)));
-                if exists {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42710".into(), // duplicate_object
-                        format!(
-                            "type \"{}\" already exists",
-                            secantus_pgplan::pgtypes::user_type_catalog_name(&name)
-                        ),
-                    ))));
+                if schema.is_none() && Self::builtin_name_taken(&name) {
+                    return Err(Self::type_exists(&name));
                 }
+                let shell = self.check_new_type_name(&schema_name, &name)?;
                 self.ensure_collection(Self::ENUM_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
-                let oid = self.mint_enum_oid()?;
+                let oid = self.complete_shell(shell, || self.mint_enum_oid())?;
                 let id_key = Self::type_resolution(&schema_name, &name);
                 let doc = bson::doc! {
                     "_id": &id_key,
@@ -46470,13 +48265,7 @@ impl PgHandler {
                         format!("relation \"{table}\" does not exist"),
                     ))));
                 };
-                if self.lookup(&to).is_some() {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42P07".into(), // duplicate_table
-                        format!("relation \"{to}\" already exists"),
-                    ))));
-                }
+                self.check_relation_rename(&to)?;
                 self.storage
                     .rename_collection(self.db(), &table, self.db(), &to, false)
                     .map_err(|e| Self::storage_err("could not rename the table", e))?;
@@ -46631,24 +48420,24 @@ impl PgHandler {
                         format!("relation \"{name}\" already exists"),
                     ))));
                 }
-                if self.lookup(&name).is_some() {
+                let (schema, bare) = secantus_pgplan::schemas::split_key(&name);
+                if self.relation_exists_in(&schema, &bare)? {
+                    if if_not_exists {
+                        return Ok(vec![Response::Execution(Tag::new("CREATE SEQUENCE"))]);
+                    }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
                         "42P07".into(),
                         format!("relation \"{name}\" already exists"),
                     ))));
                 }
+                // A sequence makes no type, but its name is checked as one.
+                self.check_new_relation_type_name(&name)?;
                 let _ = temp;
                 let mut doc = Self::new_sequence_doc(&name, &options)?;
                 doc.insert("oid", self.mint_global_oids(1)?);
                 doc.insert("owner", self.current_role_name());
-                let bytes = encode_doc(&doc)
-                    .map_err(|e| Self::storage_err("could not encode the sequence", e))?;
-                self.insert_checked(
-                    SEQUENCE_COLLECTION,
-                    vec![bytes],
-                    "could not create the sequence",
-                )?;
+                let doc = self.create_sequence_storage(doc, "could not create the sequence")?;
                 // Planning reads the catalog outside the transaction, so a
                 // sequence this block created is named to it by the overlay
                 // (`'s'::regclass`, `pg_table_is_visible`).
@@ -46673,9 +48462,11 @@ impl PgHandler {
                         format!("relation \"{name}\" does not exist"),
                     ))));
                 };
+                let before = (
+                    doc.get("last_value").and_then(bson_i64),
+                    doc.get_bool("is_called").ok(),
+                );
                 Self::apply_sequence_options(&mut doc, &options)?;
-                let bytes = encode_doc(&doc)
-                    .map_err(|e| Self::storage_err("could not encode the sequence", e))?;
                 self.storage
                     .delete_matching(
                         self.db(),
@@ -46687,11 +48478,20 @@ impl PgHandler {
                     )
                     .map_err(|e| Self::storage_err("could not alter the sequence", e))?;
                 self.note_txn_sequence(&name);
-                self.insert_checked(
-                    SEQUENCE_COLLECTION,
-                    vec![bytes],
-                    "could not alter the sequence",
-                )?;
+                self.insert_sequence_catalog(&doc, "could not alter the sequence")?;
+                // A RESTART moves the state, in the sequence's own relation.
+                let after = (
+                    doc.get("last_value").and_then(bson_i64),
+                    doc.get_bool("is_called").ok(),
+                );
+                if after != before {
+                    self.write_sequence_state(
+                        &doc,
+                        after.0.unwrap_or(1),
+                        after.1.unwrap_or(false),
+                        "could not alter the sequence",
+                    )?;
+                }
                 Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))])
             }
 
@@ -46718,16 +48518,7 @@ impl PgHandler {
                             format!("sequence \"{name}\" does not exist"),
                         ))));
                     }
-                    self.storage
-                        .delete_matching(
-                            self.db(),
-                            SEQUENCE_COLLECTION,
-                            &bson::doc! { "_id": name },
-                            0,
-                            &secantus_core::vars::Vars::new(),
-                            None,
-                        )
-                        .map_err(|e| Self::storage_err("could not drop the sequence", e))?;
+                    self.drop_sequence_storage(name, "could not drop the sequence")?;
                     self.note_uncommitted_type(SEQUENCE_COLLECTION, name, None);
                     self.note_txn_sequence(name);
                     self.drop_object_acl("sequence", name)?;
@@ -46737,10 +48528,26 @@ impl PgHandler {
 
             // A join's rows are only ever materialised as another query's
             // source; there is nothing to run on their own.
-            Statement::JoinRows(_) => Err(Self::err(&PlanError::Internal(
-                "a join source reached execution on its own".into(),
+            Statement::JoinRows(_) | Statement::CteScan(_) => Err(Self::err(&PlanError::Internal(
+                "a join or CTE source reached execution on its own".into(),
             ))),
             Statement::Explain { inner, options } => {
+                // `ExplainQuery` parse-analyses the query before planning
+                // it: a set operation's sides that do not match are refused
+                // with or without ANALYZE (RP-1089).
+                if let Statement::SetOp(set) = inner.as_ref() {
+                    self.set_op_analysed(set)?;
+                }
+                // A LEFT JOIN nothing reads, to a table unique on its ON's
+                // columns: `remove_useless_joins` plans the query without
+                // it (RP-1060).
+                if let Some(r) = options
+                    .join_removals
+                    .iter()
+                    .find(|r| self.unique_index_fixed(&r.table, &r.fixed))
+                {
+                    return self.execute_statement((*r.removed).clone(), max_rows);
+                }
                 // An IN / EXISTS whose inner side is unique on its column:
                 // `reduce_unique_semijoins` plans the inner join (RP-411).
                 if let Some(joined) = options.semi_join.as_ref().and_then(|sj| {
@@ -46750,6 +48557,8 @@ impl PgHandler {
                 }) {
                     return self.execute_statement((**joined).clone(), max_rows);
                 }
+                // Only the CTEs this statement's trees draw (RP-1158).
+                drop(explain::take_cte_plans());
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _join_exprs = scan_estimate::explain_join_exprs(&options.join_expr_quals);
@@ -46779,14 +48588,93 @@ impl PgHandler {
                 };
                 // The tree of the order the search keeps (RP-919); its
                 // estimates come from the written one below.
-                let (reordered, cond_from) = match inner.as_ref() {
+                let (mut reordered, cond_from) = match inner.as_ref() {
                     Statement::Select(sel) => match self.reorder_nest_loop_chain(sel) {
                         Some((s, from)) => (Some(Statement::Select(s)), Some(from)),
                         None => (None, None),
                     },
                     _ => (None, None),
                 };
+                // A chain of three tables in the plan the join order search
+                // picks, each join's condition as it prints (RP-1059).
+                // VERBOSE's and ANALYZE's lists follow the written chain.
+                let mut chain_conds: Option<Vec<String>> = None;
+                // Its merge joins, drawn on the tree below.
+                let mut chain_merge: Option<explain::ChainMerges> = None;
+                if let (None, Statement::Select(sel)) = (&reordered, inner.as_ref()) {
+                    // A LEFT join of a table to an inner pair that
+                    // `price_nested_outer_join` prices (RP-978) is drawn by
+                    // it in its cheapest path's order, priced: the search
+                    // over analysed tables (RP-1059) would draw the same
+                    // order unpriced.
+                    let nested_priced = || {
+                        let mut written = explain::plan_tree(&inner, &chooser);
+                        self.price_nested_outer_join(sel, &mut written, &options.join_conds)
+                    };
+                    if !options.verbose && !options.analyze && !nested_priced() {
+                        if let Some((s, conds, merge)) =
+                            self.reorder_three_table_chain(sel, &options.join_conds)
+                        {
+                            reordered = Some(Statement::Select(s));
+                            chain_conds = Some(conds);
+                            chain_merge = merge;
+                        }
+                    }
+                }
+                // A chain drawn as written, its joins' conditions derived
+                // from the equivalence class its ONs make (RP-1057,
+                // RP-1061); hash joins only, checked on the tree below.
+                let mut class_conds = match (&reordered, &chain_conds, inner.as_ref()) {
+                    (None, None, Statement::Select(sel)) => {
+                        self.class_chain_conds(sel, &options.join_conds)
+                    }
+                    _ => None,
+                };
                 let mut tree = explain::plan_tree(reordered.as_ref().unwrap_or(&inner), &chooser);
+                if let Some(m) = &chain_merge {
+                    if !explain::merge_chain_joins(&mut tree, m) {
+                        // Drawn as written when the tree is not the
+                        // chain's (`reorder_three_table_chain`), its
+                        // conditions as `class_conds` above derives them.
+                        tree = explain::plan_tree(&inner, &chooser);
+                        chain_conds = None;
+                        class_conds = match inner.as_ref() {
+                            Statement::Select(sel) => {
+                                self.class_chain_conds(sel, &options.join_conds)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                // A removed join's relation stays in the range table
+                // (RP-1060): the group keys print qualified.
+                if options.joins_removed {
+                    if let Statement::Aggregate(agg) = inner.as_ref() {
+                        if agg.sub.is_none() && !agg.table.is_empty() {
+                            let alias = options
+                                .scan_alias
+                                .clone()
+                                .unwrap_or_else(|| explain::display_alias(&agg.table));
+                            explain::qualify_group_keys(&mut tree, &alias);
+                        }
+                    }
+                }
+                // A comma join's WHERE equality is then one of the class's
+                // clauses, never a Join Filter of its own (RP-1154).
+                let mut class_takes_where: Option<Vec<String>> = None;
+                if class_conds.is_some() && explain::joins_all_hash(&tree) {
+                    chain_conds = class_conds;
+                    if let Statement::Select(sel) = inner.as_ref() {
+                        if let Some(Statement::JoinRows(j)) =
+                            sel.sub.as_ref().map(|s| s.plan.as_ref())
+                        {
+                            if !j.where_equalities.is_empty() {
+                                class_takes_where =
+                                    Some(scan_estimate::equality_texts(&j.where_equalities));
+                            }
+                        }
+                    }
+                }
                 // Each join's `Inner Unique` (RP-353): a unique index of
                 // the inner table that is immediate, has no WHERE and keys
                 // only plain columns, every one fixed by the join's clauses
@@ -47035,38 +48923,168 @@ impl PgHandler {
                                 let mut seen = std::collections::HashSet::new();
                                 sel.columns.iter().all(|(_, f)| seen.insert(f))
                             }
-                            && !self
+                            // Over an indexed table, a column the WHERE
+                            // may fix by an equality sorts by fewer keys
+                            // (`pathkey_is_redundant`): not modelled.
+                            && (!self
                                 .index_relations()
                                 .iter()
-                                .any(|ix| ix.table.name == sel.table);
-                        if (sorted
-                            || limited
-                            || sorted_limited
-                            || distinct
-                            || tree.children.is_empty() && tree.name.starts_with("Seq Scan on "))
+                                .any(|ix| ix.table.name == sel.table)
+                                || sel.columns.iter().all(|(_, f)| {
+                                    let mut named = Vec::new();
+                                    filter_fields(&sel.filter, &mut named).is_some()
+                                        && !named.contains(f)
+                                        && !options.init_plans.iter().any(|ip| {
+                                            ip.field == *f
+                                                && ip.op == secantus_pgplan::colstats::Op::Eq
+                                        })
+                                }));
+                        // The order an ORDER BY asks an index for, where it
+                        // is one a B-tree gives, forwards or backwards.
+                        let one_way = sel.order.iter().all(|k| {
+                            use secantus_pgplan::Nulls;
+                            k.ascending == sel.order[0].ascending
+                                && k.nulls
+                                    == if k.ascending {
+                                        Nulls::Last
+                                    } else {
+                                        Nulls::First
+                                    }
+                        });
+                        // Another order shares only an index's first key:
+                        // an Incremental Sort, not modelled.
+                        let order_known = !(sorted || sorted_limited)
+                            || one_way
+                            || sel
+                                .order
+                                .first()
+                                .is_none_or(|k| !self.index_leads_with(&sel.table, &k.field));
+                        if order_known
+                            && (sorted
+                                || limited
+                                || sorted_limited
+                                || distinct
+                                || tree.children.is_empty()
+                                    && tree.name.starts_with("Seq Scan on "))
                             && sel.sub.is_none()
                             && sel.series.is_none()
                             && sel.join.is_none()
                             && sel.windows.is_empty()
                         {
-                            let quals: Vec<(String, secantus_pgplan::colstats::Op)> = options
-                                .init_plans
-                                .iter()
-                                .map(|ip| (ip.field.clone(), ip.op))
-                                .collect();
-                            let scan = scan_estimate::target_cost(sel).and_then(
+                            let want = scan_estimate::PathWant {
+                                limit: limited.then(|| {
+                                    (sel.limit.map_or(0, |n| n.max(1)) + sel.offset.max(0)) as f64
+                                }),
+                                order: if distinct {
+                                    sel.columns.iter().map(|(_, f)| f.clone()).collect()
+                                } else if one_way && (sorted || sorted_limited) {
+                                    sel.order.iter().map(|k| k.field.clone()).collect()
+                                } else {
+                                    Vec::new()
+                                },
+                                floor: false,
+                            };
+                            // The scan's path, and each index scan already
+                            // in the order wanted, the select list computed
+                            // on every one.
+                            let path = scan_estimate::target_cost(sel).and_then(
                                 |(cost, width, fields)| {
-                                    let (startup, total, rows, w) = self.init_plan_scan_estimate(
-                                        &sel.table,
-                                        &sel.filter,
-                                        &quals,
-                                        &fields,
-                                    )?;
-                                    Some((startup, total + cost * rows, rows, w + width))
+                                    let (((startup, total, rows, w), index, ordered), floor) = self
+                                        .init_plan_scan_path(
+                                            &sel.table,
+                                            &sel.filter,
+                                            &options.init_plans,
+                                            &fields,
+                                            &scan_estimate::computed_reads(sel),
+                                            &want,
+                                        )?;
+                                    let ordered: Vec<(
+                                        scan_estimate::Estimate,
+                                        scan_estimate::ScanIndex,
+                                    )> = ordered
+                                        .into_iter()
+                                        .map(|((s, t), path)| {
+                                            ((s, t + cost * rows, rows, w + width), path)
+                                        })
+                                        .collect();
+                                    let scan = (startup, total + cost * rows, rows, w + width);
+                                    Some((scan, index, ordered, floor))
                                 },
                             );
-                            let top = if sorted {
-                                tree.children[0].estimate = scan;
+                            let scan = path.as_ref().map(|(e, ..)| *e);
+                            let (index, ordered, floor) = match path {
+                                Some((_, index, ordered, floor)) => (index, ordered, floor),
+                                None => (None, Vec::new(), false),
+                            };
+                            let work_mem = self.kb_setting("work_mem", 4096);
+                            let count = sel.limit.map_or(0, |n| n.max(1));
+                            // The index scan that replaces the Sort, its
+                            // order the ORDER BY's (`create_ordered_paths`;
+                            // under a Limit, each limited).
+                            let presorted =
+                                scan.filter(|_| sorted || sorted_limited).and_then(|e| {
+                                    let over = |e| {
+                                        if sorted_limited {
+                                            scan_estimate::limit_estimate(e, sel.offset, count)
+                                        } else {
+                                            e
+                                        }
+                                    };
+                                    let bound = match sel.limit {
+                                        Some(n) if sorted_limited && n >= 0 => {
+                                            (sel.offset + n.max(1)) as f64
+                                        }
+                                        _ => -1.0,
+                                    };
+                                    let sort = over(scan_estimate::bounded_sort_estimate(
+                                        e, work_mem, bound,
+                                    ));
+                                    ordered
+                                        .iter()
+                                        .filter(|(e, _)| {
+                                            let (s, t, _, _) = over(*e);
+                                            scan_estimate::presorted_wins((s, t), sort)
+                                        })
+                                        .min_by(|(a, _), (b, _)| {
+                                            let (a, b) = (over(*a), over(*b));
+                                            a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0))
+                                        })
+                                        .cloned()
+                                });
+                            // A floor that wins: its scan's true cost, and
+                            // so the plan, is not modelled.
+                            let scan = scan.filter(|_| !(floor && presorted.is_some()));
+                            let presorted = presorted.filter(|_| !floor);
+                            let draw = |node: &mut explain::PlanNode| {
+                                if scan.is_some() {
+                                    explain::scan_path_node(node, index.clone(), &sel.table);
+                                }
+                                node.estimate = scan;
+                            };
+                            let top = if let Some((e, path)) = presorted {
+                                let mut node = if sorted_limited {
+                                    tree.children[0].children.remove(0)
+                                } else {
+                                    tree.children.remove(0)
+                                };
+                                explain::scan_path_node(&mut node, Some(path), &sel.table);
+                                if !sel.order[0].ascending {
+                                    node.name = node.name.replacen(
+                                        " Scan using ",
+                                        " Scan Backward using ",
+                                        1,
+                                    );
+                                }
+                                if sorted_limited {
+                                    node.estimate = Some(e);
+                                    tree.children[0] = node;
+                                    Some(scan_estimate::limit_estimate(e, sel.offset, count))
+                                } else {
+                                    tree = node;
+                                    Some(e)
+                                }
+                            } else if sorted {
+                                draw(&mut tree.children[0]);
                                 scan.map(|e| {
                                     scan_estimate::sort_estimate(
                                         e,
@@ -47074,8 +49092,7 @@ impl PgHandler {
                                     )
                                 })
                             } else if sorted_limited {
-                                tree.children[0].children[0].estimate = scan;
-                                let count = sel.limit.map_or(0, |n| n.max(1));
+                                draw(&mut tree.children[0].children[0]);
                                 let bound = match sel.limit {
                                     Some(n) if n >= 0 => (sel.offset + n.max(1)) as f64,
                                     _ => -1.0,
@@ -47090,14 +49107,8 @@ impl PgHandler {
                                 tree.children[0].estimate = sort;
                                 sort.map(|e| scan_estimate::limit_estimate(e, sel.offset, count))
                             } else if limited {
-                                tree.children[0].estimate = scan;
-                                scan.map(|e| {
-                                    scan_estimate::limit_estimate(
-                                        e,
-                                        sel.offset,
-                                        sel.limit.map_or(0, |n| n.max(1)),
-                                    )
-                                })
+                                draw(&mut tree.children[0]);
+                                scan.map(|e| scan_estimate::limit_estimate(e, sel.offset, count))
                             } else if distinct {
                                 let fields: Vec<String> =
                                     sel.columns.iter().map(|(_, f)| f.clone()).collect();
@@ -47108,12 +49119,8 @@ impl PgHandler {
                                         &fields,
                                         Some(e.2),
                                     )?;
-                                    let work_mem = self.kb_setting("work_mem", 4096);
-                                    let unique = scan_estimate::unique_estimate(
-                                        scan_estimate::sort_estimate(e, work_mem),
-                                        fields.len(),
-                                        groups,
-                                    );
+                                    // A Unique over a Sort, or straight over
+                                    // an index scan in the columns' order.
                                     let hashed = scan_estimate::hashed_distinct_estimate(
                                         e,
                                         fields.len(),
@@ -47121,10 +49128,20 @@ impl PgHandler {
                                     );
                                     // `add_path`'s fuzz factor: within 1%
                                     // either may be kept, so neither is.
-                                    (hashed.1 * 1.01 < unique.1).then_some(hashed)
+                                    std::iter::once(scan_estimate::sort_estimate(e, work_mem))
+                                        .chain(ordered.iter().map(|(e, _)| *e))
+                                        .all(|input| {
+                                            let unique = scan_estimate::unique_estimate(
+                                                input,
+                                                fields.len(),
+                                                groups,
+                                            );
+                                            hashed.1 * 1.01 < unique.1
+                                        })
+                                        .then_some(hashed)
                                 });
                                 if hashed.is_some() {
-                                    tree.children[0].estimate = scan;
+                                    draw(&mut tree.children[0]);
                                     tree.name = "HashAggregate".into();
                                     // The InitPlan's range table entry
                                     // qualifies the keys (`useprefix`).
@@ -47141,6 +49158,7 @@ impl PgHandler {
                                 }
                                 hashed
                             } else {
+                                draw(&mut tree);
                                 scan
                             };
                             tree.estimate = top.map(|(startup, total, rows, w)| {
@@ -47156,33 +49174,155 @@ impl PgHandler {
                     if let (Statement::Aggregate(agg), Some(init_cost)) =
                         (inner.as_ref(), init_cost)
                     {
-                        let quals: Vec<(String, secantus_pgplan::colstats::Op)> = options
-                            .init_plans
-                            .iter()
-                            .map(|ip| (ip.field.clone(), ip.op))
-                            .collect();
-                        self.init_plan_count_agg(agg, &mut tree, &quals, init_cost);
+                        self.init_plan_count_agg(agg, &mut tree, &options.init_plans, init_cost);
                     }
                     // On the top plan node (`SS_attach_initplans`).
                     tree.init_plans = inits;
                 }
+                // A join a WHERE constant's class fixes, under a bare Limit
+                // (RP-1138): the join and any Sort below the Limit priced as
+                // the select with its LIMIT and OFFSET cleared, the Sort then
+                // bounded by the Limit's count past its offset (`cost_sort`'s
+                // `limit_tuples`) and the Limit `adjust_limit_rows_costs` over
+                // it. The class leaves an inner join no clause to hash or
+                // merge on, and a LEFT join only its own, so the plan is the
+                // one without the LIMIT wherever `get_cheapest_fractional_path`
+                // takes the cheapest total path: under a Sort, which sorts
+                // that path (`create_ordered_paths`), or where the Limit
+                // reads every row the join gives. Elsewhere the tree is left
+                // as it was.
+                let mut limit_lifted: Option<(explain::PlanNode, explain::PlanNode)> = None;
+                let limit_free: Option<Statement> = match inner.as_ref() {
+                    Statement::Select(sel)
+                        if !options.analyze
+                            && !options.verbose
+                            && tree.name == "Limit"
+                            && tree.details.is_empty()
+                            && tree.children.len() == 1
+                            && (sel.limit.is_some() || sel.offset != 0)
+                            && sel.limit.is_none_or(|n| n >= 0)
+                            && sel.offset >= 0
+                            && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+                            && !sel.with_ties =>
+                    {
+                        let mut cleared = sel.clone();
+                        cleared.limit = None;
+                        cleared.offset = 0;
+                        let joined = if cleared.order.is_empty() {
+                            Some(cleared.clone())
+                        } else {
+                            self.joined_sort_select(&cleared)
+                        };
+                        let fixed = self.join_select_implied_estimate(&cleared).is_some()
+                            || self.join_select_left_implied(&cleared).is_some()
+                            || joined.as_ref().is_some_and(|s| {
+                                self.joined_implied_estimate(s).is_some()
+                                    || self.joined_left_implied(s).is_some()
+                            });
+                        fixed.then(|| {
+                            let saved = tree.clone();
+                            let mut shell =
+                                std::mem::replace(&mut tree, explain::PlanNode::new(""));
+                            tree = shell.children.pop().expect("one child");
+                            limit_lifted = Some((shell, saved));
+                            Statement::Select(cleared)
+                        })
+                    }
+                    _ => None,
+                };
+                let stmt: &Statement = limit_free.as_ref().unwrap_or(inner.as_ref());
+                // The narrow path's ORDER BY of one column with no path in
+                // its order is a Sort over the join's cheapest (RP-1056):
+                // the join is priced below as it is without one, the Sort
+                // lifted off it until then.
+                // The same for a two-table join planned as joined rows
+                // (RP-1119): the join priced as the select with that ORDER
+                // BY cleared.
+                // An ORDER BY a merge join that is the join's cheapest path
+                // already yields is no Sort at all (RP-1131): the Sort is
+                // lifted off as for RP-1119, and not put back.
+                // An ORDER BY whose one column a WHERE constant fixes is
+                // no Sort either (RP-1172): its pathkey is redundant, so the
+                // Sort is lifted off and the join priced as it is without
+                // one, the column a resjunk entry of its target list.
+                let mut merge_ordered: Option<&str> = None;
+                let mut order_redundant = false;
+                let joined_sort = match stmt {
+                    Statement::Select(sel)
+                        if sel.limit.is_none()
+                            && sel.offset == 0
+                            && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+                            && tree.name == "Sort"
+                            && tree.children.len() == 1 =>
+                    {
+                        let redundant = self.joined_redundant_order_select(sel);
+                        order_redundant = redundant.is_some();
+                        redundant
+                            .or_else(|| self.joined_sort_select(sel))
+                            .or_else(|| {
+                                let (s, suffix) = self.joined_merge_order_select(sel)?;
+                                merge_ordered = Some(suffix);
+                                Some(s)
+                            })
+                    }
+                    _ => None,
+                };
+                let narrow_sort = match stmt {
+                    Statement::Select(sel)
+                        if ((sel.join.is_some()
+                            && self.narrow_sort_column(sel).is_some_and(|c| c.is_some()))
+                            || joined_sort.is_some())
+                            && sel.limit.is_none()
+                            && sel.offset == 0
+                            && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+                            && tree.name == "Sort"
+                            && tree.children.len() == 1 =>
+                    {
+                        order_redundant |= self.narrow_order_redundant(sel);
+                        let mut shell = std::mem::replace(&mut tree, explain::PlanNode::new(""));
+                        tree = shell.children.pop().expect("one child");
+                        Some(shell)
+                    }
+                    _ => None,
+                };
                 // A narrow-path inner join whose WHERE fixes a join key
                 // (RP-363) is a Nested Loop of the two filtered scans: the
                 // equivalence class with the constant replaced its clause.
-                if let Statement::Select(sel) = inner.as_ref() {
+                if let Statement::Select(sel) = stmt {
                     if let Some(j) = &sel.join {
                         if tree.name == "Hash Join" {
-                            if let Some((plan, a, b, join, implied)) =
+                            if let Some((plan, a, b, join, implied, indexes)) =
                                 self.join_select_implied_estimate(sel)
                             {
+                                // The WHERE equality that fixed an ON key:
+                                // never another of that side's conjuncts
+                                // (RP-1065).
+                                let on_key = |p: &secantus_pgplan::JoinPred| {
+                                    j.on.as_ref().is_some_and(|(x, y)| {
+                                        [x, y].iter().any(|(al, c)| *al == p.alias && *c == p.col)
+                                    })
+                                };
                                 let from = j
                                     .filter
                                     .iter()
-                                    .find(|p| !implied.iter().any(|(al, _)| *al == p.alias))
+                                    .find(|p| {
+                                        p.op == secantus_pgplan::JoinOp::Eq
+                                            && on_key(p)
+                                            && !implied.iter().any(|(al, _)| *al == p.alias)
+                                    })
                                     .map(|p| (p.alias.clone(), p.col.clone()))
                                     .unwrap_or_default();
                                 explain::implied_nest_loop(&mut tree, &implied, &from);
                                 explain::price_nest_loop(&mut tree, &plan, a, b, join);
+                                // Outer then inner, as the scans now sit
+                                // (RP-1065).
+                                let [a_index, b_index] = indexes;
+                                let in_order = if plan.b_outer {
+                                    [b_index, a_index]
+                                } else {
+                                    [a_index, b_index]
+                                };
+                                explain::name_scan_indexes(&mut tree, &in_order);
                             }
                         }
                     }
@@ -47191,11 +49331,20 @@ impl PgHandler {
                 // of the two filtered scans, a side read through its index
                 // where `set_cheapest` keeps that path.
                 if tree.name == "Hash Join" {
-                    if let Statement::Select(sel) = inner.as_ref() {
-                        if let Some((plan, a, b, join, implied, from, indexes)) =
-                            self.joined_implied_estimate(sel)
+                    if let Statement::Select(sel) = stmt {
+                        let sel = joined_sort.as_ref().unwrap_or(sel);
+                        // An ON's further equalities are its Join Filter
+                        // (RP-1138). Under VERBOSE their loop's lists and
+                        // `Inner Unique` are not modelled.
+                        if let Some((plan, a, b, join, implied, from, indexes, further)) = self
+                            .joined_implied_estimate(sel)
+                            .filter(|est| est.7.is_empty() || !options.verbose)
                         {
                             explain::implied_nest_loop(&mut tree, &implied, &from);
+                            if !further.is_empty() {
+                                let text = explain::class_join_filter(&further, plan.b_outer);
+                                tree.details.insert(0, ("Join Filter".into(), text));
+                            }
                             explain::price_nest_loop(&mut tree, &plan, a, b, join);
                             // Outer then inner, as the scans now sit.
                             let [a_index, b_index] = indexes;
@@ -47204,7 +49353,57 @@ impl PgHandler {
                             } else {
                                 [a_index, b_index]
                             };
-                            explain::name_index_scans(&mut tree, &in_order);
+                            explain::name_scan_indexes(&mut tree, &in_order);
+                        }
+                    }
+                }
+                // The same under a plain Aggregate (RP-1104): the join
+                // planned as its select's, AGG_PLAIN over its Nested Loop.
+                if tree.name == "Aggregate"
+                    && tree.details.is_empty()
+                    && tree.children.len() == 1
+                    && tree.children[0].name == "Hash Join"
+                {
+                    if let Statement::Aggregate(agg) = stmt {
+                        if let Some((plan, a, b, join, implied, from, indexes, further)) =
+                            PgHandler::aggregate_join_select(agg)
+                                .and_then(|sel| self.joined_implied_estimate(&sel))
+                                .filter(|est| est.7.is_empty() || !options.verbose)
+                        {
+                            let loop_ = &mut tree.children[0];
+                            explain::implied_nest_loop(loop_, &implied, &from);
+                            if !further.is_empty() {
+                                let text = explain::class_join_filter(&further, plan.b_outer);
+                                loop_.details.insert(0, ("Join Filter".into(), text));
+                            }
+                            explain::price_nest_loop(loop_, &plan, a, b, join);
+                            let [a_index, b_index] = indexes;
+                            let in_order = if plan.b_outer {
+                                [b_index, a_index]
+                            } else {
+                                [a_index, b_index]
+                            };
+                            explain::name_scan_indexes(loop_, &in_order);
+                            tree.estimate = scan_estimate::plain_agg_estimate(join, &agg.items);
+                        }
+                    }
+                }
+                // A chain whose join keys a WHERE constant's equivalence
+                // class holds (RP-1065): Nested Loops with no join clause,
+                // each scan filtered by the constant. VERBOSE prints its
+                // lists over this plan (RP-966).
+                // A comma chain's WHERE equalities are the class's, which
+                // `generate_base_implied_equalities_const` replaces by each
+                // member's equality to the constant: no join prints them
+                // (RP-1105).
+                let mut class_replaces_where_joins: Option<Vec<String>> = class_takes_where;
+                if let Statement::Select(sel) = stmt {
+                    if tree.name == "Hash Join" && !options.analyze {
+                        if let Some(c) = self.chain_class_constant(sel) {
+                            explain::class_constant_chain(
+                                &mut tree, &c.implied, &c.from, &c.indexes,
+                            );
+                            class_replaces_where_joins = c.comma.then(|| c.equality_texts());
                         }
                     }
                 }
@@ -47217,123 +49416,174 @@ impl PgHandler {
                 // A LEFT join whose WHERE keeps only its NULL-extended rows
                 // is the anti join `reduce_outer_joins` makes of it, the
                 // `IS NULL` absorbed (RP-908).
-                if let Statement::Select(sel) = inner.as_ref() {
+                if let Statement::Select(sel) = stmt {
                     if PgHandler::left_anti_key(sel).is_some() {
                         match tree.name.as_str() {
                             "Hash Left Join" => tree.name = "Hash Anti Join".into(),
                             "Nested Loop Left Join" => tree.name = "Nested Loop Anti Join".into(),
                             _ => {}
                         }
+                        if tree.name.ends_with(" Anti Join") {
+                            tree.clear_unique();
+                        }
                     }
                 }
                 // A join on an expression key is hashed on the expression
                 // where that path prices (RP-981): the right side under a
-                // Hash, and its ON (attached below) the Hash Cond.
-                if let Statement::Select(sel) = inner.as_ref() {
+                // Hash, and its ON (attached below) the Hash Cond. A FULL
+                // one too (RP-1297), redrawn as a merge where that is the
+                // path.
+                fn hash_expr_key(node: &mut explain::PlanNode) {
                     if matches!(
-                        tree.name.as_str(),
-                        "Nested Loop" | "Nested Loop Left Join" | "Nested Loop Anti Join"
-                    ) && tree.children.len() == 2
-                        && tree.children.iter().all(|c| c.children.is_empty())
-                        && scan_estimate::has_expr_join_key(sel)
-                        && self.hash_join_estimate(sel).is_some()
+                        node.name.as_str(),
+                        "Nested Loop"
+                            | "Nested Loop Left Join"
+                            | "Nested Loop Anti Join"
+                            | "Nested Loop Full Join"
+                    ) && node.children.len() == 2
+                        && node.children.iter().all(|c| c.children.is_empty())
                     {
-                        tree.name = tree.name.replace("Nested Loop", "Hash");
-                        if tree.name == "Hash" {
-                            tree.name = "Hash Join".into();
+                        node.name = node.name.replace("Nested Loop", "Hash");
+                        if node.name == "Hash" {
+                            node.name = "Hash Join".into();
                         }
-                        let right = tree.children.pop().expect("two children");
-                        tree.children.push(explain::PlanNode::over("Hash", right));
+                        let right = node.children.pop().expect("two children");
+                        node.children.push(explain::PlanNode::over("Hash", right));
                     }
                 }
-                let plain_scan =
-                    |n: &str| n.starts_with("Seq Scan on ") || n.starts_with("Index Scan using ");
-                if matches!(
-                    tree.name.as_str(),
-                    "Hash Join" | "Hash Left Join" | "Hash Anti Join"
-                ) && tree.children.len() == 2
-                    && tree.children[0].children.is_empty()
-                    && plain_scan(&tree.children[0].name)
-                    && tree.children[1].name == "Hash"
-                    && tree.children[1].children.len() == 1
-                    && tree.children[1].children[0].children.is_empty()
-                    && plain_scan(&tree.children[1].children[0].name)
+                if let Statement::Select(sel) = stmt {
+                    if scan_estimate::has_expr_join_key(sel)
+                        && self
+                            .hash_join_estimate(joined_sort.as_ref().unwrap_or(sel))
+                            .is_some()
+                    {
+                        hash_expr_key(&mut tree);
+                    }
+                }
+                // A hash join of two relations' plain scans, the right one
+                // under its Hash.
+                fn hash_of_two_scans(node: &explain::PlanNode) -> bool {
+                    let plain_scan = |n: &str| {
+                        n.starts_with("Seq Scan on ") || n.starts_with("Index Scan using ")
+                    };
+                    matches!(
+                        node.name.as_str(),
+                        "Hash Join" | "Hash Left Join" | "Hash Anti Join" | "Hash Full Join"
+                    ) && node.children.len() == 2
+                        && node.children[0].children.is_empty()
+                        && plain_scan(&node.children[0].name)
+                        && node.children[1].name == "Hash"
+                        && node.children[1].children.len() == 1
+                        && node.children[1].children[0].children.is_empty()
+                        && plain_scan(&node.children[1].children[0].name)
+                }
+                // The same under a plain Aggregate (RP-1129): the join
+                // priced as the select of the rows it aggregates
+                // (`aggregate_join_select`), its expression key hashed
+                // where that prices, and AGG_PLAIN over the join's
+                // cheapest path.
+                if tree.name == "Aggregate"
+                    && tree.details.is_empty()
+                    && tree.estimate.is_none()
+                    && tree.children.len() == 1
                 {
-                    if let Statement::Select(sel) = inner.as_ref() {
+                    if let Some(sel) = match stmt {
+                        Statement::Aggregate(agg) => PgHandler::aggregate_join_select(agg),
+                        _ => None,
+                    } {
+                        if let Some(est) = self.hash_join_estimate(&sel) {
+                            let join_node = &mut tree.children[0];
+                            if scan_estimate::has_expr_join_key(&sel) {
+                                hash_expr_key(join_node);
+                            }
+                            if hash_of_two_scans(join_node) {
+                                if let Some((implied, from)) = self.joined_left_implied(&sel) {
+                                    explain::mark_implied_filters(join_node, &implied, &from);
+                                }
+                                explain::apply_join_pick(
+                                    join_node,
+                                    &sel,
+                                    est,
+                                    &options.join_key_conds(),
+                                );
+                                if let (Some(join), Statement::Aggregate(agg)) =
+                                    (join_node.estimate, stmt)
+                                {
+                                    tree.estimate =
+                                        scan_estimate::plain_agg_estimate(join, &agg.items);
+                                }
+                            }
+                        }
+                    }
+                }
+                // A Nested Loop of two relations' scans under a plain
+                // Aggregate (RP-1125): the loop priced as the select of the
+                // rows it aggregates, as RP-329 prices that select (each
+                // scan narrowed to what the join and the aggregates read,
+                // the inner materialised where cheaper), and AGG_PLAIN over
+                // the loop. The loop's ON is already its Join Filter here.
+                if tree.name == "Aggregate"
+                    && tree.details.is_empty()
+                    && tree.estimate.is_none()
+                    && tree.children.len() == 1
+                {
+                    let join_node = &tree.children[0];
+                    let loop_of_two_scans = matches!(
+                        join_node.name.as_str(),
+                        "Nested Loop" | "Nested Loop Left Join" | "Nested Loop Anti Join"
+                    ) && join_node.estimate.is_none()
+                        && join_node.details.iter().all(|(k, _)| k == "Join Filter")
+                        && join_node.children.len() == 2
+                        && join_node
+                            .children
+                            .iter()
+                            .all(|c| c.children.is_empty() && explain::is_relation_scan(&c.name));
+                    let seq_scans = join_node
+                        .children
+                        .iter()
+                        .all(|c| c.name.starts_with("Seq Scan on "));
+                    if let (true, Statement::Aggregate(agg)) = (loop_of_two_scans, stmt) {
+                        if let Some(sel) = PgHandler::aggregate_join_select(agg) {
+                            if let Some(est) = self.nest_loop_estimate(&sel).or_else(|| {
+                                self.join_select_nest_loop_estimate(&sel)
+                                    .filter(|_| seq_scans)
+                                    .map(|(plan, a, b, join)| {
+                                        (plan, a, b, join, None, [None, None])
+                                    })
+                            }) {
+                                let join_node = &mut tree.children[0];
+                                explain::apply_nest_loop(join_node, est);
+                                if let Some(join) = join_node.estimate {
+                                    tree.estimate =
+                                        scan_estimate::plain_agg_estimate(join, &agg.items);
+                                }
+                            }
+                        }
+                    }
+                }
+                if hash_of_two_scans(&tree) {
+                    if let Statement::Select(sel) = stmt {
+                        let sel = joined_sort.as_ref().unwrap_or(sel);
                         if let Some((a, b, join, pick, indexes)) = self
                             .hash_join_estimate(sel)
                             .or_else(|| self.join_select_hash_estimate(sel))
                         {
                             // A LEFT join whose WHERE fixes its outer key:
                             // the nullable side's scan is filtered by the
-                            // constant too (RP-364).
-                            if let Some((implied, from)) = self.join_select_left_implied(sel) {
+                            // constant too (RP-364; planned as joined rows,
+                            // RP-1149).
+                            if let Some((implied, from)) = self
+                                .join_select_left_implied(sel)
+                                .or_else(|| self.joined_left_implied(sel))
+                            {
                                 explain::mark_implied_filters(&mut tree, &implied, &from);
                             }
-                            match pick {
-                                scan_estimate::JoinPick::Hash { swap } => {
-                                    explain::price_hash_join(&mut tree, a, b, join, swap)
-                                }
-                                // The merge path PostgreSQL keeps (RP-366):
-                                // both inputs sorted on the join keys.
-                                scan_estimate::JoinPick::Merge { b_outer, plan } => {
-                                    // On an expression key, the texts
-                                    // of its one ON equality (RP-1032).
-                                    let keys = if scan_estimate::has_expr_join_key(sel) {
-                                        match options.join_conds.as_slice() {
-                                            [cond] => explain::expr_merge_key_texts(
-                                                &tree.children[0],
-                                                cond,
-                                            ),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        explain::join_key_texts(sel)
-                                    };
-                                    if let Some(keys) = keys {
-                                        explain::price_merge_join(
-                                            &mut tree, a, b, join, &plan, b_outer, &keys,
-                                        );
-                                    }
-                                }
-                                // A nested loop into the inner side's unique
-                                // key index, parameterized by the outer row
-                                // (RP-978).
-                                scan_estimate::JoinPick::NestParam {
-                                    b_outer,
-                                    index_only,
-                                } => {
-                                    let inner_key =
-                                        explain::join_key_texts(sel).and_then(|(l, r)| {
-                                            let k = if b_outer { l } else { r };
-                                            k.split_once('.')
-                                                .map(|(a, c)| (a.to_string(), c.to_string()))
-                                        });
-                                    if let (Some((alias, column)), Some(index)) =
-                                        (inner_key, indexes[1].clone())
-                                    {
-                                        explain::price_param_nest_loop(
-                                            &mut tree,
-                                            a,
-                                            b,
-                                            join,
-                                            b_outer,
-                                            &scan_estimate::ParamScan {
-                                                index,
-                                                alias,
-                                                column,
-                                                index_only,
-                                                read: Vec::new(),
-                                                memoize: None,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            // A side read through its index (RP-369).
-                            if tree.estimate.is_some() {
-                                explain::name_index_scans(&mut tree, &indexes);
-                            }
+                            explain::apply_join_pick(
+                                &mut tree,
+                                sel,
+                                (a, b, join, pick, indexes),
+                                &options.join_key_conds(),
+                            );
                         }
                     }
                 }
@@ -47349,32 +49599,90 @@ impl PgHandler {
                     && tree
                         .children
                         .iter()
-                        .all(|c| c.children.is_empty() && c.name.starts_with("Seq Scan on "))
+                        .all(|c| c.children.is_empty() && explain::is_relation_scan(&c.name))
                 {
-                    if let Statement::Select(sel) = inner.as_ref() {
-                        if let Some((plan, a, b, join, param, outer_index)) =
-                            self.nest_loop_estimate(sel).or_else(|| {
-                                self.join_select_nest_loop_estimate(sel)
-                                    .map(|(plan, a, b, join)| (plan, a, b, join, None, None))
-                            })
-                        {
-                            explain::price_nest_loop(&mut tree, &plan, a, b, join);
-                            // A LEFT join's preserved side read through its
-                            // index, its WHERE the Index Cond (RP-354).
-                            if let Some(index) = outer_index {
-                                let outer = &mut tree.children[0];
-                                if let Some(table) =
-                                    outer.name.strip_prefix("Seq Scan on ").map(str::to_string)
-                                {
-                                    explain::index_path_node(outer, index, &table);
-                                }
-                            }
-                            // The inner read through its index, the join
-                            // clause its Index Cond (RP-354).
-                            if let Some(p) = param {
-                                explain::param_index_inner(&mut tree, &p);
-                            }
+                    // A side the storage planner reads through an index is
+                    // its restriction's index path, which only the
+                    // two-table estimate weighs (RP-1068).
+                    let seq_scans = tree
+                        .children
+                        .iter()
+                        .all(|c| c.name.starts_with("Seq Scan on "));
+                    if let Statement::Select(sel) = stmt {
+                        if let Some(est) = self.nest_loop_estimate(sel).or_else(|| {
+                            self.join_select_nest_loop_estimate(sel)
+                                .filter(|_| seq_scans)
+                                .map(|(plan, a, b, join)| (plan, a, b, join, None, [None, None]))
+                        }) {
+                            explain::apply_nest_loop(&mut tree, est);
                         }
+                    }
+                }
+                // An inner join nested on a LEFT join's nullable side
+                // (RP-978): the pair priced as two tables are, then the
+                // join above it over the pair's cheapest path.
+                if tree.estimate.is_none() {
+                    if let Statement::Select(sel) = stmt {
+                        self.price_nested_outer_join(sel, &mut tree, &options.join_conds);
+                    }
+                }
+                // The Sort back over the join, priced where the join is:
+                // `cost_sort` over the join's rows and width (RP-1056).
+                let merged_in_order = merge_ordered.is_some()
+                    && tree.estimate.is_some()
+                    && matches!(tree.name.as_str(), "Merge Join" | "Merge Left Join");
+                if merged_in_order {
+                    // Each input sorted in the ORDER BY's direction.
+                    explain::merge_sorts_direction(&mut tree, merge_ordered.unwrap_or(""));
+                }
+                if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order && !order_redundant)
+                {
+                    if let Some(join) = tree.estimate.filter(|_| merge_ordered.is_none()) {
+                        let (startup, total) =
+                            secantus_pgplan::joincost::cost_sort(join.1, join.2, join.3, None);
+                        sort.estimate = Some((startup, total, join.2, join.3));
+                    }
+                    sort.children.push(tree);
+                    tree = sort;
+                }
+                // The Limit lifted off a class-constant join (RP-1138) back
+                // over it, priced where the join is and where its fraction
+                // is the whole result; else the tree as it was.
+                if let Some((mut shell, saved)) = limit_lifted.take() {
+                    let (offset, count) = match inner.as_ref() {
+                        Statement::Select(sel) => (sel.offset, sel.limit.map_or(0, |n| n.max(1))),
+                        _ => (0, 0),
+                    };
+                    let sorted = tree.name == "Sort";
+                    let join = if sorted {
+                        tree.children.first().and_then(|c| c.estimate)
+                    } else {
+                        tree.estimate
+                    };
+                    let whole = |j: &scan_estimate::Estimate| {
+                        if sorted {
+                            tree.estimate.is_some()
+                        } else {
+                            count == 0 || (count + offset) as f64 >= j.2
+                        }
+                    };
+                    match join.filter(|j| merge_ordered.is_none() && whole(j)) {
+                        Some(join) => {
+                            let mut input = join;
+                            if sorted {
+                                let bound = (count > 0).then(|| (count + offset) as f64);
+                                let (startup, total) = secantus_pgplan::joincost::cost_sort(
+                                    join.1, join.2, join.3, bound,
+                                );
+                                input = (startup, total, join.2, join.3);
+                                tree.estimate = Some(input);
+                            }
+                            shell.estimate =
+                                Some(scan_estimate::limit_estimate(input, offset, count));
+                            shell.children.push(tree);
+                            tree = shell;
+                        }
+                        None => tree = saved,
                     }
                 }
                 // A left-deep chain of Nested Loops over three or more
@@ -47474,6 +49782,19 @@ impl PgHandler {
                             }
                         }
                     }
+                }
+                // An ORDER BY under a LIMIT over a join of two stored tables
+                // with no WHERE (RP-1099): the plan the LIMIT's search picks
+                // (`create_ordered_paths`), a bounded Sort over its join or
+                // the join in the ORDER BY's order, under the Limit
+                // (`adjust_limit_rows_costs`).
+                // VERBOSE's target lists and ANALYZE's counts over such a
+                // plan are not modelled: its plan stays the one without the
+                // search.
+                if let (Statement::Select(sel), false) =
+                    (inner.as_ref(), options.verbose || options.analyze)
+                {
+                    self.explain_join_limit_order(sel, &mut tree);
                 }
                 // A Limit straight over one relation's sequential scan
                 // (RP-319): the scan's estimate, then
@@ -47743,6 +50064,9 @@ impl PgHandler {
                 // Limit's count past its offset (`cost_sort`'s
                 // `limit_tuples`), and the Limit is `adjust_limit_rows_costs`
                 // over it.
+                // An index scan drawn in the Sort's place (RP-1066), priced
+                // there: no later block reprices it from its WHERE.
+                let mut presorted_drawn = false;
                 let sort_limited = tree.name == "Limit"
                     && tree.details.is_empty()
                     && tree.children.len() == 1
@@ -47759,8 +50083,10 @@ impl PgHandler {
                 {
                     if let Statement::Select(sel) = inner.as_ref() {
                         let count = sel.limit.map_or(0, |n| n.max(1));
+                        // An OFFSET alone is a Limit too, over a Sort it
+                        // does not bound (RP-1066).
                         let limit_ok = if sort_limited {
-                            sel.limit.is_some_and(|n| n >= 0) && sel.offset >= 0
+                            sel.limit.is_none_or(|n| n >= 0) && sel.offset >= 0
                         } else {
                             sel.limit.is_none() && sel.offset == 0
                         };
@@ -47810,6 +50136,7 @@ impl PgHandler {
                                 } else {
                                     sel.order.iter().map(|k| k.field.clone()).collect()
                                 },
+                                floor: false,
                             };
                             if let (
                                 Some((target_cost, target_width, _)),
@@ -47827,7 +50154,7 @@ impl PgHandler {
                                     rows,
                                     width + target_width + key_width,
                                 );
-                                let bound = if sort_limited {
+                                let bound = if sort_limited && sel.limit.is_some() {
                                     (sel.offset + count) as f64
                                 } else {
                                     -1.0
@@ -47837,18 +50164,73 @@ impl PgHandler {
                                     self.kb_setting("work_mem", 4096),
                                     bound,
                                 );
-                                // Under a LIMIT an index in the ORDER BY's
-                                // order is weighed fractionally, which is
-                                // not modelled here: such a plan stays
-                                // unpriced.
-                                let declined = if sort_limited {
-                                    !ordered.is_empty()
-                                } else {
-                                    ordered
-                                        .iter()
-                                        .any(|o| scan_estimate::presorted_wins(*o, sort))
+                                // `create_ordered_paths` keeps the Sort
+                                // over the cheapest path beside every index
+                                // scan already in the ORDER BY's order, the
+                                // select list computed on each; under a
+                                // Limit each is limited, and the cheapest
+                                // kept (RP-1066).
+                                let as_scan = |(s, t): (f64, f64)| {
+                                    (
+                                        s,
+                                        t + (target_cost + key_cost) * rows,
+                                        rows,
+                                        width + target_width + key_width,
+                                    )
                                 };
-                                if !declined {
+                                let top = |e: scan_estimate::Estimate| {
+                                    if sort_limited {
+                                        scan_estimate::limit_estimate(e, sel.offset, count)
+                                    } else {
+                                        e
+                                    }
+                                };
+                                let mut presorted: Option<(
+                                    scan_estimate::Estimate,
+                                    scan_estimate::ScanIndex,
+                                )> = None;
+                                for (cost, path) in &ordered {
+                                    let e = as_scan(*cost);
+                                    let (s, t, _, _) = top(e);
+                                    let cheaper = presorted.as_ref().is_none_or(|(w, _)| {
+                                        let (ws, wt, _, _) = top(*w);
+                                        t < wt || (t == wt && s < ws)
+                                    });
+                                    if cheaper && scan_estimate::presorted_wins((s, t), top(sort)) {
+                                        presorted = Some((e, path.clone()));
+                                    }
+                                }
+                                if let Some((e, path)) = presorted {
+                                    // The index scan in place of the Sort.
+                                    // Its WHERE split into an `Index Cond`
+                                    // and a `Filter` is not drawn here: such
+                                    // a plan stays unpriced.
+                                    if sel.filter.is_empty() {
+                                        let mut scan = if sort_limited {
+                                            tree.children[0].children.remove(0)
+                                        } else {
+                                            tree.children.remove(0)
+                                        };
+                                        explain::scan_path_node(&mut scan, Some(path), &sel.table);
+                                        if !sel.order[0].ascending {
+                                            scan.name = scan.name.replacen(
+                                                " Scan using ",
+                                                " Scan Backward using ",
+                                                1,
+                                            );
+                                        }
+                                        scan.estimate = Some(e);
+                                        presorted_drawn = true;
+                                        if sort_limited {
+                                            tree.estimate = Some(scan_estimate::limit_estimate(
+                                                e, sel.offset, count,
+                                            ));
+                                            tree.children[0] = scan;
+                                        } else {
+                                            tree = scan;
+                                        }
+                                    }
+                                } else {
                                     let sort_node = if sort_limited {
                                         tree.estimate = Some(scan_estimate::limit_estimate(
                                             sort, sel.offset, count,
@@ -48112,7 +50494,7 @@ impl PgHandler {
                 // A plan that is one user table's plain Index Scan prints
                 // `cost_index`'s estimate when that is the cheapest path
                 // (RP-317).
-                if tree.children.is_empty() {
+                if tree.children.is_empty() && !presorted_drawn {
                     let index = tree
                         .name
                         .strip_prefix("Index Scan using ")
@@ -48191,7 +50573,12 @@ impl PgHandler {
                 // an inner side unique on its column it was planned above
                 // as the inner join `reduce_unique_semijoins` makes of it.
                 if let Some(sj) = &options.semi_join {
-                    if !self.unique_index_fixed(&sj.inner.0, std::slice::from_ref(&sj.inner_col)) {
+                    // An expression over the inner column is unique by no
+                    // index (`innerrel_is_unique`).
+                    if sj.inner_is_expression()
+                        || !self
+                            .unique_index_fixed(&sj.inner.0, std::slice::from_ref(&sj.inner_col))
+                    {
                         tree = explain::semi_join_tree(sj);
                         explain::outer_quals_on_semi_join(
                             &mut tree,
@@ -48306,20 +50693,155 @@ impl PgHandler {
                 explain::attach_setop_quals(&mut tree, &options.setop_quals, &index_columns);
                 // Each ON's text on the join it moved to (RP-919).
                 let join_conds: Vec<String> = match &cond_from {
+                    _ if chain_conds.is_some() => chain_conds.clone().unwrap_or_default(),
                     Some(from) if from.len() == options.join_conds.len() => from
                         .iter()
                         .map(|clauses| explain::placed_join_cond(&options.join_conds, clauses))
                         .collect(),
                     _ => options.join_conds.clone(),
                 };
-                explain::attach_join_conds(&mut tree, &join_conds, &options.join_cond_splits);
-                explain::attach_join_where(&mut tree, &options.join_where, &index_columns);
+                // A join whose expression key shares a member with another
+                // clause hashes on its classes' clauses, and restricts a
+                // side by the rest (RP-1117).
+                // Its restrictions are attached after VERBOSE's columns,
+                // which reads a scan's Filter as its WHERE's.
+                // Beside a join filter, the ON's equalities are its split's
+                // first part (RP-1171).
+                let mut join_conds = join_conds;
+                let mut join_cond_splits = options.join_cond_splits.clone();
+                let mut class_filters = Vec::new();
+                // A plain aggregate's join too (RP-1171).
+                let agg_join = match inner.as_ref() {
+                    Statement::Aggregate(agg) => Self::aggregate_join_select(agg),
+                    _ => None,
+                };
+                let class_sel = match (inner.as_ref(), &agg_join) {
+                    (Statement::Select(sel), _) => Some(sel),
+                    (_, Some(sel)) => Some(sel),
+                    _ => None,
+                };
+                if let (Some(sel), [on]) = (class_sel, join_conds.as_mut_slice()) {
+                    if let Some((classes, l, r)) = scan_estimate::shared_join_classes(sel) {
+                        let on = match join_cond_splits.first_mut() {
+                            Some(Some((hash, _))) => hash,
+                            _ => on,
+                        };
+                        if let Some((cond, filters)) =
+                            explain::class_join_texts(on, &classes, (l, r))
+                        {
+                            *on = cond;
+                            class_filters = filters;
+                        }
+                    }
+                }
+                explain::attach_join_conds(&mut tree, &join_conds, &join_cond_splits);
+                if let Some(class) = &class_replaces_where_joins {
+                    // The class's equalities print nowhere; any other
+                    // conjunct over more than one table, never an `=`
+                    // (`chain_class_constant` refuses one), is the Join
+                    // Filter of the lowest join holding its tables
+                    // (RP-1153).
+                    let kept: Vec<_> = options
+                        .join_where
+                        .iter()
+                        .filter(|(text, home, _, rels)| {
+                            home.is_some() || rels.len() < 2 || !class.contains(text)
+                        })
+                        .cloned()
+                        .collect();
+                    explain::attach_join_where(&mut tree, &kept, &index_columns);
+                } else {
+                    explain::attach_join_where(&mut tree, &options.join_where, &index_columns);
+                }
                 explain::move_param_conds(&mut tree);
-                explain::apply_implied_filters(&mut tree, &index_columns);
+                // A side's expression comparisons (RP-423) each cost more
+                // than a class equality's one operator (RP-1147).
+                let costly = |alias: &str| {
+                    options
+                        .join_expr_quals
+                        .iter()
+                        .find(|(a, _)| a == alias)
+                        .and_then(|(_, q)| q.as_ref())
+                        .map_or(0, Vec::len)
+                };
+                explain::apply_implied_filters(
+                    &mut tree,
+                    &index_columns,
+                    &options.class_ranks,
+                    &costly,
+                );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
                 explain::attach_verbose(&mut tree, &options.verbose_scan);
                 explain::attach_verbose_join(&mut tree, &options.verbose_join);
                 explain::attach_verbose_chain(&mut tree, &options.verbose_chain);
+                explain::attach_verbose_nested_join(&mut tree, &options.verbose_nested);
+                explain::attach_scan_filters(&mut tree, &class_filters, options.verbose);
+                // The index tuples ANALYZE's scans read, counted before the
+                // statement runs: a scan marks the entries it finds dead to
+                // all as it goes (`_bt_killitems`), and a count taken after it
+                // would miss the ones it fetched to learn that -- PostgreSQL's
+                // first scan over a committed update prints `Heap Fetches: 2`,
+                // its next 1 (RP-384).
+                let (ios_index, ios_tids, bitmap_tids, or_tids) =
+                    match (options.analyze, inner.as_ref()) {
+                        (true, Statement::Select(sel)) => {
+                            // An index-only scan's heap fetches (RP-360),
+                            // forwards or backwards (RP-1066).
+                            let ios_index = tree
+                                .name
+                                .strip_prefix("Index Only Scan using ")
+                                .or_else(|| {
+                                    tree.name.strip_prefix("Index Only Scan Backward using ")
+                                })
+                                .and_then(|r| r.split_once(" on "))
+                                .map(|(i, _)| i.to_string())
+                                .filter(|_| tree.children.is_empty());
+                            let ios_tids = ios_index
+                                .as_ref()
+                                .and_then(|i| self.user_index_tids(&sel.table, i, &sel.filter));
+                            // A bitmap scan's pages and its index scan's tuples
+                            // (RP-383).
+                            let has_filter = tree.details.iter().any(|(k, _)| k == "Filter");
+                            let bitmap_tids = (tree.name.starts_with("Bitmap Heap Scan on ")
+                                && tree.children.len() == 1)
+                                .then(|| {
+                                    tree.children[0].name.strip_prefix("Bitmap Index Scan on ")
+                                })
+                                .flatten()
+                                .and_then(|i| {
+                                    self.user_bitmap_heap(
+                                        &sel.table,
+                                        &[(i, &sel.filter)],
+                                        has_filter,
+                                    )
+                                });
+                            // A BitmapOr's arms (RP-384).
+                            let or_indexes: Option<Vec<String>> =
+                                (tree.name.starts_with("Bitmap Heap Scan on ")
+                                    && tree.children.len() == 1
+                                    && tree.children[0].name == "BitmapOr")
+                                    .then(|| {
+                                        tree.children[0]
+                                            .children
+                                            .iter()
+                                            .map(|c| {
+                                                (c.children.is_empty())
+                                                    .then(|| {
+                                                        c.name.strip_prefix("Bitmap Index Scan on ")
+                                                    })
+                                                    .flatten()
+                                                    .map(str::to_string)
+                                            })
+                                            .collect()
+                                    })
+                                    .flatten();
+                            let or_tids = or_indexes.and_then(|ix| {
+                                self.user_bitmap_or_tids(&sel.table, &ix, &sel.filter, has_filter)
+                            });
+                            (ios_index, ios_tids, bitmap_tids, or_tids)
+                        }
+                        _ => (None, None, None, None),
+                    };
                 // ANALYZE runs the statement, as PostgreSQL's does -- a write
                 // is written -- and reports the rows it produced.
                 let actual = if options.analyze {
@@ -48333,24 +50855,19 @@ impl PgHandler {
                 } else {
                     None
                 };
-                // An index-only scan's heap fetches, under ANALYZE (RP-360).
                 if let (Some(rows), Statement::Select(sel)) = (actual, inner.as_ref()) {
-                    let index = tree
-                        .name
-                        .strip_prefix("Index Only Scan using ")
-                        .and_then(|r| r.split_once(" on "))
-                        .map(|(i, _)| i.to_string());
-                    if let Some(index) = index.filter(|_| tree.children.is_empty()) {
-                        tree.heap_fetches =
-                            match self.user_index_tids(&sel.table, &index, &sel.filter) {
-                                Some((_, not_visible, _)) => Some(not_visible),
-                                None => {
-                                    self.catalog_heap_fetches(&sel.table, &index, &sel.filter, rows)
-                                }
-                            };
+                    if let Some(index) = ios_index {
+                        tree.heap_fetches = match ios_tids {
+                            Some((_, not_visible)) => Some(not_visible),
+                            None => {
+                                self.catalog_heap_fetches(&sel.table, &index, &sel.filter, rows)
+                            }
+                        };
                     }
                     // An index scan's rows its Filter removed (RP-384): the
-                    // tuples its Index Cond fetched, less the rows it returned.
+                    // live rows its Index Cond fetched, less the rows it
+                    // returned. A dead version's entry fetches nothing
+                    // visible, so the Filter never sees it.
                     let scan_index = tree
                         .name
                         .strip_prefix("Index Scan using ")
@@ -48361,62 +50878,72 @@ impl PgHandler {
                                 && tree.details.iter().any(|(k, _)| k == "Filter")
                         });
                     if let Some(index) = scan_index {
-                        if let Some((tuples, _, _)) =
-                            self.user_index_tids(&sel.table, &index, &sel.filter)
+                        if let Some(live) =
+                            self.user_index_live_rows(&sel.table, &index, &sel.filter)
                         {
-                            tree.removed_by_filter = tuples.checked_sub(rows);
+                            tree.removed_by_filter = live.checked_sub(rows);
                         }
                     }
-                    // A bitmap scan's pages and its index scan's tuples (RP-383).
-                    let bitmap_index = (tree.name.starts_with("Bitmap Heap Scan on ")
-                        && tree.children.len() == 1)
-                        .then(|| tree.children[0].name.strip_prefix("Bitmap Index Scan on "))
-                        .flatten()
-                        .map(str::to_string);
-                    if let Some(index) = bitmap_index {
-                        if let Some((tuples, _, blocks)) =
-                            self.user_index_tids(&sel.table, &index, &sel.filter)
-                        {
-                            tree.heap_blocks = Some(blocks);
-                            tree.children[0].actual_rows = Some(tuples);
-                        }
+                    // One without a Filter still has its recheck count, which
+                    // the structured formats print as 0 (RP-1298).
+                    if (tree.name.starts_with("Index Scan using ")
+                        || tree.name.starts_with("Index Scan Backward using "))
+                        && tree.children.is_empty()
+                        && tree.details.iter().any(|(k, _)| k == "Index Cond")
+                        && !tree.details.iter().any(|(k, _)| k == "Filter")
+                    {
+                        tree.removed_by_filter = Some(0);
                     }
-                    // A BitmapOr's arms (RP-384): each Bitmap Index Scan's
-                    // tuples, the heap scan's pages of their union, and the
-                    // BitmapOr's own `actual rows=0` -- `MultiExecBitmapOr`
-                    // returns a bitmap and counts no tuples.
-                    let or_indexes: Option<Vec<String>> =
-                        (tree.name.starts_with("Bitmap Heap Scan on ")
-                            && tree.children.len() == 1
-                            && tree.children[0].name == "BitmapOr")
-                            .then(|| {
-                                tree.children[0]
-                                    .children
-                                    .iter()
-                                    .map(|c| {
-                                        (c.children.is_empty())
-                                            .then(|| c.name.strip_prefix("Bitmap Index Scan on "))
-                                            .flatten()
-                                            .map(str::to_string)
-                                    })
-                                    .collect()
-                            })
-                            .flatten();
-                    if let Some(indexes) = or_indexes {
-                        if let Some((tuples, blocks)) =
-                            self.user_bitmap_or_tids(&sel.table, &indexes, &sel.filter)
-                        {
-                            tree.heap_blocks = Some(blocks);
-                            let or = &mut tree.children[0];
-                            or.actual_rows = Some(0);
-                            for (arm, n) in or.children.iter_mut().zip(tuples) {
-                                arm.actual_rows = Some(n);
-                            }
+                    // A Filter sees every live row the Recheck Cond keeps,
+                    // and removes those it does not return (RP-1298).
+                    if let Some(b) = bitmap_tids.as_ref().or(or_tids.as_ref()) {
+                        tree.heap_blocks = Some(b.blocks);
+                        tree.removed_by_filter = b.rechecked.and_then(|n| n.checked_sub(rows));
+                    }
+                    if let Some(b) = bitmap_tids {
+                        tree.children[0].actual_rows = b.tuples.first().copied();
+                    }
+                    // A BitmapOr's arms: each Bitmap Index Scan's tuples, the
+                    // heap scan's pages of their union, and the BitmapOr's
+                    // own `actual rows=0` -- `MultiExecBitmapOr` returns a
+                    // bitmap and counts no tuples.
+                    if let Some(b) = or_tids {
+                        let or = &mut tree.children[0];
+                        or.actual_rows = Some(0);
+                        for (arm, n) in or.children.iter_mut().zip(b.tuples) {
+                            arm.actual_rows = Some(n);
                         }
                     }
                     // A join's children: their rows, loops and counters
-                    // (RP-386).
-                    self.analyze_join_children(&mut tree, sel, rows);
+                    // (RP-386). Under the narrow path's Sort (RP-1056), or
+                    // one over joined rows (RP-1119), the join returned
+                    // every row the Sort did.
+                    let joined_sort = self.joined_sort_select(sel);
+                    if tree.name == "Sort"
+                        && tree.children.len() == 1
+                        && (sel.join.is_some() || joined_sort.is_some())
+                        && sel.limit.is_none()
+                        && sel.offset == 0
+                        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+                    {
+                        let join = &mut tree.children[0];
+                        join.actual_rows = Some(rows);
+                        self.analyze_join_children(join, joined_sort.as_ref().unwrap_or(sel), rows);
+                    } else {
+                        // An ORDER BY a WHERE constant fixes printed no
+                        // Sort (RP-1172): the join counted as the select
+                        // without it.
+                        // A Sort over one table's scan (RP-1296).
+                        if sel.join.is_none() && joined_sort.is_none() {
+                            self.analyze_plain_sort(&mut tree, sel, rows);
+                        }
+                        let redundant = self.joined_redundant_order_select(sel);
+                        self.analyze_join_children(
+                            &mut tree,
+                            redundant.as_ref().unwrap_or(sel),
+                            rows,
+                        );
+                    }
                 }
                 // An UPDATE ... FROM / DELETE ... USING explained as its
                 // join: the ModifyTable over it, costing what the join
@@ -48426,6 +50953,13 @@ impl PgHandler {
                     let estimate = tree.estimate.map(|(s, t, _, _)| (s, t, 0.0, 0));
                     tree = explain::PlanNode::over(name.clone(), tree);
                     tree.estimate = estimate;
+                }
+                // A CTE PostgreSQL does not inline is an InitPlan of the
+                // top node, ahead of the sublinks' (RP-1158).
+                let mut ctes = explain::take_cte_plans();
+                if !ctes.is_empty() {
+                    ctes.append(&mut tree.init_plans);
+                    tree.init_plans = ctes;
                 }
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {
@@ -48728,16 +51262,7 @@ impl PgHandler {
                     }
                     for seq in def.columns.iter().filter_map(|c| c.sequence.as_deref()) {
                         self.note_txn_sequence(seq);
-                        self.storage
-                            .delete_matching(
-                                self.db(),
-                                SEQUENCE_COLLECTION,
-                                &bson::doc! { "_id": seq },
-                                0,
-                                &secantus_core::vars::Vars::new(),
-                                None,
-                            )
-                            .map_err(|e| Self::storage_err("could not drop a sequence", e))?;
+                        self.drop_sequence_storage(seq, "could not drop a sequence")?;
                     }
                     // Both halves, and the CATALOG entry last: if the drop
                     // fails midway, a table whose catalog row survived is
@@ -49153,21 +51678,10 @@ impl PgHandler {
                 // user already made: PostgreSQL's script fails on the first
                 // `CREATE TYPE` with the ordinary 42710.
                 for ty in types {
-                    let taken = if schema == "public" {
-                        self.type_name_taken(ty)?
-                    } else {
-                        self.base_type_named(&Self::type_resolution(&schema, ty))?
-                            .is_some()
-                    };
-                    if taken {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "42710".into(), // duplicate_object
-                            format!(
-                                "type \"{}\" already exists",
-                                secantus_pgplan::pgtypes::user_type_catalog_name(ty)
-                            ),
-                        ))));
+                    if (schema == "public" && Self::builtin_name_taken(ty))
+                        || self.type_name_held(&schema, ty)?.is_some()
+                    {
+                        return Err(Self::type_exists(ty));
                     }
                 }
                 self.ensure_collection(Self::EXTENSION_COLLECTION)?;
@@ -51481,33 +53995,12 @@ impl PgHandler {
                 let Some(seq) = col.sequence.as_deref() else {
                     continue;
                 };
-                let filter = bson::doc! { "_id": seq };
-                let raw = self
-                    .storage
-                    .find_matching(self.db(), SEQUENCE_COLLECTION, &filter)
-                    .map_err(|e| Self::storage_err("could not read the sequence", e))?;
-                let Some(raw) = raw.first() else {
+                let Some(doc) = self.sequence_doc_here(seq)? else {
                     continue;
                 };
-                let doc: Document = decode_doc(raw)
-                    .map_err(|e| Self::storage_err("could not decode the sequence", e))?;
                 let start = doc.get("start").and_then(bson_i64).unwrap_or(1);
                 self.note_txn_sequence(seq);
-                self.storage
-                    .update_matching(
-                        self.db(),
-                        SEQUENCE_COLLECTION,
-                        &filter,
-                        &bson::doc! { "$set": { "last_value": start, "is_called": false } },
-                        false,
-                        false,
-                        &[],
-                        &secantus_core::vars::Vars::new(),
-                        None,
-                        None,
-                        false,
-                    )
-                    .map_err(|e| Self::storage_err("could not restart the sequence", e))?;
+                self.write_sequence_state(&doc, start, false, "could not restart the sequence")?;
             }
         }
         Ok(())
@@ -52095,11 +54588,12 @@ impl PgHandler {
         // A temp (or schema-qualified) table's catalog key carries its
         // schema; PostgreSQL's message and `table_name` field name the
         // relation alone, the schema going in its own field.
-        let bare = def
-            .name
-            .split_once('.')
-            .map_or(def.name.as_str(), |(_, n)| n)
-            .to_string();
+        let (schema, bare) = if def.temp {
+            let bare = def.name.split_once('.').map_or(&*def.name, |(_, n)| n);
+            (Self::schema_of(def), bare.to_string())
+        } else {
+            secantus_pgplan::schemas::split_key(&def.name)
+        };
         let message = if bare == def.name {
             message
         } else {
@@ -52107,9 +54601,10 @@ impl PgHandler {
         };
         let mut info = ErrorInfo::new("ERROR".into(), code.into(), message);
         info.detail = Some(detail);
-        info.schema = Some(Self::schema_of(def));
+        info.schema = Some(schema);
         info.table = Some(bare);
-        info.constraint = constraint.map(str::to_string);
+        // A constraint's name may carry its table's schema, as the key does.
+        info.constraint = constraint.map(|c| secantus_pgplan::schemas::split_key(c).1);
         info.column = column.map(str::to_string);
         PgWireError::UserError(Box::new(info))
     }
@@ -52228,11 +54723,24 @@ impl PgHandler {
         values: &[Bson],
         pending: &[Document],
     ) -> PgWireResult<bool> {
+        // A `bpchar` key compares without its trailing blanks (RP-693).
+        let trim = |v: &Bson| match v {
+            Bson::String(s) => Bson::String(s.trim_end_matches(' ').to_string()),
+            v => v.clone(),
+        };
         let matches = |r: &Document| {
-            ref_fields
-                .iter()
-                .zip(values)
-                .all(|(f, v)| r.get(f).is_some_and(|x| key_values_equal(x, v)))
+            ref_fields.iter().zip(values).all(|(f, v)| {
+                r.get(f).is_some_and(|x| {
+                    key_values_equal(x, v)
+                        || (matches!((x, v), (Bson::String(_), Bson::String(_)))
+                            && key_values_equal(&trim(x), &trim(v))
+                            && parent.columns.iter().any(|c| {
+                                c.pg_type == "bpchar"
+                                    && (c.field() == *f
+                                        || (f == "_id" && c.is_written_bpchar_key()))
+                            }))
+                })
+            })
         };
         if pending.iter().any(matches) {
             return Ok(true);
@@ -52474,16 +54982,27 @@ impl PgHandler {
     /// (on a session of its own) and shared; `None` while this session's
     /// transaction has catalog changes of its own (`catalog_untouched`).
     fn committed_table_defs(&self) -> Option<TableDefs> {
-        /// One catalog version's definitions, each one's stored bytes and
-        /// string `_id` (`None` when the ids are not all strings in sorted
-        /// order, which a patch relies on), and the catalog key log's
-        /// position the read is current to.
+        self.committed_table_defs_indexed().map(|(defs, _, _)| defs)
+    }
+
+    /// [`Self::committed_table_defs`], with the version's index of them
+    /// ([`TableIds`]; `None` when a read could not build one) and its
+    /// [`SpecialTables`]. The definitions are in the catalog's own order,
+    /// the order a full read returns them in, whether this version was
+    /// read in full or patched from the one before.
+    fn committed_table_defs_indexed(
+        &self,
+    ) -> Option<(TableDefs, Option<Arc<TableIds>>, Arc<SpecialTables>)> {
+        /// One catalog version's definitions, each one's stored bytes, the
+        /// index of their `_id`s, and the catalog key log's position the
+        /// read is current to.
         struct Entry {
             version: u64,
             serial: u64,
             defs: TableDefs,
-            raw: Arc<Vec<Vec<u8>>>,
-            ids: Option<Arc<Vec<String>>>,
+            raw: Arc<Vec<Arc<[u8]>>>,
+            ids: Option<Arc<TableIds>>,
+            special: Arc<SpecialTables>,
         }
         type Cache = Mutex<HashMap<(usize, String), Entry>>;
         static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
@@ -52498,15 +55017,18 @@ impl PgHandler {
             .version
             .load(std::sync::atomic::Ordering::SeqCst);
         let serial = self.storage.catalog_doc_serial();
-        let (old_raw, old_defs, old_ids, old_serial) = {
+        let (old_raw, old_defs, old_ids, old_serial, old_special) = {
             let c = cache.lock().unwrap_or_else(|e| e.into_inner());
             match c.get(&key) {
-                Some(e) if e.version == version => return Some(Arc::clone(&e.defs)),
+                Some(e) if e.version == version => {
+                    return Some((Arc::clone(&e.defs), e.ids.clone(), Arc::clone(&e.special)))
+                }
                 Some(e) => (
                     Arc::clone(&e.raw),
                     Arc::clone(&e.defs),
                     e.ids.clone(),
                     Some(e.serial),
+                    Some(Arc::clone(&e.special)),
                 ),
                 None => Default::default(),
             }
@@ -52514,17 +55036,25 @@ impl PgHandler {
         // Only the definitions the catalog key log says a commit changed are
         // read again, as PostgreSQL rebuilds only the relcache entries an
         // invalidation names (RP-911).
-        let patched = match (old_ids, old_serial) {
+        let patched = match (&old_ids, old_serial) {
             (Some(ids), Some(since)) => self
                 .changed_catalog_ids(since, CATALOG_COLLECTION)
                 .and_then(|(now, changed)| {
-                    self.patch_table_defs(&old_raw, &old_defs, &ids, &changed)
-                        .map(|p| (now, p))
+                    self.patch_table_defs(&old_raw, &old_defs, ids, &changed)
+                        .map(|p| (now, p, changed))
                 }),
             _ => None,
         };
-        let (serial, defs, kept, ids) = match patched {
-            Some((now, (defs, raw, ids))) => (now, defs, raw, Some(ids)),
+        let (serial, defs, kept, ids, special) = match patched {
+            Some((now, (defs, raw, ids), changed)) => {
+                let special = match (old_special, &old_ids) {
+                    (Some(old), Some(old_ids)) if old_ids.by_name && ids.by_name => {
+                        old.patched(&defs, &ids, &changed)
+                    }
+                    _ => SpecialTables::of(&defs),
+                };
+                (now, defs, raw, Some(ids), special)
+            }
             None => {
                 let raw = self
                     .storage
@@ -52534,15 +55064,16 @@ impl PgHandler {
                     })
                     .ok()?;
                 let (defs, kept) = Self::decode_table_defs(raw, &old_raw, &old_defs);
-                let ids: Option<Vec<String>> = kept
-                    .iter()
-                    .map(|b| raw_string_id(b))
-                    .collect::<Option<Vec<String>>>()
-                    .filter(|ids| ids.windows(2).all(|w| w[0] < w[1]));
-                (serial, defs, kept, ids)
+                let ids = self
+                    .catalog_record_ids(&kept)
+                    .and_then(|rids| TableIds::of(&defs, &kept, rids));
+                let special = SpecialTables::of(&defs);
+                (serial, defs, kept, ids, special)
             }
         };
+        let special = Arc::new(special);
         let defs = Arc::new(defs);
+        let ids = ids.map(Arc::new);
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
             key,
             Entry {
@@ -52550,39 +55081,89 @@ impl PgHandler {
                 serial,
                 defs: Arc::clone(&defs),
                 raw: Arc::new(kept),
-                ids: ids.map(Arc::new),
+                ids: ids.clone(),
+                special: Arc::clone(&special),
             },
         );
-        Some(defs)
+        Some((defs, ids, special))
+    }
+
+    /// The RecordId of each of the table catalog's documents `raw`, read
+    /// as committed; `None` when one cannot be read.
+    fn catalog_record_ids(&self, raw: &[Arc<[u8]>]) -> Option<Vec<i64>> {
+        let docs: Vec<&[u8]> = raw.iter().map(|b| &b[..]).collect();
+        self.storage
+            .outside_user_transaction(|| {
+                self.storage
+                    .record_ids_of(self.db(), CATALOG_COLLECTION, &docs)
+            })
+            .ok()?
+            .into_iter()
+            .map(|r| r?.as_long())
+            .collect()
+    }
+
+    /// The index of `defs` when they are the committed definitions and
+    /// each one's name is its `_id`: a name is then found by a binary
+    /// search over it rather than by a walk over every table (RP-1073).
+    fn table_names_index(&self, defs: &TableDefs) -> Option<Arc<TableIds>> {
+        let (committed, ids, _) = self.committed_table_defs_indexed()?;
+        ids.filter(|ids| ids.by_name && Arc::ptr_eq(&committed, defs))
+    }
+
+    /// The definition in `defs` named `name`: found through the version's
+    /// index of names when `defs` are the committed ones, as PostgreSQL
+    /// reads one `pg_class` row through its name index, else by a walk
+    /// (RP-1073).
+    fn table_def_named<'a>(&self, defs: &'a TableDefs, name: &str) -> Option<&'a Arc<TableDef>> {
+        self.table_def_position(defs, name).map(|i| &defs[i])
+    }
+
+    /// The place in `defs` of the definition named `name`, found as
+    /// [`Self::table_def_named`] finds it.
+    fn table_def_position(&self, defs: &TableDefs, name: &str) -> Option<usize> {
+        match self.table_names_index(defs) {
+            Some(index) => index.position(name),
+            None => defs.iter().position(|d| d.name == name),
+        }
+    }
+
+    /// `defs`' [`SpecialTables`]: the committed version's, kept with it,
+    /// else found by walking them.
+    fn special_tables(&self, defs: &TableDefs) -> Arc<SpecialTables> {
+        match self.committed_table_defs_indexed() {
+            Some((committed, _, special)) if Arc::ptr_eq(&committed, defs) => special,
+            _ => Arc::new(SpecialTables::of(defs)),
+        }
     }
 
     /// A catalog read's definitions, sharing each one whose stored bytes
     /// are those the previous version decoded: only what a statement
     /// changed is decoded anew, as PostgreSQL rebuilds only the relcache
     /// entries an invalidation names (RP-715). Both reads come in the
-    /// catalog's key order, so the previous version's entry for a document
-    /// is at the cursor, or just past an entry the statement dropped or
-    /// changed.
+    /// catalog's RecordId order, and a document a statement rewrote moves
+    /// to the end, so the previous version's entry for a document is at
+    /// the cursor, or just past an entry the statement dropped or changed.
     fn decode_table_defs(
         raw: Vec<Vec<u8>>,
-        old_raw: &[Vec<u8>],
+        old_raw: &[Arc<[u8]>],
         old_defs: &[Arc<TableDef>],
-    ) -> (Vec<Arc<TableDef>>, Vec<Vec<u8>>) {
+    ) -> (Vec<Arc<TableDef>>, Vec<Arc<[u8]>>) {
         let mut cursor = 0;
         let mut defs = Vec::with_capacity(raw.len());
         let mut kept = Vec::with_capacity(raw.len());
         for b in raw {
-            let same = (cursor..old_raw.len().min(cursor + 3)).find(|&i| old_raw[i] == b);
-            let def = match same {
+            let same = (cursor..old_raw.len().min(cursor + 3)).find(|&i| old_raw[i][..] == b[..]);
+            let (def, b) = match same {
                 Some(i) => {
                     cursor = i + 1;
-                    Arc::clone(&old_defs[i])
+                    (Arc::clone(&old_defs[i]), Arc::clone(&old_raw[i]))
                 }
                 None => match decode_doc(&b)
                     .ok()
                     .and_then(|d| TableDef::from_document(&d))
                 {
-                    Some(def) => Arc::new(def),
+                    Some(def) => (Arc::new(def), Arc::from(b)),
                     None => continue,
                 },
             };
@@ -52593,20 +55174,22 @@ impl PgHandler {
     }
 
     /// The previous read's definitions with the documents `changed` names
-    /// read again (inserted, replaced or removed at their `_id`'s place in
-    /// `ids`, the sorted string `_id`s of `raw`), or `None` when one cannot
-    /// be read or decoded (the caller reads everything).
+    /// read again: each one's old entry taken out, and its document, if
+    /// it is still a definition, placed by its RecordId, where a full read
+    /// would find it (a rewritten definition is stored anew, at the end).
+    /// `None` when one cannot be read (the caller reads everything).
     #[allow(clippy::type_complexity)]
     fn patch_table_defs(
         &self,
-        raw: &[Vec<u8>],
+        raw: &[Arc<[u8]>],
         defs: &[Arc<TableDef>],
-        ids: &[String],
+        ids: &TableIds,
         changed: &[String],
-    ) -> Option<(Vec<Arc<TableDef>>, Vec<Vec<u8>>, Vec<String>)> {
+    ) -> Option<(Vec<Arc<TableDef>>, Vec<Arc<[u8]>>, TableIds)> {
         let mut raw = raw.to_vec();
         let mut defs = defs.to_vec();
-        let mut ids = ids.to_vec();
+        let mut ids = ids.clone();
+        let mut fresh = Vec::new();
         for id in changed {
             let b = self
                 .storage
@@ -52618,40 +55201,34 @@ impl PgHandler {
                     )
                 })
                 .ok()?;
-            let at = ids.binary_search(id);
-            match b {
-                Some(b) => {
-                    // A document that is no definition is left out, as the
-                    // full read leaves it out.
-                    let def = decode_doc(&b)
-                        .ok()
-                        .and_then(|d| TableDef::from_document(&d));
-                    match (def, at) {
-                        (Some(def), Ok(i)) => {
-                            defs[i] = Arc::new(def);
-                            raw[i] = b;
-                        }
-                        (Some(def), Err(i)) => {
-                            defs.insert(i, Arc::new(def));
-                            raw.insert(i, b);
-                            ids.insert(i, id.clone());
-                        }
-                        (None, Ok(i)) => {
-                            defs.remove(i);
-                            raw.remove(i);
-                            ids.remove(i);
-                        }
-                        (None, Err(_)) => {}
-                    }
-                }
-                None => {
-                    if let Ok(i) = at {
-                        defs.remove(i);
-                        raw.remove(i);
-                        ids.remove(i);
-                    }
-                }
+            if let Some(p) = ids.remove(id) {
+                defs.remove(p);
+                raw.remove(p);
             }
+            // A document that is no definition is left out, as the full
+            // read leaves it out.
+            let Some(b) = b else { continue };
+            if let Some(def) = decode_doc(&b)
+                .ok()
+                .and_then(|d| TableDef::from_document(&d))
+            {
+                fresh.push((id.clone(), Arc::<[u8]>::from(b), def));
+            }
+        }
+        if fresh.is_empty() {
+            return Some((defs, raw, ids));
+        }
+        let rids = self.catalog_record_ids(
+            &fresh
+                .iter()
+                .map(|(_, b, _)| Arc::clone(b))
+                .collect::<Vec<_>>(),
+        )?;
+        for ((id, b, def), rid) in fresh.into_iter().zip(rids) {
+            ids.by_name &= def.name == id;
+            let p = ids.insert(id, rid)?;
+            defs.insert(p, Arc::new(def));
+            raw.insert(p, b);
         }
         Some((defs, raw, ids))
     }
@@ -52796,7 +55373,7 @@ impl PgHandler {
                     Some(expr) => {
                         self.eval_constant_sql(&format!("SELECT ({expr})::{}", column.pg_type))
                     }
-                    None => Ok(column.default.clone().unwrap_or(Bson::Null)),
+                    None => Ok(typed_default(column)?.unwrap_or(Bson::Null)),
                 }
             }),
             _ if self.deferred_now(&fk.name, fk.deferrable, fk.initially_deferred) => {
@@ -52852,6 +55429,24 @@ impl PgHandler {
                 for (f, v) in fields.iter().zip(&old) {
                     insert_key_eq(&child, &mut child_filter, f, v);
                 }
+                // A cascade writes the parent's new value, which a
+                // written-`bpchar` key keeps as written in its own field
+                // where `_id` holds it trimmed (RP-693).
+                let cascaded: Vec<Bson> = new
+                    .iter()
+                    .zip(&fk.ref_columns)
+                    .map(|(v, c)| match def.column(c) {
+                        Some(col) if col.is_written_bpchar_key() => {
+                            after.get(col.field()).cloned().unwrap_or_else(|| v.clone())
+                        }
+                        _ => v.clone(),
+                    })
+                    .collect();
+                let cascaded = if cascaded.len() == new.len() {
+                    cascaded
+                } else {
+                    new
+                };
                 self.apply_referential_action(
                     def,
                     &child,
@@ -52860,7 +55455,7 @@ impl PgHandler {
                     &fields,
                     &old,
                     &child_filter,
-                    Some(&new),
+                    Some(&cascaded),
                 )?;
             }
         }
@@ -52939,7 +55534,15 @@ fn typed_default(column: &Column) -> PgWireResult<Option<Bson>> {
     let Some(default) = column.default.as_ref() else {
         return Ok(None);
     };
-    secantus_pgplan::fit_assigned_length(default.clone(), &column.pg_type, column.typmod)
+    // An unsized `bpchar` DEFAULT keeps its blanks as written, but for a
+    // key column stored trimmed (RP-693).
+    let default = match default {
+        Bson::String(s) if column.pg_type == "bpchar" && !column.keeps_written_bpchar() => {
+            Bson::String(s.trim_end_matches(' ').to_string())
+        }
+        v => v.clone(),
+    };
+    secantus_pgplan::fit_assigned_length(default, &column.pg_type, column.typmod)
         .map(Some)
         .map_err(|e| PgHandler::err(&e))
 }
@@ -55133,15 +57736,6 @@ fn accumulate_if_arrays(item: &AggItem, values: Vec<Bson>) -> Bson {
 /// when an addition of two finite values overflows: PostgreSQL's `float8pl`
 /// / `float8_accum` raise 22003 there ("value out of range: overflow"),
 /// even when a later value would have brought the total back.
-/// The aggregate's argument is a stored `real` / `double precision` column.
-fn float_source(it: &AggItem) -> bool {
-    it.expr.is_none()
-        && matches!(
-            it.source_type.as_deref(),
-            Some("float4" | "float8" | "real" | "double precision")
-        )
-}
-
 fn float_sum(values: impl Iterator<Item = f64>) -> Option<f64> {
     let mut total = 0.0_f64;
     for v in values {
@@ -55237,6 +57831,26 @@ fn compute_aggregate(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
         sort_rows(&mut rows, &item.order);
     }
     aggregates::compute(item, &rows)
+}
+
+/// Whether `min` / `max` takes `v` over the value `held`.
+/// `bpchar_smaller` / `bpchar_larger` compare by `bpcharcmp`, without the
+/// trailing blanks an unsized value keeps, and keep the value already held
+/// on a tie (RP-693).
+fn min_max_takes(item: &AggItem, v: &Bson, held: &Bson) -> bool {
+    let bpchar = item.source_type.as_deref() == Some("bpchar");
+    let cmp = match (v, held) {
+        (Bson::String(a), Bson::String(b)) if bpchar => compare_values(
+            &Bson::String(a.trim_end_matches(' ').to_string()),
+            &Bson::String(b.trim_end_matches(' ').to_string()),
+        ),
+        _ => compare_values(v, held),
+    };
+    if item.func == AggFunc::Min {
+        cmp == Ordering::Less
+    } else {
+        cmp == Ordering::Greater
+    }
 }
 
 /// One aggregate over one group.
@@ -55655,19 +58269,8 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
             for v in values {
                 best = Some(match best {
                     None => v,
-                    Some(cur) => {
-                        let cmp = compare_values(v, cur);
-                        let take = if item.func == AggFunc::Min {
-                            cmp == Ordering::Less
-                        } else {
-                            cmp == Ordering::Greater
-                        };
-                        if take {
-                            v
-                        } else {
-                            cur
-                        }
-                    }
+                    Some(cur) if min_max_takes(item, v, cur) => v,
+                    Some(cur) => cur,
                 });
             }
             best.cloned().unwrap_or(Bson::Null)
@@ -55721,24 +58324,10 @@ fn materialise_windows(
         }
         for &wi in &clause.windows {
             let w = &windows[wi];
-            let values: Vec<Bson> = match w.arg.as_ref() {
-                Some(expr) => docs
-                    .iter()
-                    .map(|d| secantus_pgplan::apply_row_expr(expr, d))
-                    .collect::<Result<_, _>>()?,
-                None => vec![Bson::Null; docs.len()],
-            };
-            // A two-argument aggregate's second argument; empty otherwise.
-            let values2: Vec<Bson> = match w.arg2.as_ref() {
-                Some(expr) => docs
-                    .iter()
-                    .map(|d| secantus_pgplan::apply_row_expr(expr, d))
-                    .collect::<Result<_, _>>()?,
-                None => Vec::new(),
-            };
             // `FILTER (WHERE ...)` removes a row from the AGGREGATION, not from
             // the output: the row still gets a value, computed over the rows that
-            // did pass.
+            // did pass. It is tested before the arguments, which are evaluated
+            // only for a row it keeps (`advance_windowaggregate`).
             let included: Vec<bool> = match w.filter.as_ref() {
                 Some(expr) => docs
                     .iter()
@@ -55749,6 +58338,27 @@ fn materialise_windows(
                     })
                     .collect::<Result<_, _>>()?,
                 None => vec![true; docs.len()],
+            };
+            let argument = |expr: &secantus_pgplan::ColumnExpr| -> Result<Vec<Bson>, PlanError> {
+                docs.iter()
+                    .zip(&included)
+                    .map(|(d, kept)| {
+                        if *kept {
+                            secantus_pgplan::apply_row_expr(expr, d)
+                        } else {
+                            Ok(Bson::Null)
+                        }
+                    })
+                    .collect()
+            };
+            let values: Vec<Bson> = match w.arg.as_ref() {
+                Some(expr) => argument(expr)?,
+                None => vec![Bson::Null; docs.len()],
+            };
+            // A two-argument aggregate's second argument; empty otherwise.
+            let values2: Vec<Bson> = match w.arg2.as_ref() {
+                Some(expr) => argument(expr)?,
+                None => Vec::new(),
             };
             for mut partition in window_partitions(docs, &w.partition_by, &w.partition_types) {
                 // In the sorted order, so rows that tie on the window's ORDER
@@ -58474,7 +61084,10 @@ impl PgHandler {
                 let mut info = ErrorInfo::new(
                     "ERROR".to_owned(),
                     "22P02".to_owned(),
-                    format!("invalid input value for enum {name}: \"{label}\""),
+                    format!(
+                        "invalid input value for enum {}: \"{label}\"",
+                        secantus_pgplan::schemas::type_visible_name(name)
+                    ),
                 );
                 info.where_context =
                     Some(format!("unnamed portal parameter ${} = '...'", index + 1));
@@ -58861,15 +61474,11 @@ impl PgHandler {
             &tz,
             Some(&run),
         )
-        .map_err(|e| Self::err(&e))
-        // psycopg learns a statement's columns with a `Describe` sent straight
-        // after `Parse`, BEFORE any `Bind`/`Execute`. When the statement is
-        // bad (`meh`), that Describe is where planning fails -- and inside a
-        // transaction PostgreSQL treats the failure like any other, poisoning
-        // the block so the next statement gets `25P02`. Without noting it here
-        // the failure went unrecorded and the aborted block kept accepting
-        // commands.
-        .inspect_err(|_| self.note_failure())?;
+        // Not `note_failure` here: a caller may keep the error to itself --
+        // Parse leaves what folding a constant raises (`1/0`) to the
+        // Execute -- and a block aborted for an error nobody was told of
+        // answers that Execute 25P02. Whoever reports it notes it.
+        .map_err(|e| Self::err(&e))?;
         // `EXECUTE p(...)` describes what `p` returns.
         if let Statement::SqlExecute { name, .. } = &stmt {
             let found = self
@@ -58964,6 +61573,8 @@ impl PgHandler {
             // PostgreSQL has it -- names and types both -- and each modifier
             // the two sides' common one (`select_common_typmod`, RP-493).
             Statement::SetOp(set) => {
+                // Parse analysis refuses sides that do not match (RP-1089).
+                self.set_op_analysed(&set)?;
                 let def = secantus_pgplan::set_op_output_def(&set, &|n| self.lookup(n)).ok();
                 self.set_op_fields(&set.left)?
                     .into_iter()
@@ -59098,6 +61709,18 @@ impl ExtendedQueryHandler for PgHandler {
         Ok(text)
     }
 
+    /// An error aborts the transaction (`AbortCurrentTransaction`, which
+    /// `PostgresMain` calls as it handles one), and what that raised goes
+    /// to the client before the error does.
+    async fn before_error_response<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.xact_abort();
+        self.flush_notices(client).await
+    }
+
     /// The default `Parse` handling, plus the `pg_prepared_statements` row a
     /// NAMED statement gets. The unnamed statement is not listed -- PostgreSQL
     /// does not list it either.
@@ -59118,6 +61741,11 @@ impl ExtendedQueryHandler for PgHandler {
         let parser = <Self as ExtendedQueryHandler>::query_parser(self);
         let mut message = message;
         let decoded = <Self as ExtendedQueryHandler>::decode_query_text(self, client, &message)?;
+        if self.debug_reaches_client(client_messages::DEBUG2) {
+            let name = Self::shown_name(message.name.as_deref());
+            self.debug(client_messages::DEBUG2, format!("parse {name}: {decoded}"));
+        }
+        self.xact_start();
         // Read under the session's string syntax at Parse time, when
         // PostgreSQL's scanner reads it; the scanner's warnings
         // (`escape_string_warning`) go out with the Parse they belong to, and
@@ -59340,7 +61968,13 @@ impl ExtendedQueryHandler for PgHandler {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if let Err(e) = self.close_extended_group(false) {
+        let closed = self.close_extended_group(false);
+        match &closed {
+            Ok(()) => self.xact_finish(),
+            Err(_) => self.xact_abort(),
+        }
+        self.flush_notices(client).await?;
+        if let Err(e) = closed {
             let info: ErrorInfo = e.into();
             client
                 .send(PgWireBackendMessage::ErrorResponse(info.into()))
@@ -59412,6 +62046,14 @@ impl ExtendedQueryHandler for PgHandler {
     {
         self.begin_message_cycle();
         self.apply_wire_dealloc(client.portal_store());
+        if self.debug_reaches_client(client_messages::DEBUG2) {
+            let portal = Self::shown_name(message.portal_name.as_deref());
+            let statement = Self::shown_name(message.statement_name.as_deref());
+            self.debug(
+                client_messages::DEBUG2,
+                format!("bind {portal} to {statement}"),
+            );
+        }
         let statement_name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
         // A Bind that fails aborts the block (and the statement group) as
         // any failed statement does: binding a deallocated statement is
@@ -59422,6 +62064,7 @@ impl ExtendedQueryHandler for PgHandler {
             self.note_failure();
             return Err(PgWireError::StatementNotFound(statement_name.to_owned()));
         };
+        self.xact_start();
         // The message's shape against the statement, first, as
         // `exec_bind_message` checks it (RP-078).
         let protocol = |message: String| {
@@ -59517,6 +62160,7 @@ impl ExtendedQueryHandler for PgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         self.begin_message_cycle();
+        self.xact_start();
         self.apply_wire_dealloc(client.portal_store());
         if message.target_type == TARGET_TYPE_BYTE_PORTAL {
             let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
@@ -59541,6 +62185,12 @@ impl ExtendedQueryHandler for PgHandler {
         // later, because two notices of one statement are two (RP-044).
         let mark = secantus_pgplan::fts::notices_len();
         let out = self._on_describe(client, message).await;
+        // A Describe that fails aborts the block as any message does.
+        // psycopg describes a statement before it binds it, so this can be
+        // where a bad one is first refused.
+        if out.is_err() {
+            self.note_failure();
+        }
         secantus_pgplan::fts::truncate_notices(mark);
         out
     }
@@ -59600,6 +62250,7 @@ impl ExtendedQueryHandler for PgHandler {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.xact_start();
         self.note_result_format(&portal.result_column_format);
         self.set_statement_source(&portal.statement.statement.sql, 0);
         // What Bind decoded, when nothing it read has changed since: the
@@ -59658,6 +62309,10 @@ impl ExtendedQueryHandler for PgHandler {
             std::sync::atomic::Ordering::Relaxed,
         );
         drop(live);
+        // `exec_execute_message` closes the command itself; only the Sync
+        // commits.
+        self.closing_command
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Notices go out before the result -- or the error -- they preceded.
         self.flush_notices(_c).await?;
         self.settle_failed_commit(_c);
@@ -60012,7 +62667,11 @@ impl CopyHandler for PgHandler {
             self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
             1,
         );
+        self.closing_command
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.xact_finish_statement(0);
         self.copy_end_transaction();
+        self.flush_notices(client).await?;
         let written = state.loaded;
 
         // pgwire sends ReadyForQuery after this, but NOT CommandComplete --
@@ -60687,6 +63346,114 @@ mod bpchar_sort_tests {
 }
 
 #[cfg(test)]
+mod special_tables_tests {
+    use super::*;
+
+    fn def(name: &str, temp: bool, extra: Document) -> Arc<TableDef> {
+        Arc::new(TableDef {
+            name: name.to_string(),
+            columns: Vec::new(),
+            temp,
+            check_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            unique_constraints: Vec::new(),
+            extra,
+            system_columns: Vec::new(),
+        })
+    }
+
+    fn names(list: &[Arc<TableDef>]) -> Vec<&str> {
+        list.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    /// Each definition's stored document: its `_id` is its name.
+    fn raw(defs: &[Arc<TableDef>]) -> Vec<Arc<[u8]>> {
+        defs.iter()
+            .map(|d| Arc::from(encode_doc(&bson::doc! { "_id": d.name.as_str() }).unwrap()))
+            .collect()
+    }
+
+    /// The lists patched from the names a commit changed are the ones a
+    /// walk over the new definitions finds (RP-1073): a table that became
+    /// a partition, one created temporary, one dropped and one replaced
+    /// by a plain table each move only their own entries, and every list
+    /// stays in the definitions' order (their RecordIds), not their names'.
+    #[test]
+    fn a_patch_lists_what_a_walk_lists() {
+        let old = vec![
+            def("a", false, Document::new()),
+            def("b", false, Document::new()),
+            def("c", false, bson::doc! { "inherits": ["a"] }),
+            def("d", false, bson::doc! { "partition_of": "a" }),
+            def("e", true, Document::new()),
+        ];
+        let before = SpecialTables::of(&old);
+        // `c` and `b` rewritten, so stored anew after `e`; `b2` created.
+        let new = vec![
+            Arc::clone(&old[0]),
+            Arc::clone(&old[4]),
+            def("c", false, Document::new()),
+            def("b", false, bson::doc! { "partition_of": "a" }),
+            def("b2", true, Document::new()),
+        ];
+        let ids = TableIds::of(&new, &raw(&new), vec![1, 5, 6, 7, 8]).unwrap();
+        let changed: Vec<String> = ["b", "b2", "c", "d"].map(String::from).to_vec();
+        let patched = before.patched(&new, &ids, &changed);
+        let walked = SpecialTables::of(&new);
+        assert_eq!(names(&patched.partitions), names(&walked.partitions));
+        assert_eq!(names(&patched.inheriting), names(&walked.inheriting));
+        assert_eq!(names(&patched.temp), names(&walked.temp));
+        assert_eq!(names(&patched.collating), names(&walked.collating));
+        assert_eq!(names(&patched.partitions), ["b"]);
+        assert!(patched.inheriting.is_empty());
+        assert_eq!(names(&patched.temp), ["e", "b2"]);
+    }
+
+    fn fields(ids: &TableIds) -> (Vec<String>, Vec<u32>, Vec<i64>, bool) {
+        (
+            ids.sorted.as_ref().clone(),
+            ids.at.clone(),
+            ids.rids.clone(),
+            ids.by_name,
+        )
+    }
+
+    /// An index patched by removing and entering the documents a commit
+    /// changed is the one a full read builds (RP-1073): a drop shifts the
+    /// places after it, a rewrite moves to its new RecordId, and a new
+    /// table takes its place among the RecordIds whatever its name.
+    #[test]
+    fn a_patched_index_is_the_one_a_full_read_builds() {
+        let old: Vec<_> = ["zz", "aa", "mm", "t10", "t2"]
+            .iter()
+            .map(|n| def(n, false, Document::new()))
+            .collect();
+        let mut ids = TableIds::of(&old, &raw(&old), vec![1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(ids.position("t10"), Some(3));
+        assert_eq!(ids.position("t1"), None);
+        // DROP mm, ALTER aa (stored anew at 7), CREATE bb at 6 and yy at 8.
+        assert_eq!(ids.remove("mm"), Some(2));
+        assert_eq!(ids.remove("aa"), Some(1));
+        assert_eq!(ids.insert("bb".into(), 6), Some(3));
+        assert_eq!(ids.insert("aa".into(), 7), Some(4));
+        assert_eq!(ids.insert("yy".into(), 8), Some(5));
+        assert_eq!(ids.insert("yy".into(), 9), None);
+        let new: Vec<_> = ["zz", "t10", "t2", "bb", "aa", "yy"]
+            .iter()
+            .map(|n| def(n, false, Document::new()))
+            .collect();
+        let full = TableIds::of(&new, &raw(&new), vec![1, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(fields(&ids), fields(&full));
+        for (i, d) in new.iter().enumerate() {
+            assert_eq!(ids.position(&d.name), Some(i));
+        }
+        // RecordIds that do not ascend (a commit between the reads) build
+        // no index.
+        assert!(TableIds::of(&new, &raw(&new), vec![1, 4, 5, 7, 6, 8]).is_none());
+    }
+}
+
+#[cfg(test)]
 mod join_hash_key_tests {
     use super::*;
 
@@ -61022,28 +63789,10 @@ fn quote_ident(name: &str) -> String {
 }
 
 impl PgHandler {
-    /// A plain GROUP BY over one stored table read in bounded memory: the
-    /// rows are gathered as they are read and, when they pass
-    /// `group_in_memory_bytes`, go instead to sorted runs on the group key
-    /// (`external_sort`), and each group is aggregated as the merge reaches
-    /// its end -- the sort-based grouping PostgreSQL uses when a hash table
-    /// would not fit. Memory is a run, the largest group and the results.
-    /// A smaller input comes back whole and is grouped as before (the
-    /// groups in first-seen order); a larger one's groups come out in key
-    /// order, which PostgreSQL leaves unspecified too without ORDER BY.
-    ///
-    /// `None` where the ordinary read applies: grouping sets, no GROUP BY
-    /// (one group: its memory is the input), an indexed filter, or a
-    /// correlated subquery's repeated scan (`scan_partitions`).
-    /// An aggregate with no GROUP BY over one stored table, read in bounded
-    /// memory: the rows are aggregated a chunk at a time and the chunks'
-    /// partial results combined -- for the aggregates whose partials combine
-    /// EXACTLY to the one-pass answer: `count`, `min` / `max`, `bool_and` /
-    /// `bool_or`, and `sum` over integers or numerics (an exact sum; a float
-    /// sum is left whole, its rounding depends on the order of additions).
-    /// `None` where the ordinary read applies: any other aggregate, DISTINCT,
-    /// FILTER or ORDER BY inside one, an indexed filter, or a correlated
-    /// subquery's repeated scan.
+    /// An aggregate with no GROUP BY over one stored table, holding no row:
+    /// each row advances the aggregates' transition states (`agg_state`).
+    /// `None` where the ordinary read applies: an aggregate without a state,
+    /// or a correlated subquery's repeated scan.
     fn ungrouped_in_bounded_memory(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -61058,229 +63807,54 @@ impl PgHandler {
         agg: &secantus_pgplan::Aggregate,
         join: Option<&mut stream_join::JoinFeed<'_>>,
     ) -> PgWireResult<Option<Vec<Bson>>> {
-        use secantus_pgplan::AggFunc;
         if secantus_pgplan::with_scan_cache(|_| ()).is_some() || agg.items.is_empty() {
             return Ok(None);
         }
-        let combinable = agg.items.iter().all(|it| {
-            !it.distinct
-                && it.filter.is_none()
-                && it.filter_expr.is_none()
-                && it.order.is_empty()
-                && it.field2.is_none()
-                && match it.func {
-                    AggFunc::CountStar
-                    | AggFunc::Count
-                    | AggFunc::Min
-                    | AggFunc::Max
-                    | AggFunc::BoolAnd
-                    | AggFunc::BoolOr => true,
-                    AggFunc::Sum | AggFunc::Avg => {
-                        it.expr.is_none()
-                            && matches!(
-                                it.source_type.as_deref(),
-                                Some("int2" | "int4" | "int8" | "numeric")
-                            )
-                            || float_source(it)
-                    }
-                    _ => false,
-                }
-        });
-        // How each item's chunks combine. A float `sum` / `avg` adds in
-        // order, so its chunks cannot be summed apart and added after (the
-        // rounding would differ): the running total is CARRIED into the next
-        // chunk as its first value, which is the one-pass addition exactly.
-        // An exact `avg` keeps its (sum, count) and divides once at the end.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Mode {
-            Plain,
-            Carry,
-            ExactAvg,
-        }
-        let modes: Vec<Mode> = agg
-            .items
-            .iter()
-            .map(|it| match it.func {
-                AggFunc::Sum | AggFunc::Avg if float_source(it) => Mode::Carry,
-                AggFunc::Avg => Mode::ExactAvg,
-                _ => Mode::Plain,
-            })
-            .collect();
-        let mut carries: Vec<Option<Bson>> = vec![None; agg.items.len()];
-        let mut counts: Vec<i64> = vec![0; agg.items.len()];
-        if !combinable {
+        let Some(mut states) = agg_state::initial_states(&agg.items) else {
             return Ok(None);
-        }
-        // An indexed filter reads through its index a batch at a time
-        // (`scan_routed_batches`), in the order the materialised path reads.
-        let chunk_bytes = group_in_memory_bytes().min(16 << 20);
-        let mut partials: Vec<Vec<Bson>> = vec![Vec::new(); agg.items.len()];
-        let mut chunk: Vec<Document> = Vec::new();
-        let mut bytes = 0usize;
-        let mut failed: Option<PgWireError> = None;
-        let folds = std::cell::Cell::new(0usize);
-        let mut fold = |chunk: &mut Vec<Document>| -> PgWireResult<()> {
-            folds.set(folds.get() + 1);
-            let mut docs: Vec<Document> = std::mem::take(chunk);
-            for item in &agg.items {
-                if let (Some(expr), Some(slot)) = (item.expr.as_ref(), item.field.as_deref()) {
-                    for d in docs.iter_mut() {
-                        let v =
-                            secantus_pgplan::apply_row_expr(expr, d).map_err(|e| Self::err(&e))?;
-                        d.insert(slot, v);
-                    }
-                }
-            }
-            for (i, item) in agg.items.iter().enumerate() {
-                let field = item.field.as_deref().unwrap_or("");
-                match modes[i] {
-                    Mode::Plain => partials[i].push(compute_aggregate(item, &docs)?),
-                    Mode::ExactAvg => {
-                        let mut sum = item.clone();
-                        sum.func = AggFunc::Sum;
-                        partials[i].push(compute_aggregate(&sum, &docs)?);
-                        counts[i] += docs
-                            .iter()
-                            .filter(|d| !matches!(d.get(field), None | Some(Bson::Null)))
-                            .count() as i64;
-                    }
-                    Mode::Carry => {
-                        let mut sum = item.clone();
-                        sum.func = AggFunc::Sum;
-                        // `avg(real)` adds in double precision, `sum(real)`
-                        // in single: the carried total is the one being kept.
-                        if item.func == AggFunc::Avg {
-                            sum.source_type = Some("float8".into());
-                        }
-                        let added = docs
-                            .iter()
-                            .filter(|d| !matches!(d.get(field), None | Some(Bson::Null)))
-                            .count() as i64;
-                        counts[i] += added;
-                        if added > 0 {
-                            let mut first = Document::new();
-                            if let Some(c) = carries[i].take() {
-                                first.insert(field, c);
-                            }
-                            docs.insert(0, first);
-                            let total = compute_aggregate(&sum, &docs);
-                            docs.remove(0);
-                            carries[i] = Some(total?);
-                        }
-                    }
-                }
-            }
-            Ok(())
         };
+        let input = agg_state::AggInput::new(&agg.items);
         let mut stopped: Option<PgWireError> = None;
-        let mut sink = |rows: stream_join::RowBatch| -> bool {
-            if let Err(e) = self.check_cancel() {
-                stopped = Some(e);
-                return false;
-            }
-            match rows.into_docs() {
-                Ok((docs, n)) => {
-                    bytes += n;
-                    chunk.extend(docs);
+        self.feed_aggregate(agg, join, &mut |batch| {
+            let fold = || -> PgWireResult<()> {
+                self.check_cancel()?;
+                for mut row in batch.into_docs()? {
+                    input.fill_slots(&mut row).map_err(|e| Self::err(&e))?;
+                    input.advance(&mut states, &row)?;
                 }
+                Ok(())
+            };
+            match fold() {
+                Ok(()) => true,
                 Err(e) => {
                     stopped = Some(e);
-                    return false;
+                    false
                 }
             }
-            if bytes > chunk_bytes {
-                bytes = 0;
-                if let Err(e) = fold(&mut chunk) {
-                    failed = Some(e);
-                    return false;
-                }
-            }
-            true
-        };
-        // The table a batch at a time, in heap order (`table_batches`).
-        let scanned: PgWireResult<()> = if let Some(feed) = join {
-            self.run_join_feed(feed, &mut sink)?;
-            Ok(())
-        } else {
-            self.table_batches(&agg.table, &agg.filter, &mut |b| {
-                Ok(sink(stream_join::RowBatch::Blobs(b)))
-            })
-        };
-        if let Some(e) = stopped.or(failed) {
+        })
+        .map_err(|e| stopped.take().unwrap_or(e))?;
+        if let Some(e) = stopped {
             return Err(e);
         }
-        scanned?;
-        // The last (or only) chunk; an empty input still runs once, so each
-        // aggregate answers its empty-input value.
-        if !chunk.is_empty() || folds.get() == 0 {
-            fold(&mut chunk)?;
+        agg_state::state_values(agg, &states).map(Some)
+    }
+
+    /// Hand an aggregate's input to `sink` a batch at a time: `join`'s rows
+    /// when given, else the stored table's, in heap order (an indexed
+    /// filter reads through its index, in the order the materialised path
+    /// reads: `table_batches`).
+    fn feed_aggregate(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        join: Option<&mut stream_join::JoinFeed<'_>>,
+        sink: &mut dyn FnMut(stream_join::RowBatch) -> bool,
+    ) -> PgWireResult<()> {
+        match join {
+            Some(feed) => self.run_join_feed(feed, sink),
+            None => self.table_batches(&agg.table, &agg.filter, &mut |b| {
+                Ok(sink(stream_join::RowBatch::Blobs(b)))
+            }),
         }
-        let mut vals = Vec::with_capacity(agg.items.len() + agg.groupings.len());
-        for (i, (item, parts)) in agg.items.iter().zip(partials).enumerate() {
-            vals.push(match item.func {
-                _ if modes[i] == Mode::Carry => match carries[i].take() {
-                    None => Bson::Null,
-                    Some(Bson::Double(total)) if item.func == AggFunc::Avg => {
-                        Bson::Double(total / counts[i] as f64)
-                    }
-                    Some(total) => total,
-                },
-                _ if modes[i] == Mode::ExactAvg => {
-                    if counts[i] == 0 {
-                        Bson::Null
-                    } else {
-                        let field = item.field.clone().unwrap_or_else(|| "__p".into());
-                        let docs: Vec<Document> = parts
-                            .into_iter()
-                            .map(|v| {
-                                let mut d = Document::new();
-                                d.insert(field.clone(), v);
-                                d
-                            })
-                            .collect();
-                        let mut combine = item.clone();
-                        combine.func = AggFunc::Sum;
-                        combine.source_type = Some("numeric".into());
-                        combine.field = Some(field);
-                        let total = compute_aggregate(&combine, &docs)?;
-                        secantus_pgplan::numeric::numeric_operand_text(&total)
-                            .and_then(|t| {
-                                secantus_pgplan::numeric::decimal_arith(
-                                    "/",
-                                    &t,
-                                    &counts[i].to_string(),
-                                )
-                            })
-                            .and_then(Result::ok)
-                            .unwrap_or(Bson::Null)
-                    }
-                }
-                AggFunc::CountStar | AggFunc::Count => {
-                    Bson::Int64(parts.iter().filter_map(bson_i64).sum())
-                }
-                _ => {
-                    // The partials are values of the aggregate's own result,
-                    // combined by the same aggregate over a one-column input.
-                    let field = item.field.clone().unwrap_or_else(|| "__p".into());
-                    let docs: Vec<Document> = parts
-                        .into_iter()
-                        .map(|v| {
-                            let mut d = Document::new();
-                            d.insert(field.clone(), v);
-                            d
-                        })
-                        .collect();
-                    let mut combine = item.clone();
-                    combine.expr = None;
-                    combine.field = Some(field);
-                    compute_aggregate(&combine, &docs)?
-                }
-            });
-        }
-        for _ in &agg.groupings {
-            vals.push(Bson::Int32(0));
-        }
-        Ok(Some(vals))
     }
 
     /// GROUPING SETS / ROLLUP / CUBE from ONE read of the input (batch 67;
@@ -61292,8 +63866,8 @@ impl PgHandler {
     /// -- held in memory while those fit, else spooled to disk; each set is
     /// then grouped from those slim rows (`grouped_in_bounded_memory_from`
     /// over the spool when they did not fit). An aggregate with its own
-    /// ORDER BY, a filter document or a user-defined aggregate keeps the
-    /// per-set reads (`grouping_sets_per_set`).
+    /// ORDER BY or a user-defined aggregate keeps the per-set reads
+    /// (`grouping_sets_per_set`).
     fn grouping_sets_in_bounded_memory(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -61308,7 +63882,7 @@ impl PgHandler {
         let slimmable = agg
             .items
             .iter()
-            .all(|it| it.order.is_empty() && it.filter.is_none() && it.user.is_none());
+            .all(|it| it.order.is_empty() && it.user.is_none());
         if !slimmable {
             return Ok(self
                 .grouping_sets_per_set(agg, join)?
@@ -61331,13 +63905,16 @@ impl PgHandler {
             if it.field2.is_some() || it.expr2.is_some() {
                 it.field2 = Some(format!("\u{1f}f{j}b"));
             }
-            if it.filter_field.is_some() || it.filter_expr.is_some() {
-                it.filter_field = Some(format!("\u{1f}f{j}c"));
+            // The FILTER's verdict, already reached.
+            if it.filter.is_some() {
+                it.filter = Some(bson::doc! { format!("\u{1f}f{j}c"): true });
             }
+            it.filter_field = None;
             it.expr = None;
             it.expr2 = None;
             it.filter_expr = None;
         }
+        let input = agg_state::AggInput::new(&agg.items);
         let slim_row = |d: &Document| -> Result<Document, PlanError> {
             let mut out = Document::new();
             for (i, k) in agg.group_by.iter().enumerate() {
@@ -61348,12 +63925,17 @@ impl PgHandler {
                 out.insert(format!("\u{1f}gk{i}"), v);
             }
             for (j, it) in agg.items.iter().enumerate() {
+                let kept = input.filter(j, d)?;
+                if it.filter.is_some() {
+                    out.insert(format!("\u{1f}f{j}c"), kept);
+                }
                 for (expr, field, tag) in [
                     (it.expr.as_ref(), it.field.as_deref(), 'a'),
                     (it.expr2.as_ref(), it.field2.as_deref(), 'b'),
-                    (it.filter_expr.as_ref(), it.filter_field.as_deref(), 'c'),
                 ] {
                     let v = match (expr, field) {
+                        // A row the FILTER drops has no argument.
+                        _ if !kept => continue,
                         (Some(e), _) => secantus_pgplan::apply_row_expr(e, d)?,
                         (None, Some(f)) => secantus_pgplan::field_value(d, f),
                         (None, None) => continue,
@@ -61374,6 +63956,7 @@ impl PgHandler {
                         name: String::new(),
                         field: "\u{1f}no_key".into(),
                         expr: None,
+                        explain: None,
                         pg_type: "int4".into(),
                         typmod: -1,
                     }]
@@ -61612,6 +64195,7 @@ impl PgHandler {
                             let mut feed = stream_join::JoinFeed::spooled(sp.reread()?);
                             match self.grouped_in_bounded_memory_from(&one, Some(&mut feed))? {
                                 Some(Bounded::Grouped(g)) => g,
+                                Some(Bounded::Hashed(h)) => h.groups,
                                 Some(Bounded::Small(docs)) => group_slim_rows(&one, &docs)?,
                                 None => {
                                     return Err(Self::user_error(
@@ -61685,6 +64269,7 @@ impl PgHandler {
                     name: String::new(),
                     field: "\u{1f}no_key".into(),
                     expr: None,
+                    explain: None,
                     pg_type: "int4".into(),
                     typmod: -1,
                 }]
@@ -61722,8 +64307,10 @@ impl PgHandler {
             } else {
                 self.grouped_in_bounded_memory(&one)?
             };
-            let Some(Bounded::Grouped(mut groups)) = grouped else {
-                return Ok(None);
+            let mut groups = match grouped {
+                Some(Bounded::Grouped(groups)) => groups,
+                Some(Bounded::Hashed(h)) => h.groups,
+                Some(Bounded::Small(_)) | None => return Ok(None),
             };
             if set.is_empty() && groups.is_empty() {
                 let vals = agg
@@ -61755,6 +64342,19 @@ impl PgHandler {
         Ok(Some(out))
     }
 
+    /// A plain GROUP BY over one stored table read in bounded memory. Where
+    /// every aggregate has a transition state it is hashed, holding its
+    /// groups and no row (`hash_aggregate`). Otherwise the rows are
+    /// gathered as they are read and, when they pass
+    /// `group_in_memory_bytes`, go instead to sorted runs on the group key
+    /// (`external_sort`), each group aggregated as the merge reaches its
+    /// end: memory is a run, the largest group and the results. A smaller
+    /// input comes back whole, to be grouped in first-seen order; a larger
+    /// one's groups come out in key order, which PostgreSQL leaves
+    /// unspecified too without ORDER BY.
+    ///
+    /// `None` where the ordinary read applies: grouping sets, no GROUP BY,
+    /// or a correlated subquery's repeated scan (`scan_partitions`).
     fn grouped_in_bounded_memory(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -61775,8 +64375,12 @@ impl PgHandler {
         {
             return Ok(None);
         }
-        // An indexed filter reads through its index a batch at a time
-        // (`scan_routed_batches`), in the order the materialised path reads.
+        let mut join = join;
+        if let Some(hashed) = self.hash_aggregate(agg, &mut |sink| {
+            self.feed_aggregate(agg, join.as_deref_mut(), sink)
+        })? {
+            return Ok(Some(Bounded::Hashed(hashed)));
+        }
         // The group key, each into a hidden field the sort compares.
         // A jsonb key sorts on its VALUE key (`__grpk`), so value-equal
         // spellings (`{"x": 1}`, `{"x": 1.0}`) are adjacent in the merge.
@@ -61795,6 +64399,7 @@ impl PgHandler {
             })
             .collect();
         let mut failed: Option<PgWireError> = None;
+        let input = agg_state::AggInput::new(&agg.items);
         let mut prepare = |d: &mut Document| -> Result<(), String> {
             let mut fill = || -> Result<(), PlanError> {
                 for (i, k) in agg.group_by.iter().enumerate() {
@@ -61812,19 +64417,7 @@ impl PgHandler {
                     }
                     d.insert(format!("__grp{i}"), v);
                 }
-                for item in &agg.items {
-                    for (expr, slot) in [
-                        (item.expr.as_ref(), item.field.as_deref()),
-                        (item.expr2.as_ref(), item.field2.as_deref()),
-                        (item.filter_expr.as_ref(), item.filter_field.as_deref()),
-                    ] {
-                        if let (Some(expr), Some(slot)) = (expr, slot) {
-                            let v = secantus_pgplan::apply_row_expr(expr, d)?;
-                            d.insert(slot, v);
-                        }
-                    }
-                }
-                Ok(())
+                input.fill_slots(d)
             };
             fill().map_err(|e| {
                 failed = Some(Self::err(&e));
@@ -61879,15 +64472,7 @@ impl PgHandler {
                 }
             }
         };
-        // The table a batch at a time, in heap order (`table_batches`).
-        let scanned: PgWireResult<()> = if let Some(feed) = join {
-            self.run_join_feed(feed, &mut sink)?;
-            Ok(())
-        } else {
-            self.table_batches(&agg.table, &agg.filter, &mut |b| {
-                Ok(sink(stream_join::RowBatch::Blobs(b)))
-            })
-        };
+        let scanned = self.feed_aggregate(agg, join, &mut sink);
         if let Some(e) = stopped.or(failed) {
             return Err(e);
         }
@@ -61972,6 +64557,64 @@ enum NarrowImplied {
     /// A LEFT join whose outer key is fixed: the inner key is filtered by
     /// the constant too, and the ON stays, selecting every pair.
     InnerKey,
+}
+
+/// A narrow join's WHERE with each `col = const` it repeats kept once
+/// (RP-1150): the repeat is a source of the same equivalence class member
+/// (`process_equivalence`), not a second qual. Only an identical constant
+/// folds; any other conjunct, a repeated range among them, stays a qual of
+/// its own, as `distribute_qual_to_rels` keeps it.
+fn fold_repeated_equalities(
+    filter: &[secantus_pgplan::JoinPred],
+) -> Vec<secantus_pgplan::JoinPred> {
+    let mut out: Vec<secantus_pgplan::JoinPred> = Vec::with_capacity(filter.len());
+    for p in filter {
+        if p.op == secantus_pgplan::JoinOp::Eq && out.contains(p) {
+            continue;
+        }
+        out.push(p.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod fold_repeated_equalities_tests {
+    use super::fold_repeated_equalities;
+    use bson::Bson;
+    use secantus_pgplan::{JoinOp, JoinPred};
+
+    fn pred(alias: &str, col: &str, op: JoinOp, v: i32) -> JoinPred {
+        JoinPred {
+            alias: alias.into(),
+            col: col.into(),
+            op,
+            value: Bson::Int32(v),
+        }
+    }
+
+    /// A repeated `col = const` is one class member (RP-1150); a repeated
+    /// range, another constant or another side's key are kept.
+    #[test]
+    fn only_an_identical_equality_folds() {
+        let filter = vec![
+            pred("e", "a", JoinOp::Eq, 3),
+            pred("e", "a", JoinOp::Eq, 3),
+            pred("k", "a", JoinOp::Eq, 3),
+            pred("e", "a", JoinOp::Eq, 4),
+            pred("e", "a", JoinOp::Gt, 3),
+            pred("e", "a", JoinOp::Gt, 3),
+        ];
+        assert_eq!(
+            fold_repeated_equalities(&filter),
+            vec![
+                pred("e", "a", JoinOp::Eq, 3),
+                pred("k", "a", JoinOp::Eq, 3),
+                pred("e", "a", JoinOp::Eq, 4),
+                pred("e", "a", JoinOp::Gt, 3),
+                pred("e", "a", JoinOp::Gt, 3),
+            ]
+        );
+    }
 }
 
 /// What one side of a join is joined on, for `PgHandler::join_side`: a
@@ -62190,7 +64833,26 @@ pub(crate) fn merge_full_place(
     inner_key: &str,
     inner_max: Option<&Bson>,
 ) -> Vec<Document> {
-    let key = |d: &Document, k: &str| d.get(k).filter(|v| **v != Bson::Null).cloned();
+    merge_full_place_by(
+        main,
+        tail,
+        &|d| d.get(outer_key).cloned(),
+        &|d| d.get(inner_key).cloned(),
+        inner_max,
+    )
+}
+
+/// [`merge_full_place`] with each row's outer and inner key read by
+/// `outer_key` and `inner_key` (an expression's value, RP-1297).
+pub(crate) fn merge_full_place_by(
+    main: Vec<Document>,
+    tail: Vec<Document>,
+    outer_key: &dyn Fn(&Document) -> Option<Bson>,
+    inner_key: &dyn Fn(&Document) -> Option<Bson>,
+    inner_max: Option<&Bson>,
+) -> Vec<Document> {
+    let key =
+        |d: &Document, k: &dyn Fn(&Document) -> Option<Bson>| k(d).filter(|v| *v != Bson::Null);
     let mut out = Vec::with_capacity(main.len() + tail.len());
     let mut nulls = Vec::new();
     let mut main = main.into_iter().peekable();
@@ -62303,87 +64965,70 @@ fn hash_table_order_on(
     true
 }
 
-/// The order a hash join's table leaves `rows` in when they outgrow the
-/// buckets it was sized for (`rows_estimate`, single batch): each insert
-/// (`ExecHashTableInsert`) counts its tuple and doubles the optimal bucket
-/// count past one tuple a bucket (`NTUP_PER_BUCKET`), and the build's end
-/// rebuilds the chains at that count (`ExecHashIncreaseNumBuckets`),
-/// walking the dense-allocation chunks newest first, each in insertion
-/// order, pushing every tuple onto its bucket's head. A chunk holds 32 kB
-/// of tuples (`HASH_CHUNK_SIZE`), each `MAXALIGN(HJTUPLE_OVERHEAD +
-/// t_len)`: the minimal tuple of `cols`, all `typlen` bytes wide, behind
-/// a header with the null bitmap when one is NULL. The rows come back by
-/// bucket, each bucket's chain in order, rows never inserted (a NULL key
-/// an inner join drops, unless `keep_nulls`) last. `None` when the table
-/// does not grow (the caller's order stands) or a key's hash is not
-/// modelled.
-pub(crate) fn hash_grown_order(
-    rows: &[Document],
-    key: &str,
-    ty: &str,
-    rows_estimate: f64,
-    keep_nulls: bool,
-    cols: &[String],
-    typlen: i64,
-) -> Option<Vec<Document>> {
-    const HASH_CHUNK_SIZE: usize = 32 * 1024;
-    const HJTUPLE_OVERHEAD: usize = 16;
-    let maxalign = |n: usize| n.div_ceil(8) * 8;
-    let nbuckets = secantus_pgplan::joincost::hash_buckets(rows_estimate);
-    let mut optimal = nbuckets;
-    // (row, hash) of each tuple inserted, in insertion order.
-    let mut inserted: Vec<(usize, u32)> = Vec::new();
-    let mut dropped = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let hash = match row.get(key).unwrap_or(&Bson::Null) {
-            Bson::Null if keep_nulls => 0,
-            Bson::Null => {
-                dropped.push(i);
+/// A column of a hashed tuple, as `heap_compute_data_size` lays it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TupleCol {
+    /// A fixed-length type: `attlen` bytes at its `attalign` boundary.
+    Fixed { len: usize, align: usize },
+    /// `text` / `varchar`: a value of at most 126 bytes packs into a
+    /// one-byte header with no alignment (`VARATT_CAN_MAKE_SHORT`), a
+    /// longer one keeps its four-byte header at an `int` boundary.
+    Varlena,
+}
+
+impl TupleCol {
+    /// The layout of a column of PostgreSQL type `ty`; `None` for a type
+    /// not modelled.
+    pub(crate) fn of_type(ty: &str) -> Option<TupleCol> {
+        let fixed = |len: usize| Some(TupleCol::Fixed { len, align: len });
+        match ty {
+            "bool" => fixed(1),
+            "int2" => fixed(2),
+            "int4" | "float4" | "date" => fixed(4),
+            "int8" | "float8" => fixed(8),
+            "text" | "varchar" => Some(TupleCol::Varlena),
+            _ => None,
+        }
+    }
+}
+
+/// A row's minimal tuple data, `cols` in order: its NULL columns' count and
+/// its data's length (`heap_compute_data_size`, each column at its
+/// alignment from the data's start, which `t_hoff` maxaligns). `None` for
+/// a varlena value that is not text, or that a table would have compressed
+/// or stored out of line (TOAST, past about 2 kB).
+pub(crate) fn tuple_data_size(
+    row: &Document,
+    cols: &[(String, TupleCol)],
+) -> Option<(usize, usize)> {
+    let align = |off: usize, a: usize| off.div_ceil(a) * a;
+    let (mut nulls, mut off) = (0, 0);
+    for (key, col) in cols {
+        let value = match row.get(key.as_str()) {
+            None | Some(Bson::Null) => {
+                nulls += 1;
                 continue;
             }
-            v => secantus_pgplan::joincost::hash_value(v, ty)?,
+            Some(v) => v,
         };
-        inserted.push((i, hash));
-        if inserted.len() > optimal {
-            optimal *= 2;
+        match col {
+            TupleCol::Fixed { len, align: a } => off = align(off, *a) + len,
+            TupleCol::Varlena => {
+                let Bson::String(s) = value else {
+                    return None;
+                };
+                let n = s.len();
+                if n <= 126 {
+                    off += n + 1;
+                } else if n < 2000 {
+                    off = align(off, 4) + n + 4;
+                } else {
+                    return None;
+                }
+            }
         }
     }
-    if optimal == nbuckets {
-        return None;
-    }
-    // Each tuple's chunk (`dense_alloc`): a new chunk, at the list's head,
-    // when the current one has no room left.
-    let mut chunks: Vec<Vec<(usize, u32)>> = Vec::new();
-    let mut used = 0usize;
-    for &(i, hash) in &inserted {
-        let row = &rows[i];
-        let nulls = cols
-            .iter()
-            .filter(|c| matches!(row.get(c.as_str()), None | Some(Bson::Null)))
-            .count();
-        let hoff = maxalign(15 + if nulls > 0 { cols.len().div_ceil(8) } else { 0 });
-        let t_len = hoff + (cols.len() - nulls) * typlen as usize;
-        let size = maxalign(HJTUPLE_OVERHEAD + t_len);
-        if chunks.is_empty() || HASH_CHUNK_SIZE - used < size {
-            chunks.push(Vec::new());
-            used = 0;
-        }
-        used += size;
-        chunks.last_mut().expect("a chunk").push((i, hash));
-    }
-    let mask = optimal as u32 - 1;
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); optimal];
-    for chunk in chunks.iter().rev() {
-        for &(i, hash) in chunk {
-            buckets[(hash & mask) as usize].push(i);
-        }
-    }
-    let mut out = Vec::with_capacity(rows.len());
-    for chain in buckets {
-        out.extend(chain.into_iter().rev().map(|i| rows[i].clone()));
-    }
-    out.extend(dropped.into_iter().map(|i| rows[i].clone()));
-    Some(out)
+    Some((nulls, off))
 }
 
 /// Whether the plan `method` reads `b` (the right side) as its outer: the
@@ -62559,6 +65204,16 @@ fn catalog_typmod(c: &secantus_pgcatalog::Column) -> i32 {
         .ok()
         .and_then(secantus_pgplan::domains::user_domain)
         .map_or(c.typmod, |d| d.typmod)
+}
+
+/// What EXPLAIN ANALYZE prints of a Bitmap Heap Scan's subtree
+/// (RP-383, RP-384, RP-1298): each Bitmap Index Scan's tuples, the heap
+/// scan's pages and recheck count, and under a Filter the live rows its
+/// Recheck Cond kept, which the Filter saw.
+struct BitmapCounts {
+    tuples: Vec<usize>,
+    blocks: explain::HeapBlocks,
+    rechecked: Option<usize>,
 }
 
 #[cfg(test)]

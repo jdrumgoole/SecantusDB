@@ -93,8 +93,9 @@ fn bitncmp(l: &[u8], r: &[u8], n: usize) -> i32 {
     0
 }
 
-/// `network_cmp_internal` over `(family, bits, address)`.
-fn network_cmp(a: &[u8], b: &[u8]) -> i32 {
+/// `network_cmp_internal` over `(family, bits, address)`, as
+/// [`crate::hashfn::inet_bytes`] spells one.
+pub fn network_cmp(a: &[u8], b: &[u8]) -> i32 {
     let (fa, ba, aa) = (i32::from(a[0]), usize::from(a[1]), &a[2..]);
     let (fb, bb, ab) = (i32::from(b[0]), usize::from(b[1]), &b[2..]);
     if fa != fb {

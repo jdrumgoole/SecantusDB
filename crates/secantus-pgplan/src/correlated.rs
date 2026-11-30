@@ -2391,11 +2391,39 @@ pub(crate) fn user_function_named(name: &str) -> bool {
     if USER_FUNCTIONS.with(|f| f.borrow().is_empty()) {
         return false;
     }
-    let path = crate::schemas::search_path();
+    let path = crate::schemas::routine_search_path();
     USER_FUNCTIONS.with(|f| {
         f.borrow()
             .iter()
             .any(|u| u.answers_to(name, &path).is_some())
+    })
+}
+
+/// For a call `name` that may reach a user function: whether every one it
+/// may reach, at any arity, is STRICT, and the first argument one that is
+/// VARIADIC packs into its array. `None` when it reaches none. Asked of
+/// the name alone, as a column argument's type is not known everywhere a
+/// call's strictness is.
+pub(crate) fn user_strictness(name: &str) -> Option<(bool, Option<usize>)> {
+    if USER_FUNCTIONS.with(|f| f.borrow().is_empty()) {
+        return None;
+    }
+    let path = crate::schemas::routine_search_path();
+    USER_FUNCTIONS.with(|f| {
+        let f = f.borrow();
+        let mut reached = f
+            .iter()
+            .filter(|u| u.answers_to(name, &path).is_some())
+            .peekable();
+        reached.peek()?;
+        Some(reached.fold((true, None), |(strict, from), u| {
+            let packs = u.variadic.then(|| u.arg_types.len().saturating_sub(1));
+            let from = match (from, packs) {
+                (Some(a), Some(b)) => Some(std::cmp::min::<usize>(a, b)),
+                (a, b) => a.or(b),
+            };
+            (strict && u.strict, from)
+        }))
     })
 }
 
@@ -2730,12 +2758,16 @@ pub(crate) fn call_sequence(name: &str, args: &[Bson]) -> Result<Bson> {
         return Ok(Bson::Null);
     }
     // A `regclass` argument (`nextval('s'::regclass)`) names the sequence
-    // by oid; the hook takes its name.
+    // by oid; the hook takes its name. A `pg_stat_*` function takes an
+    // `oid`, to which every object-identifier type is binary coercible
+    // (`pg_stat_get_numscans('pg_class'::regclass)`), so it keeps the
+    // value and its oid: a name resolves only a user relation (RP-1143).
+    let by_oid = name.starts_with("pg_stat_");
     let args: Vec<Bson> = args
         .iter()
         .map(|a| match crate::regclass_oid(a) {
-            Some(oid) => Bson::String(crate::regclass_text(oid)),
-            None => a.clone(),
+            Some(oid) if !by_oid => Bson::String(crate::regclass_text(oid)),
+            _ => a.clone(),
         })
         .collect();
     match SEQUENCE_HOOK.with(|r| r.get()) {
@@ -2849,7 +2881,7 @@ pub fn set_user_procedures(procs: Vec<(String, String, usize)>) {
 /// Whether a procedure of this name takes `nargs` inputs -- what an
 /// expression calling it resolves to, before 42809 refuses it.
 pub fn is_user_procedure(name: &str, nargs: usize) -> bool {
-    let path = crate::schemas::search_path();
+    let path = crate::schemas::routine_search_path();
     USER_PROCEDURES.with(|p| {
         p.borrow().iter().any(|(s, n, k)| {
             *k == nargs && crate::schemas::routine_rank(name, s, n, &path).is_some()
@@ -2872,7 +2904,7 @@ pub(crate) fn user_functions() -> Vec<UserFn> {
 /// literal matching any. Several equally good candidates are PostgreSQL's
 /// `42725 function ... is not unique`, surfaced by the caller as no match.
 pub(crate) fn user_function_for(name: &str, args: &[pg_query::protobuf::Node]) -> Option<UserFn> {
-    let path = crate::schemas::search_path();
+    let path = crate::schemas::routine_search_path();
     let mut candidates: Vec<(usize, UserFn)> = USER_FUNCTIONS.with(|f| {
         f.borrow()
             .iter()
