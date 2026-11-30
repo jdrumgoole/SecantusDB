@@ -1345,10 +1345,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         options are not applied.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_operations_row_has_mongods_fields, tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_cursors_row_has_mongods_fields
-- [ ] **An `extraIndexKeysCheck` is not throttled; `applyOps` does not import a collection.**
+- [ ] **A `dbCheck` run's `currentOp` row lacks fields; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
-      queues its background runs, throttles its checks of documents, writes
-      its health log, lists each run in `currentOp` (inactive, so under
+      queues its background runs, throttles its checks, reads an
+      index's own keys for an `extraIndexKeysCheck` (and records the extra
+      ones), writes its health log, lists each run in `currentOp` (inactive, so under
       `idleConnections` or `$all`) and ends one on `killOp` as mongod
       8.2.11 does. (`maxBytesPerBatch` and `maxCountPerSecond`
       are no options of 8.2.11's, and a database's collections are checked
@@ -1356,11 +1357,21 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a run's row lacks `currentOpTime`, `numYields`, `delinquencyInfo`,
         `numInterruptChecks`, `queues`, `locks`, `lockStats` and
         `flowControlStats` (RM-216 has the other operations' rows);
-      - an `extraIndexKeysCheck` reads all its keys on one snapshot, from
-        the documents, and is not throttled or cut by `maxBatchTimeMillis`
-        (how mongod cuts one is unmeasured);
-      - a run that fails inside (a storage error, a key this server cannot
-        encode) is a health-log error record in this server's own words;
+      - a record of an `extraIndexKeysCheck` abandoned in a batch has only
+        the first value of a compound key in its context's `lastKey` and
+        (from the second batch on) `firstKey`: mongod is taken to name every
+        field `""` (measured for one field only), and this server's
+        `Document` holds one field of a name;
+      - where mongod's check of an entry throws (a path made an array under
+        an index that is not multikey ends the run with "dbCheck failed with
+        an uncaught exception", `Location7246301`), this server records the
+        key as extra and goes on;
+      - a batch's `readTimestamp` can be later than the last oplog entry:
+        this server's clock counts the times it mints between writes
+        (`Storage::all_committed_ts`);
+      - a run that fails inside (a storage error, an `_id` this server
+        cannot encode) is a health-log error record in this server's own
+        words;
       - `batchWriteConcern` is only checked to be an object;
       - a deliberate difference for Joe to confirm: runs with the same
         parameters take turns here. 8.2.11 starts them all at once and its
@@ -1372,7 +1383,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_an_extra_index_keys_check_is_throttled
+      Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_row_has_every_field
       Backlog-ID: RM-688
 - [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
       Since 2026-11-14 samples go to `diagnostic.data` in mongod's format

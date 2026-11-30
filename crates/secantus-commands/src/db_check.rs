@@ -12,8 +12,11 @@
 //! running one at its front; a whole database's does not queue. Each batch
 //! is one snapshot, and the documents it hashes are throttled to
 //! `maxDbCheckMBperSec`, which is what usually ends a batch of large ones
-//! (`maxBatchTimeMillis`). All measured 2026-11-30.
+//! (`maxBatchTimeMillis`). An `extraIndexKeysCheck` reads its index twice
+//! for each batch, under the same throttle ([`Checker::extra_index_keys`]).
+//! All measured 2026-11-30.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -21,10 +24,11 @@ use std::time::{Duration, Instant};
 
 use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, Document, Timestamp};
 use md5::{Digest, Md5};
+use secantus_core::keystring::{Builder, Ordering, Version};
 
 use crate::ops::{BuildOpGuard, OpRegistry, RunningOp};
 use crate::params::ServerParams;
-use crate::storage::{IndexFrom, RecordId, Storage};
+use crate::storage::{IndexFrom, IndexKeyRow, RecordId, Storage};
 use crate::util::command_error;
 use crate::{CommandContext, CommandError, HandlerResult};
 
@@ -874,8 +878,9 @@ impl Checker<'_> {
         scope: &str,
         msg: &str,
         err: String,
+        context: Document,
     ) -> Result<(), CommandError> {
-        let mut data = doc! {"success": false, "error": err, "context": {}};
+        let mut data = doc! {"success": false, "error": err, "context": context};
         if let Some(params) = &self.options.params {
             data.insert("dbCheckParameters", params.clone());
         }
@@ -898,11 +903,11 @@ impl Checker<'_> {
     /// The record of a check `killOp` ended.
     fn killed(&self, scope: &str, msg: &str) -> Result<(), CommandError> {
         let err = "Interrupted: operation was interrupted".to_string();
-        self.abandon("error", scope, msg, err)
+        self.abandon("error", scope, msg, err, Document::new())
     }
 
     /// [`Self::abandon`] a collection that was dropped.
-    fn gone(&self, msg: &str) -> Result<(), CommandError> {
+    fn gone(&self, msg: &str, context: Document) -> Result<(), CommandError> {
         self.abandon(
             "warning",
             "cluster",
@@ -913,6 +918,7 @@ impl Checker<'_> {
                 self.target.ns,
                 self.target.uuid_text()
             ),
+            context,
         )
     }
 
@@ -1005,7 +1011,12 @@ impl Checker<'_> {
         }
         let storage = self.storage();
         let Target { db, coll, .. } = self.target;
-        let gone = || self.gone("abandoning dbCheck batch because collection no longer exists");
+        let gone = || {
+            self.gone(
+                "abandoning dbCheck batch because collection no longer exists",
+                Document::new(),
+            )
+        };
         if !self.target.exists(storage)? {
             gone()?;
             return Ok(true);
@@ -1376,13 +1387,6 @@ fn write_healthlog(storage: &dyn crate::Storage, record: Document) -> Result<(),
     Ok(())
 }
 
-/// One index field: its path, direction, and whether it is hashed.
-struct KeyField {
-    path: String,
-    descending: bool,
-    hashed: bool,
-}
-
 /// How many bytes a RecordId adds to the index key it ends (mongod's
 /// `KeyString::appendRecordId`).
 fn record_id_size(rid: &RecordId) -> i64 {
@@ -1400,51 +1404,333 @@ fn record_id_size(rid: &RecordId) -> i64 {
     }
 }
 
-/// One key of an index: its KeyString, the key mongod reports, and how many
-/// bytes its RecordId adds to it.
-struct IndexKey {
-    bytes: Vec<u8>,
-    key: Document,
-    rid: RecordId,
+/// What mongod adds to an index key's size, RecordId included, and to a
+/// looked-up document's when it throttles them (`sizeof` its `Value` and
+/// `RecordId`).
+const THROTTLE_OVERHEAD: usize = 32;
+const EXTRA_KEYS_COLLECTION_GONE: &str =
+    "abandoning dbCheck extra index keys check because collection no longer exists";
+
+/// A key's KeyString with its RecordId: its size in mongod.
+fn key_size(k: &IndexKeyRow) -> usize {
+    k.key.len() + record_id_size(&k.rid) as usize
+}
+
+/// The first bytes after every entry of the key `key`, which its end byte
+/// closes.
+fn past(key: &[u8]) -> Vec<u8> {
+    let mut b = key.to_vec();
+    if let Some(end) = b.last_mut() {
+        *end += 1;
+    }
+    b
+}
+
+/// The index an `extraIndexKeysCheck` checks, and its bounds.
+struct CheckedIndex {
+    name: String,
+    /// As mongod shows it, with no field that is this server's own.
+    spec: Document,
+    fields: Vec<String>,
+    /// Where the check starts and ends, as KeyString prefixes and as
+    /// documents.
+    low: Vec<u8>,
+    high: Vec<u8>,
+    start: Document,
+    end: Document,
+}
+
+impl CheckedIndex {
+    /// A key as a document of the index's fields; a collated string is the
+    /// collator's sort key.
+    fn document(&self, key: &IndexKeyRow) -> Document {
+        let values = key.values.iter().cloned();
+        self.fields.iter().cloned().zip(values).collect()
+    }
+}
+
+/// Why a read of an index stopped before its end.
+enum Stop {
+    /// The server is stopping or the run was killed.
+    Interrupted,
+    CollectionGone,
+    IndexGone,
+    Failed(CommandError),
+}
+
+impl From<CommandError> for Stop {
+    fn from(e: CommandError) -> Self {
+        Stop::Failed(e)
+    }
+}
+
+/// An index's key, and its document when that is looked up and is there.
+type Entry = (IndexKeyRow, Option<Vec<u8>>);
+
+/// One snapshot's walk over an index's keys up to the check's end, each
+/// paid for as it is reached.
+struct Walk<'a> {
+    checker: &'a Checker<'a>,
+    index: &'a CheckedIndex,
+    throttle: &'a RefCell<Throttle>,
+    high: &'a [u8],
+    from: Vec<u8>,
+    past: bool,
+    /// The keys read ahead, each with its document when those are looked up.
+    page: VecDeque<Entry>,
+    lookup: bool,
+    /// The table the keys came from.
+    table: Option<String>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(
+        checker: &'a Checker<'a>,
+        index: &'a CheckedIndex,
+        throttle: &'a RefCell<Throttle>,
+        high: &'a [u8],
+        from: &[u8],
+        lookup: bool,
+    ) -> Self {
+        Walk {
+            checker,
+            index,
+            throttle,
+            high,
+            from: from.to_vec(),
+            past: false,
+            page: VecDeque::new(),
+            lookup,
+            table: None,
+        }
+    }
+
+    fn pay(&self, size: usize) -> Result<(), Stop> {
+        let Checker { run, runs, .. } = self.checker;
+        if self.throttle.borrow_mut().wait(size, run, runs) {
+            Ok(())
+        } else {
+            Err(Stop::Interrupted)
+        }
+    }
+
+    /// Go on from the first key at or after `from`.
+    fn seek(&mut self, from: Vec<u8>) {
+        self.page.clear();
+        self.from = from;
+        self.past = false;
+    }
+
+    fn next(&mut self) -> Result<Option<Entry>, Stop> {
+        if self.page.is_empty() {
+            let storage = self.checker.storage();
+            let Target { db, coll, .. } = self.checker.target;
+            let page = storage
+                .index_keys_page(db, coll, &self.index.name, &self.from, self.past, CHUNK)
+                .map_err(command_error)?
+                .ok_or(Stop::IndexGone)?;
+            // The name may be another index's by now.
+            if self.table.as_ref().is_some_and(|t| *t != page.table) {
+                return Err(Stop::IndexGone);
+            }
+            self.table = Some(page.table);
+            if let Some(last) = page.keys.last() {
+                self.from = last.entry.clone();
+                self.past = true;
+            }
+            let docs = if self.lookup {
+                let rids: Vec<RecordId> = page.keys.iter().map(|k| k.rid.clone()).collect();
+                storage
+                    .records_by_id(db, coll, &rids)
+                    .map_err(command_error)?
+                    .ok_or_else(|| error(1, "this storage backend cannot be read in batches"))?
+            } else {
+                vec![None; page.keys.len()]
+            };
+            self.page = page.keys.into_iter().zip(docs).collect();
+        }
+        let Some((key, doc)) = self.page.pop_front() else {
+            return Ok(None);
+        };
+        if key.key.as_slice() > self.high && !key.key.starts_with(self.high) {
+            return Ok(None);
+        }
+        self.pay(key_size(&key) + THROTTLE_OVERHEAD)?;
+        Ok(Some((key, doc)))
+    }
+}
+
+/// What a batch's first read of its keys found.
+#[derive(Default)]
+struct LookedUp {
+    count: i64,
+    /// With each key's RecordId: what `maxSize` counts.
+    size: i64,
+    last: Option<IndexKeyRow>,
+    /// How often a key was followed by one that is the same. As in mongod
+    /// 8.2.11, a change of key starts it again only within a snapshot: one
+    /// that ends a snapshot leaves it, and the next one counts on.
+    same: i64,
+    /// The key the next batch starts at; none at the end of the check.
+    next: Option<IndexKeyRow>,
+}
+
+/// What a batch's second read of its keys hashed.
+struct Hashed {
+    md5: String,
+    count: i64,
+    bytes: i64,
+    /// How many of the keys are the last one looked up.
+    same: i64,
 }
 
 impl Checker<'_> {
-    /// `validateMode: "extraIndexKeysCheck"` (RM-416): the named index's
-    /// keys in index order, from `start` to `end` (the first field's MinKey
-    /// to its MaxKey), in batches of at least `maxDocsPerBatch` keys that
-    /// end only where the key changes, each an oplog `batch` entry carrying
-    /// the MD5 of its keys' KeyString bytes. The keys are all read on one
-    /// snapshot. `false` when the server is stopping or the run was killed.
+    /// `validateMode: "extraIndexKeysCheck"` (RM-416, RM-688): the named
+    /// index's keys, from `start` to `end` (the first field's MinKey to its
+    /// MaxKey), in batches. A batch reads its keys twice, each key under
+    /// the throttle:
+    /// - first to look up each key's document (unless
+    ///   `skipLookupForExtraKeys`) and to find where the batch ends
+    ///   ([`Self::look_up`]);
+    /// - then on one new snapshot, whose timestamp its oplog entry carries,
+    ///   to hash the keys' KeyStrings ([`Self::hash_keys`]).
+    ///
+    /// `false` when the server is stopping or the run was killed.
     fn extra_index_keys(&self) -> Result<bool, CommandError> {
+        let Some(index) = self.checked_index()? else {
+            return Ok(true);
+        };
+        let throttle = RefCell::new(Throttle::new());
+        let (mut count, mut size) = (0_i64, 0_i64);
+        let mut start = index.start.clone();
+        // As the context of a record names it: the first batch's as given.
+        let mut first_key = self
+            .target
+            .info(self.options)
+            .get_document("start")
+            .cloned()
+            .unwrap_or_default();
+        let mut from = index.low.clone();
+        for number in 1.. {
+            let mut found = LookedUp::default();
+            let hashed = self
+                .look_up(&index, &throttle, &from, &mut found)
+                .and_then(|()| {
+                    let high = match (&found.next, &found.last) {
+                        (Some(_), Some(last)) => &last.key,
+                        _ => &index.high,
+                    };
+                    self.hash_keys(&index, &throttle, &from, high, found.last.as_ref())
+                });
+            let (hashed, read_at) = match hashed {
+                Ok(hashed) => hashed,
+                Err(Stop::Interrupted) => return Ok(false),
+                Err(Stop::Failed(e)) => return Err(e),
+                Err(stop) => {
+                    // A batch that had read no key says nothing of itself.
+                    let context = found.last.map_or_else(Document::new, |last| {
+                        doc! {
+                            "indexSpec": index.spec.clone(),
+                            "firstKey": first_key,
+                            "lastKey": unnamed(&last),
+                        }
+                    });
+                    if matches!(stop, Stop::CollectionGone)
+                        || !self.target.exists(self.storage())?
+                    {
+                        self.gone(EXTRA_KEYS_COLLECTION_GONE, context)?;
+                    } else {
+                        self.index_gone(&index.name, context)?;
+                    }
+                    return Ok(true);
+                }
+            };
+            let last = found
+                .last
+                .as_ref()
+                .map(|k| index.document(k))
+                .unwrap_or_default();
+            self.log_batch(
+                number,
+                Logged {
+                    md5: &hashed.md5,
+                    start,
+                    end: if found.next.is_some() {
+                        last.clone()
+                    } else {
+                        index.end.clone()
+                    },
+                    count: hashed.count,
+                    bytes: hashed.bytes,
+                    read_at,
+                    keys: Some((last, index.spec.clone(), hashed.same)),
+                },
+            )?;
+            // These limits count what was looked up, not what was hashed.
+            count += found.count;
+            size += found.size;
+            let Some(next) = found.next else { break };
+            if count >= self.options.max_count || size >= self.options.max_size {
+                break;
+            }
+            start = index.document(&next);
+            first_key = unnamed(&next);
+            from = next.key;
+        }
+        Ok(true)
+    }
+
+    fn index_gone(&self, name: &str, context: Document) -> Result<(), CommandError> {
+        self.abandon(
+            "warning",
+            "cluster",
+            "abandoning dbCheck extra index keys check because index no longer exists",
+            format!(
+                "IndexNotFound: cannot find index {name} for ns {} and uuid {}",
+                self.target.ns,
+                self.target.uuid_text()
+            ),
+            context,
+        )
+    }
+
+    /// The index to check; `None` when the check is abandoned, which the
+    /// health log says.
+    fn checked_index(&self) -> Result<Option<CheckedIndex>, CommandError> {
         let storage = self.storage();
         let Target { db, coll, ns, .. } = self.target;
-        let uuid = self.target.uuid_text();
-        let index_name = self.options.param("secondaryIndex");
-        let gone = || {
-            self.gone(
-                "abandoning dbCheck extra index keys check because collection no longer exists",
-            )
-        };
+        let name = self.options.param("secondaryIndex");
         if !self.target.exists(storage)? {
-            gone()?;
-            return Ok(true);
+            self.gone(EXTRA_KEYS_COLLECTION_GONE, Document::new())?;
+            return Ok(None);
         }
         let specs = storage.list_indexes(db, coll).map_err(command_error)?;
-        let Some(spec) = specs.iter().find(|s| s.get_str("name") == Ok(index_name)) else {
+        let spec = specs.iter().find(|s| s.get_str("name") == Ok(name));
+        let clustered = storage
+            .get_collection_options(db, coll)
+            .map_err(command_error)?
+            .contains_key("clusteredIndex");
+        if clustered && name == "_id_" {
             self.abandon(
                 "warning",
                 "cluster",
-                "abandoning dbCheck extra index keys check because index no longer exists",
-                format!(
-                    "IndexNotFound: cannot find index {index_name} for ns {ns} and uuid {uuid}"
-                ),
+                "skipping dbCheck extra index keys check on the _id index because the target \
+                 collection is a clustered collection that doesn't have an _id index",
+                "DbCheckAttemptOnClusteredCollectionIdIndex: Clustered collection doesn't have \
+                 an _id index."
+                    .into(),
+                Document::new(),
             )?;
-            return Ok(true);
+            return Ok(None);
+        }
+        let Some(spec) = spec else {
+            self.index_gone(name, Document::new())?;
+            return Ok(None);
         };
-        let mut fields = Vec::new();
+        let (mut fields, mut directions) = (Vec::new(), Vec::new());
         for (path, v) in spec.get_document("key").ok().into_iter().flatten() {
-            let (descending, hashed) = match v {
-                Bson::String(s) if s == "hashed" => (false, true),
+            let descending = match v {
+                Bson::String(s) if s == "hashed" => false,
                 // mongod 8.2.11 abandons the check of every other kind
                 // (text, 2dsphere, 2d, wildcard), writing no batch.
                 _ if matches!(v, Bson::String(_)) || path == "$**" || path.ends_with(".$**") => {
@@ -1455,252 +1741,316 @@ impl Checker<'_> {
                          supported",
                         format!(
                             "IndexOptionsConflict: index type is not supported, indexName: \
-                             {index_name} for ns {ns} and uuid {uuid}"
+                             {name} for ns {ns} and uuid {}",
+                            self.target.uuid_text()
                         ),
+                        Document::new(),
                     )?;
-                    return Ok(true);
+                    return Ok(None);
                 }
-                Bson::Double(n) => (*n < 0.0, false),
-                Bson::Decimal128(n) => (n.to_string().starts_with('-'), false),
-                other => (crate::util::as_i64(other).is_some_and(|n| n < 0), false),
+                Bson::Double(n) => *n < 0.0,
+                Bson::Decimal128(n) => n.to_string().starts_with('-'),
+                other => crate::util::as_i64(other).is_some_and(|n| n < 0),
             };
-            fields.push(KeyField {
-                path: path.clone(),
-                descending,
-                hashed,
-            });
+            fields.push(path.clone());
+            directions.push(if descending { -1 } else { 1 });
         }
-        let first = fields.first().map_or("_id", |f| f.path.as_str());
+        let first = fields.first().map_or("_id", String::as_str);
         // A bound's values are the index's fields', whatever it calls them.
         let renamed = |given: &Option<Document>, default: Bson| match given {
             Some(d) => d
                 .iter()
                 .enumerate()
-                .map(|(i, (k, v))| {
-                    let name = fields.get(i).map_or(k, |f| &f.path);
-                    (name.clone(), v.clone())
-                })
+                .map(|(i, (k, v))| (fields.get(i).unwrap_or(k).clone(), v.clone()))
                 .collect::<Document>(),
             None => doc! {first: default},
         };
-        let start_doc = renamed(&self.options.start, Bson::MinKey);
-        let end_doc = renamed(&self.options.end, Bson::MaxKey);
-        if start_doc.is_empty() || end_doc.is_empty() {
+        let start = renamed(&self.options.start, Bson::MinKey);
+        let end = renamed(&self.options.end, Bson::MaxKey);
+        if start.is_empty() || end.is_empty() {
             self.abandon(
                 "error",
                 "index",
                 "abandoning dbCheck extra index keys check because of error with batching",
                 "NoSuchKey: could not create batch bounds because of error while batching".into(),
+                Document::new(),
             )?;
-            return Ok(true);
+            return Ok(None);
         }
         let collation = spec
             .get_document("collation")
             .ok()
             .and_then(secantus_core::collation::parse);
+        let ordering = Ordering::from_directions(&directions);
+        // A prefix: no end byte.
         let bound = |d: &Document| {
-            let vals: Vec<(&Bson, bool)> = d
-                .values()
-                .zip(fields.iter())
-                .map(|(v, f)| (v, f.descending))
-                .collect();
-            let mut b = key_bytes(&vals, collation.as_ref())?;
-            b.pop(); // the bound is a prefix: no kEnd
-            Ok::<_, CommandError>(b)
+            let mut b = Builder::new(Version::V1, ordering);
+            let sort_key = |s: &str| {
+                collation
+                    .as_ref()
+                    .map(|c| secantus_core::collation::sort_key(s, c))
+            };
+            let transform = |s: &str| sort_key(s).unwrap_or_default();
+            for v in d.values().take(fields.len()) {
+                let appended = if collation.is_some() {
+                    b.append_bson_element_with(v, Some(&transform))
+                } else {
+                    b.append_bson_element(v)
+                };
+                appended.map_err(|e| error(1, format!("a dbCheck bound has no key: {e:?}")))?;
+            }
+            Ok::<_, CommandError>(b.buffer().to_vec())
         };
-        let (lo, hi) = (bound(&start_doc)?, bound(&end_doc)?);
-
-        let (mut keys, read_at) = at_snapshot(storage, || {
-            self.index_keys(spec, &fields, collation.as_ref())
-        })?;
-        keys.sort_by(|a, b| (&a.bytes, &a.rid).cmp(&(&b.bytes, &b.rid)));
-        keys.retain(|k| k.bytes >= lo && (k.bytes <= hi || k.bytes.starts_with(&hi)));
-
+        let (low, high) = (bound(&start)?, bound(&end)?);
         let mut shown_spec = spec.clone();
         for field in crate::admin::INDEX_CATALOG_ONLY {
             shown_spec.remove(field);
         }
-        let per_batch = self.options.docs_per_batch as usize;
-        let (mut at, mut checked, mut size) = (0_usize, 0_i64, 0_i64);
-        let mut batch_start = start_doc;
-        for number in 1.. {
-            if self.run.interrupted(self.runs) {
-                return Ok(false);
-            }
-            if !self.target.exists(storage)? {
-                gone()?;
-                return Ok(true);
-            }
-            let begin = at;
-            while at < keys.len() {
-                at += 1;
-                if at - begin >= per_batch
-                    && (at >= keys.len() || keys[at].bytes != keys[at - 1].bytes)
-                {
-                    break;
-                }
-            }
-            let batch = &keys[begin..at];
-            let reached_end = at >= keys.len();
-            let last = batch.last().map(|k| k.key.clone()).unwrap_or_default();
-            let mut md5 = Md5::new();
-            for k in batch {
-                md5.update(&k.bytes);
-            }
-            let same = batch.last().map_or(0, |last| {
-                batch
-                    .iter()
-                    .rev()
-                    .take_while(|k| k.bytes == last.bytes)
-                    .count()
-            });
-            let bytes: i64 = batch.iter().map(|k| k.bytes.len() as i64).sum();
-            self.log_batch(
-                number,
-                Logged {
-                    md5: &hex(md5),
-                    start: batch_start,
-                    end: if reached_end {
-                        end_doc.clone()
-                    } else {
-                        last.clone()
-                    },
-                    count: batch.len() as i64,
-                    bytes,
-                    read_at,
-                    keys: Some((last, shown_spec.clone(), same as i64)),
-                },
-            )?;
-            checked += batch.len() as i64;
-            // `maxSize` counts each key with its RecordId; the health
-            // log's `bytes` does not.
-            size += batch
-                .iter()
-                .map(|k| k.bytes.len() as i64 + record_id_size(&k.rid))
-                .sum::<i64>();
-            if reached_end || checked >= self.options.max_count || size >= self.options.max_size {
-                break;
-            }
-            batch_start = keys[at].key.clone();
-        }
-        Ok(true)
+        Ok(Some(CheckedIndex {
+            name: name.to_string(),
+            spec: shown_spec,
+            fields,
+            low,
+            high,
+            start,
+            end,
+        }))
     }
 
-    /// Every key the collection's documents give the index.
-    fn index_keys(
+    /// Read a batch's keys from `from` on, looking up each one's document,
+    /// and find where it ends. A snapshot ends after
+    /// `dbCheckMaxTotalIndexKeysPerSnapshot` keys; a batch after
+    /// `maxDocsPerBatch` keys or `maxBatchTimeMillis`. Both end only where
+    /// the key changes, or else after
+    /// `dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot` keys that are
+    /// the same, the rest of which no batch checks.
+    fn look_up(
         &self,
-        spec: &Document,
-        fields: &[KeyField],
-        collation: Option<&secantus_core::collation::Collation>,
-    ) -> Result<Vec<IndexKey>, CommandError> {
-        let sparse = secantus_core::index_keys::spec_flag(spec, "sparse");
-        let partial = spec.get_document("partialFilterExpression").ok();
-        let mut keys = Vec::new();
-        let mut after = None;
+        index: &CheckedIndex,
+        throttle: &RefCell<Throttle>,
+        from: &[u8],
+        found: &mut LookedUp,
+    ) -> Result<(), Stop> {
+        let storage = self.storage();
+        let Target { db, coll, .. } = self.target;
+        let deadline =
+            Instant::now() + Duration::from_millis(self.options.batch_millis.max(0) as u64);
+        let mut from = from.to_vec();
         loop {
-            if self.run.interrupted(self.runs) {
-                return Ok(keys);
+            if !self.target.exists(storage)? {
+                return Err(Stop::CollectionGone);
             }
-            let rows = self
-                .storage()
-                .records_after(
-                    &self.target.db,
-                    &self.target.coll,
-                    after.take(),
-                    CHUNK,
-                    false,
-                )
-                .map_err(command_error)?
-                .ok_or_else(|| error(1, "this storage backend cannot be read in batches"))?;
-            let Some((last, _)) = rows.last() else {
-                return Ok(keys);
-            };
-            after = Some(last.clone());
-            for (rid, raw) in rows {
-                let d = crate::bsondoc::from_bytes(&raw).map_err(|e| error(1, e.to_string()))?;
-                let mut of_doc = Vec::new();
-                doc_keys(&d, fields, sparse, partial, collation, &mut of_doc)?;
-                keys.extend(of_doc.into_iter().map(|(bytes, key)| IndexKey {
-                    bytes,
-                    key,
-                    rid: rid.clone(),
-                }));
+            let mut extra = Vec::new();
+            let mut table = None;
+            let (read, _) = at_snapshot(storage, || {
+                let lookup = !self.skips_lookup();
+                let mut walk = Walk::new(self, index, throttle, &index.high, &from, lookup);
+                let read = self.look_up_snapshot(&mut walk, deadline, found, &mut extra);
+                table = walk.table;
+                Ok(read)
+            })?;
+            let more = read?;
+            // A collection or index dropped under the read looks like one
+            // whose documents are gone: nothing it found is recorded.
+            if !extra.is_empty() {
+                if !self.target.exists(storage)? {
+                    return Err(Stop::CollectionGone);
+                }
+                let now = storage
+                    .index_keys_page(db, coll, &index.name, &[], false, 0)
+                    .map_err(command_error)?;
+                if now.map(|page| page.table) != table {
+                    return Err(Stop::IndexGone);
+                }
+                for (key, doc) in extra {
+                    self.log_extra_key(index, &key, doc)?;
+                }
+            }
+            match more {
+                Some(next) => from = next,
+                None => return Ok(()),
             }
         }
+    }
+
+    fn skips_lookup(&self) -> bool {
+        self.options
+            .params
+            .as_ref()
+            .is_some_and(|p| p.get_bool("skipLookupForExtraKeys") == Ok(true))
+    }
+
+    /// One snapshot of [`Self::look_up`]: the key the batch goes on from on
+    /// the next one, or `None` at the batch's end. `extra` gets each key
+    /// its document does not give, with the document.
+    fn look_up_snapshot(
+        &self,
+        walk: &mut Walk<'_>,
+        deadline: Instant,
+        found: &mut LookedUp,
+        extra: &mut Vec<Entry>,
+    ) -> Result<Option<Vec<u8>>, Stop> {
+        let server = &self.run.server;
+        let per_snapshot = server.number("dbCheckMaxTotalIndexKeysPerSnapshot", 1000);
+        let most_same = server.number("dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot", 1000);
+        let Target { db, coll, .. } = self.target;
+        let mut in_snapshot = 0_i64;
+        let mut at = walk.next()?;
+        while let Some((key, doc)) = at {
+            if walk.lookup {
+                let given = match &doc {
+                    Some(raw) => {
+                        walk.pay(raw.len() + THROTTLE_OVERHEAD)?;
+                        self.storage()
+                            .record_gives_index_key(
+                                db,
+                                coll,
+                                &walk.index.name,
+                                &key.rid,
+                                raw,
+                                &key.entry,
+                            )
+                            .map_err(command_error)?
+                            .ok_or(Stop::IndexGone)?
+                    }
+                    None => false,
+                };
+                if !given {
+                    extra.push((key.clone(), doc));
+                }
+            }
+            found.count += 1;
+            found.size += key_size(&key) as i64;
+            in_snapshot += 1;
+            let this = found.last.insert(key).key.clone();
+            let Some((next, next_doc)) = walk.next()? else {
+                return Ok(None);
+            };
+            let batch_full =
+                found.count >= self.options.docs_per_batch || Instant::now() >= deadline;
+            let full = batch_full || in_snapshot >= per_snapshot;
+            if next.key == this {
+                found.same += 1;
+                if full && found.same >= most_same {
+                    walk.seek(past(&this));
+                    found.next = walk.next()?.map(|(key, _)| key);
+                    return Ok(None);
+                }
+            } else if batch_full {
+                found.next = Some(next);
+                return Ok(None);
+            } else if full {
+                return Ok(Some(next.key));
+            } else {
+                found.same = 0;
+            }
+            at = Some((next, next_doc));
+        }
+        Ok(None)
+    }
+
+    /// Hash a batch's keys, from `from` to `high`, on one snapshot, whose
+    /// timestamp comes back too. Of the keys that are the `last` one looked
+    /// up, only `dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot` are.
+    fn hash_keys(
+        &self,
+        index: &CheckedIndex,
+        throttle: &RefCell<Throttle>,
+        from: &[u8],
+        high: &[u8],
+        last: Option<&IndexKeyRow>,
+    ) -> Result<(Hashed, Timestamp), Stop> {
+        let storage = self.storage();
+        if !self.target.exists(storage)? {
+            return Err(Stop::CollectionGone);
+        }
+        let most_same = self
+            .run
+            .server
+            .number("dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot", 1000);
+        let (hashed, read_at) = at_snapshot(storage, || {
+            let hash = || -> Result<Hashed, Stop> {
+                let mut walk = Walk::new(self, index, throttle, high, from, false);
+                let mut md5 = Md5::new();
+                let (mut count, mut bytes, mut same) = (0_i64, 0_i64, 0_i64);
+                while let Some((key, _)) = walk.next()? {
+                    md5.update(&key.key);
+                    count += 1;
+                    bytes += key.key.len() as i64;
+                    if last.is_some_and(|l| l.key == key.key) {
+                        same += 1;
+                        if same >= most_same {
+                            break;
+                        }
+                    }
+                }
+                Ok(Hashed {
+                    md5: hex(md5),
+                    count,
+                    bytes,
+                    same,
+                })
+            };
+            Ok(hash())
+        })?;
+        let hashed = hashed?;
+        // A collection dropped under the read looks like one at its end.
+        if !self.target.exists(storage)? {
+            return Err(Stop::CollectionGone);
+        }
+        Ok((hashed, read_at))
+    }
+
+    /// The record of a key that its document, `raw`, does not give the
+    /// index, or that has no document.
+    fn log_extra_key(
+        &self,
+        index: &CheckedIndex,
+        key: &IndexKeyRow,
+        raw: Option<Vec<u8>>,
+    ) -> Result<(), CommandError> {
+        let ns = &self.target.ns;
+        let name = &index.name;
+        let shown = index.document(key);
+        let rid = match &key.rid {
+            RecordId::Long(n) => n.to_string(),
+            RecordId::Bytes(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
+        };
+        let Some(raw) = raw else {
+            return self.abandon(
+                "error",
+                "index",
+                "found extra index key entry without corresponding document",
+                format!(
+                    "NoSuchKey: cannot find document from recordId {rid} from index {name} for \
+                     ns {ns}"
+                ),
+                doc! {"keyString": shown, "recordId": rid, "indexSpec": index.spec.clone()},
+            );
+        };
+        let record = crate::bsondoc::from_bytes(&raw).map_err(|e| error(1, e.to_string()))?;
+        self.abandon(
+            "error",
+            "index",
+            "found index key entry with corresponding document/keystring set that does not \
+             contain the expected key string",
+            format!(
+                "NoSuchKey: found index key entry with corresponding document and key string set \
+                 that does not contain expected keystring {} from index {name} for ns {ns}",
+                crate::argtypes::render_stage_value(&Bson::Document(shown.clone()))
+            ),
+            doc! {
+                "expectedKeyString": shown,
+                "recordId": rid,
+                "recordData": record,
+                "indexSpec": index.spec.clone(),
+            },
+        )
     }
 }
 
-/// The keys one document gives the index, each once, as KeyString bytes and
-/// as the key document mongod reports (`lastKeyChecked`).
-fn doc_keys(
-    d: &Document,
-    fields: &[KeyField],
-    sparse: bool,
-    partial: Option<&Document>,
-    collation: Option<&secantus_core::collation::Collation>,
-    out: &mut Vec<(Vec<u8>, Document)>,
-) -> Result<(), CommandError> {
-    if let Some(filter) = partial {
-        let hit = secantus_core::query::matches(d, filter, &secantus_core::vars::Vars::new(), None)
-            .map_err(|_| {
-                error(
-                    1,
-                    "dbCheck could not evaluate the index's partialFilterExpression",
-                )
-            })?;
-        if !hit {
-            return Ok(());
-        }
-    }
-    if sparse
-        && fields
-            .iter()
-            .all(|f| secantus_core::get_path_values(d, &f.path).0.is_empty())
-    {
-        return Ok(());
-    }
-    // Each field's values; a multikey document gives their product.
-    let per_field: Vec<Vec<Bson>> = fields
-        .iter()
-        .map(|f| {
-            let keys = secantus_core::index_keys::field_keys(d, &f.path, sparse).mongod;
-            if f.hashed {
-                let v = keys.into_iter().next().unwrap_or(Bson::Null);
-                vec![Bson::Int64(secantus_core::hashed::hash64(&v, false))]
-            } else {
-                keys
-            }
-        })
-        .collect();
-    let mut combos: Vec<Vec<&Bson>> = vec![Vec::new()];
-    for vals in &per_field {
-        let mut next = Vec::with_capacity(combos.len() * vals.len());
-        for c in &combos {
-            for v in vals {
-                let mut c = c.clone();
-                c.push(v);
-                next.push(c);
-            }
-        }
-        combos = next;
-    }
-    let mut seen: Vec<Vec<u8>> = Vec::new();
-    for combo in combos {
-        let vals: Vec<(&Bson, bool)> = combo
-            .iter()
-            .zip(fields)
-            .map(|(v, f)| (*v, f.descending))
-            .collect();
-        let bytes = key_bytes(&vals, collation)?;
-        if seen.contains(&bytes) {
-            continue;
-        }
-        seen.push(bytes.clone());
-        let mut key = Document::new();
-        for (v, f) in combo.iter().zip(fields) {
-            key.insert(f.path.clone(), shown(v, collation));
-        }
-        out.push((bytes, key));
-    }
-    Ok(())
+/// A key as a record's context has it, its fields unnamed. Only one can be
+/// in a `Document`: a compound key's first.
+fn unnamed(key: &IndexKeyRow) -> Document {
+    doc! {"": key.values.first().cloned().unwrap_or(Bson::Null)}
 }

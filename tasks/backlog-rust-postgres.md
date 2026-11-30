@@ -432,6 +432,8 @@ one beside it.
   stop path waits for under contention (a poll interval, a join on the
   connection thread, a checkpoint) before touching the bound. Filed by the
   MongoDB session; nothing on the PG side was changed.
+  Seen again on 2026-11-30 (3.98 s, RM-688's `gate_pg.sh --storage --fast`,
+  which had started at load 6.5); the step then passed when rerun.
   Verify: none -- intermittent under load; the test itself is the check
   Backlog-ID: RP-1079
 - [ ] **NOT REPRODUCED -- left open as a watch item. A cancel during the

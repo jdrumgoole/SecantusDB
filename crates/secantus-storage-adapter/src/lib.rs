@@ -1838,6 +1838,49 @@ impl CmdStorage for StorageAdapter {
             .map_err(map_err)
     }
 
+    fn index_keys_page(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        from: &[u8],
+        past: bool,
+        max: usize,
+    ) -> Result<Option<secantus_commands::storage::IndexKeysPage>, StorageError> {
+        use secantus_commands::storage::{IndexKeyRow, IndexKeysPage};
+        let page = self
+            .inner
+            .index_keys_page(db, coll, name, from, past, max)
+            .map_err(map_err)?;
+        Ok(page.map(|p| IndexKeysPage {
+            table: p.table,
+            keys: p
+                .keys
+                .into_iter()
+                .map(|k| IndexKeyRow {
+                    key: k.key,
+                    values: k.values,
+                    rid: k.rid,
+                    entry: k.entry,
+                })
+                .collect(),
+        }))
+    }
+
+    fn record_gives_index_key(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        rid: &RecordId,
+        blob: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<bool>, StorageError> {
+        self.inner
+            .record_gives_index_key(db, coll, name, rid, blob, entry)
+            .map_err(map_err)
+    }
+
     fn collection_min_recordid(&self, db: &str, coll: &str) -> Result<Option<i64>, StorageError> {
         self.inner
             .collection_min_recordid(db, coll)

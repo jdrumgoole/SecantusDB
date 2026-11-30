@@ -6,13 +6,16 @@ the health log. Measured 2026-11-30; each test compares with a live mongod.
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
-from bson import MaxKey, MinKey
+from bson import Int64, MaxKey, MinKey
 from pymongo.errors import OperationFailure
 
+from tests.backlog.conftest import rust_mongo_server
 from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
+from tests.backlog.test_rm_storage_model import _mongod_store_at
 
 pytestmark = pytest.mark.timeout(180)
 
@@ -80,6 +83,8 @@ def _seed(client: Any) -> Any:
         maxDbCheckMBperSec=0,
         dbCheckHealthLogEveryNBatches=25,
         dbCheckMaxRunsOnQueue=5,
+        dbCheckMaxTotalIndexKeysPerSnapshot=1000,
+        dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot=1000,
     )
     coll = client[DB].a
     coll.insert_many([{"_id": i, "x": i, "s": "x" * 1000} for i in range(20)])
@@ -268,6 +273,8 @@ def _parameters(client: Any) -> list:
         "maxDbCheckMBperSec": [-1, "x", 1.5, 1025],
         "dbCheckHealthLogEveryNBatches": [0, 10001, "x", 10000],
         "dbCheckMaxRunsOnQueue": [0, 101, 1000, 100],
+        "dbCheckMaxTotalIndexKeysPerSnapshot": [0, -1, "x", None, 2**31, 1.5, 7],
+        "dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot": [0, -1, "x", None, 2**31, 1.5, 7],
     }.items():
         for value in values:
             try:
@@ -292,7 +299,7 @@ def test_identical_db_check_runs_take_turns(rust_mongo: Any) -> None:
 
 @pytest.mark.backlog_fixed("RM-688")
 def test_db_check_parameters_as_mongod(rust_mongo: Any, mongod_rs: Any) -> None:  # noqa: F811
-    """The three server parameters a primary's check reads were missing."""
+    """The server parameters a primary's check reads were missing."""
     assert _parameters(rust_mongo) == _parameters(mongod_rs)
 
 
@@ -510,14 +517,272 @@ def _extra_keys_row(client: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_an_extra_index_keys_check_is_throttled(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 holds an `extraIndexKeysCheck` to `maxDbCheckMBperSec`
-    too: 5 MB of keys are still being checked after a second and a half, in a
-    row with a rate and no progress."""
+    """An `extraIndexKeysCheck` was not held to `maxDbCheckMBperSec`: 5 MB of
+    keys are still being checked after a second and a half, in a row with a
+    rate and no progress."""
     theirs = _extra_keys_row(mongod_rs)
     assert theirs, "mongod listed no running check"
     assert _extra_keys_row(rust_mongo) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize("skip", [True, False], ids=["keys", "keys_and_documents"])
+@pytest.mark.parametrize("size", [300, 2000])
+def test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    size: int,
+    skip: bool,
+) -> None:
+    """What a key and its document cost, each snapshot's seek and the second
+    read that hashes the keys: to the key, as `maxBatchTimeMillis` ends each
+    batch after the throttle's first wait."""
+
+    def counts(client: Any) -> list:
+        _seed(client)
+        _set(client, maxDbCheckMBperSec=1, dbCheckHealthLogEveryNBatches=1)
+        keys = client[DB].keys
+        keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size} for i in range(9000)])
+        keys.create_index("x")
+        health = client.local["system.healthlog"]
+        skipped = health.count_documents({})
+        options = {"maxDocsPerBatch": 10000, "maxBatchTimeMillis": 900}
+        client[DB].command({"dbCheck": "keys", **EXTRA, **options, "skipLookupForExtraKeys": skip})
+
+        def found() -> list:
+            rows = list(health.find().skip(skipped))
+            return [r["data"]["count"] for r in rows if r["operation"] == "dbCheckBatch"]
+
+        _wait("three batches", lambda: len(found()) >= 3)
+        out = found()[:3]
+        keys.drop()
+        everything = {"allUsers": True, "idleConnections": True}
+        _wait("still listed", lambda: not _rows(client, **everything))
+        _seed(client)
+        return out
+
+    assert counts(rust_mongo) == counts(mongod_rs)
+
+
+SAME = [0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4, 4, 4, 4, 4, 5]
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_extra_index_keys_batches_end_among_identical_keys(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """A batch had always taken every key that is the same: once a snapshot
+    or a batch is full, only so many are checked, and the rest skipped.
+    `maxCount` and `maxSize` count the keys looked up."""
+    cases: list = [
+        (SAME, total, same, {"maxDocsPerBatch": docs})
+        for total in (1, 2, 3, 5, 1000)
+        for same in (1, 3, 5, 7, 1000)
+        for docs in (1, 4, 5000)
+    ]
+    limits = [{"maxCount": n} for n in (2, 4, 5, 8, 9)] + [{"maxSize": n} for n in (18, 19, 20)]
+    cases += [(SAME, 1000, 1, {"maxDocsPerBatch": 4, **limit}) for limit in limits]
+    bounds = {"start": {"x": 1}, "end": {"x": 4}}
+    cases += [(SAME, 1000, 1, {"maxDocsPerBatch": n, **bounds}) for n in (1, 4)]
+    cases += [([7] * 10, 1000, 3, {}), ([7] * 10, 2, 30, {"maxDocsPerBatch": 2})]
+
+    def run(client: Any, case: Any) -> Any:
+        values, total, same, options = case
+        _set(
+            client,
+            dbCheckHealthLogEveryNBatches=1,
+            dbCheckMaxTotalIndexKeysPerSnapshot=total,
+            dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot=same,
+        )
+        coll = client[DB].same
+        if [d["x"] for d in coll.find(sort=[("_id", 1)])] != values:
+            coll.drop()
+            coll.insert_many([{"_id": i, "x": v} for i, v in enumerate(values)])
+            coll.create_index("x")
+        return _run(client, {"dbCheck": "same", **EXTRA, **options})
+
+    for client in (rust_mongo, mongod_rs):
+        _seed(client)
+    _same(cases, rust_mongo, mongod_rs, run)
+    for client in (rust_mongo, mongod_rs):
+        _seed(client)
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_an_extra_index_keys_check_sees_writes_made_under_it(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """All its keys had been read on one snapshot, taken as it began: each
+    batch is hashed on one taken after its documents are looked up."""
+
+    def run(client: Any) -> Any:
+        _seed(client)
+        _set(client, maxDbCheckMBperSec=1, dbCheckHealthLogEveryNBatches=1)
+        coll = client[DB].moving
+        coll.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * 900} for i in range(1200)])
+        coll.create_index("x")
+        oplog, health = client.local["oplog.rs"], client.local["system.healthlog"]
+        since = oplog.find_one(sort=[("$natural", -1)])["ts"]
+        skip = health.count_documents({})
+        # Not the default 1000: the throttle's first wait ends at 1000 ms too,
+        # and mongod's batch can end on either side of it.
+        client[DB].command({"dbCheck": "moving", **EXTRA, "maxBatchTimeMillis": 900})
+        time.sleep(0.4)
+        coll.insert_one({"_id": -1, "x": "000100a"})
+        _wait(
+            "not done",
+            lambda: any(r["operation"] == "dbCheckStop" for r in health.find().skip(skip)),
+        )
+        first = next(r for r in health.find().skip(skip) if r["operation"] == "dbCheckBatch")
+        written = oplog.find_one({"ts": {"$gt": since}, "op": "i", "o._id": -1})
+        out = first["data"]["count"], first["data"]["readTimestamp"] >= written["ts"]
+        _seed(client)
+        return out
+
+    theirs = run(mongod_rs)
+    assert theirs[1]
+    assert run(rust_mongo) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize("what", ["index", "collection"])
+def test_an_index_dropped_under_an_extra_index_keys_check(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    what: str,
+) -> None:
+    """The record of a check abandoned in a batch names the batch's index and
+    its first and last keys, and no key is recorded as extra."""
+
+    def run(client: Any) -> Any:
+        _seed(client)
+        _set(client, maxDbCheckMBperSec=1)
+        coll = client[DB].dropped
+        coll.insert_many([{"_id": i, "x": i, "p": "z" * 900} for i in range(3000)])
+        coll.create_index("x")
+        health = client.local["system.healthlog"]
+        skip = health.count_documents({})
+        client[DB].command({"dbCheck": "dropped", **EXTRA})
+        time.sleep(0.4)
+        if what == "index":
+            coll.drop_index("x_1")
+        else:
+            coll.drop()
+        _wait(
+            "not done",
+            lambda: any(r["operation"] == "dbCheckStop" for r in health.find().skip(skip)),
+        )
+        records = list(health.find().skip(skip))
+        for record in records:
+            data = record.get("data", {})
+            # It names the collection's UUID; how far it got is a matter of
+            # when the drop came.
+            if "error" in data:
+                data["error"] = data["error"].partition(" and uuid ")[0]
+                assert list(data["context"].get("lastKey", {})) == [""]
+                data["context"]["lastKey"] = None
+        out = [_stable(r) for r in records]
+        _seed(client)
+        return out
+
+    theirs = run(mongod_rs)
+    assert len(theirs) == 3
+    assert run(rust_mongo) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_an_extra_index_keys_check_of_a_clustered_collection(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """A clustered collection has no `_id` index to check, and its other
+    indexes' keys end in its own RecordIds."""
+
+    def run(client: Any, index: str) -> Any:
+        _seed(client)
+        key = {"key": {"_id": 1}, "unique": True}
+        coll = client[DB].create_collection("clustered", clusteredIndex=key)
+        coll.insert_many([{"_id": i, "x": i} for i in range(3)])
+        coll.create_index("x")
+        _set(client, dbCheckHealthLogEveryNBatches=1)
+        out = _run(client, {"dbCheck": "clustered", **EXTRA, "secondaryIndex": index})
+        _seed(client)
+        return out
+
+    _same(["_id_", "x_1"], rust_mongo, mongod_rs, run)
+
+
+def _leave_extra_keys(client: Any) -> None:
+    """Index keys whose document is gone, or no longer gives them, left by
+    mongod's own failpoints."""
+    coll = client[DB].left
+    coll.create_index("x")
+    coll.insert_many([{"_id": i, "x": x} for i, x in enumerate([1, 2.5, Int64(3), "s", 9])])
+    data = {"indexName": "x_1"}
+
+    def failing(name: str, write: Any) -> None:
+        client.admin.command({"configureFailPoint": name, "mode": "alwaysOn", "data": data})
+        write()
+        client.admin.command({"configureFailPoint": name, "mode": "off"})
+
+    gone, kept = "skipUnindexingDocumentWhenDeleted", "skipUpdatingIndexDocument"
+    failing(gone, lambda: coll.delete_one({"_id": 1}))
+    failing(gone, lambda: coll.delete_one({"_id": 2}))
+    failing(kept, lambda: coll.update_one({"_id": 3}, {"$set": {"x": 77}}))
+    failing(kept, lambda: coll.update_one({"_id": 4}, {"$unset": {"x": 1}}))
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_extra_index_keys_are_recorded_as_mongod(tmp_path: Path) -> None:
+    """The keys checked had been made from the documents, so no key was ever
+    an extra one: on a store mongod left some in, each is recorded as it
+    records them, and none is under `skipLookupForExtraKeys`."""
+
+    def run(client: Any) -> list:
+        _set(client, dbCheckHealthLogEveryNBatches=1, maxDbCheckMBperSec=0)
+        return [
+            _run(client, {"dbCheck": "left", **EXTRA, **options})
+            for options in ({}, {"maxDocsPerBatch": 1}, {"skipLookupForExtraKeys": True})
+        ]
+
+    theirs: list = []
+
+    def setup(client: Any) -> None:
+        _leave_extra_keys(client)
+        theirs.extend(run(client))
+
+    store, _ = _mongod_store_at(tmp_path, setup, False, "--setParameter", "enableTestCommands=1")
+    errors = [dict(r)["msg"] for r in theirs[0][1] if dict(r)["severity"] == "error"]
+    assert len(errors) == 4 and len(set(errors)) == 2
+    with rust_mongo_server(store) as rust:
+        assert run(rust) == theirs
+
+
+@pytest.mark.backlog("RM-688")
+def test_a_db_check_row_has_every_field(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's row of a running check also has `currentOpTime`,
+    `numYields`, `queues`, `locks` and the like."""
+
+    def fields(client: Any) -> set:
+        _big(client)
+        client[DB].command({"dbCheck": "big"})
+        everything = {"allUsers": True, "idleConnections": True}
+        _wait("not listed", lambda: any(r["ns"] for r in _rows(client, **everything)))
+        time.sleep(0.4)
+        (row,) = _rows(client, **everything)
+        client[DB].big.drop()
+        _wait("still listed", lambda: not _rows(client, **everything))
+        _seed(client)
+        return set(row)
+
+    assert fields(rust_mongo) == fields(mongod_rs)

@@ -703,7 +703,17 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
         ),
         // `dbCheck`'s (RM-688), with mongod 8.2.11's defaults.
         ("dbCheckHealthLogEveryNBatches", true, Bson::Int32(25)),
+        (
+            "dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot",
+            true,
+            Bson::Int32(1000),
+        ),
         ("dbCheckMaxRunsOnQueue", true, Bson::Int32(5)),
+        (
+            "dbCheckMaxTotalIndexKeysPerSnapshot",
+            true,
+            Bson::Int32(1000),
+        ),
         ("maxDbCheckMBperSec", true, Bson::Int32(1)),
         // mongod's FTDC sampling, honoured by the collector (`crate::ftdc`).
         ("diagnosticDataCollectionEnabled", true, Bson::Boolean(true)),

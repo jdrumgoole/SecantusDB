@@ -146,6 +146,26 @@ pub struct IndexEntry {
     pub resume: Vec<u8>,
 }
 
+/// One entry as an index's table holds it ([`Storage::index_keys_page`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeyRow {
+    /// The KeyString of the entry's values with its end byte, no RecordId.
+    pub key: Vec<u8>,
+    /// The values; a collated index's strings are the collation's sort keys.
+    pub values: Vec<Bson>,
+    pub rid: RecordId,
+    /// The whole table key: where a read goes on from.
+    pub entry: Vec<u8>,
+}
+
+/// A page of an index's entries and the table they were read from, which
+/// tells an index from a later one of its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeysPage {
+    pub table: String,
+    pub keys: Vec<IndexKeyRow>,
+}
+
 /// An index's entries, in the index's order.
 pub type IndexEntries = Vec<IndexEntry>;
 
@@ -1684,6 +1704,40 @@ pub trait Storage: Send + Sync {
         _backward: bool,
     ) -> Result<Option<IndexEntries>, StorageError> {
         Ok(None)
+    }
+
+    /// Up to `max` entries of index `name` as its table holds them, from
+    /// the first at or after (after, when `past`) the table key `from`.
+    /// `None` when there is no such index.
+    fn index_keys_page(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _name: &str,
+        _from: &[u8],
+        _past: bool,
+        _max: usize,
+    ) -> Result<Option<IndexKeysPage>, StorageError> {
+        Err(StorageError::Internal(
+            "this storage backend cannot read an index's keys".into(),
+        ))
+    }
+
+    /// Whether the document `blob` at `rid` gives index `name` the table
+    /// key `entry`, as a write would make it; `None` when there is no such
+    /// index.
+    fn record_gives_index_key(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _name: &str,
+        _rid: &RecordId,
+        _blob: &[u8],
+        _entry: &[u8],
+    ) -> Result<Option<bool>, StorageError> {
+        Err(StorageError::Internal(
+            "this storage backend cannot make an index's keys".into(),
+        ))
     }
 
     /// The smallest **RecordId** currently in the collection (`None` if empty) —
