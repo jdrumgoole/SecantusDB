@@ -43,7 +43,7 @@ expression evaluation, joins, aggregates and functions are its own.
 ## Storage
 
 Both servers share one storage format on WiredTiger, the same engine `mongod`
-ships, laid out as `mongod` 8.2 lays it out (store format 13):
+ships, laid out as `mongod` 8.2 lays it out (store format 14):
 
 - **`_mdb_catalog` lists every collection and index with its ident.** Each
   collection is a table of its own, keyed by RecordId (so walking it gives
@@ -61,6 +61,11 @@ ships, laid out as `mongod` 8.2 lays it out (store format 13):
   change streams and point-in-time recovery. Sizes are kept in `sizeStorer`
   and the write-ahead log is in `journal/`, with `storage.bson` naming the
   engine, as in a `mongod` data directory.
+- **A SQL row's tuple header is beside its document.** PostgreSQL's `xmin`,
+  `cmin`, `xmax` and `ctid` are in `secantus_pg_tuple_headers`, keyed by the
+  collection's ident and the RecordId and written in the document's
+  transaction, so `mongod` and `secantusd-mdb` read the columns alone. A
+  row `secantusd-mdb` writes loses its header.
 
 `mongod` 8.2 opens a store `secantusd-mdb` wrote, and `secantusd-mdb` opens a
 store `mongod` wrote (refusing by name what it cannot serve), as a hand-off

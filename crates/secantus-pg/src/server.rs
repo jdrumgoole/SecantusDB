@@ -195,6 +195,7 @@ pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage
             home,
             &StorageOptions {
                 wt_config: Some(config),
+                sql_rows: true,
                 ..StorageOptions::default()
             },
         )

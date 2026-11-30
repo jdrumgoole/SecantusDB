@@ -4651,64 +4651,45 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **A store `secantusd-pg` writes is not one mongod can open.** The
-      PostgreSQL server shares `secantus-storage`, so its tables live in the
-      shared `secantus_documents_shN` tables, not in a
-      `collection-<UUID>` table each with an `index-<UUID>` table for the
-      PRIMARY KEY, and mongod 8.2.11 refuses the store's files (version 2.1,
-      from our `WT_STANDALONE_BUILD=ON`). Decided (Joe, 2026-11-19): both
-      servers move to mongod's model (`tasks/mongod-storage-model-plan.md`,
-      decision 3); a table must read back through mongod as the collection
-      it reads back as through `secantusd-mdb` today. Note the second test
-      also asks that mongod see no `__sys_*` system-column fields, which
-      today live inside the stored document (RP-069), so phase 6 must
-      settle where they go.
-      Measured at storage-model phase 7 (2026-11-21, mongod 8.2.11): mongod
-      now opens the store `secantusd-pg` writes, initiates as a one-member
-      set (the store holds no `local.system.replset`) and reads the table
-      as a collection, but each document carries `__sys_xmin`, `__sys_cid`,
-      `__sys_xmax` and `__sys_ctid` (`{_id: 1, name: 'bolt', qty: 40,
-      __sys_xmin: 723, __sys_cid: 0, __sys_xmax: 0, __sys_ctid: 1}`,
-      re-measured 2026-11-26). (The first `CREATE TABLE` of a store no
-      longer adds the heap and B-tree page maps and the oid counter beside
-      its own collection: they are made at server start since 2026-11-26.)
-      **Decided (Joe, 2026-11-30): option (a)** below. Question was
-      (2026-11-26) where the tuple header goes once
-      the stored document is the row alone. In PostgreSQL `t_xmin`,
-      `t_xmax`, `t_cid` and `t_ctid` are the tuple's header, on the heap
-      page beside the data; in mongod's model the record is the BSON
-      document and nothing else (a record with bytes after the document
-      fails mongod's `validate`). The fields are read as document fields
-      today in 39 places across 9 files (`heap.rs`, `lib.rs`,
-      `pgstat_sql.rs`'s `{__sys_ctid: {$lte: ...}}` filter, the
-      `in_ctid_order` sort, `serializable.rs` / `am_ssi.rs` reading
-      `__sys_xmin`, the `secantus-pgcatalog` system-column map) and
-      stripped for MongoDB clients by `secantus-storage-adapter`. Options,
-      most faithful first:
-      (a) the header in a private WiredTiger table beside the collection
-      (`secantus_pg_tuple_headers`, keyed by the collection's ident and the
-      RecordId, written in the record's own transaction), which mongod
-      ignores as it does the other `secantus_*` tables; a SQL scan walks it
-      in step with the collection (same RecordId order), and a record with
-      no header row (written by `secantusd-mdb` or mongod) reads as a
-      ctid-less row does today (`heap::in_ctid_order`). A change to the
-      shared storage crate's write, delete and scan paths, and a second
-      cursor per SQL scan; a MongoDB-side update of a SQL row must drop the
-      row's header too. Several PRs.
-      (b) keep the header in the document, so mongod sees four extra
-      fields, and restate the gap test to expect them: a departure from
-      decision 3's "reads back through mongod as it reads back through
-      `secantusd-mdb`".
-      (c) not persist it: derive xmin/ctid at open, which undoes RP-069
-      (Joe, 2026-10-22: persist the per-row state).
-      Recommended: (a), the only option that keeps both RP-069 and
-      decision 7. Joe chose (a) on 2026-11-30: build the private
-      header table; (b) and (c) are not to be taken. Sequence it over
-      several PRs (write path, then scans, then the MongoDB-side
-      update that drops a header); the item stays open until mongod
-      reads the table with no `__sys_*` field.
-      Backlog-ID: RP-1074
-      Verify: tests/backlog/test_rp_storage_model.py::test_mongod_reads_a_table_the_sql_server_wrote
+- [ ] **The oplog holds a SQL row with its tuple header.** The collection
+      holds the row alone since RP-1074 (the header is beside it, in
+      `secantus_pg_tuple_headers`), but the row's oplog entry is still
+      written from the whole row: an insert's `o` is `{_id: 1, name:
+      'bolt', qty: 40, __sys_xmin: 724, __sys_cid: 0, __sys_xmax: 0,
+      __sys_ctid: 1}` (measured 2026-11-30, read by mongod 8.2.11), and an
+      update's diff sets `__sys_xmin` and `__sys_ctid`. mongod's `o` is the
+      document, and a change stream on mongod shows the extra fields.
+      Taking them out is not enough by itself: in a store whose data tables
+      are not logged (one `secantusd-mdb --replSet` made or opened),
+      recovery replays the oplog, and the entries are the only place it
+      gets the headers from. A replayed insert can get another RecordId
+      and a replayed create another ident, so logging the header table
+      does not replace them: its keys would not match. The header has to
+      reach the replay some other way mongod ignores. For the same reason
+      a replayed row holds the fields in its document, where mongod sees
+      them, until `secantusd-pg` next writes it
+      (`tuple_headers::Replaying`), and a killed store handed to mongod
+      gets them from the replay mongod does itself. Until that write such
+      a row's `dataSize` is counted without the fields' 79 bytes.
+      Verify: tests/backlog/test_rp_storage_model.py::test_the_oplog_holds_a_sql_row_without_its_tuple_header
+      Backlog-ID: RP-1522
+- [ ] **A filtered scan reads the header of every row it rejects.** Since
+      RP-1074 a SQL scan steps `secantus_pg_tuple_headers` beside the
+      collection and puts each row's header on the row before the filter
+      sees it (`DocCursor::get_value_u`). Measured 2026-11-30 over 50,000
+      rows, release builds without LTO, five alternating rounds, another
+      lane running: `select count(*) from t where k = 5` ten times took 137
+      ms before and 205 ms after (1.50x, about 140 ns a row); `select id, k
+      from t` ten times 567 and 651 ms (1.15x); a 50,000-row load 865 and
+      935 ms (1.08x). A 2,000-row run of primary-key updates took 419 and
+      454 ms, and 3,000 primary-key reads 258 and 276 ms. PostgreSQL's
+      header is on the tuple it has already read, so it costs nothing
+      there. A filter that names no system column could be matched on the
+      bare record, and the header read for the rows it keeps. That is a
+      change to each scan loop that matches in the storage crate, and the
+      loops must still give a filter on `__sys_ctid` the whole row.
+      Verify: none -- a performance budget; no test times a scan
+      Backlog-ID: RP-1529
 - [ ] **`pg_relation_filepath` of a system catalog is NULL.** PostgreSQL
       15.19 gives every catalog a file (`pg_class` is `base/5/1259`,
       `pg_database` `global/1262`); this server computes its catalogs, keeps
@@ -4807,12 +4788,31 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       load average about 5, the other lane running):
       `tests/test_rust_pgserver_slice.py::test_full_create_type_checks_its_shell_and_io_functions`
       gave `''` for its first line and nothing after its stop; it passed
-      alone three times (3.3-3.9 s). Not yet known: whether the
-      server stalled (a lock, a WiredTiger create waiting on a checkpoint)
-      or was starved, since the harness keeps no stack or timing of a
-      start it gives up on. The harness should sample the child
-      (`sample <pid>` on macOS) before it kills one that missed the
-      deadline, so the next one leaves its stacks.
+      alone three times (3.3-3.9 s). A tenth time on 2026-11-30, in
+      RP-1074's `gate_pg.sh --fast --storage` touched-tests step (`-n 4`,
+      load average about 2.4-3.8, the other lane running):
+      `test_rust_pgserver_slice.py::test_refusals_carry_the_right_sqlstate`
+      (its `USING @@` case) gave `''` for its first line and nothing after
+      its stop (874 others passed); it passed alone three times (3.1-3.3
+      s), and eight lone starts of the same binary took 1.9-2.9 s. A rerun of that
+      step failed the same way in another test (874 others passed), so the
+      harness now samples a server that missed its deadline before
+      stopping it (`tests/server_pipes.py::stacks`). A third run of the
+      file (873 passed) caught two, launched at 20:49:06 and 20:49:09 and
+      sampled 30 s later. Both were in the kernel on the main thread, every
+      other thread idle: one in `open` (`__posix_open_file`, from a
+      WiredTiger create), one in `fcntl` (`__posix_file_sync` of the
+      log, from a create's metadata commit), both under
+      `place_new_collection` as a catalog collection was made. So a start
+      stalls on file I/O, not on a lock of this server's, and two servers
+      stalled at once: the disk was held up for at least 30 s by something
+      not identified (Time Machine was not running when checked
+      afterwards). A fresh start is exposed to it because it makes every
+      catalog collection one at a time, each with its files and a log
+      sync. 120 starts four at a time with nothing else running did not
+      stall (median 4.8 s, at most 6.0). Not yet known: what holds the disk
+      up, and whether making the catalog collections in one transaction
+      would shorten what a start waits on.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

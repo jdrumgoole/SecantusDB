@@ -79,6 +79,32 @@ def crash_report(proc: subprocess.Popen, what: str) -> str | None:
     )
 
 
+def stacks(proc: subprocess.Popen) -> str:
+    """What each thread of a running ``proc`` is doing, for a server that
+    missed its start deadline (RP-1136): call it before stopping the server,
+    which is what loses the answer. macOS's ``sample`` only; elsewhere, or
+    when ``proc`` has exited, it says so."""
+    rc = proc.poll()
+    if rc is not None:
+        return f"(pid {proc.pid} had already exited, rc {rc})\n"
+    if sys.platform != "darwin":
+        return f"(pid {proc.pid} was still running; its stacks are not sampled here)\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "sample.txt"
+        try:
+            ran = subprocess.run(
+                ["sample", str(proc.pid), "1", "-mayDie", "-file", str(out)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"(pid {proc.pid} was still running; sampling it failed: {e})\n"
+        if not out.exists():
+            return f"(pid {proc.pid} was still running; no sample: {ran.stderr.strip()})\n"
+        return out.read_text(errors="replace")
+
+
 #: The watchdog that stops a server whose test process died without its
 #: teardown (`tests/_mongod_watchdog.py`, RM-804's), and the ones running.
 _WATCHDOG = Path(__file__).with_name("_mongod_watchdog.py")

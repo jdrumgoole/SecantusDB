@@ -161,6 +161,8 @@ pub struct Connection {
     /// The close takes its checkpoint of every update, with no stable
     /// timestamp (`use_timestamp=false`): see [`Connection::close_unstable`].
     unstable_close: std::sync::atomic::AtomicBool,
+    /// The caller's own flags: see [`Connection::set_flags`].
+    flags: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 // The connection handle is safe to share across threads; WiredTiger's own MVCC
@@ -471,7 +473,16 @@ impl Connection {
             stats: keeps_statistics(config),
             handler,
             unstable_close: std::sync::atomic::AtomicBool::new(false),
+            flags: std::sync::Arc::default(),
         })
+    }
+
+    /// Set the caller's own flags on this connection. This crate gives them
+    /// no meaning; every session of the connection, those already open
+    /// included, reads them with [`Session::flags`].
+    pub fn set_flags(&self, flags: u32) {
+        self.flags
+            .store(flags, std::sync::atomic::Ordering::Release);
     }
 
     /// The messages WiredTiger has written since the last call, oldest
@@ -506,6 +517,7 @@ impl Connection {
         Ok(Session {
             ptr: sptr,
             cursor_config: None,
+            flags: self.flags.clone(),
             in_txn: Cell::new(false),
             txn_end: RefCell::new(Vec::new()),
             stats: self.stats,
@@ -569,6 +581,8 @@ pub struct Session {
     /// Configuration added to every cursor this session opens (see
     /// [`Session::read_checkpoint`]).
     cursor_config: Option<String>,
+    /// Its connection's flags (see [`Connection::set_flags`]).
+    flags: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Whether a transaction begun by [`Session::begin_transaction`] is
     /// running (it ends at its commit or rollback, or when the session
     /// closes, which rolls it back).
@@ -630,6 +644,31 @@ impl Session {
     /// ([`WtError::is_missing_table`]).
     pub fn read_checkpoint(&mut self, name: &str) {
         self.cursor_config = Some(format!("checkpoint={name}"));
+    }
+
+    /// Whether this session reads a checkpoint ([`Self::read_checkpoint`]).
+    pub fn reads_checkpoint(&self) -> bool {
+        self.cursor_config.is_some()
+    }
+
+    /// The connection's flags (see [`Connection::set_flags`]).
+    pub fn flags(&self) -> u32 {
+        self.flags.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `WT_SESSION::truncate`: remove every row from `start`'s key to
+    /// `stop`'s, both included. Both are cursors of this session on one
+    /// table with their keys set; neither key need exist. An empty range
+    /// removes nothing.
+    pub fn truncate_range(&self, start: &Cursor, stop: &Cursor) -> Result<()> {
+        let f = unsafe { (*self.ptr).truncate }.ok_or_else(|| WtError {
+            code: -1,
+            message: "this WiredTiger session method is not available".into(),
+        })?;
+        match check(unsafe { f(self.ptr, ptr::null(), start.ptr, stop.ptr, ptr::null()) }) {
+            Err(e) if e.is_not_found() => Ok(()),
+            other => other,
+        }
     }
 
     /// Open a cursor over `uri` (e.g. `"table:secantus_documents"`).
