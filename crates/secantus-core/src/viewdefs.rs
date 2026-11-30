@@ -104,7 +104,12 @@ pub fn buckets_catalog_options(own: &Document, ts_options: &Document) -> Option<
     }
     out.insert("validator", buckets_validator(time));
     out.insert("clusteredIndex", true);
-    if let Some(expire) = ts_options.get("expireAfterSeconds") {
+    // Null is how `collMod` with `expireAfterSeconds: "off"` is kept here;
+    // mongod keeps no field (RM-740).
+    if let Some(expire) = ts_options
+        .get("expireAfterSeconds")
+        .filter(|v| !matches!(v, Bson::Null))
+    {
         out.insert("expireAfterSeconds", expire.clone());
     }
     out.insert("timeseries", ts.clone());
@@ -144,6 +149,62 @@ pub fn split_buckets_catalog_options(catalog: &Document) -> Option<(Document, Do
         }
     }
     Some((collection, buckets))
+}
+
+/// The `bucketMaxSpanSeconds` mongod gives a granularity.
+pub fn default_span(granularity: &str) -> i32 {
+    match granularity {
+        "minutes" => 86400,
+        "hours" => 2592000,
+        _ => 3600,
+    }
+}
+
+/// The `timeseries` options mongod stores: a custom bucket span when one is
+/// given without a granularity, else the granularity and its span.
+pub fn stored_timeseries(
+    time: &str,
+    meta: Option<&str>,
+    gran: Option<&str>,
+    span: Option<i64>,
+) -> Document {
+    let mut out = doc! { "timeField": time };
+    if let Some(meta) = meta {
+        out.insert("metaField", meta);
+    }
+    match span {
+        Some(span) if gran.is_none() => {
+            out.insert("bucketRoundingSeconds", span as i32);
+            out.insert("bucketMaxSpanSeconds", span as i32);
+        }
+        _ => {
+            let g = gran.unwrap_or("seconds");
+            out.insert("granularity", g);
+            out.insert("bucketMaxSpanSeconds", default_span(g));
+        }
+    }
+    out
+}
+
+/// The `timeseries` options that the (already validated) change `change` of
+/// a `collMod`, as the command and its oplog entry give it, makes of
+/// `current` (RM-740).
+pub fn changed_timeseries(current: &Document, change: &Document) -> Document {
+    let time = current.get_str("timeField").unwrap_or_default();
+    let meta = current.get_str("metaField").ok();
+    if let Ok(gran) = change.get_str("granularity") {
+        return stored_timeseries(time, meta, Some(gran), None);
+    }
+    let span = match change.get("bucketMaxSpanSeconds") {
+        Some(Bson::Int32(n)) => Some(i64::from(*n)),
+        Some(Bson::Int64(n)) => Some(*n),
+        Some(Bson::Double(n)) => Some(*n as i64),
+        _ => None,
+    };
+    match span {
+        Some(_) => stored_timeseries(time, meta, None, span),
+        None => current.clone(),
+    }
 }
 
 /// The spec of an index of a time-series collection with the `timeseries`
@@ -238,6 +299,30 @@ mod tests {
         let ts = doc! {"expireAfterSeconds": 60_i64, "timeseries": {"timeField": "t"}};
         let catalog = buckets_catalog_options(&own, &ts).unwrap();
         assert_eq!(split_buckets_catalog_options(&catalog), Some((ts, own)));
+    }
+
+    #[test]
+    fn a_ttl_turned_off_is_no_catalog_option() {
+        let ts = doc! {"expireAfterSeconds": Bson::Null, "timeseries": {"timeField": "t"}};
+        let out = buckets_catalog_options(&doc! {}, &ts).unwrap();
+        assert!(!out.contains_key("expireAfterSeconds"), "{out:?}");
+    }
+
+    #[test]
+    fn timeseries_changes_as_logged() {
+        let now = stored_timeseries("t", Some("m"), None, None);
+        assert_eq!(
+            changed_timeseries(&now, &doc! {"granularity": "minutes"}),
+            doc! {"timeField": "t", "metaField": "m", "granularity": "minutes",
+            "bucketMaxSpanSeconds": 86400}
+        );
+        let span = doc! {"bucketRoundingSeconds": 100000, "bucketMaxSpanSeconds": 100000};
+        assert_eq!(
+            changed_timeseries(&now, &span),
+            doc! {"timeField": "t", "metaField": "m", "bucketRoundingSeconds": 100000,
+            "bucketMaxSpanSeconds": 100000}
+        );
+        assert_eq!(changed_timeseries(&now, &doc! {}), now);
     }
 
     #[test]

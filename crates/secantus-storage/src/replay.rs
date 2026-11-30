@@ -77,6 +77,15 @@ fn time_series_index(storage: &Storage, db: &str, coll: &str, spec: &Document) -
     Ok(())
 }
 
+/// The time-series collection whose buckets `db.coll` is, and its stored
+/// `timeseries` options.
+fn time_series_of<'a>(storage: &Storage, db: &str, coll: &'a str) -> Option<(&'a str, Document)> {
+    let name = coll.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX)?;
+    let options = storage.get_collection_options(db, name).ok()?;
+    let ts = options.get_document("timeseries").ok()?.clone();
+    Some((name, ts))
+}
+
 /// Apply a `c` (command) oplog entry's `o` to the matching Storage DDL. Mirrors
 /// the `c` shapes Storage emits (create / drop / dropDatabase / createIndexes /
 /// dropIndexes / collMod / renameCollection).
@@ -115,7 +124,12 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
         }
         storage.create_collection_with_options(db, coll, &options)?;
     } else if let Ok(coll) = o.get_str("drop") {
-        storage.drop_collection(db, coll)?;
+        // A time-series collection's drop is logged as its buckets'
+        // (RM-740): the collection goes with them.
+        match time_series_of(storage, db, coll) {
+            Some((name, _)) => storage.drop_collection(db, name)?,
+            None => storage.drop_collection(db, coll)?,
+        };
     } else if o.contains_key("dropDatabase") {
         storage.drop_database(db)?;
     } else if let Ok(coll) = o.get_str("createIndexes") {
@@ -175,7 +189,10 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
     } else if let Ok(coll) = o.get_str("collMod") {
         // A `collMod {index: {name, expireAfterSeconds}}` retunes a TTL index;
         // everything else (validator / changeStreamPreAndPostImages / …) is a
-        // plain option write.
+        // plain option write. A time-series collection's is logged on its
+        // buckets, as the command gave it (RM-740): the change is made to
+        // the collection's own options, which theirs are derived from.
+        let time_series = time_series_of(storage, db, coll);
         if let Ok(index) = o.get_document("index") {
             if let (Ok(name), Some(expiry)) = (
                 index.get_str("name"),
@@ -185,6 +202,24 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
                     .or_else(|| index.get_i32("expireAfterSeconds").ok().map(i64::from)),
             ) {
                 storage.set_index_expiry(db, coll, name, expiry)?;
+            }
+            if let Ok(name) = index.get_str("name") {
+                let mut changed: Document = index
+                    .iter()
+                    .filter(|(k, _)| matches!(k.as_str(), "hidden" | "unique" | "prepareUnique"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                // An index converted to unique is no longer preparing to be.
+                if changed.get_bool("unique") == Ok(true) {
+                    changed.insert("prepareUnique", false);
+                }
+                if !changed.is_empty() {
+                    storage.set_index_options(db, coll, name, &changed)?;
+                    // A time-series collection's index is its buckets' too.
+                    if let Some((own, _)) = &time_series {
+                        storage.set_index_options(db, own, name, &changed)?;
+                    }
+                }
             }
         }
         // `cappedSize` / `cappedMax` are recorded as the command named them;
@@ -199,11 +234,22 @@ fn apply_command(storage: &Storage, db: &str, o: &Document, ui: Option<&Bson>) -
                     "max".to_string(),
                     stored_int(if *n <= 0 { i64::from(i32::MAX) } else { *n }),
                 ),
+                ("timeseries", Bson::Document(change)) => (
+                    k.clone(),
+                    match &time_series {
+                        Some((_, now)) => {
+                            Bson::Document(secantus_core::viewdefs::changed_timeseries(now, change))
+                        }
+                        None => v.clone(),
+                    },
+                ),
+                ("expireAfterSeconds", Bson::String(_)) => (k.clone(), Bson::Null),
                 _ => (k.clone(), v.clone()),
             })
             .collect();
         if !desc.is_empty() {
-            storage.coll_mod(db, coll, &desc)?;
+            let target = time_series.as_ref().map_or(coll, |(name, _)| *name);
+            storage.coll_mod(db, target, &desc)?;
         }
     } else if let Ok(rename_from) = o.get_str("renameCollection") {
         if let Ok(to) = o.get_str("to") {
@@ -347,7 +393,9 @@ fn apply_view_write(storage: &Storage, db: &str, op: &str, entry: &Document) -> 
     };
     let options = |def: &Document| -> Option<Document> {
         let on = def.get_str("viewOn").ok()?;
-        if def.contains_key("timeseries") {
+        // A time-series collection's document: its definition comes from
+        // its buckets' entries (RM-740).
+        if on.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX) == Some(name) {
             return None;
         }
         let mut opts = bson::doc! {

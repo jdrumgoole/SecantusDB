@@ -1183,7 +1183,17 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     opts.extend(ts_changes);
     // What the command said, for the change event; the defaults written out
     // below are not part of it (mongod 8.2.11).
-    let given = opts.clone();
+    let mut given = opts.clone();
+    // Of a time-series collection, the change itself and `"off"`, not what
+    // they are stored as (RM-740).
+    if ts_now.is_some() {
+        if let Some(Bson::Document(change)) = doc.get("timeseries") {
+            given.insert("timeseries", crate::timeseries::logged_change(change)?);
+        }
+        if let Some(Bson::String(off)) = doc.get("expireAfterSeconds") {
+            given.insert("expireAfterSeconds", off.clone());
+        }
+    }
     // A `collMod` that touches validation leaves the collection with BOTH
     // `validationLevel` and `validationAction` written out (the defaults
     // where neither was ever given). An empty validator removes the
@@ -1383,9 +1393,10 @@ pub fn drop(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         n_indexes
     };
     let was_view = crate::views::is_view(storage, &ctx.db_name, &coll);
-    // A time-series collection's buckets go with it.
+    // A time-series collection's buckets go with it, in the storage's drop
+    // (one entry, as mongod logs it; RM-740).
     if crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some() {
-        crate::ts_store::drop_buckets(storage, &ctx.db_name, &coll)?;
+        crate::ts_store::forget_buckets(storage, &ctx.db_name, &coll)?;
     }
     let existed = storage
         .drop_collection(&ctx.db_name, &coll)

@@ -3134,20 +3134,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_824_winner_works.py::test_the_winners_works_count_the_final_eof_run
       Backlog-ID: RM-824
 
-- [ ] **A time-series collection's `collMod` and `drop` are logged in
-      this server's own shape, not mongod's.** Its `create` is logged as
-      mongod's since 2026-11-29 (the buckets' `create` and `createIndexes`,
-      then `system.views`' own and the view's insert; replay rebuilds the
-      collection from them). mongod 8.2.11 logs each `collMod` on
-      `system.buckets.ts` (a changed granularity also as the view
-      document's replacement, before the command) and a drop as the view
-      document's delete, then the buckets' drop. This server logs the
-      `collMod`s on `ts` and drops the buckets, then `ts`. Replay
-      (`replay.rs`) must then rebuild the change from the buckets' entries,
-      and the change events read from them (RM-891).
-      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collmod_and_drop_are_logged_as_mongods
-      Backlog-ID: RM-740
-
 - [ ] **A change stream shows a time-series collection's buckets, and
       describes its `create` by the wrong options.** With
       `showExpandedEvents`, creating `ts`, inserting a measurement and
@@ -3155,16 +3141,36 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       its view document (`viewOn: "system.buckets.ts"`, the
       `$_internalUnpackBucket` pipeline; `nsType: "timeseries"`) and one
       `drop` of `ts`. This server, logging mongod's entries since RM-740,
-      shows a `create` (`nsType: "timeseries"`) and a `createIndexes` of
-      `system.buckets.ts`, the `create` of `ts` from its `system.views`
-      insert but with `nsType: "view"`, the bucket insert, and a `drop` of
-      `system.buckets.ts` before the `drop` of `ts` (measured 2026-11-29).
+      shows the right `modify` and `drop` of `ts` from its `system.views`
+      writes, but also every event of `system.buckets.ts` (its `create`,
+      `createIndexes`, inserts, each `collMod` as a `modify`, its `drop`),
+      and tags the `create` of `ts` `nsType: "view"` (measured 2026-11-30).
+      Without `showExpandedEvents` mongod shows nothing for this DDL, and
+      this server a `drop` of `system.buckets.ts`.
       The projector must hide the buckets' events and tag a view document
       on `system.buckets.*` as `timeseries`.
       Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
       Backlog-ID: RM-891
 
 ## Found working RM-740, time-series DDL (2026-11-29)
+
+- [ ] **`collMod` changes a time-series collection's `timeseries` options
+      together with another option.** mongod 8.2.11 refuses the two in one
+      command (72, "Cannot combine timeseries option with other
+      modification options in a single collMod command. Send separate
+      collMod commands for timeseries and other options."); this server
+      applies both (measured 2026-11-30).
+      Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_timeseries_with_another_option
+      Backlog-ID: RM-905
+
+- [ ] **`collMod` changes the expiry of a time-series collection's TTL
+      index.** mongod 8.2.11 refuses it (72, "TTL indexes are not supported
+      for time-series collections. Please refer to the documentation and use
+      the top-level 'expireAfterSeconds' option instead"); this server
+      changes it and replies `expireAfterSeconds_old` / `_new` (measured
+      2026-11-30, on a partial TTL index over the time field).
+      Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_a_time_series_ttl_index_expiry
+      Backlog-ID: RM-906
 
 - [ ] **`batchedDeletesTargetBatchTimeMS` is a constant 5 ms that
       `setParameter` cannot change.** mongod 8.2.11 answers `getParameter`
