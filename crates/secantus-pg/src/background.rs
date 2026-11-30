@@ -21,7 +21,14 @@
 //! quiet server shows: the background writer hibernating
 //! (`BgWriterHibernate`), the others in their `*Main` events.
 
+//!
+//! The two launchers are also in the proc array, so a superuser signals
+//! them (RP-1323, [`signal`]); an auxiliary process is not. A launcher that
+//! exits is started again by the postmaster as a new process, with its own
+//! pid and start time: each thread here runs one such process after another.
+
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use secantus_storage::Storage;
@@ -88,6 +95,25 @@ pub(crate) struct Process {
     pub kind: Kind,
     pub pid: i32,
     pub start: bson::DateTime,
+    /// Set to have this process exit: one process's alone, so a signal to a
+    /// launcher never reaches the one started after it.
+    exit: Arc<AtomicBool>,
+}
+
+impl Process {
+    fn new(kind: Kind) -> Self {
+        Process {
+            kind,
+            pid: crate::next_backend_pid(),
+            start: bson::DateTime::now(),
+            exit: Arc::default(),
+        }
+    }
+
+    /// Has this process been told to exit?
+    pub(crate) fn exiting(&self) -> bool {
+        self.exit.load(Ordering::SeqCst)
+    }
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, Vec<Process>>> {
@@ -99,41 +125,83 @@ fn key(storage: &Arc<Storage>) -> usize {
     Arc::as_ptr(storage) as usize
 }
 
-/// The server's start: its auxiliary processes and both launchers, each
+/// `f` over a running server's processes; `None` once it has stopped.
+fn with<R>(storage: &Arc<Storage>, f: impl FnOnce(&mut Vec<Process>) -> R) -> Option<R> {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&key(storage))
+        .map(f)
+}
+
+/// `AutoVacuumingActive()`: the server's configuration has `autovacuum` and
+/// `track_counts` both on.
+fn autovacuuming_active(storage: &Arc<Storage>) -> bool {
+    let on = |name: &str| crate::alter_system::server_flag(storage, name, true);
+    on("autovacuum") && on("track_counts")
+}
+
+/// The server's start: its auxiliary processes and its launchers, each
 /// with a pid drawn before any client's, in the order a postmaster starts
 /// them (`checkpointer`, `bgwriter`, `walwriter`, then the launchers). A
 /// store closed before at the same address left nothing behind.
 pub(crate) fn start(storage: &Arc<Storage>) {
-    let start = bson::DateTime::now();
-    let processes = [
-        Kind::Checkpointer,
-        Kind::BackgroundWriter,
-        Kind::Walwriter,
-        Kind::AutovacuumLauncher,
-        Kind::LogicalLauncher,
-    ]
-    .into_iter()
-    .map(|kind| Process {
-        kind,
-        pid: crate::next_backend_pid(),
-        start,
-    })
-    .collect();
+    let mut kinds = vec![Kind::Checkpointer, Kind::BackgroundWriter, Kind::Walwriter];
+    if autovacuuming_active(storage) {
+        kinds.push(Kind::AutovacuumLauncher);
+    }
+    kinds.push(Kind::LogicalLauncher);
+    let processes = kinds.into_iter().map(Process::new).collect();
     registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key(storage), processes);
 }
 
-/// A process that did not start (a launcher configured away) or has ended.
+/// A process that did not start (a launcher configured away).
 pub(crate) fn remove(storage: &Arc<Storage>, kind: Kind) {
-    if let Some(list) = registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&key(storage))
-    {
-        list.retain(|p| p.kind != kind);
-    }
+    with(storage, |list| list.retain(|p| p.kind != kind));
+}
+
+/// The process `pid` has exited.
+pub(crate) fn exited(storage: &Arc<Storage>, pid: i32) {
+    with(storage, |list| list.retain(|p| p.pid != pid));
+}
+
+/// The postmaster starts a process of `kind`, unless one is running.
+pub(crate) fn launch(storage: &Arc<Storage>, kind: Kind) {
+    with(storage, |list| {
+        if !list.iter().any(|p| p.kind == kind) {
+            list.push(Process::new(kind));
+        }
+    });
+}
+
+/// The autovacuum launcher `pid` exited: the postmaster starts another at
+/// once, while `AutoVacuumingActive()`.
+pub(crate) fn relaunch_autovacuum(storage: &Arc<Storage>, pid: i32) {
+    exited(storage, pid);
+    reloaded(storage);
+}
+
+/// The configuration was read again. The autovacuum launcher exits at a
+/// reload that turns `autovacuum` or `track_counts` off, and the postmaster
+/// starts a new one at the reload that has both on. The settings are read
+/// under the registry's lock, so the last reload decides.
+pub(crate) fn reloaded(storage: &Arc<Storage>) {
+    with(storage, |list| {
+        let is = |p: &Process| p.kind == Kind::AutovacuumLauncher;
+        if autovacuuming_active(storage) {
+            if !list.iter().any(is) {
+                list.push(Process::new(Kind::AutovacuumLauncher));
+            }
+            return;
+        }
+        for p in list.iter().filter(|p| is(p)) {
+            p.exit.store(true, Ordering::SeqCst);
+        }
+        list.retain(|p| !is(p));
+    });
 }
 
 /// The server stops: every background process ends with it.
@@ -144,24 +212,43 @@ pub(crate) fn stop(storage: &Arc<Storage>) {
         .remove(&key(storage));
 }
 
-/// The background processes running now, in their status slots' order.
-/// The autovacuum launcher runs only while the server's configuration has
-/// `autovacuum` and `track_counts` on (`AutoVacuumingActive`): the
-/// postmaster starts it only then, and it exits at the reload that turns
-/// either off.
-pub(crate) fn running(storage: &Arc<Storage>) -> Vec<Process> {
-    let mut list = registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key(storage))
-        .cloned()
-        .unwrap_or_default();
-    if list.iter().any(|p| p.kind == Kind::AutovacuumLauncher) {
-        let on = |name: &str| crate::alter_system::server_flag(storage, name, true);
-        if !(on("autovacuum") && on("track_counts")) {
-            list.retain(|p| p.kind != Kind::AutovacuumLauncher);
+/// The running process of `kind`, if there is one.
+pub(crate) fn current(storage: &Arc<Storage>, kind: Kind) -> Option<Process> {
+    with(storage, |list| {
+        list.iter().find(|p| p.kind == kind).cloned()
+    })
+    .flatten()
+}
+
+/// Is `pid` a launcher of this server, one a superuser may signal
+/// (`BackendPidGetProc` finds no auxiliary process)?
+pub(crate) fn is_launcher(storage: &Arc<Storage>, pid: i32) -> bool {
+    with(storage, |list| {
+        list.iter().any(|p| p.pid == pid && !p.kind.auxiliary())
+    })
+    .unwrap_or(false)
+}
+
+/// `kill(pid, SIGTERM)` (`terminate`) or `SIGINT` of a launcher: false when
+/// it is no longer running. A terminate ends either. A cancel ends the
+/// logical replication launcher, whose error is its exit
+/// (`StartBackgroundWorker`); the autovacuum launcher runs on.
+pub(crate) fn signal(storage: &Arc<Storage>, pid: i32, terminate: bool) -> bool {
+    with(storage, |list| {
+        let Some(p) = list.iter().find(|p| p.pid == pid && !p.kind.auxiliary()) else {
+            return false;
+        };
+        if terminate || p.kind == Kind::LogicalLauncher {
+            p.exit.store(true, Ordering::SeqCst);
         }
-    }
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// The background processes running now, in their status slots' order.
+pub(crate) fn running(storage: &Arc<Storage>) -> Vec<Process> {
+    let mut list = with(storage, |list| list.clone()).unwrap_or_default();
     list.sort_by_key(|p| p.kind.slot());
     list
 }

@@ -40047,54 +40047,122 @@ impl PgHandler {
                         ))));
                     }
                 };
-                let my_pid = i64::from(self.backend_pid.load(std::sync::atomic::Ordering::Relaxed));
-                if target == my_pid {
-                    // Our own backend: the CURRENT statement is the one that
-                    // dies (or is cancelled), so raise it now rather than
-                    // arming a flag for a next statement that will never come.
-                    return Err(if terminate {
-                        Self::admin_shutdown()
-                    } else {
-                        Self::query_canceled()
-                    });
-                }
-                // Another backend: arm its flag if it is live. PostgreSQL
-                // returns true when the signal was sent, false -- with a
-                // WARNING -- when no such backend exists (probed 16).
                 let target = i32::try_from(target).unwrap_or(0);
-                let armed = backend_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&target)
-                    .map(|entry| {
-                        if terminate {
-                            entry
-                                .terminate
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        } else {
-                            entry
-                                .cancel
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        // An idle target hears a terminate from its idle
-                        // wait; an active one from its next cancellation
-                        // point (a cancel to an idle backend is dropped, as
-                        // PostgreSQL drops one).
-                        entry.wake.notify_one();
-                    })
-                    .is_some();
-                if !armed {
-                    let mut info = ErrorInfo::new(
-                        "WARNING".into(),
-                        "01000".into(), // warning
-                        format!("PID {target} is not a PostgreSQL backend process"),
-                    );
-                    info.routine = Some("pg_signal_backend".into());
-                    self.queue_notice(info);
-                }
-                Ok(Bson::Boolean(armed))
+                self.signal_backend(target, terminate).map(Bson::Boolean)
             }
         }
+    }
+
+    /// `pg_signal_backend`: send `pid` a terminate, or a cancel. Whether it
+    /// was sent: false, with a WARNING, when `pid` is in no proc array
+    /// entry (no client backend's, and neither launcher's).
+    fn signal_backend(&self, pid: i32, terminate: bool) -> PgWireResult<bool> {
+        let me = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        let entry = backend_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .cloned();
+        // The role the target advertises: the one a client logged in as. A
+        // launcher's is none, or the bootstrap superuser.
+        let role = if pid == me {
+            Some(self.session_user_name())
+        } else {
+            entry.as_ref().map(|e| {
+                let activity = e.activity.lock().unwrap_or_else(|e| e.into_inner());
+                activity.usename.clone()
+            })
+        };
+        if role.is_none() && !background::is_launcher(&self.storage, pid) {
+            self.warn_not_a_backend(pid);
+            return Ok(false);
+        }
+        self.check_signal_privilege(role.as_deref(), terminate)?;
+        if pid == me {
+            // Our own backend: the CURRENT statement is the one that dies
+            // (or is cancelled), so raise it now rather than arming a flag
+            // for a next statement that will never come.
+            return Err(if terminate {
+                Self::admin_shutdown()
+            } else {
+                Self::query_canceled()
+            });
+        }
+        let Some(entry) = entry else {
+            let sent = background::signal(&self.storage, pid, terminate);
+            if !sent {
+                self.warn_not_a_backend(pid);
+            }
+            return Ok(sent);
+        };
+        let flag = if terminate {
+            &entry.terminate
+        } else {
+            &entry.cancel
+        };
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        // An idle target hears a terminate from its idle wait; an active
+        // one from its next cancellation point (a cancel to an idle backend
+        // is dropped, as PostgreSQL drops one).
+        entry.wake.notify_one();
+        Ok(true)
+    }
+
+    fn warn_not_a_backend(&self, pid: i32) {
+        let mut info = ErrorInfo::new(
+            "WARNING".into(),
+            "01000".into(), // warning
+            format!("PID {pid} is not a PostgreSQL backend process"),
+        );
+        info.routine = Some("pg_signal_backend".into());
+        self.queue_notice(info);
+    }
+
+    /// `pg_signal_backend`'s two checks of the role in effect: only a
+    /// superuser signals a superuser's process, or one with no role
+    /// (`target` is `None`); any other's, a member of its role or of
+    /// `pg_signal_backend` (RP-1538).
+    fn check_signal_privilege(&self, target: Option<&str>, terminate: bool) -> PgWireResult<()> {
+        let current = self.current_role_name();
+        if self.is_superuser(&current) {
+            return Ok(());
+        }
+        // A login this server has no record of is trusted as a superuser.
+        let superuser = match target {
+            Some(name) => self
+                .roles_shared()?
+                .iter()
+                .find(|r| r.name == name)
+                .is_none_or(|r| r.superuser),
+            None => true,
+        };
+        if superuser {
+            return Err(Self::user_error(
+                "42501",
+                if terminate {
+                    "must be a superuser to terminate superuser process"
+                } else {
+                    "must be a superuser to cancel superuser query"
+                }
+                .into(),
+            ));
+        }
+        if target.is_some_and(|t| self.role_is_member(&current, t))
+            || self.role_is_member(&current, "pg_signal_backend")
+        {
+            return Ok(());
+        }
+        Err(Self::user_error(
+            "42501",
+            if terminate {
+                "must be a member of the role whose process is being terminated \
+                 or member of pg_signal_backend"
+            } else {
+                "must be a member of the role whose query is being canceled \
+                 or member of pg_signal_backend"
+            }
+            .into(),
+        ))
     }
 
     /// Run `f` inside the open transaction block, if there is one, so the

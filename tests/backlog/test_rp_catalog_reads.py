@@ -3750,8 +3750,10 @@ def test_the_autovacuum_launcher_runs_while_autovacuum_is_on(tmp_path: Any) -> N
 # `bgw_restart_time` (5 s) later under a new pid. Each answer is true with
 # no WARNING; the auxiliary processes' is false with "PID %d is not a
 # PostgreSQL backend process", as here.
-@pytest.mark.backlog("RP-1323")
+@pytest.mark.backlog_fixed("RP-1323")
 def test_a_superuser_signals_the_launchers(tmp_path: Any) -> None:
+    """Fixed: neither launcher was in what `pg_signal_backend` looks
+    through, so each signal answered false with a WARNING."""
     from tests.test_rust_pgserver_slice import _Server
 
     def pid_of(conn: Any, kind: str) -> Any:
@@ -3781,6 +3783,190 @@ def test_a_superuser_signals_the_launchers(tmp_path: Any) -> None:
         [((True,), [], True, False), ((True,), [], False, False), ((True,), [], False, True)],
         True,
     )
+
+
+def _launcher(conn: Any, kind: str) -> Any:
+    return conn.execute(
+        "select pid, backend_start from pg_stat_activity where backend_type = %s", (kind,)
+    ).fetchone()
+
+
+def _until(check: Any, seconds: float = 20.0) -> Any:
+    """What `check` first answers that is not None, or None in the end."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if (got := check()) is not None:
+            return got
+        time.sleep(0.05)
+    return None
+
+
+# The logical replication launcher's counts reach the shared ones as it
+# exits, before it is started again. PostgreSQL 15.20, private cluster
+# (2026-11-30): after a cancel, and after a terminate of the launcher
+# started next, its two start scans of pg_subscription and no more; it is
+# back 5 s later, and the old pid is no process.
+@pytest.mark.backlog_fixed("RP-1323")
+def test_a_signalled_logical_launcher_flushes_its_scans(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    kind = "logical replication launcher"
+    scans = "select pg_stat_get_numscans('pg_subscription'::regclass)"
+    out = []
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        for fn in ("pg_cancel_backend", "pg_terminate_backend"):
+            pid, start = _launcher(conn, kind)
+            before = conn.execute(scans).fetchone()[0]
+            t = time.monotonic()
+            sent = conn.execute(f"select {fn}({pid})").fetchone()
+            gone = _until(lambda: True if _launcher(conn, kind) is None else None)
+            flushed = conn.execute(scans).fetchone()[0] - before
+            new = _until(lambda: _launcher(conn, kind))
+            took = time.monotonic() - t
+            old = conn.execute(f"select {fn}({pid})").fetchone()
+            fresh = new is not None and new[0] != pid and new[1] > start
+            out.append((sent, gone, flushed, fresh, took >= 4.5, old))
+            time.sleep(1)  # the new launcher's start scans
+    assert out == [((True,), True, 2, True, True, (False,))] * 2
+
+
+# A terminated autovacuum launcher's replacement still runs autovacuum.
+@pytest.mark.backlog_fixed("RP-1323")
+def test_autovacuum_runs_after_its_launcher_is_terminated(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        conn.execute("alter system set autovacuum_naptime = '1s'")
+        conn.execute("select pg_reload_conf()")
+        pid, _ = _launcher(conn, "autovacuum launcher")
+        conn.execute(f"select pg_terminate_backend({pid})")
+        new = _until(
+            lambda: (
+                row if (row := _launcher(conn, "autovacuum launcher")) and row[0] != pid else None
+            )
+        )
+        conn.execute("create table rp1323_t (a int)")
+        conn.execute("insert into rp1323_t select generate_series(1, 1000)")
+        conn.execute("select pg_stat_force_next_flush()")
+        analyzed = _until(
+            lambda: (
+                True
+                if conn.execute(
+                    "select pg_stat_get_autoanalyze_count('rp1323_t'::regclass) > 0"
+                ).fetchone()[0]
+                else None
+            ),
+            30.0,
+        )
+    assert (new is not None, analyzed) == (True, True)
+
+
+# `pg_signal_backend`'s checks. PostgreSQL 15.20, private cluster
+# (2026-11-30): only a superuser signals a superuser's process, or a
+# launcher; any other's, its own role, a member of it, or a member of
+# `pg_signal_backend`. A pid that is no process is found so first.
+NOT_SUPER = {
+    "pg_cancel_backend": "must be a superuser to cancel superuser query",
+    "pg_terminate_backend": "must be a superuser to terminate superuser process",
+}
+NOT_MEMBER = {
+    "pg_cancel_backend": (
+        "must be a member of the role whose query is being canceled or member of pg_signal_backend"
+    ),
+    "pg_terminate_backend": (
+        "must be a member of the role whose process is being terminated "
+        "or member of pg_signal_backend"
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1538")
+@pytest.mark.parametrize("fn", list(NOT_SUPER))
+def test_who_may_signal_a_backend(tmp_path: Any, fn: str) -> None:
+    """Fixed: any role could cancel or terminate any session."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    def ask(conn: Any, pid: int) -> Any:
+        try:
+            return conn.execute(f"select {fn}({pid})").fetchone()[0]
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+
+    got = {}
+    with _Server(tmp_path) as server:
+        dsn = _dsn(server)
+
+        def login(user: str) -> Any:
+            return psycopg.connect(dsn, user=user, dbname="postgres", autocommit=True)
+
+        with login("postgres") as su:
+            for sql in (
+                "create role p_a login",
+                "create role p_b login",
+                "create role p_sig login",
+                "create role p_mem login",
+                "grant pg_signal_backend to p_sig",
+                "grant p_b to p_mem",
+            ):
+                su.execute(sql)
+            launchers = [
+                _launcher(su, k)[0] for k in ("autovacuum launcher", "logical replication launcher")
+            ]
+            for who in ("p_a", "p_b", "p_sig", "p_mem"):
+                with login(who) as conn:
+                    with login("p_b") as victim:
+                        got[who, "p_b"] = ask(conn, victim.info.backend_pid)
+                    got[who, "postgres"] = ask(conn, su.info.backend_pid)
+                    got[who, "launchers"] = [ask(conn, pid) for pid in launchers]
+                    got[who, "nobody"] = ask(conn, 999999)
+            still = su.execute("select 1").fetchone()
+    refused = ("42501", NOT_SUPER[fn])
+    want = {}
+    for who in ("p_a", "p_b", "p_sig", "p_mem"):
+        want[who, "p_b"] = ("42501", NOT_MEMBER[fn]) if who == "p_a" else True
+        want[who, "postgres"] = refused
+        want[who, "launchers"] = [refused, refused]
+        want[who, "nobody"] = False
+    assert (got, still) == (want, (1,))
+
+
+# PostgreSQL 15.20, private cluster (2026-11-30): the autovacuum launcher
+# started at the reload that turns autovacuum (or track_counts) on again is
+# a new process, with a new pid and a later start.
+@pytest.mark.backlog_fixed("RP-1539")
+@pytest.mark.parametrize("name", ["autovacuum", "track_counts"])
+def test_autovacuum_turned_on_again_has_a_new_launcher(tmp_path: Any, name: str) -> None:
+    """Fixed: the launcher came back under the pid and start it had."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    kind = "autovacuum launcher"
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        pid, start = _launcher(conn, kind)
+        conn.execute(f"alter system set {name} = off")
+        conn.execute("select pg_reload_conf()")
+        off = _until(lambda: True if _launcher(conn, kind) is None else None)
+        time.sleep(0.01)
+        conn.execute(f"alter system reset {name}")
+        conn.execute("select pg_reload_conf()")
+        new = _until(lambda: _launcher(conn, kind))
+    assert (off, new is not None and new[0] != pid and new[1] > start) == (True, True)
+
+
+# Found while working RP-1323: PostgreSQL 15.20, private cluster
+# (2026-11-30), refuses a negative timeout before it signals anything.
+@pytest.mark.backlog("RP-1537")
+def test_a_negative_terminate_timeout_is_refused(rust_pg: Any) -> None:
+    def ask(conn: Any, sql: str) -> Any:
+        try:
+            return conn.execute(sql).fetchone()
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+
+    with rust_pg.connect() as conn, rust_pg.connect() as victim:
+        conn.autocommit = victim.autocommit = True
+        got = ask(conn, f"select pg_terminate_backend({victim.info.backend_pid}, -1)")
+        alive = ask(victim, "select 1")
+    assert (got, alive) == (("22003", '"timeout" must not be negative'), (1,))
 
 
 # A committed invalidation of a relation an init file holds removes the file

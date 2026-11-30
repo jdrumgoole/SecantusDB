@@ -1915,24 +1915,19 @@ a regression test.
       position PostgreSQL does not send.
       Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
       Backlog-ID: RP-1536
-- [ ] **A superuser cannot signal the two launchers.** PostgreSQL 15.20
-      (private cluster, 2026-11-29) has the autovacuum launcher and the
-      logical replication launcher in its proc array, so a superuser's
-      `pg_cancel_backend` / `pg_terminate_backend` of either is true with
-      no WARNING: a cancel leaves the autovacuum launcher running under
-      the same pid, a terminate ends it and the postmaster starts another
-      under a new pid (and a new `backend_start`), and a cancel of the
-      logical replication launcher ends it, the postmaster starting it
-      again `bgw_restart_time` (5 s) later under a new pid. Here (since
-      RP-1141 each has its `pg_stat_activity` row) both answer false with
-      "PID n is not a PostgreSQL backend process", which is right only for
-      the auxiliary processes. The faithful fix signals the launcher
-      threads: a terminate ends the launcher (the logical launcher's
-      pending counts flushed as it exits, `pgstat_shutdown_hook`) and the
-      server starts a new one, with a pid drawn then; found while working
-      RP-1141.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_superuser_signals_the_launchers
-      Backlog-ID: RP-1323
+- [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
+      15.20 (private cluster, 2026-11-30) refuses a negative one before
+      it signals anything (22003 `"timeout" must not be negative`, the
+      session lives on), and with a positive one waits until the process
+      is gone; when the time passes first, its source answers false with
+      a WARNING (`pg_wait_until_termination`; not measured). Here the
+      planner reads only the first argument, so `pg_terminate_backend(pid, -1)` ends the session and a
+      positive timeout returns at once. The fix carries the second
+      argument (positional or named) to the executor and waits there,
+      interruptibly, for a client backend's or a launcher's exit; found
+      while working RP-1323.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
+      Backlog-ID: RP-1537
 - [ ] **A fresh database's `pg_depend` holds 4 of `initdb`'s 1831 rows.**
       Only `plpgsql`'s extension membership is there. A fresh PostgreSQL
       15.20 cluster (private, 2026-11-29) also holds the system views' and
@@ -4861,7 +4856,14 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       sync. 120 starts four at a time with nothing else running did not
       stall (median 4.8 s, at most 6.0). Not yet known: what holds the disk
       up, and whether making the catalog collections in one transaction
-      would shorten what a start waits on.
+      would shorten what a start waits on. Seen again while working RP-1323
+      (2026-11-30, 17 backlog files at `-n 3`, load average 3-4): the
+      server of `test_rp_batch30.py`, 1 error beside 227 passes. Sampled
+      30 s after its launch, its main thread was making a catalog
+      collection (`ensure_catalog_collections`, `place_new_collection`),
+      its samples spread over `open`, `pwrite`, `ftruncate` and `fcntl`,
+      so it was moving, slowly, rather than stuck in one call. The file
+      passed alone (18 of 18), its server up in 2.7 s.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

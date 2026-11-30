@@ -19,7 +19,11 @@ use std::time::{Duration, Instant};
 
 use secantus_storage::Storage;
 
+use crate::background::{self, Kind, Process};
 use crate::{DatabaseRegistry, PgHandler};
+
+/// How often a waiting launcher looks for a signal.
+const POLL: Duration = Duration::from_millis(50);
 
 thread_local! {
     static IN_WORKER: Cell<bool> = const { Cell::new(false) };
@@ -42,15 +46,67 @@ pub(crate) fn launch(
     std::thread::Builder::new()
         .name("secantus-pg-autovacuum".into())
         .stack_size(crate::server::WORKER_STACK_BYTES)
-        .spawn(move || launcher(storage, databases, stop))
+        .spawn(move || launchers(storage, databases, stop))
         .ok()
 }
 
-/// `AutoVacLauncherMain`: sleep, then a worker in the database due next,
-/// round the databases in turn.
-fn launcher(storage: Weak<Storage>, databases: Arc<DatabaseRegistry>, stop: Arc<AtomicBool>) {
-    IN_WORKER.with(|w| w.set(true));
-    let mut next_db = 0usize;
+/// What outlives a launcher: the databases' turn (PostgreSQL's is each
+/// one's `last_autovac_time`, in the statistics) and the running worker, a
+/// process of its own that a launcher's exit does not end.
+#[derive(Default)]
+struct Shared {
+    next_db: usize,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Shared {
+    fn worker_running(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
+    /// Wait for the worker to end, and report one that panicked.
+    fn reap(&mut self) {
+        if self.worker.take().is_some_and(|w| w.join().is_err()) {
+            eprintln!("secantusd-pg: an autovacuum worker panicked");
+        }
+    }
+}
+
+/// One launcher after another, as the postmaster starts them: the next as
+/// soon as one is terminated (RP-1323), or at the reload that turns
+/// autovacuum on again. Returns once the server stops, its worker done.
+fn launchers(storage: Weak<Storage>, databases: Arc<DatabaseRegistry>, stop: Arc<AtomicBool>) {
+    let mut shared = Shared::default();
+    while !stop.load(Ordering::SeqCst) {
+        let Some(store) = storage.upgrade() else {
+            break;
+        };
+        let me = background::current(&store, Kind::AutovacuumLauncher);
+        drop(store);
+        let Some(me) = me else {
+            std::thread::sleep(POLL);
+            continue;
+        };
+        launcher(&storage, &databases, &stop, &me, &mut shared);
+        if me.exiting() {
+            if let Some(store) = storage.upgrade() {
+                background::relaunch_autovacuum(&store, me.pid);
+            }
+        }
+    }
+    shared.reap();
+}
+
+/// `AutoVacLauncherMain` of the process `me`: sleep, then a worker in the
+/// database due next, round the databases in turn. Returns when `me` is
+/// told to exit or the server stops.
+fn launcher(
+    storage: &Weak<Storage>,
+    databases: &Arc<DatabaseRegistry>,
+    stop: &Arc<AtomicBool>,
+    me: &Process,
+    shared: &mut Shared,
+) {
     loop {
         // The naptime and the database list are read afresh at each wake:
         // a reload reaches the launcher, and a new database is visited.
@@ -67,7 +123,7 @@ fn launcher(storage: Weak<Storage>, databases: Arc<DatabaseRegistry>, stop: Arc<
                 .collect();
             let naptime = names
                 .first()
-                .and_then(|db| setting(&store, &databases, db, "autovacuum_naptime"))
+                .and_then(|db| setting(&store, databases, db, "autovacuum_naptime"))
                 .and_then(|v| parse_seconds(&v))
                 .unwrap_or(60.0);
             (naptime, names)
@@ -79,10 +135,11 @@ fn launcher(storage: Weak<Storage>, databases: Arc<DatabaseRegistry>, stop: Arc<
         let mut sleep = Duration::from_secs_f64(naptime / ndb);
         let mut checked = Instant::now();
         loop {
-            if stop.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) || me.exiting() {
                 return;
             }
-            if started.elapsed() >= sleep {
+            // One worker at a time: the next waits for the last to end.
+            if started.elapsed() >= sleep && !shared.worker_running() {
                 break;
             }
             if checked.elapsed() >= Duration::from_secs(1) {
@@ -92,24 +149,36 @@ fn launcher(storage: Weak<Storage>, databases: Arc<DatabaseRegistry>, stop: Arc<
                 };
                 if let Some(n) = names
                     .first()
-                    .and_then(|db| setting(&store, &databases, db, "autovacuum_naptime"))
+                    .and_then(|db| setting(&store, databases, db, "autovacuum_naptime"))
                     .and_then(|v| parse_seconds(&v))
                 {
                     sleep = Duration::from_secs_f64(n / ndb);
                 }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(POLL);
         }
         if names.is_empty() {
             continue;
         }
-        let db = &names[next_db % names.len()];
-        next_db = next_db.wrapping_add(1);
-        let Some(store) = storage.upgrade() else {
-            return;
-        };
-        if let Some(handler) = worker(&store, &databases, db) {
-            handler.autovacuum_database(&stop);
+        shared.reap();
+        let db = names[shared.next_db % names.len()].clone();
+        shared.next_db = shared.next_db.wrapping_add(1);
+        let (storage, databases, stop) = (storage.clone(), databases.clone(), stop.clone());
+        let spawned = std::thread::Builder::new()
+            .name("secantus-pg-autovacuum-worker".into())
+            .stack_size(crate::server::WORKER_STACK_BYTES)
+            .spawn(move || {
+                IN_WORKER.with(|w| w.set(true));
+                let Some(store) = storage.upgrade() else {
+                    return;
+                };
+                if let Some(handler) = worker(&store, &databases, &db) {
+                    handler.autovacuum_database(&stop);
+                }
+            });
+        match spawned {
+            Ok(thread) => shared.worker = Some(thread),
+            Err(e) => eprintln!("secantusd-pg: could not start an autovacuum worker: {e}"),
         }
     }
 }
