@@ -1,0 +1,301 @@
+"""Tests of divergences found while working RP-1233 (a PL/pgSQL parameter of
+a schema-qualified type lost its argument).
+
+The expected answers were measured on a private PostgreSQL 15.20 cluster.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import psycopg
+import pytest
+
+from tests.backlog.test_rp_batch26 import _dsn
+
+_SETUP = (
+    'drop schema if exists "S1233" cascade',
+    "drop schema if exists low1233 cascade",
+    'create schema "S1233"',
+    "create schema low1233",
+    'create type "S1233"."T" as enum (\'b\')',
+    'create type "S1233"."sp ace" as enum (\'s\')',
+    'create type "S1233"."a(b" as enum (\'p\')',
+    'create type "S1233"."q""q" as enum (\'q\')',
+    'create type "S1233"."Arr" as enum (\'r\')',
+    "create type low1233.t as enum ('lt')",
+    "create type low1233.c as (a int, b text)",
+    "create type low1233.\"do.t1233\" as enum ('d')",
+    "create type low1233.\"Date\" as enum ('dd')",
+    "create domain low1233.d as int",
+)
+
+
+@pytest.fixture
+def conn(rust_pg: object) -> Iterator[psycopg.Connection[Any]]:
+    """A connection whose schemas are made afresh. The functions go in
+    `low1233`, which is first on the path only where a test says so."""
+    with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
+        for s in _SETUP:
+            c.execute(s)
+        try:
+            yield c
+        finally:
+            c.execute("reset search_path")
+            c.execute('drop schema "S1233" cascade')
+            c.execute("drop schema low1233 cascade")
+
+
+def _answer(c: psycopg.Connection[Any], *statements: str) -> Any:
+    """The last statement's rows, or the first error's SQLSTATE and text."""
+    rows: Any = None
+    for s in statements:
+        try:
+            cur = c.execute(s)
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+        rows = cur.fetchall() if cur.description else None
+    return rows
+
+
+def _function(params: str, body: str, returns: str = "returns text") -> str:
+    return (
+        f"create function low1233.f({params}) {returns} language plpgsql as $$ begin {body} end $$"
+    )
+
+
+@pytest.mark.parametrize(
+    ("type_", "value"),
+    [
+        ('"S1233"."T"', "b"),
+        ("low1233.t", "lt"),
+        ('"S1233"."sp ace"', "s"),
+        ('"S1233"."a(b"', "p"),
+        ('"S1233"."q""q"', "q"),
+        ("low1233.d", "5"),
+    ],
+)
+@pytest.mark.parametrize("name", ["x", ""])
+@pytest.mark.backlog_fixed("RP-1233")
+def test_a_qualified_parameter_type_keeps_its_argument(
+    conn: psycopg.Connection[Any], name: str, type_: str, value: str
+) -> None:
+    """A schema-qualified type that needs no quoting (`low1233.t`) lost its
+    argument too, so quoting the name alone was not the fix."""
+    ref = name or "$1"
+    got = _answer(
+        conn,
+        _function(f"{name} {type_}", f"return pg_typeof({ref})::text || ' ' || {ref}::text;"),
+        f"select low1233.f('{value}')",
+    )
+    assert got == [(f"{type_} {value}",)]
+
+
+@pytest.mark.backlog_fixed("RP-1233")
+def test_a_parameter_type_named_by_a_reserved_word(conn: psycopg.Connection[Any]) -> None:
+    """Each use of the parameter is cast to its type, by a name the grammar
+    refuses unquoted."""
+    got = _answer(
+        conn,
+        'drop type if exists public."order" cascade',
+        "create type public.\"order\" as enum ('o')",
+        _function('x "order"', "return pg_typeof(x)::text || ' ' || x::text;"),
+        "select low1233.f('o')",
+    )
+    conn.execute('drop type if exists public."order" cascade')
+    assert got == [('"order" o',)]
+
+
+@pytest.mark.backlog_fixed("RP-1233")
+def test_the_next_parameter_keeps_its_own_argument(conn: psycopg.Connection[Any]) -> None:
+    """The argument of the qualified type was bound to the parameter after
+    it."""
+    got = _answer(
+        conn,
+        _function("x low1233.t, y int", "return x::text || y;"),
+        "select low1233.f('lt', 9)",
+    )
+    assert got == [("lt9",)]
+
+
+@pytest.mark.backlog_fixed("RP-1233")
+def test_a_qualified_type_in_every_parameter_mode(conn: psycopg.Connection[Any]) -> None:
+    """INOUT, OUT, VARIADIC and a procedure's parameter, and `%TYPE` of one:
+    each was a record, or had its type's name folded."""
+    t = '"S1233"."T"'
+    drop = "drop routine low1233.f"
+    got = [
+        _answer(conn, _function(f"inout x {t}", "x := x;", ""), "select low1233.f('b')"),
+        _answer(conn, drop, _function(f"out x {t}", "x := 'b';", ""), "select low1233.f()"),
+        _answer(
+            conn,
+            drop,
+            _function(f"variadic x {t}[]", "return x::text;"),
+            "select low1233.f('b', 'b')",
+        ),
+        _answer(
+            conn,
+            drop,
+            f"create function low1233.f(x {t}) returns text language plpgsql as "
+            "$$ declare v x%type; begin v := x; return pg_typeof(v)::text || v; end $$",
+            "select low1233.f('b')",
+        ),
+        _answer(
+            conn,
+            drop,
+            f"create procedure low1233.f(inout x {t}) language plpgsql as $$ begin x := x; end $$",
+            "call low1233.f('b')",
+        ),
+    ]
+    assert got == [[("b",)], [("b",)], [("{b,b}",)], [('"S1233"."T"b',)], [("b",)]]
+
+
+@pytest.mark.parametrize(
+    "name", ['"MyArg"', '"select"', '"a b"', '"q""q"', '"order"', '"out"', '"variadic"']
+)
+@pytest.mark.backlog_fixed("RP-1477")
+def test_a_parameter_name_that_needs_quotes(conn: psycopg.Connection[Any], name: str) -> None:
+    """The name was written back unquoted: folded (42703 in the body), a
+    parameter mode, or a syntax error that refused the CREATE."""
+    got = _answer(
+        conn,
+        _function(f"{name} int", f"return {name} + 1;", "returns int"),
+        "select low1233.f(7)",
+    )
+    assert got == [(8,)]
+
+
+@pytest.mark.backlog_fixed("RP-1478")
+def test_the_one_byte_char_is_not_character(conn: psycopg.Connection[Any]) -> None:
+    """A parameter and a variable of type `"char"` were `character`."""
+    got = _answer(
+        conn,
+        'create function low1233.f(x "char") returns text language plpgsql as '
+        "$$ declare v \"char\" := x; begin return pg_typeof(x)::text || ' ' || "
+        "pg_typeof(v)::text || ' ' || v::text; end $$",
+        "select low1233.f('c')",
+    )
+    assert got == [('"char" "char" c',)]
+
+
+@pytest.mark.parametrize(
+    ("params", "returns"),
+    [
+        ("y int", 'returns table (x int, "Q" int)'),
+        ('y int, out x int, out "Q" int', "returns setof record"),
+    ],
+)
+@pytest.mark.backlog_fixed("RP-1479")
+def test_a_bare_return_next_returns_the_out_parameters(
+    conn: psycopg.Connection[Any], params: str, returns: str
+) -> None:
+    """Each bare RETURN NEXT added no row: the function returned none."""
+    got = _answer(
+        conn,
+        _function(
+            params,
+            'for i in 1..2 loop x := i; "Q" := y * i; return next; end loop;',
+            returns,
+        ),
+        "select * from low1233.f(3)",
+    )
+    assert got == [(1, 3), (2, 6)]
+
+
+@pytest.mark.backlog("RP-1469")
+def test_composite_parameter_is_a_record(conn: psycopg.Connection[Any]) -> None:
+    """Its fields are read and assigned: `z` and `(5,z)` on 15.20."""
+    got = [
+        _answer(conn, _function("x low1233.c", "return x.b;"), "select low1233.f(row(1, 'z'))"),
+        _answer(
+            conn,
+            "drop function if exists low1233.f",
+            _function("x low1233.c", "x.a := 5; return x::text;"),
+            "select low1233.f(row(1, 'z'))",
+        ),
+    ]
+    assert got == [[("z",)], [("(5,z)",)]]
+
+
+@pytest.mark.backlog("RP-1470")
+def test_pg_typeof_quotes_an_array_element(conn: psycopg.Connection[Any]) -> None:
+    """`"S1233"."Arr"[]` on 15.20; `secantusd-pg` says `S1233.Arr[]`."""
+    got = _answer(conn, 'select pg_typeof(null::"S1233"."Arr"[])::text')
+    assert got == [('"S1233"."Arr"[]',)]
+
+
+@pytest.mark.backlog("RP-1471")
+def test_quoted_bit_has_no_length(conn: psycopg.Connection[Any]) -> None:
+    """`"bit"` is the type with no modifier: all three answer `101` on 15.20."""
+    got = [
+        _answer(conn, "select '101'::\"bit\"::text, '101'::pg_catalog.\"bit\"::text"),
+        _answer(conn, _function("x bit(3)", "return x::text;"), "select low1233.f('101')"),
+    ]
+    assert got == [[("101", "101")], [("101",)]]
+
+
+@pytest.mark.backlog("RP-1472")
+def test_call_finds_a_domain_parameter(conn: psycopg.Connection[Any]) -> None:
+    """`call p(4)` finds `p(x d)`, `d` over `int`, on 15.20."""
+    got = _answer(
+        conn,
+        "create procedure low1233.p(inout x low1233.d) language plpgsql as "
+        "$$ begin x := x + 1; end $$",
+        "call low1233.p(4)",
+    )
+    assert got == [(5,)]
+
+
+@pytest.mark.backlog("RP-1473")
+def test_a_dot_in_a_parameter_type_name(conn: psycopg.Connection[Any]) -> None:
+    """`d` on 15.20; `secantusd-pg` raises 3F000, `schema "do" does not exist`,
+    for `public."do.t1233"`."""
+    got = _answer(
+        conn,
+        'drop type if exists public."do.t1233" cascade',
+        "create type public.\"do.t1233\" as enum ('d')",
+        _function('x public."do.t1233"', "return x::text;"),
+        "select low1233.f('d')",
+    )
+    conn.execute('drop type if exists public."do.t1233" cascade')
+    assert got == [("d",)]
+
+
+@pytest.mark.backlog("RP-1474")
+def test_an_array_table_column(conn: psycopg.Connection[Any]) -> None:
+    """`{1,2}` on 15.20; `secantusd-pg` reads the column as its element."""
+    got = _answer(
+        conn,
+        _function("", "x := '{1,2}'; return next;", "returns table (x int[])"),
+        "select * from low1233.f()",
+    )
+    assert got == [([1, 2],)]
+
+
+@pytest.mark.backlog("RP-1475")
+def test_a_type_named_like_a_built_in(conn: psycopg.Connection[Any]) -> None:
+    """An enum `"Date"` is not the built-in `date`, on 15.20."""
+    got = [
+        _answer(
+            conn,
+            "set search_path = low1233, public",
+            _function('x "Date"', "return pg_typeof(x)::text;"),
+            "select low1233.f('dd')",
+        ),
+        _answer(
+            conn,
+            "drop function low1233.f",
+            "create function low1233.f() returns text language plpgsql as "
+            "$$ declare v \"Date\"; begin v := 'dd'; return v::text; end $$",
+            "select low1233.f()",
+        ),
+    ]
+    assert got == [[('"Date"',)], [("dd",)]]
+
+
+@pytest.mark.backlog("RP-1476")
+def test_a_boolean_returned_as_text(conn: psycopg.Connection[Any]) -> None:
+    """`boolean`'s cast to `text` gives `true` on 15.20, not its output `t`."""
+    got = _answer(conn, _function("x int", "return x is null;"), "select low1233.f(null)")
+    assert got == [("true",)]

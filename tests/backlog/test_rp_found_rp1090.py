@@ -1,4 +1,4 @@
-"""Gap tests of divergences found while working RP-1090 (a PL/pgSQL CONTEXT
+"""Tests of divergences found while working RP-1090 (a PL/pgSQL CONTEXT
 label left a parameter type off the search path unqualified):
 
 - a parameter of a quoted, mixed-case, schema-qualified type loses its
@@ -24,12 +24,13 @@ def dsn(rust_pg: object) -> Iterator[str]:
     yield _dsn(rust_pg) + " dbname=postgres"
 
 
-@pytest.mark.backlog("RP-1233")
+@pytest.mark.backlog_fixed("RP-1233")
 def test_a_quoted_qualified_parameter_type_keeps_its_argument(dsn: str) -> None:
     """`g(x "S1090"."T")` called with `'b'` sees `x` as that enum on
     PostgreSQL 15.19: it returns `b` and `pg_typeof(x)` is `"S1090"."T"`,
-    and the frame is `g("S1090"."T")`. `secantusd-pg` returns NULL, says
-    `record`, and labels it `g(t)`."""
+    and the frame is `g("S1090"."T")`. `secantusd-pg` returned NULL, said
+    `record`, and labelled it `g(t)`: libpg_query compiles a type of two
+    name parts as a record, which no argument was bound to."""
     seen: list[tuple[str, str | None]] = []
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute('drop schema if exists "S1090" cascade')

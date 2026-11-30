@@ -1782,7 +1782,18 @@ thread_local! {
 
 /// The CREATE text PL/pgSQL's parser needs, rebuilt from a stored function
 /// document -- the parameters are what give the body's variables their names.
+///
+/// A parameter's name is quoted, so it is the name the catalog has, and its
+/// type is written by [`plpgsql_fn::parameter_type`] (RP-1233).
 fn plpgsql_create_sql(doc: &Document) -> String {
+    let declare = |mode: &str, name: &str, ty: &str| {
+        let ty = plpgsql_fn::parameter_type(ty);
+        if name.is_empty() {
+            format!("{mode}{ty}")
+        } else {
+            format!("{mode}{} {ty}", quote_ident(name))
+        }
+    };
     let strings = |key: &str| -> Vec<String> {
         doc.get_array(key)
             .map(|a| {
@@ -1797,13 +1808,7 @@ fn plpgsql_create_sql(doc: &Document) -> String {
     let mut params: Vec<String> = names
         .iter()
         .zip(&types)
-        .map(|(n, t)| {
-            if n.is_empty() {
-                t.clone()
-            } else {
-                format!("{n} {t}")
-            }
-        })
+        .map(|(n, t)| declare("", n, t))
         .collect();
     let columns: Vec<(String, String)> = doc
         .get_array("table_columns")
@@ -1819,18 +1824,19 @@ fn plpgsql_create_sql(doc: &Document) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let ret = doc.get_str("return_tag").unwrap_or("void");
+    let ret = plpgsql_fn::parameter_type(doc.get_str("return_tag").unwrap_or("void"));
     // The function's own name: CONTEXT lines and the outer block's label
     // carry it.
-    let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
     let fname = match doc.get_str("name") {
-        Ok(n) if !n.is_empty() => quote(n),
+        Ok(n) if !n.is_empty() => quote_ident(n),
         _ => "f".to_string(),
     };
     // Qualified by its schema, so the CONTEXT label can name one that is
     // not visible (`format_procedure`).
     let fname = match doc.get_str("schema") {
-        Ok(s) if !s.is_empty() && s != "public" && fname != "f" => format!("{}.{fname}", quote(s)),
+        Ok(s) if !s.is_empty() && s != "public" && fname != "f" => {
+            format!("{}.{fname}", quote_ident(s))
+        }
         _ => fname,
     };
     // A document with every parameter's MODE renders them as declared, in
@@ -1852,8 +1858,8 @@ fn plpgsql_create_sql(doc: &Document) -> String {
                     "v" => "VARIADIC ",
                     _ => "",
                 };
-                let n = all_names.get(i).cloned().unwrap_or_default();
-                format!("{mode}{n} {}", all_types[i]).replace("  ", " ")
+                let n = all_names.get(i).map_or("", String::as_str);
+                declare(mode, n, &all_types[i])
             })
             .collect();
         let body = doc.get_str("body").unwrap_or_default();
@@ -1874,13 +1880,13 @@ fn plpgsql_create_sql(doc: &Document) -> String {
         );
     }
     let returns = if doc.get_bool("is_table").unwrap_or(false) && !columns.is_empty() {
-        let cols: Vec<String> = columns.iter().map(|(n, t)| format!("{n} {t}")).collect();
+        let cols: Vec<String> = columns.iter().map(|(n, t)| declare("", n, t)).collect();
         format!("TABLE ({})", cols.join(", "))
     } else if doc.get_bool("returns_set").unwrap_or(false) {
         format!("SETOF {ret}")
     } else {
         if !columns.is_empty() {
-            params.extend(columns.iter().map(|(n, t)| format!("OUT {n} {t}")));
+            params.extend(columns.iter().map(|(n, t)| declare("OUT ", n, t)));
         }
         ret.to_string()
     };

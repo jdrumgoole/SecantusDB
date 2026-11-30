@@ -3879,19 +3879,6 @@ Measured on PostgreSQL 15.20 (a private, freshly initdb'd cluster; the
 box's 15.19 is now 15.20). The gap tests are in
 `tests/backlog/test_rp_found_rp1090.py`.
 
-- [ ] **A PL/pgSQL parameter of a quoted, mixed-case, schema-qualified type
-      loses its argument.** `g1090(x "S1090"."T")`, `"S1090"."T"` an enum,
-      called with `'b'` returns `b` on PostgreSQL, `pg_typeof(x)` is
-      `"S1090"."T"` and the frame is `g1090("S1090"."T")`; `secantusd-pg`
-      returns NULL, `pg_typeof(x)` is `record` and the frame is `g1090(t)`.
-      The catalog keeps the type right (`'g1090'::regproc::regprocedure` is
-      `g1090("S1090"."T")`); `plpgsql_create_sql` (`lib.rs`) writes each
-      catalog key back into the CREATE text the interpreter parses as is,
-      so `S1090.T` reads back folded to `s1090.t`, a type that does not
-      exist. `plpgsql_fn::sql_type` already re-quotes a key for SQL
-      (`public.My"T[]` -> `public."My""T"[]`). Found while working RP-1090.
-      Verify: tests/backlog/test_rp_found_rp1090.py::test_a_quoted_qualified_parameter_type_keeps_its_argument
-      Backlog-ID: RP-1233
 - [ ] **A function's CONTEXT label takes the search path of its first
       call, not that of the CREATE FUNCTION that validated it.** `plpgsql_validator` compiles a
       function at CREATE and the session keeps that compile, its
@@ -3903,6 +3890,72 @@ box's 15.19 is now 15.20). The gap tests are in
       gives a second session. Found while working RP-1090.
       Verify: tests/backlog/test_rp_found_rp1090.py::test_a_label_is_fixed_when_create_function_validates_it
       Backlog-ID: RP-1234
+
+## Found while working RP-1233 (2026-11-30)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
+
+- [ ] **A PL/pgSQL parameter of a composite type is not a record.**
+      PostgreSQL makes it one (`PLPGSQL_DTYPE_REC`): with `c1233 (a int, b
+      text)`, `f(x c1233)` reads `x.b`, and `x.a := 5; return x::text`
+      called with `row(1,'z')` answers `(5,z)`. Here the parameter is a
+      scalar variable: `x.b` is 42P01 (`missing FROM-clause entry for
+      table "x"`) and CREATE refuses `x.a := 5` (42601). `(x).b`,
+      `x::text` and `x := row(...)` work. OUT, INOUT and TABLE ones, and
+      a procedure's, are the same, the type qualified or not. A record
+      needs whole assignment first: `declare r c1233; r := row(1,'q')`
+      is 0A000, so binding the argument to one would lose `x := row(...)`.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_composite_parameter_is_a_record
+      Backlog-ID: RP-1469
+- [ ] **`pg_typeof` of an array of a quoted type prints it unquoted.**
+      `pg_typeof(null::"T1233"[])` is `"T1233"[]` on PostgreSQL (`format_type`
+      quotes the element's name); here `T1233[]`. The element's own
+      `pg_typeof` is right.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_pg_typeof_quotes_an_array_element
+      Backlog-ID: RP-1470
+- [ ] **A cast to `"bit"` cuts the string to one bit.** `"bit"`, and
+      `pg_catalog."bit"`, name the type with no modifier, so `'101'::"bit"`
+      is `101` on PostgreSQL; here it is `1`, as `::bit` (the grammar's
+      `bit(1)`) is. A PL/pgSQL parameter `x bit(3)` loses its bits the same
+      way: its type is `bit` (a parameter's modifier is dropped), and each
+      use of `x` is cast `::bit`.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_quoted_bit_has_no_length
+      Backlog-ID: RP-1471
+- [ ] **CALL finds no procedure whose parameter is a domain.** `p(x d)`,
+      `d` a domain over `int`: `call p(4)` runs on PostgreSQL; here it is
+      42883 (`procedure p(integer) does not exist`). A function of the same
+      parameter is found.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_call_finds_a_domain_parameter
+      Backlog-ID: RP-1472
+- [ ] **A PL/pgSQL parameter of a type with a dot in its name fails.**
+      `f(x public."do.t1233")` called with `'d'` returns `d` on PostgreSQL;
+      here 3F000 (`schema "do" does not exist`): the catalog keys the type
+      `do.t1233`, which reads back as a type of schema `do`. A plain
+      `'d'::"do.t1233"` works.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_a_dot_in_a_parameter_type_name
+      Backlog-ID: RP-1473
+- [ ] **A PL/pgSQL TABLE column of an array type reads as its element.**
+      In `f() returns table (x int[])`, `x := '{1,2}'` is 22P02 (`invalid
+      input syntax for type integer`); PostgreSQL returns `{1,2}`.
+      libpg_query's JSON drops a parameter's `[]`, which `run` puts back
+      only for the parameters a call binds (`Invocation::arg_types`).
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_an_array_table_column
+      Backlog-ID: RP-1474
+- [ ] **A user type named like a built-in in another case is taken for
+      it in PL/pgSQL.** `"Date1233"` is fine; an enum `"Date"` is not. In
+      `f(x "Date")` the frame is `f(date)`, and `pg_typeof(x)` is `date`
+      for a type in `public` and 0A000 (`a cast to Date is not supported
+      yet`) for one in another schema on the path (PostgreSQL: `"Date"`
+      for both). `declare v "Date"; v := 'dd'` is 22007.
+      `pgtypes::oid_of_name` folds its argument, and `user_casts::type_oid`
+      and `canonical_type` ask it first.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_a_type_named_like_a_built_in
+      Backlog-ID: RP-1475
+- [ ] **A PL/pgSQL `returns text` function returns a boolean as `t`.**
+      `return x is null` in one is `true` on PostgreSQL (`boolean`'s cast
+      to `text`); here it is `t`, its output function's text.
+      Verify: tests/backlog/test_rp_found_rp1233.py::test_a_boolean_returned_as_text
+      Backlog-ID: RP-1476
 
 ## Found while working RP-689 (2026-11-10)
 
