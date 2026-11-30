@@ -41,6 +41,7 @@ pub use sublink_join::{KeyExpr, SemiJoin};
 mod targetlist_size;
 pub use targetlist_size::MAX_HEAP_ATTRIBUTE_NUMBER;
 mod cmpfn;
+pub use cmpfn::network_cmp;
 mod colhint;
 mod default_expr;
 mod schema_refs;

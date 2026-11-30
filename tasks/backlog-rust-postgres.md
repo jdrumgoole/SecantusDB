@@ -1497,11 +1497,9 @@ batch, their tests regression tests:
       on them (`predicate-gin` 31 of 31, `predicate-gist` 40 of 40; was 19
       and 22, RP-254). Not yet, each falling back to a relation lock as
       before:
-      - GIN `=` on arrays, and opclasses other than `array_ops`,
-        `jsonb_ops`, `jsonb_path_ops` and `tsvector_ops` (btree_gin), whose
-        indexes `pg_relation_size` reads as 0; array elements other than ints,
-        floats, bool and text (in byte order or under an ICU collation); an ANALYZEd array column (MCELEM
-        statistics);
+      - GIN `=` on arrays; a key or an array element of a type other than
+        those below, whose indexes `pg_relation_size` reads as 0; an
+        ANALYZEd array column (MCELEM statistics);
       - `jsonb_ops` scans (`@>`, `?`, `?|`, `?&`): its pages and keys are
         modelled, its `extractQuery` and consistent functions are not;
       - `jsonb_path_ops` scans (`@>`, `@?`, `@@`): its pages and keys
@@ -1534,11 +1532,19 @@ batch, their tests regression tests:
       A `btree_gin` index over a scalar `int2`/`int4`/`int8`/`float4`/
       `float8`/`bool`/`text` column has been modelled since 2026-11-17, and
       over `date`/`timestamp`/`timestamptz`, `numeric` and `interval` since
-      2026-11-18, over `time` since 2026-11-25, and over `timetz` since
-      2026-11-28 (one key per row, the value itself); its scans are not,
-      nor its other types (`bytea`, `inet`, ...).
+      2026-11-18, over `time` since 2026-11-25, over `timetz` since
+      2026-11-28, and over its other types (`bytea`, `bpchar`, `name`,
+      `"char"`, `bit`, `varbit`, `money`, `uuid`, `inet`, `cidr`, `macaddr`,
+      `macaddr8`, arrays of each and their scans included) since 2026-11-30
+      (one key per row, the value itself); its scans are not, nor enums. An
+      enum's key is its label's OID, ordered by `gin_enum_cmp`, so it
+      outlives `ADD VALUE ... BEFORE` and `RENAME VALUE`. This server gives
+      a label no OID (`pg_enum` has none) and a rename rewrites the stored
+      labels, so a model keyed by label would hold the old name, and one
+      keyed by position would be wrong after an ADD VALUE. Label OIDs come
+      first.
       Backlog-ID: RP-287
-      Verify: tests/backlog/test_rp_top10_found.py::test_a_btree_gin_bytea_index_has_its_pages
+      Verify: tests/backlog/test_rp_btree_gin_types.py::test_a_btree_gin_enum_index_has_its_pages
 
 
 ## Found by batch 71 (2026-10-25)
@@ -5360,3 +5366,28 @@ analysed tables.
       same joins to a bigint key are priced.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join to a float8 primary key is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join of a cast to a float8 primary key is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan of a float8 primary key is priced]
       Backlog-ID: RP-1492
+- [ ] **`pg_locks` does not list predicate locks.** In a SERIALIZABLE
+      transaction, after `select * from t`, PostgreSQL's `pg_locks` has a
+      row with mode `SIReadLock` (locktype `relation`, `page` or `tuple`,
+      granted, not fastpath) for each predicate lock
+      (`GetPredicateLockStatusData`); here it has none, though `ssi.rs`
+      holds them (`State::targets`). A committed transaction's locks stay
+      until they are cleared, with its pid and virtual transaction, which
+      an `Sxact` does not keep (`by_pid` forgets it), and a target names
+      its database by a hash, not its OID.
+      Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
+      Backlog-ID: RP-1504
+- [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
+      turns a built-in's named arguments, an operator's function (`int4pl`)
+      and a cast in call form (`date('2020-01-02')`) into what PostgreSQL
+      resolves them to, but not in `ARRAY[...]`, `VALUES`, `xmlelement`, an
+      aggregate's `FILTER`, a window's `ORDER BY` or `DISTINCT ON`: `select
+      array[make_interval(secs => 5)]` is 42883 (`function
+      make_interval(text) does not exist`), `select array[int4pl(1, 2)]`
+      and `select array[date('2020-01-02')]` 0A000. `rewrite` first looks
+      for such a call in `node.nodes()`; that it misses these is why
+      `select make_interval(secs => 1), array[make_interval(secs => 5)]`
+      answers: the first call makes it run, and it does rewrite an
+      `AArrayExpr`'s elements. For the others it may also have no slot.
+      Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
+      Backlog-ID: RP-1505
