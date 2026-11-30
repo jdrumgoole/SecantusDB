@@ -540,7 +540,7 @@ impl PgHandler {
     }
 
     /// The type catalogs a user type lives in.
-    fn type_collections() -> [&'static str; 5] {
+    pub(crate) fn type_collections() -> [&'static str; 5] {
         [
             Self::ENUM_COLLECTION,
             Self::COMPOSITE_COLLECTION,
@@ -724,22 +724,17 @@ impl PgHandler {
             Some((schema, _)) => format!("{schema}.{to}"),
             None => to.to_string(),
         };
-        let taken = secantus_pgplan::pgtypes::oid_of_name(to).is_some()
-            || Self::type_collections().iter().any(|c| {
-                self.type_catalog_docs(c).is_ok_and(|docs| {
-                    docs.iter()
-                        .any(|d| d.get_str("_id") == Ok(new_key.as_str()))
-                })
-            })
-            || self.lookup(to).is_some();
-        if taken {
-            return Err(error(
-                "42710",
-                format!(
-                    "type \"{}\" already exists",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(to)
-                ),
-            ));
+        if secantus_pgplan::pgtypes::oid_of_name(to).is_some() {
+            return Err(Self::type_exists(to));
+        }
+        if coll == Self::COMPOSITE_COLLECTION {
+            // A composite is renamed as the relation it is.
+            self.check_relation_rename(&new_key)?;
+        } else {
+            let (schema, bare) = secantus_pgplan::schemas::split_key(&new_key);
+            if self.type_name_held(&schema, &bare)?.is_some() {
+                return Err(Self::type_exists(to));
+            }
         }
         doc.insert("_id", new_key.as_str());
         // A name field holds either the bare name (an enum's `enum`) or
@@ -877,19 +872,19 @@ impl PgHandler {
         if new_key == old_key {
             return Ok(());
         }
-        let taken = Self::type_collections().iter().any(|c| {
-            self.type_catalog_docs(c).is_ok_and(|docs| {
-                docs.iter()
-                    .any(|d| d.get_str("_id") == Ok(new_key.as_str()))
-            })
-        });
-        if taken {
+        let shown = secantus_pgplan::pgtypes::user_type_catalog_name(&bare);
+        if self.type_name_held(schema, &bare)?.is_some() {
             return Err(error(
                 "42710",
-                format!(
-                    "type \"{}\" already exists in schema \"{schema}\"",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(&bare)
-                ),
+                format!("type \"{shown}\" already exists in schema \"{schema}\""),
+            ));
+        }
+        // A composite moves as the relation it is
+        // (`AlterRelationNamespaceInternal`).
+        if coll == Self::COMPOSITE_COLLECTION && self.relation_exists_in(schema, shown)? {
+            return Err(error(
+                "42P07",
+                format!("relation \"{shown}\" already exists in schema \"{schema}\""),
             ));
         }
         doc.insert("_id", new_key.as_str());

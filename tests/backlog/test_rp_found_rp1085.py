@@ -2,7 +2,7 @@
 created unqualified under a non-public `search_path` was created in
 `public`): RP-1218 (a non-public domain's RENAME is a silent no-op),
 RP-1219 (a bare type name in a DDL statement reached `public` when the
-path did not), RP-1220 (a type name is not unique across kinds in a
+path did not), RP-1220 (a type name was not unique across kinds in a
 non-public schema) and RP-1222 (a `pg_catalog` written first on the path is
 not the creation namespace).
 
@@ -199,10 +199,10 @@ def test_bare_type_ddl_misses_public_off_path(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1220")
+@pytest.mark.backlog_fixed("RP-1220")
 def test_type_name_unique_across_kinds_in_schema(dsn: str) -> None:
-    """A schema's types share one namespace: an enum, a composite or a
-    domain cannot take a name another kind holds there."""
+    """A schema's types shared one namespace: an enum, a composite or a
+    domain could not take a name another kind held there (each was made)."""
     got = answers(
         dsn,
         [
