@@ -148,6 +148,7 @@ pub mod fdw;
 pub mod formatting;
 pub mod fts;
 mod func_cast;
+pub mod func_join;
 mod funcsig;
 mod named_args;
 pub mod nodetostring;
@@ -6467,6 +6468,7 @@ fn plan_query_node_inner(
     // read from the statement as written, before its subqueries run and
     // its FROM list is rewritten into them (RP-664).
     let write_domains = domain_scope::of_write(&node, lookup);
+    let _known = func_join::plan_for(params.len());
     let mut params = params.to_vec();
     cancel::check()?;
     materialize_dml_ctes(&mut node, lookup, &mut params, run)?;
@@ -32741,6 +32743,26 @@ fn plan_join_select(
         [a, b] => (Some(a), Some(b), false, None),
         _ => return Err(Error::Unsupported("this subquery's FROM".into())),
     };
+    // This path reads each side's columns by their own names, so it would
+    // take a name the alias gives another column (`(select 1 as x, 2 as y)
+    // v(y, x)`), and find none the alias gives.
+    let renames = |n: Option<&pg_query::protobuf::Node>| {
+        match n.and_then(|x| x.node.as_ref()) {
+            Some(N::RangeVar(r)) => r.alias.as_ref(),
+            Some(N::RangeSubselect(rs)) => rs.alias.as_ref(),
+            _ => None,
+        }
+        .is_some_and(|a| !a.colnames.is_empty())
+    };
+    if renames(larg) || renames(rarg) {
+        return Err(Error::Unsupported(
+            "a JOIN side's column aliases on this path".into(),
+        ));
+    }
+    // The general join planner puts two VALUES lists in order (RP-1521).
+    if larg.is_some_and(func_join::is_values) && rarg.is_some_and(func_join::is_values) {
+        return Err(Error::Unsupported("a join of VALUES lists".into()));
+    }
     #[allow(clippy::type_complexity)]
     let side = |n: Option<&pg_query::protobuf::Node>| -> Result<((String, String), Option<Box<Statement>>)> {
         match n.and_then(|x| x.node.as_ref()) {

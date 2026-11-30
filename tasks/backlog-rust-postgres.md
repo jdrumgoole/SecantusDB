@@ -2542,6 +2542,17 @@ a regression test.
       3): `own_pg` of `test_rp_join_memory.py`'s ordered-set test, 1 error
       beside 8,420 passes. It passes alone, and 25 starts on empty stores
       took 2.72 s (median) and 3.35 s (the longest) with RP-1227's change.
+      Seen a fifth time while working RP-1521 (2026-11-30, the M1, the
+      corpora, slice and differential files at `-n 4` beside another lane's
+      suites, load average 3-5): the server of
+      `test_rust_pgserver_differential.py::test_timezone_query_matches_postgres[Europe/Rome-SELECT
+      pg_typeof('12:00'::timetz)::text]`, 1 error beside 2,045 passes, and
+      no crash report but the one
+      `test_a_wiredtiger_panic_names_its_cause` makes. It passes alone.
+      Starts under that load took 4.35 s with RP-1521's change and 3.93 s
+      on the other lane's build (medians of 6, interleaved; 4.65 s and
+      4.75 s the longest), which had RP-1074's change instead, so the two
+      differ by more than RP-1521.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
@@ -5475,19 +5486,64 @@ analysed tables.
       `AArrayExpr`'s elements. For the others it may also have no slot.
       Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
       Backlog-ID: RP-1505
-- [ ] **A join of set-returning functions or VALUES runs in FROM order.**
-      PostgreSQL 15.20 sizes `generate_series(1, 3)` at 3 rows through its
-      support function (`generate_series_int4_support`) and a `VALUES` list
-      at its length, and its join search puts the smaller side outermost:
-      `select i, d from generate_series(1, 3) i, generate_series(1, 2) d`
-      is a Nested Loop over `d` and leaves `(1,1), (2,1), (3,1), (1,2),
-      (2,2), (3,2)`; written the other way round, or with the larger side
-      second, FROM order and the cost agree. This server nests the items in
-      the order written, so it leaves `(1,1), (1,2), (2,1), ...`. The same
-      for `CROSS JOIN`, `JOIN ... ON true`, a `VALUES` list beside a
-      function, and three functions. Rows come out in another order with no
-      ORDER BY, and `INSERT ... SELECT` from such a join stores them in that
-      order. Found 2026-11-30 while checking RP-028 (a probe built its
-      duplicate rows with one).
-      Verify: tests/backlog/test_rp_function_join_order.py::test_a_join_of_two_functions_puts_the_smaller_outermost
-      Backlog-ID: RP-1521
+- [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
+      15.20 looks a bare name in `DISTINCT ON` up among the output columns
+      first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select
+      distinct on (y) x as y from t` answers, and a name two different
+      outputs have is 42702 (`DISTINCT ON "q" is ambiguous`). Here
+      `plan_distinct` resolves it as an input column, so the first is 42703;
+      over a join, `joins::rewrite_query` keeps every output's name as
+      written, so `select distinct on (i) i, d from generate_series(1, 3) i,
+      generate_series(1, 2) d` is 42703 too (`distinct on (i.i)` answers).
+      Replacing the key by the output's expression is not enough:
+      `plan_select` plans its own rewrites again, and in `select distinct on
+      (a) b as a, a as b` the replaced key `b` names an output too (found
+      while working RP-1521).
+      Verify: tests/backlog/test_rp_function_join_order.py::test_distinct_on_names_an_output_column
+      Backlog-ID: RP-1524
+- [ ] **A join of a stored table with no clause runs in FROM order.** A
+      table beside a function (`from t, generate_series(1, 3) i`) or another
+      table (`from ta a, t b`) is nested in the order written; PostgreSQL's
+      search weighs the table's scan and a Material of it, so over a
+      never-analysed `t` of two rows (2550 estimated) the function is
+      outermost. `func_join::reorder` (RP-1521) orders functions and VALUES
+      lists while planning, where no table's estimate is known:
+      `general_join_method` prices two tables in the executor, and takes no
+      join without an equality or an equivalence class. The search itself,
+      `joincost::cross_join_order`, takes any relation's one path.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_table_beside_a_function_is_searched
+      Backlog-ID: RP-1525
+- [ ] **A join of functions with a WHERE, a LATERAL item or a subquery runs
+      in FROM order.** `func_join::reorder` (RP-1521) takes functions and
+      VALUES lists with no clause only. PostgreSQL 15.20 searches these
+      too, and the rows come out in its order: a WHERE (`where i <> d`, a
+      join filter each pair pays and whose selectivity sizes the join; `g >
+      2`, a filter in the scan), a function reading another item
+      (`generate_series(1, a)`, a parameterized scan under a Memoize),
+      and a subquery that is not a lone function or VALUES list (`select 3
+      union all ...`, an Append; `select generate_series(1, 3)`, a
+      ProjectSet). So is a FROM of more than eight items, or one planned
+      under another `enable_material`, `enable_nestloop`,
+      `join_collapse_limit`, `from_collapse_limit`, `work_mem` or cost
+      setting, and one with a user's function.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_filtered_join_of_functions_is_searched, tests/backlog/test_rp_function_join_order.py::test_a_lateral_function_is_searched, tests/backlog/test_rp_function_join_order.py::test_a_union_beside_a_function_is_searched
+      Backlog-ID: RP-1526
+- [ ] **EXPLAIN does not price a join of functions or VALUES.** `explain
+      select i, d from generate_series(1, 3) i, generate_series(1, 2) d`
+      prints each line `(cost=0.00..0.00 rows=0 width=0)` and no alias;
+      PostgreSQL 15.20 prints `Nested Loop  (cost=0.01..0.15 rows=6
+      width=8)` over `Function Scan on generate_series d
+      (cost=0.00..0.02 rows=2 width=4)` and `i`'s, and a Materialize over
+      an inner VALUES list or join. `joincost::cross_join_order` (RP-1521)
+      finds that plan and keeps only its order, and the tree is built
+      left-deep in it, so a plan whose inner side is a join (`a x (b x c)`)
+      would not be drawn as PostgreSQL nests it.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_explain_prices_a_join_of_functions
+      Backlog-ID: RP-1527
+- [ ] **An unknown function's unknown argument is reported second.**
+      PostgreSQL transforms a FROM function's arguments before it looks the
+      function up, so `select 1 from no_such_fn(y)` is 42703 (`column "y"
+      does not exist`). Here it is 42883 (`function no_such_fn(text) does
+      not exist`); found while working RP-1521.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_from_functions_arguments_are_resolved_first
+      Backlog-ID: RP-1528

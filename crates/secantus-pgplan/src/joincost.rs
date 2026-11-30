@@ -3392,6 +3392,208 @@ impl JoinRel {
     }
 }
 
+/// A relation joined with no join clause (RP-1521): its one path, the
+/// width of its rows, and whether its path keeps its own output
+/// (`ExecMaterializesOutput`), which no Material is then put over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossRel {
+    pub path: InPath,
+    pub width: i64,
+    pub materializes: bool,
+}
+
+impl CrossRel {
+    /// `cost_functionscan` with no quals: the calls (`call_cost`) are paid
+    /// once, at startup, as the scan runs them to completion into a
+    /// tuplestore, which a rescan reads again (`cost_rescan`).
+    pub fn function_scan(call_cost: f64, rows: f64, width: i64) -> CrossRel {
+        let total = call_cost + CPU_TUPLE_COST * rows;
+        let mut path = InPath::scan(call_cost, total, rows, None);
+        path.rescan = (0.0, total - call_cost);
+        CrossRel {
+            path,
+            width,
+            materializes: true,
+        }
+    }
+
+    /// `cost_valuesscan` with no quals: an operator and a tuple a row.
+    pub fn values_scan(rows: f64, width: i64) -> CrossRel {
+        let total = (CPU_OPERATOR_COST + CPU_TUPLE_COST) * rows;
+        CrossRel {
+            path: InPath::scan(0.0, total, rows, None),
+            width,
+            materializes: false,
+        }
+    }
+}
+
+/// `rels` (in FROM order) in the order the nested loops of PostgreSQL's
+/// plan read them, outermost first: `standard_join_search` over relations
+/// no clause joins. At each level every relation of the level below is
+/// joined to each base relation it does not hold
+/// (`make_rels_by_clauseless_joins`; with no join clause there are no
+/// bushy pairs), each side outer in turn, over the inner's path and then
+/// over a Material of it (`match_unsorted_outer`).
+///
+/// Each relation keeps one path, whatever the query's `tuple_fraction`:
+/// none has pathkeys, and every way to nest the same relations starts at
+/// the sum of their startup costs, a Material at its input's. So neither a
+/// LIMIT nor a cursor changes the order.
+pub fn cross_join_order(rels: &[CrossRel]) -> Vec<usize> {
+    struct Rel {
+        set: u32,
+        order: Vec<usize>,
+        rel: CrossRel,
+    }
+    /// A relation being built: its tables, its paths, and the two sides
+    /// (the level below's index, the base relation's) of each way to.
+    struct Building {
+        set: u32,
+        paths: JoinRel,
+        sides: Vec<(usize, usize)>,
+    }
+    let base: Vec<Rel> = rels
+        .iter()
+        .enumerate()
+        .map(|(i, &rel)| Rel {
+            set: 1 << i,
+            order: vec![i],
+            rel,
+        })
+        .collect();
+    let mut below: Vec<Rel> = Vec::new();
+    for level in 2..=base.len() {
+        let old: &[Rel] = if level == 2 { &base } else { &below };
+        let mut built: Vec<Building> = Vec::new();
+        for (o, a) in old.iter().enumerate() {
+            for (i, b) in base.iter().enumerate() {
+                if a.set & b.set != 0 {
+                    continue;
+                }
+                let set = a.set | b.set;
+                let at = built.iter().position(|r| r.set == set).unwrap_or_else(|| {
+                    built.push(Building {
+                        set,
+                        paths: JoinRel::new(false),
+                        sides: Vec::new(),
+                    });
+                    built.len() - 1
+                });
+                let new = &mut built[at];
+                new.sides.push((o, i));
+                let combo = new.sides.len() - 1;
+                new.paths.add_cross_paths(combo, &a.rel, &b.rel);
+            }
+        }
+        let next = built
+            .into_iter()
+            .filter_map(|new| {
+                let (cheapest, _) = new.paths.set_cheapest()?;
+                let p = new.paths.paths[cheapest];
+                let (o, i) = new.sides[p.combo];
+                let (mut outer, mut inner) = (&old[o], &base[i]);
+                if p.method == JoinMethod::NestOuterB {
+                    std::mem::swap(&mut outer, &mut inner);
+                }
+                Some(Rel {
+                    set: new.set,
+                    order: [&outer.order[..], &inner.order[..]].concat(),
+                    rel: CrossRel {
+                        path: InPath::scan(p.startup, p.total, p.rows, None),
+                        width: outer.rel.width + inner.rel.width,
+                        materializes: false,
+                    },
+                })
+            })
+            .collect();
+        below = next;
+    }
+    match below.pop() {
+        Some(all) => all.order,
+        None => (0..rels.len()).collect(),
+    }
+}
+
+impl JoinRel {
+    /// The nested loops of `a` and `b`, each side outer in turn, with no
+    /// join clause (see [`cross_join_order`]).
+    fn add_cross_paths(&mut self, combo: usize, a: &CrossRel, b: &CrossRel) {
+        let rows = clamp_row_est(a.path.rows * b.path.rows);
+        for (outer, inner, method) in [(a, b, JoinMethod::Other), (b, a, JoinMethod::NestOuterB)] {
+            let mat = (!inner.materializes).then(|| material(&inner.path, inner.width));
+            for inner in std::iter::once(&inner.path).chain(mat.as_ref()) {
+                let (startup, total) = nestloop_cost(&outer.path, inner, None, false, 0.0);
+                add_path(
+                    &mut self.paths,
+                    JoinPath {
+                        startup,
+                        total,
+                        keyed: false,
+                        class: USELESS_KEYS,
+                        method,
+                        combo,
+                        a_path: DEFAULT_INPUT,
+                        b_path: DEFAULT_INPUT,
+                        rows,
+                        req_outer: 0,
+                        memoized: false,
+                        hash: false,
+                        rescan: (startup, total),
+                    },
+                    self.startup_counts,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cross_tests {
+    use super::{cross_join_order, CrossRel};
+
+    fn series(rows: f64) -> CrossRel {
+        CrossRel::function_scan(0.0025, rows, 4)
+    }
+
+    fn values(rows: f64) -> CrossRel {
+        CrossRel::values_scan(rows, 4)
+    }
+
+    // Each order is that of PostgreSQL 15.20's plan (RP-1521).
+
+    #[test]
+    fn the_smaller_function_is_outermost() {
+        assert_eq!(cross_join_order(&[series(3.0), series(2.0)]), [1, 0]);
+        assert_eq!(cross_join_order(&[series(2.0), series(3.0)]), [0, 1]);
+        assert_eq!(cross_join_order(&[series(2.0), series(2.0)]), [0, 1]);
+    }
+
+    #[test]
+    fn a_materialized_values_list_is_the_inner_side() {
+        // Of two VALUES lists the longer is outermost.
+        assert_eq!(cross_join_order(&[values(2.0), values(3.0)]), [1, 0]);
+        assert_eq!(cross_join_order(&[values(3.0), values(2.0)]), [0, 1]);
+        assert_eq!(cross_join_order(&[values(3.0), series(2.0)]), [1, 0]);
+        assert_eq!(cross_join_order(&[series(3.0), values(2.0)]), [0, 1]);
+        assert_eq!(
+            cross_join_order(&[series(2.0), values(3.0), series(2.0)]),
+            [0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn three_and_four_functions_are_searched() {
+        let order =
+            |rows: &[f64]| cross_join_order(&rows.iter().map(|&r| series(r)).collect::<Vec<_>>());
+        assert_eq!(order(&[3.0, 2.0, 4.0]), [2, 1, 0]);
+        assert_eq!(order(&[4.0, 3.0, 2.0]), [0, 2, 1]);
+        assert_eq!(order(&[2.0, 2.0, 2.0]), [2, 0, 1]);
+        assert_eq!(order(&[500.0, 400.0, 3.0]), [0, 2, 1]);
+        assert_eq!(order(&[3.0, 2.0, 2.0, 4.0]), [3, 0, 1, 2]);
+    }
+}
+
 /// A base table's pathlist from its candidate scans, in the order its
 /// scans are built: each put in by `add_path` (`startup_counts`: under a
 /// LIMIT). The candidates' indexes that survive, in pathlist order, and
