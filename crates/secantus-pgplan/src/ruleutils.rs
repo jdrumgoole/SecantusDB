@@ -9394,14 +9394,17 @@ pub struct ChainRel {
     pub class_quals: Vec<(String, String)>,
 }
 
-/// Why a column of a [`ChainRel`] is needed above a join.
+/// Why a column of a [`ChainRel`] is needed above a join (its
+/// `attr_needed`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChainNeed {
     /// The query's target list reads it.
     pub output: bool,
-    /// The relations of its equivalence class: it is needed above any join
-    /// that does not hold all of them (`generate_base_implied_equalities`
-    /// adds its Vars with the class's relids).
+    /// The relations of its equivalence class
+    /// (`generate_base_implied_equalities` adds its Vars with the class's
+    /// relids), and of each outer join whose ON reads it (the join's
+    /// `ojscope`, [`ChainOuter`]): it is needed above any join that does
+    /// not hold all of them.
     pub ec_rels: Vec<usize>,
     /// The two relations of each inner ON clause that reads it: with a
     /// constant in its class it is needed above a join only while one of
@@ -9411,27 +9414,41 @@ pub struct ChainNeed {
     pub clause_rels: Vec<[usize; 2]>,
 }
 
-/// `EXPLAIN VERBOSE` of a SELECT of columns over three or more relations
-/// inner-joined left-deep on ONs of column equalities, with a WHERE whose
-/// every conjunct reads one relation (RP-966).
+/// A LEFT or FULL JOIN of a [`VerboseChain`] as `make_outerjoininfo`
+/// records it: the relations each side must hold where it is joined. Both
+/// together are the `ojscope` its ON's columns are needed for.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChainOuter {
+    /// `min_lefthand`: the preserved side's (a FULL JOIN's left side's).
+    pub left: Vec<usize>,
+    /// `min_righthand`.
+    pub right: Vec<usize>,
+    pub full: bool,
+}
+
+/// `EXPLAIN VERBOSE` of a SELECT of columns over two or more relations
+/// joined left-deep on ONs of column equalities, each join of the kind
+/// `reduce_outer_joins` leaves it, with a WHERE whose every conjunct reads
+/// one relation no outer join can null (RP-966).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VerboseChain {
+    /// The relations in the join tree's order, a RIGHT JOIN's sides
+    /// swapped as `reduce_outer_joins_pass2` swaps them: the order the
+    /// join search pairs them in, so a pair's target list is its lower
+    /// relation's columns, then its higher one's (`build_joinrel_tlist`).
     pub rels: Vec<ChainRel>,
     pub output: Vec<String>,
-    /// Per relation: a LEFT JOIN adds it, its nullable side, so the join
-    /// that brings it in is a `Hash Left Join` hashing it alone.
-    pub nullable: Vec<bool>,
-    /// Per relation: a FULL JOIN adds it, a `Hash Full Join` hashing it
-    /// alone. Every join above a FULL JOIN is an outer join.
-    pub full: Vec<bool>,
+    /// The joins still outer, the lower ones first.
+    pub outer: Vec<ChainOuter>,
     /// A WHERE `<member> = <constant>` fixes the ON's one equivalence
     /// class (RP-1065): every join is a Nested Loop with no clause, each
     /// member's scan taking its `class_quals`.
     pub class_constant: bool,
 }
 
-/// [`VerboseChain`] for `SELECT <columns> FROM a JOIN b ON a.x = b.y JOIN
-/// c ON ...`; `None` for any other shape.
+/// [`VerboseChain`] for `SELECT <columns> FROM a JOIN b ON a.x = b.y
+/// [JOIN c ON ...]`; `None` for any other shape. A pair's plan is
+/// [`explain_verbose_join`]'s where that models it.
 pub fn explain_verbose_chain(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -9446,65 +9463,66 @@ pub fn explain_verbose_chain(
     {
         return None;
     }
-    let [item] = s.from_clause.as_slice() else {
+    use pg_query::protobuf::JoinType;
+    // Each join of the kind `reduce_outer_joins` leaves it.
+    let reduced = crate::joins::reduced_join_kinds(s, lookup);
+    let [item] = reduced.from_clause.as_slice() else {
         return None;
     };
     // Unwind the left-deep chain: the leftmost relation, then each join's
-    // right side with its ON, innermost join first.
-    let mut ons: Vec<&Node> = Vec::new();
-    let mut rights: Vec<&pg_query::protobuf::RangeVar> = Vec::new();
+    // kind, right side and ON, innermost join first.
+    let mut joins: Vec<(JoinType, &pg_query::protobuf::RangeVar, &Node)> = Vec::new();
     let mut node: &Node = item;
-    // Per join, innermost last until reversed: is it a LEFT (or FULL)
-    // JOIN, and is it a FULL JOIN.
-    let mut lefts: Vec<bool> = Vec::new();
-    let mut fulls: Vec<bool> = Vec::new();
     let first = loop {
         match node.node.as_ref() {
             Some(N::JoinExpr(j)) => {
-                // A LEFT JOIN's nullable side is its right relation.
-                let mut left = j.jointype == pg_query::protobuf::JoinType::JoinLeft as i32;
-                // A FULL JOIN only below outer joins: an inner join above
-                // one reduces it (`reduce_outer_joins`), another plan.
-                let full = j.jointype == pg_query::protobuf::JoinType::JoinFull as i32;
-                if full {
-                    if lefts.iter().any(|l| !l) {
-                        return None;
-                    }
-                    left = true;
-                }
-                fulls.push(full);
+                let kind = JoinType::try_from(j.jointype).ok()?;
                 if j.is_natural
                     || !j.using_clause.is_empty()
                     || j.alias.is_some()
-                    || (j.jointype != pg_query::protobuf::JoinType::JoinInner as i32 && !left)
+                    || !matches!(
+                        kind,
+                        JoinType::JoinInner
+                            | JoinType::JoinLeft
+                            | JoinType::JoinRight
+                            | JoinType::JoinFull
+                    )
                 {
                     return None;
                 }
-                lefts.push(left);
                 let Some(N::RangeVar(rv)) = j.rarg.as_deref()?.node.as_ref() else {
                     return None;
                 };
-                rights.push(rv);
-                ons.push(j.quals.as_deref()?);
+                joins.push((kind, rv, j.quals.as_deref()?));
                 node = j.larg.as_deref()?;
             }
             Some(N::RangeVar(rv)) => break rv,
             _ => return None,
         }
     };
-    if rights.len() < 2 {
+    if joins.is_empty() {
         return None;
     }
-    rights.reverse();
-    ons.reverse();
-    lefts.reverse();
-    fulls.reverse();
-    // Relation i + 1 is joined by join i.
-    let nullable: Vec<bool> = std::iter::once(false)
-        .chain(lefts.iter().copied())
-        .collect();
+    joins.reverse();
+    // A RIGHT JOIN is the LEFT JOIN of its sides swapped, its relation
+    // before the ones under it.
+    let right_join = joins.iter().any(|(k, _, _)| *k == JoinType::JoinRight);
+    if right_join && joins.len() > 2 {
+        // A join relation of three of these is not always first built
+        // from its lowest pair, as its target list's order supposes.
+        return None;
+    }
+    let mut order_of: std::collections::VecDeque<&pg_query::protobuf::RangeVar> =
+        std::collections::VecDeque::from([first]);
+    for (kind, rv, _) in &joins {
+        if *kind == JoinType::JoinRight {
+            order_of.push_front(rv);
+        } else {
+            order_of.push_back(rv);
+        }
+    }
     let mut sides: Vec<(String, TableDef, Option<String>)> = Vec::new();
-    for rv in std::iter::once(first).chain(rights.iter().copied()) {
+    for rv in order_of {
         if !rv.schemaname.is_empty() {
             return None;
         }
@@ -9518,6 +9536,14 @@ pub fn explain_verbose_chain(
         }
         sides.push((refname, def, alias));
     }
+    // Each relation as the statement wrote it, by its place in the tree.
+    let place = |rv: &pg_query::protobuf::RangeVar| -> Option<usize> {
+        let refname = match &rv.alias {
+            Some(a) => a.aliasname.clone(),
+            None => crate::schemas::split_key(&lookup(&rv.relname)?.name).1,
+        };
+        sides.iter().position(|s| s.0 == refname)
+    };
     let n = sides.len();
     let resolve = |c: &pg_query::protobuf::ColumnRef| -> Option<(usize, String)> {
         let names: Vec<&str> = c
@@ -9569,13 +9595,28 @@ pub fn explain_verbose_chain(
     }
     // Union-find over the columns the ONs equate.
     let mut ecs: Vec<Vec<(usize, String)>> = Vec::new();
-    // A LEFT JOIN's ON makes no equivalence class: each of its columns
-    // is needed until the join above both of its relations
-    // (`distribute_qual_to_rels` keeps it an outer-join clause).
-    let mut outer_needs: Vec<((usize, String), [usize; 2])> = Vec::new();
+    // An outer join's ON makes no equivalence class: each of its columns
+    // is needed until its `ojscope` is joined (`distribute_qual_to_rels`
+    // keeps it an outer-join clause of those relations).
+    let mut outer_needs: Vec<((usize, String), Vec<usize>)> = Vec::new();
     // Each inner ON clause's columns, with the clause's two relations.
     let mut clause_needs: Vec<((usize, String), [usize; 2])> = Vec::new();
-    for (on_i, on) in ons.iter().enumerate() {
+    // `deconstruct_recurse`, from the lowest join up: the relations under
+    // the join, those of inner joins among them (`inner_join_rels`), those
+    // an outer join can null, and the outer joins' own records.
+    let mut under: Vec<usize> = vec![place(first)?];
+    let mut inner_join_rels: Vec<usize> = Vec::new();
+    let mut nullable: Vec<usize> = Vec::new();
+    let mut outer: Vec<OuterScope> = Vec::new();
+    for (kind, rv, on) in &joins {
+        let added = vec![place(rv)?];
+        let (left_rels, right_rels) = if *kind == JoinType::JoinRight {
+            (added, under.clone())
+        } else {
+            (under.clone(), added)
+        };
+        under = left_rels.iter().chain(&right_rels).copied().collect();
+        let mut on_cols: Vec<(usize, String)> = Vec::new();
         let mut parts = Vec::new();
         and_clauses(on, &mut parts);
         for part in &parts {
@@ -9603,18 +9644,14 @@ pub fn explain_verbose_chain(
                     order[*i].push(c.clone());
                 }
             }
-            // A strict inner ON above a LEFT JOIN that reads its nullable
-            // side reduces it to an inner join (`reduce_outer_joins`):
-            // another plan. An outer join's ON reduces nothing below it.
-            if !lefts[on_i]
-                && (0..on_i + 1).any(|x| nullable[x] && x != on_i + 1 && (l.0 == x || r.0 == x))
-            {
-                return None;
-            }
-            if lefts[on_i] {
-                outer_needs.push((l.clone(), [l.0, r.0]));
-                outer_needs.push((r.clone(), [l.0, r.0]));
+            if *kind != JoinType::JoinInner {
+                on_cols.extend([l, r]);
                 continue;
+            }
+            // A strict inner ON that reads a nullable relation reduced its
+            // outer join, unless `reduced_join_kinds` could not tell.
+            if nullable.contains(&l.0) || nullable.contains(&r.0) {
+                return None;
             }
             clause_needs.push((l.clone(), [l.0, r.0]));
             clause_needs.push((r.clone(), [l.0, r.0]));
@@ -9631,6 +9668,27 @@ pub fn explain_verbose_chain(
                 (None, None) => ecs.push(vec![l, r]),
             }
         }
+        if *kind == JoinType::JoinInner {
+            inner_join_rels.clone_from(&under);
+            continue;
+        }
+        let full = *kind == JoinType::JoinFull;
+        let clause_rels: Vec<usize> = on_cols.iter().map(|(i, _)| *i).collect();
+        let scope = outer_scope(
+            full,
+            left_rels,
+            right_rels,
+            &clause_rels,
+            &inner_join_rels,
+            &outer,
+        );
+        if full {
+            nullable.extend(&scope.syn_left);
+        }
+        nullable.extend(&scope.syn_right);
+        let ojscope: Vec<usize> = scope.left.iter().chain(&scope.right).copied().collect();
+        outer_needs.extend(on_cols.into_iter().map(|c| (c, ojscope.clone())));
+        outer.push(scope);
     }
     // Each WHERE conjunct must read exactly one relation: its scan's
     // `Filter`. Its columns are not in the `reltarget`.
@@ -9638,10 +9696,6 @@ pub fn explain_verbose_chain(
     // Each WHERE `<class member> = <constant>`: its class, the member and
     // the text after `(<column> = `.
     let mut constants: Vec<(usize, (usize, String), String)> = Vec::new();
-    // A WHERE over a FULL JOIN filters above it, or reduces it.
-    if fulls.contains(&true) && s.where_clause.is_some() {
-        return None;
-    }
     if let Some(w) = s.where_clause.as_deref() {
         let none_lookup = |_: &str| None;
         let none_views = |_: &str| None;
@@ -9678,9 +9732,9 @@ pub fn explain_verbose_chain(
             if readers.next().is_some() {
                 return None;
             }
-            // A WHERE on the nullable side is not pushed below the outer
-            // join (and may reduce it to an inner one).
-            if nullable[i] {
+            // A WHERE that leaves its relation nullable is not pushed
+            // below the outer join.
+            if nullable.contains(&i) {
                 return None;
             }
             // `<constant> = <key>` of a class with other members is
@@ -9785,10 +9839,200 @@ pub fn explain_verbose_chain(
     Some(VerboseChain {
         rels,
         output: outputs.iter().map(|(i, c)| pre(*i, c)).collect(),
-        nullable,
-        full: std::iter::once(false).chain(fulls).collect(),
+        outer: outer
+            .into_iter()
+            .map(|o| ChainOuter {
+                left: o.left,
+                right: o.right,
+                full: o.full,
+            })
+            .collect(),
         class_constant,
     })
+}
+
+/// An outer join's `SpecialJoinInfo`: the relations of each side as
+/// written (`syn_lefthand`, `syn_righthand`) and those it needs there
+/// (`min_lefthand`, `min_righthand`).
+struct OuterScope {
+    syn_left: Vec<usize>,
+    syn_right: Vec<usize>,
+    left: Vec<usize>,
+    right: Vec<usize>,
+    full: bool,
+    lhs_strict: bool,
+}
+
+/// `make_outerjoininfo` for a LEFT or FULL JOIN whose ON's conjuncts are
+/// equalities of columns, so strict in every relation they read
+/// (`clause`). `inner` is the relations inner joins below hold, `below`
+/// the outer joins below, lowest first.
+fn outer_scope(
+    full: bool,
+    syn_left: Vec<usize>,
+    syn_right: Vec<usize>,
+    clause: &[usize],
+    inner: &[usize],
+    below: &[OuterScope],
+) -> OuterScope {
+    let overlap = |a: &[usize], b: &[usize]| a.iter().any(|x| b.contains(x));
+    let lhs_strict = !full && overlap(clause, &syn_left);
+    let (mut left, mut right) = (syn_left.clone(), syn_right.clone());
+    // A FULL JOIN is never reordered: each side whole.
+    if !full {
+        left.retain(|x| clause.contains(x));
+        right.retain(|x| clause.contains(x) || inner.contains(x));
+        for o in below {
+            let both = || o.syn_left.iter().chain(&o.syn_right).copied();
+            if o.full {
+                // A FULL JOIN below is an optimization barrier.
+                let holds =
+                    |side: &[usize]| overlap(side, &o.syn_left) || overlap(side, &o.syn_right);
+                if holds(&syn_left) {
+                    left.extend(both());
+                }
+                if holds(&syn_right) {
+                    right.extend(both());
+                }
+                continue;
+            }
+            // One in the left side keeps its place where the ON reads its
+            // nullable side but is not strict in what it needs there.
+            if overlap(&syn_left, &o.syn_right)
+                && overlap(clause, &o.syn_right)
+                && !overlap(clause, &o.right)
+            {
+                left.extend(both());
+            }
+            // One in the right side is reordered only where the ON reads
+            // its preserved side alone and its own ON is strict there.
+            if overlap(&syn_right, &o.syn_right)
+                && (overlap(clause, &o.syn_right) || !overlap(clause, &o.left) || !o.lhs_strict)
+            {
+                right.extend(both());
+            }
+        }
+        if left.is_empty() {
+            left.clone_from(&syn_left);
+        }
+        if right.is_empty() {
+            right.clone_from(&syn_right);
+        }
+    }
+    for side in [&mut left, &mut right] {
+        side.sort_unstable();
+        side.dedup();
+    }
+    OuterScope {
+        syn_left,
+        syn_right,
+        left,
+        right,
+        full,
+        lhs_strict,
+    }
+}
+
+#[cfg(test)]
+mod verbose_chain_tests {
+    use super::*;
+    use secantus_pgcatalog::Column;
+
+    fn chain(sql: &str) -> Option<VerboseChain> {
+        let lookup = |name: &str| {
+            matches!(name, "e" | "k" | "s" | "h").then(|| {
+                TableDef::new(
+                    name,
+                    vec![
+                        Column::new("a", "int4", name == "k"),
+                        Column::new("b", "text", false),
+                    ],
+                )
+            })
+        };
+        let p = pg_query::parse(sql).unwrap();
+        let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+        else {
+            panic!("{sql}")
+        };
+        explain_verbose_chain(s, &lookup)
+    }
+
+    fn plain(c: &VerboseChain) -> Vec<&str> {
+        c.rels.iter().map(|r| r.plain.as_str()).collect()
+    }
+
+    #[test]
+    fn a_right_join_is_the_left_join_of_its_sides_swapped() {
+        // PostgreSQL 15.20 (RP-966): the preserved relation comes first,
+        // and the ON's column is needed until the whole inner pair, which
+        // an inner join holds together, is joined to it.
+        let c = chain("select h.b from h join e on e.a = h.a right join k on k.a = h.a").unwrap();
+        assert_eq!(plain(&c), ["k", "h", "e"]);
+        let outer = ChainOuter {
+            left: vec![0],
+            right: vec![1, 2],
+            full: false,
+        };
+        assert_eq!(c.outer, [outer]);
+        let need = |rel: usize| {
+            let col = c.rels[rel].reltarget.iter().find(|t| t.0.ends_with(".a"));
+            col.unwrap().1.ec_rels.clone()
+        };
+        assert_eq!(need(1), [0, 1, 2]);
+        assert_eq!(need(2), [1, 2]);
+    }
+
+    #[test]
+    fn a_join_is_of_the_kind_its_reduction_leaves() {
+        // The WHERE is strict in `k`, so the FULL JOIN is a LEFT one with
+        // `k` preserved, whose ON, strict in `s`, makes the LEFT JOIN
+        // under it an inner one.
+        let c = chain(
+            "select k.b from h left join s on h.a = s.a full join k on s.a = k.a \
+             where k.b <> 'x'",
+        )
+        .unwrap();
+        assert_eq!(plain(&c)[0], "k");
+        assert_eq!(c.outer.len(), 1);
+        assert!(!c.outer[0].full);
+        // An inner ON strict in both of a FULL JOIN's sides leaves none.
+        let c = chain(
+            "select k.b from k full join s on s.a = k.a \
+             join e on e.a = k.a and e.b = s.b",
+        )
+        .unwrap();
+        assert!(c.outer.is_empty());
+        // A FULL JOIN below a LEFT JOIN is a barrier: both its sides.
+        let c = chain("select k.b from k full join s on s.a = k.a left join e on e.a = k.a");
+        let outer = c.unwrap().outer;
+        assert!(outer[0].full);
+        assert_eq!(
+            (outer[1].left.as_slice(), &outer[1].right[..]),
+            (&[0, 1][..], &[2][..])
+        );
+    }
+
+    #[test]
+    fn a_left_join_moves_past_one_whose_nullable_side_it_does_not_read() {
+        let c = chain("select k.b from k left join s on s.a = k.a left join e on e.a = k.a");
+        assert_eq!(c.unwrap().outer[1].left, [0]);
+        let c = chain("select k.b from k left join s on s.a = k.a left join e on e.a = s.a");
+        assert_eq!(c.unwrap().outer[1].left, [1]);
+    }
+
+    #[test]
+    fn other_chains_are_not_modelled() {
+        for sql in [
+            // A WHERE the outer join's NULLs may pass is a filter above it.
+            "select k.b from k left join s on s.a = k.a where s.b is null",
+            // A RIGHT JOIN among four relations.
+            "select k.b from k join s on s.a = k.a right join e on e.a = k.a \
+             join h on h.a = e.a",
+        ] {
+            assert_eq!(chain(sql), None, "{sql}");
+        }
+    }
 }
 
 #[cfg(test)]
