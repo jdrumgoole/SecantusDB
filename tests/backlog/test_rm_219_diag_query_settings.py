@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import os
 import re
+import signal
+import socket
 import time
+from pathlib import Path
 from typing import Any
 
 import bson
@@ -726,6 +729,90 @@ def test_the_sample_switches_are_parameters(
         return out
 
     assert ask(rust_mongo) == ask(mongod_rs)
+
+
+PESSIMISTIC = "pessimisticConnectivityCheckForAcceptedConnections"
+
+
+def _stop(pid: int) -> None:
+    """SIGSTOP `pid`, and on Linux wait until each of its threads is stopped:
+    `kill` returns before they are, and a listener still running accepts a
+    client before it leaves. Linux mongod 8.2.11 discarded 592 of 600 such
+    clients without the wait and 600 of 600 with it (2026-11-30)."""
+    os.kill(pid, signal.SIGSTOP)
+    if OS != "linux":
+        return
+
+    def running() -> list:
+        out = []
+        for stat in Path(f"/proc/{pid}/task").glob("*/stat"):
+            # The state follows the parenthesised thread name.
+            state = stat.read_text().rpartition(") ")[2][0]
+            if state != "T":
+                out.append((stat.parent.name, state))
+        return out
+
+    deadline = time.monotonic() + 10
+    while left := running():
+        assert time.monotonic() < deadline, f"threads not stopped: {left}"
+        time.sleep(0.001)
+
+
+def _departed_clients(client: Any) -> tuple:
+    """What the server makes of clients that left before it accepted them,
+    with the pessimistic check off and then on: how many more it says it
+    discarded for a client that only connected, and for one that also sent
+    bytes. They queue, and leave, while the server is stopped."""
+    admin = client.admin
+    address, pid = client.address, int(admin.command("serverStatus")["pid"])
+
+    def discarded() -> int:
+        return _latest_sample(client)["transportLayerStats"]["connsDiscardedDueToClientDisconnect"]
+
+    def leave(sent: bytes) -> int:
+        before = discarded()
+        try:
+            _stop(pid)
+            for _ in range(3):
+                with socket.create_connection(address, timeout=5) as s:
+                    if sent:
+                        s.sendall(sent)
+            time.sleep(0.2)
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        # A connection made after them is accepted after them.
+        with pymongo.MongoClient(*address, directConnection=True) as later:
+            later.admin.command("ping")
+        return discarded() - before
+
+    default = admin.command("getParameter", 1, **{PESSIMISTIC: 1})[PESSIMISTIC]
+    off = leave(b"")
+    was = admin.command("setParameter", 1, **{PESSIMISTIC: True})["was"]
+    try:
+        on = [leave(b""), leave(b"hello")]
+    finally:
+        admin.command("setParameter", 1, **{PESSIMISTIC: False})
+    return (default, off, was, on)
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_pessimistic_check_discards_departed_clients(
+    tmp_path: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """With `pessimisticConnectivityCheckForAcceptedConnections` on (off by
+    default), Linux mongod 8.2.11 discards and counts each connection whose
+    client left before it was accepted, bytes sent or not; macOS mongod has
+    the parameter and discards none. This server answered 72 for it."""
+    theirs = _departed_clients(mongod_rs)
+    n = 3 if OS == "linux" else 0
+    assert theirs == (False, 0, False, [n, n])
+    with rust_mongo_server(tmp_path / "store") as rust:
+        try:
+            ours: Any = _departed_clients(rust)
+        except pymongo.errors.OperationFailure as e:
+            ours = ("err", e.code)
+    assert ours == theirs
 
 
 @pytest.mark.backlog("RM-895")
