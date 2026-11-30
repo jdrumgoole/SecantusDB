@@ -484,6 +484,8 @@ pub(crate) struct Docs<'a> {
     pub total: Option<usize>,
     /// The collection is clustered (`Env::clustered`).
     pub clustered: bool,
+    /// The command's variables (`Env::vars`).
+    pub vars: Option<&'a secantus_core::vars::Vars>,
 }
 
 impl Docs<'_> {
@@ -499,6 +501,7 @@ impl Docs<'_> {
             known: self.known.as_deref(),
             query: None,
             clustered: self.clustered,
+            vars: self.vars,
         }
     }
 }

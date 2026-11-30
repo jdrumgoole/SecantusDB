@@ -597,6 +597,210 @@ fn includes_only(spec: &Bson) -> bool {
         })
 }
 
+/// The buckets `pipeline` (over a time-series collection with meta field
+/// `meta`) reads at most: the `$limit` mongod 8.2.11 pushes below the
+/// unpacking, one that follows only `$match`es on the meta field and stages
+/// that drop fields (measured 2026-11-30 over 300 buckets: 7 for `{$limit:
+/// 7}`, after such a `$match`, `$project` or `$unset` too; 32, a whole
+/// buffer, after a `$match` on another field, a `$set` or a `$skip`). Of
+/// several in a row, the smallest.
+fn bucket_limit(pipeline: &[Bson], meta: Option<&str>) -> Option<usize> {
+    let mut limit: Option<usize> = None;
+    for stage in pipeline {
+        let spec = stage.as_document().and_then(|d| d.values().next())?;
+        match stage_name(stage) {
+            "$limit" => {
+                let n = usize::try_from(crate::util::as_i64(spec)?).ok()?;
+                limit = Some(limit.map_or(n, |l| l.min(n)));
+            }
+            _ if limit.is_some() => break,
+            "$match" if matches_meta_only(stage, meta) => {}
+            "$unset" => {}
+            "$project" if includes_only(spec) || excludes_only(spec) => {}
+            _ => return None,
+        }
+    }
+    limit
+}
+
+/// A `$match` whose every path is the meta field or in it (or of none).
+fn matches_meta_only(stage: &Bson, meta: Option<&str>) -> bool {
+    let Some(Bson::Document(m)) = stage.as_document().and_then(|d| d.get("$match")) else {
+        return false;
+    };
+    let mut paths = Vec::new();
+    !m.contains_key("$expr")
+        && filter_paths(m, &mut paths)
+        && paths.iter().all(|p| Some(root(p)) == meta)
+}
+
+/// Where the `$group` or `$count` of `pipeline` is, when stages before it
+/// (`$match`es aside) or another such stage after it stand beside it and
+/// the buckets are read for them as for the `$group` alone. `None`: no such
+/// stage, or a shape mongod 8.2.11 reads another way (measured 2026-11-30):
+/// - a `$sort` on the meta field alone reads the default index, one with a
+///   `$limit` after it on the time field stops early (96 of 300 buckets),
+///   and one an index of the collection's own may give (`own`);
+/// - a `$match` after another stage may move before it, or before the
+///   `$group`, and then bound the read;
+/// - a `$limit` after a `$match` on measurements is in the slot-based
+///   engine with it, which stops at the bucket that fills it (11 of 300);
+/// - a `$group` with no accumulator may be a DISTINCT_SCAN.
+fn group_beside(
+    pipeline: &[Bson],
+    meta: Option<&str>,
+    time: &str,
+    own: bool,
+    fits: impl Fn(&Bson) -> bool,
+) -> Option<usize> {
+    let spec = |s: &Bson| s.as_document().and_then(|d| d.values().next()).cloned();
+    let blocks = |s: &Bson| stage_name(s) == "$group" || counts_stage(s);
+    let at = pipeline.iter().position(blocks)?;
+    let matches = pipeline
+        .iter()
+        .take_while(|s| stage_name(s) == "$match")
+        .count();
+    let (head, rest) = (&pipeline[matches..at], &pipeline[at + 1..]);
+    let sure =
+        |s: &Bson| matches!(spec(s), Some(Bson::Document(m)) if filter_paths(&m, &mut Vec::new()));
+    if !pipeline[..matches].iter().all(sure)
+        || pipeline[matches..]
+            .iter()
+            .any(|s| stage_name(s) == "$match")
+        || !head.iter().all(|s| fits(s) || stage_name(s) == "$project")
+        || !rest
+            .iter()
+            .all(|s| fits(s) || blocks(s) || stage_name(s) == "$project")
+    {
+        return None;
+    }
+    let bare = stage_name(&pipeline[at]) == "$group"
+        && matches!(spec(&pipeline[at]), Some(Bson::Document(g)) if g.len() == 1);
+    if bare {
+        return None;
+    }
+    let mut limited = false;
+    for stage in head.iter().rev() {
+        match (stage_name(stage), spec(stage)) {
+            ("$limit", _) => limited = true,
+            ("$sort", Some(Bson::Document(by)))
+                if own
+                    || by.keys().all(|k| Some(root(k)) == meta)
+                    || (limited && by.keys().any(|k| root(k) == time)) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let measured = !pipeline[..matches]
+        .iter()
+        .all(|s| matches_meta_only(s, meta));
+    (!(limited && measured)).then_some(at)
+}
+
+/// Whether `ask`'s time-series collection has an index besides `_id_` and
+/// its default one.
+fn has_own_index(
+    storage: &dyn Storage,
+    ask: &Ask,
+    fields: &crate::timeseries::Fields,
+) -> Result<bool, crate::storage::StorageError> {
+    let default = fields.default_index().map(|(name, _)| name);
+    Ok(storage.list_indexes(ask.db, ask.coll)?.iter().any(|spec| {
+        spec.get_str("name")
+            .is_ok_and(|n| n != "_id_" && Some(n) != default.as_deref())
+    }))
+}
+
+/// The cursor of a `$group` with no accumulator on the meta field of a
+/// time-series collection (or a document of it alone), after `$match`es on
+/// that field: mongod 8.2.11 groups the buckets on `meta` from a
+/// DISTINCT_SCAN of the default index over them (measured 2026-11-30: five
+/// keys and no document over five series, 224 keys in the first batch over
+/// 300). Planned and run as that `$group` over the buckets' collection.
+fn time_series_distinct(
+    storage: &dyn Storage,
+    ask: &Ask,
+    fields: &crate::timeseries::Fields,
+    fits: impl Fn(&Bson) -> bool,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    let Some(meta) = fields.meta.as_deref() else {
+        return Ok(None);
+    };
+    if ask.hint.is_some() || ask.collation.is_some() {
+        return Ok(None);
+    }
+    let matches = ask
+        .pipeline
+        .iter()
+        .take_while(|s| matches_meta_only(s, Some(meta)))
+        .count();
+    let Some(Bson::Document(spec)) = ask
+        .pipeline
+        .get(matches)
+        .and_then(Bson::as_document)
+        .and_then(|d| d.get("$group"))
+    else {
+        return Ok(None);
+    };
+    let path = format!("${meta}");
+    let on_meta = |v: &Bson| v.as_str() == Some(path.as_str());
+    let id = match spec.get("_id") {
+        _ if spec.len() != 1 => return Ok(None),
+        Some(v) if on_meta(v) => Bson::String("$meta".into()),
+        Some(Bson::Document(d)) if d.len() == 1 && d.values().all(on_meta) => Bson::Document(
+            d.keys()
+                .map(|k| (k.clone(), Bson::String("$meta".into())))
+                .collect(),
+        ),
+        _ => return Ok(None),
+    };
+    // A `$match` after the `$group` may move before it.
+    let rest = &ask.pipeline[matches + 1..];
+    if !rest.iter().all(|s| {
+        stage_name(s) != "$match"
+            && (fits(s) || counts_stage(s) || matches!(stage_name(s), "$group" | "$project"))
+    }) || rest.iter().any(mentions_meta)
+    {
+        return Ok(None);
+    }
+    let buckets = crate::ts_store::buckets_ns(ask.coll);
+    let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
+    // Beside indexes of the collection's own mongod's choice of the index
+    // is not compared.
+    if has_own_index(storage, ask, fields).map_err(read_error)? {
+        return Ok(None);
+    }
+    let filter = crate::explain::pipeline_canonical(ask.coll, &ask.pipeline[..matches]).filter;
+    let Some(scan) = crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &filter)?
+    else {
+        return Ok(None);
+    };
+    let mut pipeline = vec![
+        Bson::Document(doc! { "$match": scan.bucket_filter().clone() }),
+        Bson::Document(doc! { "$group": { "_id": id } }),
+    ];
+    pipeline.extend(rest.iter().cloned());
+    let Some(read) =
+        crate::explain::distinct_group_read(storage, ask.db, &buckets, &pipeline, None)
+            .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    let summary = crate::explain::summary::summary_of_plan(&read.plan, storage, ask.db, &buckets);
+    let over = Ask {
+        coll: &buckets,
+        pipeline: &pipeline,
+        ..*ask
+    };
+    let mut opened = distinct_group(storage, &over, read)?;
+    if let Some((cursor, _)) = &mut opened {
+        cursor.summary = summary;
+    }
+    Ok(opened)
+}
+
 /// The cursor of a pipeline over a time-series collection: its buckets read
 /// through the cursor stage, each unpacked as the cursor reaches it
 /// (`ts_buckets::BucketScan`, RM-348). Read whole instead: under a hint to
@@ -633,11 +837,18 @@ fn time_series(
             .iter()
             .all(|s| project(s) || stage_name(s) == "$match");
     let only_projects = !ask.pipeline.is_empty() && ask.pipeline.iter().all(project);
-    let meta = storage
+    let fields = storage
         .get_collection_options(ask.db, ask.coll)
         .ok()
-        .and_then(|o| crate::timeseries::Fields::of(&o))
-        .and_then(|f| f.meta);
+        .and_then(|o| crate::timeseries::Fields::of(&o));
+    if let Some(fields) = &fields {
+        let distinct = time_series_distinct(storage, ask, fields, fits)?;
+        if distinct.is_some() {
+            return Ok(distinct);
+        }
+    }
+    let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();
+    let meta = fields.as_ref().and_then(|f| f.meta.clone());
     // `count_documents` sends an empty `$match` before its `$group`.
     let lead = ask
         .pipeline
@@ -683,7 +894,18 @@ fn time_series(
             .get(matches)
             .is_some_and(|s| stage_name(s) == "$group")
         && ask.pipeline[matches + 1..].iter().all(fits);
-    let meta_group = meta_group || measurement_group;
+    let alone = meta_group || measurement_group;
+    let beside = if alone {
+        None
+    } else {
+        let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
+        let own = match &fields {
+            Some(f) => has_own_index(storage, ask, f).map_err(read_error)?,
+            None => true,
+        };
+        group_beside(ask.pipeline, meta.as_deref(), &time, own, fits)
+    };
+    let meta_group = alone || beside.is_some();
     if !(per_bucket || only_projects || meta_group || ask.pipeline.iter().all(fits))
         || ask.pipeline.iter().any(mentions_meta)
     {
@@ -885,6 +1107,38 @@ fn time_series(
         // 2,303 after the delete).
         scan
     };
+    let mut scan = scan;
+    scan.limit_buckets(bucket_limit(ask.pipeline, meta.as_deref()));
+    // A `$limit` before the `$group` ends the read once it has passed its
+    // count: the stages up to the last one are a cursor of their own, which
+    // the rest reads whole (measured 8.2.11, 2026-11-30: 32 of 300 buckets
+    // for a `$skip` and a `$limit`). A `$sort` among them blocks there.
+    let split = beside.and_then(|at| {
+        let last = ask.pipeline[..at]
+            .iter()
+            .rposition(|s| stage_name(s) == "$limit")?;
+        (!ask.pipeline[..last]
+            .iter()
+            .any(|s| stage_name(s) == "$sort"))
+        .then_some(last + 1)
+    });
+    if let Some(split) = split {
+        let (head, rest) = ask.pipeline.split_at(split);
+        let head = AggStream::new(
+            Feed::Buckets(Box::new(scan)),
+            Some(FIRST_BUFFER),
+            head.to_vec(),
+            ask,
+        );
+        let mut cursor = AggStream::new(
+            Feed::Union(Box::new(head)),
+            Some(FIRST_BUFFER),
+            rest.to_vec(),
+            ask,
+        );
+        cursor.whole = true;
+        return Ok(Some((cursor, Vec::new())));
+    }
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),
         Some(if per_bucket { 1 } else { FIRST_BUFFER }),
@@ -1053,9 +1307,20 @@ fn distinct_group(
     };
     let index = scanned_index(&plan).unwrap_or_default();
     storage.record_index_use(ask.db, ask.coll, std::slice::from_ref(&index));
+    let or_null = |v: Bson| Bson::Document(doc! { "$ifNull": [v, Bson::Null] });
+    // A covered scan gives null for a field its document lacks, in a key
+    // that is a document too (`{x: null}`); a fetched document does not
+    // have it (`{}`; both measured 8.2.11, 2026-11-30).
+    let covered = matches!(plan, crate::explain::Node::Projection { .. });
     let root: Document = root
         .into_iter()
-        .map(|(k, v)| (k, Bson::Document(doc! { "$ifNull": [v, Bson::Null] })))
+        .map(|(k, v)| match v {
+            Bson::Document(d) if covered && k == "_id" => {
+                let d: Document = d.into_iter().map(|(k, v)| (k, or_null(v))).collect();
+                (k, Bson::Document(d))
+            }
+            v => (k, or_null(v)),
+        })
         .collect();
     let whole = !rest.iter().all(streams);
     let mut stages = vec![Bson::Document(doc! { "$replaceRoot": { "newRoot": root } })];
@@ -1429,7 +1694,7 @@ impl AggStream {
                 let read = scan.next_buffer(storage, n, BUFFER_BYTES)?;
                 Ok(StreamedBatch {
                     docs: read.docs,
-                    exhausted: read.exhausted,
+                    exhausted: read.exhausted || scan.limit_reached(),
                     keys_examined: read.keys,
                     docs_examined: read.examined,
                 })

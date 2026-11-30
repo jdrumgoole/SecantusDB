@@ -1043,6 +1043,7 @@ impl plan::Whole for Held<'_> {
             }
         };
         Some(plan::Docs {
+            vars: None,
             docs: std::borrow::Cow::Borrowed(docs),
             known: None,
             collation: self.collation,
@@ -2948,6 +2949,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             _ => (true, false, false),
         };
         let env = exec::Env {
+            vars: None,
             docs: all,
             collation: collation.as_ref(),
             skip: s.skip,

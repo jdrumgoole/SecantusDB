@@ -321,6 +321,8 @@ pub(crate) struct BucketScan {
     taken: usize,
     /// mongod runs this read in its slot-based engine.
     sbe: bool,
+    /// The buckets a `$limit` mongod pushes below the unpacking lets pass.
+    limit: Option<usize>,
 }
 
 /// The buckets the next buffer takes when `taken` are read and a trial left
@@ -452,6 +454,7 @@ impl BucketScan {
             trial: 0,
             taken: 0,
             sbe: false,
+            limit: None,
         }))
     }
 
@@ -558,6 +561,19 @@ impl BucketScan {
         self.sbe = sbe;
     }
 
+    /// Read no more than `limit` buckets: mongod 8.2.11 puts a `$limit` that
+    /// nothing but whole buckets reach below `$_internalUnpackBucket` too, a
+    /// bucket holding one measurement or more (measured 2026-11-30: 7 of 300
+    /// buckets for `{$limit: 7}`, 200 in one buffer for 200).
+    pub(crate) fn limit_buckets(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+    }
+
+    /// The scan has read all the buckets its limit lets pass.
+    pub(crate) fn limit_reached(&self) -> bool {
+        self.limit.is_some_and(|l| self.taken >= l)
+    }
+
     /// A trial between several plans handed `buckets` over before this scan
     /// read any (RM-810).
     pub(crate) fn buffer_trial(&mut self, buckets: usize) {
@@ -570,7 +586,11 @@ impl BucketScan {
     /// first holds a trial's whole buffer where that is more (101 buckets,
     /// then the buffer that reaches 224).
     pub(crate) fn refill_size(&self) -> usize {
-        refill(self.taken, self.trial)
+        match self.limit {
+            // A plan with a limit fills its buffer to it.
+            Some(limit) => limit.saturating_sub(self.taken),
+            None => refill(self.taken, self.trial),
+        }
     }
 
     /// The next `want` buckets the filter passes, stopping early once they

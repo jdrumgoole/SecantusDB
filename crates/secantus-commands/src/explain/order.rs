@@ -293,6 +293,7 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        vars: Some(ask.vars),
         docs: &docs,
         collation: ask.collation,
         skip: 0,
@@ -451,6 +452,7 @@ impl Lazy<'_> {
 
     fn all<'s>(&'s self, loaded: &'s Loaded) -> plan::Docs<'s> {
         plan::Docs {
+            vars: Some(self.ask.vars),
             docs: Cow::Borrowed(loaded.0.as_slice()),
             known: loaded.1.as_deref().map(Cow::Borrowed),
             collation: self.ask.collation,
@@ -537,6 +539,7 @@ impl Lazy<'_> {
             None
         };
         Ok(Some(plan::Docs {
+            vars: Some(self.ask.vars),
             docs: Cow::Owned(docs),
             known: known.map(Cow::Owned),
             collation: self.ask.collation,
@@ -586,6 +589,7 @@ impl plan::Whole for Lazy<'_> {
                     let docs = loaded.0.len();
                     let known = loaded.1.map(Cow::Owned);
                     Some(plan::Docs {
+                        vars: Some(self.ask.vars),
                         docs: Cow::Owned(loaded.0),
                         known,
                         collation: self.ask.collation,
@@ -1780,6 +1784,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            vars: Some(ask.vars),
             docs: &docs,
             collation: ask.collation,
             skip: 0,
@@ -2768,32 +2773,17 @@ fn tries_write(ask: &Ask, planned: Planned) -> bool {
 /// Whether mongod's trial of a contested read can be run here over only
 /// what its candidates' scans reach, the filters run by the trial itself
 /// (RM-390, RM-610), rather than over every match read first: no hint, no
-/// sort, no geo predicate (read with its own scan), no `$expr`, whose
-/// variables the trial's filters are not given, and candidates that each
+/// sort, no geo predicate (read with its own scan), and candidates that each
 /// read through one index (no index intersection, no rooted `$or`).
 fn trial_runs_filters(ask: &Ask, query: &Query, catalog: &[Arc<super::IndexInfo>]) -> bool {
     trial_can_run_filters(ask) && plan::single_index_candidates(query, catalog)
 }
 
 /// Whether a trial can run `ask`'s filters itself, whatever its candidates:
-/// no hint, no sort, no geo predicate, no `$expr`.
+/// no hint, no sort, no geo predicate. An `$expr` reads the command's
+/// variables, which the trial's documents carry (`plan::Docs::vars`).
 fn trial_can_run_filters(ask: &Ask) -> bool {
-    ask.hint.is_none()
-        && ask.sort.is_none_or(|s| s.is_empty())
-        && !mentions_geo(ask.filter)
-        && !mentions_expr(ask.filter)
-}
-
-/// Whether `filter` holds an `$expr` anywhere.
-fn mentions_expr(filter: &Document) -> bool {
-    fn walk(v: &Bson) -> bool {
-        match v {
-            Bson::Document(d) => d.iter().any(|(k, v)| k == "$expr" || walk(v)),
-            Bson::Array(items) => items.iter().any(walk),
-            _ => false,
-        }
-    }
-    filter.iter().any(|(k, v)| k == "$expr" || walk(v))
+    ask.hint.is_none() && ask.sort.is_none_or(|s| s.is_empty()) && !mentions_geo(ask.filter)
 }
 
 /// The plan mongod runs for a contested write of many ([`tries_write`]):
@@ -2842,7 +2832,7 @@ fn tried_by_cache(
         },
     };
     // A trial that cannot run the filters itself (an index intersection
-    // among the candidates, an `$expr`) is given every match, as a
+    // among the candidates) is given every match, as a
     // `find`'s is ([`tried`]); a write's runs them, an intersection
     // included, but for one under a sort ([`tries_write`]).
     let runs_filters = write && trial_can_run_filters(&ask);
