@@ -7,7 +7,8 @@
 //! one run is needed each is written to an anonymous temporary file and the
 //! runs are merged, ties going to the earlier run (PostgreSQL's external
 //! merge is not transcribed). Memory is one run plus one buffered reader
-//! per run.
+//! per run; `MERGE_ORDER` runs in a row are merged into one as they are
+//! written, so neither they nor their files grow with the rows.
 //!
 //! With a LIMIT the server sorts with PostgreSQL's bound of `OFFSET + LIMIT`
 //! rows (`TupleSort`: a heap of that many once more than twice as many have
@@ -20,6 +21,10 @@ use std::io::{BufReader, BufWriter, Read, Seek, Write};
 const RUN_BYTES: usize = 16 << 20;
 /// A LIMIT whose rows are kept in memory however large the table.
 const TOP_K_MAX: usize = 100_000;
+/// How many runs are merged into one before the last merge
+/// (`mergeruns`' merge order): a sort holds fewer files than this for each
+/// level of merging, however many runs it writes.
+const MERGE_ORDER: usize = 64;
 
 /// Sort the rows `scan` hands over by `order` and pass them to `emit` in
 /// batches of `batch`, after `skip` rows and at most `limit`. `scan` calls
@@ -106,9 +111,13 @@ pub(crate) struct RunBuilder {
     batch: usize,
     chunk: Vec<Document>,
     bytes: usize,
-    runs: Vec<std::fs::File>,
+    /// The runs written, in the order of their rows, each with how many
+    /// times its rows have been merged.
+    runs: Vec<(u32, std::fs::File)>,
     /// Sort each run stably rather than as PostgreSQL's quicksort does.
     stable: bool,
+    /// The bytes of rows in a run.
+    run_bytes: usize,
 }
 
 impl RunBuilder {
@@ -121,7 +130,14 @@ impl RunBuilder {
             bytes: 0,
             runs: Vec::new(),
             stable: false,
+            run_bytes: RUN_BYTES,
         }
+    }
+
+    /// Runs of `bytes` of rows, as the caller of `push` counts them.
+    pub(crate) fn with_run_bytes(mut self, bytes: usize) -> Self {
+        self.run_bytes = bytes;
+        self
     }
 
     /// Decode, prepare and add stored rows.
@@ -147,10 +163,32 @@ impl RunBuilder {
         }
         self.chunk.push(d);
         self.bytes += bytes;
-        if self.bytes >= RUN_BYTES {
+        if self.bytes >= self.run_bytes {
             sort_run(&mut self.chunk, order, self.stable);
-            self.runs.push(spill(std::mem::take(&mut self.chunk))?);
+            self.runs.push((0, spill(std::mem::take(&mut self.chunk))?));
             self.bytes = 0;
+            self.merge_runs()?;
+        }
+        Ok(())
+    }
+
+    /// Merge the last `MERGE_ORDER` runs into one while they are of one
+    /// level. They are consecutive, so ties still go to the earlier run.
+    fn merge_runs(&mut self) -> Result<(), String> {
+        while let Some(from) = self.runs.len().checked_sub(MERGE_ORDER) {
+            let level = self.runs[from].0;
+            if self.runs[from..].iter().any(|(l, _)| *l != level) {
+                break;
+            }
+            let files = self.runs.drain(from..).map(|(_, f)| f).collect();
+            let order: Arc<[OrderKey]> = self.order.clone().into();
+            let mut merge = Sorted::over(order, self.batch);
+            merge.open(files)?;
+            let mut out = RunWriter::new()?;
+            while let Some(d) = merge.next_row()? {
+                out.push(&d)?;
+            }
+            self.runs.push((level + 1, out.finish()?));
         }
         Ok(())
     }
@@ -176,38 +214,18 @@ impl RunBuilder {
             None => sort_run(&mut chunk, &order, stable),
         }
         let order: Arc<[OrderKey]> = order.into();
-        let mut sorted = Sorted {
-            order: order.clone(),
-            skip,
-            left: limit,
-            batch,
-            mem: Vec::new().into_iter(),
-            readers: Vec::new(),
-            heap: std::collections::BinaryHeap::new(),
-            dedup,
-            last: None,
-        };
+        let mut sorted = Sorted::over(order, batch);
+        sorted.skip = skip;
+        sorted.left = limit;
+        sorted.dedup = dedup;
         if runs_in.is_empty() {
             sorted.mem = chunk.into_iter();
             return Ok(sorted);
         }
         if !chunk.is_empty() {
-            runs_in.push(spill(chunk)?);
+            runs_in.push((0, spill(chunk)?));
         }
-        for mut f in runs_in {
-            f.rewind()
-                .map_err(|e| format!("could not read a sort run: {e}"))?;
-            sorted.readers.push(BufReader::with_capacity(64 << 10, f));
-        }
-        for run in 0..sorted.readers.len() {
-            if let Some(doc) = read_one(&mut sorted.readers[run])? {
-                sorted.heap.push(Head {
-                    doc,
-                    run,
-                    order: order.clone(),
-                });
-            }
-        }
+        sorted.open(runs_in.into_iter().map(|(_, f)| f).collect())?;
         Ok(sorted)
     }
 }
@@ -238,6 +256,40 @@ pub(crate) struct Sorted {
 }
 
 impl Sorted {
+    /// No rows yet.
+    fn over(order: Arc<[OrderKey]>, batch: usize) -> Sorted {
+        Sorted {
+            order,
+            skip: 0,
+            left: None,
+            batch,
+            mem: Vec::new().into_iter(),
+            readers: Vec::new(),
+            heap: std::collections::BinaryHeap::new(),
+            dedup: None,
+            last: None,
+        }
+    }
+
+    /// Merge the runs `files` hold, earlier ones first.
+    fn open(&mut self, files: Vec<std::fs::File>) -> Result<(), String> {
+        for mut f in files {
+            f.rewind()
+                .map_err(|e| format!("could not read a sort run: {e}"))?;
+            self.readers.push(BufReader::with_capacity(64 << 10, f));
+        }
+        for run in 0..self.readers.len() {
+            if let Some(doc) = read_one(&mut self.readers[run])? {
+                self.heap.push(Head {
+                    doc,
+                    run,
+                    order: self.order.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The next row of the merge (no OFFSET, LIMIT or DISTINCT applied).
     pub(crate) fn next_row(&mut self) -> Result<Option<Document>, String> {
         if self.readers.is_empty() {
@@ -311,20 +363,38 @@ impl Ord for Head {
     }
 }
 
-/// A sorted run written to an anonymous temporary file (removed when the
-/// file is closed), each row its length and its BSON.
-fn spill(rows: Vec<Document>) -> Result<std::fs::File, String> {
-    let file = tempfile::tempfile().map_err(|e| format!("could not create a sort run: {e}"))?;
-    let mut w = BufWriter::with_capacity(64 << 10, file);
-    for d in rows {
-        let bytes = bson::to_vec(&d).map_err(|e| format!("could not write a sort run: {e}"))?;
-        let len = u32::try_from(bytes.len()).map_err(|_| "a row is too large".to_string())?;
-        w.write_all(&len.to_le_bytes())
-            .and_then(|()| w.write_all(&bytes))
-            .map_err(|e| format!("could not write a sort run: {e}"))?;
+/// A sorted run being written to an anonymous temporary file (removed when
+/// the file is closed), each row its length and its BSON.
+struct RunWriter(BufWriter<std::fs::File>);
+
+impl RunWriter {
+    fn new() -> Result<RunWriter, String> {
+        let file = tempfile::tempfile().map_err(|e| format!("could not create a sort run: {e}"))?;
+        Ok(RunWriter(BufWriter::with_capacity(64 << 10, file)))
     }
-    w.into_inner()
-        .map_err(|e| format!("could not write a sort run: {e}"))
+
+    fn push(&mut self, d: &Document) -> Result<(), String> {
+        let bytes = bson::to_vec(d).map_err(|e| format!("could not write a sort run: {e}"))?;
+        let len = u32::try_from(bytes.len()).map_err(|_| "a row is too large".to_string())?;
+        self.0
+            .write_all(&len.to_le_bytes())
+            .and_then(|()| self.0.write_all(&bytes))
+            .map_err(|e| format!("could not write a sort run: {e}"))
+    }
+
+    fn finish(self) -> Result<std::fs::File, String> {
+        self.0
+            .into_inner()
+            .map_err(|e| format!("could not write a sort run: {e}"))
+    }
+}
+
+fn spill(rows: Vec<Document>) -> Result<std::fs::File, String> {
+    let mut w = RunWriter::new()?;
+    for d in rows {
+        w.push(&d)?;
+    }
+    w.finish()
 }
 
 fn read_one(r: &mut BufReader<std::fs::File>) -> Result<Option<Document>, String> {
@@ -481,6 +551,38 @@ mod tests {
                 .collect();
             assert_eq!(got, want, "{skip} {limit:?}");
         }
+    }
+
+    /// Enough runs to be merged as they are written, on two levels: every
+    /// row once, in order, ties in the order of their runs, and few files.
+    #[test]
+    fn many_runs_are_merged_as_they_are_written() {
+        let order = vec![OrderKey {
+            field: "k".into(),
+            ascending: true,
+            nulls: Nulls::Last,
+            jsonb: false,
+            bpchar: false,
+            expr: None,
+        }];
+        let runs = MERGE_ORDER * MERGE_ORDER + 3;
+        let mut b = RunBuilder::new(&order, None, 100);
+        for i in 0..runs as i32 {
+            // One row fills a run.
+            b.push(bson::doc! {"k": i * 7919 % 101, "i": i}, RUN_BYTES)
+                .unwrap();
+            assert!(b.runs.len() < 3 * MERGE_ORDER, "{}", b.runs.len());
+        }
+        let levels: Vec<u32> = b.runs.iter().map(|(l, _)| *l).collect();
+        assert_eq!(levels, [2, 0, 0, 0]);
+        let mut sorted = b.finish(0, None, None).unwrap();
+        let mut got = Vec::new();
+        while let Some(d) = sorted.next_row().unwrap() {
+            got.push((d.get_i32("k").unwrap(), d.get_i32("i").unwrap()));
+        }
+        let mut want: Vec<(i32, i32)> = (0..runs as i32).map(|i| (i * 7919 % 101, i)).collect();
+        want.sort_unstable();
+        assert_eq!(got, want);
     }
 
     #[test]

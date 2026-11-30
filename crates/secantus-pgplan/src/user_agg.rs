@@ -444,44 +444,82 @@ pub fn validate(agg: &UserAggregate) -> Result<()> {
     Ok(())
 }
 
+/// One group's state under a user aggregate (`AggStatePerGroup`).
+pub struct Fold {
+    sfunc: Callee,
+    strict: bool,
+    state: Bson,
+    /// `noTransValue`: a strict state function with no initial condition has
+    /// no state until the first non-NULL input, which BECOMES the state.
+    no_trans_value: bool,
+}
+
+impl Fold {
+    /// The state before any input: `agg`'s over an argument of type `source`.
+    pub fn new(agg: &UserAggregate, source: Option<&str>) -> Result<Fold> {
+        let stype = state_type(agg, source);
+        let value_type = source.unwrap_or("text").to_string();
+        let sfunc = callee(&agg.sfunc, &[stype.clone(), value_type])?;
+        let strict = sfunc.strict();
+        let state = match &agg.initcond {
+            Some(text) => crate::cast_value(Bson::String(text.clone()), &stype)?,
+            None => Bson::Null,
+        };
+        Ok(Fold {
+            no_trans_value: strict && agg.initcond.is_none(),
+            sfunc,
+            strict,
+            state,
+        })
+    }
+
+    /// `advance_transition_function` over one input, a NULL included:
+    /// whether it reaches the state function is its strictness's call.
+    pub fn add(&mut self, v: &Bson) -> Result<()> {
+        if self.strict {
+            if *v == Bson::Null {
+                return Ok(());
+            }
+            if self.no_trans_value {
+                self.state = v.clone();
+                self.no_trans_value = false;
+                return Ok(());
+            }
+            if self.state == Bson::Null {
+                return Ok(());
+            }
+        }
+        let state = std::mem::replace(&mut self.state, Bson::Null);
+        self.state = self.sfunc.call(&[state, v.clone()])?;
+        Ok(())
+    }
+
+    /// The state: what a bound on the states held counts.
+    pub fn state(&self) -> &Bson {
+        &self.state
+    }
+
+    /// `finalize_aggregate`.
+    pub fn finish(self, agg: &UserAggregate, source: Option<&str>) -> Result<Bson> {
+        match &agg.finalfunc {
+            None => Ok(self.state),
+            Some(f) => {
+                let fin = callee(f, &[state_type(agg, source)])?;
+                if fin.strict() && self.state == Bson::Null {
+                    return Ok(Bson::Null);
+                }
+                fin.call(&[self.state])
+            }
+        }
+    }
+}
+
 /// Fold the aggregate over one group's values (NULLs included, in the
 /// order the aggregate's ORDER BY gave them).
 pub fn compute(agg: &UserAggregate, values: &[Bson], source: Option<&str>) -> Result<Bson> {
-    let stype = state_type(agg, source);
-    let value_type = source.unwrap_or("text").to_string();
-    let sfunc = callee(&agg.sfunc, &[stype.clone(), value_type])?;
-    let strict = sfunc.strict();
-    let mut state = match &agg.initcond {
-        Some(text) => crate::cast_value(Bson::String(text.clone()), &stype)?,
-        None => Bson::Null,
-    };
-    // `noTransValue`: a strict state function with no initial condition has
-    // no state until the first non-NULL input, which BECOMES the state.
-    let mut no_trans_value = strict && agg.initcond.is_none();
+    let mut fold = Fold::new(agg, source)?;
     for v in values {
-        if strict {
-            if *v == Bson::Null {
-                continue;
-            }
-            if no_trans_value {
-                state = v.clone();
-                no_trans_value = false;
-                continue;
-            }
-            if state == Bson::Null {
-                continue;
-            }
-        }
-        state = sfunc.call(&[state, v.clone()])?;
+        fold.add(v)?;
     }
-    match &agg.finalfunc {
-        None => Ok(state),
-        Some(f) => {
-            let fin = callee(f, &[stype])?;
-            if fin.strict() && state == Bson::Null {
-                return Ok(Bson::Null);
-            }
-            fin.call(&[state])
-        }
-    }
+    fold.finish(agg, source)
 }

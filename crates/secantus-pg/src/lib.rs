@@ -54264,14 +54264,6 @@ fn table_has_row_constraints(def: &TableDef) -> bool {
         || !def.foreign_keys.is_empty()
 }
 
-/// A DISTINCT aggregate's `(ascending, nulls last)`, from its ORDER BY.
-fn distinct_agg_order(item: &secantus_pgplan::AggItem) -> (bool, bool) {
-    match item.order.first() {
-        Some(k) => (k.ascending, k.nulls == secantus_pgplan::Nulls::Last),
-        None => (true, true),
-    }
-}
-
 /// Two stored values equal as PostgreSQL compares a key: numerics by value
 /// across the integer / float widths, everything else structurally.
 fn key_values_equal(a: &Bson, b: &Bson) -> bool {
@@ -57731,6 +57723,15 @@ fn accumulate_if_arrays(item: &AggItem, values: Vec<Bson>) -> Bson {
     }
 }
 
+/// An interval aggregate's value -- or NULL, with its error (22008, out of
+/// range) recorded for `take_aggregate_error`.
+fn interval_or_error(v: Result<Bson, PlanError>) -> Bson {
+    v.unwrap_or_else(|e| {
+        ARRAY_AGG_ERROR.with(|slot| *slot.borrow_mut() = Some(e));
+        Bson::Null
+    })
+}
+
 /// The float8 sum of `values` in order, as `sum` / `avg` of a
 /// `double precision` add them -- or `None`, with `FLOAT_SUM_OVERFLOW` set,
 /// when an addition of two finite values overflows: PostgreSQL's `float8pl`
@@ -57775,62 +57776,25 @@ fn take_aggregate_error() -> Option<PlanError> {
         .then(|| PlanError::NumericOutOfRange("value out of range: overflow".into()))
 }
 
-/// One aggregate over a group's rows. The extended families
-/// (`aggregates.rs`) see the rows after FILTER and the aggregate's own
-/// ordering, exactly as the basic ones do.
+/// One aggregate over a group's rows, whose expression slots are filled:
+/// its transition state advanced over them (`agg_state`), as the aggregates
+/// that hold no row compute it.
 fn compute_aggregate(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
-    if !aggregates::is_extended(item.func) {
-        take_aggregate_error();
-        let v = compute_basic_aggregate(item, rows);
-        if let Some(e) = take_aggregate_error() {
-            return Err(PgHandler::err(&e));
-        }
-        return Ok(v);
+    agg_state::over_rows(item, rows).unwrap_or_else(|| compute_from_rows(item, rows))
+}
+
+/// An aggregate computed from its rows whole: one of those whose state is
+/// its values, or a `sum` / `avg` that has no state (`agg_state`).
+fn compute_from_rows(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
+    if aggregates::is_extended(item.func) {
+        return aggregates::compute(item, rows);
     }
-    let mut rows: Vec<Document> = match item.filter.as_ref() {
-        None => rows.to_vec(),
-        Some(filter) => {
-            let empty = secantus_core::vars::Vars::new();
-            // Large scalar `$in` / `$nin` lists hashed once for these rows.
-            let in_sets = secantus_core::query::InSets::prepare(filter);
-            let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
-            rows.iter()
-                .filter(|d| secantus_core::query::matches(d, filter, &empty, None).unwrap_or(false))
-                .cloned()
-                .collect()
-        }
-    };
-    // `agg(DISTINCT x)`: one row per distinct argument value (by VALUE, as
-    // the basic aggregates dedup), NULL counting as one value.
-    if item.distinct {
-        let field = item.field.as_deref().unwrap_or("");
-        let field2 = item.field2.as_deref();
-        let mut seen: distinct_set::DistinctSet<(Option<Bson>, Option<Bson>)> =
-            distinct_set::DistinctSet::new();
-        let jb1 = item.source_type.as_deref().unwrap_or_default();
-        let jb2 = item.source_type2.as_deref().unwrap_or_default();
-        rows.retain(|d| {
-            let k = (
-                typed_ident(&Some(secantus_pgplan::field_value(d, field)), jb1),
-                field2.and_then(|f| typed_ident(&Some(secantus_pgplan::field_value(d, f)), jb2)),
-            );
-            seen.insert(k)
-        });
+    take_aggregate_error();
+    let v = compute_basic_aggregate(item, rows);
+    match take_aggregate_error() {
+        Some(e) => Err(PgHandler::err(&e)),
+        None => Ok(v),
     }
-    if !item.order.is_empty() {
-        // An ORDER BY over an expression: computed into its synthetic field.
-        for key in &item.order {
-            if let Some(expr) = &key.expr {
-                for r in &mut rows {
-                    let v =
-                        secantus_pgplan::apply_row_expr(expr, r).map_err(|e| PgHandler::err(&e))?;
-                    r.insert(key.field.clone(), v);
-                }
-            }
-        }
-        sort_rows(&mut rows, &item.order);
-    }
-    aggregates::compute(item, &rows)
 }
 
 /// Whether `min` / `max` takes `v` over the value `held`.
@@ -58001,10 +57965,6 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
         // Group order, NULLs INCLUDED -- a LEFT-JOIN miss surfaces as `[None]`
         // rather than `[]`, which is what psycopg's EnumInfo distinguishes a
         // non-enum by.
-        // `array_agg(DISTINCT x)` is the one aggregate whose DISTINCT keeps
-        // NULL -- it is a value here, not something to skip -- and PostgreSQL
-        // returns the deduped values SORTED, NULLs last, rather than in group
-        // order (measured on 14.24: `c,a,b,a,NULL` -> `a,b,c,NULL`).
         // Over an EMPTY input every aggregate but `count` is NULL, and
         // `array_agg` is no exception, DISTINCT or not -- PostgreSQL 14.24
         // answers NULL where this answered an empty ARRAY.
@@ -58021,36 +57981,6 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
         {
             Bson::Null
         }
-        AggFunc::ArrayAgg if item.distinct => {
-            let mut seen = distinct_set::DistinctSet::<Option<Bson>>::new();
-            let mut kept: Vec<Bson> = Vec::new();
-            for d in rows {
-                let v = d.get(field).cloned().unwrap_or(Bson::Null);
-                let k = typed_ident(
-                    &Some(v.clone()),
-                    item.source_type.as_deref().unwrap_or_default(),
-                );
-                if seen.insert(k) {
-                    kept.push(v);
-                }
-            }
-            // The aggregate's own ORDER BY (which PostgreSQL requires to be
-            // the argument itself under DISTINCT) sets the direction and
-            // where the NULLs go; without one it is ascending, NULLs last.
-            let (ascending, nulls_last) = distinct_agg_order(item);
-            kept.sort_by(
-                |a, b| match (matches!(a, Bson::Null), matches!(b, Bson::Null)) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) if nulls_last => Ordering::Greater,
-                    (true, false) => Ordering::Less,
-                    (false, true) if nulls_last => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    (false, false) if ascending => compare_values(a, b),
-                    (false, false) => compare_values(b, a),
-                },
-            );
-            accumulate_if_arrays(item, kept)
-        }
         AggFunc::ArrayAgg => accumulate_if_arrays(
             item,
             rows.iter()
@@ -58058,11 +57988,8 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                 .collect(),
         ),
         // `string_agg(x, sep)` joins the non-NULL values in group order. An
-        // empty input is NULL like every aggregate but `count`, a NULL
-        // separator joins with nothing between them, and DISTINCT dedups AND
-        // SORTS -- PostgreSQL implements a DISTINCT aggregate by sorting its
-        // input, the same way `array_agg(DISTINCT ...)` shows (measured
-        // 14.24).
+        // empty input is NULL like every aggregate but `count`, and a NULL
+        // separator joins with nothing between them.
         AggFunc::StringAgg => {
             if values.is_empty() {
                 return Bson::Null;
@@ -58073,20 +58000,13 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                     Some(Bson::Binary(b)) => &b.bytes,
                     _ => &[],
                 };
-                let mut parts: Vec<&[u8]> = values
+                let parts: Vec<&[u8]> = values
                     .iter()
                     .filter_map(|v| match v {
                         Bson::Binary(b) => Some(b.bytes.as_slice()),
                         _ => None,
                     })
                     .collect();
-                if item.distinct {
-                    parts.sort();
-                    parts.dedup();
-                    if !distinct_agg_order(item).0 {
-                        parts.reverse();
-                    }
-                }
                 return secantus_pgplan::bytea::to_binary(parts.join(sep));
             }
             // A `bpchar` argument reaches `string_agg(text, text)` through
@@ -58097,7 +58017,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
             // ('b'::char(2))` is `a|b` on PostgreSQL 15.19). The cast comes
             // before DISTINCT, so `'a  '` and `'a'` are one value.
             let rtrim = item.source_type.as_deref() == Some("bpchar");
-            let mut texts: Vec<String> = values
+            let texts: Vec<String> = values
                 .iter()
                 .filter_map(|v| match v {
                     Bson::String(t) if rtrim => Some(t.trim_end_matches(' ').to_string()),
@@ -58105,13 +58025,6 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                     _ => None,
                 })
                 .collect();
-            if item.distinct {
-                texts.sort();
-                texts.dedup();
-                if !distinct_agg_order(item).0 {
-                    texts.reverse();
-                }
-            }
             let sep = match item.sep.as_ref() {
                 Some(Bson::String(t)) => t.as_str(),
                 _ => "",
@@ -58130,7 +58043,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                 return Bson::Null;
             }
             if let Some(mean) = secantus_pgplan::interval_aggregate(&values, true) {
-                return mean.unwrap_or(Bson::Null);
+                return interval_or_error(mean);
             }
             let count = values.len();
             if values.iter().any(|v| matches!(v, Bson::Double(_))) {
@@ -58175,7 +58088,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
             // Intervals add component by component. They are documents,
             // which the numeric paths below read as zero.
             if let Some(total) = secantus_pgplan::interval_aggregate(&values, false) {
-                return total.unwrap_or(Bson::Null);
+                return interval_or_error(total);
             }
             // Integer inputs sum as int8; a numeric anywhere sums EXACTLY as
             // a numeric (PostgreSQL's `sum(numeric)` keeps the widest input
@@ -63836,7 +63749,7 @@ impl PgHandler {
         if let Some(e) = stopped {
             return Err(e);
         }
-        agg_state::state_values(agg, &states).map(Some)
+        agg_state::state_values(agg, states, &|| self.check_cancel()).map(Some)
     }
 
     /// Hand an aggregate's input to `sink` a batch at a time: `join`'s rows
@@ -64444,16 +64357,21 @@ impl PgHandler {
             let mut push_all = |r: &mut crate::external_sort::RunBuilder,
                                 rows: Vec<(Document, usize)>|
              -> Result<(), String> {
-                for (mut d, n) in rows {
+                for (mut d, _) in rows {
                     prepare(&mut d)?;
-                    r.push(d, n)?;
+                    let held = stream_join::document_mem_bytes(&d);
+                    r.push(d, held)?;
                 }
                 Ok(())
             };
             let pushed = match runs.as_mut() {
                 Some(r) => push_all(r, rows),
                 None => {
-                    bytes += rows.iter().map(|(_, n)| n).sum::<usize>();
+                    // What they take decoded, which is what is held.
+                    bytes += rows
+                        .iter()
+                        .map(|(d, _)| stream_join::document_mem_bytes(d))
+                        .sum::<usize>();
                     small.extend(rows);
                     if bytes <= group_in_memory_bytes() {
                         return true;
@@ -64491,20 +64409,32 @@ impl PgHandler {
         // (the group's key, its identity)
         #[allow(clippy::type_complexity)]
         let mut current: Option<(Vec<Option<Bson>>, Vec<Option<Bson>>)> = None;
+        // The open group's states; its rows where an aggregate has none.
+        let mut states = agg_state::initial_states(&agg.items);
         let mut bucket: Vec<Document> = Vec::new();
+        let interrupts = || self.check_cancel();
         let flush = |key: Vec<Option<Bson>>,
+                     states: &mut Option<Vec<agg_state::TransState>>,
                      bucket: &mut Vec<Document>,
                      groups: &mut Vec<(Vec<Option<Bson>>, Vec<Bson>)>|
          -> PgWireResult<()> {
-            let mut vals = agg
-                .items
-                .iter()
-                .map(|item| compute_aggregate(item, bucket))
-                .collect::<PgWireResult<Vec<_>>>()?;
-            // Every key is in a plain GROUP BY's set: no GROUPING() bit.
-            for _ in &agg.groupings {
-                vals.push(Bson::Int32(0));
-            }
+            let vals = match states.take() {
+                Some(done) => {
+                    *states = agg_state::initial_states(&agg.items);
+                    agg_state::state_values(agg, done, &interrupts)?
+                }
+                None => {
+                    let mut vals = agg
+                        .items
+                        .iter()
+                        .map(|item| compute_aggregate(item, bucket))
+                        .collect::<PgWireResult<Vec<_>>>()?;
+                    // Every key is in a plain GROUP BY's set: no
+                    // GROUPING() bit.
+                    vals.extend(agg.groupings.iter().map(|_| Bson::Int32(0)));
+                    vals
+                }
+            };
             bucket.clear();
             groups.push((key, vals));
             Ok(())
@@ -64531,15 +64461,20 @@ impl PgHandler {
                 .collect();
             if current.as_ref().is_some_and(|(_, id)| *id != ident) {
                 let (k, _) = current.take().expect("checked");
-                flush(k, &mut bucket, &mut groups)?;
+                flush(k, &mut states, &mut bucket, &mut groups)?;
             }
             if current.is_none() {
                 current = Some((key, ident));
             }
-            bucket.push(d);
+            match states.as_mut() {
+                Some(states) => {
+                    input.advance(states, &d)?;
+                }
+                None => bucket.push(d),
+            }
         }
         if let Some((k, _)) = current {
-            flush(k, &mut bucket, &mut groups)?;
+            flush(k, &mut states, &mut bucket, &mut groups)?;
         }
         Ok(Some(Bounded::Grouped(groups)))
     }

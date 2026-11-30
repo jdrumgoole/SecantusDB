@@ -4,15 +4,25 @@
 //! PostgreSQL's executor never holds an aggregate's input: each group keeps
 //! a TRANSITION STATE per aggregate, each input row advances it
 //! (`advance_aggregates`), and the final function reads the answer off it
-//! (`nodeAgg.c`). Here `count`, `min` / `max`, `bool_and` / `bool_or` and a
-//! numeric `sum` / `avg` have such a state ([`TransState`]); any other
-//! aggregate (and one with DISTINCT or an ORDER BY of its own) is still
-//! computed from its group's rows by `compute_aggregate`. Either way a
-//! FILTER is tested first, and an aggregate's arguments are evaluated only
-//! for a row it keeps ([`AggInput`], as `ExecBuildAggTrans` orders them).
+//! (`nodeAgg.c`). [`TransState`] is that state. Those of `array_agg`,
+//! `string_agg`, the `json` aggregates and `range_agg` are their values
+//! ([`TransState::Values`]), as PostgreSQL's are; every other one is of a
+//! fixed size. Only a `sum` or `avg` of a type with other arithmetic
+//! (`money`, or one the planner could not name) has none, and is computed
+//! from its group's rows by `compute_basic_aggregate`. A FILTER is tested
+//! first, and an aggregate's arguments are evaluated only for a row it
+//! keeps ([`AggInput`], as `ExecBuildAggTrans` orders them).
 //!
-//! A state answers exactly what `compute_aggregate` answers over the same
-//! rows in the same order. A `sum` there picks its arithmetic from the
+//! An aggregate with DISTINCT or an ORDER BY of its own sorts its arguments
+//! alone, on disk past a run's memory, and advances its state over them in
+//! order once its group has ended, a DISTINCT one over the first of each
+//! run of equals ([`SortedInput`], `process_ordered_aggregate_single`): so a
+//! DISTINCT aggregate reads its values SORTED. An ordered-set aggregate's
+//! final function reads such a sort itself. None of these may be hashed
+//! (`numOrderedAggs`): their groups are sorted, one open at a time.
+//!
+//! A `sum` or `avg` state answers exactly what `compute_basic_aggregate`
+//! does over the same rows in the same order. A `sum` there picks its arithmetic from the
 //! VALUES (all integers, a numeric among them, a float among them), not from
 //! the planned type, so [`SumState`] keeps each kind's total beside the
 //! others and picks when it is read: that is what lets it take an
@@ -167,6 +177,7 @@ fn overflow() -> PgWireError {
 /// What one aggregate keeps of the rows it has seen.
 pub(crate) enum TransState {
     CountStar(i64),
+    /// `count`, and `regr_count` over its pairs.
     Count(i64),
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
@@ -174,61 +185,178 @@ pub(crate) enum TransState {
     Best(Option<Bson>),
     Sum(Box<SumState>),
     Avg(Box<SumState>),
+    /// `sum` / `avg` of intervals: how many, and their total.
+    Interval(i64, Option<Bson>),
+    /// The variance family over floats, and over integers and numerics.
+    FloatVariance(aggregates::Variance),
+    NumericVariance(Box<secantus_pgplan::numeric::NumericVariance>),
+    Regr(Box<aggregates::Regr>),
+    /// `bit_and` / `bit_or` / `bit_xor`.
+    Bits(Option<Bson>),
+    RangeIntersect(Option<Bson>),
+    /// A `CREATE AGGREGATE`'s, once it has seen a row.
+    User(Option<Box<secantus_pgplan::user_agg::Fold>>),
+    /// The values themselves, and a second argument's.
+    Values(Vec<Bson>, Vec<Bson>),
+    Sorted(Box<SortedInput>),
 }
+
+/// Called now and then while a state's value is computed, which may read a
+/// sort as long as the input: a cancellation point.
+pub(crate) type Interrupts<'a> = &'a dyn Fn() -> PgWireResult<()>;
 
 impl TransState {
     /// `item`'s initial state, or `None` for an aggregate without one here.
     fn new(item: &AggItem) -> Option<TransState> {
-        if item.distinct || !item.order.is_empty() || item.field2.is_some() {
-            return None;
+        if aggregates::is_ordered_set(item.func) {
+            return Some(TransState::Sorted(Box::new(SortedInput::new(item, None))));
         }
+        let state = Self::unsorted(item)?;
+        if item.distinct || !item.order.is_empty() {
+            return Some(TransState::Sorted(Box::new(SortedInput::new(
+                item,
+                Some(state),
+            ))));
+        }
+        Some(state)
+    }
+
+    /// `item`'s initial state over its input as it arrives.
+    fn unsorted(item: &AggItem) -> Option<TransState> {
         if item.func == AggFunc::CountStar {
             return Some(TransState::CountStar(0));
         }
         item.field.as_ref()?;
-        // An `interval` or `money` sum has other arithmetic.
-        let number = matches!(
-            item.source_type.as_deref(),
-            Some(
-                "int2"
-                    | "int4"
-                    | "int8"
-                    | "smallint"
-                    | "integer"
-                    | "bigint"
-                    | "numeric"
-                    | "float4"
-                    | "float8"
-                    | "real"
-                    | "double precision"
-            )
-        );
+        let ty = item.source_type.as_deref();
+        let float = matches!(ty, Some("float4" | "float8" | "real" | "double precision"));
+        // A `money` sum has other arithmetic.
+        let number = float
+            || matches!(
+                ty,
+                Some("int2" | "int4" | "int8" | "smallint" | "integer" | "bigint" | "numeric")
+            );
         Some(match item.func {
-            AggFunc::Count => TransState::Count(0),
+            AggFunc::CountStar | AggFunc::Count | AggFunc::RegrCount => TransState::Count(0),
             AggFunc::BoolAnd => TransState::BoolAnd(None),
             AggFunc::BoolOr => TransState::BoolOr(None),
             AggFunc::Min | AggFunc::Max => TransState::Best(None),
+            AggFunc::Sum | AggFunc::Avg if ty == Some("interval") => TransState::Interval(0, None),
             AggFunc::Sum if number => TransState::Sum(Box::default()),
             AggFunc::Avg if number => TransState::Avg(Box::default()),
-            _ => return None,
+            AggFunc::Sum | AggFunc::Avg => return None,
+            AggFunc::VarSamp | AggFunc::VarPop | AggFunc::StddevSamp | AggFunc::StddevPop => {
+                if float {
+                    TransState::FloatVariance(Default::default())
+                } else {
+                    TransState::NumericVariance(Box::default())
+                }
+            }
+            AggFunc::Corr
+            | AggFunc::CovarPop
+            | AggFunc::CovarSamp
+            | AggFunc::RegrAvgX
+            | AggFunc::RegrAvgY
+            | AggFunc::RegrSxx
+            | AggFunc::RegrSyy
+            | AggFunc::RegrSxy
+            | AggFunc::RegrSlope
+            | AggFunc::RegrIntercept
+            | AggFunc::RegrR2 => TransState::Regr(Box::default()),
+            AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor => TransState::Bits(None),
+            AggFunc::RangeIntersectAgg => TransState::RangeIntersect(None),
+            AggFunc::User => {
+                item.user.as_ref()?;
+                TransState::User(None)
+            }
+            AggFunc::ArrayAgg
+            | AggFunc::StringAgg
+            | AggFunc::JsonAgg
+            | AggFunc::JsonbAgg
+            | AggFunc::JsonObjectAgg
+            | AggFunc::JsonbObjectAgg
+            | AggFunc::RangeAgg => TransState::Values(Vec::new(), Vec::new()),
+            AggFunc::PercentileCont
+            | AggFunc::PercentileDisc
+            | AggFunc::Mode
+            | AggFunc::HypRank
+            | AggFunc::HypDenseRank
+            | AggFunc::HypPercentRank
+            | AggFunc::HypCumeDist => return None,
         })
+    }
+
+    /// Whether the transition function is strict: a NULL argument changes
+    /// nothing. A user function's strictness is its own (`Fold::add`).
+    fn strict(&self) -> bool {
+        !matches!(
+            self,
+            TransState::CountStar(_)
+                | TransState::User(_)
+                | TransState::Values(..)
+                | TransState::Sorted(_)
+        )
+    }
+
+    /// About the bytes of the state itself.
+    fn size(&self) -> usize {
+        std::mem::size_of::<TransState>()
+            + match self {
+                TransState::Sum(_) | TransState::Avg(_) => std::mem::size_of::<SumState>(),
+                TransState::NumericVariance(_) => {
+                    std::mem::size_of::<secantus_pgplan::numeric::NumericVariance>()
+                }
+                TransState::Regr(_) => std::mem::size_of::<aggregates::Regr>(),
+                _ => 0,
+            }
     }
 
     /// Advance over one row, whose expression slots are filled. Returns the
     /// bytes by which the state grew.
     fn advance(&mut self, item: &AggItem, row: &Document) -> PgWireResult<usize> {
-        if let TransState::CountStar(n) = self {
-            *n += 1;
+        let field = item.field.as_deref().unwrap_or_default();
+        match self {
+            TransState::CountStar(n) => {
+                *n += 1;
+                return Ok(0);
+            }
+            TransState::Sorted(input) => {
+                input.add(item, row)?;
+                return Ok(0);
+            }
+            TransState::Values(first, second) => {
+                // A stored timestamp's sub-millisecond part is beside it.
+                let v = secantus_pgplan::field_value(row, field);
+                let mut grew = std::mem::size_of::<Bson>() + stream_join::value_mem_bytes(&v);
+                first.push(v);
+                if let Some(field2) = item.field2.as_deref() {
+                    let v = secantus_pgplan::field_value(row, field2);
+                    grew += std::mem::size_of::<Bson>() + stream_join::value_mem_bytes(&v);
+                    second.push(v);
+                }
+                return Ok(grew);
+            }
+            TransState::User(fold) => {
+                let fold = user_fold(item, fold)?;
+                let before = stream_join::value_mem_bytes(fold.state());
+                fold.add(row.get(field).unwrap_or(&Bson::Null))
+                    .map_err(|e| PgHandler::err(&e))?;
+                let after = stream_join::value_mem_bytes(fold.state());
+                return Ok(after.saturating_sub(before));
+            }
+            _ => {}
+        }
+        // Every other transition function is strict.
+        if null_argument(item, row) {
             return Ok(0);
         }
-        // Every transition function below is strict: a NULL changes nothing.
-        let field = item.field.as_deref().unwrap_or_default();
-        let value = match row.get(field) {
-            None | Some(Bson::Null) => return Ok(0),
-            Some(v) => v,
+        let Some(value) = row.get(field) else {
+            return Ok(0);
         };
         match self {
-            TransState::CountStar(_) => {}
+            TransState::CountStar(_)
+            | TransState::Sorted(_)
+            | TransState::Values(..)
+            | TransState::User(_) => {}
             TransState::Count(n) => *n += 1,
             TransState::BoolAnd(b) => {
                 *b = Some(b.unwrap_or(true) && *value == Bson::Boolean(true));
@@ -238,6 +366,54 @@ impl TransState {
             }
             TransState::Sum(s) => s.add(false, value),
             TransState::Avg(s) => s.add(true, value),
+            TransState::Interval(count, total) => {
+                let added = match total.as_ref() {
+                    None => secantus_pgplan::interval_aggregate(&[value], false),
+                    Some(t) => secantus_pgplan::interval_aggregate(&[t, value], false),
+                };
+                *total = Some(
+                    added
+                        .unwrap_or_else(|| {
+                            Err(PlanError::Internal(format!("{value:?} is no interval")))
+                        })
+                        .map_err(|e| PgHandler::err(&e))?,
+                );
+                *count += 1;
+            }
+            TransState::FloatVariance(s) => {
+                if let Some(v) = aggregates::as_f64(value) {
+                    s.add(v)?;
+                }
+            }
+            TransState::NumericVariance(s) => match value {
+                Bson::Int32(i) => s.add(&i.to_string()),
+                Bson::Int64(i) => s.add(&i.to_string()),
+                other => {
+                    if let Some(text) = secantus_pgplan::numeric::numeric_text(other) {
+                        s.add(&text);
+                    }
+                }
+            },
+            TransState::Regr(s) => {
+                // `corr(y, x)`: the FIRST argument is the dependent one.
+                let x = item.field2.as_deref().and_then(|f| row.get(f));
+                if let (Some(y), Some(x)) =
+                    (aggregates::as_f64(value), x.and_then(aggregates::as_f64))
+                {
+                    s.add(y, x)?;
+                }
+            }
+            TransState::Bits(held) => {
+                *held = Some(aggregates::bit_step(item.func, held.as_ref(), value)?);
+            }
+            TransState::RangeIntersect(held) => {
+                let values: Vec<Bson> = held.take().into_iter().chain([value.clone()]).collect();
+                let ty = item.source_type.as_deref().unwrap_or_default();
+                *held = Some(
+                    secantus_pgplan::range_ops::range_intersect_agg(&values, ty)
+                        .map_err(|e| PgHandler::err(&e))?,
+                );
+            }
             TransState::Best(best) => {
                 // A timestamp is its date with its hidden sub-millisecond
                 // companion, as `compute_basic_aggregate` reads it.
@@ -277,15 +453,283 @@ impl TransState {
     }
 
     /// The aggregate's value (its final function).
-    fn value(&self, item: &AggItem) -> PgWireResult<Bson> {
+    fn value(self, item: &AggItem, interrupts: Interrupts<'_>) -> PgWireResult<Bson> {
         Ok(match self {
-            TransState::CountStar(n) | TransState::Count(n) => Bson::Int64(*n),
+            TransState::CountStar(n) | TransState::Count(n) => Bson::Int64(n),
             TransState::BoolAnd(b) | TransState::BoolOr(b) => b.map_or(Bson::Null, Bson::Boolean),
-            TransState::Best(v) => v.clone().unwrap_or(Bson::Null),
+            TransState::Best(v) | TransState::Bits(v) | TransState::RangeIntersect(v) => {
+                v.unwrap_or(Bson::Null)
+            }
             TransState::Sum(s) => s.sum(item)?,
             TransState::Avg(s) => s.avg()?,
+            TransState::Interval(_, None) => Bson::Null,
+            TransState::Interval(count, Some(total)) if item.func == AggFunc::Avg => {
+                secantus_pgplan::interval_mean(total, count).map_err(|e| PgHandler::err(&e))?
+            }
+            TransState::Interval(_, Some(total)) => total,
+            TransState::FloatVariance(s) => s.result(item.func),
+            TransState::NumericVariance(s) => {
+                let (sample, stddev) = aggregates::variance_kind(item.func);
+                s.result(sample, stddev)
+                    .map_or(Bson::Null, |t| aggregates::numeric_bson(&t))
+            }
+            TransState::Regr(s) => aggregates::regr_final(item.func, &s),
+            TransState::User(mut fold) => {
+                user_fold(item, &mut fold)?;
+                match (fold, item.user.as_ref()) {
+                    (Some(fold), Some(agg)) => fold
+                        .finish(agg, item.source_type.as_deref())
+                        .map_err(|e| PgHandler::err(&e))?,
+                    _ => Bson::Null,
+                }
+            }
+            TransState::Values(first, second) => values_aggregate(item, first, second)?,
+            TransState::Sorted(input) => input.value(item, interrupts)?,
         })
     }
+}
+
+/// A user aggregate's state, made the first time it is asked for: its
+/// initial condition may not be a value of its type.
+fn user_fold<'a>(
+    item: &AggItem,
+    fold: &'a mut Option<Box<secantus_pgplan::user_agg::Fold>>,
+) -> PgWireResult<&'a mut secantus_pgplan::user_agg::Fold> {
+    if fold.is_none() {
+        let agg = item.user.as_ref().ok_or_else(|| {
+            PgHandler::err(&PlanError::Internal("a user aggregate undefined".into()))
+        })?;
+        let new = secantus_pgplan::user_agg::Fold::new(agg, item.source_type.as_deref())
+            .map_err(|e| PgHandler::err(&e))?;
+        *fold = Some(Box::new(new));
+    }
+    fold.as_deref_mut()
+        .ok_or_else(|| PgHandler::err(&PlanError::Internal("a user aggregate's state".into())))
+}
+
+/// Whether an argument of `item` is NULL in `row`.
+fn null_argument(item: &AggItem, row: &Document) -> bool {
+    [item.field.as_deref(), item.field2.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|f| matches!(row.get(f), None | Some(Bson::Null)))
+}
+
+/// `array_agg` and the other aggregates of [`TransState::Values`], over the
+/// values in the order they arrived: FILTER, DISTINCT and ORDER BY are done.
+fn values_aggregate(item: &AggItem, first: Vec<Bson>, second: Vec<Bson>) -> PgWireResult<Bson> {
+    // `array_agg` of values that are neither padded nor arrays to check:
+    // they are its array, and no document is made of each.
+    let plain = item.source_type.as_deref().is_some_and(|t| {
+        !t.ends_with("[]") && t != "bpchar" && !secantus_pgplan::vectors::is_vector(t)
+    });
+    if item.func == AggFunc::ArrayAgg && plain {
+        return Ok(if first.is_empty() {
+            Bson::Null
+        } else {
+            Bson::Array(first)
+        });
+    }
+    let over = AggItem {
+        field: Some("v".into()),
+        expr: None,
+        field2: item.field2.as_ref().map(|_| "v2".into()),
+        expr2: None,
+        filter: None,
+        filter_field: None,
+        filter_expr: None,
+        order: Vec::new(),
+        distinct: false,
+        ..item.clone()
+    };
+    let mut second = second.into_iter();
+    let rows: Vec<Document> = first
+        .into_iter()
+        .map(|v| {
+            let mut d = Document::new();
+            d.insert("v", v);
+            if let Some(v2) = second.next() {
+                d.insert("v2", v2);
+            }
+            d
+        })
+        .collect();
+    compute_from_rows(&over, &rows)
+}
+
+/// The input of one group's DISTINCT, ordered or ordered-set aggregate,
+/// being sorted (`AggStatePerTrans.sortstates`): for each row the arguments
+/// and the sort's keys alone.
+pub(crate) struct SortedInput {
+    keys: Vec<OrderKey>,
+    runs: crate::external_sort::RunBuilder,
+    rows: usize,
+    /// The state its rows advance in order; `None` for an ordered-set
+    /// aggregate, whose final function reads them.
+    state: Option<TransState>,
+}
+
+/// The memory a [`SortedInput`] sorts in, past which it is on disk. A row
+/// of up to three values takes some 650 bytes decoded
+/// (`document_mem_bytes`), so this is about as many of them as PostgreSQL's
+/// `work_mem` holds (4 MB, some 90 bytes each): a sort it runs in memory,
+/// and so its order of ties, is one run here too.
+const SORTED_INPUT_RUN: usize = 32 << 20;
+
+/// The hidden sort key of DISTINCT argument `i`, where the argument's own
+/// value does not sort as its equality compares.
+fn distinct_key(i: usize) -> String {
+    format!("\u{1f}dk{i}")
+}
+
+/// An aggregate's arguments: each one's field and type.
+fn arguments(item: &AggItem) -> impl Iterator<Item = (usize, &str, &str)> {
+    [
+        (item.field.as_deref(), item.source_type.as_deref()),
+        (item.field2.as_deref(), item.source_type2.as_deref()),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, (f, ty))| Some((i, f?, ty.unwrap_or_default())))
+}
+
+impl SortedInput {
+    fn new(item: &AggItem, state: Option<TransState>) -> Self {
+        let mut keys: Vec<OrderKey> = item
+            .order
+            .iter()
+            .map(|k| OrderKey {
+                expr: None,
+                ..k.clone()
+            })
+            .collect();
+        if item.distinct {
+            // `transformDistinctClause`: every argument, after the ORDER BY.
+            keys.extend(arguments(item).map(|(i, field, ty)| OrderKey {
+                field: if secantus_pgplan::blank_insensitive_type(ty) {
+                    distinct_key(i)
+                } else {
+                    field.to_string()
+                },
+                ascending: true,
+                nulls: Nulls::Last,
+                jsonb: ty == "jsonb",
+                bpchar: false,
+                expr: None,
+            }));
+        }
+        SortedInput {
+            runs: crate::external_sort::RunBuilder::new(&keys, None, 256)
+                .with_run_bytes(SORTED_INPUT_RUN),
+            keys,
+            rows: 0,
+            state,
+        }
+    }
+
+    /// Add one row's arguments, whose slots are filled. A strict transition
+    /// function's NULLs are never sorted, nor are the NULLs of
+    /// `percentile_*` and `mode` (`ordered_set_transition`).
+    fn add(&mut self, item: &AggItem, row: &Document) -> PgWireResult<()> {
+        let strict = match &self.state {
+            Some(state) => state.strict(),
+            None => matches!(
+                item.func,
+                AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::Mode
+            ),
+        };
+        if strict && null_argument(item, row) {
+            return Ok(());
+        }
+        let mut out = Document::new();
+        // A stored timestamp's sub-millisecond part is beside it.
+        let mut copy = |field: &str| {
+            let Some(v) = row.get(field) else { return };
+            if matches!(v, Bson::DateTime(_)) {
+                let companion = secantus_pgplan::companion_field(field);
+                if let Some(us) = row.get(&companion) {
+                    out.insert(companion, us.clone());
+                }
+            }
+            out.insert(field, v.clone());
+        };
+        for (_, field, _) in arguments(item) {
+            copy(field);
+        }
+        for key in item.order.iter().filter(|k| k.expr.is_none()) {
+            copy(&key.field);
+        }
+        for key in &item.order {
+            if let Some(expr) = &key.expr {
+                let v =
+                    secantus_pgplan::sort_key_value(expr, row).map_err(|e| PgHandler::err(&e))?;
+                out.insert(key.field.clone(), v);
+            }
+        }
+        if item.distinct {
+            for (i, field, ty) in arguments(item) {
+                if secantus_pgplan::blank_insensitive_type(ty) {
+                    let v = secantus_pgplan::field_value(row, field);
+                    out.insert(distinct_key(i), secantus_pgplan::trim_bpchar_deep(v));
+                }
+            }
+        }
+        let bytes = stream_join::document_mem_bytes(&out);
+        self.rows += 1;
+        self.runs.push(out, bytes).map_err(sort_error)
+    }
+
+    /// `process_ordered_aggregate_single` / `_multi`, and the final function.
+    fn value(self, item: &AggItem, interrupts: Interrupts<'_>) -> PgWireResult<Bson> {
+        let SortedInput {
+            keys,
+            runs,
+            rows,
+            state,
+        } = self;
+        let mut sorted = runs.finish(0, None, None).map_err(sort_error)?;
+        let mut read = 0usize;
+        let mut next = || -> PgWireResult<Option<Document>> {
+            read += 1;
+            if read.is_multiple_of(4096) {
+                interrupts()?;
+            }
+            sorted.next_row().map_err(sort_error)
+        };
+        let Some(mut state) = state else {
+            return aggregates::ordered_set(item, rows, &mut next);
+        };
+        // The rows equal under the sort, which the equals of a DISTINCT are
+        // among: the first of each distinct identity (`typed_ident`)
+        // advances the state.
+        let mut seen = distinct_set::DistinctSet::<Vec<Option<Bson>>>::new();
+        let mut last: Option<Document> = None;
+        while let Some(row) = next()? {
+            if item.distinct {
+                if last
+                    .as_ref()
+                    .is_some_and(|l| compare_rows(l, &row, &keys) != Ordering::Equal)
+                {
+                    seen = distinct_set::DistinctSet::new();
+                }
+                let ident = arguments(item)
+                    .map(|(_, field, ty)| {
+                        typed_ident(&Some(secantus_pgplan::field_value(&row, field)), ty)
+                    })
+                    .collect();
+                if !seen.insert(ident) {
+                    continue;
+                }
+            }
+            state.advance(item, &row)?;
+            last = item.distinct.then_some(row);
+        }
+        state.value(item, interrupts)
+    }
+}
+
+fn sort_error(e: String) -> PgWireError {
+    PgHandler::user_error("XX000", format!("could not sort: {e}"))
 }
 
 /// Whether `item` reads a timestamp whose microseconds are a companion's.
@@ -299,6 +743,33 @@ fn reads_companion(item: &AggItem) -> bool {
 /// Every item's initial state, or `None` unless every one has one.
 pub(crate) fn initial_states(items: &[AggItem]) -> Option<Vec<TransState>> {
     items.iter().map(TransState::new).collect()
+}
+
+/// Whether every item has a state a hash table may hold one of per group:
+/// none sorts its input (`numOrderedAggs`).
+fn can_hash(items: &[AggItem]) -> bool {
+    items
+        .iter()
+        .all(|it| TransState::new(it).is_some_and(|s| !matches!(s, TransState::Sorted(_))))
+}
+
+/// One aggregate over a group's rows, whose slots are filled; `None` for
+/// one without a state.
+pub(crate) fn over_rows(item: &AggItem, rows: &[Document]) -> Option<PgWireResult<Bson>> {
+    let mut state = TransState::new(item)?;
+    let input = AggInput::new(std::slice::from_ref(item));
+    let mut run = || -> PgWireResult<()> {
+        for row in rows {
+            if input.kept(0, row) {
+                state.advance(item, row)?;
+            }
+        }
+        Ok(())
+    };
+    Some(match run() {
+        Ok(()) => state.value(item, &|| Ok(())),
+        Err(e) => Err(e),
+    })
 }
 
 /// A grouping's aggregates as they read their input rows: each one's FILTER
@@ -391,11 +862,12 @@ impl<'a> AggInput<'a> {
 /// BY, whose every key is in its set.
 pub(crate) fn state_values(
     agg: &secantus_pgplan::Aggregate,
-    states: &[TransState],
+    states: Vec<TransState>,
+    interrupts: Interrupts<'_>,
 ) -> PgWireResult<Vec<Bson>> {
     let mut vals = Vec::with_capacity(agg.items.len() + agg.groupings.len());
     for (item, state) in agg.items.iter().zip(states) {
-        vals.push(state.value(item)?);
+        vals.push(state.value(item, interrupts)?);
     }
     vals.extend(agg.groupings.iter().map(|_| Bson::Int32(0)));
     Ok(vals)
@@ -514,18 +986,7 @@ impl<'a> HashTable<'a> {
                         .flatten()
                         .map(|v| std::mem::size_of::<Bson>() + stream_join::value_mem_bytes(v))
                         .sum::<usize>()
-                        + states
-                            .iter()
-                            .map(|s| {
-                                std::mem::size_of::<TransState>()
-                                    + match s {
-                                        TransState::Sum(_) | TransState::Avg(_) => {
-                                            std::mem::size_of::<SumState>()
-                                        }
-                                        _ => 0,
-                                    }
-                            })
-                            .sum::<usize>();
+                        + states.iter().map(TransState::size).sum::<usize>();
                     self.keys.push(key);
                     self.states.push(states);
                     at
@@ -545,13 +1006,16 @@ impl<'a> HashTable<'a> {
     }
 
     /// The table's groups, and the partitions its spill wrote rows to.
-    fn finish(self) -> PgWireResult<(Groups, Vec<crate::grace_join::Spool>)> {
+    fn finish(
+        self,
+        interrupts: Interrupts<'_>,
+    ) -> PgWireResult<(Groups, Vec<crate::grace_join::Spool>)> {
         let agg = self.agg;
         let groups = self
             .keys
             .into_iter()
-            .zip(&self.states)
-            .map(|(key, states)| Ok((key, state_values(agg, states)?)))
+            .zip(self.states)
+            .map(|(key, states)| Ok((key, state_values(agg, states, interrupts)?)))
             .collect::<PgWireResult<Vec<_>>>()?;
         let spilled = self
             .spill
@@ -578,13 +1042,13 @@ impl PgHandler {
     /// A plain GROUP BY as PostgreSQL's HashAggregate runs it, holding each
     /// group's key and transition states and no row (see the module doc).
     /// `feed` hands over the input's rows. `None`, before anything is read,
-    /// when an aggregate has no state here.
+    /// when an aggregate has no state a hash table may hold (`can_hash`).
     pub(crate) fn hash_aggregate(
         &self,
         agg: &secantus_pgplan::Aggregate,
         feed: BatchFeed<'_>,
     ) -> PgWireResult<Option<HashedGroups>> {
-        if initial_states(&agg.items).is_none() {
+        if !can_hash(&agg.items) {
             return Ok(None);
         }
         let bound = group_in_memory_bytes();
@@ -624,7 +1088,7 @@ impl PgHandler {
         }
         fed?;
         let (rows, trailing_rows) = (table.rows, table.trailing_rows);
-        let (mut groups, spilled) = table.finish()?;
+        let (mut groups, spilled) = table.finish(&|| self.check_cancel())?;
         let mut batches: Vec<(crate::grace_join::Spool, u32)> =
             spilled.into_iter().map(|s| (s, 1)).collect();
         let any_spilled = !batches.is_empty();
@@ -641,7 +1105,7 @@ impl PgHandler {
                     table.add(row)?;
                 }
             }
-            let (more, spilled) = table.finish()?;
+            let (more, spilled) = table.finish(&|| self.check_cancel())?;
             groups.extend(more);
             batches.extend(spilled.into_iter().map(|s| (s, depth + 1)));
         }
@@ -717,8 +1181,8 @@ mod tests {
                 for r in &rows {
                     state.advance(it, r).unwrap();
                 }
-                let got = state.value(it).unwrap();
-                let want = compute_aggregate(it, &rows).unwrap();
+                let got = state.value(it, &|| Ok(())).unwrap();
+                let want = compute_from_rows(it, &rows).unwrap();
                 // As text: a NaN is not equal to itself.
                 assert_eq!(
                     format!("{got:?}"),
@@ -741,20 +1205,85 @@ mod tests {
             for r in &rows(&[Bson::Double(v), Bson::Double(v)]) {
                 state.advance(&it, r).unwrap();
             }
-            assert!(state.value(&it).is_err(), "{ty}");
+            assert!(state.value(&it, &|| Ok(())).is_err(), "{ty}");
         }
     }
 
-    /// The aggregates that read their rows whole have no state.
+    /// Only a `sum` or `avg` with arithmetic of its own has no state, and
+    /// only a state that sorts its input may not be hashed.
     #[test]
-    fn other_aggregates_have_no_state() {
-        assert!(TransState::new(&item(AggFunc::ArrayAgg, "int4")).is_none());
-        assert!(TransState::new(&item(AggFunc::StddevSamp, "int4")).is_none());
-        assert!(TransState::new(&item(AggFunc::Sum, "interval")).is_none());
+    fn which_aggregates_have_a_state_and_which_hash() {
         assert!(TransState::new(&item(AggFunc::Sum, "money")).is_none());
+        for (func, ty) in [
+            (AggFunc::ArrayAgg, "int4"),
+            (AggFunc::StddevSamp, "int4"),
+            (AggFunc::Sum, "interval"),
+        ] {
+            assert!(can_hash(&[item(func, ty)]), "{func:?}");
+        }
         let mut distinct = item(AggFunc::Count, "int4");
         distinct.distinct = true;
-        assert!(TransState::new(&distinct).is_none());
+        let set = item(AggFunc::Mode, "int4");
+        for it in [distinct, set] {
+            assert!(matches!(TransState::new(&it), Some(TransState::Sorted(_))));
+            assert!(!can_hash(&[it]));
+        }
+    }
+
+    /// A DISTINCT aggregate reads the first of each equal value, sorted,
+    /// however many runs its sort was written to; a NULL only where the
+    /// transition function is not strict.
+    #[test]
+    fn a_distinct_aggregate_reads_its_values_sorted() {
+        let mut it = item(AggFunc::ArrayAgg, "int4");
+        it.distinct = true;
+        // 300,000 rows are some 70 MB held: several runs.
+        let values: Vec<Bson> = (0..300_000)
+            .map(|i| Bson::Int32((i % 1000) * 7919 % 1000))
+            .chain([Bson::Null, Bson::Null])
+            .collect();
+        let want: Vec<Bson> = (0..1000).map(Bson::Int32).chain([Bson::Null]).collect();
+        let got = over_rows(&it, &rows(&values)).unwrap().unwrap();
+        assert_eq!(got, Bson::Array(want));
+        it.func = AggFunc::Count;
+        let got = over_rows(&it, &rows(&values)).unwrap().unwrap();
+        assert_eq!(got, Bson::Int64(1000));
+    }
+
+    /// Equal values whose text is not: a numeric's scale, a zero's sign, a
+    /// `bpchar`'s trailing blanks (also in an array, where a control
+    /// character sorts between the two spellings), a jsonb number's scale.
+    #[test]
+    fn a_distinct_aggregate_compares_by_value() {
+        let n = |t: &str| parse_numeric(t).unwrap();
+        let arr = |t: &str| Bson::Array(vec![t.into()]);
+        let cases: Vec<(&str, Vec<Bson>, i64)> = vec![
+            ("numeric", vec![n("1.5"), n("2"), n("1.50"), n("2.0")], 2),
+            (
+                "float8",
+                vec![
+                    Bson::Double(0.0),
+                    Bson::Double(f64::NAN),
+                    Bson::Double(-0.0),
+                    Bson::Double(f64::NAN),
+                ],
+                2,
+            ),
+            ("bpchar", vec!["a".into(), "a\t".into(), "a ".into()], 2),
+            ("bpchar[]", vec![arr("a"), arr("a\t"), arr("a ")], 2),
+            ("text", vec!["a".into(), "a\t".into(), "a ".into()], 3),
+            (
+                "jsonb",
+                vec!["1".into(), "\"a\"".into(), "1.0".into(), "[1]".into()],
+                3,
+            ),
+        ];
+        for (ty, values, want) in cases {
+            let mut it = item(AggFunc::Count, ty);
+            it.distinct = true;
+            let got = over_rows(&it, &rows(&values)).unwrap().unwrap();
+            assert_eq!(got, Bson::Int64(want), "{ty}");
+        }
     }
 
     /// A partition's rows spread over several partitions at the next depth.

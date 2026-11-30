@@ -1296,35 +1296,53 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **A select over a join whose order is searched, and some aggregates
-      over a join, still hold every joined row.** PostgreSQL holds a join's
-      inner side and an aggregate's transition states, never an input row
-      (a DISTINCT aggregate sorts its input within `work_mem`, on disk past
-      it). Every aggregate with a transition state (`agg_state.rs`:
-      `count`, `min` / `max`, `bool_and` / `bool_or`, a numeric `sum` /
-      `avg`, each with any argument and FILTER) now holds no row, grouped
-      or not, over a streamed join or plain subqueries over one. Still
-      held, each measured on a fresh debug server (2026-11-30):
-      - An aggregate with no state there, computed from its rows by
-        `compute_aggregate`: `stddev(e.a)` over the 194,950 rows of
-        `e.a > f.a` (2,000 x 100) rose 284 MB, and so for the other
-        families of `aggregates.rs`, each of which needs its own
-        transition function. A GROUP BY with one holds its input up to
-        64 MB ENCODED (`grouped_in_bounded_memory_from`).
-      - `count(distinct e.a)` over the same join (+107 MB): DISTINCT, and
-        an aggregate's own ORDER BY, need the sort `nodeAgg.c` gives them.
-      - A plain select over a join whose order is searched
-        (`three_table_plan`), which `prepared_join_rows` declines to
-        stream: the chain `e join e e3 on e.a < e3.a join zs on e3.a >
-        zs.a` over 200 and 10 analysed rows rose 234 MB for 198,835 rows.
-        RP-919's `test_a_chain_of_inequality_joins_runs_in_the_searched_order`
-        builds 4,994,835 (3.6 GB) to read five.
-      Also slow, not only large: `count(*)` over that chain's 4,994,835
-      rows rises 5 MB but takes 48 s in a debug build, where PostgreSQL
-      takes 0.4 s. A narrow join hands on all the rows 256 left rows make
-      at once, so 400,000 rows of 200 matches each rose 47 MB.
-      Verify: tests/backlog/test_rp_join_memory.py::test_an_aggregate_without_a_state_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_distinct_aggregate_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_select_over_a_searched_join_does_not_hold_its_rows
+- [ ] **A sort over a join, and an aggregate's collected values, still hold
+      far more memory than PostgreSQL does.** No aggregate but `sum(money)`
+      holds an input row: each has a transition state (`agg_state.rs`), one
+      with DISTINCT or an ORDER BY sorts its arguments alone, on disk past
+      32 MB, and a join of three to eight tables whose order is searched
+      streams its last join to a select with no LIMIT or ORDER BY and to an
+      aggregate. Still held, each measured on a fresh debug server
+      (2026-11-30):
+      - A select's ORDER BY over a join. A run is 16 MB of rows counted
+        ENCODED (`RunBuilder`, `try_stream_join_select`), about fifteen
+        times that decoded: the 194,950 rows of `e.a > f.a` (2,000 x 100)
+        sorted in memory rose 224 MB. PostgreSQL sorts them on disk
+        (`external merge`, 3,448 kB). A run counted decoded must still hold
+        as many rows as PostgreSQL's `work_mem` does (about 47,000 narrow
+        ones), or ties it leaves where its quicksort does would move.
+      - A select over a searched join with an ORDER BY or a LIMIT, read
+        whole: the chain `e join e e3 on e.a < e3.a join zs on e3.a > zs.a`
+        over 200 and 10 rows rose 236 MB under `ORDER BY e.a`. Its LIMIT is
+        planned apart (`GENERAL_JOIN_LIMIT`).
+      - The values `array_agg`, `string_agg`, `json_agg` and the other
+        aggregates of `TransState::Values` collect, decoded, and copied by
+        the function over them (`array_length(array_agg(e.a), 1)` +110 MB,
+        `string_agg` +120 MB, `json_agg` +162 MB). PostgreSQL's
+        `array_agg` keeps a Datum of 8 bytes for each, and the other two
+        their text.
+      - `sum(money)`, the one aggregate with no state (+119 MB).
+      - A searched join's inputs: every join below its last is held, as is
+        all of a full merge or a merge right join, whose rows are placed
+        once all are made, and all of a nested loop over a parameterized
+        join. A narrow join hands on all the rows 256 left rows make at
+        once, so 400,000 rows of 200 matches each rose 47 MB.
+      Also slow, not only large: `count(*)` over that chain of 2,000 and 10
+      rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
+      takes 0.4 s.
+      Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
+
+- [ ] **`CREATE AGGREGATE` refuses a schema-qualified state function.**
+      `create aggregate rp1.sumsq(int) (sfunc = rp1.addsq, stype = int,
+      initcond = '0')` is 42883 (`function rp1.addsq(integer, integer) does
+      not exist`) for a function that exists; PostgreSQL 15.20 creates the
+      aggregate, and `rp1.sumsq` of 1, 2, 3 is 14. `user_agg.rs` finds a
+      state or final function by its bare name (`user_fn`), so it works
+      only unqualified, with the schema on the `search_path`. Found working
+      RP-1227 (2026-11-30).
+      Verify: tests/backlog/test_rp_aggregate_states.py::test_create_aggregate_takes_a_qualified_state_function
+      Backlog-ID: RP-1513
 
 ## Found by a CI run (2026-11-07)
 
@@ -2527,8 +2545,13 @@ a regression test.
       3): the module's server of `test_rp_found_rp1085.py`, 6 errors beside
       655 passes, no crash report. With `test_rp_found_rp1222.py` at `-n 3`
       it then passed 3 of 3, and a start takes 2.95 s without RP-1222's
-      change and 3.01 s with it (medians of 6, interleaved). Found while
-      working RP-1158.
+      change and 3.01 s with it (medians of 6, interleaved). Seen a fourth
+      time while working RP-1227 (2026-11-30, the M1, 8,424 tests of the
+      slice, differential and backlog files at `-n 3`, load average about
+      3): `own_pg` of `test_rp_join_memory.py`'s ordered-set test, 1 error
+      beside 8,420 passes. It passes alone, and 25 starts on empty stores
+      took 2.72 s (median) and 3.35 s (the longest) with RP-1227's change.
+      Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 

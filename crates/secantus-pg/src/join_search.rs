@@ -183,6 +183,26 @@ pub(crate) fn with_join_where<T>(
     out
 }
 
+/// Run `f`, what consumes a join source's rows as they are made, outside
+/// the context [`with_join_where`] gave it: a join `f` runs (a subquery in
+/// the select above) has a WHERE and a projection of its own.
+pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
+    let spans_equality = WHERE_SPANS_EQUALITY.with(std::cell::Cell::take);
+    let span_aliases = WHERE_SPAN_ALIASES.with(std::cell::RefCell::take);
+    let filters = WHERE_FILTERS.with(std::cell::RefCell::take);
+    let equalities = WHERE_EQUALITIES.with(std::cell::RefCell::take);
+    let consts = WHERE_CONST_KEYS.with(std::cell::RefCell::take);
+    let needed = NEEDED.with(std::cell::RefCell::take);
+    let out = with_projection(None, f);
+    WHERE_SPANS_EQUALITY.with(|c| c.set(spans_equality));
+    WHERE_SPAN_ALIASES.with(|c| *c.borrow_mut() = span_aliases);
+    WHERE_FILTERS.with(|c| *c.borrow_mut() = filters);
+    WHERE_EQUALITIES.with(|c| *c.borrow_mut() = equalities);
+    WHERE_CONST_KEYS.with(|c| *c.borrow_mut() = consts);
+    NEEDED.with(|n| *n.borrow_mut() = needed);
+    out
+}
+
 /// One table of the three.
 pub(crate) struct Base {
     alias: String,
@@ -1798,8 +1818,26 @@ impl PgHandler {
         if limit.is_some() {
             return Ok(None);
         }
+        let mut rows = Vec::new();
+        let ran = self.three_table_rows(node, &mut |docs| {
+            rows.extend(docs);
+            Ok(true)
+        })?;
+        Ok(ran.then_some(rows))
+    }
+
+    /// [`PgHandler::three_table_join`] with no LIMIT, its rows handed to
+    /// `emit` as its second join makes them: the first join's are held, and
+    /// the second's only where its method places them once all are made
+    /// (`run_step_into`). `false`, with nothing handed on, where it picks
+    /// no plan.
+    pub(crate) fn three_table_rows(
+        &self,
+        node: &JoinNode,
+        emit: &mut dyn FnMut(Vec<Document>) -> PgWireResult<bool>,
+    ) -> PgWireResult<bool> {
         let Some(plan) = self.three_table_plan(node) else {
-            return Ok(None);
+            return Ok(false);
         };
         let chain = right_chain(node);
         let node = chain.as_ref().unwrap_or(node);
@@ -1810,7 +1848,7 @@ impl PgHandler {
             ..
         } = node
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let JoinNode::Join {
             left: x_node,
@@ -1819,7 +1857,7 @@ impl PgHandler {
             ..
         } = lower.as_ref()
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let nodes = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
         let mut inputs: Vec<Option<Input>> = Vec::new();
@@ -1848,14 +1886,14 @@ impl PgHandler {
             on(plan.first_step.on),
         )?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         // The WHERE's join filters on the first pair, evaluated as it makes
         // its rows (the WHERE above still decides every row).
         let filters = WHERE_FILTERS.with(|c| c.borrow().clone());
         for &i in &plan.first_filters {
             let Some(f) = filters.get(i) else {
-                return Ok(None);
+                return Ok(false);
             };
             let mut kept = Vec::with_capacity(joined.rows.len());
             for d in joined.rows {
@@ -1881,35 +1919,38 @@ impl PgHandler {
         } else {
             (third, joined)
         };
-        let Some(joined) = self.run_step(
+        // The ONs a derived clause stood in for decide every row.
+        let ons: Vec<&secantus_pgplan::ColumnExpr> = plan
+            .second_step
+            .filters
+            .iter()
+            .filter_map(|f| on(Some(*f)))
+            .collect();
+        let ran = self.run_step_into(
             &plan.second_step,
             a,
             b,
             a_type,
             b_type,
             on(plan.second_step.on),
-        )?
-        else {
-            return Ok(None);
-        };
-        // The ONs a derived clause stood in for decide every row.
-        let mut rows = joined.rows;
-        for f in &plan.second_step.filters {
-            if let Some(expr) = on(Some(*f)) {
-                let mut kept = Vec::with_capacity(rows.len());
-                for d in rows {
-                    let keep = matches!(
-                        secantus_pgplan::apply_row_expr(expr, &d).map_err(|e| Self::err(&e))?,
-                        Bson::Boolean(true)
-                    );
-                    if keep {
-                        kept.push(d);
+            &mut |mut rows| {
+                for expr in &ons {
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for d in rows {
+                        let keep = matches!(
+                            secantus_pgplan::apply_row_expr(expr, &d).map_err(|e| Self::err(&e))?,
+                            Bson::Boolean(true)
+                        );
+                        if keep {
+                            kept.push(d);
+                        }
                     }
+                    rows = kept;
                 }
-                rows = kept;
-            }
-        }
-        Ok(Some(rows))
+                emit(rows)
+            },
+        )?;
+        Ok(ran.is_some())
     }
 
     /// One join of a planned order: `a` and `b` put in the order `step`'s
@@ -1918,12 +1959,36 @@ impl PgHandler {
     pub(crate) fn run_step(
         &self,
         step: &Step,
+        a: Input,
+        b: Input,
+        a_type: Option<String>,
+        b_type: Option<String>,
+        on: Option<&secantus_pgplan::ColumnExpr>,
+    ) -> PgWireResult<Option<Input>> {
+        let mut rows = Vec::new();
+        let keys = self.run_step_into(step, a, b, a_type, b_type, on, &mut |docs| {
+            rows.extend(docs);
+            Ok(true)
+        })?;
+        Ok(keys.map(|keys| Input { rows, keys }))
+    }
+
+    /// [`PgHandler::run_step`], its rows handed to `emit` a bounded number
+    /// at a time as they are made (`false` stops); its rows' keys. Those of
+    /// a full merge or a merge right join are placed once all are made, so
+    /// they are held first. Where it answers `None` it has handed on
+    /// nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_step_into(
+        &self,
+        step: &Step,
         mut a: Input,
         mut b: Input,
         a_type: Option<String>,
         b_type: Option<String>,
         on: Option<&secantus_pgplan::ColumnExpr>,
-    ) -> PgWireResult<Option<Input>> {
+        emit: &mut dyn FnMut(Vec<Document>) -> PgWireResult<bool>,
+    ) -> PgWireResult<Option<Vec<String>>> {
         let a_first = (step.a_key.clone(), step.b_key.clone());
         let b_first = (step.b_key.clone(), step.a_key.clone());
         // Several clauses: every key, sorted on in clause order and matched
@@ -1932,7 +1997,7 @@ impl PgHandler {
             if step.desc || step.nulls_first {
                 return Ok(None);
             }
-            return self.run_step_on_keys(step, a, b, on);
+            return self.run_step_on_keys(step, a, b, on, emit);
         }
         // A descending merge: an inner, LEFT or right one. A full merge
         // places its unmatched rows by the ascending order
@@ -2111,8 +2176,11 @@ impl PgHandler {
             let mut outer_rows: Vec<Option<Document>> = outer.rows.into_iter().map(Some).collect();
             let mut inner_rows: Vec<Option<Document>> = inner.rows.into_iter().map(Some).collect();
             let equi = [(outer_key, inner_key)];
-            let mut out = Vec::new();
+            let mut stopped = false;
             for batch in batches {
+                if stopped {
+                    break;
+                }
                 let probed: Vec<Document> = batch
                     .outer
                     .iter()
@@ -2139,13 +2207,12 @@ impl PgHandler {
                     },
                     table,
                     &mut |docs| {
-                        out.extend(docs);
-                        Ok(true)
+                        stopped = !emit(docs)?;
+                        Ok(!stopped)
                     },
                 )?;
             }
-            let keys = outer.keys.into_iter().chain(inner.keys).collect();
-            return Ok(Some(Input { rows: out, keys }));
+            return Ok(Some(outer.keys.into_iter().chain(inner.keys).collect()));
         }
         // A hash table split into batches joins each outer row in its key's
         // batch: batch 0's as the outer side is read, every later batch's
@@ -2194,7 +2261,8 @@ impl PgHandler {
             None
         };
         let (fill_outer, fill_inner) = (outer_key.clone(), inner_key.clone());
-        let mut outer_rows = Some(outer.rows);
+        let merge_right = matches!(step.method, JoinMethod::MergeRightB { .. });
+        let mut outer_rows = outer.rows.into_iter();
         let mut out = Vec::new();
         // Where the last batch begins: a FULL join's last is the inner rows
         // nothing matched.
@@ -2206,14 +2274,12 @@ impl PgHandler {
             &[],
             &outer.keys,
             &inner.keys,
-            &mut |sink| {
-                if let Some(rows) = outer_rows.take() {
-                    sink(rows)?;
-                }
-                Ok(())
-            },
+            &mut |sink| feed_chunks(&mut outer_rows, sink),
             inner.rows,
             &mut |docs| {
+                if !merge_full && !merge_right {
+                    return emit(docs);
+                }
                 last = out.len();
                 out.extend(docs);
                 Ok(true)
@@ -2223,16 +2289,30 @@ impl PgHandler {
             let tail = out.split_off(last);
             out = crate::merge_full_place(out, tail, &fill_outer, &fill_inner, inner_max.as_ref());
         }
-        if matches!(step.method, JoinMethod::MergeRightB { .. }) {
+        if merge_right {
             out = merge_right_fill(out, &step.b_key, &step.a_key, step.desc, step.nulls_first);
         }
-        let keys = outer.keys.into_iter().chain(inner.keys).collect();
-        Ok(Some(Input { rows: out, keys }))
+        feed_chunks(&mut out.into_iter(), emit)?;
+        Ok(Some(outer.keys.into_iter().chain(inner.keys).collect()))
+    }
+}
+
+/// Hand `rows` to `sink` some at a time, until it stops.
+pub(crate) fn feed_chunks(
+    rows: &mut std::vec::IntoIter<Document>,
+    sink: &mut dyn FnMut(Vec<Document>) -> PgWireResult<bool>,
+) -> PgWireResult<()> {
+    const CHUNK: usize = 256;
+    loop {
+        let chunk: Vec<Document> = rows.by_ref().take(CHUNK).collect();
+        if chunk.is_empty() || !sink(chunk)? {
+            return Ok(());
+        }
     }
 }
 
 impl PgHandler {
-    /// [`PgHandler::run_step`] for a join on several clauses (`step.extra`):
+    /// [`PgHandler::run_step_into`] for a join on several clauses (`step.extra`):
     /// an inner or LEFT merge join with each side sorted on all its keys,
     /// or an inner hash join; anything else is not modelled (`None`).
     fn run_step_on_keys(
@@ -2241,7 +2321,8 @@ impl PgHandler {
         mut a: Input,
         mut b: Input,
         on: Option<&secantus_pgplan::ColumnExpr>,
-    ) -> PgWireResult<Option<Input>> {
+        emit: &mut dyn FnMut(Vec<Document>) -> PgWireResult<bool>,
+    ) -> PgWireResult<Option<Vec<String>>> {
         if step.batches.is_some() {
             return Ok(None);
         }
@@ -2269,8 +2350,7 @@ impl PgHandler {
             (a, b, a_keys, b_keys)
         };
         let equi: Vec<(String, String)> = outer_keys.into_iter().zip(inner_keys).collect();
-        let mut outer_rows = Some(outer.rows);
-        let mut out = Vec::new();
+        let mut outer_rows = outer.rows.into_iter();
         self.join_rows_core(
             kind,
             on,
@@ -2278,20 +2358,11 @@ impl PgHandler {
             &[],
             &outer.keys,
             &inner.keys,
-            &mut |sink| {
-                if let Some(rows) = outer_rows.take() {
-                    sink(rows)?;
-                }
-                Ok(())
-            },
+            &mut |sink| feed_chunks(&mut outer_rows, sink),
             inner.rows,
-            &mut |docs| {
-                out.extend(docs);
-                Ok(true)
-            },
+            emit,
         )?;
-        let keys = outer.keys.into_iter().chain(inner.keys).collect();
-        Ok(Some(Input { rows: out, keys }))
+        Ok(Some(outer.keys.into_iter().chain(inner.keys).collect()))
     }
 }
 
