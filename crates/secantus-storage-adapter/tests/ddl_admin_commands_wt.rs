@@ -606,6 +606,17 @@ fn stats_have_mongods_shape() {
             .get_str("uri")
             .unwrap()
             .starts_with("statistics:table:index-"));
+        // Each table's own statistics, by category (RM-040): the numbers are
+        // the table's, not the connection's.
+        for table in [wt, id_table] {
+            let inserts = table.get_document("cursor").unwrap();
+            assert_eq!(inserts.get_i32("insert calls"), Ok(2), "{inserts}");
+            let checkpoint = table.get_document("checkpoint").unwrap();
+            assert!(
+                checkpoint.contains_key("checkpoint has acquired a snapshot for its transaction")
+            );
+            assert!(!table.contains_key("error"));
+        }
         assert_eq!(coll.get_i32("count"), Ok(2));
         // An empty capped collection still has its `_id` index.
         let capped = dispatch_full(&doc! { "collStats": "k" }, c);

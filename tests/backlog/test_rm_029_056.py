@@ -319,10 +319,11 @@ _TABLE_STATISTICS = (
 )
 
 
-@pytest.mark.backlog("RM-040")
+@pytest.mark.backlog_fixed("RM-040")
 def test_coll_stats_lists_a_tables_statistics(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's `collStats` lists, beside a table's `creationString`,
-    the WiredTiger statistics of the collection's table and of each index's."""
+    the WiredTiger statistics of the collection's table and of each index's.
+    This server listed none."""
     shapes = []
     for client in (mongod, rust_mongo):
         db = _fresh(client, "rm040st")
