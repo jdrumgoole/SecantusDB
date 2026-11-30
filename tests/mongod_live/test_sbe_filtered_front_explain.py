@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from bson import MaxKey, MinKey
 
 from tests.backlog.opdebug import no_timed_yields
 from tests.mongod_live.conftest import same
@@ -27,9 +28,12 @@ DOCS = (
     + [{"a": [1, 7]}, {"a": [[5]]}, {"x": 1}, {"a": float("nan")}, {"a": "str"}]
     + [{"a": None}, {"d": [{"e": 3}, {"e": 50}]}]
     + [{"d": 5}, {"d": {"e": None}}, {"d": [1, {"e": None}]}, {"d": {"e": {"f": None}}}]
+    + [{"a": MinKey()}, {"a": MaxKey()}, {"d": {"e": {"f": [1]}}}, {"d": [{"e": [2]}]}]
 )
 
 COUNT = {"$count": "n"}
+
+SELF_JOIN = {"$lookup": {"from": "c", "localField": "b", "foreignField": "s", "as": "o"}}
 
 PIPELINES = [
     [COUNT],
@@ -151,6 +155,31 @@ PIPELINES = [
     [{"$match": {"$nor": [{"a": {"$in": [2, 1]}}]}}, COUNT],
     [{"$match": {"a": {"$not": {"$in": [2, 1]}}}}, COUNT],
     [{"$match": {"a": {"$nin": [1, 2]}, "$nor": [{"a": {"$in": [3, 4]}}, {"b": 1}]}}, COUNT],
+    # RM-071 (2026-11-30): a `$type`, and a `$size`, whose last field is
+    # read whole, as that of a `$type` taking arrays is.
+    [{"$match": {"a": {"$type": "int"}}}, COUNT],
+    [{"$match": {"a": {"$type": ["number", "string"]}}}, COUNT],
+    [{"$match": {"a": {"$type": [16.0, 16, "number"]}}}, COUNT],
+    [{"$match": {"a": {"$type": "array"}}}, COUNT],
+    [{"$match": {"a": {"$type": ["int", "array"]}}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"a": {"$type": ["minKey", "maxKey"]}}}, COUNT],
+    [{"$match": {"a": {"$type": "minKey"}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$type": "int"}}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$type": ["array", "null"]}}}}, COUNT],
+    [{"$match": {"d.e": {"$type": "int"}}}, COUNT],
+    [{"$match": {"d.e.f": {"$type": "array"}}}, COUNT],
+    [{"$match": {"a": {"$size": 2}}}, COUNT],
+    [{"$match": {"a": {"$size": 1.0}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$size": 2}}}}, COUNT],
+    [{"$match": {"d.e": {"$size": 1}}}, COUNT],
+    [{"$match": {"d.e.f": {"$size": 1}, "b": {"$gt": 0}}}, COUNT],
+    [{"$match": {"a": {"$type": "array", "$size": 1}}}, {"$limit": 1}, COUNT],
+    [{"$match": {"$or": [{"a": {"$size": 1}}, {"d.e": {"$type": 4}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$size": 1}}, {"a": {"$type": "int"}}]}}, COUNT],
+    # ... and the frames they leave a `$lookup`'s local key.
+    [{"$match": {"a": {"$type": "int"}}}, SELF_JOIN],
+    [{"$match": {"a": {"$size": 2}}}, SELF_JOIN],
+    [{"$match": {"d.e": {"$type": "array"}}}, SELF_JOIN],
 ]
 
 

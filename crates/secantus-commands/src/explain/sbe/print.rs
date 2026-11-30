@@ -206,7 +206,8 @@ fn expr(e: &Expr, out: &mut Out) {
         Expr::TypeMatch(e, mask) => {
             out.push("typeMatch(");
             expr(e, out);
-            out.push(&format!(", {mask})"));
+            // The mask is an int32: MaxKey's bit is its sign.
+            out.push(&format!(", {})", *mask as i32));
         }
         Expr::ConvertInt32(e) => {
             out.push("convert ( ");

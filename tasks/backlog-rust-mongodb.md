@@ -1963,9 +1963,12 @@ What is left, all on the RUST MongoDB server:
       `$addToSet`, and at most one distinct dotted path; and the `limit 0`
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
-      `exists(getField(...))` on a dotted path, since 2026-11-28). Still the
-      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`, a regex, a `$mod`, a `$size`, a
-      `$type`, the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
+      `exists(getField(...))` on a dotted path, since 2026-11-28), and a
+      `$type` and a `$size` (and the `$not` of either, since 2026-11-30). Still the
+      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`,
+      a regex, a `$mod` (measured 2026-11-30, the leaf traversed:
+      `((mod(convert ( trunc(move(l2.0)), int64), 2ll) == 1ll) ?: false)`;
+      mongod keeps the `$bits*` tests classic too), the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
@@ -1993,6 +1996,16 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
+- [ ] **`explain` of a filter that does not parse is not refused as the
+      command is.** For `$size` of -1, 1.5 or 2147483648 and `$type: []`,
+      mongod 8.2.11 gives `explain` the command's own error (2 `Failed to
+      parse $size. ...`, 9 `a must match at least one type`); this server's
+      `find` and `aggregate` do too, but its explain of the `find` answers 2
+      `unsupported or invalid query filter` (`find.rs`) and of an aggregate
+      whose `$match` holds the filter before a `$count`, a plan. Found
+      2026-11-30 working RM-071.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm071_explain.py::test_explain_refuses_a_bad_filter_as_the_command_does
+      Backlog-ID: RM-911
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},

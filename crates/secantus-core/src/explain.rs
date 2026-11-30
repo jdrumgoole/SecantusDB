@@ -153,43 +153,35 @@ fn bit_positions(arg: &Bson) -> Bson {
     Bson::Array(out)
 }
 
-/// `$type`'s argument as mongod echoes it: a sorted list of BSON codes.
-fn type_codes(spec: &Bson) -> Bson {
-    let values: Vec<Bson> = match spec {
-        Bson::Array(a) => a.clone(),
-        other => vec![other.clone()],
+/// `$type`'s argument as mongod echoes it (`MatcherTypeSet`): `"number"`
+/// first, then the set of BSON codes, each once and in order (measured
+/// 8.2.11, 2026-11-30: `[2, 2]` is `[2]`, `[16.0, "number"]` `["number",
+/// 16]`).
+pub fn type_codes(spec: &Bson) -> Bson {
+    let values = match spec {
+        Bson::Array(a) => a.as_slice(),
+        other => std::slice::from_ref(other),
     };
-    let mut mapped: Vec<Bson> = Vec::with_capacity(values.len());
-    for v in &values {
-        match v {
-            Bson::String(s) => match type_alias_code(s) {
-                Some(code) => mapped.push(Bson::Int32(code)),
-                // `"number"` has no single code; mongod keeps the alias.
-                None => mapped.push(v.clone()),
-            },
-            other => mapped.push(other.clone()),
+    let mut aliases: Vec<Bson> = Vec::new();
+    let mut codes: Vec<Bson> = Vec::new();
+    for v in values {
+        let code = match v {
+            Bson::String(s) => type_alias_code(s).map(Bson::Int32),
+            Bson::Double(d) if d.fract() == 0.0 => Some(Bson::Int32(*d as i32)),
+            Bson::Int64(n) => Some(i32::try_from(*n).map_or(Bson::Int64(*n), Bson::Int32)),
+            other => Some(other.clone()),
+        };
+        match code {
+            Some(code) => codes.push(code),
+            // `"number"` has no single code; mongod keeps the alias.
+            None => aliases.push(v.clone()),
         }
     }
-    let strings: Vec<Bson> = mapped
-        .iter()
-        .filter(|v| matches!(v, Bson::String(_)))
-        .cloned()
-        .collect();
-    let mut numeric: Vec<Bson> = mapped
-        .iter()
-        .filter(|v| !matches!(v, Bson::String(_)))
-        .cloned()
-        .collect();
-    if !strings.is_empty() && !numeric.is_empty() {
-        // Not measured (mongod may interleave); pass the input order through
-        // rather than assert an order nobody probed.
-        return Bson::Array(mapped);
-    }
-    if !strings.is_empty() {
-        return Bson::Array(strings);
-    }
-    numeric.sort_by_key(bson_as_i64);
-    Bson::Array(numeric)
+    codes.sort_by_key(bson_as_i64);
+    codes.dedup();
+    aliases.dedup();
+    aliases.extend(codes);
+    Bson::Array(aliases)
 }
 
 fn bson_as_i64(v: &Bson) -> i64 {
