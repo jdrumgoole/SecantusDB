@@ -226,7 +226,8 @@ pub struct Index {
     /// `btcostestimate`'s `indexCorrelation`: the leading column's ANALYZE
     /// correlation (three quarters of it for an index of several columns);
     /// 0 with no statistics. `None` where ANALYZE measured it in an order
-    /// not modelled (text, in the reference's locale): the scan is then
+    /// not the column's (a string in a collation that does not compare by
+    /// bytes): the scan is then
     /// priced only where `cost_index`'s heap I/O does not depend on it
     /// (RP-1070).
     pub correlation: Option<f64>,

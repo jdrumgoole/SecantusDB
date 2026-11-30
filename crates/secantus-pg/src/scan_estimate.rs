@@ -2124,6 +2124,11 @@ impl PgHandler {
         let Some(key) = self.analysed_key(&leaf.table, &field) else {
             return ParamFound::Unmodelled;
         };
+        // The clause's collation, which an index must share, turns on its
+        // other operand too, which a bound does not carry.
+        if Self::column_collation(&key.column).is_some() {
+            return ParamFound::Unmodelled;
+        }
         let own: Vec<_> = clauses.iter().filter(|(f, ..)| *f == field).collect();
         let column = &own[0].1;
         let bounds: Vec<bool> = own
@@ -5382,6 +5387,7 @@ impl PgHandler {
             one_row,
             above: width.3,
             pg_type: col.pg_type.clone(),
+            collation: Self::column_collation(col),
             stats: (nd, null_frac, mcv),
             unique,
             tuples,
@@ -5501,7 +5507,7 @@ impl PgHandler {
         let correlations = pt
             .analyzed
             .as_ref()
-            .map(|stats| Self::stats_correlations(&pt.def, stats));
+            .map(|stats| self.stats_correlations(&pt.def, stats));
         let mut found: Option<costsize::Index> = None;
         for ix in &mut indexes {
             // An index holding it at the other position is a path not
@@ -5537,11 +5543,9 @@ impl PgHandler {
                 None => 0.0,
             };
             ix.correlation = Some(if ix.columns.len() > 1 { c * 0.75 } else { c });
-            if !ix.unique {
-                if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
-                    ix.pages = pages;
-                    ix.height = height;
-                }
+            if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
+                ix.pages = pages;
+                ix.height = height;
             }
             found = Some(ix.clone());
         }
@@ -5950,7 +5954,7 @@ impl PgHandler {
         }
         let mut named = Vec::new();
         filter_fields(filter, &mut named)?;
-        let correlations = Self::stats_correlations(&pt.def, stats);
+        let correlations = self.stats_correlations(&pt.def, stats);
         let mut serving = Vec::new();
         for ix in &mut indexes {
             if !named.iter().any(|f| ix.columns.contains(f)) {
@@ -5972,11 +5976,9 @@ impl PgHandler {
             }
             let c = correlations.get(&lead).copied().flatten()?;
             ix.correlation = Some(if ix.columns.len() > 1 { c * 0.75 } else { c });
-            if !ix.unique {
-                if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
-                    ix.pages = pages;
-                    ix.height = height;
-                }
+            if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
+                ix.pages = pages;
+                ix.height = height;
             }
             // The primary key is listed both as the SQL key and as the
             // storage's own `_id` index: one relation in PostgreSQL.
@@ -6201,7 +6203,7 @@ impl PgHandler {
                 .map(|r| r.name.clone())
         };
         let index_sel = |f: &str| w.index_selectivity.get(f).copied();
-        let correlations = Self::stats_correlations(&pt.def, stats);
+        let correlations = self.stats_correlations(&pt.def, stats);
         let correlation_of = |f: &str| -> Option<Option<f64>> {
             if pt.analyzed.is_none() {
                 return Some(Some(0.0));
@@ -6258,13 +6260,10 @@ impl PgHandler {
                         } else {
                             c
                         });
-                        if !ordered.unique {
-                            if let Some(Some((pages, height))) =
-                                self.dedup_index_size(table, &ordered)
-                            {
-                                ordered.pages = pages;
-                                ordered.height = height;
-                            }
+                        if let Some(Some((pages, height))) = self.dedup_index_size(table, &ordered)
+                        {
+                            ordered.pages = pages;
+                            ordered.height = height;
                         }
                         // The primary key is listed both as the SQL key and
                         // as the storage's own `_id` index: one relation.
@@ -6323,16 +6322,14 @@ impl PgHandler {
             if only {
                 ix.visible = pt.allvisfrac;
             }
-            // A correlation measured in an order not modelled (text) is
+            // A correlation measured in an order not the column's is
             // unknown: the scan is priced only where it does not matter
             // (`costsize::Index::correlation`, RP-1070).
             let c = correlation_of(&lead)?;
             ix.correlation = c.map(|c| if ix.columns.len() > 1 { c * 0.75 } else { c });
-            if !ix.unique {
-                if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
-                    ix.pages = pages;
-                    ix.height = height;
-                }
+            if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
+                ix.pages = pages;
+                ix.height = height;
             }
             // The primary key is listed both as the SQL key and as the
             // storage's own `_id` index: one relation in PostgreSQL.
@@ -10134,6 +10131,13 @@ fn key_is_expression(h: &mut HashSide, ops: f64, pg_type: &str) {
     h.key_index = None;
     h.key_index_name = None;
     h.pg_type = pg_type.to_string();
+    // A string expression takes its column's collation; any other has none.
+    if !matches!(
+        pg_type.trim_start_matches("pg_catalog."),
+        "text" | "varchar" | "character varying" | "bpchar" | "character" | "name"
+    ) {
+        h.collation = None;
+    }
     h.key_ops = ops;
     h.default_nd = default_nd;
 }
@@ -10535,6 +10539,9 @@ struct HashSide {
     one_row: bool,
     above: i64,
     pg_type: String,
+    /// The collation its key compares under ([`PgHandler::column_collation`]);
+    /// `None` for a key whose type has none.
+    collation: Option<String>,
     stats: (f64, f64, Vec<(Vec<u8>, f32)>),
     unique: bool,
     tuples: f64,
@@ -11536,7 +11543,16 @@ fn nest_loop_kept(nest: (f64, f64), kept: &[(f64, f64)]) -> bool {
 /// their shared `int_key` encoding does byte for byte. The `float4` and
 /// `float8` of `float_ops` (`float48eq`) are such a pair too, a `float4`
 /// kept and keyed as the `float8` it widens to.
+///
+/// An index serves a clause only under the clause's own collation
+/// (`IndexCollMatchesExprColl`), so a side's index on its key may not be
+/// read for a join of two collations; which side's may is not modelled
+/// (RP-1070).
 fn hash_key_types_match(a: &HashSide, b: &HashSide) -> bool {
+    let mixed = matches!((&a.collation, &b.collation), (Some(x), Some(y)) if x != y);
+    if mixed && (a.key_indexed || b.key_indexed) {
+        return false;
+    }
     let integer = |t: &str| matches!(t, "int2" | "int4" | "int8");
     let float = |t: &str| matches!(t, "float4" | "float8");
     let pair = |family: &dyn Fn(&str) -> bool| family(&a.pg_type) && family(&b.pg_type);
