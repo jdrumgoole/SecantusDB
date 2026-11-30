@@ -719,6 +719,12 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Boolean(false),
         ),
+        // How many FTDC samples apart the periodic metadata is captured.
+        (
+            "diagnosticDataCollectionMetadataCaptureFrequency",
+            true,
+            Bson::Int32(300),
+        ),
         // The FTDC archive (`crate::ftdc_file`, RM-417); the directory is
         // the dbpath's, answered by `ftdc_directory`.
         (

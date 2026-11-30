@@ -99,7 +99,11 @@ impl Ftdc {
         }
         let Some(w) = writer.as_mut() else { return };
         let limits = crate::ftdc_file::Limits::from_params(ctx.server_params.as_deref());
-        if let Err(e) = w.write(sample, limits, || (metadata(ctx), periodic_metadata(ctx))) {
+        let collect = |what| match what {
+            crate::ftdc_file::Metadata::File => metadata(ctx),
+            crate::ftdc_file::Metadata::Periodic => periodic_metadata(ctx),
+        };
+        if let Err(e) = w.write(sample, limits, collect) {
             log::error!(
                 "FTDC: writing diagnostic.data failed, no further samples are written: {e}"
             );
@@ -136,7 +140,7 @@ fn metadata(ctx: &mut CommandContext) -> Document {
     out
 }
 
-/// The periodic metadata after every archive file's metadata (mongod's
+/// One capture of the periodic metadata (mongod's
 /// `registerServerParameterCollectors`, 8.2.11): `getParameter` of every
 /// parameter settable at runtime, and every cluster parameter.
 fn periodic_metadata(ctx: &mut CommandContext) -> Document {
