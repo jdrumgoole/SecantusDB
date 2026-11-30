@@ -10,7 +10,12 @@
   `regex_flavour::compile_source`);
 - an invalid regex was 22P02 with the `regex` crate's message, or accepted
   (RP-1123, fixed: `regcomp.rs` runs PostgreSQL's parser in front of the
-  engines).
+  engines);
+- a word boundary was 22P02, or for `[[:<:]]` never matched (RP-1487,
+  fixed: it is spelled out as lookarounds);
+- `regexp_split_to_array` and `regexp_split_to_table` refused a lookaround
+  or a back reference (RP-1488, fixed);
+- an empty match just after a match was skipped (RP-1489, fixed).
 
 An answer is the rows and the column names, or `(sqlstate, message,
 position)` for an error. Measured on PostgreSQL 15.19 (the shared reference
@@ -282,3 +287,109 @@ TOO_COMPLEX = {
 @pytest.mark.parametrize("query", list(TOO_COMPLEX))
 def test_a_regex_too_complex_to_compile(query: str, dsn: str) -> None:
     assert answer(dsn, query) == TOO_COMPLEX[query]
+
+
+# A word boundary: `\m`, `\M`, `\y`, `\Y` and the older `[[:<:]]` and
+# `[[:>:]]`. Measured on PostgreSQL 15.20.
+BOUNDARIES = {
+    r"select 'ab cd' ~ '\mcd' as m, 'ab cd' ~ '\md' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab cd' ~ 'ab\M' as m, 'abc' ~ 'ab\M' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab cd' ~ '\yab\y' as m, 'a_b' ~ 'a\y' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab' ~ 'a\Yb' as m, '' ~ '\Y' as n, '' ~ '\y' as o": (
+        [(True, True, False)],
+        ["m", "n", "o"],
+    ),
+    r"select 'ab cd' ~ '[[:<:]]cd' as m, 'ab cd' ~ 'a[[:>:]]' as n": ([(True, False)], ["m", "n"]),
+    r"select 'ab cd' ~ '(?b)\<cd\>' as m, 'ab' !~* '\mAB\M' as n": ([(True, False)], ["m", "n"]),
+    r"select '\mab' ~ '***=\mab' as m, 'mab' ~ '(?e)\mab' as n": ([(True, True)], ["m", "n"]),
+    r"select regexp_replace('ab cd', '\m', '<', 'g') as r": ([("<ab <cd",)], ["r"]),
+    r"select regexp_replace('ab cd', '\Y', '-', 'g') as r": ([("a-b c-d",)], ["r"]),
+    r"select regexp_matches('ab cd', '\m\w+\M', 'g') as r": ([(["ab"],), (["cd"],)], ["r"]),
+    r"select regexp_count('ab cd', '\y') as n, regexp_instr('ab cd', '\mc') as i": (
+        [(4, 4)],
+        ["n", "i"],
+    ),
+    r"select 'ab' similar to '\mab\M' as m": ([(True,)], ["m"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1487")
+@pytest.mark.parametrize("query", list(BOUNDARIES))
+def test_word_boundaries(query: str, dsn: str) -> None:
+    """Each was 22P02 "regex parse error", or with `[[:<:]]` a false `f`."""
+    assert answer(dsn, query) == BOUNDARIES[query]
+
+
+# An empty match at either end of the string, or just after the match
+# before it, splits nothing (`setup_regexp_matches`). Measured on
+# PostgreSQL 15.20.
+SPLITS = {
+    r"select regexp_split_to_array('ab cd', '\m') as r": ([(["ab ", "cd"],)], ["r"]),
+    r"select regexp_split_to_array('abac', '(?<=a)') as r": ([(["a", "ba", "c"],)], ["r"]),
+    r"select regexp_split_to_array('w0001', '^w(?!x)0') as r": ([(["", "001"],)], ["r"]),
+    r"select regexp_split_to_array('ababcd', '(ab)\1') as r": ([(["", "cd"],)], ["r"]),
+    r"select regexp_split_to_array('', '') as r": ([([""],)], ["r"]),
+    r"select regexp_split_to_array('a b', '\s*') as r": ([(["a", "b"],)], ["r"]),
+    r"select regexp_split_to_array('abc', 'x*') as r": ([(["a", "b", "c"],)], ["r"]),
+    r"select regexp_split_to_array('abc', '$') as r": ([(["abc"],)], ["r"]),
+    r"select * from regexp_split_to_table('a1b', '(?=1)') as r": ([("a",), ("1b",)], ["r"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1488")
+@pytest.mark.parametrize("query", list(SPLITS))
+def test_splits(query: str, dsn: str) -> None:
+    """The splits compiled with the linear engine alone, so a lookaround, a
+    word boundary or a back reference was 22P02; and an empty string split
+    on an empty regex was an empty array."""
+    assert answer(dsn, query) == SPLITS[query]
+
+
+# PostgreSQL searches again where the last match ended, so an empty match
+# may follow one that is not empty. Measured on PostgreSQL 15.20.
+EMPTY_MATCHES = {
+    r"select regexp_replace('ab cd', 'b?', '<>', 'g') as r": ([("<>a<><> <>c<>d<>",)], ["r"]),
+    r"select regexp_matches('xa', 'x*', 'g') as r": ([(["x"],), ([""],), ([""],)], ["r"]),
+    r"select regexp_count('a b', '\s*') as n": ([(4,)], ["n"]),
+    r"select regexp_replace('abc', '', '-', 'g') as r": ([("-a-b-c-",)], ["r"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1489")
+@pytest.mark.parametrize("query", list(EMPTY_MATCHES))
+def test_an_empty_match_may_follow_a_match(query: str, dsn: str) -> None:
+    """The empty match just after a match was skipped."""
+    assert answer(dsn, query) == EMPTY_MATCHES[query]
+
+
+WHERE_BOUNDARIES = [
+    ["ab", "\xe9 ab"],
+    ["ab", "\xe9 ab"],
+    ["ab", "\xe9 ab"],
+    ["a_b", "ab", "\xe9 ab", "\xe9ab"],
+    ["", "a_b", "ab", "\xe9 ab", "\xe9ab"],
+]
+
+
+@pytest.mark.backlog_fixed("RP-1487")
+def test_a_word_boundary_in_a_where(dsn: str) -> None:
+    """A table's WHERE runs the pattern in `secantus-core`, whose `\\b` is
+    over ASCII: a letter past it is a word character here too, as it is in
+    a select list (15.20 under `C.UTF-8`)."""
+    where, select = [], []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists r1487")
+        c.execute("create table r1487 (x text)")
+        c.execute("insert into r1487 values ('ab'), ('\u00e9ab'), ('\u00e9 ab'), ('a_b'), ('')")
+        for p in (r"\mab", r"\yab\y", r"[[:<:]]ab", r"\M", r"\Y"):
+            rows = c.execute(
+                "select x from r1487 where x ~ '" + p + '\' order by x collate "C"'
+            ).fetchall()
+            where.append([r[0] for r in rows])
+            rows = c.execute(
+                "select x, x ~ '" + p + '\' from r1487 order by x collate "C"'
+            ).fetchall()
+            select.append([r[0] for r in rows if r[1]])
+        c.execute("drop table r1487")
+    assert where == WHERE_BOUNDARIES
+    assert select == WHERE_BOUNDARIES

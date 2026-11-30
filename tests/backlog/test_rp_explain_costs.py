@@ -15362,16 +15362,80 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (c ~ '^(w)?\\1'::text)",
         ],
     ),
-    # Still open: a lookahead of a set of characters is AHEAD arcs of each
-    # of its colors, which the model's colors do not split (15.20); here
-    # zeros.
+    # Fixed under RP-423, with the colormap ported (15.20); each printed
+    # zeros. A lookahead of a set of characters is AHEAD arcs of each of its
+    # colors.
     "estimate of a regex match with a lookahead of a set": (
-        "RP-423",
+        "RP-423:fixed",
         _ANALYSED_STRINGS,
         "explain select * from w where c ~ '^w(?=[0-9])00'",
         [
             "Seq Scan on w  (cost=0.00..18.50 rows=91 width=10)",
             "  Filter: (c ~ '^w(?=[0-9])00'::text)",
+        ],
+    ),
+    # Fixed under RP-423: a negative lookahead is AHEAD arcs of every other color and an
+    # end anchor.
+    "estimate of a regex match with a negative lookahead": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        r"explain select * from w where c ~ '^w(?!x)00'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=91 width=10)",
+            "  Filter: (c ~ '^w(?!x)00'::text)",
+        ],
+    ),
+    # Fixed under RP-423: so is a negative lookbehind, of BEHIND arcs.
+    "estimate of a regex match with a negative lookbehind of a set": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        r"explain select * from w where c ~ '^w[0-9](?<![1-9])00'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=1 width=10)",
+            "  Filter: (c ~ '^w[0-9](?<![1-9])00'::text)",
+        ],
+    ),
+    # Fixed under RP-423: a word boundary is lookarounds over the word characters' colors;
+    # the histogram's entries are matched with it too.
+    "estimate of a regex match with a word boundary": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        r"explain select * from w where c ~ '^w0\y'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=1 width=10)",
+            "  Filter: (c ~ '^w0\\y'::text)",
+        ],
+    ),
+    # Fixed under RP-423: and it alone is no prefix.
+    "estimate of a regex match with a word start": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        r"explain select * from w where c ~ '\mw00'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=91 width=10)",
+            "  Filter: (c ~ '\\mw00'::text)",
+        ],
+    ),
+    # Fixed under RP-423: a loop of constraints is broken (`breakconstraintloop`).
+    "estimate of a regex match with a loop of constraints": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        r"explain select * from w where c ~ '^(?:\y|(?=w))*w00'",
+        [
+            "Seq Scan on w  (cost=0.00..18.50 rows=91 width=10)",
+            "  Filter: (c ~ '^(?:\\y|(?=w))*w00'::text)",
+        ],
+    ),
+    # Still open: `ts_rewrite(tsquery, text)` costs 100 a row and its three
+    # argument form 1, and a tsquery expression is not priced at all (15.20,
+    # here zeros).
+    "estimate of a call whose overloads differ in cost": (
+        "RP-423",
+        _ANALYSED_STRINGS,
+        r"explain select * from w where numnode(ts_rewrite(c::tsquery, 'select 1')) = 1",
+        [
+            "Seq Scan on w  (cost=0.00..276.00 rows=5 width=10)",
+            "  Filter: (numnode(ts_rewrite((c)::tsquery, 'select 1'::text)) = 1)",
         ],
     ),
     # Fixed under RP-423: a `^` every path meets after a character made

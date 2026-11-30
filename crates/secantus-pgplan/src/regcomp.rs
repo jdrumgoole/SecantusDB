@@ -10,10 +10,12 @@
 //! `regex` crate's message, and one they read differently (`a{2,1}`)
 //! matched nothing. [`regprefix`] also builds the regex's NFA as
 //! `parseqatom`, `repeat`, `bracket` and `processlacon` build it, over
-//! [`crate::regnfa`]'s port of `regc_nfa.c`, for the fixed prefix the
-//! planner's estimate reads (RP-423).
+//! [`crate::regnfa`]'s port of `regc_nfa.c` and [`crate::regcolor`]'s of
+//! `regc_color.c`, for the fixed prefix the planner's estimate reads
+//! (RP-423).
 
-use crate::regnfa::{self, CharSet, Color, Nfa, Prefix, RAINBOW, S};
+use crate::regcolor::{Cvec, CLASSES};
+use crate::regnfa::{self, Color, Nfa, Prefix, S};
 use crate::{Error, Result};
 
 /// `REG_EXTENDED`.
@@ -193,9 +195,8 @@ pub(crate) fn regcomp(pattern: &str, cflags: u32) -> std::result::Result<(), Reg
 /// an ARE (case-insensitively for `icase`), its NFA built and optimised as
 /// `regcomp` builds it ([`crate::regnfa`]), and its fixed prefix read.
 /// `c_ctype` is whether case folds ASCII letters only (the `"C"`
-/// collation). `None` for a regex `regcomp` refuses, or one whose NFA the
-/// model does not build (a lookaround constraint of a set or its
-/// complement, a word boundary, a constraint loop) (RP-423).
+/// collation). `None` for a regex `regcomp` refuses, or one whose NFA
+/// outgrows the port's limits (RP-423).
 pub(crate) fn regprefix(pattern: &str, icase: bool, c_ctype: bool) -> Option<Prefix> {
     let cflags = ADVANCED | if icase { ICASE } else { 0 };
     let mut v = Vars::new(pattern, cflags, c_ctype, Nfa::new());
@@ -205,15 +206,16 @@ pub(crate) fn regprefix(pattern: &str, icase: bool, c_ctype: bool) -> Option<Pre
     }
     if v.cflags & (NLSTOP | NLANCH) != 0 {
         // Newline's own color.
-        v.nlcolor = v.nfa.char_color('\n');
+        v.nlcolor = v.nfa.unique_color('\n');
     }
     let (init, fin) = (v.nfa.init, v.nfa.final_);
-    v.parse(Stop::Eos, false, init, fin);
+    let top = v.parse(Stop::Eos, false, init, fin);
     if v.err.is_some() {
         return None;
     }
     v.nfa.specialcolors();
-    v.nfa.prefix()
+    let (begin, end) = (v.tree[top].begin, v.tree[top].end);
+    v.nfa.prefix(begin, end)
 }
 
 /// A token, as `regc_lex.c` returns it (the type, and the value where the
@@ -324,8 +326,9 @@ struct Vars {
     nlcolor: Color,
     /// LACONs so far.
     nlacons: Color,
-    /// The bracket expression being read.
-    brack: CharSet,
+    /// The state holding the word characters' arcs (`v->wordchrs`), once
+    /// a word boundary has needed them.
+    wordchrs: Option<S>,
 }
 
 impl Vars {
@@ -345,7 +348,7 @@ impl Vars {
             c_ctype,
             nlcolor: 0,
             nlacons: 0,
-            brack: CharSet::default(),
+            wordchrs: None,
         }
     }
 }
@@ -362,22 +365,19 @@ struct Subre {
     sibling: Option<usize>,
 }
 
-/// A bracket's character or range.
-fn brack_add(set: &mut CharSet, lo: char, hi: char) {
-    if lo != hi {
-        set.ranges.push((lo, hi));
-    } else if !set.chars.contains(&lo) {
-        set.chars.push(lo);
-    }
+/// A character class's number in [`CLASSES`].
+fn class_code(name: &str) -> Option<usize> {
+    CLASSES.iter().position(|n| *n == name)
 }
 
 /// The class a class escape names (`\d`, `\s`, `\w`).
-fn class_of(k: char) -> &'static str {
-    match k {
+fn class_of(k: char) -> usize {
+    let name = match k {
         'd' => "digit",
         's' => "space",
         _ => "word",
-    }
+    };
+    class_code(name).expect("a class")
 }
 
 /// `pg_wc_isalpha`, `pg_wc_isspace` under the server's UTF-8 locale
@@ -488,12 +488,6 @@ const CNAMES: &[(&str, char)] = &[
     ("right-curly-bracket", '}'),
     ("tilde", '~'),
     ("DEL", '\u{7f}'),
-];
-
-/// `regc_locale.c`'s `classNames`.
-const CLASS_NAMES: &[&str] = &[
-    "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
-    "space", "upper", "xdigit", "word",
 ];
 
 impl Vars {
@@ -1211,10 +1205,29 @@ impl Vars {
                 self.next();
                 return top;
             }
-            // Word boundaries: lookaround arcs over the word characters'
-            // colors, which the model does not keep.
-            Tok::Lt | Tok::Gt | Tok::WBdry | Tok::NWBdry => {
-                self.nfa.give_up();
+            Tok::Lt => {
+                self.wordchrs();
+                self.boundary(false, true, lp, rp);
+                self.next();
+                return top;
+            }
+            Tok::Gt => {
+                self.wordchrs();
+                self.boundary(true, false, lp, rp);
+                self.next();
+                return top;
+            }
+            Tok::WBdry => {
+                self.wordchrs();
+                self.boundary(false, true, lp, rp);
+                self.boundary(true, false, lp, rp);
+                self.next();
+                return top;
+            }
+            Tok::NWBdry => {
+                self.wordchrs();
+                self.boundary(true, true, lp, rp);
+                self.boundary(false, false, lp, rp);
                 self.next();
                 return top;
             }
@@ -1241,49 +1254,37 @@ impl Vars {
                     return top;
                 }
                 self.onechr(')', lp, rp);
+                self.nfa.okcolors();
                 self.next();
             }
             Tok::Plain(c) => {
                 self.onechr(c, lp, rp);
+                self.nfa.okcolors();
                 self.next();
             }
             Tok::LBracket(positive) => {
-                self.bracket(lp, rp, positive);
+                if positive {
+                    self.bracket(lp, rp);
+                } else {
+                    self.cbracket(lp, rp);
+                }
                 if self.err.is_some() {
                     return top;
                 }
                 self.next();
             }
             Tok::CclassS(k) => {
-                let set = CharSet {
-                    classes: vec![class_of(k)],
-                    ..self.charset()
-                };
-                self.set_arc(set, lp, rp);
+                self.charclass(class_of(k), lp, rp);
+                self.nfa.okcolors();
                 self.next();
             }
             Tok::CclassC(k) => {
-                // `charclasscomplement`: newline too, whatever the flags.
-                let set = CharSet {
-                    classes: vec![class_of(k)],
-                    negated: true,
-                    ..self.charset()
-                };
-                self.set_arc(set, lp, rp);
+                self.charclasscomplement(class_of(k), lp, rp);
                 self.next();
             }
             Tok::Dot => {
-                if self.cflags & NLSTOP != 0 {
-                    // Every color but newline's.
-                    let set = CharSet {
-                        chars: vec!['\n'],
-                        negated: true,
-                        ..self.charset()
-                    };
-                    self.set_arc(set, lp, rp);
-                } else {
-                    self.nfa.newarc(regnfa::PLAIN, RAINBOW, lp, rp);
-                }
+                let but = (self.cflags & NLSTOP != 0).then_some(self.nlcolor);
+                self.nfa.rainbow(but, lp, rp);
                 self.next();
             }
             Tok::LParen(cap) => {
@@ -1619,82 +1620,104 @@ impl Vars {
         }
     }
 
+    /// `wordchrs`: the word characters' arcs, on a state of their own.
+    /// They are colored like any arc, so later splits of their colors
+    /// reach them.
+    fn wordchrs(&mut self) {
+        if self.wordchrs.is_some() {
+            return;
+        }
+        let cstate = self.nfa.newstate();
+        self.charclass(class_of('w'), cstate, cstate);
+        self.nfa.okcolors();
+        self.wordchrs = Some(cstate);
+    }
+
+    /// A place between a word character (or none) behind and one (or
+    /// none) ahead: BEHIND arcs to a new state and AHEAD arcs from it.
+    fn boundary(&mut self, behind: bool, ahead: bool, lp: S, rp: S) {
+        let s = self.nfa.newstate();
+        self.word_or_not(behind, regnfa::BEHIND, lp, s);
+        self.word_or_not(ahead, regnfa::AHEAD, s, rp);
+    }
+
+    /// `word` or `nonword`.
+    fn word_or_not(&mut self, word: bool, dir: u8, lp: S, rp: S) {
+        let wordchrs = self.wordchrs.expect("wordchrs was called");
+        if word {
+            self.nfa.cloneouts(wordchrs, lp, rp, dir);
+            return;
+        }
+        let anchor = if dir == regnfa::AHEAD {
+            regnfa::DOLLAR
+        } else {
+            regnfa::CARET
+        };
+        self.nfa.newarc(anchor, 1, lp, rp);
+        self.nfa.newarc(anchor, 0, lp, rp);
+        self.nfa.colorcomplement(dir, wordchrs, lp, rp);
+    }
+
     /// `processlacon`: a lookaround constraint of one color set becomes
-    /// AHEAD / BEHIND arcs of its colors; any other is a LACON arc.
+    /// AHEAD / BEHIND arcs of its colors, or for a negative one of the
+    /// others and an anchor; any other is a LACON arc.
     fn processlacon(&mut self, begin: S, end: S, latype: Latype, lp: S, rp: S) {
         if let Some(s1) = self.nfa.single_color_transition(begin, end) {
+            let (dir, anchor) = match latype {
+                Latype::AheadPos | Latype::AheadNeg => (regnfa::AHEAD, regnfa::DOLLAR),
+                Latype::BehindPos | Latype::BehindNeg => (regnfa::BEHIND, regnfa::CARET),
+            };
             match latype {
                 Latype::AheadPos | Latype::BehindPos => {
-                    // A color set's AHEAD / BEHIND arcs meet plain arcs
-                    // color by color, which the model cannot.
-                    let colors = self.nfa.out_colors(s1);
-                    if colors.iter().any(|c| self.nfa.is_many(*c)) {
-                        self.nfa.give_up();
-                        return;
-                    }
-                    let ty = if latype == Latype::AheadPos {
-                        regnfa::AHEAD
-                    } else {
-                        regnfa::BEHIND
-                    };
-                    self.nfa.cloneouts(s1, lp, rp, ty);
-                    return;
+                    self.nfa.cloneouts(s1, lp, rp, dir);
                 }
-                // The complement of the color set: not modelled.
                 Latype::AheadNeg | Latype::BehindNeg => {
-                    self.nfa.give_up();
-                    return;
+                    self.nfa.colorcomplement(dir, s1, lp, rp);
+                    self.nfa.newarc(anchor, 1, lp, rp);
+                    self.nfa.newarc(anchor, 0, lp, rp);
                 }
             }
+            return;
         }
         self.nlacons += 1;
         let n = self.nlacons;
         self.nfa.newarc(regnfa::LACON, n, lp, rp);
     }
 
-    /// `allcases`: a character's lower- and upper-case forms.
-    fn allcases(&self, c: char) -> (char, char) {
-        (
-            regnfa::tolower(c, self.c_ctype),
-            regnfa::toupper(c, self.c_ctype),
-        )
-    }
-
-    /// An empty set under the regex's case rules.
-    fn charset(&self) -> CharSet {
-        CharSet {
-            icase: self.cflags & ICASE != 0,
-            c_ctype: self.c_ctype,
-            ..CharSet::default()
-        }
-    }
-
-    /// The arc of a set of characters: its one character's color where
-    /// it has one, a color of the set otherwise.
-    fn set_arc(&mut self, set: CharSet, lp: S, rp: S) {
-        let co = match set.finite().as_deref() {
-            Some([c]) => self.nfa.char_color(*c),
-            _ => self.nfa.many_color(set),
-        };
-        self.nfa.newarc(regnfa::PLAIN, co, lp, rp);
-    }
-
     /// `onechr`: a plain character's arc, and its other case's where the
     /// match ignores case.
     fn onechr(&mut self, c: char, lp: S, rp: S) {
-        if self.cflags & ICASE == 0 {
-            let co = self.nfa.char_color(c);
-            self.nfa.newarc(regnfa::PLAIN, co, lp, rp);
+        if self.nfa.is_off() {
             return;
         }
-        let (lc, uc) = self.allcases(c);
-        let chars = if lc == uc { vec![lc] } else { vec![lc, uc] };
-        let set = CharSet {
-            chars,
-            icase: false,
-            ..self.charset()
+        let cv = if self.cflags & ICASE == 0 {
+            Cvec {
+                chrs: vec![c as u32],
+                ..Cvec::default()
+            }
+        } else {
+            Cvec::allcases(c, self.c_ctype)
         };
-        self.set_arc(set, lp, rp);
+        self.nfa.subcolorcvec(&cv, lp, rp);
+    }
+
+    /// `charclass`: the arcs of a character class.
+    fn charclass(&mut self, class: usize, lp: S, rp: S) {
+        if self.nfa.is_off() {
+            return;
+        }
+        let cv = Cvec::cclass(class, self.cflags & ICASE != 0, self.c_ctype);
+        self.nfa.subcolorcvec(&cv, lp, rp);
+    }
+
+    /// `charclasscomplement`: the arcs of a class's complement (newline
+    /// too, whatever the flags).
+    fn charclasscomplement(&mut self, class: usize, lp: S, rp: S) {
+        let cstate = self.nfa.newstate();
+        self.charclass(class, cstate, cstate);
+        self.nfa.okcolors();
+        self.nfa.colorcomplement(regnfa::PLAIN, cstate, lp, rp);
+        self.nfa.dropstate(cstate);
     }
 
     /// `scannum`: a bound, at most `DUPMAX`.
@@ -1714,33 +1737,48 @@ impl Vars {
         n
     }
 
-    /// `bracket` / `cbracket`: a bracket expression's parts, up to its
-    /// `]`, and their arcs.
-    fn bracket(&mut self, lp: S, rp: S, positive: bool) {
-        self.brack = CharSet::default();
+    /// `bracket`: a bracket expression's parts, up to its `]`, and their
+    /// arcs, the complemented classes last.
+    fn bracket(&mut self, lp: S, rp: S) {
+        let mut complemented = [false; CLASSES.len()];
         self.next();
         while !self.see(Tok::RBracket) && !self.see(Tok::Eos) {
-            self.brackpart();
+            self.brackpart(lp, rp, &mut complemented);
         }
         if self.err.is_some() {
             return;
         }
-        let mut set = std::mem::take(&mut self.brack);
-        set.icase = self.cflags & ICASE != 0;
-        set.c_ctype = self.c_ctype;
-        if !positive {
-            // `cbracket`: in `REG_NLSTOP` mode newline is not in the
-            // complement.
-            if self.cflags & NLSTOP != 0 && !set.chars.contains(&'\n') {
-                set.chars.push('\n');
+        self.nfa.okcolors();
+        for (class, seen) in complemented.iter().enumerate() {
+            if *seen {
+                self.charclasscomplement(class, lp, rp);
             }
-            set.negated = true;
         }
-        self.set_arc(set, lp, rp);
+        if complemented.contains(&true) {
+            self.nfa.optimizebracket(lp, rp);
+        }
+    }
+
+    /// `cbracket`: a complemented bracket, its parts' arcs between two
+    /// states of their own. In `REG_NLSTOP` mode newline is not in the
+    /// complement.
+    fn cbracket(&mut self, lp: S, rp: S) {
+        let left = self.nfa.newstate();
+        let right = self.nfa.newstate();
+        self.bracket(left, right);
+        if self.err.is_some() {
+            return;
+        }
+        if self.cflags & NLSTOP != 0 {
+            self.nfa.newarc(regnfa::PLAIN, self.nlcolor, left, right);
+        }
+        self.nfa.colorcomplement(regnfa::PLAIN, left, lp, rp);
+        self.nfa.dropstate(left);
+        self.nfa.freestate(right);
     }
 
     /// `brackpart`: one character, range, class or element.
-    fn brackpart(&mut self) {
+    fn brackpart(&mut self, lp: S, rp: S, complemented: &mut [bool]) {
         let startc = match self.nexttype {
             Tok::Range(_) => {
                 self.error(RegError::ERange);
@@ -1749,7 +1787,7 @@ impl Vars {
             Tok::Plain(c) => {
                 self.next();
                 if !self.see(Tok::Range('-')) {
-                    brack_add(&mut self.brack, c, c);
+                    self.onechr(c, lp, rp);
                     return;
                 }
                 c
@@ -1768,7 +1806,7 @@ impl Vars {
                 if let Some(name) = self.scanplain(RegError::ECollate) {
                     match element(&name) {
                         // An equivalence class is its one character.
-                        Some(c) => brack_add(&mut self.brack, c, c),
+                        Some(c) => self.onechr(c, lp, rp),
                         None => self.error(RegError::ECollate),
                     }
                 }
@@ -1776,20 +1814,20 @@ impl Vars {
             }
             Tok::Cclass => {
                 if let Some(name) = self.scanplain(RegError::ECtype) {
-                    match CLASS_NAMES.iter().find(|n| **n == name) {
-                        Some(n) => self.brack.classes.push(n),
+                    match class_code(&name) {
+                        Some(class) => self.charclass(class, lp, rp),
                         None => self.error(RegError::ECtype),
                     }
                 }
                 return;
             }
             Tok::CclassS(k) => {
-                self.brack.classes.push(class_of(k));
+                self.charclass(class_of(k), lp, rp);
                 self.next();
                 return;
             }
             Tok::CclassC(k) => {
-                self.brack.complemented.push(class_of(k));
+                complemented[class_of(k)] = true;
                 self.next();
                 return;
             }
@@ -1826,7 +1864,10 @@ impl Vars {
             self.error(RegError::ERange);
             return;
         }
-        brack_add(&mut self.brack, startc, endc);
+        if !self.nfa.is_off() {
+            let cv = Cvec::range(startc, endc, self.cflags & ICASE != 0, self.c_ctype);
+            self.nfa.subcolorcvec(&cv, lp, rp);
+        }
     }
 
     /// `scanplain`: the name inside `[. .]`, `[= =]` or `[: :]`; `None`

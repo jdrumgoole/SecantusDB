@@ -11,33 +11,19 @@
 //! C code's, as are the linked arc chains (an arc is created at the head of
 //! its chains), so states merge and split as PostgreSQL's do.
 //!
-//! Colors are modelled, not ported: a character's color is the character
-//! itself ([`Nfa::char_color`]), which is PostgreSQL's after `subcolor`
-//! has split it out; any set of more than one character (a bracket, a
-//! class escape, `.` under `REG_NLSTOP`, a letter matched
-//! case-insensitively) is a color of its own that is never a singleton
-//! ([`Nfa::many_color`]). `findprefix` asks of a color only whether it is
-//! one character, and the optimisation compares plain colors only to a
-//! lookaround constraint's -- the builder refuses those whose color is a
-//! set (`unmodelled`), so neither reads a color this model gets wrong.
-//! Newline keeps its own color when the newline flags give it one, as
-//! `regcomp` gives it one (`v->nlcolor`).
+//! The arcs carry the colors of [`crate::regcolor`]'s colormap. An arc of
+//! the NFA being parsed is on its color's chain, for `okcolors` to find it
+//! when the color is split; `nfanode`'s copy, the one that is optimised,
+//! keeps no chains (`nfa->parent`).
 
+pub(crate) use crate::regcolor::{Color, RAINBOW};
+use crate::regcolor::{ColorMap, Cvec, COLORLESS, NOSUB};
 use std::collections::HashMap;
 
 /// A state's index.
 pub(crate) type S = usize;
 /// An arc's index.
 type A = usize;
-/// A color: a plain arc's character class, or for a constraint arc
-/// (`^`, `$`) 0 (BOS / EOS) or 1 (BOL / EOL), and for a LACON arc its
-/// number.
-pub(crate) type Color = i32;
-
-/// `COLORLESS`.
-const COLORLESS: Color = -1;
-/// `RAINBOW`: every color but the pseudocolors.
-pub(crate) const RAINBOW: Color = -2;
 
 /// The arc types (`regcomp.c`'s token values).
 pub(crate) const EMPTY: u8 = b'n';
@@ -47,14 +33,34 @@ pub(crate) const BEHIND: u8 = b'r';
 pub(crate) const LACON: u8 = b'L';
 pub(crate) const CARET: u8 = b'^';
 pub(crate) const DOLLAR: u8 = b'$';
-
-/// `MAX_SIMPLE_CHR`: a character above it is colored through the high
-/// colormap, and its color counts no `nschrs`.
-const MAX_SIMPLE_CHR: u32 = 0x7FF;
+/// An arc that matches nothing (`CANTMATCH`).
+const CANTMATCH: u8 = b'x';
 
 /// The most states the model builds before it gives up (`REG_ETOOBIG`
 /// in spirit): a regex this large is left unmodelled.
 const MAX_STATES: usize = 20_000;
+
+/// The most arcs it makes, for the same reason: breaking constraint loops
+/// can make hundreds for each state. PostgreSQL bounds the memory of both
+/// (`REG_MAX_COMPILE_SPACE`; RP-1305).
+const MAX_ARCS: usize = 1_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// A lower cap, for the test of reaching it.
+    static TEST_MAX_ARCS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_ARCS) };
+}
+
+fn max_arcs() -> usize {
+    #[cfg(test)]
+    return TEST_MAX_ARCS.with(|m| m.get());
+    #[cfg(not(test))]
+    MAX_ARCS
+}
+
+/// How deep `clonesuccessorstates` recurses before the model gives up
+/// (`STACK_TOO_DEEP`, which is `REG_ETOOBIG`).
+const MAX_CLONE_DEPTH: usize = 500;
 
 struct State {
     no: usize,
@@ -78,134 +84,14 @@ struct Arc {
     outchain_rev: Option<A>,
     inchain: Option<A>,
     inchain_rev: Option<A>,
+    colorchain: Option<A>,
+    colorchain_rev: Option<A>,
 }
 
-/// A color's description: its one character, when it has exactly one,
-/// and otherwise the set of characters it stands for.
-struct ColorDesc {
-    chr: Option<char>,
-    pseudo: bool,
-    set: Option<CharSet>,
-}
-
-/// A set of characters an atom matches: its single characters, ranges
-/// and classes, the classes complemented inside a bracket (`\D`), the
-/// whole perhaps complemented, and for a case-insensitive match each
-/// member's other cases too.
-#[derive(Clone, Default)]
-pub(crate) struct CharSet {
-    pub(crate) chars: Vec<char>,
-    pub(crate) ranges: Vec<(char, char)>,
-    pub(crate) classes: Vec<&'static str>,
-    pub(crate) complemented: Vec<&'static str>,
-    pub(crate) negated: bool,
-    pub(crate) icase: bool,
-    pub(crate) c_ctype: bool,
-}
-
-/// `pg_wc_tolower` / `pg_wc_toupper`: ASCII only under the `"C"`
-/// collation.
-pub(crate) fn tolower(c: char, c_ctype: bool) -> char {
-    if c_ctype {
-        return c.to_ascii_lowercase();
-    }
-    let mut it = c.to_lowercase();
-    match (it.next(), it.next()) {
-        (Some(x), None) => x,
-        _ => c,
-    }
-}
-
-pub(crate) fn toupper(c: char, c_ctype: bool) -> char {
-    if c_ctype {
-        return c.to_ascii_uppercase();
-    }
-    let mut it = c.to_uppercase();
-    match (it.next(), it.next()) {
-        (Some(x), None) => x,
-        _ => c,
-    }
-}
-
-/// Whether `c` is of the character class `name` (`pg_wc_isalpha` and the
-/// rest): ASCII only under the `"C"` collation.
-fn class_has(name: &str, c: char, c_ctype: bool) -> bool {
-    if c_ctype && !c.is_ascii() {
-        return false;
-    }
-    match name {
-        "alnum" => c.is_alphanumeric(),
-        "alpha" => c.is_alphabetic(),
-        "ascii" => c.is_ascii(),
-        "blank" => c == ' ' || c == '\t',
-        "cntrl" => c.is_control(),
-        "digit" => c.is_ascii_digit(),
-        "graph" => !c.is_whitespace() && !c.is_control(),
-        "lower" => c.is_lowercase(),
-        "print" => !c.is_control(),
-        "punct" => {
-            c.is_ascii_punctuation()
-                || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control())
-        }
-        "space" => c.is_whitespace(),
-        "upper" => c.is_uppercase(),
-        "xdigit" => c.is_ascii_hexdigit(),
-        "word" => c.is_alphanumeric() || c == '_',
-        _ => false,
-    }
-}
-
-impl CharSet {
-    /// Whether the set, before any complement, holds `c` itself.
-    fn holds(&self, c: char) -> bool {
-        self.chars.contains(&c)
-            || self.ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c))
-            || self.classes.iter().any(|n| class_has(n, c, self.c_ctype))
-            || self
-                .complemented
-                .iter()
-                .any(|n| !class_has(n, c, self.c_ctype))
-    }
-
-    pub(crate) fn contains(&self, c: char) -> bool {
-        let mut inner = self.holds(c);
-        if !inner && self.icase {
-            let (lc, uc) = (tolower(c, self.c_ctype), toupper(c, self.c_ctype));
-            inner = (lc != c && self.holds(lc)) || (uc != c && self.holds(uc));
-        }
-        inner != self.negated
-    }
-
-    /// Its members, where they are few enough to list.
-    pub(crate) fn finite(&self) -> Option<Vec<char>> {
-        if self.negated || !self.classes.is_empty() || !self.complemented.is_empty() {
-            return None;
-        }
-        let mut total = self.chars.len();
-        for (lo, hi) in &self.ranges {
-            total += (*hi as usize).saturating_sub(*lo as usize) + 1;
-            if total > 4096 {
-                return None;
-            }
-        }
-        let mut out: Vec<char> = Vec::new();
-        let add = |c: char, out: &mut Vec<char>| {
-            if !out.contains(&c) {
-                out.push(c);
-            }
-        };
-        let mut base: Vec<char> = self.chars.clone();
-        for (lo, hi) in &self.ranges {
-            base.extend((*lo..=*hi).filter(|c| char::from_u32(*c as u32).is_some()));
-        }
-        for c in base {
-            add(c, &mut out);
-            if self.icase {
-                add(tolower(c, self.c_ctype), &mut out);
-                add(toupper(c, self.c_ctype), &mut out);
-            }
-        }
-        Some(out)
+impl Arc {
+    /// `COLORED`: its color is one of the colormap's.
+    fn colored(&self) -> bool {
+        self.co >= 0 && matches!(self.ty, PLAIN | AHEAD | BEHIND)
     }
 }
 
@@ -241,8 +127,11 @@ pub(crate) struct Nfa {
     pub(crate) final_: S,
     bos: [Color; 2],
     eos: [Color; 2],
-    colors: Vec<ColorDesc>,
-    by_char: HashMap<char, Color>,
+    cm: ColorMap,
+    /// `nfa->parent` is set: the colormap's chains are not this NFA's.
+    child: bool,
+    /// `HASCANTMATCH`.
+    hascantmatch: bool,
     /// No NFA is built (a regex only checked), or the model gave up.
     off: bool,
     /// The model gave up: too many states, or a construct it does not
@@ -253,12 +142,12 @@ pub(crate) struct Nfa {
 impl Nfa {
     /// An NFA that records nothing: every operation is a no-op.
     pub(crate) fn disabled() -> Self {
-        let mut n = Self::empty();
+        let mut n = Self::empty(ColorMap::new());
         n.off = true;
         n
     }
 
-    fn empty() -> Self {
+    fn empty(cm: ColorMap) -> Self {
         Nfa {
             states: Vec::new(),
             arcs: Vec::new(),
@@ -271,13 +160,9 @@ impl Nfa {
             final_: 0,
             bos: [COLORLESS; 2],
             eos: [COLORLESS; 2],
-            // WHITE, the default color.
-            colors: vec![ColorDesc {
-                chr: None,
-                pseudo: false,
-                set: None,
-            }],
-            by_char: HashMap::new(),
+            cm,
+            child: false,
+            hascantmatch: false,
             off: false,
             unmodelled: false,
         }
@@ -287,7 +172,12 @@ impl Nfa {
     /// by a rainbow and BOL / BOS arcs and `final` reaching `post` by a
     /// rainbow and EOL / EOS arcs.
     pub(crate) fn new() -> Self {
-        let mut n = Self::empty();
+        Self::newnfa(ColorMap::new(), false)
+    }
+
+    fn newnfa(cm: ColorMap, child: bool) -> Self {
+        let mut n = Self::empty(cm);
+        n.child = child;
         n.post = n.newfstate(b'@');
         n.pre = n.newfstate(b'>');
         n.init = n.newstate();
@@ -314,105 +204,186 @@ impl Nfa {
 
     // ---- colors ----
 
-    /// The color of one character.
-    pub(crate) fn char_color(&mut self, c: char) -> Color {
-        if let Some(co) = self.by_char.get(&c) {
-            return *co;
+    /// What a colormap function answered, or no more of the NFA where
+    /// there are too many colors (`REG_ECOLORS`).
+    fn colors<T>(&mut self, answer: Option<T>) -> Option<T> {
+        if answer.is_none() {
+            self.give_up();
         }
-        let co = self.colors.len() as Color;
-        self.colors.push(ColorDesc {
-            chr: Some(c),
-            pseudo: false,
-            set: None,
-        });
-        self.by_char.insert(c, co);
+        answer
+    }
+
+    /// `subcolor` and `okcolors` of one character up to `MAX_SIMPLE_CHR`:
+    /// its own color.
+    pub(crate) fn unique_color(&mut self, c: char) -> Color {
+        if self.off {
+            return COLORLESS;
+        }
+        let co = self.cm.subcolor(c as u32);
+        let co = self.colors(co).unwrap_or(COLORLESS);
+        self.okcolors();
         co
     }
 
-    /// A color of the characters of `set`, distinct from every other.
-    pub(crate) fn many_color(&mut self, set: CharSet) -> Color {
-        let co = self.colors.len() as Color;
-        self.colors.push(ColorDesc {
-            chr: None,
-            pseudo: false,
-            set: Some(set),
-        });
-        co
+    /// `subcolorcvec`: the arcs from `lp` to `rp` of a set of characters,
+    /// each in its open subcolor.
+    pub(crate) fn subcolorcvec(&mut self, cv: &Cvec, lp: S, rp: S) {
+        if self.off {
+            return;
+        }
+        let cos = self.cm.subcolorcvec(cv);
+        for co in self.colors(cos).unwrap_or_default() {
+            self.newarc(PLAIN, co, lp, rp);
+        }
     }
 
-    /// `subcolor` and `okcolors`, after the fact: an arc of a set holding
-    /// characters that have colors of their own is that many arcs, one of
-    /// each such color and one of the rest (none where nothing is left,
-    /// and the rest's one character's color where one is), as the
-    /// colormap splits a color an atom shares only in part.
-    fn split_sets(&mut self) {
-        let mut singles: Vec<(char, Color)> =
-            self.by_char.iter().map(|(c, co)| (*c, *co)).collect();
-        singles.sort_by_key(|(_, co)| *co);
-        for s in self.state_list() {
-            for a in self.outs(s) {
-                let (ty, co, from, to) = (
-                    self.arcs[a].ty,
-                    self.arcs[a].co,
-                    self.arcs[a].from,
-                    self.arcs[a].to,
-                );
-                if ty != PLAIN || co < 0 {
-                    continue;
+    /// `okcolors`: the open subcolors become full colors, a parent's arcs
+    /// gaining parallel ones, or changing color where nothing is left of
+    /// the parent.
+    pub(crate) fn okcolors(&mut self) {
+        if self.off {
+            return;
+        }
+        for co in 0..self.cm.end() {
+            let cd = &self.cm.cd[co as usize];
+            let sco = cd.sub;
+            // A color without a subcolor, or a subcolor, which its parent
+            // deals with.
+            if cd.unused || sco == NOSUB || sco == co {
+                continue;
+            }
+            let emptied = cd.nschrs == 0 && cd.nuchrs == 0;
+            self.cm.cd[co as usize].sub = NOSUB;
+            self.cm.cd[sco as usize].sub = NOSUB;
+            if emptied {
+                while let Some(a) = self.cm.cd[co as usize].arcs {
+                    self.uncolorchain(a);
+                    self.arcs[a].co = sco;
+                    self.colorchain(a);
                 }
-                let Some(set) = self.colors[co as usize].set.clone() else {
-                    continue;
-                };
-                let members: Vec<(char, Color)> = singles
-                    .iter()
-                    .copied()
-                    .filter(|(c, _)| set.contains(*c))
-                    .collect();
-                let rest = set.finite().map(|all| {
-                    all.into_iter()
-                        .filter(|c| !members.iter().any(|(m, _)| m == c))
-                        .collect::<Vec<char>>()
-                });
-                for (_, mco) in &members {
-                    self.newarc(PLAIN, *mco, from, to);
-                }
-                match rest.as_deref() {
-                    Some([]) => self.freearc(a),
-                    Some([only]) => {
-                        let oco = self.char_color(*only);
-                        self.newarc(PLAIN, oco, from, to);
-                        self.freearc(a);
-                    }
-                    _ => {}
+                self.cm.freecolor(co);
+            } else {
+                let mut a = self.cm.cd[co as usize].arcs;
+                while let Some(x) = a {
+                    let (ty, from, to) = (self.arcs[x].ty, self.arcs[x].from, self.arcs[x].to);
+                    self.newarc(ty, sco, from, to);
+                    a = self.arcs[x].colorchain;
                 }
             }
         }
     }
 
-    /// Whether `co` is a set of characters (not one character, not the
-    /// rainbow).
-    pub(crate) fn is_many(&self, co: Color) -> bool {
-        co >= 0 && self.colors[co as usize].chr.is_none()
+    /// `colorchain`.
+    fn colorchain(&mut self, a: A) {
+        let co = self.arcs[a].co as usize;
+        let head = self.cm.cd[co].arcs;
+        if let Some(h) = head {
+            self.arcs[h].colorchain_rev = Some(a);
+        }
+        self.arcs[a].colorchain = head;
+        self.arcs[a].colorchain_rev = None;
+        self.cm.cd[co].arcs = Some(a);
     }
 
-    fn pseudocolor(&mut self) -> Color {
-        let co = self.colors.len() as Color;
-        self.colors.push(ColorDesc {
-            chr: None,
-            pseudo: true,
-            set: None,
+    /// `uncolorchain`.
+    fn uncolorchain(&mut self, a: A) {
+        let co = self.arcs[a].co as usize;
+        let (next, prev) = (self.arcs[a].colorchain, self.arcs[a].colorchain_rev);
+        match prev {
+            None => self.cm.cd[co].arcs = next,
+            Some(p) => self.arcs[p].colorchain = next,
+        }
+        if let Some(n) = next {
+            self.arcs[n].colorchain_rev = prev;
+        }
+        self.arcs[a].colorchain = None;
+        self.arcs[a].colorchain_rev = None;
+    }
+
+    /// `rainbow`: arcs of every full color but `but`; one `RAINBOW` arc
+    /// without an exception.
+    pub(crate) fn rainbow(&mut self, but: Option<Color>, from: S, to: S) {
+        if self.off {
+            return;
+        }
+        let Some(but) = but else {
+            self.newarc(PLAIN, RAINBOW, from, to);
+            return;
+        };
+        for co in 0..self.cm.end() {
+            let cd = &self.cm.cd[co as usize];
+            if !cd.unused && cd.sub != co && co != but && !cd.pseudo {
+                self.newarc(PLAIN, co, from, to);
+            }
+        }
+    }
+
+    /// `colorcomplement`: an arc of type `ty` from `from` to `to` for
+    /// each color none of `of`'s plain out-arcs has.
+    pub(crate) fn colorcomplement(&mut self, ty: u8, of: S, from: S, to: S) {
+        if self.off {
+            return;
+        }
+        let marked = self.plain_out_colors(of);
+        if marked.contains(&RAINBOW) {
+            // Nothing is left: an arc that cannot match keeps the NFA
+            // connected until `optimize`.
+            self.newarc(CANTMATCH, 0, from, to);
+            self.hascantmatch = true;
+            return;
+        }
+        for co in 0..self.cm.end() {
+            let cd = &self.cm.cd[co as usize];
+            if !cd.unused && !cd.pseudo && !marked.contains(&co) {
+                self.newarc(ty, co, from, to);
+            }
+        }
+    }
+
+    fn plain_out_colors(&self, s: S) -> std::collections::HashSet<Color> {
+        self.outs(s)
+            .into_iter()
+            .filter(|a| self.arcs[*a].ty == PLAIN)
+            .map(|a| self.arcs[a].co)
+            .collect()
+    }
+
+    /// `optimizebracket`: a bracket with an arc of every color is a
+    /// rainbow.
+    pub(crate) fn optimizebracket(&mut self, lp: S, rp: S) {
+        if self.off {
+            return;
+        }
+        let marked = self.plain_out_colors(lp);
+        let israinbow = (0..self.cm.end()).all(|co| {
+            let cd = &self.cm.cd[co as usize];
+            cd.unused || cd.pseudo || marked.contains(&co)
         });
-        co
+        if !israinbow {
+            return;
+        }
+        while let Some(a) = self.states[lp].outs {
+            self.freearc(a);
+        }
+        self.newarc(PLAIN, RAINBOW, lp, rp);
     }
 
     fn is_pseudo(&self, co: Color) -> bool {
-        co >= 0 && self.colors[co as usize].pseudo
+        co >= 0 && self.cm.cd[co as usize].pseudo
     }
 
     /// `specialcolors`: the BOS / BOL and EOS / EOL pseudocolors.
     pub(crate) fn specialcolors(&mut self) {
-        self.bos = [self.pseudocolor(), self.pseudocolor()];
-        self.eos = [self.pseudocolor(), self.pseudocolor()];
+        if self.off {
+            return;
+        }
+        let mut special = [COLORLESS; 4];
+        for co in &mut special {
+            let new = self.cm.pseudocolor();
+            *co = self.colors(new).unwrap_or(COLORLESS);
+        }
+        self.bos = [special[0], special[1]];
+        self.eos = [special[2], special[3]];
     }
 
     // ---- states ----
@@ -523,6 +494,10 @@ impl Nfa {
 
     /// `createarc`: an arc at the head of both chains.
     fn createarc(&mut self, ty: u8, co: Color, from: S, to: S) {
+        if self.arcs.len() >= max_arcs() {
+            self.give_up();
+            return;
+        }
         let id = self.arcs.len();
         let (ins, outs) = (self.states[to].ins, self.states[from].outs);
         self.arcs.push(Arc {
@@ -534,6 +509,8 @@ impl Nfa {
             outchain_rev: None,
             inchain: ins,
             inchain_rev: None,
+            colorchain: None,
+            colorchain_rev: None,
         });
         if let Some(i) = ins {
             self.arcs[i].inchain_rev = Some(id);
@@ -545,10 +522,16 @@ impl Nfa {
         self.states[from].outs = Some(id);
         self.states[from].nouts += 1;
         self.states[to].nins += 1;
+        if !self.child && self.arcs[id].colored() {
+            self.colorchain(id);
+        }
     }
 
     /// `freearc`.
     fn freearc(&mut self, v: A) {
+        if !self.child && self.arcs[v].colored() {
+            self.uncolorchain(v);
+        }
         let Arc {
             from,
             to,
@@ -582,14 +565,15 @@ impl Nfa {
         a.inchain_rev = None;
     }
 
+    /// A state's out-chain, walked as it is: for a search that changes
+    /// nothing and may stop early.
+    fn out_chain(&self, s: S) -> impl Iterator<Item = A> + '_ {
+        std::iter::successors(self.states[s].outs, |a| self.arcs[*a].outchain)
+    }
+
+    /// A state's out-arcs as they are now, for a loop that changes them.
     fn outs(&self, s: S) -> Vec<A> {
-        let mut v = Vec::new();
-        let mut a = self.states[s].outs;
-        while let Some(x) = a {
-            v.push(x);
-            a = self.arcs[x].outchain;
-        }
-        v
+        self.out_chain(s).collect()
     }
 
     fn ins(&self, s: S) -> Vec<A> {
@@ -603,7 +587,7 @@ impl Nfa {
     }
 
     fn hasnonemptyout(&self, s: S) -> bool {
-        self.outs(s).iter().any(|a| self.arcs[*a].ty != EMPTY)
+        self.out_chain(s).any(|a| self.arcs[a].ty != EMPTY)
     }
 
     fn cparc(&mut self, oa: A, from: S, to: S) {
@@ -751,14 +735,6 @@ impl Nfa {
         outs.iter()
             .all(|a| self.arcs[*a].ty == PLAIN && self.arcs[*a].to == s2)
             .then_some(s1)
-    }
-
-    /// The colors of a state's out-arcs.
-    pub(crate) fn out_colors(&self, s: S) -> Vec<Color> {
-        if self.off {
-            return Vec::new();
-        }
-        self.outs(s).iter().map(|a| self.arcs[*a].co).collect()
     }
 
     /// `delsub`: delete the sub-NFA between `lp` and `rp`.
@@ -919,29 +895,94 @@ impl Nfa {
 
     // ---- optimize ----
 
-    /// `optimize`, then `findprefix`; `None` where the model cannot say.
-    pub(crate) fn prefix(mut self) -> Option<Prefix> {
+    /// `nfanode`: the sub-NFA from `begin` to `end`, the regex's topmost
+    /// subexpression, copied into an NFA of its own.
+    fn nfanode(mut self, begin: S, end: S) -> Nfa {
+        let cm = std::mem::replace(&mut self.cm, ColorMap::new());
+        let mut n = Nfa::newnfa(cm, true);
+        n.bos = self.bos;
+        n.eos = self.eos;
+        n.hascantmatch = self.hascantmatch;
+        // `dupnfa`, from one NFA to another.
+        let (init, fin) = (n.init, n.final_);
+        if begin == end {
+            n.newarc(EMPTY, 0, init, fin);
+            return n;
+        }
+        let mut copies: HashMap<S, S> = HashMap::from([(end, fin), (begin, init)]);
+        let mut stack: Vec<(S, Option<A>, bool)> = vec![(begin, self.states[begin].outs, false)];
+        while let Some((s, cur, descended)) = stack.last_mut() {
+            let Some(a) = *cur else {
+                stack.pop();
+                continue;
+            };
+            let arc = &self.arcs[a];
+            if !*descended {
+                *descended = true;
+                if let std::collections::hash_map::Entry::Vacant(e) = copies.entry(arc.to) {
+                    let copy = n.newstate();
+                    if n.off {
+                        break;
+                    }
+                    e.insert(copy);
+                    stack.push((arc.to, self.states[arc.to].outs, false));
+                }
+                continue;
+            }
+            n.newarc(arc.ty, arc.co, copies[s], copies[&arc.to]);
+            *cur = arc.outchain;
+            *descended = false;
+        }
+        n
+    }
+
+    /// The fixed prefix of the sub-NFA from `begin` to `end`: `nfanode`,
+    /// `optimize`, then `findprefix`. `None` where the model gave up.
+    pub(crate) fn prefix(self, begin: S, end: S) -> Option<Prefix> {
         if self.off || self.unmodelled {
             return None;
         }
-        self.split_sets();
-        self.cleanup();
-        self.fixempties();
-        if !self.fixconstraintloops() {
-            return None;
-        }
-        self.pullback();
-        self.pushfwd();
-        self.cleanup();
-        if self.off {
+        let mut n = self.nfanode(begin, end);
+        n.optimize();
+        if n.off {
             return None;
         }
         // `analyze`: no path from `pre` to `post` is `REG_UIMPOSSIBLE`,
         // which `pg_regprefix` answers `REG_NOMATCH`.
-        if self.states[self.pre].outs.is_none() {
+        if n.states[n.pre].outs.is_none() {
             return Some(Prefix::NoMatch);
         }
-        self.findprefix()
+        n.findprefix()
+    }
+
+    /// `optimize`, up to its `analyze`.
+    fn optimize(&mut self) {
+        if self.off {
+            return;
+        }
+        if self.hascantmatch {
+            // `removecantmatch`.
+            for s in self.state_list() {
+                for a in self.outs(s) {
+                    if self.arcs[a].ty == CANTMATCH {
+                        self.freearc(a);
+                    }
+                }
+            }
+            self.hascantmatch = false;
+        }
+        self.cleanup();
+        self.fixempties();
+        self.fixconstraintloops();
+        if self.off {
+            return;
+        }
+        self.pullback();
+        self.pushfwd();
+        if self.off {
+            return;
+        }
+        self.cleanup();
     }
 
     fn state_list(&self) -> Vec<S> {
@@ -1091,9 +1132,8 @@ impl Nfa {
     }
 
     /// `fixconstraintloops`: a constraint arc looping on its own state is
-    /// dropped; `false` where constraint arcs still form a loop, which
-    /// `breakconstraintloop` would split and this model does not.
-    fn fixconstraintloops(&mut self) -> bool {
+    /// dropped, and a loop of several is broken.
+    fn fixconstraintloops(&mut self) {
         let mut any = false;
         for s in self.state_list() {
             for a in self.outs(s) {
@@ -1110,50 +1150,219 @@ impl Nfa {
             }
         }
         if !any {
-            return true;
+            return;
         }
-        // A cycle of constraint arcs: a depth-first search over them.
-        let mut color: HashMap<S, u8> = HashMap::new();
-        for root in self.state_list() {
-            if color.contains_key(&root) {
-                continue;
-            }
-            let mut stack: Vec<(S, Vec<S>)> = vec![(root, self.constraint_succ(root))];
-            color.insert(root, 1);
-            while let Some((s, succ)) = stack.last_mut() {
-                let s = *s;
-                match succ.pop() {
-                    Some(t) => match color.get(&t) {
-                        Some(1) => return false,
-                        Some(_) => {}
-                        None => {
-                            color.insert(t, 1);
-                            let next = self.constraint_succ(t);
-                            stack.push((t, next));
-                        }
-                    },
-                    None => {
-                        color.insert(s, 2);
-                        stack.pop();
+        // Each broken loop starts the search over.
+        'restart: loop {
+            let mut s = self.first;
+            while let Some(x) = s {
+                if self.findconstraintloop(x) {
+                    if self.off {
+                        return;
                     }
+                    continue 'restart;
                 }
+                s = self.states[x].next;
             }
+            break;
         }
         for s in self.state_list() {
+            self.states[s].tmp = None;
             let st = &self.states[s];
             if (st.nins == 0 || st.nouts == 0) && st.flag == 0 {
                 self.dropstate(s);
             }
         }
-        true
     }
 
-    fn constraint_succ(&self, s: S) -> Vec<S> {
-        self.outs(s)
-            .into_iter()
-            .filter(|a| self.is_constraint(*a))
-            .map(|a| self.arcs[a].to)
-            .collect()
+    /// `findconstraintloop`, its recursion on an explicit stack: whether
+    /// a loop of constraint arcs was found from `root`, and broken. A
+    /// state's `tmp` is the next on the path, or itself once no loop
+    /// leads out of it.
+    fn findconstraintloop(&mut self, root: S) -> bool {
+        if let Some(t) = self.states[root].tmp {
+            debug_assert_eq!(t, root, "no path is open between searches");
+            return false;
+        }
+        let mut stack: Vec<(S, Option<A>)> = vec![(root, self.states[root].outs)];
+        while let Some((s, cur)) = stack.last_mut() {
+            let s = *s;
+            let Some(a) = *cur else {
+                self.states[s].tmp = Some(s);
+                stack.pop();
+                continue;
+            };
+            *cur = self.arcs[a].outchain;
+            if !self.is_constraint(a) {
+                continue;
+            }
+            let to = self.arcs[a].to;
+            self.states[s].tmp = Some(to);
+            match self.states[to].tmp {
+                Some(t) if t == to => {}
+                Some(_) => {
+                    self.breakconstraintloop(to);
+                    return true;
+                }
+                None => stack.push((to, self.states[to].outs)),
+            }
+        }
+        false
+    }
+
+    /// `breakconstraintloop`: break the loop `tmp` links from `sinitial`,
+    /// at a step of one constraint arc where there is one, by a clone of
+    /// the states past the break that does not lead back to it.
+    fn breakconstraintloop(&mut self, sinitial: S) {
+        let mut refarc: Option<A> = None;
+        let mut s = sinitial;
+        loop {
+            let nexts = self.states[s].tmp.expect("a step of the loop");
+            if refarc.is_none() {
+                let step: Vec<A> = self
+                    .outs(s)
+                    .into_iter()
+                    .filter(|a| self.arcs[*a].to == nexts && self.is_constraint(*a))
+                    .collect();
+                if let [only] = step[..] {
+                    refarc = Some(only);
+                }
+            }
+            s = nexts;
+            if s == sinitial {
+                break;
+            }
+        }
+        let (shead, stail) = match refarc {
+            Some(a) => (self.arcs[a].from, self.arcs[a].to),
+            None => (sinitial, self.states[sinitial].tmp.expect("a step")),
+        };
+        for s in self.state_list() {
+            self.states[s].tmp = None;
+        }
+        let sclone = self.newstate();
+        if self.off {
+            return;
+        }
+        // Its color and type, all `clonesuccessorstates` reads of it.
+        let refarc = refarc.map(|a| (self.arcs[a].ty, self.arcs[a].co));
+        let mut donemap = vec![false; self.nstates];
+        donemap[self.states[shead].no] = true;
+        self.clonesuccessorstates(stail, sclone, refarc, donemap, 0);
+        if self.off {
+            return;
+        }
+        let sclone = if self.states[sclone].nouts == 0 {
+            self.freestate(sclone);
+            None
+        } else {
+            Some(sclone)
+        };
+        let mut a = self.states[shead].outs;
+        while let Some(x) = a {
+            a = self.arcs[x].outchain;
+            if self.arcs[x].to == stail && self.is_constraint(x) {
+                if let Some(c) = sclone {
+                    self.cparc(x, shead, c);
+                }
+                self.freearc(x);
+            }
+        }
+    }
+
+    /// `clonesuccessorstates` at the outer level for a clone: merge
+    /// `ssource`'s out-arcs into `sclone`, then do the same for each
+    /// child clone that made, with a copy of this level's `donemap`.
+    fn clonesuccessorstates(
+        &mut self,
+        ssource: S,
+        sclone: S,
+        refarc: Option<(u8, Color)>,
+        mut donemap: Vec<bool>,
+        depth: usize,
+    ) {
+        if depth > MAX_CLONE_DEPTH {
+            self.give_up();
+            return;
+        }
+        self.mergesuccessor(ssource, sclone, refarc, &mut donemap, depth);
+        let mut a = self.states[sclone].outs;
+        while let Some(x) = a {
+            if self.off {
+                return;
+            }
+            let stoclone = self.arcs[x].to;
+            if let Some(sto) = self.states[stoclone].tmp.take() {
+                self.clonesuccessorstates(sto, stoclone, refarc, donemap.clone(), depth + 1);
+            }
+            a = self.arcs[x].outchain;
+        }
+    }
+
+    /// `clonesuccessorstates`' first pass, which recurses with the same
+    /// clone and `donemap` (`curdonemap`) where a successor can be merged
+    /// into it: `ssource`'s out-arcs copied to `sclone`, each successor
+    /// with a constraint out-arc of its own cloned, its clone's `tmp` the
+    /// state it is a clone of.
+    fn mergesuccessor(
+        &mut self,
+        ssource: S,
+        sclone: S,
+        refarc: Option<(u8, Color)>,
+        donemap: &mut [bool],
+        depth: usize,
+    ) {
+        if depth > MAX_CLONE_DEPTH {
+            self.give_up();
+            return;
+        }
+        donemap[self.states[ssource].no] = true;
+        let mut a = self.states[ssource].outs;
+        while let Some(x) = a {
+            if self.off {
+                return;
+            }
+            a = self.arcs[x].outchain;
+            let (ty, co, sto) = (self.arcs[x].ty, self.arcs[x].co, self.arcs[x].to);
+            // `hasconstraintout` of the arc's target.
+            if !(self.is_constraint(x) && self.out_chain(sto).any(|o| self.is_constraint(o))) {
+                self.cparc(x, sclone, sto);
+                continue;
+            }
+            // A link back, or a state already merged.
+            if donemap[self.states[sto].no] {
+                continue;
+            }
+            let prevclone = self
+                .out_chain(sclone)
+                .map(|o| self.arcs[o].to)
+                .find(|t| self.states[*t].tmp == Some(sto));
+            // The same constraint as `refarc`, or as one already passed on
+            // the way to `sclone`, adds nothing.
+            let mut canmerge = refarc == Some((ty, co));
+            let mut s = sclone;
+            while let (false, Some(i)) = (canmerge, self.states[s].ins) {
+                let arc = &self.arcs[i];
+                canmerge = self.states[s].nins == 1 && (arc.ty, arc.co) == (ty, co);
+                s = arc.from;
+            }
+            if canmerge {
+                if let Some(p) = prevclone {
+                    self.dropstate(p);
+                    self.states[p].tmp = None;
+                }
+                self.mergesuccessor(sto, sclone, refarc, donemap, depth + 1);
+            } else if let Some(p) = prevclone {
+                self.cparc(x, sclone, p);
+            } else {
+                let stoclone = self.newstate();
+                if self.off {
+                    return;
+                }
+                self.states[stoclone].tmp = Some(sto);
+                self.cparc(x, sclone, stoclone);
+            }
+        }
     }
 
     /// `pullback`: pull `^` and BEHIND constraints back to `pre`, where a
@@ -1222,6 +1431,9 @@ impl Nfa {
             }
             self.copyins(from, s);
             self.cparc(con, s, to);
+            if self.off {
+                return false;
+            }
             self.freearc(con);
             from = s;
             con = self.states[from].outs.expect("the constraint");
@@ -1332,6 +1544,9 @@ impl Nfa {
             }
             self.copyouts(to, s);
             self.cparc(con, from, s);
+            if self.off {
+                return false;
+            }
             self.freearc(con);
             to = s;
             con = self.states[to].ins.expect("the constraint");
@@ -1491,10 +1706,15 @@ impl Nfa {
             if thiscolor == COLORLESS {
                 break;
             }
-            // The color must be one character, of the simple colormap.
-            match self.colors[thiscolor as usize].chr {
-                Some(c) if (c as u32) <= MAX_SIMPLE_CHR => prefix.push(c),
-                _ => break,
+            // The color must be one character, of the simple colormap: the
+            // first it was given, if it still has it.
+            let cd = &self.cm.cd[thiscolor as usize];
+            if cd.nschrs != 1 || cd.nuchrs != 0 || self.cm.getcolor(cd.firstchr) != thiscolor {
+                break;
+            }
+            match char::from_u32(cd.firstchr) {
+                Some(c) => prefix.push(c),
+                None => break,
             }
             match next {
                 Some(n) => nextst = n,
@@ -1593,14 +1813,86 @@ mod tests {
             ("^[[=a=]]b", false, p("ab")),
             ("^[1]2", true, p("12")),
             ("^[a]2", true, Some(NoMatch)),
-            // Not modelled: a word boundary, a lookaround of a set or its
-            // complement.
-            ("^a\\yb", false, None),
-            ("^a(?=[bc])", false, None),
-            ("^a(?!b)", false, None),
+            // A lookaround of a set, or its complement, meets the plain
+            // arcs color by color.
+            ("^a(?=[bc])", false, p("a")),
+            ("^a(?!b)", false, p("a")),
+            ("^w(?=[0-9])00", false, p("w00")),
+            ("^w(?!x)00", false, p("w00")),
+            ("^(?=[ab])[bc]d", false, p("bd")),
+            ("^(?![^a])[ab]c", false, p("ac")),
+            ("^[ab](?<=[bc])d", false, p("bd")),
+            ("^[ab](?<!a)d", false, Some(NoMatch)),
+            ("^1(?=[2])", true, p("12")),
+            ("^a(?=B)", true, Some(NoMatch)),
+            // The complement of every color is a CANTMATCH arc.
+            ("^a(?!.)", false, e("a")),
+            ("^a(?![\\w\\W])", false, e("a")),
+            ("^[\\w\\W]a", false, Some(NoMatch)),
+            // A set that reaches into the high colormap.
+            ("^(?=[\u{20ac}\u{20ad}])[\u{20ac}a]b", false, Some(NoMatch)),
+            ("^(?![^a\u{20ac}])[ab]c", false, p("ac")),
+            // Newline's own color, outside a complement under
+            // `REG_NLSTOP`.
+            ("(?n)\\A[^b](?<=a)c", false, p("ac")),
+            // Word boundaries.
+            ("^a\\yb", false, Some(NoMatch)),
+            ("^w0\\y", false, p("w0")),
+            ("^w0\\y$", false, e("w0")),
+            ("^\\mab", false, p("ab")),
+            ("^ab\\M", false, p("ab")),
+            ("^a\\Yb", false, p("ab")),
+            ("^[[:<:]]ab", false, p("ab")),
+            ("^ab[[:>:]]", false, p("ab")),
+            // Loops of constraints, which `breakconstraintloop` breaks.
+            ("^(?:\\y|(?=a))*ab", false, p("ab")),
+            ("^(?:\\m\\M|\\Y$)+ab", false, Some(NoMatch)),
+            ("^(?:$|^(?=a))+ab", false, p("ab")),
         ] {
             assert_eq!(prefix(pattern, icase), expected, "{pattern} {icase}");
         }
+    }
+
+    /// A letter past ASCII is a word character under a locale, and not
+    /// under the `"C"` collation (15.20: a `text_pattern_ops` index on a
+    /// `C.UTF-8` column, and a `"C"` column's) (RP-423).
+    #[test]
+    fn a_class_is_the_locales() {
+        let pattern = "^(?=\u{e9})\\wb";
+        let locale = crate::regcomp::regprefix(pattern, false, false);
+        assert_eq!(locale, Some(Partial("\u{e9}b".to_string())));
+        assert_eq!(prefix(pattern, false), Some(NoMatch));
+    }
+
+    /// Reaching either cap leaves the regex unmodelled, wherever it is
+    /// reached: the constraint arc `pull` or `push` copies may be the one
+    /// that is not made (RP-423).
+    #[test]
+    fn a_capped_nfa_is_not_modelled() {
+        for pattern in [
+            "^(?:a|b\\y)+(?!c)[cd]$",
+            "(?:\\y|(?=a)\\m|^)*(?:a$|b)+",
+            "^ab\\M",
+        ] {
+            let whole = prefix(pattern, false);
+            assert!(whole.is_some(), "{pattern}");
+            let (mut capped, mut built) = (0, 0);
+            for at in 1..2000 {
+                super::TEST_MAX_ARCS.with(|m| m.set(at));
+                // No panic, and the whole answer or none.
+                match prefix(pattern, false) {
+                    None => capped += 1,
+                    answer => {
+                        assert_eq!(answer, whole, "{pattern} {at}");
+                        built += 1;
+                    }
+                }
+            }
+            assert!(capped > 0 && built > 0, "{pattern} {capped} {built}");
+            super::TEST_MAX_ARCS.with(|m| m.set(super::MAX_ARCS));
+        }
+        super::TEST_MAX_ARCS.with(|m| m.set(super::MAX_ARCS));
+        assert_eq!(prefix("^ab", false), Some(Partial("ab".to_string())));
     }
 
     /// A regex whose NFA outgrows the model is left to it, not built.
