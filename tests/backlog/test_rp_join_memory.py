@@ -14,8 +14,9 @@ but its RSS rose 227 MB while it did, about 1.1 KB per joined row. The join
 itself streamed (`stream_join.rs`); the ungrouped aggregate over it folded
 its rows a 16 MB chunk at a time, counting each row's ENCODED size (about
 60 bytes) while it held the decoded one (about 700), so 194,950 rows never
-filled a chunk and were all held. It now counts what a row holds in memory
-(`doc_mem_bytes`); the shapes still open are each their own test below.
+filled a chunk and were all held. Each row now advances the aggregates'
+transition states instead (`agg_state.rs`), grouped or not, and no row is
+held; the shapes still open are each their own test below.
 
 The server's peak RSS is sampled with `ps` (Linux and macOS) while the
 statement runs, on a server of the test's own: a freed heap is reused, not
@@ -122,11 +123,11 @@ def test_an_aggregate_over_an_equality_join_does_not_hold_its_rows(own_pg: Any) 
     _assert_bounded(before, rise, "summing 200,000 joined rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_a_sum_of_an_expression_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """`sum(e.a + f.a)` is not one of the aggregates the bounded path
-    combines (an expression's sum is left whole), so the join's 200,000
-    rows are built whole first (+178 MB, 2026-11-28)."""
+    """`sum(e.a + f.a)` was not one of the aggregates the bounded path
+    combined, so the join's 200,000 rows were built whole first (+178 MB,
+    2026-11-28)."""
     rows, before, rise = _rows_and_rise(
         own_pg,
         "select count(*), sum(e.a + f.a) from e join g2 f on e.b = f.b where e.a <= 1000",
@@ -135,11 +136,11 @@ def test_a_sum_of_an_expression_over_a_join_does_not_hold_its_rows(own_pg: Any) 
     _assert_bounded(before, rise, "summing an expression over 200,000 joined rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_a_grouped_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """A GROUP BY over the join holds its input whole up to 64 MB ENCODED
-    before it sorts (`grouped_in_bounded_memory_from`), which is about
-    fifteen times that decoded (+200 MB for ten groups, 2026-11-28)."""
+    """A GROUP BY over the join held its input whole up to 64 MB ENCODED
+    before it sorted, about fifteen times that decoded (+200 MB for ten
+    groups, 2026-11-28). It is now hashed, holding states."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select e.b, count(*) from e join f on e.a > f.a group by e.b"
     )
@@ -158,13 +159,81 @@ def test_a_grouped_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) -> 
     _assert_bounded(before, rise, "grouping 194,950 joined rows into ten groups")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_an_aggregate_over_a_subquery_of_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """A join under a FROM-subquery is not the aggregate's own join source
-    (`join_aggregate_source` takes a bare `JoinRows`), so the subquery's
-    rows are built whole (+150 MB, 2026-11-28)."""
+    """A join under a FROM-subquery was not streamed
+    (`join_aggregate_source` took a bare `JoinRows`), so the subquery's
+    rows were built whole (+150 MB, 2026-11-28)."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select sum(x) from (select e.a + f.a as x from e join f on e.a > f.a) s"
     )
     assert rows == [(209689950,)]
     _assert_bounded(before, rise, "summing a subquery's 194,950 joined rows")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+def test_an_aggregate_over_a_two_table_subquery_does_not_hold_its_rows(own_pg: Any) -> None:
+    """A subquery that is itself a two-table join without a WHERE takes the
+    narrow join's own path, whose 400,000 rows were built whole (+265 MB,
+    2026-11-30). The outer WHERE keeps half (RP-1484)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select sum(x) from (select e.a as x from e join g2 f on e.b = f.b) s where x <= 1000",
+    )
+    assert rows == [(100100000,)]
+    _assert_bounded(before, rise, "summing a two-table subquery's 400,000 joined rows")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+def test_a_filtered_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """An aggregate with a FILTER was computed from its rows, all held
+    (+218 MB, 2026-11-30)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg, "select count(*) filter (where e.a > 5) from e join f on e.a > f.a"
+    )
+    assert rows == [(194940,)]
+    _assert_bounded(before, rise, "counting 194,940 of 194,950 joined rows")
+
+
+@pytest.mark.backlog("RP-1227")
+def test_an_aggregate_without_a_state_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """`stddev` has no transition state here (`agg_state.rs`), so the
+    join's rows are held for `compute_aggregate` (+284 MB, 2026-11-30);
+    PostgreSQL keeps a count and two sums."""
+    rows, before, rise = _rows_and_rise(
+        own_pg, "select stddev(e.a)::text from e join f on e.a > f.a"
+    )
+    assert rows == [("563.143537259124",)]
+    _assert_bounded(before, rise, "taking a deviation over 194,950 joined rows")
+
+
+@pytest.mark.backlog("RP-1227")
+def test_a_distinct_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """`count(distinct e.a)` holds the join's rows (+107 MB, 2026-11-30);
+    PostgreSQL sorts the argument alone, within `work_mem`."""
+    rows, before, rise = _rows_and_rise(
+        own_pg, "select count(distinct e.a) from e join f on e.a > f.a"
+    )
+    assert rows == [(1999,)]
+    _assert_bounded(before, rise, "counting the distinct values of 194,950 joined rows")
+
+
+@pytest.mark.backlog("RP-1227")
+def test_a_select_over_a_searched_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """A join whose order is searched (RP-919's chain) is not streamed, so
+    a select of its 198,835 rows builds them all first (+234 MB,
+    2026-11-30). Its first rows are PostgreSQL 15.20's."""
+    with psycopg.connect(_dsn(own_pg) + " dbname=postgres", autocommit=True) as c:
+        c.execute("create table c1 (a int, b text)")
+        c.execute("insert into c1 select g, 'v' || (g % 10) from generate_series(1, 200) g")
+        c.execute("create table zs (a int, b text)")
+        c.execute("insert into zs select g, 'x' from generate_series(1, 10) g")
+        c.execute("analyze c1")
+        c.execute("analyze zs")
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select e.a, e3.a, zs.a from c1 e join c1 e3 on e.a < e3.a join zs on e3.a > zs.a",
+    )
+    assert len(rows) == 198835
+    assert rows[:5] == [(1, 2, 1), (1, 3, 1), (2, 3, 1), (1, 3, 2), (2, 3, 2)]
+    _assert_bounded(before, rise, "returning 198,835 joined rows")

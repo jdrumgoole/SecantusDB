@@ -32,6 +32,7 @@
 
 mod access_methods;
 mod advisory;
+mod agg_state;
 mod aggregates;
 mod alter_system;
 mod am_ssi;
@@ -3386,6 +3387,41 @@ fn group_slim_rows(
         .collect()
 }
 
+/// The field each column of a subquery's `def` is kept under, once rather
+/// than once a row; `None` for a column `skip` marks (by position).
+fn sub_fields<'a>(def: &'a TableDef, skip: Option<&[bool]>) -> Vec<Option<(String, &'a Column)>> {
+    def.columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            (!skip.is_some_and(|s| s.get(i).copied().unwrap_or(false))).then(|| (c.field(), c))
+        })
+        .collect()
+}
+
+/// A subquery's output row as the document the query over it reads
+/// (`fields`: `sub_fields`).
+fn sub_row(fields: &[Option<(String, &Column)>], cells: Vec<Option<Bson>>) -> Document {
+    let mut d = Document::new();
+    let mut cells = cells.into_iter();
+    for field in fields {
+        let value = cells.next().flatten();
+        let Some((field, column)) = field else {
+            continue;
+        };
+        // A NULL cell is stored as an explicit `Bson::Null` rather than left
+        // out: the outer query's `col IS NULL` and its ORDER BY both read
+        // the field, and a missing one is not the same thing as a null one
+        // to an MQL filter.
+        let value = value.unwrap_or(Bson::Null);
+        d.insert(
+            field.clone(),
+            secantus_pgplan::stored_bpchar_cell(value, column),
+        );
+    }
+    d
+}
+
 /// The identity GROUP BY, DISTINCT and PARTITION BY match a value of type
 /// `ty` on: `group_key_ident`, a `jsonb` one by its number-normalised value
 /// (`jsonb_ident`), and a `char(n)` or `char(n)[]` one without its trailing
@@ -3465,11 +3501,14 @@ fn set_op_ident(v: &Option<Bson>) -> Option<Bson> {
 
 /// A GROUP BY's input read with its memory bounded (`grouped_in_bounded_memory`).
 enum Bounded {
-    /// The input fitted: grouped as always, from these rows.
+    /// An aggregate has no transition state, and the input fitted: grouped
+    /// from these rows.
     Small(Vec<Document>),
     /// It did not: grouped from sorted runs, one group at a time.
     #[allow(clippy::type_complexity)]
     Grouped(Vec<(Vec<Option<Bson>>, Vec<Bson>)>),
+    /// Every aggregate has a transition state: hashed, whatever its size.
+    Hashed(agg_state::HashedGroups),
 }
 
 /// What `grouping_sets_in_bounded_memory` made of an input.
@@ -8687,11 +8726,9 @@ impl PgHandler {
             // this arm `count(*) from pg_type` fell through to storage,
             // found no such collection, and answered 0 -- the right
             // shape and the wrong number, which no error would flag.
-            // A joined subquery's rows, already keyed by output name.
-            _ if agg.join.is_some() => self.join_docs(agg.join.as_ref().expect("checked"))?,
-            // A FROM-subquery or inlined CTE under the aggregate: materialise
-            // it, then group its rows exactly as a table's.
-            _ if agg.sub.is_some() => {
+            // A joined subquery, a FROM-subquery or an inlined CTE under the
+            // aggregate: its rows, grouped exactly as a table's.
+            _ if agg.join.is_some() || agg.sub.is_some() => {
                 // A join under the aggregate is read in bounded memory
                 // where it can be (`stream_join`), into the same bounded
                 // aggregates a stored table's rows go to.
@@ -8705,15 +8742,21 @@ impl PgHandler {
                         None => {}
                     }
                 }
+                let ungrouped = agg.group_by.is_empty() && agg.grouping_sets.is_none();
                 let streamed = match read_once {
                     Some(docs) => Some(Bounded::Small(docs)),
+                    // Nothing below would fold its rows: not prepared, which
+                    // would read its right sides only to read them again.
+                    None if ungrouped
+                        && (agg.items.is_empty()
+                            || agg_state::initial_states(&agg.items).is_none()) =>
+                    {
+                        None
+                    }
                     None => match self.join_aggregate_source(agg)? {
-                        Some(mut feed)
-                            if agg.group_by.is_empty() && agg.grouping_sets.is_none() =>
-                        {
-                            self.ungrouped_in_bounded_memory_from(agg, Some(&mut feed))?
-                                .map(|vals| Bounded::Grouped(vec![(Vec::new(), vals)]))
-                        }
+                        Some(mut feed) if ungrouped => self
+                            .ungrouped_in_bounded_memory_from(agg, Some(&mut feed))?
+                            .map(|vals| Bounded::Grouped(vec![(Vec::new(), vals)])),
                         Some(mut feed) => {
                             self.grouped_in_bounded_memory_from(agg, Some(&mut feed))?
                         }
@@ -8725,9 +8768,26 @@ impl PgHandler {
                     Some(Bounded::Grouped(groups)) => {
                         return self.finish_groups(agg, groups, max_rows);
                     }
-                    None => {
-                        self.sub_source_docs(agg.sub.as_ref().expect("checked"), &agg.filter)?
+                    Some(Bounded::Hashed(hashed)) => {
+                        return self.finish_hashed(agg, hashed, max_rows);
                     }
+                    None => match (&agg.join, &agg.sub) {
+                        // The outer WHERE over a joined subquery's rows,
+                        // already keyed by output name. Without it every
+                        // joined row was aggregated.
+                        (Some(join), _) => {
+                            let mut docs = self.join_docs(join)?;
+                            if !agg.filter.is_empty() {
+                                docs.retain(|d| {
+                                    secantus_core::query::matches(d, &agg.filter, &empty, None)
+                                        .unwrap_or(false)
+                                });
+                            }
+                            docs
+                        }
+                        (None, Some(sub)) => self.sub_source_docs(sub, &agg.filter)?,
+                        (None, None) => unreachable!("checked"),
+                    },
                 }
             }
             None if Self::virtual_table(&agg.table).is_some() => self
@@ -8767,6 +8827,9 @@ impl PgHandler {
                 Some(Bounded::Grouped(groups)) => {
                     return self.finish_groups(agg, groups, max_rows);
                 }
+                Some(Bounded::Hashed(hashed)) => {
+                    return self.finish_hashed(agg, hashed, max_rows);
+                }
                 None => {
                     let raw = self.scan_table(&agg.table, &agg.filter, true)?;
                     raw.iter()
@@ -8781,20 +8844,9 @@ impl PgHandler {
         // (`__aggN`), filled here so the aggregate itself only ever sees a
         // field.
         let mut docs = docs;
-        for item in &agg.items {
-            for (expr, slot) in [
-                (item.expr.as_ref(), item.field.as_deref()),
-                (item.expr2.as_ref(), item.field2.as_deref()),
-                (item.filter_expr.as_ref(), item.filter_field.as_deref()),
-            ] {
-                let (Some(expr), Some(slot)) = (expr, slot) else {
-                    continue;
-                };
-                for d in docs.iter_mut() {
-                    let v = secantus_pgplan::apply_row_expr(expr, d).map_err(|e| Self::err(&e))?;
-                    d.insert(slot, v);
-                }
-            }
+        let input = agg_state::AggInput::new(&agg.items);
+        for d in &mut docs {
+            input.fill_slots(d).map_err(|e| Self::err(&e))?;
         }
         // Group, preserving first-seen order so output is deterministic
         // even with no ORDER BY.
@@ -8943,16 +8995,45 @@ impl PgHandler {
         // plan one (`hash_agg_order`): that is the order with no ORDER BY,
         // and the order an ORDER BY's ties keep.
         let rows: usize = buckets.iter().map(Vec::len).sum();
-        let mut groups = groups;
-        let hashed = match self.hash_agg_order(agg, &keys, rows, trailing_rows) {
-            Some(order) => {
-                let mut slots: Vec<Option<_>> = groups.into_iter().map(Some).collect();
-                groups = order.into_iter().filter_map(|i| slots[i].take()).collect();
-                true
-            }
-            None => false,
+        self.finish_hashed(
+            agg,
+            agg_state::HashedGroups {
+                groups,
+                rows,
+                trailing_rows,
+                spilled: false,
+            },
+            max_rows,
+        )
+    }
+
+    /// `finish_groups` over groups in first-seen order, put first in the
+    /// order PostgreSQL's HashAggregate emits them where that is modelled
+    /// (`hash_agg_order`; not the order of one that spilled).
+    fn finish_hashed(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        hashed: agg_state::HashedGroups,
+        max_rows: usize,
+    ) -> PgWireResult<agg_state::Groups> {
+        let agg_state::HashedGroups {
+            mut groups,
+            rows,
+            trailing_rows,
+            spilled,
+        } = hashed;
+        let order = if spilled {
+            None
+        } else {
+            let keys: Vec<Vec<Option<Bson>>> = groups.iter().map(|(k, _)| k.clone()).collect();
+            self.hash_agg_order(agg, &keys, rows, trailing_rows)
         };
-        self.finish_groups_from(agg, groups, max_rows, hashed)
+        let in_order = order.is_some();
+        if let Some(order) = order {
+            let mut slots: Vec<Option<_>> = groups.into_iter().map(Some).collect();
+            groups = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        }
+        self.finish_groups_from(agg, groups, max_rows, in_order)
     }
 
     /// The order PostgreSQL 15's HashAggregate would emit these groups in,
@@ -11533,38 +11614,8 @@ impl PgHandler {
             return join_search::with_join_where(join, || self.join_rows(&join.tree));
         }
         let (_, rows) = self.rows_with_schema(stmt)?;
-        // Each column's field name, once rather than once a row.
-        let fields: Vec<Option<(String, &Column)>> = def
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                (!skip.is_some_and(|s| s.get(i).copied().unwrap_or(false))).then(|| (c.field(), c))
-            })
-            .collect();
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let mut d = Document::new();
-                let mut values = r.into_iter();
-                for field in &fields {
-                    let value = values.next().flatten();
-                    let Some((field, column)) = field else {
-                        continue;
-                    };
-                    // A NULL cell is stored as an explicit `Bson::Null` rather
-                    // than left out: the outer query's `col IS NULL` and its
-                    // ORDER BY both read the field, and a missing one is not
-                    // the same thing as a null one to an MQL filter.
-                    let value = value.unwrap_or(Bson::Null);
-                    d.insert(
-                        field.clone(),
-                        secantus_pgplan::stored_bpchar_cell(value, column),
-                    );
-                }
-                d
-            })
-            .collect())
+        let fields = sub_fields(def, skip);
+        Ok(rows.into_iter().map(|r| sub_row(&fields, r)).collect())
     }
 
     /// The rows of a general JOIN (see `secantus_pgplan::joins`), keyed by
@@ -57454,15 +57505,6 @@ fn accumulate_if_arrays(item: &AggItem, values: Vec<Bson>) -> Bson {
 /// when an addition of two finite values overflows: PostgreSQL's `float8pl`
 /// / `float8_accum` raise 22003 there ("value out of range: overflow"),
 /// even when a later value would have brought the total back.
-/// The aggregate's argument is a stored `real` / `double precision` column.
-fn float_source(it: &AggItem) -> bool {
-    it.expr.is_none()
-        && matches!(
-            it.source_type.as_deref(),
-            Some("float4" | "float8" | "real" | "double precision")
-        )
-}
-
 fn float_sum(values: impl Iterator<Item = f64>) -> Option<f64> {
     let mut total = 0.0_f64;
     for v in values {
@@ -57558,6 +57600,26 @@ fn compute_aggregate(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
         sort_rows(&mut rows, &item.order);
     }
     aggregates::compute(item, &rows)
+}
+
+/// Whether `min` / `max` takes `v` over the value `held`.
+/// `bpchar_smaller` / `bpchar_larger` compare by `bpcharcmp`, without the
+/// trailing blanks an unsized value keeps, and keep the value already held
+/// on a tie (RP-693).
+fn min_max_takes(item: &AggItem, v: &Bson, held: &Bson) -> bool {
+    let bpchar = item.source_type.as_deref() == Some("bpchar");
+    let cmp = match (v, held) {
+        (Bson::String(a), Bson::String(b)) if bpchar => compare_values(
+            &Bson::String(a.trim_end_matches(' ').to_string()),
+            &Bson::String(b.trim_end_matches(' ').to_string()),
+        ),
+        _ => compare_values(v, held),
+    };
+    if item.func == AggFunc::Min {
+        cmp == Ordering::Less
+    } else {
+        cmp == Ordering::Greater
+    }
 }
 
 /// One aggregate over one group.
@@ -57972,33 +58034,12 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                 }
                 None => values,
             };
-            // `bpchar_smaller` / `bpchar_larger` compare by `bpcharcmp`,
-            // without the trailing blanks an unsized value keeps, and keep
-            // the value already held on a tie (RP-693).
-            let bpchar = item.source_type.as_deref() == Some("bpchar");
             let mut best: Option<&Bson> = None;
             for v in values {
                 best = Some(match best {
                     None => v,
-                    Some(cur) => {
-                        let cmp = match (v, cur) {
-                            (Bson::String(a), Bson::String(b)) if bpchar => compare_values(
-                                &Bson::String(a.trim_end_matches(' ').to_string()),
-                                &Bson::String(b.trim_end_matches(' ').to_string()),
-                            ),
-                            _ => compare_values(v, cur),
-                        };
-                        let take = if item.func == AggFunc::Min {
-                            cmp == Ordering::Less
-                        } else {
-                            cmp == Ordering::Greater
-                        };
-                        if take {
-                            v
-                        } else {
-                            cur
-                        }
-                    }
+                    Some(cur) if min_max_takes(item, v, cur) => v,
+                    Some(cur) => cur,
                 });
             }
             best.cloned().unwrap_or(Bson::Null)
@@ -58052,24 +58093,10 @@ fn materialise_windows(
         }
         for &wi in &clause.windows {
             let w = &windows[wi];
-            let values: Vec<Bson> = match w.arg.as_ref() {
-                Some(expr) => docs
-                    .iter()
-                    .map(|d| secantus_pgplan::apply_row_expr(expr, d))
-                    .collect::<Result<_, _>>()?,
-                None => vec![Bson::Null; docs.len()],
-            };
-            // A two-argument aggregate's second argument; empty otherwise.
-            let values2: Vec<Bson> = match w.arg2.as_ref() {
-                Some(expr) => docs
-                    .iter()
-                    .map(|d| secantus_pgplan::apply_row_expr(expr, d))
-                    .collect::<Result<_, _>>()?,
-                None => Vec::new(),
-            };
             // `FILTER (WHERE ...)` removes a row from the AGGREGATION, not from
             // the output: the row still gets a value, computed over the rows that
-            // did pass.
+            // did pass. It is tested before the arguments, which are evaluated
+            // only for a row it keeps (`advance_windowaggregate`).
             let included: Vec<bool> = match w.filter.as_ref() {
                 Some(expr) => docs
                     .iter()
@@ -58080,6 +58107,27 @@ fn materialise_windows(
                     })
                     .collect::<Result<_, _>>()?,
                 None => vec![true; docs.len()],
+            };
+            let argument = |expr: &secantus_pgplan::ColumnExpr| -> Result<Vec<Bson>, PlanError> {
+                docs.iter()
+                    .zip(&included)
+                    .map(|(d, kept)| {
+                        if *kept {
+                            secantus_pgplan::apply_row_expr(expr, d)
+                        } else {
+                            Ok(Bson::Null)
+                        }
+                    })
+                    .collect()
+            };
+            let values: Vec<Bson> = match w.arg.as_ref() {
+                Some(expr) => argument(expr)?,
+                None => vec![Bson::Null; docs.len()],
+            };
+            // A two-argument aggregate's second argument; empty otherwise.
+            let values2: Vec<Bson> = match w.arg2.as_ref() {
+                Some(expr) => argument(expr)?,
+                None => Vec::new(),
             };
             for mut partition in window_partitions(docs, &w.partition_by, &w.partition_types) {
                 // In the sorted order, so rows that tie on the window's ORDER
@@ -63510,28 +63558,10 @@ fn quote_ident(name: &str) -> String {
 }
 
 impl PgHandler {
-    /// A plain GROUP BY over one stored table read in bounded memory: the
-    /// rows are gathered as they are read and, when they pass
-    /// `group_in_memory_bytes`, go instead to sorted runs on the group key
-    /// (`external_sort`), and each group is aggregated as the merge reaches
-    /// its end -- the sort-based grouping PostgreSQL uses when a hash table
-    /// would not fit. Memory is a run, the largest group and the results.
-    /// A smaller input comes back whole and is grouped as before (the
-    /// groups in first-seen order); a larger one's groups come out in key
-    /// order, which PostgreSQL leaves unspecified too without ORDER BY.
-    ///
-    /// `None` where the ordinary read applies: grouping sets, no GROUP BY
-    /// (one group: its memory is the input), an indexed filter, or a
-    /// correlated subquery's repeated scan (`scan_partitions`).
-    /// An aggregate with no GROUP BY over one stored table, read in bounded
-    /// memory: the rows are aggregated a chunk at a time and the chunks'
-    /// partial results combined -- for the aggregates whose partials combine
-    /// EXACTLY to the one-pass answer: `count`, `min` / `max`, `bool_and` /
-    /// `bool_or`, and `sum` over integers or numerics (an exact sum; a float
-    /// sum is left whole, its rounding depends on the order of additions).
-    /// `None` where the ordinary read applies: any other aggregate, DISTINCT,
-    /// FILTER or ORDER BY inside one, an indexed filter, or a correlated
-    /// subquery's repeated scan.
+    /// An aggregate with no GROUP BY over one stored table, holding no row:
+    /// each row advances the aggregates' transition states (`agg_state`).
+    /// `None` where the ordinary read applies: an aggregate without a state,
+    /// or a correlated subquery's repeated scan.
     fn ungrouped_in_bounded_memory(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -63546,232 +63576,54 @@ impl PgHandler {
         agg: &secantus_pgplan::Aggregate,
         join: Option<&mut stream_join::JoinFeed<'_>>,
     ) -> PgWireResult<Option<Vec<Bson>>> {
-        use secantus_pgplan::AggFunc;
         if secantus_pgplan::with_scan_cache(|_| ()).is_some() || agg.items.is_empty() {
             return Ok(None);
         }
-        let combinable = agg.items.iter().all(|it| {
-            !it.distinct
-                && it.filter.is_none()
-                && it.filter_expr.is_none()
-                && it.order.is_empty()
-                && it.field2.is_none()
-                && match it.func {
-                    AggFunc::CountStar
-                    | AggFunc::Count
-                    | AggFunc::Min
-                    | AggFunc::Max
-                    | AggFunc::BoolAnd
-                    | AggFunc::BoolOr => true,
-                    AggFunc::Sum | AggFunc::Avg => {
-                        it.expr.is_none()
-                            && matches!(
-                                it.source_type.as_deref(),
-                                Some("int2" | "int4" | "int8" | "numeric")
-                            )
-                            || float_source(it)
-                    }
-                    _ => false,
-                }
-        });
-        // How each item's chunks combine. A float `sum` / `avg` adds in
-        // order, so its chunks cannot be summed apart and added after (the
-        // rounding would differ): the running total is CARRIED into the next
-        // chunk as its first value, which is the one-pass addition exactly.
-        // An exact `avg` keeps its (sum, count) and divides once at the end.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Mode {
-            Plain,
-            Carry,
-            ExactAvg,
-        }
-        let modes: Vec<Mode> = agg
-            .items
-            .iter()
-            .map(|it| match it.func {
-                AggFunc::Sum | AggFunc::Avg if float_source(it) => Mode::Carry,
-                AggFunc::Avg => Mode::ExactAvg,
-                _ => Mode::Plain,
-            })
-            .collect();
-        let mut carries: Vec<Option<Bson>> = vec![None; agg.items.len()];
-        let mut counts: Vec<i64> = vec![0; agg.items.len()];
-        if !combinable {
+        let Some(mut states) = agg_state::initial_states(&agg.items) else {
             return Ok(None);
-        }
-        // An indexed filter reads through its index a batch at a time
-        // (`scan_routed_batches`), in the order the materialised path reads.
-        // The rows held at once: a chunk of at most 16 MB as they sit in
-        // memory (`doc_mem_bytes`, RP-1227 -- counted encoded, the chunk
-        // held fifteen times that), folded into each aggregate's partials.
-        let chunk_bytes = group_in_memory_bytes().min(16 << 20);
-        let mut partials: Vec<Vec<Bson>> = vec![Vec::new(); agg.items.len()];
-        let mut chunk: Vec<Document> = Vec::new();
-        let mut bytes = 0usize;
-        let mut failed: Option<PgWireError> = None;
-        let folds = std::cell::Cell::new(0usize);
-        let mut fold = |chunk: &mut Vec<Document>| -> PgWireResult<()> {
-            folds.set(folds.get() + 1);
-            let mut docs: Vec<Document> = std::mem::take(chunk);
-            for item in &agg.items {
-                if let (Some(expr), Some(slot)) = (item.expr.as_ref(), item.field.as_deref()) {
-                    for d in docs.iter_mut() {
-                        let v =
-                            secantus_pgplan::apply_row_expr(expr, d).map_err(|e| Self::err(&e))?;
-                        d.insert(slot, v);
-                    }
-                }
-            }
-            for (i, item) in agg.items.iter().enumerate() {
-                let field = item.field.as_deref().unwrap_or("");
-                match modes[i] {
-                    Mode::Plain => partials[i].push(compute_aggregate(item, &docs)?),
-                    Mode::ExactAvg => {
-                        let mut sum = item.clone();
-                        sum.func = AggFunc::Sum;
-                        partials[i].push(compute_aggregate(&sum, &docs)?);
-                        counts[i] += docs
-                            .iter()
-                            .filter(|d| !matches!(d.get(field), None | Some(Bson::Null)))
-                            .count() as i64;
-                    }
-                    Mode::Carry => {
-                        let mut sum = item.clone();
-                        sum.func = AggFunc::Sum;
-                        // `avg(real)` adds in double precision, `sum(real)`
-                        // in single: the carried total is the one being kept.
-                        if item.func == AggFunc::Avg {
-                            sum.source_type = Some("float8".into());
-                        }
-                        let added = docs
-                            .iter()
-                            .filter(|d| !matches!(d.get(field), None | Some(Bson::Null)))
-                            .count() as i64;
-                        counts[i] += added;
-                        if added > 0 {
-                            let mut first = Document::new();
-                            if let Some(c) = carries[i].take() {
-                                first.insert(field, c);
-                            }
-                            docs.insert(0, first);
-                            let total = compute_aggregate(&sum, &docs);
-                            docs.remove(0);
-                            carries[i] = Some(total?);
-                        }
-                    }
-                }
-            }
-            Ok(())
         };
+        let input = agg_state::AggInput::new(&agg.items);
         let mut stopped: Option<PgWireError> = None;
-        let mut sink = |rows: stream_join::RowBatch| -> bool {
-            if let Err(e) = self.check_cancel() {
-                stopped = Some(e);
-                return false;
-            }
-            match rows.into_held_docs() {
-                Ok((docs, n)) => {
-                    bytes += n;
-                    chunk.extend(docs);
+        self.feed_aggregate(agg, join, &mut |batch| {
+            let fold = || -> PgWireResult<()> {
+                self.check_cancel()?;
+                for mut row in batch.into_docs()? {
+                    input.fill_slots(&mut row).map_err(|e| Self::err(&e))?;
+                    input.advance(&mut states, &row)?;
                 }
+                Ok(())
+            };
+            match fold() {
+                Ok(()) => true,
                 Err(e) => {
                     stopped = Some(e);
-                    return false;
+                    false
                 }
             }
-            if bytes > chunk_bytes {
-                bytes = 0;
-                if let Err(e) = fold(&mut chunk) {
-                    failed = Some(e);
-                    return false;
-                }
-            }
-            true
-        };
-        // The table a batch at a time, in heap order (`table_batches`).
-        let scanned: PgWireResult<()> = if let Some(feed) = join {
-            self.run_join_feed(feed, &mut sink)?;
-            Ok(())
-        } else {
-            self.table_batches(&agg.table, &agg.filter, &mut |b| {
-                Ok(sink(stream_join::RowBatch::Blobs(b)))
-            })
-        };
-        if let Some(e) = stopped.or(failed) {
+        })
+        .map_err(|e| stopped.take().unwrap_or(e))?;
+        if let Some(e) = stopped {
             return Err(e);
         }
-        scanned?;
-        // The last (or only) chunk; an empty input still runs once, so each
-        // aggregate answers its empty-input value.
-        if !chunk.is_empty() || folds.get() == 0 {
-            fold(&mut chunk)?;
+        agg_state::state_values(agg, &states).map(Some)
+    }
+
+    /// Hand an aggregate's input to `sink` a batch at a time: `join`'s rows
+    /// when given, else the stored table's, in heap order (an indexed
+    /// filter reads through its index, in the order the materialised path
+    /// reads: `table_batches`).
+    fn feed_aggregate(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        join: Option<&mut stream_join::JoinFeed<'_>>,
+        sink: &mut dyn FnMut(stream_join::RowBatch) -> bool,
+    ) -> PgWireResult<()> {
+        match join {
+            Some(feed) => self.run_join_feed(feed, sink),
+            None => self.table_batches(&agg.table, &agg.filter, &mut |b| {
+                Ok(sink(stream_join::RowBatch::Blobs(b)))
+            }),
         }
-        let mut vals = Vec::with_capacity(agg.items.len() + agg.groupings.len());
-        for (i, (item, parts)) in agg.items.iter().zip(partials).enumerate() {
-            vals.push(match item.func {
-                _ if modes[i] == Mode::Carry => match carries[i].take() {
-                    None => Bson::Null,
-                    Some(Bson::Double(total)) if item.func == AggFunc::Avg => {
-                        Bson::Double(total / counts[i] as f64)
-                    }
-                    Some(total) => total,
-                },
-                _ if modes[i] == Mode::ExactAvg => {
-                    if counts[i] == 0 {
-                        Bson::Null
-                    } else {
-                        let field = item.field.clone().unwrap_or_else(|| "__p".into());
-                        let docs: Vec<Document> = parts
-                            .into_iter()
-                            .map(|v| {
-                                let mut d = Document::new();
-                                d.insert(field.clone(), v);
-                                d
-                            })
-                            .collect();
-                        let mut combine = item.clone();
-                        combine.func = AggFunc::Sum;
-                        combine.source_type = Some("numeric".into());
-                        combine.field = Some(field);
-                        let total = compute_aggregate(&combine, &docs)?;
-                        secantus_pgplan::numeric::numeric_operand_text(&total)
-                            .and_then(|t| {
-                                secantus_pgplan::numeric::decimal_arith(
-                                    "/",
-                                    &t,
-                                    &counts[i].to_string(),
-                                )
-                            })
-                            .and_then(Result::ok)
-                            .unwrap_or(Bson::Null)
-                    }
-                }
-                AggFunc::CountStar | AggFunc::Count => {
-                    Bson::Int64(parts.iter().filter_map(bson_i64).sum())
-                }
-                _ => {
-                    // The partials are values of the aggregate's own result,
-                    // combined by the same aggregate over a one-column input.
-                    let field = item.field.clone().unwrap_or_else(|| "__p".into());
-                    let docs: Vec<Document> = parts
-                        .into_iter()
-                        .map(|v| {
-                            let mut d = Document::new();
-                            d.insert(field.clone(), v);
-                            d
-                        })
-                        .collect();
-                    let mut combine = item.clone();
-                    combine.expr = None;
-                    combine.field = Some(field);
-                    compute_aggregate(&combine, &docs)?
-                }
-            });
-        }
-        for _ in &agg.groupings {
-            vals.push(Bson::Int32(0));
-        }
-        Ok(Some(vals))
     }
 
     /// GROUPING SETS / ROLLUP / CUBE from ONE read of the input (batch 67;
@@ -63783,8 +63635,8 @@ impl PgHandler {
     /// -- held in memory while those fit, else spooled to disk; each set is
     /// then grouped from those slim rows (`grouped_in_bounded_memory_from`
     /// over the spool when they did not fit). An aggregate with its own
-    /// ORDER BY, a filter document or a user-defined aggregate keeps the
-    /// per-set reads (`grouping_sets_per_set`).
+    /// ORDER BY or a user-defined aggregate keeps the per-set reads
+    /// (`grouping_sets_per_set`).
     fn grouping_sets_in_bounded_memory(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -63799,7 +63651,7 @@ impl PgHandler {
         let slimmable = agg
             .items
             .iter()
-            .all(|it| it.order.is_empty() && it.filter.is_none() && it.user.is_none());
+            .all(|it| it.order.is_empty() && it.user.is_none());
         if !slimmable {
             return Ok(self
                 .grouping_sets_per_set(agg, join)?
@@ -63822,13 +63674,16 @@ impl PgHandler {
             if it.field2.is_some() || it.expr2.is_some() {
                 it.field2 = Some(format!("\u{1f}f{j}b"));
             }
-            if it.filter_field.is_some() || it.filter_expr.is_some() {
-                it.filter_field = Some(format!("\u{1f}f{j}c"));
+            // The FILTER's verdict, already reached.
+            if it.filter.is_some() {
+                it.filter = Some(bson::doc! { format!("\u{1f}f{j}c"): true });
             }
+            it.filter_field = None;
             it.expr = None;
             it.expr2 = None;
             it.filter_expr = None;
         }
+        let input = agg_state::AggInput::new(&agg.items);
         let slim_row = |d: &Document| -> Result<Document, PlanError> {
             let mut out = Document::new();
             for (i, k) in agg.group_by.iter().enumerate() {
@@ -63839,12 +63694,17 @@ impl PgHandler {
                 out.insert(format!("\u{1f}gk{i}"), v);
             }
             for (j, it) in agg.items.iter().enumerate() {
+                let kept = input.filter(j, d)?;
+                if it.filter.is_some() {
+                    out.insert(format!("\u{1f}f{j}c"), kept);
+                }
                 for (expr, field, tag) in [
                     (it.expr.as_ref(), it.field.as_deref(), 'a'),
                     (it.expr2.as_ref(), it.field2.as_deref(), 'b'),
-                    (it.filter_expr.as_ref(), it.filter_field.as_deref(), 'c'),
                 ] {
                     let v = match (expr, field) {
+                        // A row the FILTER drops has no argument.
+                        _ if !kept => continue,
                         (Some(e), _) => secantus_pgplan::apply_row_expr(e, d)?,
                         (None, Some(f)) => secantus_pgplan::field_value(d, f),
                         (None, None) => continue,
@@ -64104,6 +63964,7 @@ impl PgHandler {
                             let mut feed = stream_join::JoinFeed::spooled(sp.reread()?);
                             match self.grouped_in_bounded_memory_from(&one, Some(&mut feed))? {
                                 Some(Bounded::Grouped(g)) => g,
+                                Some(Bounded::Hashed(h)) => h.groups,
                                 Some(Bounded::Small(docs)) => group_slim_rows(&one, &docs)?,
                                 None => {
                                     return Err(Self::user_error(
@@ -64215,8 +64076,10 @@ impl PgHandler {
             } else {
                 self.grouped_in_bounded_memory(&one)?
             };
-            let Some(Bounded::Grouped(mut groups)) = grouped else {
-                return Ok(None);
+            let mut groups = match grouped {
+                Some(Bounded::Grouped(groups)) => groups,
+                Some(Bounded::Hashed(h)) => h.groups,
+                Some(Bounded::Small(_)) | None => return Ok(None),
             };
             if set.is_empty() && groups.is_empty() {
                 let vals = agg
@@ -64248,6 +64111,19 @@ impl PgHandler {
         Ok(Some(out))
     }
 
+    /// A plain GROUP BY over one stored table read in bounded memory. Where
+    /// every aggregate has a transition state it is hashed, holding its
+    /// groups and no row (`hash_aggregate`). Otherwise the rows are
+    /// gathered as they are read and, when they pass
+    /// `group_in_memory_bytes`, go instead to sorted runs on the group key
+    /// (`external_sort`), each group aggregated as the merge reaches its
+    /// end: memory is a run, the largest group and the results. A smaller
+    /// input comes back whole, to be grouped in first-seen order; a larger
+    /// one's groups come out in key order, which PostgreSQL leaves
+    /// unspecified too without ORDER BY.
+    ///
+    /// `None` where the ordinary read applies: grouping sets, no GROUP BY,
+    /// or a correlated subquery's repeated scan (`scan_partitions`).
     fn grouped_in_bounded_memory(
         &self,
         agg: &secantus_pgplan::Aggregate,
@@ -64268,8 +64144,12 @@ impl PgHandler {
         {
             return Ok(None);
         }
-        // An indexed filter reads through its index a batch at a time
-        // (`scan_routed_batches`), in the order the materialised path reads.
+        let mut join = join;
+        if let Some(hashed) = self.hash_aggregate(agg, &mut |sink| {
+            self.feed_aggregate(agg, join.as_deref_mut(), sink)
+        })? {
+            return Ok(Some(Bounded::Hashed(hashed)));
+        }
         // The group key, each into a hidden field the sort compares.
         // A jsonb key sorts on its VALUE key (`__grpk`), so value-equal
         // spellings (`{"x": 1}`, `{"x": 1.0}`) are adjacent in the merge.
@@ -64288,6 +64168,7 @@ impl PgHandler {
             })
             .collect();
         let mut failed: Option<PgWireError> = None;
+        let input = agg_state::AggInput::new(&agg.items);
         let mut prepare = |d: &mut Document| -> Result<(), String> {
             let mut fill = || -> Result<(), PlanError> {
                 for (i, k) in agg.group_by.iter().enumerate() {
@@ -64305,19 +64186,7 @@ impl PgHandler {
                     }
                     d.insert(format!("__grp{i}"), v);
                 }
-                for item in &agg.items {
-                    for (expr, slot) in [
-                        (item.expr.as_ref(), item.field.as_deref()),
-                        (item.expr2.as_ref(), item.field2.as_deref()),
-                        (item.filter_expr.as_ref(), item.filter_field.as_deref()),
-                    ] {
-                        if let (Some(expr), Some(slot)) = (expr, slot) {
-                            let v = secantus_pgplan::apply_row_expr(expr, d)?;
-                            d.insert(slot, v);
-                        }
-                    }
-                }
-                Ok(())
+                input.fill_slots(d)
             };
             fill().map_err(|e| {
                 failed = Some(Self::err(&e));
@@ -64372,15 +64241,7 @@ impl PgHandler {
                 }
             }
         };
-        // The table a batch at a time, in heap order (`table_batches`).
-        let scanned: PgWireResult<()> = if let Some(feed) = join {
-            self.run_join_feed(feed, &mut sink)?;
-            Ok(())
-        } else {
-            self.table_batches(&agg.table, &agg.filter, &mut |b| {
-                Ok(sink(stream_join::RowBatch::Blobs(b)))
-            })
-        };
+        let scanned = self.feed_aggregate(agg, join, &mut sink);
         if let Some(e) = stopped.or(failed) {
             return Err(e);
         }

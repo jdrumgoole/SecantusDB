@@ -19091,6 +19091,54 @@ def test_batch59_group_by_past_its_memory_budget(home: Path, monkeypatch) -> Non
         a.execute("rollback")
 
 
+def test_a_hash_aggregate_past_its_memory_spills_its_new_groups(home: Path) -> None:
+    """A GROUP BY whose aggregates all have a transition state holds its
+    groups, not its rows (RP-1227). Past the bound a row of a new group is
+    spilled, by its key's hash, and grouped by a later pass, which may spill
+    again: at 2,000 bytes, and at 1 (one group a pass), over a table, a join,
+    a subquery of one, NULL and mixed-scale numeric keys, and grouping sets,
+    the answers are the in-memory ones. The totals are PostgreSQL 15.20's."""
+    total = (
+        "select count(*), sum(c), sum(s) from (select e.a, count(*) as c, sum(f.a) as s"
+        " from hs_e e join hs_f f on e.a > f.a group by e.a) t"
+    )
+    queries = [
+        total,
+        "select a, count(*), sum(a * 2), avg(f), min(b), max(n) from hs_e group by a order by a",
+        "select k, count(*), sum(n), avg(n), bool_or(a > 200) from hs_e group by k "
+        "order by k nulls first",
+        "select round(n, 3) as r, count(*) from hs_e group by n order by n",
+        "select e.a % 40 as m, count(*) filter (where f.a > 5), sum(e.a + f.a), max(f.b) "
+        "from hs_e e join hs_f f on e.a > f.a group by 1 order by 1",
+        "select x, sum(y) from (select e.k as x, e.a + f.a as y from hs_e e "
+        "join hs_f f on e.a > f.a) s where x > 1 group by x order by x",
+        "select x, count(*) from (select e.a as x from hs_e e join hs_f f on e.k = f.a) s "
+        "where x <= 30 group by x order by x",
+        "select k, count(*) filter (where a > 9), sum(a) from hs_e group by rollup (k) "
+        "order by k nulls last, 2",
+    ]
+
+    def run(bound: str | None) -> list[list[tuple]]:
+        env = None if bound is None else {"SECANTUS_PG_GROUP_MEMORY_BYTES": bound}
+        with _Server(home, env=env) as server, server.connect() as a:
+            return [a.execute(q).fetchall() for q in queries]
+
+    with _Server(home) as server, server.connect() as a:
+        a.execute("create table hs_e (a int, b text, k int, n numeric, f float8)")
+        a.execute(
+            "insert into hs_e select g, 'v' || (g % 10), case when g % 9 = 0 then null "
+            "else g % 23 end, ((g % 4) || '.' || repeat('0', g % 3))::numeric, g * 0.1 "
+            "from generate_series(1, 400) g"
+        )
+        a.execute("create table hs_f (a int, b text)")
+        a.execute("insert into hs_f select g, 'w' || (g % 3) from generate_series(1, 20) g")
+    held = run(None)
+    for bound in ("2000", "1"):
+        for q, want, got in zip(queries, held, run(bound), strict=True):
+            assert got == want, (bound, q)
+    assert held[0] == [(399, Decimal("7790"), Decimal("81130"))]
+
+
 def test_batch60_jsonb_compares_by_value(home: Path) -> None:
     """jsonb equality is by VALUE: a number inside compares as a numeric, so
     `{"x": 1}` and `{"x": 1.0}` are one value in WHERE, IN, a join, a
@@ -19140,10 +19188,10 @@ def test_batch60_jsonb_compares_by_value(home: Path) -> None:
 
 
 def test_batch60_ungrouped_aggregates_in_bounded_memory(home: Path, monkeypatch) -> None:
-    """An aggregate with no GROUP BY is computed a chunk at a time and the
-    chunks' partials combined (count, min / max, bool_and / bool_or, an exact
-    sum), outside and inside a block. The budget is lowered so a small table
-    takes many chunks; the answers are PostgreSQL 15.19's."""
+    """An aggregate with no GROUP BY holds no row: each one advances the
+    aggregates' transition states (count, min / max, bool_and / bool_or, an
+    exact sum), outside and inside a block. The answers are PostgreSQL
+    15.19's."""
     monkeypatch.setenv("SECANTUS_PG_GROUP_MEMORY_BYTES", "1000")
     with _Server(home) as server, server.connect() as a:
         a.execute("create table b60_s (id int primary key, i int, b bigint, n numeric, t text)")
