@@ -1901,7 +1901,9 @@ What is left, all on the RUST MongoDB server:
       (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too, on one
       field since 2026-11-27, on a dotted path since 2026-11-28), the `$not: {$in}` a `$nin` is
       (not a dotted one holding null; since 2026-11-28), the `$not: {$eq}` a `$ne` is
-      (since 2026-11-14), and the `$and`s and `$or`s of those, nested to any depth (since 2026-11-29; `explain/sbe/filter.rs`), with a skip and a limit where the
+      (since 2026-11-14), the `$not` of any of those comparisons, and the
+      `$and`s, `$or`s (since 2026-11-29) and `$nor`s (with the `$not`s,
+      since 2026-11-30) of those, nested to any depth (`explain/sbe/filter.rs`), with a skip and a limit where the
       group reads no field (RM-072), and under a group that reads top-level
       fields with its dependency projection between the skip and the limit
       (since 2026-11-28); whose `_id` is a field path, `$$ROOT`,
@@ -1912,7 +1914,8 @@ What is left, all on the RUST MongoDB server:
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28). Still the
-      classic `$cursor` / `stages` shape: any other filter (a `$nor`, an `$elemMatch`, a regex, ...), a sorted,
+      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`, a regex, a `$mod`, a `$size`, a
+      `$type`, the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
@@ -1940,6 +1943,24 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
+- [ ] **An SBE plan's `InList` is always printed in the command's order.**
+      mongod 8.2.11 sorts some lists in place while it canonicalises the
+      filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
+      {a: {$in: [4, 3]}}]}` before a `$count` prints `InList(1 2)` and
+      `InList(3 4)`, and `{$or: [{a: {$in: [2, 1]}}, {a: {$gt: 9}}]}`
+      `InList(1 2)`; this server prints `2 1` and `4 3`. The program
+      tests the same values either way. "Two lists on one path" is not the
+      rule. Sorted too: an `$in` beside a `$nin` on the path, two lists
+      of one path in different branches of an `$or`, and with them a list on
+      another path (`{$or: [{b: $in, a: $in}, {b: $in, s: "1"}]}` sorts all
+      three). Not sorted: a lone `$in`, with a `$gt` or `$ne` beside it on
+      the path in an `$and`; a list on a path of its own beside
+      two sorted ones in an `$and`; and two lists of mixed types (`["b", 2,
+      null]`, `[4, "a", 3]`) on one path. Read what sorts `InListData`
+      (the match expression comparison and the `$or` rewrites) before
+      fixing it. Found 2026-11-30 working RM-071.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm071.py::test_an_in_list_is_printed_in_the_order_canonicalising_left_it
+      Backlog-ID: RM-900
 - [ ] **`explain` prints a non-boolean `$exists` as the command gave it.**
       mongod 8.2.11 canonicalises `{c: {$exists: 1}}` to `$exists: true`
       and a falsy value to `$not: {$exists: true}` in `parsedQuery` and the

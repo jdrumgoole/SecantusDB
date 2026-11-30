@@ -131,6 +131,26 @@ PIPELINES = [
         {"$match": {"$or": [{"b": 2}, {"a": {"$in": [1, 2]}, "s": {"$ne": "1"}}]}},
         {"$group": {"_id": "$b"}},
     ],
+    # RM-071 (2026-11-30): a `$nor`, and a `$not` of any comparison.
+    [{"$match": {"a": {"$not": {"$gt": 2}}}}, COUNT],
+    [{"$match": {"d.e": {"$not": {"$lte": 2}}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$gt": 2, "$lt": 9}}}}, COUNT],
+    [{"$match": {"$nor": [{"a": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": 1}, {"b": 2}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$gt": 1}}, {"d.e": 3}], "s": {"$gt": "1"}}}, COUNT],
+    [{"$match": {"$nor": [{"a": 1, "b": 2}]}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"$nor": [{"a": 1, "b": 1}, {"s": "3"}]}}, {"$limit": 3}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$ne": 1}}, {"b": {"$exists": False}}]}}, COUNT],
+    [{"$match": {"$nor": [{"d.e": None}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"d.e": {"$exists": True}}, {"a": None}]}}, COUNT],
+    [{"$match": {"$or": [{"a": 3}, {"$nor": [{"b": 1}, {"s": "2"}]}]}}, COUNT],
+    [{"$match": {"$nor": [{"$nor": [{"a": 1}, {"b": 2}]}, {"s": "3"}]}}, COUNT],
+    # ... around an `$in`, whose list is told by its values.
+    [{"$match": {"$nor": [{"a": {"$in": [2, 1]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$nin": [2, 1]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$in": [2, 1]}}]}}, COUNT],
+    [{"$match": {"a": {"$not": {"$in": [2, 1]}}}}, COUNT],
+    [{"$match": {"a": {"$nin": [1, 2]}, "$nor": [{"a": {"$in": [3, 4]}}, {"b": 1}]}}, COUNT],
 ]
 
 
