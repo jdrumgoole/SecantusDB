@@ -627,10 +627,37 @@ These are explicit non-goals. Don't add them without a reason.
       mongod gives a table it is using as validate runs
       (`_BUSY_WHILE_MONGOD_RUNS`). The test now returns the whole `validate`
       reply with a failing finding, so the next failure shows its
-      `warnings`, `keysPerIndex` and `nrecords`: if `nrecords` is 0 and the
-      warning is "Found warnings in _id_" alone, it is the busy-table case
-      and `config.image_collection` belongs in that set; a non-empty table
-      or an `extraIndexEntries` / `missingIndexEntries` is ours.
+      `warnings`, `keysPerIndex`, `nrecords` and `indexDetails`.
+      Until 2026-11-30 a local run lost that: outside CI pytest cut the
+      reply off inside `indexDetails`, before its warning. The findings are
+      now in the assertion's message, which it prints whole.
+      Measured 2026-11-30 (mongod 8.2.11, stores only mongod wrote):
+      - the same summary is reproduced on an empty
+        `config.image_collection`: with two clients reading by `_id`, 6 of
+        60 `validate({full: true})` answered `valid: true`, no errors and
+        `["Found warnings in _id_"]` alone, and 17 of 60 with two clients
+        walking `_id_` by hint. The sampled reply of each kept the reason
+        in `indexDetails._id_.warnings`: "Could not complete validation of
+        table:index-... This is a transient issue as the collection was
+        actively in use by other operations." The index check did not run;
+      - that is a possible cause, not the original run's: its
+        `indexDetails` was not kept, and the test has no such reader as it
+        validates. No trigger was found. Clean: 300 validates over 12
+        restarts; 1,500 with `logicalSessionRefreshMillis=20`; 1,500 with
+        that and the record lifetime and session timeout at 0 and 1 minute
+        (no entry was reaped, so a reaper's delete is untested); 1,500
+        with `--syncdelay 1`. Beside loops of `fsync`, `$indexStats` or a
+        collection scan, 60 each were clean too;
+      - no `Found warnings in` line is in the 96 failed job logs of the 82
+        failed `Tests` runs listed since 2026-11-23 (green runs, and
+        failed attempts of runs rerun to green, were not searched).
+
+      Read `indexDetails._id_.warnings` on the next failure, not
+      `nrecords` and the summary: those do not say why the index check
+      warned. "Could not complete validation" there means busy: find what
+      held the index. Anything else is a storage finding to diagnose. Do
+      not add the collection to `_BUSY_WHILE_MONGOD_RUNS`: that drops the
+      summary without reading the detail, and would hide a real warning.
       Verify: none -- intermittent (1 run in ~200), so no gap test fails
       reliably; RM-723's regression test, named above, shows it when run in
       a loop
