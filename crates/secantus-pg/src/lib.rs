@@ -19430,43 +19430,80 @@ impl PgHandler {
             options.insert("include", ci.include.clone());
         }
         options.insert("sqlOid", self.mint_index_oid()?);
-        // A UNIQUE index cannot be built over rows that already collide.
-        if ci.unique {
+        // Every row's key is computed before anything is written: one that
+        // errors leaves no index behind (RP-1232). A UNIQUE index cannot be
+        // built over rows that already collide either.
+        let index = Self::expression_index_doc(name, &options);
+        if !ci.unique {
+            self.check_expr_keys(def, &index)?;
+        } else {
             let rows = self
                 .storage
                 .find_matching(self.db(), &def.name, &Document::new())
                 .map_err(|e| Self::storage_err("could not read", e))?;
-            let index = Self::expression_index_doc(name, &options);
             let mut seen: Vec<(Vec<Bson>, String)> = Vec::new();
+            let mut duplicate: Option<String> = None;
             for raw in rows {
                 let row = secantus_core::bsondoc::from_bytes(&raw)
                     .map_err(|e| Self::storage_err("could not decode a row", e))?;
-                if let Some((key, text)) = self.expression_key(def, &index, &row)? {
-                    // The row it collides with is the one shown: identical to
-                    // this one for a plain duplicate, and PostgreSQL's choice
-                    // (the first) when a collation calls two texts equal.
-                    if let Some((_, first)) = seen.iter().find(|(k, _)| *k == key) {
-                        let mut info = ErrorInfo::new(
-                            "ERROR".into(),
-                            "23505".into(),
-                            format!("could not create unique index \"{name}\""),
-                        );
-                        info.detail = Some(format!(
-                            "Key ({})=({first}) is duplicated.",
-                            ci.key_sql.join(", ")
-                        ));
-                        return Err(PgWireError::UserError(Box::new(info)));
-                    }
-                    seen.push((key, text));
+                // Every row's key is computed before any two are compared
+                // (the heap scan feeds the sort that finds duplicates), so a
+                // key that errors is the answer even past a duplicate
+                // (RP-1453).
+                let Some((key, text)) = self.expression_key(def, &index, &row)? else {
+                    continue;
+                };
+                if duplicate.is_some() {
+                    continue;
                 }
+                // The row it collides with is the one shown: identical to
+                // this one for a plain duplicate, and PostgreSQL's choice
+                // (the first) when a collation calls two texts equal.
+                match seen.iter().find(|(k, _)| *k == key) {
+                    Some((_, first)) => duplicate = Some(first.clone()),
+                    None => seen.push((key, text)),
+                }
+            }
+            if let Some(first) = duplicate {
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "23505".into(),
+                    format!("could not create unique index \"{name}\""),
+                );
+                info.detail = Some(format!(
+                    "Key ({})=({first}) is duplicated.",
+                    error_key_columns(&ci.key_sql).join(", ")
+                ));
+                return Err(PgWireError::UserError(Box::new(info)));
             }
         }
         let key_spec = bson::doc! { field: 1_i32 };
         self.storage
             .create_index(self.db(), &def.name, name, &key_spec, &options)
             .map_err(|e| Self::storage_err("could not create the index", e))?;
-        // The existing rows take their computed key.
-        self.refresh_expr_fields(&def.name, &Document::new())?;
+        // The existing rows take their computed key. The index is committed
+        // first, not in one transaction with them: a writer that could not
+        // see it would leave its rows without a key, and a write that
+        // reaches the table indirectly (a view's, a trigger's) does not wait
+        // for this statement's SHARE lock (RP-1459). So a key that errors
+        // only now, on a row such a write put in since the keys were
+        // computed above, takes the index and its keys back. Inside a
+        // transaction, that transaction's rollback does.
+        if let Err(e) = self.refresh_expr_fields(&def.name, &Document::new()) {
+            if !self.storage.in_user_txn() {
+                let undone = self
+                    .storage
+                    .drop_index(self.db(), &def.name, name)
+                    .map_err(|e| Self::storage_err("could not drop the index", e))
+                    .and_then(|_| {
+                        self.clear_expr_field(&def.name, &Self::expression_index_field(name))
+                    });
+                if let Err(u) = undone {
+                    eprintln!("secantusd-pg: undoing the failed build of index \"{name}\": {u}");
+                }
+            }
+            return Err(e);
+        }
         Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
     }
 
@@ -19717,12 +19754,13 @@ impl PgHandler {
         };
         let mut key = Vec::new();
         let mut shown = Vec::new();
+        let mut no_key = false;
         for e in exprs.iter().filter_map(Bson::as_str) {
             let expr = secantus_pgplan::plan_check_expression(e, def).map_err(|e| Self::err(&e))?;
             let v = secantus_pgplan::apply_row_expr(&expr, row).map_err(|e| Self::err(&e))?;
-            if v == Bson::Null && !nulls_not_distinct(ix) {
-                return Ok(None);
-            }
+            // A NULL makes no key, but the expressions after it are still
+            // computed, and may error (RP-1458).
+            no_key |= v == Bson::Null && !nulls_not_distinct(ix);
             // A `bpchar` key is keyed by `bcTruelen`, as `ExprIndex` keys it,
             // and shown as written (RP-693).
             let (v, as_written) = match v {
@@ -19749,7 +19787,7 @@ impl PgHandler {
             shown.push(secantus_pgplan::value_text(&display));
             key.push(v);
         }
-        Ok(Some((key, shown.join(", "))))
+        Ok((!no_key).then(|| (key, shown.join(", "))))
     }
 
     /// Enforce every EXCLUDE constraint with a non-`=` operator: no two rows
@@ -30005,18 +30043,7 @@ impl PgHandler {
                         format!("duplicate key value violates unique constraint \"{name}\""),
                     )
                 };
-                // The key SQL is `pg_get_indexdef`'s, which wraps a bare
-                // expression in a second pair of parentheses; the error's
-                // key list shows it with one (`Key ((a + b))=...`).
-                let keys: Vec<&str> = keys
-                    .iter()
-                    .map(|k| {
-                        k.strip_prefix('(')
-                            .and_then(|k| k.strip_suffix(')'))
-                            .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
-                            .unwrap_or(k)
-                    })
-                    .collect();
+                let keys = error_key_columns(&keys);
                 info.detail = Some(if exclusion {
                     format!(
                         "Key ({cols})=({shown}) conflicts with existing key ({cols})=({shown}).",
@@ -32801,6 +32828,21 @@ impl SimpleQueryHandler for PgHandler {
             out => out,
         }
     }
+}
+
+/// An index's keys as an error's `Key (...)` lists them. The key SQL is
+/// `pg_get_indexdef`'s, which wraps a bare expression in a second pair of
+/// parentheses; the error shows it with one (`Key ((a + b))=...`), whether a
+/// write or the index's build reports it (RP-1457).
+fn error_key_columns(keys: &[String]) -> Vec<&str> {
+    keys.iter()
+        .map(|k| {
+            k.strip_prefix('(')
+                .and_then(|k| k.strip_suffix(')'))
+                .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
+                .unwrap_or(k)
+        })
+        .collect()
 }
 
 /// Opens a message cycle, if this is its first message: the first message

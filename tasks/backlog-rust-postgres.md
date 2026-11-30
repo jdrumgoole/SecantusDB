@@ -3783,19 +3783,77 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A CREATE INDEX that fails while building its entries leaves the
-      index behind.** `create table d (a int); insert into d values (1);
-      create index dz on d ((10 / (a - 1)))` is 22012 `division by zero`
-      on PostgreSQL 15.19 and no index exists after it; `secantusd-pg`
-      gives the same error but `dz` stays in `pg_indexes`. A UNIQUE build
-      refused for a duplicate (23505) does clean up, so the leak is on the
-      path where computing a row's key errors. Before RP-1082, a quoted
-      plain key in an expression index (`(lower(b), "Big Y")`) failed this
-      way and every later INSERT on the table failed the same as the
-      CREATE; a key that errors only on some rows may do the same.
-      Found while working RP-1082.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_failed_index_build_leaves_no_index
-      Backlog-ID: RP-1232
+- [ ] **A failed CREATE INDEX CONCURRENTLY leaves no invalid index.** On
+      PostgreSQL 15.20 (a private cluster) the build commits the catalog row
+      first, and one that fails (22012 from a key, 23505 from a duplicate)
+      leaves the index INVALID: `indisvalid` and `indisready` false,
+      `indislive` true, its name taken (42P07) until DROP INDEX, and writes
+      neither maintain it nor are checked by it. Here `CONCURRENTLY` is
+      planned as the plain form (only its table lock differs), so a build
+      that fails leaves no index and its name is free. The fix needs the two
+      flags kept per index, and the writes, the planner and REINDEX to heed
+      them.
+      Found while working RP-1232.
+      Verify: tests/backlog/test_rp_found_rp860.py::test_a_failed_concurrent_build_leaves_an_invalid_index
+      Backlog-ID: RP-1454
+- [ ] **A partial index over plain columns ignores an error in its
+      predicate.** With rows 3 and 1, `create index dz on d (a) where 10 /
+      (a - 1) > 0` is 22012 `division by zero` on PostgreSQL 15.20 (a
+      private cluster) and leaves no index; with only row 3 it is made, and
+      `insert into d values (1)` and `update d set a = 1` are then 22012.
+      Here the index is made and both writes go in, UNIQUE or not: a
+      predicate kept as SQL (`sqlPredicate`) is evaluated only for a UNIQUE
+      index, and there an error counts as "does not hold"
+      (`ComputedUnique::admits`). An expression index's predicate is
+      evaluated, and does raise. The fix evaluates it at the build and at
+      every write of a table with such an index.
+      Found while working RP-1232.
+      Verify: tests/backlog/test_rp_found_rp860.py::test_a_partial_index_predicate_that_errors_is_raised
+      Backlog-ID: RP-1455
+- [ ] **A write that reaches a table indirectly takes no lock on it.**
+      PostgreSQL 15.20 (a private cluster) takes RowExclusiveLock on every
+      table a statement writes, so a CREATE INDEX on one waits (55P03 under
+      `lock_timeout`). `wait_for_table_locks` locks only the relations the
+      client's SQL names, plus dynamic SQL's. Measured 2026-11-30 with a
+      transaction open on each write and an expression index then built: a
+      write through a view, by a static statement in a PL/pgSQL or SQL
+      function or a DO block, by a trigger or a rule, in a data-modifying
+      CTE, by a foreign key's CASCADE or SET NULL, to a partition through
+      its parent or under an indexed parent, and to a child through its
+      inheritance parent all took none. The CREATE INDEX goes ahead.
+      Where the write changed a row the build must key (a foreign key's
+      action, an UPDATE through an inheritance parent), it waits for the
+      writer in storage's `retry_write_conflicts`, which polls no cancel and
+      no timeout: with `lock_timeout` 500 ms, `statement_timeout` 1500 ms
+      and a writer that ended after 6 s, PostgreSQL answered 55P03 at 0.5 s
+      and this server made the index at 6.0 s (a build from before RP-1232
+      did the same). Waiting for the table lock instead can be cancelled.
+      Direct writes, COPY and prepared statements do wait for it, in any
+      schema since RP-1456. (A MERGE outside `public` could not be measured: the next
+      item.)
+      What depends on it: an expression index's build is not one
+      transaction. Wrapped in one, it hid the index from any writer not
+      waiting for its SHARE lock, whose rows then had no key: with the
+      locks missed on a table outside `public` (before RP-1456), a UNIQUE
+      index let 82 to 110 of the sampled duplicates in per round. So
+      `create_expression_index` computes every key first, commits the index,
+      then fills the keys, undoing the index if one errors (RP-1232); a
+      server killed while it fills them keeps the index, where PostgreSQL
+      keeps none. Once every write takes its lock, make the build one
+      transaction (`atomically`). A writer that waits must also take its
+      storage snapshot after the wait, or it still does not see the index.
+      Found while working RP-1232.
+      Verify: tests/backlog/test_rp_found_rp860.py::test_an_indirect_write_locks_the_table_it_writes
+      Backlog-ID: RP-1459
+- [ ] **MERGE does not find a target table outside `public`.** `merge into
+      z.d using z.src on d.a = src.a when not matched then insert values
+      (src.a)` is `MERGE 1` on PostgreSQL 15.20 (a private cluster) and
+      42P01 `relation "d" does not exist` here. With `search_path` set to
+      `z` the unqualified form is 42P01 too, while an INSERT finds the
+      table.
+      Found while working RP-1232.
+      Verify: tests/backlog/test_rp_found_rp860.py::test_merge_finds_a_target_in_any_schema
+      Backlog-ID: RP-1460
 
 ## Found while working RP-751 (2026-11-10)
 
