@@ -620,13 +620,13 @@ def _dynamic_hashed(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-840")
+@pytest.mark.backlog_fixed("RM-840")
 def test_a_dynamic_indexed_loop_join_over_a_hashed_index_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11's answer for a `$lookup` whose only index on the foreign
     field is a collated hashed one, with no hash join possible; this server
-    declines the dynamic join over a hashed index and explains it as a
-    classic stage."""
+    declined the dynamic join over a hashed index and explained it as a
+    classic stage, and now builds it."""
     assert _dynamic_hashed(rust_mongo) == _dynamic_hashed(mongod_rs)
