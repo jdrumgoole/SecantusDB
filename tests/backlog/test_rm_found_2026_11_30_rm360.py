@@ -57,3 +57,31 @@ def test_a_sort_takes_a_limit_through_an_unwind_that_keeps_all(
     theirs = _bytes_sorted(mongod, stages)
     ours = _bytes_sorted(rust_mongo, stages)
     assert abs(ours - theirs) < theirs / 10, (ours, theirs)
+
+
+@pytest.mark.backlog("RM-912")
+def test_a_sort_goes_ahead_of_an_unwind_behind_a_redact(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 moves a `$sort` ahead of an `$unwind` it reads nothing
+    of, behind a `$redact` too: `[..., $redact, $sort, $unwind]`
+    (2026-11-30). This server moves it only when no `$redact` is ahead."""
+    pipeline = [
+        *_FRONT[:2],
+        {"$redact": {"$cond": [{"$eq": ["$n", 1]}, "$$PRUNE", "$$KEEP"]}},
+        {"$unwind": "$a"},
+        {"$sort": {"_id": 1}},
+    ]
+
+    def order(client: Any) -> list[str]:
+        db = client[fresh("redactsort")]
+        db.c.insert_many([{"_id": n, "x": n, "a": [1, 2]} for n in range(3)])
+        reply = db.command(
+            "explain",
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            verbosity="queryPlanner",
+        )
+        client.drop_database(db.name)
+        return [next(iter(s)) for s in reply["stages"][1:]]
+
+    theirs = order(mongod)
+    assert theirs[-2:] == ["$sort", "$unwind"]
+    assert order(rust_mongo) == theirs

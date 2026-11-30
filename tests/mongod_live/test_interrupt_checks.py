@@ -54,7 +54,8 @@ them, while a `$skip` and a `$limit` stay as written; a `$match` after a
 and so does a `$redact`, while an `$unwind` pulls again once it has passed
 on the array it holds. A `$limit` right after an `$unwind` that keeps empty
 arrays is copied ahead of it, and a `$sort` that takes in a `$limit` passes
-on no more than it kept.
+on no more than it kept; one after a `$redact` or `$unwind` drains what that
+passed on, not every group.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -116,6 +117,8 @@ _GROUP_A = {"$group": {"_id": "$x", "a": {"$first": "$a"}, "n": {"$sum": "$q"}}}
 _KEEPING = {"$unwind": {"path": "$a", "preserveNullAndEmptyArrays": True}}
 
 _REDACT = {"$redact": {"$cond": [{"$eq": ["$n", 1]}, "$$PRUNE", "$$KEEP"]}}
+
+_BY_A = {"$sort": {"a": 1, "_id": 1}}
 
 _GROUP_SORT = [{"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}]
 
@@ -876,6 +879,67 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
     "aggregate grouping after an $addFields, then $sort, keeping $unwind, $limit, batches of 20": (
         _documents(300),
         _pipeline([_MOD, _GROUP_A, {"$sort": {"_id": 1}}, _KEEPING, {"$limit": 50}], batchSize=20),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $unwind and $sort on its array": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, _BY_A]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $unwind and $sort on its array, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, _BY_A], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $unwind and $sort on its array, none first": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, _BY_A], batchSize=0),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then keeping $unwind, $sort, $limit, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _KEEPING, _BY_A, {"$limit": 50}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind, $sort and $skip": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, _BY_A, {"$skip": 9}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind, $project and $sort": (
+        _documents(300),
+        _pipeline(
+            [_MOD, _GROUP_A, {"$unwind": "$a"}, {"$project": {"a": 1}}, {"$sort": {"_id": 1}}]
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $redact and a $sort": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _REDACT, {"$sort": {"_id": 1}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $redact and a $sort, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _REDACT, {"$sort": {"_id": 1}}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $redact, a $sort and a $limit past its end": (
+        _documents(300),
+        _pipeline(
+            [_MOD, _GROUP_A, _REDACT, {"$sort": {"_id": 1}}, {"$limit": 250}, {"$unwind": "$a"}]
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $redact, an $unwind and a $sort": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _REDACT, {"$unwind": "$a"}, _BY_A]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind, $sort, $redact and $unwind": (
+        _documents(300),
+        _pipeline(
+            [_MOD, _GROUP_A, {"$unwind": "$a"}, _BY_A, _REDACT, {"$unwind": "$n"}], batchSize=40
+        ),
         _PIPELINE,
     ),
     "aggregate grouping after an $addFields, then a $redact": (

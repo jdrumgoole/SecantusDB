@@ -1407,19 +1407,9 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             // A `$sort` on fields an `$unwind` leaves alone goes ahead of
             // it (measured 8.2.11: `[{$unwind: "$t"}, {$sort: {a: 1}}]`
             // reads `a_1` and lists only the `$unwind`).
-            let unwound = out[at - 1]
-                .as_document()
-                .filter(|d| d.len() == 1)
-                .and_then(|d| d.get("$unwind"))
-                .and_then(unwind_paths);
-            if let (Some(unwound), Some(sort)) = (unwound, as_sort(&out[at])) {
-                let free = sort
-                    .keys()
-                    .all(|k| !unwound.iter().any(|w| paths_overlap(k, w)));
-                if free {
-                    out.swap(at - 1, at);
-                    continue 'again;
-                }
+            if sort_passes_unwind(&out[at - 1], &out[at]) {
+                out.swap(at - 1, at);
+                continue 'again;
             }
             if is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) {
                 out.swap(at - 1, at);
@@ -1540,6 +1530,22 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     list_matches_ahead_of_redacts(&mut out);
     sorts_take_limits(&mut out);
     out
+}
+
+/// Whether `stage` is a `$sort` that goes ahead of the `$unwind` `before`
+/// it: one on fields the `$unwind` leaves alone.
+pub(crate) fn sort_passes_unwind(before: &Bson, stage: &Bson) -> bool {
+    let unwound = before
+        .as_document()
+        .filter(|d| d.len() == 1)
+        .and_then(|d| d.get("$unwind"))
+        .and_then(unwind_paths);
+    match (unwound, as_sort(stage)) {
+        (Some(unwound), Some(sort)) => sort
+            .keys()
+            .all(|k| !unwound.iter().any(|w| paths_overlap(k, w))),
+        _ => false,
+    }
 }
 
 /// The paths an `$unwind` writes: its array, and the index field it names.

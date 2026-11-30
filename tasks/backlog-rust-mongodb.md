@@ -755,7 +755,7 @@ These are explicit non-goals. Don't add them without a reason.
       plan with a limit filling one buffer to it) `$limit`, and the `getMore`s of its cursor,
       `listIndexes`, `listCollections`, `collStats`, `ping`, `buildInfo`,
       and an `insert`, `update` or `delete` on a member of a replica set
-      prints mongod's count (178 shapes in
+      prints mongod's count (189 shapes in
       `tests/mongod_live/test_interrupt_checks.py`). Every other line
       prints none, where mongod prints one:
       - a read with more than one candidate plan, a plan from the plan
@@ -774,7 +774,8 @@ These are explicit non-goals. Don't add them without a reason.
         since 2026-11-29 by `$skip`s and `$limit`s too, side by side
         included, a `$match` after one of them, and a `$limit` a `$sort`
         before it takes in, and since 2026-11-30 by `$unwind`s and
-        `$redact`s, not before a `$sort`): a
+        `$redact`s, before a `$sort` too unless mongod moves the `$sort`
+        ahead of the `$unwind` and this server does not, RM-912): a
         `$group` or `$count` with other stages after it, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
@@ -806,6 +807,17 @@ These are explicit non-goals. Don't add them without a reason.
       e01df2d2 (2026-11-08), each command checked against a probe of its own.
       Backlog-ID: RM-360
       Verify: tests/backlog/test_rm_355_364.py::test_every_line_counts_its_interrupt_checks
+- [ ] **A `$sort` behind a `$redact` is not moved ahead of an `$unwind`.**
+      mongod 8.2.11 runs `[{$addFields}, {$group}, {$redact}, {$unwind:
+      "$a"}, {$sort: {_id: 1}}]` with the `$sort` ahead of the `$unwind`
+      (by `explain`, measured 2026-11-30). This server makes that move only
+      when no `$redact` is ahead: `explain/hoist.rs` `hoist` stops at the
+      first stage its `leading` does not take. `sort_passes_unwind` tells
+      which pairs swap. The `Slow query` line of such a pipeline prints no
+      `numInterruptChecks` until it is moved (mongod 18 and a `getMore` of
+      5 over 300 groups, RM-360).
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_goes_ahead_of_an_unwind_behind_a_redact
+      Backlog-ID: RM-912
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since
