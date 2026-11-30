@@ -948,6 +948,14 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// The engine's statistics of one table, `(description, value)` in its
+    /// order, for the same `table:<ident>`. Default: `None`, a backend that
+    /// is not WiredTiger.
+    #[allow(clippy::type_complexity)]
+    fn table_statistics(&self, _uri: &str) -> Option<Result<Vec<(String, i64)>, StorageError>> {
+        None
+    }
+
     /// How many documents the collection holds, when no more than `cap`.
     fn collection_count_at_most(
         &self,

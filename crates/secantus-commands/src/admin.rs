@@ -5522,16 +5522,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             reply.insert("wiredTiger", wired_tiger_section(&version, stats));
         }
         Some(Err(e)) => {
-            let errmsg = crate::util::command_error(e).errmsg;
-            let reason = wired_tiger_reason(&errmsg);
-            reply.insert(
-                "wiredTiger",
-                doc! {
-                    "error": "unable to retrieve statistics",
-                    "code": 43_i32,
-                    "reason": format!("unable to open cursor at URI statistics:. reason: {reason}"),
-                },
-            );
+            reply.insert("wiredTiger", statistics_error("statistics:", e));
         }
         None => {}
     }
@@ -5639,9 +5630,18 @@ fn logical_session_record_cache(ctx: &CommandContext) -> Document {
     }
 }
 
-/// `serverStatus.wiredTiger`, as mongod builds it from the same cursor: the
-/// statistics grouped by the category their description begins with
-/// (`"cache: bytes currently in the cache"`), in the engine's order.
+/// What mongod reports in place of the statistics `uri`'s cursor could not
+/// give.
+pub(crate) fn statistics_error(uri: &str, e: crate::storage::StorageError) -> Document {
+    let errmsg = crate::util::command_error(e).errmsg;
+    let reason = wired_tiger_reason(&errmsg);
+    doc! {
+        "error": "unable to retrieve statistics",
+        "code": 43_i32,
+        "reason": format!("unable to open cursor at URI {uri}. reason: {reason}"),
+    }
+}
+
 /// WiredTiger's own words for a failure, out of this server's rendering
 /// of it (`WtError { code: 22, message: "Invalid argument" }`).
 fn wired_tiger_reason(errmsg: &str) -> &str {
@@ -5651,8 +5651,18 @@ fn wired_tiger_reason(errmsg: &str) -> &str {
         .map_or(errmsg, |(message, _)| message)
 }
 
+/// `serverStatus.wiredTiger`, as mongod builds it from the same cursor.
 fn wired_tiger_section(version: &str, stats: Vec<(String, i64)>) -> Document {
     let mut out = doc! { "uri": "statistics:", "version": version };
+    append_statistics(&mut out, stats);
+    out
+}
+
+/// Add a statistics cursor's entries to `out`, grouped by the category their
+/// description begins with (`"cache: bytes currently in the cache"`), in the
+/// engine's order: the connection's in `serverStatus`, a table's in
+/// `collStats`.
+pub(crate) fn append_statistics(out: &mut Document, stats: Vec<(String, i64)>) {
     for (description, value) in stats {
         let (category, name) = description
             .split_once(": ")
@@ -5667,7 +5677,6 @@ fn wired_tiger_section(version: &str, stats: Vec<(String, i64)>) -> Document {
             }
         }
     }
-    out
 }
 
 /// `currentOp` — mongod's in-flight-operation introspection. SecantusDB runs

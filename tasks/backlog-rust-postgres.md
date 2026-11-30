@@ -437,7 +437,9 @@ one beside it.
   and 2 of 3 with `crates/` restored to `5bfb9fb82`, so it predates that
   change; it passes with `--test-threads=4`. Its sibling
   `tests/test_pgserver_embedded.py::test_stop_does_not_wait_on_an_open_connection`
-  took 3.05 s against 3.0 s once in the same session. A stop that waits on
+  took 3.05 s against 3.0 s once in the same session. Seen again on
+  2026-11-30 (RM-040's `gate_pg.sh --storage --fast`): 3.66 s; the whole
+  step passed on its rerun, same commit, not diagnosed. A stop that waits on
   an idle connection is the behaviour the test forbids, so find what the
   stop path waits for under contention (a poll interval, a join on the
   connection thread, a checkpoint) before touching the bound. Filed by the

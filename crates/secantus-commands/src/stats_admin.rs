@@ -367,8 +367,7 @@ pub(crate) fn storage_stats(
         }
     }
     // The tables' own configuration, as mongod lists it: what the table was
-    // made with, defaults filled in (RM-796). Its statistics categories are
-    // not listed here (`tasks/backlog-rust-mongodb.md`).
+    // made with, defaults filled in (RM-796), and its statistics (RM-040).
     if !time_series {
         if let Some(section) = storage
             .collection_ident(db, coll)
@@ -407,8 +406,9 @@ pub(crate) fn storage_stats(
 
 /// What `collStats` lists for one WiredTiger table: its `app_metadata`, the
 /// configuration it was created with (`creationString`, defaults filled in),
-/// its type, the statistics URI and the engine's version. mongod adds the
-/// table's statistics categories, which are not listed here.
+/// its type, the statistics URI and the engine's version, then the table's
+/// statistics by category, or mongod's error fields when the engine cannot
+/// give them.
 fn table_section(storage: &dyn crate::Storage, uri: &str) -> Option<Document> {
     let (creation, version) = storage.table_creation_string(uri)?;
     let mut metadata = Document::new();
@@ -423,13 +423,20 @@ fn table_section(storage: &dyn crate::Storage, uri: &str) -> Option<Document> {
             }
         }
     }
-    Some(doc! {
+    let statistics_uri = format!("statistics:{uri}");
+    let mut section = doc! {
         "metadata": metadata,
         "creationString": creation,
         "type": "file",
-        "uri": format!("statistics:{uri}"),
+        "uri": statistics_uri.as_str(),
         "version": version,
-    })
+    };
+    match storage.table_statistics(uri) {
+        Some(Ok(stats)) => crate::admin::append_statistics(&mut section, stats),
+        Some(Err(e)) => section.extend(crate::admin::statistics_error(&statistics_uri, e)),
+        None => {}
+    }
+    Some(section)
 }
 
 /// A `dataSize` request, parsed.

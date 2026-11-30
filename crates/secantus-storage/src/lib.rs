@@ -22481,6 +22481,33 @@ impl Storage {
         }
     }
 
+    /// A table's statistics as WiredTiger's `statistics:<uri>` cursor lists
+    /// them, opened with `statistics=(fast)` as mongod's `collStats` opens
+    /// it: each one's description and value, in the engine's order.
+    pub fn table_statistics(&self, uri: &str) -> Result<Vec<(String, i64)>> {
+        let session = self.conn.open_session()?;
+        let cursor =
+            session.open_cursor(&format!("statistics:{uri}"), Some("statistics=(fast)"))?;
+        let mut stats = Vec::new();
+        while cursor.next()? {
+            stats.push(cursor.get_value_stat()?);
+        }
+        // The same counter under the category mongod 8.2's WiredTiger lists
+        // it in: 7.0 files it under "transaction", 12.0 under "checkpoint".
+        // The entries are in description order, so it moves with its name.
+        const OLD: &str = "transaction: checkpoint has acquired a snapshot for its transaction";
+        const NEW: &str = "checkpoint: checkpoint has acquired a snapshot for its transaction";
+        if let Some(from) = stats.iter().position(|(d, _)| d == OLD) {
+            let (_, value) = stats.remove(from);
+            let at = stats
+                .iter()
+                .position(|(d, _)| d.as_str() > NEW)
+                .unwrap_or(stats.len());
+            stats.insert(at, (NEW.to_string(), value));
+        }
+        Ok(stats)
+    }
+
     /// How many documents the collection holds, when no more than `cap`;
     /// `None` when it holds more. Reads keys only.
     pub fn collection_count_at_most(

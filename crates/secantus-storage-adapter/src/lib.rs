@@ -1004,6 +1004,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.table_creation_string(uri).ok()?
     }
 
+    fn table_statistics(&self, uri: &str) -> Option<Result<Vec<(String, i64)>, StorageError>> {
+        Some(self.inner.table_statistics(uri).map_err(map_err))
+    }
+
     fn collection_count_at_most(
         &self,
         db: &str,

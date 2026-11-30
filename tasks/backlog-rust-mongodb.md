@@ -1109,7 +1109,7 @@ against mongod 8.2.11 (standalone, or a one-member replica set where it
 needs sessions) with a `secantusd-mdb` built from tree `af2629ec`. The gap
 tests are in `tests/backlog/test_rm_found_2026_10_20b.py` and ask mongod
 live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
-`j: true` durability (RM-186), `storageSize` (RM-040).
+`j: true` durability (RM-186), `storageSize` (RM-922).
 
 - **Scope decision — a snapshot read at a past time needs a store whose
   data tables are not logged** (Joe, 2026-10-25). WiredTiger keeps no
@@ -1610,38 +1610,58 @@ Still different:
   fields. They are additive, documented (`CLAUDE.md`, `docs/compatibility.md`,
   `docs/servers.md`), and how the admin UI tells this server from mongod;
   no driver compares a whole `buildInfo` reply.
-- [ ] `buildInfo` has no per-OS block; `collStats`' `wiredTiger` and
-      `indexDetails` list only each table's `metadata`, `creationString`,
-      `type`, `uri` and `version` (RM-796), not the WiredTiger statistics
-      categories mongod adds (`btree`, `cache`, `cursor` and the rest: since
-      storage-model phase 5 each
-      collection and index has its own `collection-<UUID>` /
-      `index-<UUID>` table, as on mongod, so the statistics exist but are
-      not yet read -- and `storageSize` in `collStats` / `dbStats` is still
-      `dataSize` copied rather than the table's bytes on disk, and
-      `indexSize` an estimate); `latencyStats` is zeros; `config.system.sessions`
-      exists but holds no sessions (mongod writes them there; here they are
-      kept in memory), so `dbHash` on `config` differs, as on `admin` does (`admin.system.keys` holds random signing keys there, a
-      digest no server could match); `connectionStatus` lists no
-      privileges for a user who has some; `hostInfo.extra` is empty on
-      Linux. `$indexStats` counts the plan the `explain` planner picks:
-      where several indexes could serve, mongod's trial may pick another
-      (measured: `find({a: 1, b: 6})` counts `b_1` on mongod, `a_1` here).
-      `$listCatalog` (decided 2026-10-15) names this store's own tables and
-      has no `multikeyPaths`; it has no `ident` for `local.oplog.rs` (the
-      oplog spans several tables), lists by database and then name rather
-      than creation order, gives an index `spec` in `listIndexes`' key
-      order, and reads a geo index's `multikey` from the documents now.
-      Not workable as one fix (a fix-one session declined it, 2026-11-14): it
-      bundles about ten gaps (buildInfo's per-OS block, latencyStats,
-      connectionStatus privileges, hostInfo.extra on Linux, $indexStats
-      following the trial, $listCatalog fields, sessions in
-      config.system.sessions) besides the per-table sizes RM-499 decides.
-      Split it into one item per gap, each with its own gap test, before
-      batching.
-      **Decided (Joe, 2026-11-16): RM-499 goes ahead; once its storage stage lands, split this item's per-table parts and its other parts into separate items with their own gap tests.**
-      Backlog-ID: RM-040
-      Verify: tests/backlog/test_rm_029_056.py::test_coll_stats_lists_a_tables_statistics
+- **Not a divergence a server could close — `dbHash` on `admin`.**
+  `admin.system.keys` holds random signing keys, a digest no server could
+  match (formerly part of RM-040).
+- [ ] **`storageSize` and the index sizes are not the tables' bytes on disk.**
+      `collStats`, `$collStats` and `dbStats` answer `dataSize` as
+      `storageSize`, an estimate of the entries as each index's size, and 0
+      free bytes. mongod reads each table's file size (and, for the free
+      sizes, the block manager's bytes available for reuse) from its
+      WiredTiger statistics. Measured on 2,000 documents after `fsync`: mongod
+      73728 and `_id_` 65536, here 488000 and 28000. Since storage-model phase
+      5 each collection and index has its own table, and
+      `Storage::table_statistics` reads its statistics (RM-040). With
+      `statistics=(none)` in the engine's configuration mongod's whole
+      `collStats` fails with 43 CursorNotFound as it reads the size (`unable
+      to open cursor at URI statistics:table:<ident> for statistic: 2018.
+      reason: Invalid argument`); here only the `wiredTiger` sections carry
+      the error. (Split from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_sizes_are_the_tables_bytes_on_disk
+      Backlog-ID: RM-922
+- [ ] **`buildInfo` has no `macOS` block.** mongod's macOS build lists one.
+      Other operating systems' blocks were not measured. (Split from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_build_info_names_the_macos_target
+      Backlog-ID: RM-923
+- [ ] **`latencyStats` is zeros.** `$collStats`' `latencyStats` counts
+      nothing, has no `transactions` section, and its sections have no
+      `queryableEncryptionLatencyMicros`. (Split from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_operations
+      Backlog-ID: RM-924
+- [ ] **`connectionStatus` lists no privileges for a user who has some.** With
+      `showPrivileges: true`, `authenticatedUserPrivileges` is always empty;
+      mongod lists each resource and its actions. (Split from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_connection_status_lists_a_users_privileges
+      Backlog-ID: RM-925
+- [ ] **`hostInfo.extra` is missing fields.** On Linux it is empty; on macOS
+      it lacks `scheduler` (mongod 8.2.11 says `edge`). (Split from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_host_info_extra_fields
+      Backlog-ID: RM-926
+- [ ] **`$indexStats` counts the `explain` planner's index, not the trial's
+      winner.** Where several indexes could serve, mongod's trial may pick
+      another: `find({a: 1, b: 6})` counts `b_1` on mongod, `a_1` here. (Split
+      from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_index_stats_counts_the_trials_winner
+      Backlog-ID: RM-927
+- [ ] **`$listCatalog` differs in its multikey fields, idents and order.** It
+      has no `multikeyPaths`; a geo index's `multikey` is read from the
+      documents now, where mongod's stays true; its idents begin with
+      WiredTiger's `table:`, and `local.oplog.rs` has none (written when the
+      oplog spanned several tables; check that first); it lists by database
+      and then name, not in creation order. That it names this store's own
+      tables is decided (2026-10-15). (Split from RM-040.)
+      Verify: tests/backlog/test_rm_040_split.py::test_list_catalog_multikey, tests/backlog/test_rm_040_split.py::test_list_catalog_idents, tests/backlog/test_rm_040_split.py::test_list_catalog_order
+      Backlog-ID: RM-928
 
 ### 7.081 Geo queries -- 2026-10-13
 
@@ -2318,7 +2338,7 @@ masks only the write-conflict cause. What is left:
 database each (what `create` accepts, inserts, reads, where measurements are
 placed, the restricted writes, indexes, `collMod`, rename and the rest). The
 Rust server differs on 1 (2026-11-11): `collStats`' sizes -- its storage size,
-as on every collection (RM-040), and its index sizes, 0 while the indexes are
+as on every collection (RM-922), and its index sizes, 0 while the indexes are
 not built over the buckets (RM-457); a second, `listCollections` order, differs in the runs where
 mongod's own order comes out the other way.
 Since 2026-11-11 this server keeps a time-series collection as mongod does:
