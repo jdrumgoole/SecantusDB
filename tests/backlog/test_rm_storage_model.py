@@ -384,6 +384,14 @@ def _validation_findings(client: pymongo.MongoClient, db: str, name: str) -> Any
     return (result["valid"], result.get("errors"), warnings, result)
 
 
+def _assert_no_findings(findings: dict[str, Any]) -> None:
+    """Every collection validated clean. The message is the findings as a
+    string: outside CI pytest truncates a comparison before the
+    `indexDetails` warning that says why an index check warned (RM-765)."""
+    found = {ns: f for ns, f in findings.items() if f is not None}
+    assert found == {}, repr(found)
+
+
 @pytest.mark.backlog_fixed("RM-723")
 def test_mongod_opens_the_phase_0b_store(tmp_path: Path) -> None:
     """Storage-model phase 7: `secantusd-mdb` writes the store phase 0b's
@@ -428,7 +436,7 @@ def test_mongod_opens_the_phase_0b_store(tmp_path: Path) -> None:
             findings = {
                 f"{db}.{name}": _validation_findings(mongod, db, name) for db, name in namespaces
             }
-            assert {ns: f for ns, f in findings.items() if f is not None} == {}
+            _assert_no_findings(findings)
             # mongod adds `admin.system.keys` as it becomes primary.
             reread = _store_contents(mongod)
             assert {ns: reread.get(ns) for ns in served} == served
@@ -2057,7 +2065,7 @@ def test_secantus_serves_the_phase_0b_store_mongod_wrote(tmp_path: Path) -> None
             findings = {
                 f"{db}.{name}": _validation_findings(mongod, db, name) for db, name in namespaces
             }
-            assert {ns: f for ns, f in findings.items() if f is not None} == {}
+            _assert_no_findings(findings)
             assert _comparable(_store_contents(mongod)) == _comparable(written)
     finally:
         _stop_mongod(proc, mongod)
