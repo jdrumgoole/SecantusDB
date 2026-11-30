@@ -117,11 +117,15 @@ fn operator(mut d: Document, style: Style) -> Document {
             }
             ("$size", Bson::Int64(n)) => i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32),
             ("$in", Bson::Array(items)) => Bson::Array(items),
-            // `$mod`'s divisor and remainder are 64-bit.
+            // `$mod`'s divisor and remainder are 64-bit, truncated exactly as
+            // the matcher truncates them (a decimal not through a double).
             ("$mod", Bson::Array(items)) => Bson::Array(
                 items
                     .into_iter()
-                    .map(|n| crate::util::as_i64(&n).map_or(n, Bson::Int64))
+                    .map(|n| match secantus_core::query::mod_int(&n) {
+                        Ok(Some(i)) => Bson::Int64(i),
+                        _ => n,
+                    })
                     .collect(),
             ),
             // The value form of `$elemMatch` sorts its operators.

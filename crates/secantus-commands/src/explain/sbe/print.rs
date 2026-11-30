@@ -214,6 +214,11 @@ fn expr(e: &Expr, out: &mut Out) {
             expr(e, out);
             out.push(", int32)");
         }
+        Expr::ConvertInt64(e) => {
+            out.push("convert ( ");
+            expr(e, out);
+            out.push(", int64)");
+        }
         Expr::InList(s, _) => out.push(&format!("s{s}")),
         Expr::ObjSpec { fields, open, top } => {
             let spec = obj_spec(fields, *open);

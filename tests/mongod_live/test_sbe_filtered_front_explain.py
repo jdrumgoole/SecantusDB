@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from bson import MaxKey, MinKey
+from bson import Decimal128, Int64, MaxKey, MinKey
 
 from tests.backlog.opdebug import no_timed_yields
 from tests.mongod_live.conftest import same
@@ -29,6 +29,10 @@ DOCS = (
     + [{"a": None}, {"d": [{"e": 3}, {"e": 50}]}]
     + [{"d": 5}, {"d": {"e": None}}, {"d": [1, {"e": None}]}, {"d": {"e": {"f": None}}}]
     + [{"a": MinKey()}, {"a": MaxKey()}, {"d": {"e": {"f": [1]}}}, {"d": [{"e": [2]}]}]
+    # What a `$mod` truncates, and what it cannot read as an int64.
+    + [{"m": v} for v in (2.7, -5.5, -0.5, 1e300, 9.2e18, 2.0**63, float("nan"), float("inf"))]
+    + [{"m": v} for v in (Int64(2**53 + 1), Int64(-(2**63)), -5, True, None, "s", [1, 2.5], [[2]])]
+    + [{"m": Decimal128(v)} for v in ("4.9", "-5.5", "1E+400", "NaN", "9223372036854775807.5")]
 )
 
 COUNT = {"$count": "n"}
@@ -180,6 +184,24 @@ PIPELINES = [
     [{"$match": {"a": {"$type": "int"}}}, SELF_JOIN],
     [{"$match": {"a": {"$size": 2}}}, SELF_JOIN],
     [{"$match": {"d.e": {"$type": "array"}}}, SELF_JOIN],
+    # RM-071 (2026-11-30): a `$mod`, of the value truncated to an int64.
+    [{"$match": {"a": {"$mod": [2, 1]}}}, COUNT],
+    [{"$match": {"a": {"$mod": [2.9, 1.9]}}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"a": {"$mod": [-2, -1]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [-1, 0]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [3, -2]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [1, 0]}}}, {"$group": {"_id": "$m"}}],
+    [{"$match": {"m": {"$mod": [Decimal128("3"), Decimal128("1")]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [Decimal128("9007199254740993.5"), 0]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [Int64(2**40), 3]}}}, COUNT],
+    [{"$match": {"m": {"$not": {"$mod": [2, 0]}}}}, COUNT],
+    [{"$match": {"d.e": {"$mod": [2, 1]}}}, COUNT],
+    [{"$match": {"d.e.f": {"$not": {"$mod": [2, 1]}}}}, COUNT],
+    [{"$match": {"a": {"$mod": [2, 1], "$gt": 0}}}, {"$limit": 2}, COUNT],
+    [{"$match": {"$or": [{"a": {"$mod": [2, 1]}}, {"d.e": {"$mod": [2, 0]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$mod": [2, 1]}}, {"b": {"$mod": [2, 0]}}]}}, COUNT],
+    [{"$match": {"a": {"$mod": [2, 1]}}}, SELF_JOIN],
+    [{"$match": {"d.e": {"$mod": [2, 1]}}}, SELF_JOIN],
 ]
 
 
