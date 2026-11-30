@@ -57,7 +57,9 @@ arrays is copied ahead of it, and a `$sort` that takes in a `$limit` passes
 on no more than it kept; one after a `$redact` or `$unwind` drains what that
 passed on, not every group. A second `$group` or `$count` drains the stages
 before it as a `$sort` does and passes on its own groups, a `$count` through
-the `$project` mongod expands it into.
+the `$project` mongod expands it into. A `$match`, `$redact` or `$unwind`
+before the first `$group`, `$count` or closing `$sort` is pulled once for
+each document it passes on, not each it takes, and once more for the end.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -1037,6 +1039,94 @@ PIPELINES.update(
             _PIPELINE,
         )
         for label, (stages, options) in _REGROUPED.items()
+    }
+)
+
+_DROP = {"$redact": {"$cond": [{"$eq": ["$y", 1]}, "$$PRUNE", "$$KEEP"]}}
+
+_BY_X = {"$group": {"_id": "$x"}}
+
+_BY_Q = {"$sort": {"q": 1, "_id": 1}}
+
+_Q1 = {"$match": {"q": 1}}
+
+_Q_OVER_0 = {"$match": {"q": {"$gt": 0}}}
+
+_Q_UNDER_2 = {"$match": {"q": {"$lt": 2}}}
+
+#: Stages that drop documents, or make several of one, before a classic
+#: `$group`, `$count` or `$sort`, which pulls what they pass on; and
+#: `$match`es side by side, which run as one.
+_REFILTERED: dict[str, tuple[list, dict[str, Any]]] = {
+    "$unwind, $group on its array": ([{"$unwind": "$a"}, {"$group": {"_id": "$a"}}], {}),
+    "$unwind, $group": ([{"$unwind": "$a"}, _BY_X], {}),
+    "$unwind, $group, batches of 40": ([{"$unwind": "$a"}, _BY_X], {"batchSize": 40}),
+    "$unwind, $group, none first": ([{"$unwind": "$a"}, _BY_X], {"batchSize": 0}),
+    "$unwind of a missing field, $group": ([{"$unwind": "$zz"}, _BY_X], {}),
+    "keeping $unwind, $group": ([_KEEPING, _BY_X], {"batchSize": 40}),
+    "two $unwinds, $group": ([{"$unwind": "$a"}, {"$unwind": "$y"}, _BY_X], {}),
+    "$unwind, $count": ([{"$unwind": "$a"}, {"$count": "n"}], {}),
+    "$unwind, $group, $sort": (
+        [{"$unwind": "$a"}, {"$group": {"_id": "$a"}}, {"$sort": {"_id": 1}}],
+        {},
+    ),
+    "$unwind, $group, $sort, $limit": (
+        [{"$unwind": "$a"}, _BY_X, {"$sort": {"_id": 1}}, {"$limit": 50}],
+        {"batchSize": 20},
+    ),
+    "$unwind, $group, $redact": (
+        [
+            {"$unwind": "$a"},
+            {"$group": {"_id": "$x", "n": {"$sum": 1}}},
+            {"$redact": {"$cond": [{"$eq": ["$n", 1]}, "$$PRUNE", "$$KEEP"]}},
+        ],
+        {},
+    ),
+    "$unwind, $group, $group": ([{"$unwind": "$a"}, _BY_X, _EACH], {"batchSize": 40}),
+    "$match, $unwind, $group": ([{"$match": {"x": {"$gte": 100}}}, {"$unwind": "$a"}, _BY_X], {}),
+    "$unwind, $match on its array, $group": (
+        [{"$unwind": "$a"}, {"$match": {"a": 1}}, _BY_X],
+        {"batchSize": 40},
+    ),
+    "$unwind, $match it lets ahead, $group": (
+        [{"$unwind": "$a"}, {"$match": {"y": 1}}, _BY_X],
+        {},
+    ),
+    "$addFields, $unwind, $group": ([_MOD, {"$unwind": "$a"}, _BY_X], {}),
+    "$unwind, $addFields, $group": ([{"$unwind": "$a"}, _MOD, _BY_X], {}),
+    "$project, $unwind, $group": ([{"$project": {"a": 1, "x": 1}}, {"$unwind": "$a"}, _BY_X], {}),
+    "$redact, $group": ([_DROP, _BY_X], {"batchSize": 40}),
+    "$redact, $count": ([_DROP, {"$count": "n"}], {}),
+    "$addFields, $match, $group": ([_MOD, _Q1, _BY_X], {"batchSize": 40}),
+    "$addFields, $match, $count": ([_MOD, _Q1, {"$count": "n"}], {}),
+    "$unwind, $sort on its array": ([{"$unwind": "$a"}, _BY_A], {}),
+    "$unwind, $sort on its array, batches of 40": (
+        [{"$unwind": "$a"}, _BY_A],
+        {"batchSize": 40},
+    ),
+    "$unwind, $sort on its array, none first": ([{"$unwind": "$a"}, _BY_A], {"batchSize": 0}),
+    "$unwind, $sort on its array, $limit": ([{"$unwind": "$a"}, _BY_A, {"$limit": 50}], {}),
+    "$redact, $sort": ([_DROP, {"$sort": {"y": 1, "_id": 1}}], {"batchSize": 40}),
+    "$redact, $sort, $limit": ([_DROP, {"$sort": {"y": 1, "_id": 1}}, {"$limit": 50}], {}),
+    "$addFields, two $matches, $group": ([_MOD, _Q_OVER_0, _Q_UNDER_2, _BY_X], {"batchSize": 40}),
+    "$addFields, three $matches, $count": (
+        [_MOD, _Q_OVER_0, _Q_UNDER_2, _Q1, {"$count": "n"}],
+        {},
+    ),
+    "$addFields, two $matches": ([_MOD, _Q_OVER_0, _Q_UNDER_2], {"batchSize": 40}),
+    "$addFields, three $matches": ([_MOD, _Q_OVER_0, _Q_UNDER_2, _Q1], {}),
+    "$addFields, $match, $sort": ([_MOD, _Q1, _BY_Q], {"batchSize": 40}),
+    "$addFields, $match, $sort, $limit": ([_MOD, _Q1, _BY_Q, {"$limit": 10}], {}),
+}
+
+PIPELINES.update(
+    {
+        f"aggregate refiltering before its drain: {label}": (
+            _documents(300),
+            _pipeline(stages, **options),
+            _PIPELINE,
+        )
+        for label, (stages, options) in _REFILTERED.items()
     }
 )
 

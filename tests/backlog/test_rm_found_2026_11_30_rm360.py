@@ -1,4 +1,5 @@
-"""Gaps in what a top-k `$sort` counts, found working RM-360 (2026-11-30)."""
+"""Gaps in what a top-k `$sort` counts and in what `explain` lists, found
+working RM-360 (2026-11-30)."""
 
 from __future__ import annotations
 
@@ -85,3 +86,61 @@ def test_a_sort_goes_ahead_of_an_unwind_behind_a_redact(rust_mongo: Any, mongod:
     theirs = order(mongod)
     assert theirs[-2:] == ["$sort", "$unwind"]
     assert order(rust_mongo) == theirs
+
+
+_ADD = {"$addFields": {"q": {"$mod": ["$x", 3]}}}
+_OVER = {"$match": {"q": {"$gt": 0}}}
+_UNDER = {"$match": {"q": {"$lt": 2}}}
+
+
+def _listed(client: Any, pipeline: list, verbosity: str = "queryPlanner") -> list[dict]:
+    """The stages `explain` lists after its `$cursor`, without their counters."""
+    db = client[fresh("sidebyside")]
+    db.c.insert_many([{"_id": n, "x": n} for n in range(9)])
+    reply = db.command(
+        "explain", {"aggregate": "c", "pipeline": pipeline, "cursor": {}}, verbosity=verbosity
+    )
+    client.drop_database(db.name)
+    return [{k: v for k, v in s.items() if k.startswith("$")} for s in reply["stages"][1:]]
+
+
+@pytest.mark.backlog_fixed("RM-932")
+def test_matches_side_by_side_are_one(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 joins `$match`es side by side left behind another stage
+    (2026-11-30: one of `$and: [a, b]` behind an `$addFields`). This server
+    joined only those at the front, listed the rest apart, and ticked its
+    interrupt checker for each."""
+    for after in (
+        [],
+        [{"$match": {"q": 1}}],
+        [{"$match": {}}],
+        [{"$match": {"x": 1}}],
+        [{"$group": {"_id": "$x"}}],
+        [{"$unwind": "$z"}, _OVER, _UNDER],
+    ):
+        pipeline = [_ADD, _OVER, _UNDER, *after]
+        theirs = _listed(mongod, pipeline)
+        assert any("$and" in s.get("$match", {}) for s in theirs), theirs
+        assert _listed(rust_mongo, pipeline) == theirs, pipeline
+
+
+@pytest.mark.backlog("RM-933")
+def test_matches_behind_a_redact_are_copied_as_mongod_copies_them(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 lists `$and: [a, b, a, a, b]` behind the `$addFields`;
+    this server `[a, b, a]` (2026-11-30)."""
+    pipeline = [_ADD, _OVER, _UNDER, {"$redact": "$$KEEP"}, _OVER, _UNDER]
+    assert _listed(rust_mongo, pipeline) == _listed(mongod, pipeline)
+
+
+@pytest.mark.backlog("RM-933")
+def test_a_facets_matches_side_by_side_are_one(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 joins the `$match`es of a `$facet`'s own pipeline; this
+    server lists each (2026-11-30)."""
+
+    def matches(client: Any) -> list[dict]:
+        (facet,) = _listed(client, [{"$facet": {"a": [_ADD, _OVER, _UNDER]}}], "executionStats")
+        return [s["$match"] for s in facet["$facet"]["a"] if "$match" in s]
+
+    assert matches(rust_mongo) == matches(mongod)

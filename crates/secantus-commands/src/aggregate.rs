@@ -1324,10 +1324,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // it passes on for each (RM-360): the run keeps both.
     let watch = sorted_after_sbe
         .as_ref()
-        .and_then(|a| Some((a.after_group?, &a.many)))
-        .filter(|(after, _)| *after <= working_pipeline.len())
-        .map(|(after, many)| {
+        .and_then(|a| Some((a.after_group?, &a.many, &a.front)))
+        .filter(|(after, _, front)| after + front.len() < working_pipeline.len())
+        .map(|(after, many, front)| {
             let start = working_pipeline.len() - after;
+            // The stages before the blocking one, which stands at
+            // `start - 1`: all of them where they were planned, or none.
+            let before = planned_places(&working_pipeline[..start - 1], front).unwrap_or_default();
             // Only a stage that runs where it was planned is kept.
             let (totals, stages): (Vec<_>, Vec<_>) = many
                 .iter()
@@ -1337,8 +1340,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .is_some_and(|s| stage_name(s) == planned)
                 })
                 .partition(|(_, name)| matches!(name.as_str(), "$group" | "$count"));
-            let places = |of: Vec<&(usize, String)>| of.iter().map(|(j, _)| start + j).collect();
-            secantus_core::passed::watch(start, places(stages), places(totals))
+            let places = |of: Vec<&(usize, String)>| -> Vec<usize> {
+                of.iter().map(|(j, _)| start + j).collect()
+            };
+            let totals = before.into_iter().chain(places(totals)).collect();
+            secantus_core::passed::watch(start, places(stages), totals)
         });
     let result = run_segmented(
         input,
@@ -1363,15 +1369,29 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         e
     })?;
 
-    let passed = watch.as_ref().and_then(|_| secantus_core::passed::take());
+    let mut passed = watch.as_ref().and_then(|_| secantus_core::passed::take());
     drop(watch);
     if let Some(a) = sorted_after_sbe
         .as_ref()
         .filter(|a| a.after_group.is_some())
     {
         // A run that kept less than was asked is not counted.
-        if passed.as_ref().is_none_or(|p| p.each.len() != a.many.len()) {
+        if passed
+            .as_ref()
+            .is_none_or(|p| p.each.len() != a.front.len() + a.many.len())
+        {
             sorted_after_sbe = None;
+        }
+    }
+    // What each stage before the blocking one passed on, when one of them
+    // drops documents or makes several of one; the rest of what was kept is
+    // of the stages after it.
+    let mut front_passed = Vec::new();
+    if let (Some(a), Some(p)) = (sorted_after_sbe.as_ref(), passed.as_mut()) {
+        for _ in 0..a.front.len() {
+            if let Some((_, each)) = p.each.pop_first() {
+                front_passed.push(each.iter().sum::<usize>());
+            }
         }
     }
     // The pipeline result is already decoded `Document`s. Send the `firstBatch`
@@ -1505,9 +1525,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             None => (passing + 1) * (first_batch.len() + usize::from(found_end)),
         };
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
-        secantus_core::deadline::tick_stages(
-            ((between + 1) * (total + 1) + held_ticks + passed) as u64,
-        )?;
+        // Each stage under the blocking one is pulled once for each document
+        // it passes on and once more for the end.
+        let pulled = if front_passed.is_empty() {
+            (between + 1) * (total + 1)
+        } else {
+            total + 1 + front_passed.iter().map(|n| n + 1).sum::<usize>()
+        };
+        secantus_core::deadline::tick_stages((pulled + held_ticks + passed) as u64)?;
         secantus_core::deadline::pipeline_counted();
         ticks_left = Some(secantus_core::deadline::ticks_to_check());
     }
@@ -8123,13 +8148,74 @@ mod fold_skips_and_limits_tests {
     }
 }
 
+/// Where the `planned` stages that end `stages` run, or `None` when others
+/// stand there. Several `$match`es side by side are planned as one, which
+/// passes on what the last of them does.
+fn planned_places(stages: &[Bson], planned: &[String]) -> Option<Vec<usize>> {
+    let mut end = stages.len();
+    let mut places = Vec::with_capacity(planned.len());
+    for name in planned.iter().rev() {
+        end = end.checked_sub(1)?;
+        if stage_name(&stages[end]) != name {
+            return None;
+        }
+        places.push(end);
+        while name == "$match" && end > 0 && stage_name(&stages[end - 1]) == "$match" {
+            end -= 1;
+        }
+    }
+    places.reverse();
+    Some(places)
+}
+
+#[cfg(test)]
+mod planned_places_tests {
+    use super::planned_places;
+    use bson::{bson, Bson};
+
+    fn stages(names: &[&str]) -> Vec<Bson> {
+        names.iter().map(|n| bson!({ *n: {} })).collect()
+    }
+
+    fn places(run: &[&str], planned: &[&str]) -> Option<Vec<usize>> {
+        let planned: Vec<String> = planned.iter().map(|n| n.to_string()).collect();
+        planned_places(&stages(run), &planned)
+    }
+
+    #[test]
+    fn stages_are_found_from_the_end() {
+        let run = ["$project", "$unwind", "$redact"];
+        assert_eq!(places(&run, &["$unwind", "$redact"]), Some(vec![1, 2]));
+        assert_eq!(places(&run, &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn matches_side_by_side_are_the_last_of_them() {
+        let run = ["$set", "$match", "$match", "$unwind"];
+        assert_eq!(
+            places(&run, &["$set", "$match", "$unwind"]),
+            Some(vec![0, 2, 3])
+        );
+    }
+
+    #[test]
+    fn stages_elsewhere_are_not_found() {
+        assert_eq!(places(&["$unwind", "$match"], &["$unwind"]), None);
+        assert_eq!(places(&["$unwind"], &["$set", "$unwind"]), None);
+    }
+}
+
 /// The classic stages around the blocking stage a pipeline read through
 /// mongod's cursor stage ends in (RM-360).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AfterCursorStage {
     /// The stages between the cursor stage and the blocking stage, each
-    /// pulled once per document and once more for the end.
+    /// pulled once per document it passes on and once more for the end.
     between: usize,
+    /// The names of those stages when a `$match`, `$redact` or `$unwind` is
+    /// among them, so what each passes on is kept; else none, each passing
+    /// on what it takes.
+    front: Vec<String>,
     /// The blocking stage pulls every document, however few the pipeline
     /// returns (a `$sort` that took in a `$limit`, a `$group`).
     limited: bool,
@@ -8160,6 +8246,7 @@ impl AfterCursorStage {
     fn sorted(between: usize, limited: bool) -> Self {
         Self {
             between,
+            front: Vec::new(),
             limited,
             held: 0,
             passing: 0,
@@ -8243,6 +8330,22 @@ fn sort_after_cursor_stage(
     // A `$limit` a `$sort` after the `$group` took in is as a limited
     // `$sort` alone (measured 8.2.11 2026-11-29: `[{$addFields}, {$group},
     // {$sort}, {$limit: 50}]` of 300 groups 15).
+    // A `$match`, `$redact` or `$unwind` before the blocking stage passes on
+    // fewer or more documents than it takes (measured 8.2.11 2026-11-30,
+    // 300 documents: `[{$unwind}, {$group}]` 13, `[{$redact}, {$group}]`
+    // 13 and a `getMore` of 3). mongod's optimizer has placed them as
+    // `query.rest` has.
+    let refiltered = |s: &Bson| {
+        matches!(name(s).as_str(), "$match" | "$redact" | "$unwind")
+            && !crate::agg_stream::mentions_meta(s)
+    };
+    let front_names = |front: &[Bson]| -> Vec<String> {
+        if front.iter().any(refiltered) {
+            front.iter().map(name).collect()
+        } else {
+            Vec::new()
+        }
+    };
     let at = rest
         .iter()
         .position(|s| matches!(name(s).as_str(), "$group" | "$count"));
@@ -8250,7 +8353,7 @@ fn sort_after_cursor_stage(
         let (front, last, after) = (&rest[..at], &rest[at], &rest[at + 1..]);
         if !crate::agg_stream::mentions_meta(last)
             && !front.is_empty()
-            && front.iter().all(one_for_one)
+            && front.iter().all(|s| one_for_one(s) || refiltered(s))
             && query.skip == 0
             && query.limit == 0
         {
@@ -8390,6 +8493,7 @@ fn sort_after_cursor_stage(
                 if ok {
                     return Some(AfterCursorStage {
                         between: front.len(),
+                        front: front_names(front),
                         limited: true,
                         held,
                         passing: tail.len(),
@@ -8404,14 +8508,28 @@ fn sort_after_cursor_stage(
         }
     }
     let (sort, between) = rest.split_last()?;
+    // One mongod moves the `$sort` ahead of, and this server does not, runs
+    // in another order (RM-912).
+    let unmoved = rest
+        .windows(2)
+        .any(|w| crate::explain::hoist::sort_passes_unwind(&w[0], &w[1]));
+    let front = front_names(between);
     (query.skip == 0
         && query.limit == 0
         && (!between.is_empty() || query.projection_stage.is_some())
         && name(sort) == "$sort"
         && !crate::agg_meta::reads_sort_key(sort)
         && !crate::agg_stream::mentions_meta(sort)
-        && between.iter().all(one_for_one))
-    .then_some(AfterCursorStage::sorted(between.len(), limited))
+        && !unmoved
+        && between.iter().all(|s| one_for_one(s) || refiltered(s)))
+    .then(|| AfterCursorStage {
+        // The `$sort` pulls what those stages pass on, which the run keeps
+        // as it does before a `$group`.
+        after_group: (!front.is_empty()).then_some(usize::from(limited)),
+        limited: limited || !front.is_empty(),
+        front,
+        ..AfterCursorStage::sorted(between.len(), limited)
+    })
 }
 
 /// Whether `pipeline` ends in a stage the classic engine runs over

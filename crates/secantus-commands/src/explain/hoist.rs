@@ -1324,6 +1324,41 @@ fn redact_safe_op(op: &str, v: &Bson) -> bool {
     }
 }
 
+/// Each run of `$match`es side by side, as one: those at the front, and
+/// those left behind another stage (mongod's `DocumentSourceMatch` takes in
+/// the `$match` after it; measured 8.2.11 2026-11-30: `[{$addFields},
+/// {$match: a}, {$match: b}]` lists one `$match` of `{$and: [a, b]}`).
+fn join_matches(stages: &mut Vec<Bson>) {
+    let mut at = 0;
+    while at < stages.len() {
+        let run = stages[at..]
+            .iter()
+            .take_while(|s| as_match(s).is_some())
+            .count();
+        if run > 1 {
+            let matches = &stages[at..at + run];
+            let key = if matches.iter().any(is_pushed) {
+                PUSHED_MATCH
+            } else {
+                "$match"
+            };
+            let mut parts: Vec<Document> = matches
+                .iter()
+                .filter_map(as_match)
+                .filter(|m| !m.is_empty())
+                .cloned()
+                .collect();
+            let joined = match parts.len() {
+                0 => Document::new(),
+                1 => parts.remove(0),
+                _ => doc! { "$and": parts.into_iter().map(Bson::Document).collect::<Vec<_>>() },
+            };
+            stages.splice(at..at + run, [Bson::Document(doc! { key: joined })]);
+        }
+        at += 1;
+    }
+}
+
 fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     let mut out: Vec<Bson> = drop_overridden_sorts(pipeline)
         .into_iter()
@@ -1506,27 +1541,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
         }
         break;
     }
-    // The `$match`es at the front, as one.
-    let lead = out.iter().take_while(|s| as_match(s).is_some()).count();
-    if lead > 1 {
-        let key = if out[..lead].iter().any(is_pushed) {
-            PUSHED_MATCH
-        } else {
-            "$match"
-        };
-        let parts: Vec<Document> = out[..lead]
-            .iter()
-            .filter_map(as_match)
-            .filter(|m| !m.is_empty())
-            .cloned()
-            .collect();
-        let joined = match parts.len() {
-            0 => Document::new(),
-            1 => parts.into_iter().next().unwrap_or_default(),
-            _ => doc! { "$and": parts.into_iter().map(Bson::Document).collect::<Vec<_>>() },
-        };
-        out.splice(..lead, [Bson::Document(doc! { key: joined })]);
-    }
+    join_matches(&mut out);
     list_matches_ahead_of_redacts(&mut out);
     sorts_take_limits(&mut out);
     out
