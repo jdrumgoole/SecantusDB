@@ -3479,6 +3479,7 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
     let mut range: Option<RidRange> = None;
     let mut decided = true;
     for (op, v) in pred {
+        let across_types = op.starts_with("$_internalExpr");
         let op = match op.as_str() {
             "$_internalExprEq" => "$eq",
             "$_internalExprGt" => "$gt",
@@ -3495,25 +3496,52 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
                 max: v.clone(),
                 max_incl: true,
             },
-            ("$gt" | "$gte" | "$lt" | "$lte", Bson::Null) => RidRange {
+            ("$gt" | "$gte" | "$lt" | "$lte", Bson::Null) if !across_types => RidRange {
                 min: Bson::Null,
                 min_incl: true,
                 max: Bson::Null,
                 max_incl: true,
             },
             ("$gt" | "$gte" | "$lt" | "$lte", v) if !matches!(v, Bson::Array(_)) && !stringy(v) => {
-                let one = doc! { op: v.clone() };
-                let (list, _) = leaf_bounds(&one, Ctx::default())?;
-                let (first, last) = (list.first()?, list.last()?);
-                let (lo, hi) = (first.lo.clone(), last.hi.clone());
-                // Numbers start at NaN, below minus infinity.
-                let below = matches!(&lo, Bson::Double(d) if *d == f64::NEG_INFINITY)
-                    && matches!(op, "$lt" | "$lte");
-                RidRange {
-                    min: if below { Bson::Double(f64::NAN) } else { lo },
-                    min_incl: first.lo_incl,
-                    max: hi,
-                    max_incl: last.hi_incl,
+                let incl = matches!(op, "$gte" | "$lte");
+                let own = if matches!(op, "$gt" | "$gte") {
+                    RidRange {
+                        min: v.clone(),
+                        min_incl: incl,
+                        max: Bson::MaxKey,
+                        max_incl: true,
+                    }
+                } else {
+                    RidRange {
+                        min: Bson::MinKey,
+                        min_incl: true,
+                        max: v.clone(),
+                        max_incl: incl,
+                    }
+                };
+                // An `$expr` comparison holds across types: its other end is
+                // open (measured 8.2.11; bounding it by the operand's type
+                // lost the rows of every other). A query's is held to its
+                // type bracket, and kept when that leaves nothing (`$gt:
+                // Infinity`), which an index's intervals drop. NaN is a
+                // number like any other here (RM-822, RM-853).
+                if across_types || matches!(v, Bson::MinKey | Bson::MaxKey) {
+                    own
+                } else {
+                    let (lo, min_incl, max, max_incl) = super::bounds::bracket(v)?;
+                    // Numbers start at NaN, below minus infinity.
+                    let min = match lo {
+                        Bson::Double(f64::NEG_INFINITY) => Bson::Double(f64::NAN),
+                        lo => lo,
+                    };
+                    let bracket = RidRange {
+                        min,
+                        min_incl,
+                        max,
+                        max_incl,
+                    };
+                    // Where they meet, mongod prints the bracket's end.
+                    tighten(bracket, own)
                 }
             }
             ("$in", Bson::Array(items)) => {

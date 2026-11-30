@@ -3320,15 +3320,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_816_found.py::test_a_count_and_a_write_report_their_works
       Backlog-ID: RM-917
 
-- [ ] **`{_id: {$gt: NaN}}` on a clustered collection is a plain
-      `COLLSCAN`, where mongod bounds it (2026-11-26).** mongod 8.2.11
-      explains it as `CLUSTERED_IXSCAN` with `minRecord` NaN and
-      `maxRecord` Infinity, the number bracket. This server's
-      `plan::rid_clause` bounds nothing for a NaN operand. Found by the
-      RM-739 fix; probed, no gap test yet.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_nan_is_a_bounded_clustered_scan
-      Backlog-ID: RM-822
-
 - [ ] **A partial index of a time-series collection is accepted whatever its
       filter, where mongod refuses one it cannot translate to the buckets
       (2026-11-28).** mongod 8.2.11 refuses `partialFilterExpression` of
@@ -3342,14 +3333,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       probing RM-701.
       Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
       Backlog-ID: RM-854
-
-- [ ] **`{_id: {$gte: NaN}}` on a clustered collection is bounded `NaN`..`NaN`,
-      where mongod bounds it `NaN`..`Infinity` (2026-11-28).** mongod 8.2.11
-      explains it as `CLUSTERED_IXSCAN` with `minRecord` NaN and
-      `maxRecord` Infinity (the whole number bracket, as `$gt: NaN`); this
-      server's `maxRecord` is NaN. Found beside RM-822.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_gte_nan_is_bounded_to_infinity
-      Backlog-ID: RM-853
 
 - [ ] **A `tailable` find of an `_id` point on an uncapped clustered
       collection is planned as `EXPRESS`, where mongod refuses it
@@ -3496,3 +3479,30 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       (`fold_skips_and_limits`). Found 2026-11-30 working RM-360.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_takes_a_limit_through_an_unwind_that_keeps_all
       Backlog-ID: RM-903
+- [ ] **A clustered read rechecks an `_id` comparison its bounds decided,
+      where mongod does not.** mongod 8.2.11 drops the comparison from a
+      `CLUSTERED_IXSCAN`'s filter, so NaN is ordered, not incomparable:
+      `{_id: {$gt: NaN}}` returns every number above NaN, `{_id: {$gte:
+      NaN}}` those and NaN, and `{_id: {$lt: 3}}` a stored NaN too. This
+      server plans and explains the same scan (`nReturned` agrees), but the
+      read matches the command's whole filter (`stage_of` gives a ranged
+      `CollScan` the command's filter, `explain/stream.rs`; reads that do
+      not stream use the store's matcher) and leaves those rows out. The
+      answer depends on the plan that wins. `find` alone was probed;
+      measure `count`, `aggregate` and the writes before changing them, as
+      a write's match decides what it deletes. Found fixing RM-822.
+      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
+      Backlog-ID: RM-948
+- [ ] **A comparison of a clustered `_id` to MinKey or MaxKey is bounded by
+      the whole table, where mongod bounds it by that one value.** mongod
+      8.2.11 explains `$gt` / `$gte` / `$lt` / `$lte` of MinKey as
+      `minRecord` and `maxRecord` both MinKey (both MaxKey for MaxKey), so
+      over the `_id`s 1..5 `{_id: {$gt: MinKey}}` returns nothing; this
+      server returns all five. `RidRange` uses MinKey / MaxKey for an open
+      end and does not print it, so a given one is not printed either
+      (`$expr` comparisons and `$eq` included); an open end needs a
+      representation of its own. Beside it, mongod prints the bracket's
+      double for an `$eq` of Decimal128 NaN (`minRecord`) under a
+      collation. Found fixing RM-822.
+      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
+      Backlog-ID: RM-949

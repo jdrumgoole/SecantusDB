@@ -15,6 +15,7 @@ import uuid
 from typing import Any
 
 import pytest
+from bson import Decimal128, MaxKey, MinKey
 
 from tests.backlog.conftest import mongo_answer
 
@@ -380,11 +381,12 @@ def _nan_bounds(client: Any, op: str) -> Any:
     ]
 
 
-@pytest.mark.backlog("RM-822")
+@pytest.mark.backlog_fixed("RM-822")
 @pytest.mark.parametrize("op", ["$gt", "$lt"])
 def test_an_id_against_nan_is_a_bounded_clustered_scan(
     rust_mongo: Any, mongod: Any, op: str
 ) -> None:
+    """`{_id: {$gt: NaN}}` and `$lt` were a plain COLLSCAN."""
     expected = _nan_bounds(mongod, op)
     assert expected[0] == "CLUSTERED_IXSCAN", expected
     assert _nan_bounds(rust_mongo, op) == expected
@@ -422,10 +424,95 @@ def test_a_tailable_read_of_an_uncapped_clustered_collection_is_refused(
     assert _tailable(rust_mongo, flt, True) == expected
 
 
-@pytest.mark.backlog("RM-853")
+@pytest.mark.backlog_fixed("RM-853")
 def test_an_id_gte_nan_is_bounded_to_infinity(rust_mongo: Any, mongod: Any) -> None:
     """`{_id: {$gte: NaN}}` is bounded NaN..Infinity on mongod 8.2.11; this
-    server (0.5.3-beta.199) bounds it NaN..NaN."""
+    server (0.5.3-beta.199) bounded it NaN..NaN."""
     expected = _nan_bounds(mongod, "$gte")
     assert expected == ["CLUSTERED_IXSCAN", "'forward'", "nan", "inf"], expected
     assert _nan_bounds(rust_mongo, "$gte") == expected
+
+
+@pytest.mark.backlog_fixed("RM-822")
+@pytest.mark.parametrize(
+    "flt",
+    [
+        {"_id": {"$gt": float("inf")}},
+        {"_id": {"$lt": float("-inf")}},
+        {"_id": {"$gt": 2, "$lt": float("nan")}},
+        {"_id": {"$gt": Decimal128("NaN")}},
+        {"_id": {"$lte": Decimal128("NaN")}},
+        {"_id": {"$lt": Decimal128("Infinity")}},
+    ],
+)
+def test_an_id_range_at_an_end_of_the_numbers_keeps_its_bounds(
+    rust_mongo: Any, mongod: Any, flt: dict
+) -> None:
+    """An empty range is still a bounded scan, and where the operand meets
+    the end of its type bracket the bracket's value is printed."""
+    ours, theirs = _stage(rust_mongo, flt), _stage(mongod, flt)
+    assert theirs["stage"] == "CLUSTERED_IXSCAN", theirs
+    assert repr(ours) == repr(theirs)
+
+
+_MIXED = [float("nan"), float("-inf"), 1, 2, 3, float("inf"), "a", "b", None, True, {"a": 1}]
+
+
+@pytest.mark.backlog_fixed("RM-947")
+@pytest.mark.parametrize("op", ["$gt", "$gte", "$lt", "$lte"])
+@pytest.mark.parametrize("value", [2, float("nan"), "a", None, True])
+def test_an_expr_range_on_a_clustered_id_holds_across_types(
+    rust_mongo: Any, mongod: Any, op: str, value: Any
+) -> None:
+    """An `$expr` comparison holds across types, so its scan is open at the
+    other end. It was bounded by the operand's type: `{$expr: {$gt:
+    ["$_id", 2]}}` left out every string, document and boolean `_id`."""
+    flt = {"$expr": {op: ["$_id", value]}}
+
+    def answers(client: Any) -> tuple:
+        db = _collection(client, _MIXED)
+        plan = db.c.find(flt).explain()["queryPlanner"]["winningPlan"]
+        bounds = {k: v for k, v in plan.items() if k in ("stage", "minRecord", "maxRecord")}
+        found = [d["_id"] for d in db.c.find(flt)]
+        back = [d["_id"] for d in db.c.find(flt).sort("_id", -1)]
+        counted = db.c.count_documents(flt)
+        deleted = db.c.delete_many(flt).deleted_count
+        left = [d["_id"] for d in db.c.find().sort("_id", 1)]
+        return bounds, found, back, counted, deleted, left
+
+    expected = answers(mongod)
+    assert expected[0]["stage"] == "CLUSTERED_IXSCAN", expected
+    assert repr(answers(rust_mongo)) == repr(expected)
+
+
+@pytest.mark.backlog("RM-948")
+@pytest.mark.parametrize(
+    "flt",
+    [
+        {"_id": {"$gt": float("nan")}},
+        {"_id": {"$gte": float("nan")}},
+        {"_id": {"$lt": 3}},
+    ],
+)
+def test_a_read_returns_what_its_id_bounds_decide(rust_mongo: Any, mongod: Any, flt: dict) -> None:
+    """mongod 8.2.11 does not recheck a comparison the scan's bounds decide,
+    so it returns the numbers above NaN, and a NaN below 3."""
+
+    def found(client: Any) -> str:
+        return repr([d["_id"] for d in _collection(client, _MIXED).c.find(flt)])
+
+    expected = found(mongod)
+    assert expected != "[]"
+    assert found(rust_mongo) == expected
+
+
+@pytest.mark.backlog("RM-949")
+@pytest.mark.parametrize("value", [MinKey(), MaxKey()])
+@pytest.mark.parametrize("op", ["$gt", "$gte", "$lt", "$lte"])
+def test_an_id_against_min_key_or_max_key_is_bounded_by_it(
+    rust_mongo: Any, mongod: Any, op: str, value: Any
+) -> None:
+    """mongod 8.2.11: both ends are the operand."""
+    expected = _stage(mongod, {"_id": {op: value}})
+    assert expected["minRecord"] == expected["maxRecord"] == value, expected
+    assert _stage(rust_mongo, {"_id": {op: value}}) == expected
