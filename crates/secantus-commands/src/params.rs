@@ -97,6 +97,9 @@ pub enum ParamKind {
     /// A 32-bit whole number of at least the given value
     /// (`transactionLifetimeLimitSeconds` 1, the SCRAM iteration counts 5000).
     Int32AtLeast(i32),
+    /// A 32-bit whole number between the two, both included
+    /// (`dbCheckMaxRunsOnQueue`, 1 to 100).
+    Int32Between(i32, i32),
     /// A number greater than zero, stored as a double
     /// (`ingressConnectionEstablishmentBurstCapacitySecs`). Any number type is
     /// taken; a bool, a string or null is not (mongod 8.2.11).
@@ -175,6 +178,14 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // (`crate::notablescan`); read on every query, so it is also kept in an
     // atomic beside the stored value.
     ("notablescan", ParamKind::Bool),
+    // `dbCheck`'s throttle, how many of its batches pass between two
+    // health-log records, and how many runs its queue holds (RM-688).
+    ("maxDbCheckMBperSec", ParamKind::Int32AtLeast(0)),
+    (
+        "dbCheckHealthLogEveryNBatches",
+        ParamKind::Int32Between(1, 10_000),
+    ),
+    ("dbCheckMaxRunsOnQueue", ParamKind::Int32Between(1, 100)),
     ("quiet", ParamKind::Bool),
     // The time-series bucket catalog's idle bucket expiry reads this on every
     // insert (`bucket_catalog::Expiry`): a percentage of memory up to 100,
@@ -388,11 +399,18 @@ pub struct ServerParams {
     execution: std::sync::OnceLock<std::sync::Arc<crate::admission::execution::ExecutionControl>>,
     /// mongod's query stats store, which `$queryStats` lists (RM-215).
     query_stats: std::sync::Arc<crate::query_stats::QueryStatsStore>,
+    /// The `dbCheck` runs in progress, and the queue they wait in.
+    db_checks: std::sync::Arc<crate::db_check::DbCheckRuns>,
 }
 
 impl ServerParams {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The server's `dbCheck` runs (RM-688).
+    pub fn db_checks(&self) -> &std::sync::Arc<crate::db_check::DbCheckRuns> {
+        &self.db_checks
     }
 
     /// The server's query stats store (RM-215).
@@ -826,6 +844,10 @@ fn coerce(kind: ParamKind, value: &Bson) -> Option<Bson> {
             Ok(n) if n >= i64::from(min) => Some(Bson::Int32(n as i32)),
             _ => None,
         },
+        ParamKind::Int32Between(min, max) => match integral(value, true) {
+            Ok(n) if (i64::from(min)..=i64::from(max)).contains(&n) => Some(Bson::Int32(n as i32)),
+            _ => None,
+        },
         ParamKind::DoubleAboveZero => match double(value) {
             Some(d) if d > 0.0 => Some(Bson::Double(d)),
             _ => None,
@@ -936,6 +958,17 @@ fn refusal(kind: ParamKind, name: &str, value: &Bson) -> String {
         return match integral(value, int32) {
             Err(why) => format!("Failed validating {name}: {why}"),
             Ok(n) => format!("Invalid value for parameter {name}: {n} is not {relation} {min}"),
+        };
+    }
+    if let ParamKind::Int32Between(min, max) = kind {
+        return match integral(value, true) {
+            Err(why) => format!("Failed validating {name}: {why}"),
+            Ok(n) if n < i64::from(min) => format!(
+                "Invalid value for parameter {name}: {n} is not greater than or equal to {min}"
+            ),
+            Ok(n) => format!(
+                "Invalid value for parameter {name}: {n} is not less than or equal to {max}"
+            ),
         };
     }
     let min = match kind {

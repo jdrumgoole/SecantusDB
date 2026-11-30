@@ -700,6 +700,10 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int64((crate::cursors::DEFAULT_IDLE_TTL_SECONDS * 1000.0) as i64),
         ),
+        // `dbCheck`'s (RM-688), with mongod 8.2.11's defaults.
+        ("dbCheckHealthLogEveryNBatches", true, Bson::Int32(25)),
+        ("dbCheckMaxRunsOnQueue", true, Bson::Int32(5)),
+        ("maxDbCheckMBperSec", true, Bson::Int32(1)),
         // mongod's FTDC sampling, honoured by the collector (`crate::ftdc`).
         ("diagnosticDataCollectionEnabled", true, Bson::Boolean(true)),
         (
