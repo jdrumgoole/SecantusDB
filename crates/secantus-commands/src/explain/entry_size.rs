@@ -34,6 +34,8 @@
 //! candidates, `AND_SORTED` and `SORT_MERGE` candidates, and the entries a
 //! query run in SBE caches.
 
+use std::collections::BTreeSet;
+
 use bson::{Bson, Document};
 
 /// The `sizeof` of each type the estimate counts, for one mongod build.
@@ -141,9 +143,9 @@ pub(crate) enum ClauseTag {
     None,
     /// The clause's predicate set the bounds of this index.
     One(IndexCopy),
-    /// An `$or` whose every branch is one predicate that sets the bounds
-    /// of the index given for it, in the order of the branches.
-    Or(Vec<IndexCopy>),
+    /// An `$or`: the index each branch reads, and the positions of the
+    /// branch's predicates assigned to it, in the order of the branches.
+    Or(Vec<(IndexCopy, BTreeSet<usize>)>),
     /// A predicate mongod pushes into branches of the clause that is the
     /// `$or` (an `OrPushdownTag`): the index each destination branch reads.
     Pushdown(Vec<IndexCopy>),
@@ -513,25 +515,21 @@ fn elem_match_object(path: &str, inner: &Document, tag: Option<&IndexCopy>) -> O
     }))
 }
 
-/// An `$or` whose branches are single predicates, each tagged with the
-/// index the plan read it from; the `OR` takes the lowest-numbered.
-fn or_node(clause: &Document, branches: &[IndexCopy]) -> Option<TreeNode> {
+/// An `$or` whose branches' predicates are tagged with the index the plan
+/// assigned them to; the `OR` takes the lowest-numbered.
+fn or_node(clause: &Document, branches: &[(IndexCopy, BTreeSet<usize>)]) -> Option<TreeNode> {
     let list = clause.get_array("$or").ok()?;
     if clause.len() != 1 || list.len() != branches.len() {
         return None;
     }
     let mut children = Vec::with_capacity(list.len());
-    for (b, ix) in list.iter().zip(branches) {
-        // A branch of several predicates is an `AND` over them, the one on
-        // the index's leading field tagged; `tagForSort` tags the `AND`.
+    for (b, (ix, tagged)) in list.iter().zip(branches) {
+        // A branch of several predicates is an `AND` over them, those
+        // assigned to the index tagged; `tagForSort` tags the `AND`.
         let preds = super::plan::clauses(b.as_document()?);
-        let lead = ix.key.keys().next()?;
         let mut nodes = Vec::with_capacity(preds.len());
-        for p in &preds {
-            if p.len() != 1 || p.keys().any(|k| k.starts_with('$')) {
-                return None;
-            }
-            let tag = p.contains_key(lead).then_some(ix);
+        for (i, p) in preds.iter().enumerate() {
+            let tag = tagged.contains(&i).then_some(ix);
             nodes.push(clause_node(p, tag)?);
         }
         if nodes.len() == 1 {
@@ -595,6 +593,11 @@ mod tests {
         }
         d.insert("inputStage", input);
         d
+    }
+
+    /// A branch whose first predicate alone is its index's.
+    fn first() -> BTreeSet<usize> {
+        BTreeSet::from([0])
     }
 
     fn a_1(name: &str) -> IndexCopy {
@@ -780,7 +783,10 @@ mod tests {
             doc! { "c": { "$lt": 3 } },
         ];
         let canonical = doc! { "$and": clauses.to_vec() };
-        let tags = [ClauseTag::Or(vec![b_1, a_1("a_1")]), ClauseTag::None];
+        let tags = [
+            ClauseTag::Or(vec![(b_1, first()), (a_1("a_1"), first())]),
+            ClauseTag::None,
+        ];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
         // `tagForSort`: the lowest-numbered index below, at every level.
         assert_eq!(tree.entry.unwrap().name, "a_1");
@@ -799,7 +805,10 @@ mod tests {
             doc! { "c": { "$lt": 3 } },
         ];
         let canonical = doc! { "$and": clauses.to_vec() };
-        let tags = [ClauseTag::Or(vec![a_1("a_1"), b_1]), ClauseTag::None];
+        let tags = [
+            ClauseTag::Or(vec![(a_1("a_1"), first()), (b_1, first())]),
+            ClauseTag::None,
+        ];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
         let and = &tree.children[0].children[0];
         assert_eq!(and.entry.as_ref().unwrap().name, "a_1");
@@ -823,7 +832,7 @@ mod tests {
         ];
         let canonical = doc! { "$and": clauses.to_vec() };
         let tags = [
-            ClauseTag::Or(vec![a_c.clone(), b_c.clone()]),
+            ClauseTag::Or(vec![(a_c.clone(), first()), (b_c.clone(), first())]),
             ClauseTag::Pushdown(vec![a_c, b_c]),
         ];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
@@ -849,5 +858,22 @@ mod tests {
             [0, 22, 23, 24, 31, 32, 39, 40].map(cap),
             [22, 22, 24, 31, 31, 39, 39, 47]
         );
+    }
+
+    /// Every predicate of a branch its index was assigned carries the tag,
+    /// and one it was not (a multikey field's second) does not.
+    #[test]
+    fn a_branch_tags_each_predicate_its_index_was_assigned() {
+        let or = doc! { "$or": [
+            { "$and": [{ "a": { "$gt": 3 } }, { "a": { "$lt": 5 } }] },
+            { "$and": [{ "a": { "$gt": 7 } }, { "a": { "$lt": 9 } }] },
+        ] };
+        let branches = vec![(a_1("a_1"), BTreeSet::from([0, 1])), (a_1("a_1"), first())];
+        let tree = or_node(&or, &branches).unwrap();
+        let tagged = |branch: &TreeNode| -> Vec<bool> {
+            branch.children.iter().map(|c| c.entry.is_some()).collect()
+        };
+        assert_eq!(tagged(&tree.children[0]), [true, true]);
+        assert_eq!(tagged(&tree.children[1]), [true, false]);
     }
 }

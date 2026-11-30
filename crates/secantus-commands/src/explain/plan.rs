@@ -887,11 +887,11 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// clause of `q.canonical` is the `$or`, and the index each of its branches
 /// was assigned -- mongod's index tags under the `OR`. `None` unless the
 /// query is a conjunction holding one `$or`, every branch is one predicate
-/// (or a conjunction of them, exactly one of its paths in the index it reads)
+/// (or a conjunction of them), one of them
 /// on the leading field of exactly one scanned index. Another clause whose
 /// path a branch's index holds is pushed into that branch (mongod's
-/// `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when such a clause is
-/// not one plain predicate.
+/// `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when several
+/// predicates of one such clause are on the index.
 pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
     let inputs = loop {
@@ -905,14 +905,14 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
             _ => return None,
         }
     };
-    let mut scanned: Vec<Arc<IndexInfo>> = Vec::new();
+    let mut scanned: Vec<&IxScan> = Vec::new();
     for input in inputs {
         let scan = match input {
             Node::Fetch { input, .. } => input.as_ref(),
             other => other,
         };
         let Node::IxScan(ix) = scan else { return None };
-        scanned.push(ix.index.clone());
+        scanned.push(ix);
     }
     let parts = clauses(q.canonical);
     if parts.len() < 2 {
@@ -927,32 +927,47 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
         return None;
     }
     let mut tags = Vec::new();
-    for branch in or.get_array("$or").ok()? {
+    let branches = or.get_array("$or").ok()?;
+    for branch in branches {
         // A branch of several predicates is an `AND`: the scanned index
-        // reads the one on its leading field, and holds no other of them.
+        // is assigned those that set its bounds, as `index_tags` has it.
         let preds = clauses(branch.as_document()?);
         let paths: Vec<&str> = preds
             .iter()
             .map(|p| p.keys().next().map(String::as_str).filter(|_| p.len() == 1))
             .collect::<Option<_>>()?;
-        if paths.iter().any(|p| p.starts_with('$')) {
-            return None;
-        }
-        let mut by = scanned
+        let mut by: Vec<&IxScan> = scanned
             .iter()
-            .filter(|ix| paths.contains(&ix.fields()[0].0));
-        let one = by.next()?;
-        if by.any(|ix| ix.name != one.name) {
+            .copied()
+            .filter(|ix| paths.contains(&ix.index.fields()[0].0))
+            .collect();
+        // Indexes of several scans could have answered it: its own scan is
+        // the one with its bounds, when each branch has a scan of its own
+        // (scans of one index over several branches are merged).
+        if by.iter().any(|ix| ix.index.name != by[0].index.name) {
+            if scanned.len() != branches.len() {
+                return None;
+            }
+            let mut all = preds.clone();
+            all.extend(
+                parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != at)
+                    .map(|(_, p)| p.clone()),
+            );
+            let leaves = leaves_of(&all);
+            by.retain(|ix| use_index(&ix.index, &leaves, &all, q).bounds == ix.bounds);
+        }
+        let one = &by.first()?.index;
+        if by.iter().any(|ix| ix.index.name != one.name) {
             return None;
         }
-        let held = paths
-            .iter()
-            .filter(|p| one.fields().iter().any(|(f, _)| f == *p))
-            .count();
-        if held != 1 {
+        let tagged = use_index(one, &leaves_of(&preds), &preds, q).tagged;
+        if tagged.is_empty() {
             return None;
         }
-        tags.push(one.clone());
+        tags.push((one.clone(), tagged));
     }
     // A clause outside the `$or` on a path a branch's index holds after
     // its leading field is pushed into that branch; any other overlap is a
@@ -963,17 +978,25 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
             continue;
         }
         let mut dests = Vec::new();
-        for ix in &tags {
+        for (ix, _) in &tags {
+            // The paths under an object-form `$elemMatch` count: its inner
+            // predicate is the one pushed in (measured 8.2.11: 10728 for
+            // `{$or: [{a: 3}, {b: 5}], d: {$elemMatch: {e: {$lt: 3}}}}`
+            // read from `b_1_d.e_1` and `a_1` on macOS arm64). Several of
+            // them in one index are not measured.
             let fields = ix.fields();
-            if !fields.iter().any(|(f, _)| p.contains_key(*f)) {
+            let pushed = leaves_of(std::slice::from_ref(p))
+                .iter()
+                .filter(|l| fields.iter().any(|(f, _)| *f == l.path))
+                .count();
+            if pushed == 0 {
                 continue;
             }
-            let simple = p.len() == 1 && !p.keys().any(|k| k.starts_with('$'));
             // On a branch's leading field too: mongod still pushes the
             // clause in, its bounds combined with the branch's own
             // (measured 8.2.11: 7061 for `{$or: [{a: 3}, {c: 5}], c: {$lt:
             // 3}}` over `a_1`, `a_1_c_1` and `c_1` on macOS arm64).
-            if !simple {
+            if pushed > 1 {
                 return None;
             }
             dests.push(ix.clone());
@@ -993,8 +1016,9 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
 pub(crate) struct OrTags {
     /// The clause of `q.canonical` that is the `$or`.
     pub at: usize,
-    /// The index each branch reads, in branch order.
-    pub branches: Vec<Arc<IndexInfo>>,
+    /// The index each branch reads and which of the branch's predicates it
+    /// was assigned, in branch order.
+    pub branches: Vec<(Arc<IndexInfo>, BTreeSet<usize>)>,
     /// Per clause pushed into the branches: the index of each branch it is
     /// pushed into.
     pub pushdowns: Vec<(usize, Vec<Arc<IndexInfo>>)>,

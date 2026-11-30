@@ -1725,28 +1725,46 @@ Still different, all 77:
       **Decided (Joe, 2026-11-16): install colima on this Mac and run the Linux x86_64 mongod 8.2.11 image locally to fit LIBSTDCXX_X86_64.**
       Backlog-ID: RM-442
       Verify: tests/backlog/test_rm_340_342_plan_cache_gaps.py::test_an_entry_reports_its_estimated_size_on_linux
-- [ ] **`estimatedSizeBytes` is left out when an `$or` branch's index holds
-      several of its predicates.** mongod 8.2.11 sizes every entry, from the
-      `PlanCacheIndexTree` its index tags make (`plan::index_tags`,
-      `plan::or_tags`, `entry_size::tagged_tree` here). `or_tags` gives up
-      unless exactly one of a branch's predicates is on a field of the index
-      it reads (`held != 1`). Over `a_1_b_1`, `a_1`, `c_1` and `b_1` both
-      servers cache the same plan, and mongod sizes it on macOS arm64
-      (measured 2026-11-29): 9026 for `{$or: [{a: 3, b: 5}, {c: 5}], e:
-      null}`, 6744 for a branch `{a: {$gt: 3, $lt: 5}}` and 9632 for `{a: 3,
-      b: {$gt: 2, $lt: 8}}`. Which of a branch's predicates mongod tags
-      depends on the index (a multikey one does not take them all), so
-      measure that too before tagging every one. Also unsized: a clause
-      pushed into the branches that is not one plain predicate; two `$or`s
-      are RM-894, and a branch read through `AND_SORTED` is in RM-899
-      (the lockstep order). An `AND_SORTED` at the root won no trial: 60
-      random collections (636 entries, 517 with an `AND_SORTED` candidate)
-      had three `AND_SORTED` winners, all in a branch of a three-branch
-      `$or`. mongod caches one at the root under
-      `internalQueryForceIntersectionPlans` (5174 for `{a: 3, b: 5}`), a
-      parameter this server does not have. Found 2026-11-14 (RM-436).
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_an_or_branch_with_several_indexed_predicates_reports_its_size
-      Backlog-ID: RM-694
+- [ ] **A clause pushed into an `$or`'s branches with inexact bounds is
+      rechecked above the `OR`.** mongod 8.2.11 rechecks it in a FETCH in
+      each branch, with none above: `{$or: [{a: 3}, {b: 5}], c:
+      {$elemMatch: {$lt: 3}}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`.
+      The same for `$ne`, `$not` and a one-clause `$nor` when the pushed
+      field is multikey (`$not` on `d.e` too). With `c: {$exists: true}`
+      the winners agree but mongod's entry is 645 bytes larger. With a
+      `$nor` of two clauses mongod has FETCHes both in the branches and
+      above. (Which of its two clauses bounds the scans varies from run to
+      run on mongod; the size and the stages do not.) `plan::or_access_as` (`rechecked`) always lifts the clause.
+      Found 2026-11-30 working RM-694.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_a_pushed_inexact_clause_is_rechecked_in_its_branch
+      Backlog-ID: RM-907
+- **Not a divergence: which half of a range pushed into an `$or`'s
+  branches bounds a multikey field** (was RM-908, withdrawn 2026-11-30).
+  With arrays in `c`, for `{$or: [{a: 3}, {b: 5}], c: {$gt: 1, $lt: 5}}`
+  over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`, mongod 8.2.11 itself gives
+  two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
+  23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
+  gives the second. Repeat such a comparison before filing it.
+- [ ] **A `$type` in an `$or` branch over a multikey index has no FETCH in
+      its branch.** With arrays in `a`, for `{$or: [{a: 3, b: {$type:
+      "int"}}, {c: 5}], e: null}` over `a_1_b_1`, `a_1`, `c_1` and `b_1`,
+      mongod 8.2.11 puts a FETCH over the `a_1_b_1` scan; this server puts
+      none. Not measured outside an `$or`. Found 2026-11-30 working RM-694.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_a_type_in_a_branch_over_a_multikey_index_is_fetched
+      Backlog-ID: RM-909
+- [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
+      mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
+      null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
+      8.2.11 caches a plan that reads `d.e_1` (two candidates, 6769 bytes on
+      macOS arm64; 7415 with `{e: 1, f: null}`); this server caches none.
+      With `a: 3` in that branch mongod tries six plans and this server
+      four. Likely `or_access_as`'s `named`, which holds `d` and not `d.e`
+      (read, not tested). Once cached, the entry needs a size:
+      `plan::or_tags` finds a branch by its top-level paths, and gives none
+      when several predicates of one pushed clause are on the index. Found
+      2026-11-30 working RM-694.
+      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_an_object_elem_match_or_branch_is_cached
+      Backlog-ID: RM-910
 - [ ] **A contained `$or`'s branch combinations are not tried in mongod's
       lockstep order.** mongod 8.2.11's
       `internalQueryEnumerationPreferLockstepOrEnumeration` is true
@@ -1762,7 +1780,13 @@ Still different, all 77:
       plan can win, its entry needs a size: `or_tags` takes only a branch
       read by one index scan (mongod, with intersections forced: 9862 for
       `{$or: [{a: 3, b: 5}, {c: 5}], d: null}` over `a_1`, `b_1` and `c_1`,
-      macOS arm64). Found 2026-11-29 working RM-694.
+      macOS arm64). `{$or: [{a: 3, b: 5}, {b: 2, c: 1}], e: null}` over
+      `a_1`, `b_1`, `c_1`, `a_1_b_1` and `b_1_c_1` also tries ten plans on
+      both servers and picks another winner, likely by this order. mongod
+      caches an `AND_SORTED` at the root only under
+      `internalQueryForceIntersectionPlans` (5174 for `{a: 3, b: 5}`), a
+      parameter this server does not have: in 60 random collections none
+      won at the root. Found 2026-11-29 working RM-694.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_or_branch_combinations_are_tried_in_lockstep
       Backlog-ID: RM-899
 - [ ] **Two `$or` clauses plan differently from mongod.** For

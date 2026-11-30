@@ -105,13 +105,13 @@ def test_or_branch_combinations_are_tried_in_lockstep(rust_mongo: Any, mongod: A
     assert tried(rust_mongo) == tried(mongod)
 
 
-@pytest.mark.backlog("RM-694")
+@pytest.mark.backlog_fixed("RM-694")
 def test_an_or_branch_with_several_indexed_predicates_reports_its_size(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 sizes an entry whose `$or` branch has several predicates
     on fields of the index it reads (9026, 6744 and 9632 on macOS arm64,
-    measured 2026-11-29); this server leaves `estimatedSizeBytes` out."""
+    measured 2026-11-29); this server left `estimatedSizeBytes` out."""
     only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
     only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
     cases = [
@@ -140,3 +140,104 @@ def test_an_or_branch_with_several_indexed_predicates_reports_its_size(
 
     assert sizes(mongod) == [[size] for _, size in cases]
     assert sizes(rust_mongo) == sizes(mongod)
+
+
+def _cached(client: Any, indexes: list, q: dict, arrays: str = "") -> list:
+    """The entries `q` leaves, over 2,000 documents of which ten hold an
+    array in the field `arrays`."""
+    client.drop_database("rm694_found")
+    col = client.rm694_found.c
+    docs: list[dict] = [
+        {"_id": i, "a": i % 10, "b": (i // 10) % 10, "c": i % 7, "d": [{"e": i % 5}]}
+        for i in range(2000)
+    ]
+    if arrays:
+        for d in docs[:200:20]:
+            d[arrays] = [d[arrays], 4]
+    col.insert_many(docs)
+    for keys in indexes:
+        col.create_index(keys)
+    for _ in range(2):
+        list(col.find(q))
+    return list(col.aggregate([{"$planCacheStats": {}}]))
+
+
+BRANCH_INDEXES = [[("a", 1), ("b", 1)], "a", "c", "b"]
+PUSHED_INDEXES = ["a", "b", [("a", 1), ("c", 1)], [("b", 1), ("c", 1)]]
+ELEM_INDEXES = ["a", "b", "d.e", [("a", 1), ("d.e", 1)], [("b", 1), ("d.e", 1)]]
+
+
+@pytest.mark.backlog_fixed("RM-694")
+def test_more_or_branch_shapes_report_their_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's sizes on macOS arm64 (measured 2026-11-30) for a
+    branch read from a multikey index, branches holding a `$nor` and an `$or`
+    no index answers, branches two scanned indexes could answer, and an
+    object `$elemMatch` pushed into a branch. This server left the field out
+    of the first five and sized the last 164 bytes short."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    two = [[("a", 1), ("b", 1)], [("b", 1), ("c", 1)]]
+    cases: list[tuple] = [
+        (BRANCH_INDEXES, {"$or": [{"a": {"$gt": 3, "$lt": 5}}, {"c": 5}], "e": None}, "a"),
+        (
+            BRANCH_INDEXES,
+            {"$or": [{"a": 3, "b": {"$not": {"$gt": 2, "$lt": 5}}}, {"c": 5}], "e": None},
+        ),
+        (
+            BRANCH_INDEXES,
+            {"$or": [{"a": 3, "$or": [{"f": None}, {"g": 1}]}, {"c": 5}], "e": None},
+        ),
+        (two, {"$or": [{"a": 3, "b": 5}, {"b": 2, "c": 1}], "e": None}),
+        (two, {"$or": [{"a": 3, "b": 5}, {"b": 2, "c": 1}], "c": {"$lt": 4}}),
+        (ELEM_INDEXES, {"$or": [{"a": 3}, {"b": 5}], "d": {"$elemMatch": {"e": {"$lt": 3}}}}),
+    ]
+
+    def sizes(client: Any) -> list:
+        return [[e.get("estimatedSizeBytes") for e in _cached(client, *case)] for case in cases]
+
+    want = sizes(mongod)
+    assert want == [[10587], [7140], [7011], [8440], [8602], [10728]]
+    assert sizes(rust_mongo) == want
+
+
+def _shape(stage: dict) -> list:
+    """A cached plan's stages, each scan with its index and bounds."""
+    if stage["stage"] == "IXSCAN":
+        return [stage["indexName"], stage["indexBounds"]]
+    inputs = [stage.get("inputStage"), *stage.get("inputStages", [])]
+    return [stage["stage"], *(_shape(c) for c in inputs if c)]
+
+
+def _shapes(client: Any, indexes: list, q: dict, arrays: str = "") -> list:
+    return [_shape(e["cachedPlan"]) for e in _cached(client, indexes, q, arrays)]
+
+
+@pytest.mark.backlog("RM-907")
+def test_a_pushed_inexact_clause_is_rechecked_in_its_branch(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 rechecks an `$elemMatch` pushed into both branches in a
+    FETCH inside each (`OR <- FETCH <- IXSCAN`); this server rechecks it in
+    one FETCH above the `OR`."""
+    q = {"$or": [{"a": 3}, {"b": 5}], "c": {"$elemMatch": {"$lt": 3}}}
+    want = _shapes(mongod, PUSHED_INDEXES, q)
+    assert [s[0] for s in want] == ["OR"]
+    assert _shapes(rust_mongo, PUSHED_INDEXES, q) == want
+
+
+@pytest.mark.backlog("RM-909")
+def test_a_type_in_a_branch_over_a_multikey_index_is_fetched(rust_mongo: Any, mongod: Any) -> None:
+    """With arrays in `a`, mongod 8.2.11 puts a FETCH over the branch's
+    `a_1_b_1` scan for `b: {$type: "int"}`; this server puts none there."""
+    q = {"$or": [{"a": 3, "b": {"$type": "int"}}, {"c": 5}], "e": None}
+    want = _shapes(mongod, BRANCH_INDEXES, q, "a")
+    assert len(want) == 1
+    assert _shapes(rust_mongo, BRANCH_INDEXES, q, "a") == want
+
+
+@pytest.mark.backlog("RM-910")
+def test_an_object_elem_match_or_branch_is_cached(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 reads an object `$elemMatch` branch from `d.e_1` and
+    caches the plan (two candidates); this server caches no entry."""
+    q = {"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}}}}, {"b": 5}], "z": None}
+    want = _shapes(mongod, ELEM_INDEXES, q)
+    assert len(want) == 1
+    assert _shapes(rust_mongo, ELEM_INDEXES, q) == want
