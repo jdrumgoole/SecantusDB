@@ -4663,7 +4663,8 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       re-measured 2026-11-26). (The first `CREATE TABLE` of a store no
       longer adds the heap and B-tree page maps and the oid counter beside
       its own collection: they are made at server start since 2026-11-26.)
-      **Decision needed (2026-11-26):** where the tuple header goes once
+      **Decided (Joe, 2026-11-30): option (a)** below. Question was
+      (2026-11-26) where the tuple header goes once
       the stored document is the row alone. In PostgreSQL `t_xmin`,
       `t_xmax`, `t_cid` and `t_ctid` are the tuple's header, on the heap
       page beside the data; in mongod's model the record is the BSON
@@ -4692,7 +4693,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       (c) not persist it: derive xmin/ctid at open, which undoes RP-069
       (Joe, 2026-10-22: persist the per-row state).
       Recommended: (a), the only option that keeps both RP-069 and
-      decision 7.
+      decision 7. Joe chose (a) on 2026-11-30: build the private
+      header table; (b) and (c) are not to be taken. Sequence it over
+      several PRs (write path, then scans, then the MongoDB-side
+      update that drops a header); the item stays open until mongod
+      reads the table with no `__sys_*` field.
       Backlog-ID: RP-1074
       Verify: tests/backlog/test_rp_storage_model.py::test_mongod_reads_a_table_the_sql_server_wrote
 - [ ] **`pg_relation_filepath` of a system catalog is NULL.** PostgreSQL
