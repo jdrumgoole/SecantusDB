@@ -5,3 +5,5 @@ A retryable `update` or `delete` batch whose operation was interrupted as the ne
 #### Fixed
 
 - `crates/secantus-commands/src/session.rs`: `retry_batch` returns the applied statements' records with a failed reply too. Test: `a_batch_that_fails_part_way_keeps_the_records_of_its_applied_statements`; the live comparison is `tests/mongod_live/test_interrupts.py::test_a_killed_batch_keeps_the_statements_before`.
+
+Fixes RM-725 (crates/secantus-commands/src/session.rs::a_batch_that_fails_part_way_keeps_the_records_of_its_applied_statements, tests/mongod_live/test_interrupts.py::test_a_killed_batch_keeps_the_statements_before).

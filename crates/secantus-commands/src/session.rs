@@ -2307,7 +2307,7 @@ mod tests {
         assert!(env.in_txn && env.start && env.txn_number == Some(0));
     }
 
-    /// RM (killed batch): an `update` batch that fails part-way -- a kill
+    /// RM-725: an `update` batch that fails part-way -- a kill
     /// that lands as the next statement takes its locks makes the handler
     /// return `Err` -- leaves the statements before it committed, and their
     /// records must survive the failed reply: a retry answers for them and
