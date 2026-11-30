@@ -493,6 +493,33 @@ impl LockManager {
         Ok(())
     }
 
+    /// The locks `owner` holds or waits for now, each kind in the strongest
+    /// mode, as the `locks` of a `currentOp` row has them, and the kind and
+    /// mode of the one it waits for (`waitingForLock`).
+    pub fn held_by(&self, owner: Owner) -> (bson::Document, Option<(&'static str, Mode)>) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = inner.heads.iter().find_map(|(resource, head)| {
+            let (_, _, mode) = head.queue.iter().find(|(_, o, _)| *o == owner)?;
+            Some((resource.kind(), *mode))
+        });
+        let mut out = bson::Document::new();
+        for kind in KIND_ORDER {
+            let mode = inner
+                .heads
+                .iter()
+                .filter(|(resource, _)| resource.kind() == kind)
+                .flat_map(|(_, head)| &head.holders)
+                .filter(|(o, _)| *o == owner)
+                .map(|(_, mode)| *mode)
+                .chain(pending.filter(|(k, _)| *k == kind).map(|(_, mode)| mode))
+                .max();
+            if let Some(mode) = mode {
+                out.insert(kind, mode.letter());
+            }
+        }
+        (out, pending)
+    }
+
     /// `globalLock.currentQueue`'s readers and writers: the operations
     /// waiting for an execution ticket, and those holding one with a lock
     /// request pending (mongod's `Locker::getClientState`), each a reader
@@ -975,6 +1002,31 @@ pub fn statement_rounds(
         | "listCommands"
         | "top"
         | "whatsmyuri" => Some(Vec::new()),
+        // Nor do these, so under `fsyncLock` a client can close and an
+        // operation be found and killed (measured 8.2.11, 2026-11-30).
+        "currentOp"
+        | "endSessions"
+        | "killAllSessions"
+        | "killAllSessionsByPattern"
+        | "killOp"
+        | "killSessions"
+        | "lockInfo"
+        | "logout"
+        | "refreshSessions"
+        | "replSetFreeze"
+        | "replSetGetConfig"
+        | "rotateCertificates"
+        | "setParameter"
+        | "startSession" => Some(Vec::new()),
+        "replSetGetStatus" => read(),
+        // Reading the level; setting one was not measured.
+        "profile" if doc.get("profile").and_then(crate::util::as_i64) == Some(-1) => {
+            Some(vec![vec![
+                (Resource::Global, Is),
+                (Resource::Database(db.to_string()), Is),
+                (Resource::Collection(format!("{db}.system.profile")), Is),
+            ]])
+        }
         // `listDatabases` takes one more global IS for each database whose
         // size it reads, as it reads it (`global_reads`).
         "find" | "getMore" | "count" | "distinct" | "listCollections" | "listIndexes"
@@ -999,6 +1051,22 @@ pub fn statement_rounds(
                 round.push((Resource::Database(in_db), Is));
                 round.push((Resource::Collection(ns), Is));
             }
+            Some(vec![round])
+        }
+        // So does `dbCheck`, the collection or each of the database's; its
+        // run takes locks of its own (measured 8.2.11, 2026-11-30).
+        "dbCheck" => {
+            let colls = match coll {
+                Some(c) => vec![c.to_string()],
+                None => facts.collections_of(db),
+            };
+            let mut round = vec![
+                (Resource::ReplicationStateTransition, Ix),
+                (Resource::Global, Is),
+                (Resource::Database(db.to_string()), Is),
+            ];
+            let names = colls.iter().map(|c| format!("{db}.{c}"));
+            round.extend(names.map(|ns| (Resource::Collection(ns), Is)));
             Some(vec![round])
         }
         // `filemd5` reads `<root>.chunks` the same way.
@@ -1513,6 +1581,29 @@ fn note_operation_lock(kind: &'static str, mode: Mode, waited: bool) {
 pub struct OperationLockStats {
     rows: Vec<(&'static str, Mode, u64, u64)>,
     flow_control: i64,
+}
+
+impl OperationLockStats {
+    /// The locks, as an operation's `lockStats` shows them: `pending`, the
+    /// one it waits for, is counted as it is asked for.
+    pub fn locks(&self, pending: Option<(&'static str, Mode)>) -> bson::Document {
+        let mut rows = self.rows.clone();
+        if let Some((kind, mode)) = pending {
+            match rows.iter_mut().find(|r| r.0 == kind && r.1 == mode) {
+                Some(row) => {
+                    row.2 += 1;
+                    row.3 += 1;
+                }
+                None => rows.push((kind, mode, 1, 1)),
+            }
+        }
+        render_locks(rows)
+    }
+
+    /// The flow control tickets taken.
+    pub fn flow_control(&self) -> i64 {
+        self.flow_control
+    }
 }
 
 /// What the operation running on this thread has counted so far.

@@ -16,6 +16,19 @@ use std::time::Instant;
 
 use bson::{doc, Bson, Document};
 
+use crate::admission::AdmissionContext;
+use crate::lock_manager::{LockManager, OperationLockStats, Owner};
+
+/// The time as a row's `currentOpTime` has it, to the millisecond:
+/// `2026-11-30T22:10:39.499+00:00`.
+fn current_op_time() -> String {
+    let now = bson::DateTime::now().timestamp_millis();
+    let whole = bson::DateTime::from_millis(now - now.rem_euclid(1000));
+    let text = whole.try_to_rfc3339_string().unwrap_or_default();
+    let seconds = text.trim_end_matches('Z');
+    format!("{seconds}.{:03}+00:00", now.rem_euclid(1000))
+}
+
 /// One running operation.
 pub struct RunningOp {
     pub opid: i64,
@@ -81,6 +94,12 @@ struct BuildOp {
 /// What a `dbCheck` run's operation adds to a running operation.
 struct CheckOp {
     state: Mutex<CheckState>,
+    /// The interrupt checks it has made.
+    interrupt_checks: AtomicI64,
+    /// The lock manager its locks are in, and whose they are there.
+    locker: Option<(Arc<LockManager>, Owner)>,
+    /// Its execution admissions; none is through ingress.
+    execution: Arc<AdmissionContext>,
     /// Wakes the run, so that it sees it was killed.
     on_kill: Box<dyn Fn() + Send + Sync>,
 }
@@ -93,13 +112,57 @@ struct CheckState {
     progress: Option<(i64, i64)>,
     /// The throttle's MB/s, over its last second and on average.
     throughput: Option<(f32, f32)>,
+    /// Whether it waits, for its turn or the throttle.
+    waiting: bool,
+    /// The locks and flow control tickets it has taken.
+    taken: OperationLockStats,
 }
 
 impl RunningOp {
-    /// Whether mongod counts the operation active: a `dbCheck` run is not,
-    /// so only `idleConnections` (`currentOp`'s `$all`) lists it.
+    /// Whether mongod counts the operation active: a `dbCheck` run is not
+    /// while it waits for its turn or the throttle, when only
+    /// `idleConnections` (`currentOp`'s `$all`) lists it.
     pub fn active(&self) -> bool {
-        self.check.is_none()
+        self.check_state().is_none_or(|state| !state.waiting)
+    }
+
+    /// A `dbCheck` run starts or ends a wait.
+    pub fn check_waiting(&self, waiting: bool) {
+        if let Some(mut state) = self.check_state() {
+            state.waiting = waiting;
+        }
+    }
+
+    /// A `dbCheck` run, on its own thread, made interrupt checks.
+    pub fn check_counted(&self) {
+        if let Some(check) = &self.check {
+            let checks = secantus_core::deadline::interrupt_checks();
+            check.interrupt_checks.store(checks, Ordering::Relaxed);
+        }
+    }
+
+    /// A `dbCheck` run, on its own thread, took locks.
+    pub fn check_locked(&self) {
+        self.check_counted();
+        if let Some(mut state) = self.check_state() {
+            state.taken = crate::lock_manager::operation_lock_stats();
+        }
+    }
+
+    /// The lock manager a `dbCheck` run's locks are in, and their owner.
+    pub fn check_locker(&self) -> Option<(&Arc<LockManager>, Owner)> {
+        let (locks, owner) = self.check.as_ref()?.locker.as_ref()?;
+        Some((locks, *owner))
+    }
+
+    /// What a `dbCheck` run's execution tickets are counted in.
+    pub fn check_admission(&self) -> Option<Arc<AdmissionContext>> {
+        Some(self.check.as_ref()?.execution.clone())
+    }
+
+    /// The operation's kill flag, for a wait to watch.
+    pub fn kill_flag(&self) -> Arc<AtomicBool> {
+        self.killed.clone()
     }
 
     fn check_state(&self) -> Option<MutexGuard<'_, CheckState>> {
@@ -136,7 +199,7 @@ impl RunningOp {
     }
 
     /// A `dbCheck` run's row, in mongod 8.2.11's field order.
-    fn describe_check(&self, host: &str, state: &CheckState) -> Document {
+    fn describe_check(&self, host: &str, check: &CheckOp, state: &CheckState) -> Document {
         let Listing {
             op,
             ns,
@@ -147,10 +210,14 @@ impl RunningOp {
             "type": "op",
             "host": host,
             "desc": "dbCheck",
-            "active": false,
+            "active": !state.waiting,
+            "currentOpTime": current_op_time(),
             "isFromUserConnection": false,
             "opid": Bson::Int64(self.opid),
         };
+        if self.killed() {
+            out.insert("killPending", true);
+        }
         if state.started {
             let elapsed = started.elapsed();
             out.insert("secs_running", Bson::Int64(elapsed.as_secs() as i64));
@@ -171,13 +238,37 @@ impl RunningOp {
             );
             out.insert("progress", doc! {"done": done, "total": total});
         }
+        // It reads each batch on one snapshot, so it never yields.
+        out.insert("numYields", 0_i32);
         if let Some((last, average)) = state.throughput {
             out.insert("dataThroughputLastSecond", f64::from(last));
             out.insert("dataThroughputAverage", f64::from(average));
         }
-        if self.killed() {
-            out.insert("killPending", true);
+        if let Some(delinquency) = crate::admission::line_delinquency(&check.execution) {
+            out.insert("delinquencyInfo", delinquency);
         }
+        out.insert(
+            "numInterruptChecks",
+            check.interrupt_checks.load(Ordering::Relaxed),
+        );
+        let (queues, current) =
+            crate::admission::current_op_queues(&AdmissionContext::default(), &check.execution);
+        out.insert("queues", queues);
+        out.insert("currentQueue", current);
+        let (held, pending) = match &check.locker {
+            Some((locks, owner)) => locks.held_by(*owner),
+            None => Default::default(),
+        };
+        out.insert("locks", held);
+        out.insert("waitingForLock", pending.is_some());
+        out.insert("lockStats", state.taken.locks(pending));
+        // A lone member never lags, so a ticket is never waited for.
+        out.insert("waitingForFlowControl", false);
+        let mut flow_control = Document::new();
+        if state.taken.flow_control() > 0 {
+            flow_control.insert("acquireCount", state.taken.flow_control());
+        }
+        out.insert("flowControlStats", flow_control);
         out
     }
 
@@ -202,8 +293,8 @@ impl RunningOp {
 
     /// The operation as `currentOp` lists it, in mongod's field order.
     pub fn describe(&self, host: &str) -> Document {
-        if let Some(state) = self.check_state() {
-            return self.describe_check(host, &state);
+        if let (Some(check), Some(state)) = (&self.check, self.check_state()) {
+            return self.describe_check(host, check, &state);
         }
         let listing = self.listing();
         let cursor_id = listing.cursor_id();
@@ -406,6 +497,7 @@ impl OpRegistry {
     /// lives. It names no collection until [`RunningOp::check_collection`].
     pub fn begin_db_check(
         self: &Arc<Self>,
+        locks: Option<Arc<LockManager>>,
         on_kill: Box<dyn Fn() + Send + Sync>,
     ) -> (Arc<RunningOp>, BuildOpGuard) {
         let opid = self.next_opid.fetch_add(1, Ordering::Relaxed);
@@ -426,6 +518,12 @@ impl OpRegistry {
             build: None,
             check: Some(CheckOp {
                 state: Mutex::default(),
+                interrupt_checks: AtomicI64::new(0),
+                locker: locks.map(|locks| {
+                    let owner = locks.statement_owner();
+                    (locks, owner)
+                }),
+                execution: Arc::default(),
                 on_kill,
             }),
         });

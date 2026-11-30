@@ -1397,7 +1397,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         options are not applied.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_operations_row_has_mongods_fields, tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_cursors_row_has_mongods_fields
-- [ ] **A `dbCheck` run's `currentOp` row lacks fields; `applyOps` does not import a collection.**
+- [ ] **A `dbCheck` run counts fewer interrupt checks than mongod; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
       index's own keys for an `extraIndexKeysCheck` (and records the extra
@@ -1406,9 +1406,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       8.2.11 does. (`maxBytesPerBatch` and `maxCountPerSecond`
       are no options of 8.2.11's, and a database's collections are checked
       in an order that changes from run to run there.) Open:
-      - a run's row lacks `currentOpTime`, `numYields`, `delinquencyInfo`,
-        `numInterruptChecks`, `queues`, `locks`, `lockStats` and
-        `flowControlStats` (RM-216 has the other operations' rows);
+      - a run's row has all of mongod's fields since 2026-11-30, and its
+        locks, execution tickets and flow control tickets are its own and
+        mongod's batch by batch (RM-216 has the other operations' rows).
+        `numInterruptChecks` counts each lock granted and each document or
+        key read, which is fewer than mongod 8.2.11 makes: a batch of 53
+        documents that waits for a majority has 65 there (58 under `w: 1`)
+        and 59 here (57 expected under `w: 1`, from its two locks fewer),
+        and a queued run 1 there and 0 here. The points of the rest,
+        most of them in the wait for a majority, were not traced. mongod's
+        row of a run just killed had `msg` and no `progress` (seen once);
+        here it keeps both;
       - a record of an `extraIndexKeysCheck` abandoned in a batch has only
         the first value of a compound key in its context's `lastKey` and
         (from the second batch on) `firstKey`: mongod is taken to name every
@@ -1435,7 +1443,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_row_has_every_field
+      Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
       Backlog-ID: RM-688
 - [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
       Since 2026-11-14 samples go to `diagnostic.data` in mongod's format
