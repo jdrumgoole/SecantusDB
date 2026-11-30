@@ -1428,8 +1428,44 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         (`/tmp/mongodb-<port>.sock`) first, on Linux and macOS; this server
         does not listen on one. mongod opens it by default, so building it
         changes what every server start, the embedded ones included, puts
-        in `/tmp`: a decision for Joe, not yet sized or asked.
-      Verify: none -- this server has no tcmalloc and no Unix domain socket listener (a decision for Joe)
+        in `/tmp`: the decision below.
+      **Decision needed (2026-11-30):** both open parts, not yet
+      asked; ask them one at a time, the socket first. Nothing else of this item is left.
+      (1) *The Unix socket.* Measured on mongod 8.2.11: macOS and Linux
+      both make it mode 0700; on macOS it is logged before the TCP address
+      (`Listening on`, 23015), a clean stop removes it, a SIGKILL leaves
+      it and the next start on the port binds over the leftover. A client
+      over it is `anonymous unix socket:27017` to `whatsmyuri` (server on
+      29417). A prefix too long for a socket address stops startup (exit
+      100, 20558 "File name too long"). Each server killed on a fresh port
+      leaves a file: this Mac's `/tmp` held over 60 `mongodb-*.sock` files
+      (some may be live; their owners were not checked).
+      `--nounixsocket`, `--unixSocketPrefix` and `--filePermissions`
+      control it; none of their names appears in the MongoDB server's Rust
+      code. Size, from reading `crates/secantus-server/src/lib.rs`: the
+      request loop (`serve`) is already generic, but the listeners, the
+      accept loop, the kill registry, the disconnect check, and the peer
+      address and loopback checks use TCP types, so each needs a Unix
+      case, beside the options, the file's lifecycle and the FTDC entry.
+      Not prototyped; how mongod treats TLS, the localhost exception and
+      the connection limits on the socket is still to be probed. Options:
+      (a) listen by default as mongod does, with its three options, the
+      embedded servers included (the faithful one, recommended); (b) the
+      same for the binary, the embedded servers without one; (c) only when
+      asked for; (d) none, as a scope decision.
+      (2) *`tcmalloc`.* Linux arm64 mongod 8.2.11 says `allocator:
+      "tcmalloc-google"` and fills the section from that allocator; this
+      server's `buildInfo` says `mimalloc`. A probe of that image with
+      `serverStatus` `tcmalloc: 2` gave no `cpuCache`, unlike the bullet
+      above (`usingPerCPUCaches: true`, `maxPerCPUCacheSizeBytes: 0` in
+      its default reply); why is not established, so re-probe before
+      building it. Options: (a) link Google's tcmalloc on Linux and report
+      its counters (the faithful one; its build, speed and size cost is
+      unmeasured, so measure that before choosing it); (b) keep mimalloc
+      and leave the section out, as a scope decision (recommended until
+      (a) is measured: the section describes an allocator this server does
+      not run). Filling it from mimalloc's numbers would be a stand-in.
+      Verify: none -- both open parts, the Unix socket and tcmalloc, are decisions for Joe
       Backlog-ID: RM-690
 - [ ] **`secantusd-mdb` does not build on Linux arm64 with GCC's default
       flags.** On Ubuntu 24.04 arm64 (GCC 13), `cargo build --bin
