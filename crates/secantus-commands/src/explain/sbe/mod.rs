@@ -79,6 +79,13 @@ pub(crate) fn find_plan(uuid: &str, front: &Front, projection: Option<&Document>
     find::build(uuid, front, projection)
 }
 
+/// The plan for a `find` whose query is `front`, an index scan that covers
+/// its `projection`, under `queryFramework: "sbe"` (RM-543). `None` when it
+/// is outside what is built here.
+pub(crate) fn covered_plan(uuid: &str, front: &Front, projection: &Document) -> Option<Plan> {
+    find::build_covered(uuid, front, projection)
+}
+
 /// The plan for a `find` whose query is `front`, sorted on `keys`
 /// (fields or paths, `true`: descending) and projected by `projection`,
 /// under `queryFramework: "sbe"` (RM-543). `None` when it is outside what is built here.

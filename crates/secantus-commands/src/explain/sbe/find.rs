@@ -13,7 +13,8 @@
 //! `MakeObj` specs. An index-served `find` is the `nlj` of a `FETCH` over
 //! an `IXSCAN` (`group.rs`'s `fetch_scan`, RM-543), under its skip and
 //! limit, or under the same projections and blocking sort, whose fields
-//! the `seek` reads. A projection of a `$` operator is not built (`None`). An unsorted projection that computes
+//! the `seek` reads. A projection the index covers reads its fields from
+//! the keys (`build_covered`). A projection of a `$` operator is not built (`None`). An unsorted projection that computes
 //! top-level fields, beside any it keeps, each from a top-level field, a
 //! constant or an `$add` of fields and numbers, is built (`computed`,
 //! RM-543); any other computed one is not.
@@ -27,7 +28,7 @@
 //! 2026-11-14).
 
 use super::expr::{BinOp, Expr, Slot, SpecField, NULLISH_MASK};
-use super::group::{arg_of, scan, Arg, Front, Scanned, Slots};
+use super::group::{arg_of, index_seeks, interval_slots, scan, Arg, Front, Scanned, Slots};
 use super::stage::Stage;
 use super::Plan;
 use bson::{doc, Bson, Document};
@@ -709,6 +710,102 @@ pub(super) fn unsorted(
     })
 }
 
+/// The plan for the `find` whose query `front` an index scan answers and
+/// whose projection `spec` it covers (`PROJECTION_COVERED`): the `ixseek`
+/// reads each key field the projection keeps into a slot, none of the
+/// fetch's, and `makeBsonObj` over null adds them, in the key's order
+/// whatever the projection's. The skip is planned over the index scan,
+/// its constant's slot after the fields', and the limit over the
+/// projection, its slot the last (measured 8.2.11, 2026-11-30).
+pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Option<Plan> {
+    let seek = front.seek.as_ref()?;
+    let p = projection(spec)?;
+    if seek.fetched || seek.keys.multikey || !p.inclusion || p.nested() {
+        return None;
+    }
+    let mut slots = Slots(0);
+    let several = interval_slots(seek, &mut slots);
+    let record_id = slots.next();
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
+        if let Some(f) = p.fields.iter().find(|f| f.name == *name) {
+            fields.push(f.clone());
+            columns.push((at, slots.next()));
+        }
+    }
+    if fields.len() != p.fields.len() {
+        return None;
+    }
+    let values: Vec<Slot> = columns.iter().map(|(_, slot)| *slot).collect();
+    let mut env = Vec::new();
+    let mut root = index_seeks(seek, uuid, several, record_id, None, columns, &mut env);
+    let mut query_plan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
+    query_plan.extend(seek.described.clone());
+    let mut node = 1;
+    if front.skip > 0 {
+        node += 1;
+        let skip = slots.next();
+        env.push((skip, front.skip.to_string()));
+        root = Stage::LimitSkip {
+            node,
+            limit: None,
+            skip: Some((skip, front.skip)),
+            input: Box::new(root),
+        };
+        query_plan = doc! {
+            "stage": "SKIP",
+            "planNodeId": node as i32,
+            "skipAmount": super::number(front.skip),
+            "inputStage": query_plan,
+        };
+    }
+    node += 1;
+    let result = slots.next();
+    let spec = Expr::AddSpec {
+        added: fields.iter().map(|f| f.name.clone()).collect(),
+        fields,
+    };
+    let mut args = vec![spec, Expr::Const(Some(Bson::Null))];
+    args.extend(values.into_iter().map(Expr::Slot));
+    root = Stage::Project {
+        node,
+        binds: vec![(result, Expr::func("makeBsonObj", args))],
+        input: Box::new(root),
+    };
+    query_plan = doc! {
+        "stage": "PROJECTION_COVERED",
+        "planNodeId": node as i32,
+        "transformBy": p.transform_by,
+        "inputStage": query_plan,
+    };
+    if front.limit > 0 {
+        node += 1;
+        let limit = slots.next();
+        env.push((limit, front.limit.to_string()));
+        root = Stage::LimitSkip {
+            node,
+            limit: Some((limit, front.limit)),
+            skip: None,
+            input: Box::new(root),
+        };
+        query_plan = doc! {
+            "stage": "LIMIT",
+            "planNodeId": node as i32,
+            "limitAmount": super::number(front.limit),
+            "inputStage": query_plan,
+        };
+    }
+    Some(Plan {
+        root,
+        result,
+        env,
+        query_plan,
+        eof: false,
+        collation: None,
+    })
+}
+
 /// The plan for the `find` whose query is `front`, sorted on `keys`
 /// (fields, or paths of `traverseP`s (`path_key`), each `true` when descending), with `limit` (0: none)
 /// as the sort's top-k: `buildSort` puts a `project` of each key's
@@ -1192,8 +1289,8 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::build;
-    use crate::explain::sbe::{Filter, Front};
+    use super::{build, build_covered};
+    use crate::explain::sbe::{Filter, Front, IndexKeys, Seek};
     use bson::{doc, Document};
 
     fn front(parsed: Document, skip: i64, limit: i64) -> Front {
@@ -1219,6 +1316,47 @@ mod tests {
             sbp.get_str("slots").unwrap().to_string(),
             sbp.get_str("stages").unwrap().to_string(),
         )
+    }
+
+    /// A covered projection, measured on mongod 8.2.11 2026-11-30: the key
+    /// fields in the key's order, its skip under it and its limit over it.
+    #[test]
+    fn covered_plans_are_mongods() {
+        let (low, high) = (vec![0x2B, 0x02, 0x0A, 1], vec![0x2B, 0x02, 0xF0, 254]);
+        let mut f = front(doc! {}, 1, 2);
+        f.seek = Some(Seek {
+            low: low.clone(),
+            high: high.clone(),
+            keys: IndexKeys {
+                fields: vec![("x".into(), false), ("y".into(), false)],
+                backward: false,
+                multikey: false,
+            },
+            index: "x_1_y_1".into(),
+            key_pattern: String::new(),
+            described: doc! {},
+            fetch_filter: None,
+            fetched: false,
+            skip_under: None,
+            intervals: vec![(low, high)],
+        });
+        let spec = doc! { "_id": 0, "y": 1, "x": 1 };
+        let plan = build_covered("u", &f, &spec).expect("built");
+        let plan = plan.winning_plan(false);
+        let sbp = plan.get_document("slotBasedPlan").unwrap();
+        assert_eq!(
+            sbp.get_str("slots").unwrap(),
+            "$$RESULT=s5 env: { s4 = 1, s6 = 2 }"
+        );
+        assert_eq!(
+            sbp.get_str("stages").unwrap().trim_end(),
+            "[4] limit s6 \n\
+             [3] project [s5 = makeBsonObj(MakeObjSpec([x = Add(0), y = Add(1)], Closed, NewObj, 0), null, s2, s3)] \n\
+             [2] limitskip none s4 \n\
+             [1] ixseek KS(2B020A01) KS(2B02F0FE) none s1 none none [s2 = 0, s3 = 1] @\"u\" @\"x_1_y_1\" true"
+        );
+        // A field the key lacks is not covered.
+        assert!(build_covered("u", &f, &doc! { "x": 1 }).is_none());
     }
 
     /// Computed projections, measured on mongod 8.2.11 2026-11-29.

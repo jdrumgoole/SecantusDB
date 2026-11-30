@@ -374,32 +374,26 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             index,
             uuid,
             fetch,
+            columns,
             keys,
-            ..
-        } => {
-            let opt = |s: Option<u32>| s.map_or("none".to_string(), |s| format!("s{s}"));
-            push(
-                lines,
-                level,
-                format!(
-                    "[{node}] ixseek {} {} {} s{record_id} {} {} [] @\"{uuid}\" @\"{index}\" {} ",
-                    key_string(low),
-                    key_string(high),
-                    opt(fetch.map(|f| f.0)),
-                    opt(fetch.map(|f| f.1)),
-                    opt(fetch.map(|f| f.2)),
-                    !keys.backward,
-                ),
-            );
-        }
+        } => push(
+            lines,
+            level,
+            format!(
+                "[{node}] ixseek {} {} {} @\"{uuid}\" @\"{index}\" {} ",
+                key_string(low),
+                key_string(high),
+                entry_slots(*record_id, *fetch, columns),
+                !keys.backward,
+            ),
+        ),
         Stage::IxSeekBounds {
             node,
             low,
             high,
             record_id,
-            ident,
-            key,
-            snapshot,
+            fetch,
+            columns,
             index,
             uuid,
             local,
@@ -407,7 +401,8 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             lines,
             level,
             format!(
-                "[{node}] ixseek s{low} s{high} s{key} s{record_id} s{snapshot} s{ident} [] @\"{uuid}\" @\"{index}\" {} ",
+                "[{node}] ixseek s{low} s{high} {} @\"{uuid}\" @\"{index}\" {} ",
+                entry_slots(*record_id, *fetch, columns),
                 !local.as_ref().is_some_and(|l| l.keys.backward)
             ),
         ),
@@ -795,6 +790,56 @@ fn join_stats(stage: &Stage, counted: &Counted, out: &mut Document) {
     out.insert("indexesUsed", used);
 }
 
+/// The slots an `ixseek` reads each entry into, as it prints them: the
+/// key's, the record id's, the snapshot id's and the index ident's, then
+/// each key field's and its place in the key.
+fn entry_slots(record_id: u32, fetch: Option<(u32, u32, u32)>, columns: &[(usize, u32)]) -> String {
+    let opt = |s: Option<u32>| s.map_or("none".to_string(), |s| format!("s{s}"));
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|(at, slot)| format!("s{slot} = {at}"))
+        .collect();
+    format!(
+        "{} s{record_id} {} {} [{}]",
+        opt(fetch.map(|f| f.0)),
+        opt(fetch.map(|f| f.1)),
+        opt(fetch.map(|f| f.2)),
+        columns.join(", "),
+    )
+}
+
+/// What an `ixseek`'s statistics say before its seek keys.
+fn entry_stats(
+    index: &str,
+    record_id: u32,
+    fetch: Option<(u32, u32, u32)>,
+    columns: &[(usize, u32)],
+    counted: &Counted,
+    out: &mut Document,
+) {
+    out.insert("indexName", index);
+    out.insert("keysExamined", super::number(counted.keys));
+    out.insert("seeks", super::number(counted.seeks));
+    out.insert("numReads", super::number(counted.reads));
+    if let Some((key, _, _)) = fetch {
+        out.insert("indexKeySlot", super::number(key as i64));
+    }
+    out.insert("recordIdSlot", super::number(record_id as i64));
+    if let Some((_, snapshot, ident)) = fetch {
+        out.insert("snapshotIdSlot", super::number(snapshot as i64));
+        out.insert("indexIdentSlot", super::number(ident as i64));
+    }
+    let slots: Vec<Bson> = columns
+        .iter()
+        .map(|(_, slot)| super::number(*slot as i64))
+        .collect();
+    out.insert("outputSlots", slots);
+    // `indexKeysToInclude`: a bitset of the key fields read into slots, an
+    // index's 32 at most, the first one last.
+    let included = columns.iter().fold(0_u32, |bits, (at, _)| bits | 1 << at);
+    out.insert("indexKeysToInclude", format!("{included:032b}"));
+}
+
 /// The fields `executionStats` adds for each kind of stage.
 pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) {
     match st {
@@ -804,24 +849,10 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             high,
             index,
             fetch,
+            columns,
             ..
         } => {
-            out.insert("indexName", index.clone());
-            out.insert("keysExamined", super::number(counted.keys));
-            out.insert("seeks", super::number(counted.seeks));
-            out.insert("numReads", super::number(counted.reads));
-            if let Some((key, _, _)) = fetch {
-                out.insert("indexKeySlot", super::number(*key as i64));
-            }
-            out.insert("recordIdSlot", super::number(*record_id as i64));
-            if let Some((_, snapshot, ident)) = fetch {
-                out.insert("snapshotIdSlot", super::number(*snapshot as i64));
-                out.insert("indexIdentSlot", super::number(*ident as i64));
-            }
-            out.insert("outputSlots", Bson::Array(vec![]));
-            // `indexKeysToInclude`: a bitset of the key fields read into
-            // slots, none here.
-            out.insert("indexKeysToInclude", "0".repeat(32));
+            entry_stats(index, *record_id, *fetch, columns, counted, out);
             out.insert("seekKeyLow", format!("{} ", key_string(low)));
             out.insert("seekKeyHigh", format!("{} ", key_string(high)));
         }
@@ -829,22 +860,12 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             low,
             high,
             record_id,
-            ident,
-            key,
-            snapshot,
+            fetch,
+            columns,
             index,
             ..
         } => {
-            out.insert("indexName", index.clone());
-            out.insert("keysExamined", super::number(counted.keys));
-            out.insert("seeks", super::number(counted.seeks));
-            out.insert("numReads", super::number(counted.reads));
-            out.insert("indexKeySlot", super::number(*key as i64));
-            out.insert("recordIdSlot", super::number(*record_id as i64));
-            out.insert("snapshotIdSlot", super::number(*snapshot as i64));
-            out.insert("indexIdentSlot", super::number(*ident as i64));
-            out.insert("outputSlots", Bson::Array(vec![]));
-            out.insert("indexKeysToInclude", "0".repeat(32));
+            entry_stats(index, *record_id, *fetch, columns, counted, out);
             out.insert("seekKeyLow", format!("s{low} "));
             out.insert("seekKeyHigh", format!("s{high} "));
         }

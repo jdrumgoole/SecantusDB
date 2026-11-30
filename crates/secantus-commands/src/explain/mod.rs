@@ -2868,9 +2868,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 _ => None,
             });
             let sort_scan = sort_scan || sort_seek.is_some();
-            let seek = own_read
-                .then(|| sort_seek.or_else(|| find_fetch_seek(&plan)))
-                .flatten();
+            // One whose projection the index covers fetches nothing.
+            let covered = own_read.then(|| find_covered_seek(&plan)).flatten();
+            let is_covered = covered.is_some();
+            let seek = covered.or_else(|| {
+                own_read
+                    .then(|| sort_seek.or_else(|| find_fetch_seek(&plan)))
+                    .flatten()
+            });
             let simple =
                 (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan || seek.is_some())
                     && s.hint.is_none()
@@ -2907,6 +2912,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 [] if sort_scan => {
                     sbe::sorted_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
                 }
+                [] if is_covered => sbe::covered_plan(&uuid, &on, s.projection.as_ref()?),
                 [] if own_read => sbe::find_plan(&uuid, &on, s.projection.as_ref()),
                 _ if projected => None,
                 [] => sbe::find_plan(&uuid, &on, None),
@@ -3204,6 +3210,40 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     described.remove("stage");
     let mut seek = index_seek(ix, described, filter.clone(), true)?;
     seek.skip_under = Some(skip_under);
+    Some(seek)
+}
+
+/// The `IXSCAN` of a `find` whose projection it covers (RM-543), with no
+/// filter of its own: the projection directly over it, or over the skip
+/// over it, under the limit. A blocking sort is not built here.
+fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
+    let plan = match plan {
+        Node::Limit(_, input) => input,
+        plan => plan,
+    };
+    let Node::Projection {
+        name: "PROJECTION_COVERED",
+        input,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let input = match &**input {
+        Node::Skip(_, input) => input,
+        _ => input,
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !fetchable(ix) || ix.index.is_multikey() {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    // As under a fetch, the intervals may be several.
+    let mut seek = index_seek(ix, described, None, true)?;
+    seek.fetched = false;
     Some(seek)
 }
 

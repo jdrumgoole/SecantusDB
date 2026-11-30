@@ -24,14 +24,14 @@ def _explained(
     client: Any,
     cmd: dict,
     settings: dict | None,
-    index: bool = False,
+    index: bool | list = False,
     verbosity: str = "queryPlanner",
 ) -> dict:
     client.drop_database(DB)
     db = client[DB]
     db.a.insert_many([{"x": i, "y": i % 2} for i in range(5)])
     if index:
-        db.a.create_index("x")
+        db.a.create_index("x" if index is True else index)
     _clear(client)
     if settings is not None:
         client.admin.command({"setQuerySettings": dict(cmd, **{"$db": DB}), "settings": settings})
@@ -67,7 +67,7 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 
 FINDS = [
-    ({"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "x": 1}}, True),
+    ({"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x"}}, True),
     ({"find": "a", "filter": {}, "projection": {"z": {"$multiply": ["$x", 2]}}}, False),
 ]
 
@@ -77,7 +77,7 @@ FINDS = [
     "cmd,index",
     FINDS,
     ids=[
-        "covered projection",
+        "computed field of a key",
         "$multiply projection",
     ],
 )
@@ -131,7 +131,7 @@ BUILT_FINDS = [
 ]
 
 
-def _built(client: Any, cmd: dict, index: bool = False) -> tuple:
+def _built(client: Any, cmd: dict, index: bool | list = False) -> tuple:
     """The plan and its run, the collection's UUID taken out."""
     e = _explained(client, cmd, {"queryFramework": "sbe"}, index, verbosity="executionStats")
     wp = e["queryPlanner"]["winningPlan"]
@@ -494,6 +494,63 @@ def test_sbe_indexed_find_is_mongods(
             "the limit's first on arm64 (Linux and macOS 8.2.11); Linux x86_64 is the exemplar",
         )
     assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)
+
+
+COVERED = {"_id": 0, "x": 1}
+
+COVERED_FINDS = [
+    ([("x", 1)], _find(filter={"x": 1}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, limit=2)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, skip=1)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, skip=1, limit=2)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED, limit=1)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED, skip=1)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED, skip=1, limit=1)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, sort={"x": -1})),
+    ([("x", 1)], _find(filter={}, projection=COVERED, sort={"x": 1})),
+    ([("x", -1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED)),
+    # The key's order, whatever the projection's.
+    ([("x", 1), ("y", 1)], _find(filter={"x": 1}, projection={"_id": 0, "y": 1, "x": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 0, "y": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": 1, "y": 1}, projection={"y": 1, "_id": 0})),
+    (
+        [("x", 1), ("y", 1)],
+        _find(filter={"x": {"$in": [1, 3]}}, projection={"_id": 0, "y": 1, "x": 1}),
+    ),
+    # A key field no document has, and one left out between two.
+    (
+        [("x", 1), ("y", -1), ("z", 1)],
+        _find(filter={"x": {"$gte": 1}}, projection={"_id": 0, "z": 1, "x": 1}),
+    ),
+    (
+        [("x", -1), ("y", 1)],
+        _find(filter={"x": {"$gte": 1}}, sort={"x": 1}, projection={"_id": 0, "x": 1, "y": 1}),
+    ),
+    ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"x": 1})),
+    ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 1})),
+    ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 1, "x": 1})),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "keys,cmd", COVERED_FINDS, ids=lambda c: str(c if isinstance(c, list) else list(c.items())[1:])
+)
+def test_sbe_covered_find_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    keys: list,
+    cmd: dict,
+) -> None:
+    """A `find` whose projection an index covers was explained in the
+    classic shape under `queryFramework: "sbe"` until 2026-11-30; it now
+    prints and runs as mongod's `makeBsonObj` of the key fields the
+    `ixseek` reads into slots, with no `seek`, the skip under it and the
+    limit over it."""
+    ours = _built(rust_mongo, cmd, keys)
+    assert ours == _built(mongod_rs_no_yield, cmd, keys)
+    assert ours[3]["totalDocsExamined"] == 0
 
 
 def _hinted_key(client: Any, hints: Any = None) -> str:
