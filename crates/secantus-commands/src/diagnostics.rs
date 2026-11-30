@@ -300,9 +300,10 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
 /// FCV's `current featureCompatibilityVersion value` (5853300), which mongod
 /// 8.2.11 writes on `initandlisten` between `Initializing all collections in
 /// durable catalog` and `Clearing temp directory`, under `REPL`, with the
-/// version its `admin.system.version` held as it started: `"unset"` on a
-/// new store, whose version is written only after the line, and `"8.2"` on
-/// a restart (measured 2026-11-29, `--replSet`).
+/// version its `admin.system.version` held: `"unset"` on a new `--replSet`
+/// store, whose version is written only after the line, and `"8.2"` on a
+/// restart (measured 2026-11-29) and on a new standalone, which writes its
+/// version before the line (measured 2026-11-30).
 pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
     crate::logbuf::LogEntry::new(
         "I",
@@ -320,7 +321,11 @@ pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
 /// versions to other members. A new `--replSet` store has no FCV, so nothing
 /// is updated and no line is written there (measured 2026-11-30, a new set,
 /// an initiated one restarted cleanly and killed, and a standalone).
-pub fn wire_specification_line() -> crate::logbuf::LogEntry {
+///
+/// mongod writes it whenever it applies its FCV, so `ctx` is the thread that
+/// did, and once the FCV was already applied (`updated`) the old
+/// specification is the new one.
+pub fn wire_specification_line(ctx: &str, updated: bool) -> crate::logbuf::LogEntry {
     let latest = crate::WIRE_VERSION;
     let spec = |internal_min: i32, outgoing_min: i32| {
         doc! {
@@ -330,14 +335,42 @@ pub fn wire_specification_line() -> crate::logbuf::LogEntry {
             "isInternalClient": true,
         }
     };
-    crate::logbuf::LogEntry::new(
-        "I",
-        "NETWORK",
-        4915702,
-        "initandlisten",
-        "Updated wire specification",
+    crate::logbuf::LogEntry::new("I", "NETWORK", 4915702, ctx, "Updated wire specification").attr(
+        doc! {
+            "oldSpec": if updated { spec(latest, latest) } else { spec(0, 6) },
+            "newSpec": spec(latest, latest),
+        },
     )
-    .attr(doc! {"oldSpec": spec(0, 6), "newSpec": spec(latest, latest)})
+}
+
+/// The lines mongod 8.2.11 writes as it gives a new store its first FCV
+/// (measured 2026-11-30): `Setting featureCompatibilityVersion` (20459),
+/// `current featureCompatibilityVersion value` (5853300) with `context`
+/// `"setFCV"`, and [`wire_specification_line`]. `ctx` is `ReplCoord-0` for
+/// a set, which writes its FCV as it is initiated, after `mongod startup
+/// complete`, and `initandlisten` for a standalone, which writes it before
+/// [`fcv_startup_line`].
+pub fn initial_fcv_lines(ctx: &str, version: &str) -> [crate::logbuf::LogEntry; 3] {
+    use crate::logbuf::LogEntry;
+    [
+        LogEntry::new(
+            "I",
+            "REPL",
+            20459,
+            ctx,
+            "Setting featureCompatibilityVersion",
+        )
+        .attr(doc! {"newVersion": version}),
+        LogEntry::new(
+            "I",
+            "REPL",
+            5853300,
+            ctx,
+            "current featureCompatibilityVersion value",
+        )
+        .attr(doc! {"featureCompatibilityVersion": version, "context": "setFCV"}),
+        wire_specification_line(ctx, false),
+    ]
 }
 
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
