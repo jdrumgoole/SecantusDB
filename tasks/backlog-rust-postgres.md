@@ -3724,18 +3724,6 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_a_command_with_transactions_of_its_own_traces_each, tests/backlog/test_rp_found_rp1230.py::test_a_savepoints_settings_go_between_its_abort_and_cleanup
       Backlog-ID: RP-1421
 
-## Found while working RP-1091 (2026-11-28)
-
-Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
-tests are in `tests/backlog/test_rp_found_rp1091.py`.
-
-- [ ] **`pg_get_partkeydef` does not quote a column key's name.** `create
-      table pq ("X" int) partition by list ("X")` prints `LIST ("X")` on
-      PostgreSQL 15.19 (`quote_identifier(attname)`); here `LIST (X)`.
-      `partition::partkey_text` prints a column key as stored.
-      Verify: tests/backlog/test_rp_found_rp1091.py::test_pg_get_partkeydef_quotes_a_column_key
-      Backlog-ID: RP-1229
-
 ## Found while working RP-1228 (2026-11-30)
 
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
@@ -5057,3 +5045,30 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       BitmapOr, as its second arm has no index qual.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside an or of its column is priced]
       Backlog-ID: RP-1445
+
+## Found while working RP-1229 (2026-11-30)
+
+Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
+gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
+
+- [ ] **A partition key column whose name starts with `(` is read as an
+      expression.** `create table k ("(x" int) partition by list ("(x")`
+      is a table on PostgreSQL, and `pg_get_partkeydef` prints `LIST
+      ("(x")`; here it is 42601. `partition_by.columns` in the catalog
+      keeps a column's bare name or an expression's parenthesised SQL, and
+      nine places in `partitions.rs` and `partition.rs` tell them apart
+      with `starts_with('(')`. PostgreSQL keeps the two apart (`partattrs`
+      is 0 for an expression, whose tree is in `partexprs`), so the catalog
+      should too. That changes what is stored, so a table partitioned
+      before must still be read.
+      Verify: tests/backlog/test_rp_found_rp1229.py::test_a_key_column_may_start_with_a_parenthesis
+      Backlog-ID: RP-1449
+
+- [ ] **`DROP SCHEMA ... CASCADE` lists a partition as an object of its
+      own.** For a partitioned table `k` with a partition `k2`, PostgreSQL
+      sends one notice, `drop cascades to table s.k`: the partition goes
+      with its parent. Here it is `drop cascades to 2 other objects`, with
+      `s.k2` in the detail, after a notice `table "k2" does not exist,
+      skipping`, as the parent's drop has already taken the partition.
+      Verify: tests/backlog/test_rp_found_rp1229.py::test_drop_schema_cascade_drops_a_partition_with_its_parent
+      Backlog-ID: RP-1451
