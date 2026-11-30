@@ -222,6 +222,19 @@ fn expr(e: &Expr, out: &mut Out) {
                 out.push(&format!("MakeObjSpec({spec})"));
             }
         }
+        Expr::AddSpec { fields, added } => {
+            let names: Vec<String> = fields
+                .iter()
+                .map(|f| match added.iter().position(|a| *a == f.name) {
+                    Some(i) => format!("{} = Add({i})", f.name),
+                    None => spec_field(f, false),
+                })
+                .collect();
+            out.push(&format!(
+                "MakeObjSpec([{}], Closed, NewObj, 0)",
+                names.join(", ")
+            ));
+        }
         Expr::SetSpec(names) => {
             // A dotted name is an object per component (measured 8.2.11,
             // RM-827): `z.y` is `z = MakeObj([y = Set(0)], Open, NewObj, 0)`.
@@ -1015,14 +1028,16 @@ fn obj_spec(fields: &[super::expr::SpecField], open: bool) -> String {
     } else {
         ("Closed", "RetNothing")
     };
-    let names: Vec<String> = fields
-        .iter()
-        .map(|f| match &f.sub {
-            None => f.name.clone(),
-            Some(sub) => format!("{} = MakeObj({})", f.name, obj_spec(sub, open)),
-        })
-        .collect();
+    let names: Vec<String> = fields.iter().map(|f| spec_field(f, open)).collect();
     format!("[{}], {shape}, {ret}", names.join(", "))
+}
+
+/// One field of a spec: its name, with the next level's spec for a path.
+fn spec_field(f: &super::expr::SpecField, open: bool) -> String {
+    match &f.sub {
+        None => f.name.clone(),
+        Some(sub) => format!("{} = MakeObj({})", f.name, obj_spec(sub, open)),
+    }
 }
 
 #[cfg(test)]

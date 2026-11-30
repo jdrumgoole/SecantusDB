@@ -1359,13 +1359,13 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       sorted, and since 2026-11-29 a sort on a path (`traverseP` of each
       level, `getNonLeafSortKeyAsc` over an array; a path of three levels
       or more only as the one key), and since 2026-11-29 an unsorted
-      projection whose every field but `_id` is computed, each a top-level
-      field, a constant or an `$add` of fields and numbers
+      projection that computes fields, each a top-level
+      field, a constant or an `$add` of fields and numbers, since
+      2026-11-30 beside fields and paths it keeps
       (`explain/sbe/find.rs`). Also not
       built: two sort keys under one root field (mongod's
-      `generateSortKey(SortSpec(...))`); a computed field beside an
-      included one (measured: `MakeObjSpec([y, z = Add(0), _id], Closed,
-      NewObj, 0)`), under or over a sort (unmeasured), or of another
+      `generateSortKey(SortSpec(...))`); a computed field under or
+      over a sort (unmeasured), of a path's name (unmeasured), or of another
       operator or a path, an `$add` with a null, a nested operator (a `let`
       per operand, its frame 3) or constants alone (folded); a sorted projection of paths that keeps a sort key or
       keeps one field (unmeasured). For an `aggregate` (RM-542) the `$addFields`

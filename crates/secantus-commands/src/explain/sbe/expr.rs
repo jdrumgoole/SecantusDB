@@ -76,6 +76,14 @@ pub(crate) enum Expr {
     /// from the value argument of its position, over the input object
     /// (`Open`, `NewObj`; RM-542).
     SetSpec(Vec<String>),
+    /// `makeBsonObj`'s spec for a projection that keeps fields and computes
+    /// others (`Closed`, `NewObj`): its fields in the projection's order,
+    /// and the names of the computed ones (`z = Add(0)`), each from the
+    /// value argument of its position (RM-543).
+    AddSpec {
+        fields: Vec<SpecField>,
+        added: Vec<String>,
+    },
     /// `ELocalBind`: `let [lF.0 = bind] in body`.
     Let {
         frame: u32,
@@ -120,7 +128,8 @@ impl Expr {
             | Expr::Const(_)
             | Expr::Int64(_)
             | Expr::ObjSpec { .. }
-            | Expr::SetSpec(_) => {}
+            | Expr::SetSpec(_)
+            | Expr::AddSpec { .. } => {}
         }
     }
 
@@ -357,6 +366,27 @@ fn set_fields(names: &[String], args: &[Expr], env: &mut Env<'_>) -> Value {
     Some(Bson::Document(out))
 }
 
+/// `makeBsonObj(AddSpec, root, values...)`: the fields of the root the spec
+/// keeps, then each computed one, a Nothing value left out (RM-543).
+fn add_fields(fields: &[SpecField], added: &[String], args: &[Expr], env: &mut Env<'_>) -> Value {
+    let mut out = match args.get(1).map(|a| a.eval(env)) {
+        Some(Some(Bson::Document(mut d))) => {
+            // A computed field replaces the root's own of its name.
+            for name in added {
+                d.remove(name);
+            }
+            make_obj(fields, false, d)
+        }
+        _ => Document::new(),
+    };
+    for (name, value) in added.iter().zip(args.iter().skip(2)) {
+        if let Some(v) = value.eval(env) {
+            out.insert(name.clone(), v);
+        }
+    }
+    Some(Bson::Document(out))
+}
+
 /// Sets the dotted `path` of `out` to `v`: each level under the first is a
 /// `MakeObj(..., Open, NewObj, 0)`, which keeps an object's other fields
 /// and replaces anything else, an array too (measured 8.2.11, RM-827).
@@ -464,7 +494,7 @@ impl Expr {
             },
             Expr::InList(_, values) => Some(Bson::Array(values.clone())),
             // Read only by the `makeBsonObj` it is the spec of.
-            Expr::ObjSpec { .. } | Expr::SetSpec(_) => None,
+            Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::AddSpec { .. } => None,
             Expr::Func(name, args) => self.call(name, args, env),
         }
     }
@@ -538,6 +568,9 @@ impl Expr {
             "makeBsonObj" | "makeObj" => {
                 if let Expr::SetSpec(names) = &args[0] {
                     return set_fields(names, args, env);
+                }
+                if let Expr::AddSpec { fields, added } = &args[0] {
+                    return add_fields(fields, added, args, env);
                 }
                 let Expr::ObjSpec { fields, open, .. } = &args[0] else {
                     return None;
