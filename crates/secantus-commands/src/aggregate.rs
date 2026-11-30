@@ -1445,12 +1445,25 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // `$sort` that took in a `$limit`, or a `$skip` or `$limit` after
         // them, passes on.
         let groups = passed.as_ref().map_or(total, |p| p.reaching);
+        // The last `$sort` after the `$group` drains the stages before it:
+        // each is pulled once per document it passes on, which a `$redact`
+        // or `$unwind` makes fewer or more, and once more for the end.
+        let (mut sorted, mut held_ticks) = (groups, 0);
+        for j in 0..held {
+            held_ticks += sorted + 1;
+            let many = sorted_after_sbe
+                .as_ref()
+                .and_then(|a| a.many.iter().position(|(at, _)| *at == j));
+            if let Some(each) = many.and_then(|k| passed.as_ref()?.each.values().nth(k)) {
+                sorted = each.iter().sum();
+            }
+        }
         tail = sorted_after_sbe
             .as_ref()
             .and_then(|a| Some((a.tail.clone()?, a.kept)))
             .map(|(stages, kept)| crate::cursors::TickTail {
                 stages,
-                left: kept.map_or(groups, |k| groups.min(k)),
+                left: kept.map_or(sorted, |k| sorted.min(k)),
                 each: passed
                     .iter()
                     .flat_map(|p| p.each.values())
@@ -1482,7 +1495,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         };
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
         secantus_core::deadline::tick_stages(
-            ((between + 1) * (total + 1) + held * (groups + 1) + passed) as u64,
+            ((between + 1) * (total + 1) + held_ticks + passed) as u64,
         )?;
         secantus_core::deadline::pipeline_counted();
         ticks_left = Some(secantus_core::deadline::ticks_to_check());
@@ -8110,7 +8123,8 @@ struct AfterCursorStage {
     /// returns (a `$sort` that took in a `$limit`, a `$group`).
     limited: bool,
     /// The stages after a `$group` up to and including the last `$sort`
-    /// after it, each pulled once per group and once more for the end.
+    /// after it, each pulled once per document the stage passes on and
+    /// once more for the end, as the `$group` is.
     held: usize,
     /// The stages after those, each pulled once per document returned.
     passing: usize,
@@ -8240,7 +8254,25 @@ fn sort_after_cursor_stage(
                     && !crate::agg_meta::reads_sort_key(s)
                     && !crate::agg_stream::mentions_meta(s)
             };
-            if after[..held].iter().all(|s| one_for_one(s) || sortable(s)) {
+            // A `$redact` or `$unwind` among them passes on as many as it
+            // makes of each; a `$sort` mongod's optimizer moves ahead of an
+            // `$unwind` is there already in `query.rest` (measured 8.2.11
+            // 2026-11-30: `[{$addFields}, {$group}, {$redact}, {$sort}]` of
+            // 300 groups, 200 passing, 18 and a `getMore` of 3).
+            let remade = |s: &Bson| {
+                matches!(name(s).as_str(), "$redact" | "$unwind")
+                    && !crate::agg_stream::mentions_meta(s)
+            };
+            // One it does not move there, behind a `$redact`, mongod does:
+            // the stages would run in another order (RM-912).
+            let unmoved = after[..held]
+                .windows(2)
+                .any(|w| crate::explain::hoist::sort_passes_unwind(&w[0], &w[1]));
+            if !unmoved
+                && after[..held]
+                    .iter()
+                    .all(|s| one_for_one(s) || sortable(s) || remade(s))
+            {
                 // After them, a `$skip` or `$limit` (not one a `$sort`
                 // takes in, nor one beside another, which mongod's
                 // optimizer folds) drops or stops, and is pulled as it
@@ -8249,7 +8281,12 @@ fn sort_after_cursor_stage(
                 let mut tail = Vec::new();
                 use crate::cursors::TailStage;
                 let mut ok = true;
-                let mut many = Vec::new();
+                let mut many: Vec<_> = after[..held]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| remade(s))
+                    .map(|(j, s)| (j, name(s)))
+                    .collect();
                 for (j, s) in rest.iter().enumerate() {
                     match name(s).as_str() {
                         // A `$match` after a `$skip` or `$limit` stays
