@@ -2,7 +2,7 @@
 
 mongod 8.2 reads the optimised filter as a tree of `$and` / `$or` over
 leaf predicates, rewrites it through its disjunctive normal form
-(Quine-McCluskey over bitset terms) and keeps the result when it is
+(Quine-McCluskey and Petrick's method over bitset terms) and keeps the result when it is
 smaller (`src/mongo/db/query/boolean_simplification/`). The rules are in
 `crates/secantus-commands/src/explain/simplify.rs`; this compares the
 filters that exercised each of them, and a seeded run of random trees,
@@ -85,6 +85,32 @@ CASES: list[tuple[str, dict]] = [
         {"$or": [{"a": 2}, {"b": 1}, {"c": _NE1}, {"b": _NE1}]},
     ),
     (
+        "Petrick's method picks three of six implicants",
+        {
+            "$or": [
+                {"a": _NE1, "b": _NE1, "c": _NE1},
+                {"a": 1, "b": _NE1, "c": _NE1},
+                {"a": _NE1, "b": 1, "c": _NE1},
+                {"a": 1, "b": _NE1, "c": 1},
+                {"a": _NE1, "b": 1, "c": 1},
+                {"a": 1, "b": 1, "c": 1},
+            ]
+        },
+    ),
+    (
+        "sixty-three predicates are simplified",
+        {"$and": [*({f"f{i}": 1} for i in range(63)), {"$or": [{"f0": 1}, {"f1": 1}]}]},
+    ),
+    (
+        "sixty-four are too many",
+        {"$and": [*({f"f{i}": 1} for i in range(64)), {"$or": [{"f0": 1}, {"f1": 1}]}]},
+    ),
+    ("an always-true branch", {"$and": [{"$or": [{}, {"a": 1}]}, {"b": 1}, {"b": 1}]}),
+    (
+        "a constant under a $nor",
+        {"$nor": [{"$and": [{"a": 1}, {"a": _NE1}]}, {"b": 1}], "c": 1},
+    ),
+    (
         "three $or's sharing a predicate",
         {
             "$and": [
@@ -124,18 +150,29 @@ _LEAVES = [
 ]
 
 
-def _tree(rng: random.Random, depth: int) -> dict:
+def _tree(rng: random.Random, depth: int, kinds: list[str]) -> dict:
     if depth == 0 or rng.random() < 0.3:
         return dict(rng.choice(_LEAVES))
-    kind = rng.choice(["$and", "$or", "$or", "$and"])
-    return {kind: [_tree(rng, depth - 1) for _ in range(rng.choice([2, 2, 3]))]}
+    kind = rng.choice(kinds)
+    return {kind: [_tree(rng, depth - 1, kinds) for _ in range(rng.choice([2, 2, 3]))]}
 
 
-def test_random_trees_are_simplified_as_mongod_does(rust_mongo: Any, mongod: Any) -> None:
-    """Three hundred random trees of `$and` / `$or` over nine predicates."""
+@pytest.mark.parametrize(
+    "kinds",
+    [["$and", "$or", "$or", "$and"], ["$and", "$or", "$nor", "$and", "$or"]],
+    ids=["and-or", "with-nor"],
+)
+def test_random_trees_are_simplified_as_mongod_does(
+    rust_mongo: Any, mongod: Any, kinds: list[str]
+) -> None:
+    """Three hundred random trees over nine predicates.
+
+    At this seed mongod answers every tree one way; at others a rare tree
+    depends on its hash order (`tools/probes/boolean_simplifier.py`).
+    """
     rng = random.Random(774)
     for _ in range(300):
-        filt = _tree(rng, rng.choice([2, 3, 3, 4]))
+        filt = _tree(rng, rng.choice([2, 3, 3, 4]), kinds)
         try:
             same(_parsed(rust_mongo, filt), _parsed(mongod, filt))
         except AssertionError as err:

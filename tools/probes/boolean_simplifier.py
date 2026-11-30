@@ -9,7 +9,15 @@ through `explain` on mongod and on `secantusd-mdb` and prints the ones whose
     PROBE_N=2000 PROBE_SEED=1 PROBE_KINDS='$and,$or,$or,$and' \
         python tools/probes/boolean_simplifier.py
 
-Add `$nor` to `PROBE_KINDS` for nested `$nor` (about 1 tree in 140 differs).
+Add `$nor` to `PROBE_KINDS` for nested `$nor`. Neither differs (RM-778:
+20,000 trees, mongod 8.2.11, 2026-11-30).
+
+mongod does not always agree with itself. Its optimiser puts an `$or`'s lone
+equalities back in the iteration order of an `unordered_map`
+(`expression_tree.cpp`), and where a contradiction stops the simplifier's
+walk, that order decides the size it counts, and so whether it simplifies:
+one such tree answered each way 150 times in 300. A tree that differs is
+asked of mongod again, and counted apart when mongod gives both answers.
 Run it on a mongod whose `internalQueryEnableBooleanExpressionsSimplifier` is
 true (the default); it sets it so.
 """
@@ -64,17 +72,23 @@ def main():
     kinds = os.environ.get("PROBE_KINDS", "$and,$or,$or,$and").split(",")
     n = int(os.environ.get("PROBE_N", "2000"))
     shown = int(os.environ.get("PROBE_SHOW", "5"))
-    bad = 0
+    bad = both = 0
     for _ in range(n):
         filt = tree(rng, rng.choice([2, 3, 3, 4]), kinds)
         ours, theirs = parsed(server, filt), parsed(mongod, filt)
         if ours != theirs:
+            if any(parsed(mongod, filt) == ours for _ in range(32)):
+                both += 1
+                continue
             bad += 1
             if bad <= shown:
                 print(json_util.dumps(filt))
                 print("  server:", json_util.dumps(ours))
                 print("  mongod:", json_util.dumps(theirs))
-    print(f"=== boolean simplifier: {n} trees -- {bad} differ ===")
+    print(
+        f"=== boolean simplifier: {n} trees -- {bad} differ, "
+        f"{both} where mongod itself gives both answers ==="
+    )
     return 1 if bad else 0
 
 
