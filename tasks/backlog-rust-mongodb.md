@@ -1732,27 +1732,6 @@ Still different, all 77:
       itself.
       Backlog-ID: RM-056
       Verify: none -- performance budget (timings against an earlier build)
-- [ ] **`$planCacheStats` lists no `estimatedSizeBytes` on Linux.** The
-      field is mongod's estimate of the entry's C++ objects, so its figure
-      depends on how mongod was built (RM-341): this server reproduces
-      macOS arm64's (libc++, `explain/entry_size.rs` `LIBCXX_ARM64`) and
-      leaves the field out elsewhere. Linux x86_64 mongod 8.2.11, which CI
-      runs, is built against libstdc++: `std::string` is 32 bytes with 15
-      characters inline (libc++: 24 and 22), `std::set` 48, so every
-      `sizeof` and every capacity term differs. Fit a `LIBSTDCXX_X86_64`
-      layout by probing a Linux 8.2.11 (CI or a container; none is on this
-      Mac), the way the arm64 one was: the shapes of
-      `test_entries_of_many_shapes_report_mongods_size`, and index names
-      either side of 15 characters. **Decided (Joe, 2026-11-08, on RM-341):
-      a layout table per mongod build, chosen by the target the server is
-      built for, each fitted by probing that platform's mongod 8.2.11.**
-      Blocked (2026-11-14): fitting the LIBSTDCXX_X86_64 table needs a Linux
-      x86_64 mongod 8.2.11, and this Mac has only macOS builds and no
-      container runtime. Either install colima or Docker and run the Linux
-      image here, or probe CI's Linux mongod from a dedicated session.
-      **Decided (Joe, 2026-11-16): install colima on this Mac and run the Linux x86_64 mongod 8.2.11 image locally to fit LIBSTDCXX_X86_64.**
-      Backlog-ID: RM-442
-      Verify: tests/backlog/test_rm_340_342_plan_cache_gaps.py::test_an_entry_reports_its_estimated_size_on_linux
 - [ ] **A clause pushed into an `$or`'s branches with inexact bounds is
       rechecked above the `OR`.** mongod 8.2.11 rechecks it in a FETCH in
       each branch, with none above: `{$or: [{a: 3}, {b: 5}], c:

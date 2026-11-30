@@ -26,8 +26,8 @@
 //!   candidate's `PlanStageStats` tree and the vectors of scores and of the
 //!   candidates' order, by capacity.
 //!
-//! Measured against mongod 8.2.11 on macOS arm64 (2026-11-08,
-//! `tests/backlog/test_rm_340_342_plan_cache_gaps.py`): every term below
+//! Measured against mongod 8.2.11 on macOS arm64 (2026-11-08) and Linux
+//! x86_64 (2026-11-30, `tests/backlog/test_rm_340_342_plan_cache_gaps.py`): every term below
 //! reproduces mongod's figure exactly over one and two field indexes,
 //! `_id_`, multikey fields, sorts, projections, skips, limits, `$in`,
 //! `$ne`, ranges, index names around the short-string limit, three
@@ -93,6 +93,42 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     string_capacity: libcxx_string_capacity,
 };
 
+/// libstdc++ on x86_64: mongod's Linux build. A type differs from
+/// [`LIBCXX_ARM64`] by the library types it holds: `std::string` is 32
+/// bytes (libc++: 24), `std::set` 48 (24) and `std::deque` 80 (48), while
+/// `std::vector` is 24 in both. So an `IndexEntry` (two strings and a set)
+/// is 40 bytes larger, `IndexScanStats` (two strings) 16, and an
+/// `OrPushdown` (two strings and a deque) 48; the rest are the same size
+/// (measured on Linux x86_64 mongod 8.2.11, 2026-11-30).
+pub(crate) const LIBSTDCXX_X86_64: Layout = Layout {
+    entry: 88,
+    solution_cache_data: 40,
+    index_tree: 72,
+    index_entry: 368,
+    ranking_decision: 96,
+    stage_stats: 160,
+    multikey_components: 32,
+    index_scan_stats: 336,
+    fetch_stats: 24,
+    sort_stats: 104,
+    limit_stats: 16,
+    skip_stats: 16,
+    projection_stats: 24,
+    and_sorted_stats: 32,
+    merge_sort_stats: 40,
+    or_stats: 32,
+    or_pushdown: 160,
+    string_capacity: libstdcxx_string_capacity,
+};
+
+/// libstdc++'s `basic_string`: up to 15 characters fit in the object
+/// itself; a longer string built by copy has a buffer of exactly its
+/// length (measured on Linux x86_64 mongod 8.2.11: every character past
+/// the 15th adds 1 byte a copy, through 70).
+fn libstdcxx_string_capacity(len: usize) -> u64 {
+    len.max(15) as u64
+}
+
 /// libc++'s `basic_string::__recommend`: up to 22 characters fit in the
 /// object itself; a longer string's buffer is its length and terminator
 /// rounded up to 8, and never exactly the inline capacity plus one
@@ -114,11 +150,13 @@ fn libcxx_string_capacity(len: usize) -> u64 {
 
 /// The layout of the mongod build this server stands in for: the
 /// platform it is built for. `None` where no mongod build of the platform
-/// has been measured (Linux x86_64's libstdc++ layout is RM-442): the
-/// field is then left out rather than given another build's number.
+/// has been measured: the field is then left out rather than given
+/// another build's number.
 pub(crate) const LAYOUT: Option<Layout> = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
 {
     Some(LIBCXX_ARM64)
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some(LIBSTDCXX_X86_64)
 } else {
     None
 };
@@ -610,7 +648,7 @@ mod tests {
     }
 
     /// `{a: {$lt: 5}, b: {$lt: 90}}` over `a_1` and `b_1`, two candidates.
-    fn base(name: &str) -> u64 {
+    fn base(l: &Layout, name: &str) -> u64 {
         let created = doc! {
             "query": { "a": { "$lt": 5 }, "b": { "$lt": 90 } },
             "sort": {},
@@ -632,19 +670,30 @@ mod tests {
         let clauses = vec![doc! { "a": { "$lt": 5 } }, doc! { "b": { "$lt": 90 } }];
         let tags = [ClauseTag::One(a_1(name)), ClauseTag::None];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
-        estimate(&LIBCXX_ARM64, &created, &creation, &tree).unwrap()
+        estimate(l, &created, &creation, &tree).unwrap()
     }
 
     #[test]
     fn mongods_figures_on_macos_arm64() {
         // mongod 8.2.11, macOS arm64 (2026-11-08): 3040, and the winning
         // index renamed to 22, 23, 24, 32 and 40 characters.
-        assert_eq!(base("a_1"), 3040);
-        assert_eq!(base(&"x".repeat(22)), 3040);
-        assert_eq!(base(&"x".repeat(23)), 3046);
-        assert_eq!(base(&"x".repeat(24)), 3067);
-        assert_eq!(base(&"x".repeat(32)), 3091);
-        assert_eq!(base(&"x".repeat(40)), 3115);
+        assert_eq!(base(&LIBCXX_ARM64, "a_1"), 3040);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(22)), 3040);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(23)), 3046);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(24)), 3067);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(32)), 3091);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(40)), 3115);
+    }
+
+    #[test]
+    fn mongods_figures_on_linux_x86_64() {
+        // mongod 8.2.11, Linux x86_64 (2026-11-30): 3096, and the winning
+        // index renamed, either side of the 15 inline characters.
+        let figure = |n| base(&LIBSTDCXX_X86_64, &"x".repeat(n));
+        assert_eq!(
+            [3, 15, 16, 17, 22, 24, 40, 70].map(figure),
+            [3096, 3096, 3099, 3102, 3117, 3123, 3171, 3261]
+        );
     }
 
     #[test]
@@ -665,6 +714,11 @@ mod tests {
         assert_eq!(
             estimate(&LIBCXX_ARM64, &created, &creation, &tree),
             Some(2483)
+        );
+        // Linux x86_64: 2513.
+        assert_eq!(
+            estimate(&LIBSTDCXX_X86_64, &created, &creation, &tree),
+            Some(2513)
         );
     }
 
