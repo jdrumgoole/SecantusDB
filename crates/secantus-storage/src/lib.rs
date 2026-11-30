@@ -1330,6 +1330,27 @@ pub struct IndexRow {
     pub resume: Vec<u8>,
 }
 
+/// One entry as [`Storage::index_keys_page`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeyRow {
+    /// The KeyString of the entry's values with its end byte, no RecordId.
+    pub key: Vec<u8>,
+    /// The values, as the KeyString and its TypeBits hold them (a collated
+    /// index's strings are the collation's sort keys).
+    pub values: Vec<Bson>,
+    pub rid: RecordId,
+    /// The whole table key: where a read goes on from.
+    pub entry: Vec<u8>,
+}
+
+/// A page of an index's entries and the table they were read from, which
+/// tells an index from a later one of its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeysPage {
+    pub table: String,
+    pub keys: Vec<IndexKeyRow>,
+}
+
 /// A scanned document row: `(RecordId, blob)`. The RecordId is the doc-table
 /// key and the blob is the table's value, the document as stored.
 type ScannedDoc = (RecordId, Vec<u8>);
@@ -21442,6 +21463,92 @@ impl Storage {
             more = if backward { cur.prev()? } else { cur.next()? };
         }
         Ok(out)
+    }
+
+    /// Up to `max` entries of index `name` (`_id_` too) as its table holds
+    /// them, from the first at or after the table key `from`, or the first
+    /// after it when `past`: what `dbCheck`'s `extraIndexKeysCheck` reads.
+    /// `None` when there is no such index, which a scan's end is not.
+    pub fn index_keys_page(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        from: &[u8],
+        past: bool,
+        max: usize,
+    ) -> Result<Option<IndexKeysPage>> {
+        let session = self.op_session()?;
+        let read = || -> Result<IndexKeysPage> {
+            let table = index_ident(&session, db, coll, name)?.ok_or_else(index_gone)?;
+            let cur = open_index_cursor(&session, db, coll, name, None)?;
+            let is_id = name == ID_INDEX_NAME;
+            let shape = if is_id {
+                self.id_shape(&session, db, coll)?
+            } else {
+                self.index_shape(&session, db, coll, name)?
+            };
+            let mut keys = Vec::with_capacity(max.min(1024));
+            let mut more = max > 0 && seek_ge(&cur, from)?;
+            if more && past && cur.with_key_u(|k| k == from)? {
+                more = cur.next()?;
+            }
+            while more && keys.len() < max {
+                let entry = cur.get_key_u()?;
+                let value = cur.get_value_u()?;
+                let (key, values, rid) = if is_id {
+                    let (id, rid) = shape.decode_id(&entry, &value)?;
+                    (entry.clone(), vec![id], RecordId::Long(rid))
+                } else {
+                    let (values, rid) = shape.decode(&entry, &value)?;
+                    let clustered = matches!(rid, RecordId::Bytes(_));
+                    let key = ixkeys::entry_prefix(&entry, clustered).ok_or_else(|| {
+                        StorageError::Internal("an index entry has no RecordId".into())
+                    })?;
+                    (key.to_vec(), values, rid)
+                };
+                keys.push(IndexKeyRow {
+                    key,
+                    values,
+                    rid,
+                    entry,
+                });
+                more = cur.next()?;
+            }
+            Ok(IndexKeysPage { table, keys })
+        };
+        match read() {
+            Ok(page) => Ok(Some(page)),
+            Err(StorageError::Wt(e)) if e.code == SNAPSHOT_UNAVAILABLE => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the document `blob` at `rid` gives index `name` the table key
+    /// `entry`, by the enumeration every write makes
+    /// ([`Self::packed_entry_keys`]). `None` when there is no such index.
+    pub fn record_gives_index_key(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        rid: &RecordId,
+        blob: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<bool>> {
+        let session = self.op_session()?;
+        let doc = decode_doc(blob)?;
+        if name == ID_INDEX_NAME {
+            let id = doc.get("_id").cloned().unwrap_or(Bson::Null);
+            let key = self.id_shape(&session, db, coll)?.id_key(&id)?;
+            return Ok(Some(key == entry));
+        }
+        let descs = self.index_descs_cached(&session, db, coll)?;
+        let Some(desc) = descs.iter().find(|d| d.name == name) else {
+            return Ok(None);
+        };
+        let keys = self.packed_entry_keys(&doc, desc, rid)?;
+        Ok(Some(keys.iter().any(|k| k.key == entry)))
     }
 
     /// Position `cur` (on an index table) at the last entry whose key is at

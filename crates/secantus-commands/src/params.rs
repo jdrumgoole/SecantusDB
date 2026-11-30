@@ -192,6 +192,16 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::Int32Between(1, 10_000),
     ),
     ("dbCheckMaxRunsOnQueue", ParamKind::Int32Between(1, 100)),
+    // How many keys an `extraIndexKeysCheck` reads on one snapshot, and how
+    // many that are the same.
+    (
+        "dbCheckMaxTotalIndexKeysPerSnapshot",
+        ParamKind::IntAbove(0, true),
+    ),
+    (
+        "dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot",
+        ParamKind::IntAbove(0, true),
+    ),
     ("quiet", ParamKind::Bool),
     // The time-series bucket catalog's idle bucket expiry reads this on every
     // insert (`bucket_catalog::Expiry`): a percentage of memory up to 100,
