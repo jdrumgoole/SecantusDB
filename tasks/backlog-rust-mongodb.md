@@ -803,8 +803,14 @@ These are explicit non-goals. Don't add them without a reason.
         before it takes in, and since 2026-11-30 by `$unwind`s and
         `$redact`s, before a `$sort` too unless mongod moves the `$sort`
         ahead of the `$unwind` and this server does not, RM-912, and by
-        further `$group`s and `$count`s): a
-        `$group` or `$count` with other stages after it, a `$sample`
+        further `$group`s and `$count`s, and since the same day with
+        `$match`es, `$redact`s and `$unwind`s among the stages before the
+        first `$group`, `$count` or closing `$sort`, but not behind a
+        leading `$skip` or `$limit`, with a `$match` mongod copies ahead of
+        a `$redact`, or before a `$bucket` or `$sortByCount`): a
+        `$group` or `$count` with other stages after it, an SBE `$group`
+        with any after it but a `$sort`, a `$sort` with stages after it
+        but a `$limit`, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
@@ -846,6 +852,17 @@ These are explicit non-goals. Don't add them without a reason.
       5 over 300 groups, RM-360).
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_goes_ahead_of_an_unwind_behind_a_redact
       Backlog-ID: RM-912
+- [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
+      does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
+      {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
+      `$and: [a, b, a, a, b]` before the copy ahead of the `$redact` (as if
+      it copied the first `$match` behind the `$redact`, then the joined
+      one; not checked in its source). This server's `copy_matches_ahead_of_redacts` (`explain/hoist.rs`)
+      copies once, `[a, b, a]`. And a `$facet`'s own pipelines list each
+      `$match` apart, where mongod joins them there too. Measured
+      2026-11-30 working RM-360.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them, tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_facets_matches_side_by_side_are_one
+      Backlog-ID: RM-933
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since
