@@ -57,7 +57,11 @@ SECANTUS_SET = "secantus"
 
 
 def _mongod_on(
-    dbpath: Path, port: int | None = None, set_name: str = "rs0", *extra: str
+    dbpath: Path,
+    port: int | None = None,
+    set_name: str = "rs0",
+    *extra: str,
+    diagnostics: bool = False,
 ) -> tuple[subprocess.Popen, pymongo.MongoClient | None]:
     """Start mongod as a one-member replica set on `dbpath`, which may already
     hold a store. Returns the process and a client to the primary, or `None`
@@ -66,8 +70,17 @@ def _mongod_on(
     A store that already holds a set's configuration is opened as that set's
     member: under its set name and on the port its one member names. mongod
     8.2.11 started under another name or port leaves such a store REMOVED
-    ("NodeNotFound"), its own store included (measured 2026-11-21)."""
+    ("NodeNotFound"), its own store included (measured 2026-11-21).
+
+    Its diagnostic data collection is off unless `diagnostics`: mongod's
+    sampler reads `config.image_collection`'s statistics, and a `validate`
+    at that moment does not check the table and warns that it is busy
+    (RM-765). mongod 8.2.11, on a store only it wrote, 2026-11-30: 10 of
+    169,128 validates warned when sampled every 100 ms, 0 of 169,808 with
+    the collection off. No warning is ignored for it."""
     assert MONGOD, "no mongod on PATH: the reference server is required"
+    if not diagnostics:
+        extra = (*extra, "--setParameter", "diagnosticDataCollectionEnabled=false")
     for attempt in range(4):
         member_port = port or _free_port()
         proc = subprocess.Popen(
@@ -1936,11 +1949,12 @@ def _mongod_store(tmp_path: Path, setup: Any, kill: bool = False) -> Path:
 def _mongod_store_at(
     tmp_path: Path, setup: Any, kill: bool = False, *extra: str
 ) -> tuple[Path, int]:
-    """`_mongod_store`, and the port its one member is configured at."""
+    """`_mongod_store`, and the port its one member is configured at. The
+    store is as mongod leaves it by default, `diagnostic.data` included."""
     store = tmp_path / "store"
     store.mkdir()
     port = _free_port()
-    proc, client = _mongod_on(store, port, "rs0", *extra)
+    proc, client = _mongod_on(store, port, "rs0", *extra, diagnostics=True)
     assert client is not None, "mongod did not start on an empty directory"
     try:
         host, port = client.address or ("127.0.0.1", 0)

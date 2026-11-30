@@ -661,8 +661,28 @@ These are explicit non-goals. Don't add them without a reason.
       table:collection-... This is a transient issue as the collection was
       actively in use by other operations.", with `valid: true`, no errors,
       `nrecords: 0`, `keysPerIndex: {_id_: 0}` and `indexDetails._id_`
-      `valid: true` with no warning. So that check did not run; what held
-      the table is not known.
+      `valid: true` with no warning. So that check did not run.
+
+      The trigger of that collection-table warning was found 2026-11-30:
+      mongod's diagnostic data collection, which samples
+      `config.image_collection`'s statistics every second. Measured on
+      mongod 8.2.11, stores only mongod wrote, `validate({full: true})` of
+      the empty collection in a loop:
+      - sampled every 100 ms, 10 of 169,128 gave that warning alone; with
+        `diagnosticDataCollectionEnabled=false`, 0 of 58,714 and, in a
+        run as long as the sampled one, 0 of 169,808;
+      - with it off and one client looping `$collStats` (`storageStats`)
+        on the collection, 4 of 84,678 gave it, and 40,389 of the client's
+        reads failed in turn: "unable to open cursor at URI
+        statistics:table:collection-... Resource busy".
+      `_mongod_on` now starts mongod with the collection off, except to
+      write `_mongod_store_at`'s stores, which keep their
+      `diagnostic.data`. No warning is ignored for it.
+
+      Left: the first sighting, `Found warnings in _id_` alone. None of the
+      runs above gave it, so the sampler is not shown to be its cause (its
+      reason was not kept, see above). It stays open until a failure
+      shows the reason.
 
       Read `indexDetails._id_.warnings` on the next failure, not
       `nrecords` and the summary: those do not say why the index check
@@ -670,9 +690,9 @@ These are explicit non-goals. Don't add them without a reason.
       held the index. Anything else is a storage finding to diagnose. Do
       not add the collection to `_BUSY_WHILE_MONGOD_RUNS`: that drops the
       summary without reading the detail, and would hide a real warning.
-      Verify: none -- intermittent (1 run in ~200), so no gap test fails
-      reliably; RM-723's regression test, named above, shows it when run in
-      a loop
+      Verify: none -- the `_id_` warning was seen once and not reproduced
+      from the test, so no gap test fails reliably; RM-723's regression
+      test, named above, reports it with its reason if it comes back
       Backlog-ID: RM-765
 - [ ] **Some writes' `locks` are not mongod's.** Since 2026-11-07 a write
       counts mongod's flow control tickets (one per global IX taken apart)
