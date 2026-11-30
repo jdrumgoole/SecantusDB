@@ -2167,19 +2167,35 @@ a regression test.
       a side whose WHERE fixes a unique index (`inner_unique`, not
       weighed); a key whose distinct count is the 200 default, or whose
       leading index is not one plain B-tree.
-      (2) a parameterized index nested loop, which the search without a
-      LIMIT does not weigh (`JoinRel::add_paths_on` has no parameterized
-      inner; the LIMIT search's `add_paths_general` does): `... on e2.a =
-      k.a where e.a < 5` is on PostgreSQL 15.19 a Nested Loop of `(e2 join
-      e)`, `e` the filtered Hash, into an Index Only Scan of `k` with
-      `Join Filter: (e.a = k.a)`.
-      (3) the scan of a filtered table never analysed, which is drawn as
-      the storage engine's `explain_plan` picks it, not as the search
-      prices it (`join_side` returns a cost and no index): `... from p20
-      x join i3000 y on y.a = x.a join i3000 z on x.b = z.b where y.b >
-      20`, its tables committed, prints `Index Scan using i3000_b on
-      i3000 y` where a private PostgreSQL 15.20 cluster prints a Seq Scan
-      and its Filter; PostgreSQL can also read such a table through a
+      (2) some nested loops. Since 2026-11-30 the search weighs, and
+      EXPLAIN draws, a nested loop over a scan of one analysed table
+      probed by another analysed one (`JoinRel::set_probes`,
+      `AnalysedSide::probes`: the index, index-only and bitmap heap
+      scans, under a Memoize or not, probed over one class by either of
+      the pair's tables, the clause then a `Join Filter` where the index
+      does not enforce it), and draws those over a whole inner.
+      Randomised sweeps of 1,100 chains (500 over analysed tables, 300
+      never analysed, 300 mixed) against a private PostgreSQL 15.20
+      cluster, with (3)'s sequential scans, went from 829 to 894 plans
+      and 1,018 to 1,025 row orders matching, none lost. Of the 71 plans
+      still apart over analysed tables, 27 have a nested loop. Not
+      weighed: a nested loop over an outer read in an index's order, most
+      often the one the TOP join's key leads, kept for a merge join above
+      to read unsorted (`select x.a, y.a from i3000 x join p20 y on y.a =
+      x.b join s30 z on z.b = x.a`, the gap test): the pair's outer needs
+      that index's whole scan as a path, whose order is not the pair's
+      own key's, and the executor needs the outer rows in that order;
+      a probe over a table never analysed; and any probe where an outer
+      join's nullable side is a pair (`param_source_rels`: a RIGHT join
+      atop the pair but RP-978's, `x left join y .. left join z` on
+      `y`). Weighed but drawn as written: a probed scan whose own WHERE
+      reads its index's columns (PostgreSQL prints `Index Cond: ((a =
+      x.b) AND (a > 100))`).
+      (3) the scan of a filtered table never analysed where the search
+      prices an index path: `join_side` returns its cost and not which
+      index, so it is drawn as the storage engine's `explain_plan` picks
+      it. Where the search prices the sequential scan it is drawn since
+      2026-11-30. PostgreSQL can also read such a table through a
       Bitmap Heap Scan, which this server does not draw (`p20 y` where
       `y.a < 20`). An analysed table's scan is the search's since
       2026-11-30, and so is a merge join at the top of the chain, over
@@ -2189,11 +2205,11 @@ a regression test.
       chains over tables of 20 to 3,000 rows (1,000 analysed and
       vacuumed or not, 800 likewise on fresh seeds, 400 never analysed)
       against that cluster went from 1,391 to 1,878 plans matching, none
-      lost, the last 400 from 132 to 357. Of the 322 plans still apart,
-      189 have a nested loop ((2)), 28 a LEFT pair below a RIGHT join
-      ((4)) and 12 are joins of two relations, one removed (RP-1486
-      among them); the rest include a WHERE the search declines ((1)),
-      RIGHT joins and this.
+      lost, the last 400 from 132 to 357. Of the 322 plans then
+      apart, 189 had a nested loop ((2), before its probes were weighed),
+      28 a LEFT pair below a RIGHT join ((4)) and 12 were joins of two
+      relations, one removed (RP-1486 among them); the rest included a
+      WHERE the search declines ((1)), RIGHT joins and this.
       (4) a FULL join the chain keeps FULL (a RIGHT join atop an inner
       pair is drawn since 2026-11-26, and a LEFT join below or above an
       inner one, or a FULL one reduced to it, since 2026-11-26; each over
@@ -2212,8 +2228,8 @@ a regression test.
       weigh at all (`three_table_plan` declines a class with a constant):
       `... join k k2 on k2.a = e.a where e.a = 3` is `0.55..34.10` on a
       private PostgreSQL 15.20 cluster, the lower join `0.28..25.80`.
-      The gap tests measure (2) and (3). Found while working RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first], tests/backlog/test_rp_explain_costs.py::test_a_chain_over_never_analysed_tables_draws_its_filtered_scan
+      The gap test measures (2). Found while working RP-966.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a nested loop in its outer order]
       Backlog-ID: RP-1059
 
 - [ ] **A merge join beside a removed join reads an index-only scan

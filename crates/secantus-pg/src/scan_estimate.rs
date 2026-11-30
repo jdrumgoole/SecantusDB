@@ -10464,6 +10464,15 @@ pub(crate) struct AnalysedSide {
     hash: HashSide,
 }
 
+/// One of [`AnalysedSide::probes`]: the scan, which of the other side's
+/// tables probes it, and whether it is a bitmap heap scan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SideProbe {
+    pub(crate) probe: secantus_pgplan::joincost::ProbePath,
+    pub(crate) by: usize,
+    pub(crate) bitmap: bool,
+}
+
 impl AnalysedSide {
     /// The key's statistics as `eqjoinsel` reads them.
     pub(crate) fn key_stats(&self) -> secantus_pgplan::joincost::KeyStats<'_> {
@@ -10480,6 +10489,58 @@ impl AnalysedSide {
     pub(crate) fn ordered_index(&self) -> Option<(String, bool)> {
         self.hash.key_index.as_ref()?;
         Some((self.hash.key_index_name.clone()?, self.hash.key_only_read))
+    }
+
+    /// The index its probed scans read, whether an index scan of it is
+    /// index-only, and whether its own WHERE reads a column the index
+    /// holds (a further index qual of those scans, RP-1059).
+    pub(crate) fn probe_index(&self) -> Option<(String, bool, bool)> {
+        let k = self.hash.key_index.as_ref()?;
+        let own = k.quals.iter().any(|(f, _)| k.index.columns.contains(f));
+        let name = self.hash.key_index_name.clone()?;
+        Some((name, self.hash.key_only_read, own))
+    }
+
+    /// Its scans probed by one of `others`' keys, each the other side's
+    /// table and whether the join's own clause is the one between them
+    /// (`ProbePath::enforces`): those `add_path` keeps beside its
+    /// unparameterized ones, with which of `others` probes each and
+    /// whether it is a bitmap heap scan (RP-1059); and its rows' width.
+    /// `None` where its index's scans are not modelled.
+    pub(crate) fn probes(
+        &self,
+        others: &[(&AnalysedSide, bool)],
+        memoize: bool,
+    ) -> Option<(Vec<SideProbe>, i64)> {
+        let mut paths = whole_paths(&self.hash, 0)?;
+        let mut bitmap = vec![false; paths.len()];
+        for (i, (other, _)) in others.iter().enumerate() {
+            let probed = probe_paths(&self.hash, &other.hash, 1 << i)?;
+            // The index scan, then the bitmap heap scan.
+            bitmap.extend((0..probed.len()).map(|n| n == 1));
+            paths.extend(probed);
+        }
+        let (kept, ..) = secantus_pgplan::joincost::base_pathlist(&paths, false)?;
+        let probes = kept
+            .into_iter()
+            .filter(|&i| paths[i].req_outer != 0)
+            .map(|i| {
+                let by = paths[i].req_outer.trailing_zeros() as usize;
+                let mut path = paths[i];
+                if !memoize {
+                    path.memo_key = None;
+                }
+                SideProbe {
+                    probe: secantus_pgplan::joincost::ProbePath {
+                        path,
+                        enforces: others[by].1,
+                    },
+                    by,
+                    bitmap: bitmap[i],
+                }
+            })
+            .collect();
+        Some((probes, self.hash.scan.3))
     }
 
     /// Whether the LEFT join of `s` to the pair of `a` and `b` runs as the
