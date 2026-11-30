@@ -1158,15 +1158,89 @@ def test_a_new_standalone_reports_its_fcv_and_wire_specification(tmp_path: Any) 
     ]
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_startup_warns_that_access_control_is_off(rust_mongo: Any) -> None:
     """mongod 8.2.11 without `--auth` writes the warning `Access control is
     not enabled for the database. ...` (22120, `W`, `CONTROL`, tagged
     `startupWarnings`) on `initandlisten` between `Initializing all
     collections in durable catalog` (9529903) and FCV's 5853300 (measured
-    2026-11-30, a new set and a new standalone). This server does not."""
+    2026-11-30, a new set and a new standalone). This server did not until
+    then."""
     ids = _startup_ids(rust_mongo)
     assert 22120 in ids[ids.index(9529903) : ids.index(5853300)], ids
+    line = _startup_lines(rust_mongo)[22120]
+    assert (line["s"], line["c"], line["msg"], line["tags"]) == (
+        "W",
+        "CONTROL",
+        "Access control is not enabled for the database. Read and write access to data and "
+        "configuration is unrestricted",
+        ["startupWarnings"],
+    )
+    assert "attr" not in line, line
+
+
+def _startup_warning_ids(client: Any) -> list[int]:
+    reply = client.admin.command("getLog", "startupWarnings")
+    ids = [json.loads(line)["id"] for line in reply["log"]]
+    assert reply["totalLinesWritten"] == len(ids), reply
+    return ids
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_warnings_outlive_the_global_log(tmp_path: Any) -> None:
+    """mongod 8.2.11 keeps its startup warnings in a log of their own:
+    `getLog: "startupWarnings"` still returned 22120 after 7214 lines, when
+    `getLog: "global"` no longer did (measured 2026-11-30). This server took
+    them from its global log, which keeps the latest 5000 lines."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store") as client:
+        assert 22120 in _startup_warning_ids(client)
+        client.admin.command("profile", 0, slowms=-1)
+        for _ in range(5200):
+            client.admin.command("ping")
+        client.admin.command("profile", 0, slowms=100)
+        reply = client.admin.command("getLog", "global")
+        assert reply["totalLinesWritten"] > 5200
+        assert 22120 not in [json.loads(line)["id"] for line in reply["log"]]
+        assert 22120 in _startup_warning_ids(client)
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_with_auth_does_not_warn_of_access_control(tmp_path: Any) -> None:
+    """mongod 8.2.11 with `--auth` does not write 22120 (measured
+    2026-11-30)."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--auth") as client:
+        # The localhost exception lets the first user be created.
+        client.admin.command("createUser", "root", pwd="pw", roles=["root"])
+        host, port = client.address
+        with pymongo.MongoClient(host, port, username="root", password="pw") as root:
+            ids = _startup_ids(root)
+            warnings = _startup_warning_ids(root)
+    assert 9529903 in ids and 22120 not in ids, ids
+    assert 22120 not in warnings, warnings
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_warns_that_the_server_is_bound_to_localhost(rust_mongo: Any) -> None:
+    """mongod 8.2.11 given no bind option writes the warning `This server is
+    bound to localhost. ...` (22140, `W`, `CONTROL`, tagged
+    `startupWarnings`) on `initandlisten` right after 22120; with
+    `--bind_ip` (127.0.0.1 and localhost included) or `--bind_ip_all` it
+    does not (measured 2026-11-30). This server does not write it."""
+    ids = _startup_ids(rust_mongo)
+    assert 22140 in ids[ids.index(9529903) : ids.index(5853300)], ids
+
+
+@pytest.mark.backlog("RM-919")
+def test_each_get_log_line_ends_with_a_newline(rust_mongo: Any) -> None:
+    """Every string mongod 8.2.11's `getLog` returns, from either log, ends
+    with a newline (measured 2026-11-30: 84 of 84 from `global`, 2 of 2
+    from `startupWarnings`). This server's do not."""
+    log = rust_mongo.admin.command("getLog", "global")["log"]
+    assert log and all(line.endswith("\n") for line in log), log[-1]
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:
