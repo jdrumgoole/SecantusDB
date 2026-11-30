@@ -41,6 +41,29 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and a table with a partial index (RP-1412), one with an index on
+# its text column (RP-1413).
+_PARTIAL_INDEX = _ANALYSED + [
+    "create table p (a int, b text)",
+    "insert into p select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create index p_part on p (a) where b = 'v1'",
+    "analyze p",
+]
+_INDEXED_TEXT = _ANALYSED + [
+    "create table i (a int, b text)",
+    "insert into i select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create index i_b on i (b)",
+    "analyze i",
+]
+
+# A table whose columns' comparisons lower to several arms (RP-1416).
+_SEVERAL_ARMS = [
+    "create table m (c numeric, d timestamp, f float8)",
+    "insert into m select g % 10, timestamp '2020-01-01' + (g % 10) * interval '1 day', g % 10"
+    " from generate_series(1, 1000) g",
+    "analyze m",
+]
+
 # A table of 1,000 rows 72 to 95 bytes wide, the text in no order the
 # scan reads it in (RP-1296).
 _WIDE = [
@@ -8714,6 +8737,270 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a = 3)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster: found while working
+    # RP-1242.
+    "an or restriction of the side with the key's index": (
+        "RP-1242",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where (k.b = 'v1' or k.b = 'v2')",
+        [
+            "Hash Join  (cost=22.38..40.01 rows=190 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=190 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..20.00 rows=190 width=7)",
+            "              Filter: ((b = 'v1'::text) OR (b = 'v2'::text))",
+        ],
+    ),
+    "a self join with a fixed key beside an or restriction": (
+        "RP-1242",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a"
+        " where e.a = 3 and (e.b = 'v1' or e.b = 'v3')",
+        [
+            "Nested Loop  (cost=0.00..40.01 rows=1 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND ((b = 'v1'::text) OR (b = 'v3'::text)))",
+            "  ->  Seq Scan on e e2  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a one item in list on the indexed side of a join fixes its class": (
+        "RP-1242",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where k.a in (3)",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a one item in list is one operator a row": (
+        "RP-1408",
+        _ANALYSED,
+        "explain select * from e where a in (3)",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (a = 3)",
+        ],
+    ),
+    "a one item not in list is one operator a row": (
+        "RP-1408",
+        _ANALYSED,
+        "explain select * from e where a not in (3)",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=999 width=7)",
+            "  Filter: (a <> 3)",
+        ],
+    ),
+    "a delete by a one item in list": (
+        "RP-1408",
+        _ANALYSED,
+        "explain delete from e where a in (3)",
+        [
+            "Delete on e  (cost=0.00..17.50 rows=0 width=0)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a self join whose where fixes the key": (
+        "RP-1409",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where e.a = 3",
+        [
+            "Nested Loop  (cost=0.00..35.01 rows=1 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e e2  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a self join on a primary key whose where fixes it": (
+        "RP-1409",
+        _ANALYSED,
+        "explain select * from k join k k2 on k.a = k2.a where k.a = 3",
+        [
+            "Nested Loop  (cost=0.55..16.60 rows=1 width=14)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a join whose where is a not equal on its key": (
+        "RP-1410",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a <> 3",
+        [
+            "Hash Join  (cost=27.50..47.63 rows=999 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=999 width=7)",
+            "        Filter: (a <> 3)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join whose where is a not in list on its key": (
+        "RP-1410",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a not in (3, 4)",
+        [
+            "Hash Join  (cost=27.50..47.63 rows=998 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=998 width=7)",
+            "        Filter: (a <> ALL ('{3,4}'::integer[]))",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a null test of the side with the key's index": (
+        "RP-1411",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where k.b is null",
+        [
+            "Hash Join  (cost=15.01..32.65 rows=1 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (b IS NULL)",
+        ],
+    ),
+    "a like of the side with the key's index": (
+        "RP-1411",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where k.b like 'v1%'",
+        [
+            "Hash Join  (cost=18.75..36.39 rows=100 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b ~~ 'v1%'::text)",
+        ],
+    ),
+    "a scan implying a partial index's predicate": (
+        "RP-1412",
+        _PARTIAL_INDEX,
+        "explain select * from p where b = 'v1'",
+        [
+            "Index Scan using p_part on p  (cost=0.14..13.64 rows=100 width=7)",
+        ],
+    ),
+    "a join side implying a partial index's predicate": (
+        "RP-1412",
+        _PARTIAL_INDEX,
+        "explain select * from e join p on e.a = p.a where p.b = 'v1'",
+        [
+            "Hash Join  (cost=14.89..34.64 rows=100 width=14)",
+            "  Hash Cond: (e.a = p.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=13.64..13.64 rows=100 width=7)",
+            "        ->  Index Scan using p_part on p  (cost=0.14..13.64 rows=100 width=7)",
+        ],
+    ),
+    "a hash join side read through a bitmap or": (
+        "RP-1413",
+        _INDEXED_TEXT,
+        "explain select * from e join i on e.a = i.a where (i.b = 'v1' or i.b = 'v2')",
+        [
+            "Hash Join  (cost=20.27..40.92 rows=190 width=14)",
+            "  Hash Cond: (e.a = i.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.90..17.90 rows=190 width=7)",
+            "        ->  Bitmap Heap Scan on i  (cost=9.90..17.90 rows=190 width=7)",
+            "              Recheck Cond: ((b = 'v1'::text) OR (b = 'v2'::text))",
+            "              ->  BitmapOr  (cost=9.90..9.90 rows=200 width=0)",
+            "                    ->  Bitmap Index Scan on i_b  (cost=0.00..4.90 rows=100 width=0)",
+            "                          Index Cond: (b = 'v1'::text)",
+            "                    ->  Bitmap Index Scan on i_b  (cost=0.00..4.90 rows=100 width=0)",
+            "                          Index Cond: (b = 'v2'::text)",
+        ],
+    ),
+    "a left join beside an or strict in its nullable side is inner": (
+        "RP-1414",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where (e2.b = 'v1' or e2.b = 'v2')",
+        [
+            "Hash Join  (cost=22.38..43.02 rows=190 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=190 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..20.00 rows=190 width=7)",
+            "              Filter: ((b = 'v1'::text) OR (b = 'v2'::text))",
+        ],
+    ),
+    "a scan filtered by a row comparison": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e where (a, b) = (3, 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "  Filter: ((a = 3) AND (b = 'x'::text))",
+        ],
+    ),
+    "a scan filtered by a row in list of one": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e where (a, b) in ((3, 'x'))",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "  Filter: ((a = 3) AND (b = 'x'::text))",
+        ],
+    ),
+    "a scan filtered by a numeric equality": (
+        "RP-1416",
+        _SEVERAL_ARMS,
+        "explain select * from m where c = 3",
+        [
+            "Seq Scan on m  (cost=0.00..19.50 rows=100 width=20)",
+            "  Filter: (c = '3'::numeric)",
+        ],
+    ),
+    "a scan filtered by a timestamp range": (
+        "RP-1416",
+        _SEVERAL_ARMS,
+        "explain select * from m where d > '2020-01-05'",
+        [
+            "Seq Scan on m  (cost=0.00..19.50 rows=500 width=20)",
+            "  Filter: (d > '2020-01-05 00:00:00'::timestamp without time zone)",
+        ],
+    ),
+    "a scan filtered by a float8 range": (
+        "RP-1416",
+        _SEVERAL_ARMS,
+        "explain select * from m where f > 3",
+        [
+            "Seq Scan on m  (cost=0.00..19.50 rows=600 width=20)",
+            "  Filter: (f > '3'::double precision)",
+        ],
+    ),
+    "a where repeating the on's equality": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where e.a = e2.a",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a one item in list repeating the on's equality": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where e.a in (e2.a)",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on PostgreSQL 15.20: a strict expression comparison over a
     # LEFT join's nullable side makes the join inner, pushed to that
     # side's scan (found while working RP-1134).
@@ -15454,6 +15741,11 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1242",
+        "RP-1408",
+        "RP-1409",
+        "RP-1410",
+        "RP-1411",
         "RP-1241",
         "RP-1386",
         "RP-1240",

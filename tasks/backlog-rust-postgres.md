@@ -4138,26 +4138,82 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 ## Found while working RP-971 (2026-11-17)
 
 
+## Found while working RP-1242 (2026-11-30)
+
+- [ ] **A scan whose WHERE implies a partial B-tree index's predicate is
+      priced as a Seq Scan.** With `create index p_part on p (a) where b =
+      'v1'` over 1000 analysed rows, `explain select * from p where b =
+      'v1'` is in PostgreSQL 15.20 (a private cluster) `Index Scan using
+      p_part on p (cost=0.14..13.64 rows=100 width=7)` with no Filter: the
+      WHERE implies the predicate (`predicate_implied_by`,
+      `check_index_predicates`), so the whole partial index is a path and
+      the clause is dropped. Here it is `Seq Scan on p (cost=0.00..17.50
+      rows=100 width=7)`, a wrong price and not an unpriced one; so is a
+      join's side under a plain comparison or an `IS NOT NULL` that implies
+      one (`hash_side_with`'s `index_reads_filter` looks at key columns
+      alone). An `OR` of a side whose table has a partial index is left
+      unpriced (`has_partial_index`), which goes with the fix.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan implying a partial index's predicate], tests/backlog/test_rp_explain_costs.py::test_plan[a join side implying a partial index's predicate]
+      Backlog-ID: RP-1412
+
+- [ ] **A hash join side an index reads through a BitmapOr is unpriced.**
+      With an index on `i.b`, `explain select * from e join i on e.a = i.a
+      where (i.b = 'v1' or i.b = 'v2')` is in PostgreSQL 15.20 `Hash Join
+      (cost=20.27..40.92 rows=190 width=14)` over a hashed `Bitmap Heap
+      Scan on i (cost=9.90..17.90 rows=190 width=7)` of a BitmapOr. Here an
+      unpriced Hash Join over a Seq Scan (a primary key's `k.a = 7 or k.a =
+      5` too). A lone scan prices the path (`user_paths`); a join side takes
+      no bitmap path (`hash_side_with`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join side read through a bitmap or]
+      Backlog-ID: RP-1413
+
+- [ ] **A LEFT JOIN whose WHERE is an OR strict in its nullable side is
+      not reduced to an inner join.** `explain select * from e left join e
+      e2 on e.a = e2.a where (e2.b = 'v1' or e2.b = 'v2')` is in PostgreSQL
+      15.20 `Hash Join (cost=22.38..43.02 rows=190 width=14)`, the OR the
+      hashed `e2` scan's Filter: `find_nonnullable_rels` intersects an OR's
+      arms. Here an unpriced `Hash Left Join` with the OR its `Filter`:
+      `strict_aliases` reads a comparison and an `IS NOT NULL` only.
+      RP-1243 is the same reduction for an expression comparison.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join beside an or strict in its nullable side is inner]
+      Backlog-ID: RP-1414
+
+- [ ] **A row comparison in a scan's WHERE is unpriced.** `explain select *
+      from e where (a, b) = (3, 'x')`, or `(a, b) in ((3, 'x'))`, is in
+      PostgreSQL 15.20 `Seq Scan on e (cost=0.00..20.00 rows=1 width=7)`,
+      `Filter: ((a = 3) AND (b = 'x'::text))`: `make_row_comparison_op`
+      makes an AND of the columns' comparisons. Here the Filter is right
+      and every cost zero. `in_single.rs` leaves a row alone, so both forms
+      want the one rewrite.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row comparison], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row in list of one]
+      Backlog-ID: RP-1415
+
+- [ ] **A scan filtered by a numeric, timestamp or float8 comparison that
+      lowers to several arms is unpriced, and so is a join over it.** Over
+      an analysed `m (c numeric, d timestamp, f float8)`, `explain select *
+      from m where c = 3`, `d > '2020-01-05'` and `f > 3` are each priced
+      by PostgreSQL 15.20; here each prints zero costs. The stored filter
+      is an `$or` of storage forms (a numeric's narrow and wide, a
+      timestamp's companion, a float8's NaN), not one comparison
+      (`where_clauses`). Whoever prices it must keep `keeps_join_clause`
+      from taking such an `$or` on a join key for an OR: a numeric `=` is
+      one, and joins the key's equivalence class.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a numeric equality], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a timestamp range], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a float8 range]
+      Backlog-ID: RP-1416
+
+- [ ] **A WHERE repeating an ON's column equality leaves the join
+      unpriced.** `explain select * from e join e e2 on e.a = e2.a where
+      e.a = e2.a` (or `e.a in (e2.a)`, the same clause) is in PostgreSQL
+      15.20 the plain `Hash Join (cost=27.50..56.25 rows=1000 width=14)`:
+      both are one equivalence class (`process_equivalence`). Here it is an
+      unpriced Hash Join.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a where repeating the on's equality], tests/backlog/test_rp_explain_costs.py::test_plan[a one item in list repeating the on's equality]
+      Backlog-ID: RP-1417
+
 ## Found while working RP-1027 (2026-11-26)
 
 
 ## Found while working RP-1134 (2026-11-28)
-
-- [ ] **An inner or LEFT hash join whose WHERE restricts one side with an
-      OR is unpriced.** `explain select * from e join e e2 on e.a = e2.a
-      where (e.b = 'v1' or e.b = 'v2')` is in PostgreSQL 15.20 (a private
-      cluster, the gap tests' analysed `e`) `Hash Join (cost=22.38..43.02
-      rows=190 width=14)`, the filtered `e` hashed; `... left join e e2 on
-      e.a = e2.a where (e.a > 900 or e.a < 10)` is `Hash Right Join
-      (cost=21.35..41.18 rows=108 width=14)`. Here both print the right
-      scans and Filter with zero costs, an OR of the key's equalities
-      (`e.a = 3 or e.a = 4`) too. The anti join over the same OR prices
-      (RP-1134), so the side's scan does: the inner and LEFT paths refuse
-      before it. `e.a in (3)`, which PostgreSQL makes `a = 3` and a
-      Nested Loop of two scans each `Filter: (a = 3)`, is an unpriced Hash
-      Join here.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join beside an or restriction of one side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join beside an or restriction of its preserved key], tests/backlog/test_rp_explain_costs.py::test_plan[a one item in list over an inner join's key fixes its class]
-      Backlog-ID: RP-1242
 
 - [ ] **A LEFT JOIN whose WHERE compares an expression over the nullable
       side is not reduced to an inner join.** `explain select * from e

@@ -2290,7 +2290,7 @@ impl PgHandler {
             clauses.push(bson::Bson::Document(leaf.filter.clone()));
         }
         let pushed = PushedConjuncts::new(&leaf.filter);
-        for (k, v) in joined_conjuncts(&sel.filter)? {
+        for (k, v) in conjuncts_above(&sel.filter, &[left, right])?.0 {
             if !k.starts_with(&prefix) {
                 // Another table's: it must be some leaf's own column.
                 if !k.contains(SEP) {
@@ -3037,10 +3037,11 @@ impl PgHandler {
         // joined keys: PostgreSQL pushes each down to that table's scan
         // (`distribute_qual_to_rels`), as it does a reduced LEFT join's
         // (RP-365). `None` for any other shape of filter.
-        let above_filter = if anti || null_filter.is_some() {
-            Vec::new()
+        // An OR a side's scan already holds is in its filter (RP-1242).
+        let (above_filter, scan_held) = if anti || null_filter.is_some() {
+            (Vec::new(), false)
         } else {
-            joined_conjuncts(&sel.filter)?
+            conjuncts_above(&sel.filter, &[left, right])?
         };
         // A column only the Filter reads is evaluated at the join and
         // carried by the nullable side's scan alone (`build_joinrel_tlist`
@@ -3215,7 +3216,7 @@ impl PgHandler {
                     && !equi.iter().any(|(l, r)| l == key || r == key)
                     && !filter_keys.contains(key)
             };
-            let carried = if above_filter.is_empty() {
+            let carried = if above_filter.is_empty() && !scan_held {
                 Some(
                     ordered
                         .into_iter()
@@ -3755,7 +3756,8 @@ impl PgHandler {
         let mut seen = std::collections::HashSet::new();
         seen.insert((a.field.clone(), b.field.clone()));
         more.retain(|(l, r)| seen.insert((l.field.clone(), r.field.clone())));
-        if more.len() > MORE_HASH_CLAUSES || a.table == b.table || filter.count != 0 || left_join {
+        // A self join's two sides are two relations (RP-1242).
+        if more.len() > MORE_HASH_CLAUSES || a.alias == b.alias || filter.count != 0 || left_join {
             return None;
         }
         // Each further equality two plain columns of the two tables, in
@@ -3799,7 +3801,13 @@ impl PgHandler {
         };
         // The side whose WHERE wrote the equality prints it; the class
         // adds it to the other (the scans' filters already hold it).
-        let written = joined_conjuncts(&sel.filter)?;
+        let secantus_pgplan::Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
+            return None;
+        };
+        let secantus_pgplan::joins::JoinNode::Join { left, right, .. } = &j.tree else {
+            return None;
+        };
+        let (written, _) = conjuncts_above(&sel.filter, &[left, right])?;
         let wrote = |p: &JoinedSide| {
             written.iter().any(|(k, v)| {
                 *k == p.key
@@ -4950,10 +4958,20 @@ impl PgHandler {
         // its side's cheapest unparameterized path: an index's whole scan
         // costs more, and is kept only for its order, which the merge
         // paths weigh from `key_index` (RP-381).
+        // An OR is read by an index only where one of its columns is
+        // (`generate_bitmap_or_paths`, RP-1242), or where it implies a
+        // partial index's predicate (`predicate_implied_by`), which is not
+        // modelled.
+        let partial =
+            indexed && costsize::conjuncts(filter).is_none() && self.has_partial_index(table)?;
+        if partial && top_conjuncts(filter)?.iter().any(|c| c.contains_key("$or")) {
+            return None;
+        }
         let index_reads_filter = || {
-            let Some(quals) = costsize::conjuncts(filter) else {
+            let mut read_by_filter = Vec::new();
+            if partial || crate::filter_fields(filter, &mut read_by_filter).is_none() {
                 return true;
-            };
+            }
             indexes.iter().any(|ix| {
                 ix.table.name == table
                     && ix.keys.iter().any(|k| {
@@ -4963,7 +4981,7 @@ impl PgHandler {
                                 .ok()
                                 .and_then(|k| k.checked_sub(1))
                                 .and_then(|i| ix.table.columns.get(i))
-                                .is_some_and(|c| quals.iter().any(|(f, _)| *f == c.field()))
+                                .is_some_and(|c| read_by_filter.contains(&c.field()))
                     })
             })
         };
@@ -5178,6 +5196,13 @@ impl PgHandler {
         })
     }
 
+    /// Does user table `table` have a partial index? `None` where its
+    /// indexes cannot be read.
+    fn has_partial_index(&self, table: &str) -> Option<bool> {
+        let indexes = self.storage.list_indexes(self.db(), table).ok()?;
+        Some(indexes.iter().any(crate::has_sql_predicate))
+    }
+
     /// The one plain B-tree `pick` says `(is the one, rules the estimate
     /// out)` of, scanned with `filter`.
     fn key_index_by(
@@ -5194,8 +5219,31 @@ impl PgHandler {
             .count_matching(self.db(), table, &Document::new(), None)
             .ok()?;
         let pt = self.planner_table(table, count)?;
-        let quals = costsize::conjuncts(filter)?;
         let mut indexes = self.cost_indexes(table, &pt.def, count as u64);
+        // An OR, a null test or a pattern match none of whose columns an
+        // index holds is checked on each row an index path fetches
+        // (RP-1242).
+        let mut quals = Vec::new();
+        for c in top_conjuncts(filter)? {
+            if let Some(plain) = costsize::conjuncts(&c) {
+                quals.extend(plain);
+                continue;
+            }
+            let mut read = Vec::new();
+            crate::filter_fields(&c, &mut read)?;
+            let clauses = crate::where_clauses(&c)?;
+            if indexes
+                .iter()
+                .any(|ix| ix.columns.iter().any(|f| read.contains(f)))
+                || self.has_partial_index(table)?
+            {
+                return None;
+            }
+            quals.push((
+                String::new(),
+                costsize::Qual::Filter(crate::clause_operators(&clauses)?),
+            ));
+        }
         // A table never analysed has no correlation to read: `btcostestimate`
         // leaves it 0 (RP-1019).
         let correlations = pt
@@ -11650,10 +11698,10 @@ fn bounds_only(filter: &Document, field: &str) -> bool {
 /// Does `filter` leave the join clause on `field` in place? Only a
 /// top-level equality of the key with a constant joins its equivalence
 /// class (`distribute_qual_to_rels` makes one only of a mergejoinable
-/// `=`, RP-363). A bound ([`bounds_only`]), an OR -- even of equalities
-/// -- and an IN list of two or more items (a `ScalarArrayOpExpr`, while
-/// `a IN (1)` is `a = 1`) are restrictions of the key's scan, which
-/// price there (RP-1134).
+/// `=`, RP-363). A bound ([`bounds_only`]), a `<>` or a NOT IN, an OR --
+/// even of equalities -- and an IN list of two or more items (a
+/// `ScalarArrayOpExpr`, while `a IN (1)` is `a = 1`) are restrictions of
+/// the key's scan, which price there (RP-1134).
 fn keeps_join_clause(filter: &Document, field: &str) -> bool {
     filter.iter().all(|(k, v)| match (k.as_str(), v) {
         ("$and", bson::Bson::Array(items)) => items.iter().all(|x| match x {
@@ -11664,10 +11712,11 @@ fn keeps_join_clause(filter: &Document, field: &str) -> bool {
         (k, bson::Bson::Document(d)) if k == field => {
             !d.is_empty()
                 && d.iter().all(|(op, c)| match (op.as_str(), c) {
-                    ("$gt" | "$gte" | "$lt" | "$lte", c) => {
+                    ("$gt" | "$gte" | "$lt" | "$lte" | "$ne", c) => {
                         !matches!(c, bson::Bson::Document(_) | bson::Bson::Array(_))
                     }
                     ("$in", bson::Bson::Array(items)) => items.len() >= 2,
+                    ("$nin", bson::Bson::Array(_)) => true,
                     _ => false,
                 })
         }
@@ -11895,6 +11944,29 @@ fn scan_fields(filter: &Document, field: &dyn Fn(&str) -> Option<String>) -> Opt
     Some(out)
 }
 
+/// [`joined_conjuncts`], less each conjunct of another shape -- an OR --
+/// that one of `leaves` holds whole in its scan's filter
+/// ([`held_by_leaf`]): that relation's restriction
+/// (`distribute_qual_to_rels`), priced there (RP-1242). And whether there
+/// was one. `None` where no leaf holds it.
+fn conjuncts_above(
+    filter: &Document,
+    leaves: &[&secantus_pgplan::joins::JoinNode],
+) -> Option<(Vec<(String, bson::Bson)>, bool)> {
+    let mut out = Vec::new();
+    let mut held = false;
+    for c in top_conjuncts(filter)? {
+        if let Some(plain) = joined_conjuncts(&c) {
+            out.extend(plain);
+        } else if leaves.iter().any(|l| held_by_leaf(l, &c)) {
+            held = true;
+        } else {
+            return None;
+        }
+    }
+    Some((out, held))
+}
+
 fn joined_conjuncts(filter: &Document) -> Option<Vec<(String, bson::Bson)>> {
     let mut out = Vec::new();
     for (k, v) in filter {
@@ -12006,6 +12078,15 @@ mod key_bound_tests {
             "a"
         ));
         assert!(keeps_join_clause(&doc! { "a": { "$in": [1, 2, 3] } }, "a"));
+        // So do a `<>` and a NOT IN, each with its `$ne: null`.
+        assert!(keeps_join_clause(
+            &doc! { "$and": [{ "a": { "$ne": 3 } }, { "a": { "$ne": null } }] },
+            "a"
+        ));
+        assert!(keeps_join_clause(
+            &doc! { "$and": [{ "a": { "$nin": [3, 4] } }, { "a": { "$ne": null } }] },
+            "a"
+        ));
         assert!(keeps_join_clause(
             &doc! { "$and": [{ "a": { "$in": [1, 2] } }, { "b": "v1" }] },
             "a"
