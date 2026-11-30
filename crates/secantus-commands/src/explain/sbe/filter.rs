@@ -90,11 +90,16 @@ impl Leaf {
     }
 
     /// The frame ids its program numbers: a lambda per component, and a
-    /// dotted null test's `let` per level strictly inside the path.
+    /// dotted null test's `let` per level strictly inside the path; an
+    /// `exists` leaf has no lambda for its last component (measured
+    /// 8.2.11, RM-827: the `$lookup` over `{q: {$exists: true}}` numbers
+    /// its local key from `l3`, over `{"q.x": ...}` from `l5`).
     fn used(&self) -> u32 {
         let n = self.path.len() as u32;
         if self.dotted_null() {
             2 * n - 2
+        } else if matches!(self.test, Test::Exists) {
+            n - 1
         } else {
             n
         }
@@ -879,6 +884,16 @@ mod tests {
         let f = f.expect("built");
         assert_eq!(f.logic, super::Logic::Or);
         assert_eq!(f.frames(), 4);
+    }
+
+    /// An `exists` leaf takes a frame id per component and numbers one
+    /// fewer (measured mongod 8.2.11, RM-827).
+    #[test]
+    fn an_exists_leaf_numbers_no_frame_for_its_last_component() {
+        for (path, frames) in [("q", 1), ("q.x", 3), ("q.x.y", 5)] {
+            let f = Filter::parse(&doc! { path: { "$exists": true } }).expect("built");
+            assert_eq!(f.frames(), frames, "{path}");
+        }
     }
 
     /// An `$in` in a top-level `$or` reads its values from the command's

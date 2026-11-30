@@ -223,10 +223,18 @@ fn expr(e: &Expr, out: &mut Out) {
             }
         }
         Expr::SetSpec(names) => {
+            // A dotted name is an object per component (measured 8.2.11,
+            // RM-827): `z.y` is `z = MakeObj([y = Set(0)], Open, NewObj, 0)`.
             let sets: Vec<String> = names
                 .iter()
                 .enumerate()
-                .map(|(i, n)| format!("{n} = Set({i})"))
+                .map(|(i, n)| {
+                    let mut parts = n.rsplit('.');
+                    let leaf = parts.next().unwrap_or_default();
+                    parts.fold(format!("{leaf} = Set({i})"), |inner, outer| {
+                        format!("{outer} = MakeObj([{inner}], Open, NewObj, 0)")
+                    })
+                })
                 .collect();
             out.push(&format!(
                 "MakeObjSpec([{}], Open, NewObj, 0)",
