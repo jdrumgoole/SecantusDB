@@ -202,6 +202,9 @@ pub(crate) enum Stage {
         /// Under a fetch (RM-695): the key, snapshot id and index ident
         /// slots it also reads each entry into.
         fetch: Option<(Slot, Slot, Slot)>,
+        /// Under a covered projection (RM-543): the key fields it reads,
+        /// each one's place in the key and its slot.
+        columns: Vec<(usize, Slot)>,
     },
     /// `ScanStage` as a `seek` of the record whose id is in
     /// `seek_record_id`, checked against the index entry (snapshot, ident,
@@ -227,9 +230,9 @@ pub(crate) enum Stage {
         low: Slot,
         high: Slot,
         record_id: Slot,
-        ident: Slot,
-        key: Slot,
-        snapshot: Slot,
+        /// As `IxSeek`'s.
+        fetch: Option<(Slot, Slot, Slot)>,
+        columns: Vec<(usize, Slot)>,
         index: String,
         uuid: String,
         /// The intervals of an index scan of the collection itself
@@ -495,6 +498,7 @@ impl Stage {
                 low,
                 high,
                 keys,
+                columns,
                 ..
             } => {
                 // The seek lands on the first entry past `low` and reads on
@@ -513,6 +517,7 @@ impl Stage {
                     .map(|id| {
                         let mut row = Row::new();
                         row.insert(*record_id, Some(Bson::Int64(*id)));
+                        keys.read(columns, *id, docs, &mut row);
                         row
                     })
                     .collect();
@@ -775,6 +780,17 @@ impl IndexKeys {
         out
     }
 
+    /// Puts the key fields `columns` of the entry of document `id` into
+    /// their slots, null for a missing field. Only a covered projection
+    /// reads any, over an index on top-level fields that is not multikey,
+    /// so each is the document's own value.
+    fn read(&self, columns: &[(usize, Slot)], id: i64, docs: &[Document], row: &mut Row) {
+        for (at, slot) in columns {
+            let value = docs[id as usize - 1].get(&self.fields[*at].0);
+            row.insert(*slot, Some(value.cloned().unwrap_or(Bson::Null)));
+        }
+    }
+
     /// Whether a scan from the seek key `low` to `high` returns an entry:
     /// a backward scan starts at the greater of the two.
     fn between(&self, key: &[u8], low: &[u8], high: &[u8]) -> bool {
@@ -862,6 +878,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
             low: low_slot,
             high: high_slot,
             record_id,
+            columns,
             ..
         },
         local,
@@ -906,6 +923,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
                 })),
             );
             row.insert(*record_id, Some(Bson::Int64(*id)));
+            local.keys.read(columns, *id, docs, &mut row);
             out.push(row);
             reads += 1;
             // A consumer that has its rows asks the seek no further: it

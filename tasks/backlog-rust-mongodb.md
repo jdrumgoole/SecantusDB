@@ -1411,9 +1411,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       alike on both servers. Found 2026-11-29 working RM-543.
       Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_explain_reports_a_projection_that_fails
       Backlog-ID: RM-898
-- [ ] **A `find` under `queryFramework: "sbe"` that an index covers, or
-      that projects some computed fields, is explained in the classic
-      shape.** mongod 8.2.11 runs it in SBE and explains it so;
+- [ ] **A `find` under `queryFramework: "sbe"` that projects some computed
+      fields, or sorts or filters what an index covers, is explained in
+      the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
       this server builds the slot program for a forward collection scan,
       and since 2026-11-29 for an index-served `find`
       (`nlj` of an `ixseek` and a `limit 1` `seek`, under a `filter` of
@@ -1436,10 +1436,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       or more only as the one key), and since 2026-11-29 an unsorted
       projection that computes fields, each a top-level
       field, a constant or an `$add` of fields and numbers, since
-      2026-11-30 beside fields and paths it keeps
+      2026-11-30 beside fields and paths it keeps, and since 2026-11-30 a
+      projection the index covers (`PROJECTION_COVERED` over the `IXSCAN`,
+      no `seek`), with a skip, a limit or a sort the index gives
       (`explain/sbe/find.rs`). Also not
-      built: a covered projection (`PROJECTION_COVERED` over the `IXSCAN`,
-      no `seek`); a sort of index keys below the fetch (a `SORT` of type
+      built, measured 2026-11-30 on 8.2.11: a filter over a covered
+      `IXSCAN` (`{x: {$mod: [2, 1]}}`: a `filter` over the `ixseek` on the
+      key field's slot, with no `traverseF`); a computed projection over
+      an `IXSCAN` (`{_id: 0, z: "$x"}`: `newBsonObj("z", s2)` of the key
+      field's slot, a `PROJECTION_DEFAULT`); a blocking sort over a
+      covered projection (`SORT` over `PROJECTION_COVERED`, its keys
+      `getSortKeyAsc` of the key fields' slots, carrying the object). Also
+      not built: a sort of index keys below the fetch (a `SORT` of type
       `default`); an index on a path, alone or in a compound key; two
       sort keys under one root field (mongod's
       `generateSortKey(SortSpec(...))`); a computed field under or
