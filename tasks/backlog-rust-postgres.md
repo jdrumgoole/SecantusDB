@@ -2111,24 +2111,6 @@ a regression test.
       while working RP-966.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges its top join over a hashed pair], tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first]
       Backlog-ID: RP-1059
-- [ ] **A merge join's input read through its index prints `Index Scan`
-      where PostgreSQL's is index-only.** A priced two-table merge join
-      (`explain::apply_join_pick`, `JoinPick::Merge`, whose
-      `name_index_scans` names every presorted side a plain Index Scan)
-      and the LEFT join of a table to an inner pair that
-      `price_nested_outer_join` draws (RP-978) name a side that reads no
-      column its index lacks `Index Scan using ...`, where PostgreSQL's
-      `check_index_only` makes it an Index Only Scan: `explain (costs off)
-      select k.a, s.c from k join s on k.a = s.a` (analysed, `s` thirty
-      rows) is on a private PostgreSQL 15.20 cluster a Merge Join of
-      `Index Only Scan using k_pkey on k` and a sorted `s`; so is a merge
-      under a hash left join (`... from i3000 x join s30 y on x.a = y.b
-      right join n300 z on z.b = y.a`). The plans and the costs printed
-      match, analysed and vacuumed: only the scan's name is wrong. The
-      three-way chain's merge (`analysed_join_side`, RP-1059) names it.
-      Found while working RP-1059.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a two-table merge join reads an index-only side]
-      Backlog-ID: RP-1299
 
 - [ ] **A scan's class equality goes after a costlier IN list.**
       `explain (costs off) select e.b, k.b from e join k on e.a = k.a
@@ -2735,13 +2717,30 @@ a regression test.
       ANALYZE counts the pair once under its Materialize, and since
       2026-11-28 a `Hash Right Join` probing with the pair (a plain nested
       loop or a hash join) counts every node below it
-      (`count_hash_over_pair`). Still zeros, or uncounted:
-      - a LEFT join keyed on a column a B-tree of the pair's table leads
-        with (`s left join (e join k on k.a = e.a) on s.a = k.a`, which
-        PostgreSQL 15 plans as `Hash Right Join (cost=29.18..50.86 rows=30
-        width=34)`): the pair may then take a path parameterized by `t`
-        (`k_pkey` probed by `s.a`), which `JoinedRel` does not weigh, so
-        it is declined (`hash_join_estimate_over`);
+      (`count_hash_over_pair`). Since 2026-11-30 a LEFT join keyed on a
+      unique column a one-column B-tree of the pair's table leads with
+      (`s left join (e join k on k.a = e.a) on s.a = k.a`) is searched as
+      `standard_join_search` does (`nested_search`): the pair's whole
+      pathlist, its key table read in the index's order or probed by `s.a`
+      (`param_source_rels`), then `s` joined to each path of it. It is
+      priced where the plan is a hash join over the pair's cheapest path,
+      or a nested loop of `s` into the pair hash joined to its key table's
+      parameterized index scan (one or two rows of `s`), which the
+      executor runs in that order too. Against a private PostgreSQL 15.20
+      cluster, 1,092 plans over 156 sampled runs (1 to 300 rows of `s`;
+      unique, repeated, NULL and skewed keys; `e` indexed or not) matched
+      in 488 and were unpriced in 604, none priced otherwise. Still
+      zeros, or uncounted:
+      - the other plans that search finds, which are not drawn: a Merge
+        Right Join over the pair in its key's order (a nested loop outer
+        on `k_pkey`, or a merge join), a nested loop into a pair joined by
+        two index scans, and a Materialize over the pair; a pair whose
+        cheapest path is a merge sorting an indexed side (RP-1480); a pair
+        with no equality (`e join k on k.a < e.a`, a Merge Right Join over
+        a nested loop outer on `k_pkey` too); a key that repeats, one of a
+        wider index, or one whose clause's MCV lists move its selectivity.
+        RP-1481 has the row order of those;
+      - ANALYZE's counts below that parameterized nested loop;
       - ANALYZE's counts below a `Hash Left Join` that hashes the pair
         (`count_hash_join` reads a scan under its Hash, not a join);
       - a WHERE, an ON conjunct over the preserved table, an ON of
@@ -2753,7 +2752,7 @@ a regression test.
       The order and method of these plans match PostgreSQL's where they
       are drawn (and the rows already come out in its order).
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested join keyed on an indexed column under a left join]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop into a parameterized hash join]
       Backlog-ID: RP-978
 - [ ] **EXPLAIN prints no estimate for a scan filtered by a regex with a
       lookaround of a set or a word boundary, or by a call whose overloads
@@ -5214,3 +5213,36 @@ analysed `e` and `k`.
       the merge on an expression.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge anti join of two primary keys is priced]
       Backlog-ID: RP-1468
+
+- [ ] **A merge join sorting a side whose key an index leads with starts
+      too early.** Over ten analysed rows `e.a` = 2 to 11 with `create
+      index e_a on e (a)`, and `k (a int primary key)` of 1,000, `explain
+      select * from e join k on k.a = e.a` is in PostgreSQL `Merge Join
+      (cost=1.59..2.19 rows=10 width=14)`, reading `k_pkey` against a Sort
+      of `e`; here its startup is `1.54`, the total right. Without `e_a`
+      PostgreSQL's is `1.54` too, as is one where `e.a` starts at 1. The
+      difference is about one row of `k`'s scan skipped before the first
+      match; why the index changes it is not yet known. Such a pair is
+      left unpriced where it is nested in a LEFT join keyed on an index
+      (`nested_search`, RP-978) rather than carry the error.
+      Measured on a private PostgreSQL 15.20 cluster (found while working
+      RP-978).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge join sorting an indexed side starts after the rows it skips]
+      Backlog-ID: RP-1480
+- [ ] **A LEFT join to a nested pair returns its rows in another order
+      where PostgreSQL probes or reads the pair by an index.** With two
+      rows of `s` (2, then 1), `e_a` on `e (a)` and `k`'s primary key,
+      `select * from s left join (e join k on k.a = e.a and e.b = 'v3') on
+      s.a = k.a` is in PostgreSQL a Nested Loop Left Join into a Nested
+      Loop of both index scans, `k`'s probed by `s.a`: `s`'s order, 2 then
+      1; here 1 then 2. `select * from s left join (e join k on k.c = e.a)
+      on s.a = k.a` over skewed keys is a Merge Right Join over a Nested
+      Loop outer on `k_pkey`, so every row of 1 comes before any of 2; here
+      they alternate. `three_table_plan` asks `nested_search` for one such
+      plan only (the pair hash joined to the probed key table); the plans
+      it does not draw run in the three-table search's order (RP-978 has
+      their EXPLAIN).
+      Measured on a private PostgreSQL 15.20 cluster (found while working
+      RP-978).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a left join into a pair of index scans keep the outer order], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join over a nested loop come in key order]
+      Backlog-ID: RP-1481

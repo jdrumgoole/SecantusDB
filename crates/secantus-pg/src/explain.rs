@@ -80,6 +80,9 @@ pub(crate) struct PlanNode {
     /// (RP-354): `(alias, column)` whose comparison with the outer side
     /// is its `Index Cond`, taken from the join's filter.
     pub param_cond: Option<(String, String)>,
+    /// That scan is under a join on the loop's inner side (RP-978), not
+    /// the inner side itself: the loop above its joins holds the clause.
+    pub param_above: bool,
     /// Under ANALYZE, a Bitmap Heap Scan's pages and recheck count
     /// (RP-383, RP-384).
     pub heap_blocks: Option<HeapBlocks>,
@@ -265,6 +268,7 @@ impl PlanNode {
             skip_cond: false,
             implied_filter: None,
             param_cond: None,
+            param_above: false,
             init_plans: Vec::new(),
             subplan_name: None,
         }
@@ -1166,7 +1170,7 @@ pub(crate) fn apply_join_pick(
         crate::scan_estimate::JoinPick::Hash { swap } => price_hash_join(tree, a, b, join, swap),
         // The merge path PostgreSQL keeps (RP-366):
         // both inputs sorted on the join keys.
-        crate::scan_estimate::JoinPick::Merge { b_outer, plan } => {
+        crate::scan_estimate::JoinPick::Merge { b_outer, plan, .. } => {
             // On an expression key, the texts
             // of its one ON equality (RP-1032).
             // On several clauses, each clause's keys in the ON's order, as
@@ -1249,7 +1253,20 @@ pub(crate) fn apply_join_pick(
     }
     // A side read through its index (RP-369).
     if tree.estimate.is_some() {
-        name_index_scans(tree, &indexes);
+        match pick {
+            // A merge's presorted input may be read index-only.
+            crate::scan_estimate::JoinPick::Merge {
+                index_only: (outer, inner),
+                ..
+            } => {
+                let [first, second] = indexes;
+                name_scan_indexes(
+                    tree,
+                    &[first.map(|n| (n, outer)), second.map(|n| (n, inner))],
+                );
+            }
+            _ => name_index_scans(tree, &indexes),
+        }
     }
 }
 
@@ -1374,6 +1391,9 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
     if !root.name.starts_with("Nested Loop") || root.children.len() != 2 {
         return;
     }
+    if move_cond_below(root) {
+        return;
+    }
     let Some((alias, column)) = param_scan(&root.children[1]).param_cond.clone() else {
         return;
     };
@@ -1483,6 +1503,82 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
             .details
             .insert(1, ("Filter".into(), format!("({})", many.join(" AND ")))),
     }
+}
+
+/// [`move_param_conds`] where the scan the outer row parameterizes is
+/// below a join on `root`'s inner side ([`param_pair_loop`]): the loop's
+/// one equality is that scan's `Index Cond`.
+fn move_cond_below(root: &mut PlanNode) -> bool {
+    fn find(n: &mut PlanNode) -> Option<&mut PlanNode> {
+        if n.param_above {
+            return Some(n);
+        }
+        n.children.iter_mut().find_map(find)
+    }
+    let at = root.details.iter().position(|(k, _)| k == "Join Filter");
+    let Some(at) = at else {
+        return false;
+    };
+    let text = root.details[at].1.clone();
+    let Some(scan) = find(&mut root.children[1]) else {
+        return false;
+    };
+    let Some((alias, column)) = scan.param_cond.clone() else {
+        return false;
+    };
+    let Some(cond) = index_cond_text(&text, &format!("{alias}.{column}"), &column) else {
+        return false;
+    };
+    scan.details.insert(0, ("Index Cond".into(), cond));
+    scan.param_above = false;
+    root.details.remove(at);
+    true
+}
+
+/// The scan of a hash-joined pair's hashed side, where an outer row
+/// parameterizes it.
+fn param_leaf(pair: &mut PlanNode) -> Option<&mut PlanNode> {
+    let hash = pair.children.get_mut(1).filter(|h| h.name == "Hash")?;
+    let scan = hash.children.get_mut(0)?;
+    scan.param_cond.is_some().then_some(scan)
+}
+
+/// Take that scan's `Index Cond`: its alias and the condition.
+fn take_param_cond(pair: &mut PlanNode) -> Option<(String, String)> {
+    let scan = param_leaf(pair)?;
+    let at = scan.details.iter().position(|(k, _)| k == "Index Cond")?;
+    let (alias, _) = scan.param_cond.clone()?;
+    Some((alias, scan.details.remove(at).1))
+}
+
+/// Make the LEFT join of a table to a hash-joined pair the nested loop
+/// into the pair parameterized by that table's row (RP-978): the loop's
+/// Hash removed, the pair hashing its key table, read through the index
+/// the outer row probes. `None` for a tree of another shape.
+pub(crate) fn param_pair_loop(
+    root: &mut PlanNode,
+    plan: crate::scan_estimate::ParamPair,
+) -> Option<()> {
+    if root.name != "Hash Left Join"
+        || root.children.len() != 2
+        || root.children[1].name != "Hash"
+        || root.children[1].children.len() != 1
+    {
+        return None;
+    }
+    let mut hash = root.children.pop()?;
+    let mut pair = hash.children.pop()?;
+    price_hash_join(&mut pair, plan.other, plan.key, plan.pair, plan.key_left);
+    pair.estimate?;
+    let scan = pair.children.get_mut(1)?.children.get_mut(0)?;
+    name_scan_index(scan, &Some((plan.scan.index.clone(), plan.scan.index_only)));
+    scan.param_cond = Some((plan.scan.alias, plan.scan.column));
+    scan.param_above = true;
+    root.children[0].estimate = Some(plan.preserved);
+    root.children.push(pair);
+    root.name = "Nested Loop Left Join".into();
+    root.estimate = Some(plan.top);
+    Some(())
 }
 
 /// Whether `text` names a column qualified by `alias` outside its string
@@ -6283,9 +6379,24 @@ pub(crate) fn attach_verbose_nested_join(
         if join_type_of(&pair.name).map(|t| t.1) != Some("Inner") || pair.children.len() != 2 {
             return;
         }
+        // A scan the preserved row parameterizes (`param_pair_loop`): its
+        // `Index Cond` is no WHERE of the pair's, and prints its column
+        // prefixed.
+        let param = take_param_cond(pair);
         attach_verbose_join_node(pair, &v.pair);
         if pair.details.first().map(|(k, _)| k.as_str()) != Some("Output") {
             return;
+        }
+        if let Some((alias, cond)) = param {
+            let Some(scan) = param_leaf(pair) else {
+                return;
+            };
+            let Some(body) = cond.strip_prefix('(') else {
+                return;
+            };
+            let at = scan.details.len().min(1);
+            scan.details
+                .insert(at, ("Index Cond".into(), format!("({alias}.{body}")));
         }
         if pair_wrapped {
             side.details
