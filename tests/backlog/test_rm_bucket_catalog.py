@@ -509,7 +509,17 @@ def test_memory_usage_keeps_cleared_buckets_until_they_are_touched(tmp_path: pat
     drops by the collection's statistics only (14568 -> 14304 after a drop) and does not move at all
     after a delete (14152 -> 14152); a bucket is released when its series is
     written again. This server released them at once (14568 -> 11716, 14152
-    -> 11660)."""
+    -> 11660).
+
+    Those are the bytes of two series in two stripes. Each server hashes a
+    series with a seed random per process, so one run in 32 puts both in one
+    stripe, whose `openBucketsById` and `openBucketsByKey` tables then each
+    leave their inline slot for a capacity of 3 (56 bytes): every value once
+    both series are open is 112 higher, on either server independently.
+    Measured 2026-11-30 on fresh servers, with no third answer: mongod 8.2.11
+    (linux/amd64) 1 of 102 and 5 of 102 runs, this server 4 of 94 and 3 of 94
+    (drops, deletes). The test took the two-stripe bytes for the only answer
+    until then, and failed on mongod's own (CI run 46333670813)."""
     only_on("linux", why="the counts are the exemplar's (Linux x86-64) bytes")
     t = dt.datetime(2026, 1, 1)
 
@@ -546,8 +556,14 @@ def test_memory_usage_keeps_cleared_buckets_until_they_are_touched(tmp_path: pat
     for name, probe in (("drops", lifecycle), ("deletes", deletes)):
         with _fresh_pair(tmp_path / name) as (rust, ref):
             got[name], want[name] = probe(rust), probe(ref)
-    assert want == {"drops": [11604, 14568, 14304, 14376], "deletes": [14152, 14152, 14224, 14176]}
-    assert got == want
+    # Two stripes, then one: a whole sequence, never a mix of the two.
+    layouts = {
+        "drops": ([11604, 14568, 14304, 14376], [11604, 14680, 14416, 14488]),
+        "deletes": ([14152, 14152, 14224, 14176], [14264, 14264, 14336, 14288]),
+    }
+    for name, answers in layouts.items():
+        assert want[name] in answers, (name, want[name])
+        assert got[name] in answers, (name, got[name])
 
 
 @pytest.mark.backlog_fixed("RM-833")
