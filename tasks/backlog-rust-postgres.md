@@ -1871,21 +1871,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **A stats snapshot outlives its transaction once the session has
-      made a function.** Under the default `stats_fetch_consistency =
-      cache`, a session that has run `CREATE FUNCTION` (SQL or PL/pgSQL)
-      keeps the values it first read past the end of each autocommit
-      statement: after `pg_stat_reset_single_table_counters('t1'::regclass)`
-      the next `pg_stat_get_numscans('t1'::regclass)` still reads 1 where
-      PostgreSQL 15.20 reads 0, and `pg_stat_get_db_xact_commit` of the
-      current database reads an older count. A `CREATE VIEW` in its place
-      does not do it, and under `stats_fetch_consistency = none` both read
-      right, so the snapshot `end_xact` clears is either not cleared or
-      refilled: how the statement after a `CREATE FUNCTION` reaches the
-      end of its transaction is the part to find (found while working
-      RP-1143).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_stats_snapshot_ends_with_its_transaction_after_create_function
-      Backlog-ID: RP-1318
 - [ ] **An unknown literal for an `oid` parameter is not read by `oidin`.**
       PostgreSQL 15.20 coerces an untyped literal given an `oid`
       parameter with `oidin` at parse analysis: `pg_get_userbyid('abc')`

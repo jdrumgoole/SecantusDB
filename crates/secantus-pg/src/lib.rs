@@ -5133,9 +5133,9 @@ pub struct PgHandler {
     catcache: Mutex<catcache::Backend>,
     /// When the session began, for `pg_stat_database.session_time`.
     stat_session_start: std::time::Instant,
-    /// The session's implicit transaction (a message cycle's statements
-    /// outside any block) has begun, and whether it failed: its end is the
-    /// statistics' transaction end.
+    /// A transaction the message cycle's end would end has begun outside
+    /// any block, and whether it failed. What ends a transaction sooner
+    /// (`stat_xact_end`) takes it, so each ends once in the statistics.
     stat_implicit: Mutex<Option<bool>>,
     /// The session's statistics have ended (a terminate ends them before the
     /// connection is torn down), and whether its client went away without a
@@ -32779,8 +32779,10 @@ impl SimpleQueryHandler for PgHandler {
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.begin_message_cycle();
         self.xact_start();
         self.xact_finish();
+        self.end_message_cycle();
         self.flush_notices(client).await
     }
 
@@ -32855,6 +32857,7 @@ impl SimpleQueryHandler for PgHandler {
             Ok(query) => query,
             Err(e) => {
                 self.note_failure();
+                self.xact_abort();
                 self.flush_notices(_c).await?;
                 return Err(e);
             }
@@ -32872,6 +32875,7 @@ impl SimpleQueryHandler for PgHandler {
                 Ok(stmts) => stmts,
                 Err(e) => {
                     self.note_failure();
+                    self.xact_abort();
                     self.flush_notices(_c).await?;
                     let map = self.string_map(query);
                     return Err(Self::restore_position(
@@ -37529,6 +37533,7 @@ impl PgHandler {
         row_waits::forget(pid);
         self.ssi_end(false);
         xids::end(&self.storage, pid);
+        self.stat_xact_end(false);
         self.end_txn_gucs(false);
         self.lo_close_all();
         self.settle_notifies(false);
@@ -37554,6 +37559,7 @@ impl PgHandler {
         // with it.
         let out = self.commit_implicit_inner();
         self.clear_deferred();
+        self.stat_xact_end(out.is_ok());
         out
     }
 
@@ -37610,6 +37616,7 @@ impl PgHandler {
     }
 
     fn rollback_implicit(&self) -> PgWireResult<()> {
+        self.stat_xact_end(false);
         self.end_txn_gucs(false);
         self.lo_close_all();
         self.settle_notifies(false);
@@ -37708,12 +37715,7 @@ impl PgHandler {
         let outside = !self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
-        if outside {
-            self.stat_implicit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert(false);
-        }
+        self.stat_xact_start();
         self.stats().set_state(true, !outside);
         // The catalog reads PostgreSQL makes for the statement, and what a
         // catalog change it makes invalidates (RP-225).
@@ -37746,19 +37748,8 @@ impl PgHandler {
                 self.stats().deadlock();
             }
         }
-        if result.is_err()
-            && !self
-                .in_transaction
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Some(failed) = self
-                .stat_implicit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
-                *failed = true;
-            }
+        if result.is_err() {
+            self.stat_xact_failed();
         }
         // A statement outside any transaction (block or extended-protocol
         // group) is its own: an xid it was given is complete now.
@@ -37946,16 +37937,20 @@ impl PgHandler {
         let in_block = self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
+        // A COPY FROM STDIN's transaction goes on past its Query, until its
+        // data ends (`copy_end_transaction`).
+        if self.copy_in_open() {
+            return;
+        }
         let implicit = self
             .stat_implicit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let stats = self.stats();
         if let (Some(failed), false) = (implicit, in_block) {
-            stats.end_xact(!failed);
-            self.catcache_end_xact(!failed);
+            self.stat_xact_end(!failed);
         }
+        let stats = self.stats();
         stats.report(in_block);
         stats.set_state(false, in_block);
         // The heaps that changed go to the store, at most once a second
@@ -41947,8 +41942,7 @@ impl PgHandler {
                             .map_err(|e| Self::storage_err("could not roll back", e))?;
                         self.commit_failed
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.stats().end_xact(false);
-                        self.catcache_end_xact(false);
+                        self.stat_xact_end(false);
                         return Err(e);
                     }
                     self.storage
@@ -41957,8 +41951,7 @@ impl PgHandler {
                     self.ssi_end(true);
                 }
                 self.settle_notifies(true);
-                self.stats().end_xact(true);
-                self.catcache_end_xact(true);
+                self.stat_xact_end(true);
                 ("COMMIT", chain)
             }
             TransactionControl::Rollback { chain } => {
@@ -41983,8 +41976,7 @@ impl PgHandler {
                         .map_err(|e| Self::storage_err("could not roll back", e))?;
                 }
                 self.settle_notifies(false);
-                self.stats().end_xact(false);
-                self.catcache_end_xact(false);
+                self.stat_xact_end(false);
                 ("ROLLBACK", chain)
             }
             TransactionControl::Prepare(gid) => {
@@ -42014,10 +42006,11 @@ impl PgHandler {
                     self.settle_notifies(false);
                     self.commit_failed
                         .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.stats().end_xact(false);
-                    self.catcache_end_xact(false);
+                    self.stat_xact_end(false);
                     return Err(e);
                 }
+                // Neither a commit nor a rollback yet.
+                self.stat_xact_take();
                 self.stats().prepare(&gid);
                 ("PREPARE TRANSACTION", false)
             }
@@ -62584,6 +62577,7 @@ impl CopyHandler for PgHandler {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.xact_finish_statement(0);
         self.copy_end_transaction();
+        self.copy_end_cycle(true);
         self.flush_notices(client).await?;
         let written = state.loaded;
 
@@ -63141,6 +63135,22 @@ impl PgHandler {
             }
         }
         self.copy_end_transaction();
+        self.copy_end_cycle(false);
+    }
+
+    /// A COPY FROM STDIN's data has ended, and with it the message cycle of
+    /// the Query that began it, which `end_message_cycle` left open. An
+    /// extended-protocol one goes on to its `Sync`.
+    fn copy_end_cycle(&self, ok: bool) {
+        if !ok {
+            self.stat_xact_failed();
+        }
+        if !self
+            .implicit_extended
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.end_message_cycle();
+        }
     }
 
     /// Outside a block (and an extended-protocol group, which ends at its

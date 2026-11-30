@@ -496,17 +496,8 @@ impl PgHandler {
         })
     }
 
-    /// The Fastpath message: run the call, answer `V` then `ReadyForQuery`.
-    pub(crate) async fn fastpath_call<C>(
-        &self,
-        client: &mut C,
-        call: FunctionCall,
-    ) -> PgWireResult<()>
-    where
-        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
+    /// The Fastpath call itself, in a transaction of its own outside a block.
+    fn fastpath_run(&self, call: &FunctionCall) -> PgWireResult<Option<Vec<u8>>> {
         self.xact_start();
         let in_block = self
             .in_transaction
@@ -530,6 +521,28 @@ impl PgHandler {
             self.lo_close_all();
         }
         self.xact_finish();
+        Ok(out)
+    }
+
+    /// The Fastpath message: run the call, answer `V` then `ReadyForQuery`.
+    pub(crate) async fn fastpath_call<C>(
+        &self,
+        client: &mut C,
+        call: FunctionCall,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.begin_message_cycle();
+        let out = self.fastpath_run(&call);
+        if out.is_err() {
+            self.stat_xact_failed();
+        }
+        // Its transaction, and the cycle, end before the answer goes out.
+        self.end_message_cycle();
+        let out = out?;
         self.flush_notices(client).await?;
         client
             .feed(PgWireBackendMessage::FunctionCallResponse(
