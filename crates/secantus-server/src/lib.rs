@@ -588,6 +588,9 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
+    if !config.require_auth {
+        logs.log(secantus_commands::diagnostics::access_control_off_line());
+    }
     // FCV, as mongod has it at this point: a new set has none until it is
     // initiated, and a new standalone has just written its own.
     let stored_fcv = storage

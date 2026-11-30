@@ -926,12 +926,16 @@ These are explicit non-goals. Don't add them without a reason.
   startup complete` (8423403). Since 2026-11-30 it also writes the three lines of a
   new store's first FCV (20459, the `setFCV` 5853300 and 4915702), on
   `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
-  standalone. mongod writes about fifty more there that
+  standalone, and the startup warning 22120 (no access control) after
+  9529903 when authorization is off. mongod writes 22140 only when it is
+  given no bind option, and its text tells the user to pass
+  `--bind_ip_all`, which this server does not have: add that option with
+  it. mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
-  comes on `ReplCoord-0`) and the startup warnings 22120 (no access
-  control) and 22140 (bound to localhost), and FTDC lines; nor the
+  comes on `ReplCoord-0`) and, after 22120, the startup warning 22140 (bound to
+  localhost), and FTDC lines; nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated
   (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
@@ -945,7 +949,13 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_warns_that_access_control_is_off
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_warns_that_the_server_is_bound_to_localhost
+- [ ] **`getLog`'s lines do not end with a newline.** Every string in the
+  `log` of mongod 8.2.11's `getLog` ends with `\n`, for `global` and
+  `startupWarnings` alike; this server's (`serverinfo::get_log`) end at the
+  closing brace. Measured 2026-11-30, found with RM-305.
+  Verify: tests/backlog/test_rm_001_028.py::test_each_get_log_line_ends_with_a_newline
+  Backlog-ID: RM-919
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

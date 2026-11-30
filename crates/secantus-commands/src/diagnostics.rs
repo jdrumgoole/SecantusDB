@@ -297,6 +297,23 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
     ]
 }
 
+/// `Access control is not enabled for the database. ...` (22120), the
+/// startup warning mongod 8.2.11 writes on `initandlisten` between the
+/// durable catalog's lines and FCV's when authorization is off (measured
+/// 2026-11-30, a standalone, a new set and a restarted one; not with
+/// `--auth`).
+pub fn access_control_off_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "W",
+        "CONTROL",
+        22120,
+        "initandlisten",
+        "Access control is not enabled for the database. Read and write access to data and \
+         configuration is unrestricted",
+    )
+    .startup_warning()
+}
+
 /// FCV's `current featureCompatibilityVersion value` (5853300), which mongod
 /// 8.2.11 writes on `initandlisten` between `Initializing all collections in
 /// durable catalog` and `Clearing temp directory`, under `REPL`, with the
