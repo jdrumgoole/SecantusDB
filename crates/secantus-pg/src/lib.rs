@@ -14051,7 +14051,7 @@ impl PgHandler {
     /// document carrying `oid` as its relation oid, with `oid`; `None` when
     /// a catalog cannot be read. A name is the relation only when
     /// [`Self::relation_oid`] answers `oid` for it.
-    fn relation_names_of_oid(&self, oid: i64) -> Option<(Vec<String>, i64)> {
+    pub(crate) fn relation_names_of_oid(&self, oid: i64) -> Option<(Vec<String>, i64)> {
         let comps = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
         let views = self.type_catalog_docs(Self::VIEW_COLLECTION).ok()?;
         let mut names: Vec<String> = self

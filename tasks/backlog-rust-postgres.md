@@ -1683,9 +1683,13 @@ a regression test.
       default, constraint or non-pinned type is tied to -- every other
       subcommand, a new TOAST table and the role caches a non-superuser's
       permission checks read stop its walk, and a view that depends on a
-      dropped column is not seen: its pg_depend rows count as none), the rule
-      queries of system views (`pg_stat_*`), a join of more than two
-      relations or of a non-catalog, and a two-catalog join's plan where
+      dropped column is not seen: its pg_depend rows count as none), the
+      planning and execution of a system view's query (`pg_stat_*`; its
+      rules and their rewriting are walked), a user's rules other than a
+      view's `_RETURN`, a composite-returning or user function's row type
+      in a view's join, EXECUTE, a PREPARE of anything but a SELECT, a join
+      of more than two relations or of a non-catalog, and a two-catalog
+      join's plan where
       the walk cannot price it (a LIMIT, grouping, an ORDER BY a join key,
       a restriction the catalog estimator does not price, a full index
       scan in the join key's order, a Material inner's lazily read scan,
@@ -1694,8 +1698,12 @@ a regression test.
       rows), a pattern whose fixed prefix
       is not all of it (`^(rpc.*)$`, `LIKE 'rpc_t'`: the range conditions
       and their estimates), ILIKE and
-      `~*`, subqueries, CTEs, windows, PL/pgSQL bodies, and texts over 64
-      KiB. A pattern whose fixed prefix is all of it becoming the index's
+      `~*`, subqueries, CTEs, DISTINCT's and a set operation's sort and
+      grouping operators, USING's equality, an untyped parameter's type
+      (a FROM subquery, an EXISTS, a DISTINCT, a UNION, a JOIN USING and an
+      untyped `$1`, each in a PREPARE, read less here than on a private
+      15.20 cluster, 2026-11-30), windows, PL/pgSQL bodies, and texts over
+      64 KiB. A pattern whose fixed prefix is all of it becoming the index's
       equality, `COLLATE`'s lookups and `pg_table_is_visible` on the rows a
       scan returns are walked since 2026-11-13 (regression tests
       `tests/backlog/test_rp_catalog_reads.py::test_gap[a pattern's exact
@@ -1717,8 +1725,32 @@ a regression test.
       describe query]` and `test_a_catalog_joins_method_decides_its_reads`).
       The side's rows multiply the equality's clamped estimate by
       `pg_table_is_visible`'s selectivity, where PostgreSQL clamps the
-      product once. Measured 2026-11-25: a `pg_stat_*` view 16 counters
-      match, 22 differ.
+      product once. Since 2026-11-30 a view's rules are read and rewritten
+      as PostgreSQL does (`catalog_reads/rewrite.rs`, over the stored
+      `ev_action` trees): each `pg_rewrite` row, the `pg_toast_2618` fetch
+      of an action moved out of line, `AcquireRewriteLocks`' check of every
+      join column, row security and the nested views; and a PREPARE of a
+      SELECT is walked through its rewriting (regression test
+      `test_a_views_rules_are_read_and_rewritten`; a PREPARE of `select 1`
+      from each of the 134 system views this server answers matched a
+      private 15.20 cluster). The trees are built at a process's first use
+      of a system view, if nothing built them before: about 150 ms in a
+      release build on the M1, nearly all of it reading the catalog rows
+      the analysis needs (51 ms after a CREATE VIEW, which shares them).
+      What is left of the gap test's `select ... from pg_stat_user_tables`
+      is its planning and execution, so of the second mark's 23 counters
+      only 2 equal the literal. The plan there, the view's quals pushed
+      down into it: a Subquery Scan over a GroupAggregate over a Sort over
+      a Nested Loop. Its outer side is a Nested Loop Left Join of
+      `pg_class` (Index Scan by relname) to `pg_index` (Index Only Scan of
+      `pg_index_indrelid_index`), its inner a Seq Scan of `pg_namespace`.
+      An EXPLAIN EXECUTE after the PREPARE reads the planning alone, which
+      is how to take it a layer at a time. On a fresh cluster the
+      first run of the scenario reads `pg_index_indrelid_index` as [7, 10,
+      9], and every later one [7, 10, 10], the literal (two private 15.20
+      clusters, each the same): probably the planner's endpoint probe of an
+      all-visible page, not traced. The test runs on a fresh server, so
+      settle which answer it should hold when that counter is modelled.
       Backlog-ID: RP-290
       Verify: tests/backlog/test_rp_catalog_reads.py::test_gap[a statistics view]
 - [ ] **A catalog row DDL other than CREATE TABLE, VIEW or FUNCTION
