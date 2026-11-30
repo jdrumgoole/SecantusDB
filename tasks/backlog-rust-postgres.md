@@ -2847,47 +2847,45 @@ a regression test.
       as an `ExprQual` (`SemiJoin::outer_exprs`).
       Backlog-ID: RP-411
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over a numeric column is a priced hash semi join], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over float8 arithmetic is a hash join over its aggregate]
-- [ ] **A node above an InitPlan's scan is unpriced.** Since
-      RP-440's first slices (2026-11-16) a SELECT over one relation whose WHERE
-      compares columns with uncorrelated FROM-less scalar subqueries plans
-      each as an InitPlan on the top node, as PostgreSQL 15.19 does
-      (`secantus-pgplan/src/initplan.rs`, `$n` printed through
-      `ruleutils::with_init_plans`), and prices a plain Seq Scan over them
-      (`var_eq_non_const`, `DEFAULT_INEQ_SEL`), and a Sort above that scan
-      (keys qualified, as the InitPlan lengthens the range table); a join's
-      ON conjunct of that shape is placed in its side's scan as `Filter: (b =
-      $0)`, inner and LEFT join alike (`initplan::on_init_plans`). Counts
-      over the scan are an Aggregate straight over it, priced
-      (`PgHandler::init_plan_count_agg`), and a Limit (OFFSET included)
-      straight over the scan (`limit_estimate`). Still open: a subquery with a
-      FROM, a correlated one, or a sublink beside any other non-constant
-      qual is still printed inline (`select * from e where b = (select b
-      from k limit 1)`); a join's ON InitPlan is unpriced; other nodes above
-      the scan (a computed sort key) are unpriced. Aggregates grouped
-      straight over the scan, on a table with no index, are hashed and
-      priced (`init_plan_grouped_aggs`: counts since 2026-11-18, `sum`,
-      `avg`, `min`, `max`, `bool_and` / `bool_or` since 2026-11-26, with
-      `get_agg_clause_costs`' shared states and final calls; since
-      2026-11-29 an aggregate of an operator expression, `sum(a + 1)`, its
-      argument priced a row, and a key that is an expression, `upper(b)`
-      or `a % 3`, computed by the scan and priced again a group); an
-      argument with a function call (`sum(length(b))`, which
-      `column_expr_cost` refuses) is not, nor is any grouping over a table
-      with an index (`k`, whose primary key the keys do not lead: 15.20
-      still hashes a Seq Scan, after pricing the Index Scan and Bitmap
-      Heap Scan `a > $0` matches on `k_pkey`, which the server does not
-      cost for a parameter). A SELECT
-      DISTINCT of stored columns straight over the scan, on a table with no
-      index, is hashed and priced since 2026-11-18 (`create_distinct_paths`
-      against a Sort and Unique); over an indexed table, or with an ORDER
-      BY, it is still unpriced. A Limit above a Sort of the scan, the Sort bounded
-      by OFFSET + LIMIT (`cost_sort`'s `limit_tuples`), is priced since
-      2026-11-18. Plain aggregates other than counts over the scan are
-      priced since 2026-11-18 (`plain_agg_estimate`), of an operator
-      expression since 2026-11-29. Measured on private 15.19 and 15.20
-      clusters.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouped sum above an initplan's scan of an indexed table is priced]
+- [ ] **A grouping read sorted above an InitPlan's scan is unpriced.** An
+      uncorrelated FROM-less scalar subquery a column is
+      compared with is an InitPlan (`secantus-pgplan/src/initplan.rs`), and
+      its parameter a clause like any other since 2026-11-30
+      (`WhereClause::Param` in `analyzed_where_with`): an index qual where
+      the column is bare, one bound of a range, a Filter with no statistics
+      where PostgreSQL coerces the column (`initplan::Coercion`). The scan
+      is the path PostgreSQL keeps (`init_plan_scan_path`), analysed or not,
+      on its own and under a Sort, a Limit, a hashed DISTINCT, a plain
+      aggregate and a HashAggregate, over an indexed table too. Still open:
+      (1) A grouping PostgreSQL reads sorted is not drawn: a key the WHERE
+      fixes with an equality needs no Sort (`group by b` with `b = (select
+      'v3'::text)`), few rows are a Sort and GroupAggregate, and a DISTINCT
+      of an index's columns is a Unique over its scan. Each prints zeros.
+      (2) A subquery with a FROM, a correlated one, or a sublink beside any
+      other non-constant qual is still printed inline (`select * from e
+      where b = (select b from k limit 1)`).
+      (3) Unpriced: a join's ON InitPlan, a computed sort key, an argument
+      with a function call (`sum(length(b))`, which `column_expr_cost`
+      refuses), an Incremental Sort, a parameter cast by a call on an
+      indexed column (`n = (select 5)` over a numeric `n`:
+      `genericcostestimate`'s `qual_arg_cost`), pairs of types
+      `initplan::coercion` does not know, and a text column's index, whose
+      correlation is not modelled (a Sort is still priced where the index
+      loses even at a correlation of 1, `PathWant::floor`).
+      Measured on private 15.19 and 15.20 clusters.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by an initplan's equality fixes is a groupaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by over one initplan row is a sorted groupaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a distinct above an initplan's scan in index order is a unique]
       Backlog-ID: RP-440
+- [ ] **A `min` or `max` of an indexed column is an unpriced Aggregate.**
+      `explain select min(a) from k where a > 5` (`k.a` the primary key) is
+      an Aggregate over a Seq Scan at `cost=0.00..0.00`; PostgreSQL 15.20
+      (`preprocess_minmax_aggregates`) makes each such aggregate an
+      InitPlan, a Limit of one row over the index scan (`a IS NOT NULL`
+      added to its Index Cond) under a Result, where every aggregate is one
+      an index orders and that is cheaper. Above another InitPlan's scan
+      (`where a > (select 5)`) the numbering goes on: `InitPlan 2 (returns
+      $1)`; `init_plan_count_agg` leaves it unpriced.
+      Backlog-ID: RP-1494
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a min of an indexed column reads the index's first row]
 - [ ] **A GROUP BY of an expression is unpriced.** With no InitPlan,
       `explain select upper(b), count(*) from e group by upper(b)` over an
       analysed table is a HashAggregate and Seq Scan at `cost=0.00..0.00

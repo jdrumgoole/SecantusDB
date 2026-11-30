@@ -19,8 +19,59 @@ pub struct InitPlan {
     pub field: String,
     /// The comparison, the column on its left.
     pub op: colstats::Op,
+    /// What the operator PostgreSQL resolves coerces.
+    pub coercion: Coercion,
     /// The subquery, planned as EXPLAIN plans it on its own.
     pub plan: Box<Statement>,
+}
+
+/// Which operand of a column's comparison with an InitPlan's output is
+/// coerced by a function (`make_op`'s `make_fn_arguments`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coercion {
+    /// Neither, or one only relabelled (`varchar` as `text`): the clause is
+    /// the column's own, with its statistics and its indexes.
+    None,
+    /// The column: an expression no statistics or plain index is of.
+    Column,
+    /// The parameter: the column's own clause, its operand cast.
+    Param,
+    /// Not modelled.
+    Unknown,
+}
+
+/// The [`Coercion`] of a `column`-typed column compared with a
+/// `param`-typed value: none within one type, or a family whose cross-type
+/// operators a B-tree takes (`integer_ops`, `float_ops`, `datetime_ops`);
+/// of two numeric types PostgreSQL compares in the one that is preferred
+/// or that the other casts to implicitly.
+fn coercion(column: &str, param: &str) -> Coercion {
+    const FAMILIES: [&[i64]; 4] = [
+        &[21, 23, 20],
+        &[700, 701],
+        &[1082, 1114, 1184],
+        // `varchar` has no operators of its own: it is relabelled `text`.
+        &[25, 1043],
+    ];
+    const INTEGERS: &[i64] = &[21, 23, 20];
+    const NUMERIC: i64 = 1700;
+    const FLOAT8: i64 = 701;
+    if column == param {
+        return Coercion::None;
+    }
+    let (Some(c), Some(p)) = (pgtypes::oid_of_name(column), pgtypes::oid_of_name(param)) else {
+        return Coercion::Unknown;
+    };
+    if c == p || FAMILIES.iter().any(|f| f.contains(&c) && f.contains(&p)) {
+        return Coercion::None;
+    }
+    match (c, p) {
+        (c, NUMERIC | FLOAT8) if INTEGERS.contains(&c) => Coercion::Column,
+        (NUMERIC, FLOAT8) => Coercion::Column,
+        (NUMERIC | FLOAT8, p) if INTEGERS.contains(&p) => Coercion::Param,
+        (FLOAT8, NUMERIC) => Coercion::Param,
+        _ => Coercion::Unknown,
+    }
 }
 
 fn conjuncts<'a>(n: &'a pg_query::protobuf::Node, out: &mut Vec<&'a pg_query::protobuf::Node>) {
@@ -149,7 +200,7 @@ pub(crate) fn init_plans_of(
         .map_or(rv.relname.as_str(), |a| a.aliasname.as_str());
     let mut parts = Vec::new();
     conjuncts(w, &mut parts);
-    let mut found: Vec<(&SubLink, String, colstats::Op)> = Vec::new();
+    let mut found: Vec<(&SubLink, (String, String), colstats::Op)> = Vec::new();
     for p in parts {
         let Some(N::AExpr(e)) = p.node.as_ref() else {
             return none;
@@ -162,9 +213,9 @@ pub(crate) fn init_plans_of(
             return none;
         };
         if let (Some(c), Some(sl)) = (column(l, &def, rel), sub(r)) {
-            found.push((sl, c.field(), op));
+            found.push((sl, (c.field(), c.pg_type.clone()), op));
         } else if let (Some(sl), Some(c)) = (sub(l), column(r, &def, rel)) {
-            found.push((sl, c.field(), commuted(op)));
+            found.push((sl, (c.field(), c.pg_type.clone()), commuted(op)));
         } else if !((column(l, &def, rel).is_some() && constant(r))
             || (constant(l) && column(r, &def, rel).is_some()))
         {
@@ -213,7 +264,8 @@ fn on_init_plans(
     leaves(item, &mut rels);
     let mut parts = Vec::new();
     ons(item, &mut parts);
-    let qualified = |n: &pg_query::protobuf::Node| -> Option<String> {
+    // The column's stored field and its type.
+    let qualified = |n: &pg_query::protobuf::Node| -> Option<(String, String)> {
         let Some(N::ColumnRef(c)) = n.node.as_ref() else {
             return None;
         };
@@ -227,9 +279,9 @@ fn on_init_plans(
         }
         let (alias, table) = rels.iter().find(|(a, _)| *a == r.sval)?;
         let def = lookup(table)?;
-        column(n, &def, alias).map(|c| c.field())
+        column(n, &def, alias).map(|c| (c.field(), c.pg_type.clone()))
     };
-    let mut found: Vec<(&SubLink, String, colstats::Op)> = Vec::new();
+    let mut found: Vec<(&SubLink, (String, String), colstats::Op)> = Vec::new();
     for p in parts {
         let Some(N::AExpr(e)) = p.node.as_ref() else {
             continue;
@@ -251,14 +303,14 @@ fn on_init_plans(
 }
 
 fn planned(
-    found: Vec<(&SubLink, String, colstats::Op)>,
+    found: Vec<(&SubLink, (String, String), colstats::Op)>,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<(Vec<SubLink>, Vec<InitPlan>)> {
     let none = Ok((Vec::new(), Vec::new()));
     let mut sublinks = Vec::new();
     let mut plans = Vec::new();
-    for (sl, field, op) in found {
+    for (sl, (field, pg_type), op) in found {
         let e = ExplainStmt {
             query: sl.subselect.clone(),
             options: Vec::new(),
@@ -267,8 +319,20 @@ fn planned(
             Statement::Explain { inner, .. } => inner,
             _ => return none,
         };
+        let coercion = match plan.as_ref() {
+            Statement::SelectConstant(sc) => match sc.columns.as_slice() {
+                [(_, _, t, _)] => coercion(&pg_type, t),
+                _ => Coercion::Unknown,
+            },
+            _ => Coercion::Unknown,
+        };
         sublinks.push(sl.clone());
-        plans.push(InitPlan { field, op, plan });
+        plans.push(InitPlan {
+            field,
+            op,
+            coercion,
+            plan,
+        });
     }
     Ok((sublinks, plans))
 }
@@ -323,6 +387,45 @@ mod tests {
         .unwrap();
         let texts: Vec<&str> = quals.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(texts, ["(a > $0)", "($1 < b)"]);
+        // Each a clause an index on its column takes.
+        let columns: Vec<Option<&str>> = quals.iter().map(|(_, c)| c.as_deref()).collect();
+        assert_eq!(columns, [Some("a"), Some("b")]);
+    }
+
+    /// A column PostgreSQL coerces to compare is no index key (RP-440).
+    #[test]
+    fn a_coerced_column_is_no_index_key() {
+        let q = where_of("select * from e where a = (select 5.0)");
+        let (sublinks, plans) = init_plans_of(&q, &e, &[]).unwrap();
+        assert_eq!(plans[0].coercion, Coercion::Column);
+        let N::SelectStmt(s) = &q else { unreachable!() };
+        let quals = ruleutils::with_init_plans(&sublinks, || {
+            ruleutils::explain_conjuncts(s.where_clause.as_deref().unwrap(), &e("e").unwrap())
+        })
+        .unwrap();
+        assert_eq!(quals, [("((a)::numeric = $0)".to_string(), None)]);
+    }
+
+    /// Which operand each pair of types coerces, as `pg_operator` and
+    /// `pg_cast` resolve it (RP-440).
+    #[test]
+    fn coercions_follow_the_operator() {
+        for (column, param, expected) in [
+            ("int4", "int4", Coercion::None),
+            ("int4", "int8", Coercion::None),
+            ("integer", "int4", Coercion::None),
+            ("varchar", "text", Coercion::None),
+            ("date", "timestamptz", Coercion::None),
+            ("int4", "numeric", Coercion::Column),
+            ("int4", "float8", Coercion::Column),
+            ("numeric", "int4", Coercion::Param),
+            ("numeric", "float8", Coercion::Column),
+            ("float8", "numeric", Coercion::Param),
+            ("int4", "float4", Coercion::Unknown),
+            ("bpchar", "text", Coercion::Unknown),
+        ] {
+            assert_eq!(coercion(column, param), expected, "{column} {param}");
+        }
     }
 
     /// A sublink beside a qual that is neither is left as written.

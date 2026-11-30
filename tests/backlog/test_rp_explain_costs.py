@@ -57,6 +57,15 @@ _INDEXED_TEXT = _ANALYSED + [
     "analyze i",
 ]
 
+# Those, and a table large enough for its indexes to win, yet inside
+# ANALYZE's 30,000-row sample, so its statistics are exact (RP-440).
+_INITPLAN_INDEXED = _ANALYSED + [
+    "create table g (a int primary key, b text, c int)",
+    "insert into g select n, 'v' || (n % 10), n % 1000 from generate_series(1, 20000) n",
+    "create index g_c on g (c)",
+    "analyze g",
+]
+
 # A table whose columns' comparisons lower to several arms (RP-1416).
 _SEVERAL_ARMS = [
     "create table m (c numeric, d timestamp, f float8)",
@@ -14218,7 +14227,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # A grouped sum above an InitPlan's scan of a table with an index the
     # keys do not lead, measured on 15.20 (RP-440).
     "a grouped sum above an initplan's scan of an indexed table is priced": (
-        "RP-440",
+        "RP-440:fixed",
         _ANALYSED,
         "explain select b, sum(a) from k where a > (select 5) group by b",
         [
@@ -14228,6 +14237,263 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
             "  ->  Seq Scan on k  (cost=0.00..17.50 rows=333 width=7)",
             "        Filter: (a > $0)",
+        ],
+    ),
+    # An InitPlan's parameter as an index qual, the paths above its scan,
+    # and what is not drawn yet, measured on 15.20 (RP-440).
+    "an initplan's equality on an indexed column is an index scan": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k where a = (select 5)",
+        [
+            "Index Scan using k_pkey on k  (cost=0.29..8.30 rows=1 width=7)",
+            "  Index Cond: (a = $0)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "an initplan's equality beside another qual keeps it a filter": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k where a = (select 5) and b = 'v3'",
+        [
+            "Index Scan using k_pkey on k  (cost=0.29..8.30 rows=1 width=7)",
+            "  Index Cond: (a = $0)",
+            "  Filter: (b = 'v3'::text)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "an initplan's equality prints last in an index cond": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k where a = (select 5) and a > 3",
+        [
+            "Index Scan using k_pkey on k  (cost=0.29..8.30 rows=1 width=7)",
+            "  Index Cond: ((a > 3) AND (a = $0))",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "an initplan's bound pairs with a constant one": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k where (select 5) < a and a < 50",
+        [
+            "Index Scan using k_pkey on k  (cost=0.29..8.39 rows=5 width=7)",
+            "  Index Cond: ((a > $0) AND (a < 50))",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "two initplans' bounds pair into a range": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from e where a > (select 5) and a < (select 50)",
+        [
+            "Seq Scan on e  (cost=0.02..20.02 rows=5 width=7)",
+            "  Filter: ((a > $0) AND (a < $1))",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  InitPlan 2 (returns $1)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "a column coerced to an initplan's type has no statistics": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k where a = (select 5.0::float8)",
+        [
+            "Seq Scan on k  (cost=0.01..20.01 rows=5 width=7)",
+            "  Filter: ((a)::double precision = $0)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=8)",
+        ],
+    ),
+    "an initplan's equality is a bitmap heap scan": (
+        "RP-440:fixed",
+        _INITPLAN_INDEXED,
+        "explain select * from g where c = (select 5)",
+        [
+            "Bitmap Heap Scan on g  (cost=4.45..56.90 rows=20 width=11)",
+            "  Recheck Cond: (c = $0)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Bitmap Index Scan on g_c  (cost=0.00..4.44 rows=20 width=0)",
+            "        Index Cond: (c = $0)",
+        ],
+    ),
+    "a limit over an initplan's index scan is priced": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k where a = (select 5) limit 1",
+        [
+            "Limit  (cost=0.29..8.30 rows=1 width=7)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = $0)",
+        ],
+    ),
+    "a sort over an initplan's index scan is priced": (
+        "RP-440:fixed",
+        _INITPLAN_INDEXED,
+        "explain select * from g where a = (select 5) order by c",
+        [
+            "Sort  (cost=8.32..8.33 rows=1 width=11)",
+            "  Sort Key: g.c",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Scan using g_pkey on g  (cost=0.29..8.30 rows=1 width=11)",
+            "        Index Cond: (a = $0)",
+        ],
+    ),
+    "an initplan's scan read backwards replaces the sort": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select * from k x where a > (select 5) order by a desc",
+        [
+            "Index Scan Backward using k_pkey on k x  (cost=0.29..19.11 rows=333 width=7)",
+            "  Index Cond: (a > $0)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "a sort stays over an index whose best cost loses": (
+        "RP-440:fixed",
+        _INDEXED_TEXT,
+        "explain select * from i where a > (select 5) order by b",
+        [
+            "Sort  (cost=31.46..32.29 rows=333 width=7)",
+            "  Sort Key: i.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on i  (cost=0.00..17.50 rows=333 width=7)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    "a count over an initplan's index only scan is priced": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select count(*) from k where a = (select 5)",
+        [
+            "Aggregate  (cost=8.30..8.31 rows=1 width=8)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=0)",
+            "        Index Cond: (a = $0)",
+        ],
+    ),
+    "a distinct above an initplan's index scan is priced": (
+        "RP-440:fixed",
+        _INITPLAN_INDEXED,
+        "explain select distinct b from g where a > (select 5)",
+        [
+            "HashAggregate  (cost=253.64..253.74 rows=10 width=3)",
+            "  Group Key: g.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Scan using g_pkey on g  (cost=0.29..236.96 rows=6667 width=3)",
+            "        Index Cond: (a > $0)",
+        ],
+    ),
+    "a grouped sum above an initplan's index scan is priced": (
+        "RP-440:fixed",
+        _INITPLAN_INDEXED,
+        "explain select b, sum(a) from g where a > (select 5) group by b",
+        [
+            "HashAggregate  (cost=270.31..270.41 rows=10 width=11)",
+            "  Group Key: g.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Scan using g_pkey on g  (cost=0.29..236.96 rows=6667 width=7)",
+            "        Index Cond: (a > $0)",
+        ],
+    ),
+    "an initplan's scan of a table never analysed is an index scan": (
+        "RP-440:fixed",
+        _NEVER_ANALYSED,
+        "explain select * from k where a = (select 5)",
+        [
+            "Index Scan using k_pkey on k  (cost=0.16..8.18 rows=1 width=36)",
+            "  Index Cond: (a = $0)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ],
+    ),
+    "a seq scan within the fuzz of an index scan is kept": (
+        "RP-1493:fixed",
+        _ANALYSED,
+        "explain select * from k where a > 667 and b = 'v3'",
+        [
+            "Seq Scan on k  (cost=0.00..20.00 rows=33 width=7)",
+            "  Filter: ((a > 667) AND (b = 'v3'::text))",
+        ],
+    ),
+    "a group by an initplan's equality fixes is a groupaggregate": (
+        "RP-440",
+        _ANALYSED,
+        "explain select b, sum(a) from k where b = (select 'v3'::text) group by b",
+        [
+            "GroupAggregate  (cost=0.01..18.11 rows=10 width=11)",
+            "  Group Key: k.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+            "  ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = $0)",
+        ],
+    ),
+    "a group by over one initplan row is a sorted groupaggregate": (
+        "RP-440",
+        _ANALYSED,
+        "explain select b, count(*) from k where a = (select 5) group by b",
+        [
+            "GroupAggregate  (cost=8.31..8.33 rows=1 width=11)",
+            "  Group Key: k.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Sort  (cost=8.30..8.31 rows=1 width=3)",
+            "        Sort Key: k.b",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=3)",
+            "              Index Cond: (a = $0)",
+        ],
+    ),
+    "a distinct above an initplan's scan in index order is a unique": (
+        "RP-440",
+        _ANALYSED,
+        "explain select distinct a from k where a > (select 5)",
+        [
+            "Unique  (cost=0.29..19.95 rows=333 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..19.10 rows=333 width=4)",
+            "        Index Cond: (a > $0)",
+        ],
+    ),
+    "a min of an expression above an initplan's scan is priced": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select min(a + 1) from e where a > (select 5)",
+        [
+            "Aggregate  (cost=19.18..19.19 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=333 width=4)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    # A min PostgreSQL reads as the index's first row
+    # (`preprocess_minmax_aggregates`), measured on 15.20.
+    "a min of an indexed column reads the index's first row": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(a) from k where a > 5",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan using k_pkey on k  (cost=0.28..48.18 rows=995 width=4)",
+            "                Index Cond: ((a IS NOT NULL) AND (a > 5))",
         ],
     ),
     # A SELECT DISTINCT of two columns hashed above an InitPlan's scan,

@@ -35,7 +35,7 @@ mod sublink_join;
 mod subquery_pullup;
 mod using_on;
 pub use domain_scope::{select_output_domains, select_target_domain};
-pub use initplan::InitPlan;
+pub use initplan::{Coercion, InitPlan};
 pub use join_removal::JoinRemoval;
 pub use sublink_join::{KeyExpr, SemiJoin};
 mod targetlist_size;
