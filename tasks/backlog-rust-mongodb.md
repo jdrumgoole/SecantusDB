@@ -1238,13 +1238,28 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       after it (a `$project` after it puts a projection of the fields it
       reads, plus the local field, under it; a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
-      `$cursor` holding the `$lookup`'s SBE plan),
-      over a query an index serves (`IXSCAN` and `FETCH` under the
-      `EQ_LOOKUP`), and with a dotted `as`; this server explains each as a
-      classic `$cursor` and `$lookup`. Found 2026-11-26 working RM-683, whose builder takes a
-      plain collection scan and stages that hand on whole documents.
+      `$cursor` holding the `$lookup`'s SBE plan), over a sort an index
+      serves, and over a compound or multikey index; this server explains each as a classic `$cursor` and
+      `$lookup`. A query an index serves (the single-field, non-multikey
+      indexes `find_fetch_seek` takes) and a dotted `as` are built since
+      2026-11-30. Measured then, for the rest: a `$project` in front is a
+      `makeBsonObj` project (`PROJECTION_SIMPLE`) under the join; a
+      `$group` in front hands on a `newObj` (not `newBsonObj`); a `$group`
+      after puts `newBsonObj` of the fields it reads, from scan field
+      slots, under the join and reads its keys with `getField` over the
+      joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
+- [ ] **A `$lookup` whose `localField` goes through an array of objects
+      matches nothing.** For `{w: [{y: 1}]}` with `localField: "w.y"`, or
+      `{w: {y: [{b: 1}]}}` with `"w.y.b"`, mongod 8.2.11 joins on each
+      element's value; this server returns an empty `as` (a wrong result,
+      not only an explain difference). The same goes for a `localField`
+      into an earlier `$lookup`'s `as` (`as: "z"`, then
+      `localField: "z.b"`). A path through objects, or to an array of
+      scalars at its end, joins correctly. Found 2026-11-30 working RM-827.
+      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_local_field_through_an_array_of_objects_joins
+      Backlog-ID: RM-904
 - [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which

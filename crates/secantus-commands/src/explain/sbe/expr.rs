@@ -348,15 +348,30 @@ fn set_fields(names: &[String], args: &[Expr], env: &mut Env<'_>) -> Value {
     };
     for (name, value) in names.iter().zip(&args[2..]) {
         match value.eval(env) {
-            Some(v) => {
-                out.insert(name.clone(), v);
-            }
+            Some(v) => set_path(&mut out, name, v),
             None => {
                 out.remove(name);
             }
         }
     }
     Some(Bson::Document(out))
+}
+
+/// Sets the dotted `path` of `out` to `v`: each level under the first is a
+/// `MakeObj(..., Open, NewObj, 0)`, which keeps an object's other fields
+/// and replaces anything else, an array too (measured 8.2.11, RM-827).
+pub(super) fn set_path(out: &mut Document, path: &str, v: Bson) {
+    let Some((head, rest)) = path.split_once('.') else {
+        out.insert(path, v);
+        return;
+    };
+    if let Some(Bson::Document(inner)) = out.get_mut(head) {
+        set_path(inner, rest, v);
+    } else {
+        let mut inner = Document::new();
+        set_path(&mut inner, rest, v);
+        out.insert(head, inner);
+    }
 }
 
 /// `newObj` / `newBsonObj`: the named values, `Nothing` ones left out.

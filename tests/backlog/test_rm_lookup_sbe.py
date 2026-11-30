@@ -251,11 +251,27 @@ def _shapes(client: Any) -> dict:
         "count after": [_join(), {"$count": "n"}],
         "project before": [{"$project": {"a": 1}}, _join()],
         "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
-        "as a dotted path": [_join(**{"as": "z.y"})],
     }
     shapes = {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
-    shapes["match before on an indexed field"] = _top(
-        client, [{"$match": {"a": {"$gt": 1}}}, _join()], _FOREIGN, local_index=[("a", 1)]
+    # The sort an index gives, under the `$lookup`.
+    shapes["a sort an index serves"] = _top(
+        client,
+        [{"$match": {"a": {"$gt": 1}}}, {"$sort": {"a": 1}}, _join()],
+        _FOREIGN,
+        local_index=[("a", 1)],
+    )
+    shapes["a compound index"] = _top(
+        client,
+        [{"$match": {"a": {"$gt": 1}}}, _join()],
+        _FOREIGN,
+        local_index=[("a", 1), ("b", 1)],
+    )
+    shapes["a multikey index"] = _top(
+        client,
+        [{"$match": {"a": {"$gt": 1}}}, _join()],
+        _FOREIGN,
+        local_index=[("a", 1)],
+        local=[{"_id": 1, "a": [1, 2]}, {"_id": 2, "a": 3}],
     )
     return shapes
 
@@ -268,9 +284,142 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     """mongod 8.2.11 runs a `$lookup` in SBE beside a `$project` or
     `$group` before it, a `$project`, `$group` or `$count` after it (a
     `$project` after it puts a projection of the fields it reads under it),
-    over a query an index serves, and with a dotted `as`; this server
-    explains each as a classic `$cursor` and `$lookup`."""
+    and over a sort an index serves; this server explains each as a classic
+    `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
+
+
+def _sbe_run(client: Any, pipeline: list, indexes: tuple = ()) -> Any:
+    """The winning plan and `executionStats` of an SBE explain, the
+    collection UUIDs and the times blanked; `None` when it is classic."""
+    client.drop_database("rm683lk")
+    db = client.rm683lk
+    db.c.insert_many([{"_id": n, "a": n, "b": n, "arr": [{"p": n}]} for n in range(1, 4)])
+    db.d.insert_many(_FOREIGN)
+    for key in indexes:
+        db.c.create_index([key])
+
+    def blank(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: blank(v) for k, v in value.items() if not k.startswith("executionTime")}
+        if isinstance(value, list):
+            return [blank(v) for v in value]
+        if isinstance(value, str):
+            return re.sub(r'@"[0-9a-f-]+"', "@uuid", value)
+        return value
+
+    def run() -> Any:
+        reply = db.command(
+            "explain",
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            verbosity="executionStats",
+        )
+        if reply.get("explainVersion") != "2":
+            return None
+        if "stages" in reply:
+            reply = reply["stages"][0]["$cursor"]
+        return blank([reply["queryPlanner"]["winningPlan"], reply["executionStats"]])
+
+    return mongo_answer(run)
+
+
+def _fetched(client: Any) -> dict:
+    over = {"$match": {"a": {"$gt": 1}}}
+    missing = {"$match": {"a": {"$gt": 1}, "q": {"$exists": False}}}
+    pipelines = {
+        "range": [over, _join()],
+        "residual filter": [{"$match": {"a": {"$gt": 1}, "q": {"$lt": 5}}}, _join()],
+        "residual exists": [missing, _join()],
+        "skip": [over, {"$skip": 1}, _join()],
+        "limit": [over, {"$limit": 1}, _join()],
+        "skip and limit": [{"$match": {"a": {"$gt": 0}}}, {"$skip": 1}, {"$limit": 1}, _join()],
+        "points": [{"$match": {"a": {"$in": [1, 3]}}}, _join()],
+        "no match": [{"$match": {"a": {"$gt": 50}}}, _join()],
+        "two joins": [over, _join(), _join(**{"as": "w"})],
+        "indexed loop join": [missing, _join(foreignField="_id")],
+        "no foreign collection": [over, _join(**{"from": "nope"})],
+        "match after": [_join(), over],
+        "classic after": [over, _join(), {"$addFields": {"k": 1}}],
+        "dotted as": [over, _join(**{"as": "z.y"})],
+    }
+    shapes = {name: _sbe_run(client, p, (("a", 1),)) for name, p in pipelines.items()}
+    shapes["descending index"] = _sbe_run(client, [over, _join()], (("a", -1),))
+    shapes["two candidate indexes"] = _sbe_run(
+        client, [{"$match": {"a": {"$gt": 1}, "b": {"$lt": 9}}}, _join()], (("a", 1), ("b", 1))
+    )
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_over_a_query_an_index_serves_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` in SBE over an `IXSCAN` and `FETCH`
+    (an `nlj` of an `ixseek` and a `seek`, under the query's paging); this
+    server listed a classic `$cursor` and `$lookup` until RM-827. The whole
+    plan text and its `executionStats` are compared."""
+    theirs = _fetched(mongod_rs)
+    assert all(shape[1] is not None for shape in theirs.values())
+    assert _fetched(rust_mongo) == theirs
+
+
+def _dotted(client: Any) -> dict:
+    pipelines = {
+        "two levels": [_join(**{"as": "z.y"})],
+        "three levels": [_join(**{"as": "z.y.x"})],
+        "two under one field": [_join(**{"as": "z.y"}), _join(**{"as": "z.w"})],
+        "under a joined array": [_join(), _join(**{"as": "z.y"})],
+        "over an array, then read": [
+            _join(**{"as": "arr.y"}),
+            _join(localField="arr.y.b", **{"as": "k"}),
+        ],
+        "indexed loop join": [_join(foreignField="_id", **{"as": "z.y"})],
+        "no foreign collection": [_join(**{"from": "nope", "as": "z.y"})],
+    }
+    return {name: _sbe_run(client, p) for name, p in pipelines.items()}
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_with_a_dotted_as_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` whose `as` is a path in SBE, a
+    `MakeObj` per level in its spec; this server listed a classic
+    `$cursor` and `$lookup` until RM-827."""
+    theirs = _dotted(mongod_rs)
+    assert all(shape[1] is not None for shape in theirs.values())
+    assert _dotted(rust_mongo) == theirs
+
+
+def _exists_frames(client: Any) -> dict:
+    filters = {
+        "one": {"q": {"$exists": True}},
+        "negated": {"q": {"$exists": False}},
+        "dotted": {"q.x": {"$exists": True}},
+        "three components": {"q.x.y": {"$exists": True}},
+        "beside a comparison": {"q": {"$exists": False}, "r": {"$lt": 5}},
+        "two": {"q.x": {"$exists": True}, "r": {"$exists": True}},
+    }
+    shapes = {name: _sbe_text(client, [{"$match": f}, _join()]) for name, f in filters.items()}
+    shapes["under a sort"] = _sbe_text(
+        client, [{"$match": filters["dotted"]}, {"$sort": {"a": 1}}, _join()]
+    )
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_over_an_exists_filter_numbers_its_frames_as_mongod(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """After an `$exists` in the query mongod 8.2.11 numbers a `$lookup`'s
+    local-key frames one lower than this server did until RM-827: the
+    `exists` has no lambda for its path's last component."""
+    theirs = _exists_frames(mongod_rs)
+    assert all(shape[1] is not None for shape in theirs.values())
+    assert _exists_frames(rust_mongo) == theirs
 
 
 def _paged(client: Any) -> dict:

@@ -2674,14 +2674,22 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // a group that reads no field counts its keys (RM-072).
             // A fetch with a filter of its own is planned the same way
             // whether or not other plans were tried (RM-695).
-            let seek = (front.lookups.is_empty() && s.skip == 0 && s.limit == 0)
-                .then(|| {
-                    (tried.len() <= 1)
-                        .then(|| count_seek(&plan))
-                        .flatten()
-                        .or_else(|| fetch_seek(&plan))
-                })
-                .flatten();
+            // Under a `$lookup` the query is fetched as a `find`'s is, its
+            // paging with it (RM-827).
+            let seek = if !front.lookups.is_empty() {
+                s.sort
+                    .as_ref()
+                    .is_none_or(Document::is_empty)
+                    .then(|| find_fetch_seek(&plan))
+                    .flatten()
+            } else if s.skip == 0 && s.limit == 0 {
+                (tried.len() <= 1)
+                    .then(|| count_seek(&plan))
+                    .flatten()
+                    .or_else(|| fetch_seek(&plan))
+            } else {
+                None
+            };
             // A fetch's filter is what the index left of the query (RM-695).
             let filter = match &seek {
                 Some(sk) => sk
@@ -2705,6 +2713,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 range: range.map(|(r, _)| r),
             };
             let filtered = s.filter.is_empty() || left_empty || on.filter.is_some();
+            // `fetch_scan` declines a fetch's filter it has no program for.
+            let sought = on.seek.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             let last = front.tail.is_empty() && s.rest.len() == front.pushed;
             if front.lookups.is_empty() {
@@ -2715,7 +2725,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         ((forward_scan || on.range.is_some()) && filtered) || on.seek.is_some()
                     })
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
-            } else if (forward_scan || sorted_scan(s, &plan).is_some()) && filtered {
+            } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
                 let sort = sorted_scan(s, &plan);
                 t.docs(storage)
                     .ok()
