@@ -27,6 +27,32 @@ pub use secantus_core::collation::Collation;
 /// `secantus-commands` stay decoupled from the storage crate's `Hint` type.
 pub type RawHint<'a> = &'a Bson;
 
+/// What a batched delete's staged document takes beyond its BSON, as
+/// mongod's working set member does (`secantus_storage`'s constant of the
+/// same name, which says how it was measured).
+pub const STAGED_DOC_OVERHEAD_BYTES: usize = 136;
+
+/// What ends a batch of a batched delete, each 0 for no limit: the server
+/// parameters `batchedDeletesTargetBatchTimeMS`,
+/// `batchedDeletesTargetBatchDocs` and `batchedDeletesTargetStagedDocBytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedDeleteTargets {
+    pub batch_time_ms: i64,
+    pub batch_docs: i64,
+    pub staged_doc_bytes: i64,
+}
+
+/// mongod 8.2.11's defaults.
+impl Default for BatchedDeleteTargets {
+    fn default() -> Self {
+        Self {
+            batch_time_ms: 5,
+            batch_docs: 10,
+            staged_doc_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
 /// One pull from a write's candidate source
 /// ([`Storage::with_candidate_source`]).
 pub struct Pulled {
@@ -1021,9 +1047,9 @@ pub trait Storage: Send + Sync {
     }
 
     /// Run `f` with an unbounded delete outside a transaction removing its
-    /// matches in batches of `batch`, each in reverse, as mongod's batched
+    /// matches in batches, each in reverse, as mongod's batched
     /// multi-delete does. Default: in the order they were read.
-    fn with_reversed_delete_batches(&self, _batch: usize, f: &mut dyn FnMut()) {
+    fn with_reversed_delete_batches(&self, f: &mut dyn FnMut()) {
         f()
     }
 
@@ -1432,6 +1458,15 @@ pub trait Storage: Send + Sync {
     fn batched_deletes(&self) -> Option<[i64; 5]> {
         None
     }
+
+    /// What ends a batch of a batched delete. Default: mongod's defaults.
+    fn batched_delete_targets(&self) -> BatchedDeleteTargets {
+        BatchedDeleteTargets::default()
+    }
+
+    /// Change what ends a batch of the batched deletes that start from now.
+    /// Default: nothing to set, a backend with no batched delete.
+    fn set_batched_delete_targets(&self, _targets: BatchedDeleteTargets) {}
 
     /// The spill engine's `serverStatus.spillWiredTiger` numbers: the bytes
     /// its tables hold on disk, its version and its statistics,

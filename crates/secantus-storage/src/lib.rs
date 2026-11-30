@@ -4394,13 +4394,10 @@ thread_local! {
     /// The rows the next write on this thread is known to match, each with
     /// the bytes it matched as (`with_matched_rows`).
     static MATCHED_ROWS: RefCell<HashMap<RecordId, Vec<u8>>> = RefCell::new(HashMap::new());
-    /// The batch size a multi-document delete on this thread removes its
-    /// documents in, each batch in reverse (`with_reversed_delete_batches`).
-    /// 0: in the order they were read.
-    static DELETE_BATCH: Cell<usize> = const { Cell::new(0) };
-    /// The `applyOps` group each document of a batched multi-delete belongs
-    /// to, by RecordId (only batches of two or more), for `local.oplog.rs`.
-    static DELETE_GROUPS: RefCell<HashMap<RecordId, i64>> = RefCell::new(HashMap::new());
+    /// Whether a multi-document delete on this thread removes each batch of
+    /// its documents in reverse (`with_reversed_delete_batches`), or in the
+    /// order they were read.
+    static REVERSED_DELETES: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -4625,20 +4622,20 @@ fn note_index_keys(inserted: Option<i64>, deleted: Option<i64>) {
     });
 }
 
-/// Run `f` with an unbounded delete outside a transaction removing its
-/// matches in batches of `batch`, each batch in reverse: mongod's batched
-/// multi-delete. It reads the documents in its plan's order, collects ten at
-/// a time and writes each batch as one `applyOps` holding them last-read
+/// Run `f` with an unbounded delete outside a transaction removing each
+/// batch of its matches in reverse: mongod's batched multi-delete. It reads
+/// the documents in its plan's order, collects them up to its targets
+/// ([`Storage::batched_delete_targets`]) and writes each batch as one `applyOps` holding them last-read
 /// first, so its oplog and change streams see `3, 2, 1` for a delete that
 /// read `1, 2, 3` (measured 8.2.11, RM-077). Restored on return.
-pub fn with_reversed_delete_batches<T>(batch: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(usize);
+pub fn with_reversed_delete_batches<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            DELETE_BATCH.with(|b| b.set(self.0));
+            REVERSED_DELETES.with(|b| b.set(self.0));
         }
     }
-    let _r = Restore(DELETE_BATCH.with(|b| b.replace(batch)));
+    let _r = Restore(REVERSED_DELETES.with(|b| b.replace(true)));
     f()
 }
 
@@ -5724,6 +5721,37 @@ struct BatchedDeletes {
     refetches_due_to_yield: AtomicI64,
 }
 
+/// mongod's `BatchedDeleteStageParams`: what ends a batch of a batched
+/// delete, each 0 for no limit. A statement reads them once, as it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedDeleteTargets {
+    /// `batchedDeletesTargetBatchTimeMS`: how long a batch deletes for
+    /// before it commits, the rest of it following in its own batch.
+    pub batch_time_ms: i64,
+    /// `batchedDeletesTargetBatchDocs`: the documents a batch stages.
+    pub batch_docs: i64,
+    /// `batchedDeletesTargetStagedDocBytes`: what the staged documents
+    /// hold in memory, [`STAGED_DOC_OVERHEAD_BYTES`] each included.
+    pub staged_doc_bytes: i64,
+}
+
+impl Default for BatchedDeleteTargets {
+    fn default() -> Self {
+        Self {
+            batch_time_ms: 5,
+            batch_docs: 10,
+            staged_doc_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
+/// What mongod's batched delete takes each delete, and the entry around
+/// them, to add to its `applyOps` beyond the `_id` elements: a batch stops
+/// before the delete that takes that estimate past 16 MiB. Measured on
+/// 8.2.11 to the byte (2026-11-30): two `_id` elements of 16776448 bytes
+/// together are one batch, of 16776449 two.
+const BATCHED_DELETE_OP_PADDING: usize = 256;
+
 /// `serverStatus.batchedDeletes`, as [`Storage::batched_deletes`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchedDeletesStatus {
@@ -6014,6 +6042,8 @@ pub struct Storage {
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
+    /// What ends its batches, as `setParameter` left it (RM-896).
+    batched_delete_targets: Mutex<BatchedDeleteTargets>,
     /// The replica set's election term (`local.replset.election`'s `term`),
     /// which every oplog entry carries as its `t`. mongod raises it at each
     /// election, one at every start of a one-member set (RM-735).
@@ -9094,6 +9124,7 @@ impl Storage {
             user_write_block: std::sync::RwLock::new(None),
             insert_groups: AtomicI64::new(0),
             batched_deletes: BatchedDeletes::default(),
+            batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
             initiated_now: AtomicBool::new(false),
             stepped_up: AtomicBool::new(false),
@@ -16200,6 +16231,22 @@ impl Storage {
             time_in_batch_millis: c.time_in_batch_millis.load(Ordering::Relaxed),
             refetches_due_to_yield: c.refetches_due_to_yield.load(Ordering::Relaxed),
         }
+    }
+
+    /// What ends a batch of a batched delete (RM-896).
+    pub fn batched_delete_targets(&self) -> BatchedDeleteTargets {
+        *self
+            .batched_delete_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Change what ends a batch of the batched deletes that start from now.
+    pub fn set_batched_delete_targets(&self, targets: BatchedDeleteTargets) {
+        *self
+            .batched_delete_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = targets;
     }
 
     /// The TTL monitor's settings and counters, as `serverStatus` and
@@ -24238,7 +24285,19 @@ impl Storage {
             let session = self.op_session()?;
             pre_post_images_enabled(&session, db, coll)?
         };
-        let batch_docs: usize = if per_document { 1 } else { 10 };
+        let targets = self.batched_delete_targets();
+        // As a read takes them: no document limit is 0, no byte limit the
+        // largest there is.
+        let (batch_docs, batch_bytes) = if per_document {
+            (1, usize::MAX)
+        } else {
+            let limit = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
+            let bytes = match limit(targets.staged_doc_bytes) {
+                0 => usize::MAX,
+                n => n,
+            };
+            (limit(targets.batch_docs), bytes)
+        };
         // mongod's batched delete stages a document in one `work()` call and
         // deletes the batch in a later one, unless the document fills it.
         // Its executor may yield before each call, which abandons the
@@ -24250,16 +24309,9 @@ impl Storage {
         // records pre-images deletes each document in the call that staged
         // it, and tests it once.
         let batched = !per_document;
-        const BATCH_BYTES: usize = 2 * 1024 * 1024;
-        // Each batch of two or more is one `applyOps` entry on mongod.
-        struct ClearGroups;
-        impl Drop for ClearGroups {
-            fn drop(&mut self) {
-                DELETE_GROUPS.with(|g| g.borrow_mut().clear());
-            }
-        }
-        let _clear = ClearGroups;
-        let reversed = DELETE_BATCH.with(Cell::get) > 0;
+        let batch_time = (batched && targets.batch_time_ms > 0)
+            .then(|| Duration::from_millis(targets.batch_time_ms as u64));
+        let reversed = REVERSED_DELETES.with(Cell::get);
         let mut deleted = 0usize;
         // Delete one staged batch, in bounded chunks: last-read first when
         // the caller asked for mongod's order. A chunk commits what it did
@@ -24285,20 +24337,11 @@ impl Storage {
                 .collect();
             if reversed {
                 batch.reverse();
-                if batch.len() > 1 {
-                    let id = self.insert_groups.fetch_add(1, Ordering::Relaxed);
-                    DELETE_GROUPS.with(|g| {
-                        let mut g = g.borrow_mut();
-                        for (rid, _, _) in &batch {
-                            g.insert(rid.clone(), id);
-                        }
-                    });
-                }
             }
             let mut idx = 0usize;
             while idx < batch.len() {
-                // A batch split by its time target resumes in a later
-                // `work()` call, before which the executor may yield.
+                // A batch split by its time target or its entry's size
+                // resumes in a later `work()` call, before which the executor may yield.
                 if idx > 0 && batched {
                     deadline::yield_point().map_err(|_| StorageError::MaxTimeExpired)?;
                 }
@@ -24316,6 +24359,8 @@ impl Storage {
                                 let_vars,
                                 coll_opt,
                                 batched,
+                                batch_time,
+                                reversed,
                             )
                         })
                     })?;
@@ -24340,7 +24385,7 @@ impl Storage {
             // The plan's read, a staged batch at a time, each deleted before
             // the next is read.
             Some(mut source) => loop {
-                let pulled = source.pull(batch_docs, BATCH_BYTES, batched);
+                let pulled = source.pull(batch_docs, batch_bytes, batched);
                 if pulled.stopped {
                     scan_error = Some(StorageError::MaxTimeExpired);
                     break;
@@ -24411,9 +24456,11 @@ impl Storage {
                         }
                         match write_matches(&recordid, &blob, filter, let_vars, coll_opt) {
                             Ok(true) => {
-                                staged_bytes += blob.len();
+                                staged_bytes += blob.len() + STAGED_DOC_OVERHEAD_BYTES as usize;
                                 staged.push((recordid, blob, deadline::yields()));
-                                if staged.len() >= batch_docs || staged_bytes >= BATCH_BYTES {
+                                if (batch_docs > 0 && staged.len() >= batch_docs)
+                                    || staged_bytes >= batch_bytes
+                                {
                                     delete_batch(std::mem::take(&mut staged))?;
                                     staged_bytes = 0;
                                 }
@@ -24449,6 +24496,10 @@ impl Storage {
     /// staged each (it is tested again). Returns `(consumed, deleted, stopped)`:
     /// `stopped` is the error a document another writer changed met when
     /// it was tested again, which ends the delete after this chunk commits.
+    ///
+    /// A `batched` chunk ends where mongod's `_deleteBatch` does: after
+    /// `batch_time`, or before its `applyOps` would be too big. `grouped`:
+    /// what it deleted is logged as one `applyOps`, unless `rids` is one.
     #[allow(clippy::too_many_arguments)]
     fn delete_chunk_txn(
         &self,
@@ -24460,11 +24511,9 @@ impl Storage {
         let_vars: &Vars,
         coll_opt: Option<&Collation>,
         batched: bool,
+        batch_time: Option<Duration>,
+        grouped: bool,
     ) -> Result<(usize, usize, Option<StorageError>)> {
-        // mongod's `BatchedDeleteStage::_deleteBatch` stops a batch once it
-        // has run `batchedDeletesTargetBatchTimeMS` (5 ms), commits what it
-        // deleted and finishes the rest in its next `work()` call (RM-609).
-        const TARGET_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(5);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -24488,16 +24537,23 @@ impl Storage {
         let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
         let mut stopped = None;
         let cur = open_doc_cursor(session, db, coll, None)?;
+        // The estimated size of the batch's `applyOps`.
+        let mut apply_ops_bytes = BATCHED_DELETE_OP_PADDING;
         // The batch's clock starts at its first delete, as mongod's
         // `batchTimer` does: what is looked up above, mongod looks up once
         // as it builds the stage, not in each batch's time.
         let started = std::time::Instant::now();
         for (recordid, scanned, yielded) in rids {
             let recordid = recordid.clone();
-            if deleted >= WRITE_CHUNK_MAX_DOCS || chunk_bytes >= WRITE_CHUNK_MAX_BYTES {
+            // mongod bounds a batch by its targets alone.
+            if !batched && (deleted >= WRITE_CHUNK_MAX_DOCS || chunk_bytes >= WRITE_CHUNK_MAX_BYTES)
+            {
                 break;
             }
-            if batched && consumed > 0 && started.elapsed() >= TARGET_BATCH_TIME {
+            // mongod's `BatchedDeleteStage::_deleteBatch` stops a batch once
+            // it has run its target time, commits what it deleted and
+            // finishes the rest in its next `work()` call (RM-609).
+            if consumed > 0 && batch_time.is_some_and(|t| started.elapsed() >= t) {
                 break;
             }
             consumed += 1;
@@ -24532,6 +24588,16 @@ impl Storage {
                 }
             }
             let doc = decode_doc(&blob)?;
+            let id_doc = encode_id_doc(&doc.get("_id").cloned().unwrap_or(Bson::Null))?;
+            if batched {
+                // The `_id` element: its document less the length and the
+                // terminator.
+                apply_ops_bytes += BATCHED_DELETE_OP_PADDING + id_doc.len().saturating_sub(5);
+                if deleted > 0 && apply_ops_bytes > MAX_BSON_OBJECT_SIZE {
+                    consumed -= 1;
+                    break;
+                }
+            }
             // Doc row first, entries after — see prune_ttl for the lock-free
             // reader ordering rationale.
             cur.reset()?;
@@ -24557,13 +24623,7 @@ impl Storage {
             // with the doc size (each removal dirties an entry page).
             chunk_bytes += blob.len();
             if oplog_on {
-                let id_doc = encode_id_doc(&doc.get("_id").cloned().unwrap_or(Bson::Null))?;
-                let mut entry = Self::oplog_entry_crud("d", &ns, ui.as_deref(), &id_doc, &id_doc)?;
-                if let Some(g) = DELETE_GROUPS.with(|g| g.borrow().get(&recordid).copied()) {
-                    let mut bg = bson::RawDocumentBuf::new();
-                    bg.append("g", g);
-                    entry.append("bg", bg);
-                }
+                let entry = Self::oplog_entry_crud("d", &ns, ui.as_deref(), &id_doc, &id_doc)?;
                 oplog_entries.push(OplogEntry::Raw(entry));
                 pre_images.push(if preimages_on {
                     chunk_bytes += blob.len();
@@ -24571,6 +24631,19 @@ impl Storage {
                 } else {
                     None
                 });
+            }
+        }
+        // mongod groups a batch's deletes into one `applyOps` when it starts
+        // with more than one document staged, even if it is then cut after
+        // one; a document staged alone is a plain delete (8.2.11, 2026-11-30).
+        if grouped && rids.len() > 1 {
+            let id = self.insert_groups.fetch_add(1, Ordering::Relaxed);
+            for entry in &mut oplog_entries {
+                if let OplogEntry::Raw(entry) = entry {
+                    let mut bg = bson::RawDocumentBuf::new();
+                    bg.append("g", id);
+                    entry.append("bg", bg);
+                }
             }
         }
         if oplog_on && !oplog_entries.is_empty() {

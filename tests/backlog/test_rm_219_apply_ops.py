@@ -476,8 +476,17 @@ def _delete_batches(client: Any) -> list:
 def test_oplog_batched_delete_is_apply_ops(rust_mongo: Any, mongod_rs: Any) -> None:  # noqa: F811
     """mongod 8.2.11 logs a multi-document delete in batches of ten, each
     one `applyOps` holding its deletes last-read first, a batch of one as a
-    plain delete."""
-    assert _delete_batches(rust_mongo) == _delete_batches(mongod_rs)
+    plain delete. The batches' time target is off on both servers, so a
+    loaded machine cannot cut one short (RM-896)."""
+    budget = "batchedDeletesTargetBatchTimeMS"
+    answers = []
+    for client in (rust_mongo, mongod_rs):
+        client.admin.command({"setParameter": 1, budget: 0})
+        try:
+            answers.append(_delete_batches(client))
+        finally:
+            client.admin.command({"setParameter": 1, budget: 5})
+    assert answers[0] == answers[1]
 
 
 def _find_and_modify_retry(client: Any) -> list:

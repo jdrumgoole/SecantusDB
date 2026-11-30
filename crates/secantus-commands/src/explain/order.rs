@@ -2442,6 +2442,7 @@ fn streamed<T>(
         keys_examined,
         docs_examined,
         run: read.profiled.then(|| super::stream::WriteRun {
+            delete_batch_docs: storage.batched_delete_targets().batch_docs,
             read: read
                 .stream
                 .report_with(write_read(&read.plan), Default::default()),
@@ -2458,16 +2459,12 @@ fn streamed<T>(
     }
 }
 
-/// How many documents mongod's batched multi-delete collects before it
-/// writes them, last-read first, as one `applyOps` (measured 8.2.11).
-pub(crate) const DELETE_BATCH: usize = 10;
-
 /// Run `f`, an unbounded delete through `storage`, removing its matches in
-/// mongod's batches: [`DELETE_BATCH`] at a time, each in reverse.
+/// mongod's batches (`Storage::batched_delete_targets`), each in reverse.
 pub(crate) fn in_delete_batches<T>(storage: &dyn Storage, f: impl FnOnce() -> T) -> T {
     let mut f = Some(f);
     let mut out = None;
-    storage.with_reversed_delete_batches(DELETE_BATCH, &mut || {
+    storage.with_reversed_delete_batches(&mut || {
         if let Some(run) = f.take() {
             out = Some(run());
         }
@@ -3074,6 +3071,7 @@ pub(crate) fn write_selection(
             docs_examined: n,
             summary,
             run: crate::profiler::profiled().then(|| super::stream::WriteRun {
+                delete_batch_docs: storage.batched_delete_targets().batch_docs,
                 plan: plan.clone(),
                 read: None,
                 examined: n,
@@ -3099,6 +3097,7 @@ pub(crate) fn write_selection(
     let profiled = crate::profiler::profiled();
     let run = |stream: &super::stream::Stream| {
         profiled.then(|| super::stream::WriteRun {
+            delete_batch_docs: storage.batched_delete_targets().batch_docs,
             plan: plan.clone(),
             read: stream.report_with(read, Default::default()),
             examined: 0,

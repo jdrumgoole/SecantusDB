@@ -1132,8 +1132,8 @@ impl CmdStorage for StorageAdapter {
         })
     }
 
-    fn with_reversed_delete_batches(&self, batch: usize, f: &mut dyn FnMut()) {
-        secantus_storage::with_reversed_delete_batches(batch, f)
+    fn with_reversed_delete_batches(&self, f: &mut dyn FnMut()) {
+        secantus_storage::with_reversed_delete_batches(f)
     }
 
     fn query_implies_partial(&self, query: &Document, partial: &Document) -> bool {
@@ -1575,6 +1575,24 @@ impl CmdStorage for StorageAdapter {
             s.time_in_batch_millis,
             s.refetches_due_to_yield,
         ])
+    }
+
+    fn batched_delete_targets(&self) -> secantus_commands::storage::BatchedDeleteTargets {
+        let t = self.inner.batched_delete_targets();
+        secantus_commands::storage::BatchedDeleteTargets {
+            batch_time_ms: t.batch_time_ms,
+            batch_docs: t.batch_docs,
+            staged_doc_bytes: t.staged_doc_bytes,
+        }
+    }
+
+    fn set_batched_delete_targets(&self, t: secantus_commands::storage::BatchedDeleteTargets) {
+        self.inner
+            .set_batched_delete_targets(secantus_storage::BatchedDeleteTargets {
+                batch_time_ms: t.batch_time_ms,
+                batch_docs: t.batch_docs,
+                staged_doc_bytes: t.staged_doc_bytes,
+            });
     }
 
     fn spill_engine_status(

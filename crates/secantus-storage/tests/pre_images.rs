@@ -126,7 +126,7 @@ fn a_delete_many_s_pre_images_are_one_per_entry() {
         recording(st);
         let docs: Vec<Vec<u8>> = (1..=3).map(|i| enc(&doc! {"_id": i, "v": i})).collect();
         st.insert("app", "c", docs, true).unwrap();
-        secantus_storage::with_reversed_delete_batches(10, || {
+        secantus_storage::with_reversed_delete_batches(|| {
             st.delete_matching(
                 "app",
                 "c",
@@ -191,7 +191,7 @@ fn a_failing_delete_many_over_pre_images_keeps_what_it_deleted() {
                 })
                 .collect();
             st.insert("app", coll, docs, true).unwrap();
-            secantus_storage::with_reversed_delete_batches(10, || {
+            secantus_storage::with_reversed_delete_batches(|| {
                 st.delete_matching(
                     "app",
                     coll,
