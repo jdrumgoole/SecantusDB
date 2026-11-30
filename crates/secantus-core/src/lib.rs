@@ -43,6 +43,7 @@ pub mod keystring;
 pub mod logtime;
 pub mod memlimit;
 pub mod oid;
+pub mod passed;
 pub mod projection;
 pub mod query;
 pub mod rawstr;
