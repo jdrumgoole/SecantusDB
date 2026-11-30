@@ -58,6 +58,8 @@ pub(crate) enum Expr {
     TypeMatch(Box<Expr>, u32),
     /// `ENumericConvert` to int32: `convert ( e, int32)`.
     ConvertInt32(Box<Expr>),
+    /// `ENumericConvert` to int64: `convert ( e, int64)`.
+    ConvertInt64(Box<Expr>),
     /// A slot the plan's environment binds to an `InList` (an `$in`'s
     /// values, in the order the command gave them): prints `sN`.
     InList(Slot, Vec<Bson>),
@@ -121,7 +123,10 @@ impl Expr {
                 bind.collect_lists(out);
                 body.collect_lists(out);
             }
-            Expr::Not(e) | Expr::TypeMatch(e, _) | Expr::ConvertInt32(e) => e.collect_lists(out),
+            Expr::Not(e)
+            | Expr::TypeMatch(e, _)
+            | Expr::ConvertInt32(e)
+            | Expr::ConvertInt64(e) => e.collect_lists(out),
             Expr::Lambda { body, .. } => body.collect_lists(out),
             Expr::Slot(_)
             | Expr::Local { .. }
@@ -249,6 +254,16 @@ fn core_add(a: &Bson, b: &Bson) -> Value {
         &Bson::Document(bson::doc! { "$add": [
             { "$literal": a.clone() }, { "$literal": b.clone() }
         ] }),
+        &secantus_core::vars::Vars::new(),
+    )
+    .ok()
+}
+
+/// `$trunc` of a decimal, as the expression engine truncates it.
+fn core_trunc(v: &Bson) -> Value {
+    secantus_core::expressions::evaluate(
+        &Document::new(),
+        &Bson::Document(bson::doc! { "$trunc": { "$literal": v.clone() } }),
         &secantus_core::vars::Vars::new(),
     )
     .ok()
@@ -507,6 +522,16 @@ impl Expr {
                 }
                 _ => None,
             },
+            // Lossless: Nothing for a fraction, a NaN or a value outside
+            // the int64 range.
+            Expr::ConvertInt64(e) => match e.eval(env)? {
+                Bson::Double(d) if d.fract() != 0.0 => None,
+                d @ Bson::Decimal128(_) => secantus_core::decimal_to_i64_exact(&d).map(Bson::Int64),
+                v => secantus_core::query::mod_int(&v)
+                    .ok()
+                    .flatten()
+                    .map(Bson::Int64),
+            },
             Expr::InList(_, values) => Some(Bson::Array(values.clone())),
             // Read only by the `makeBsonObj` it is the spec of.
             Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::AddSpec { .. } => None,
@@ -564,6 +589,14 @@ impl Expr {
             // `getArraySize(v)`: Nothing for a value that is not an array.
             "getArraySize" => match args[0].eval(env)? {
                 Bson::Array(items) => i32::try_from(items.len()).ok().map(Bson::Int32),
+                _ => None,
+            },
+            // `trunc(v)`: a number toward zero in its own type, Nothing for
+            // anything else.
+            "trunc" => match args[0].eval(env)? {
+                n @ (Bson::Int32(_) | Bson::Int64(_)) => Some(n),
+                Bson::Double(d) => Some(Bson::Double(d.trunc())),
+                d @ Bson::Decimal128(_) => core_trunc(&d),
                 _ => None,
             },
             // `isMember(v, inList)`: `v` equals one of the list's values

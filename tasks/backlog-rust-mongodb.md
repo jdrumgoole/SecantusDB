@@ -1976,11 +1976,9 @@ What is left, all on the RUST MongoDB server:
       / `coscan` plan over a collection that does not exist, and an
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28), and a
-      `$type` and a `$size` (and the `$not` of either, since 2026-11-30). Still the
+      `$type`, a `$size` and a `$mod` (and the `$not` of each, since 2026-11-30). Still the
       classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`,
-      a regex, a `$mod` (measured 2026-11-30, the leaf traversed:
-      `((mod(convert ( trunc(move(l2.0)), int64), 2ll) == 1ll) ?: false)`;
-      mongod keeps the `$bits*` tests classic too), the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
+      a regex (mongod keeps the `$bits*` tests classic too), the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
       that reads a field; the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field

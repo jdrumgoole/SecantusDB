@@ -30,6 +30,7 @@
 //! A `$type` is a `typeMatch` against the mask of its types and a `$size` a
 //! comparison of `getArraySize`; a `$size`, and a `$type` that takes
 //! arrays, reads its last field whole, as `$exists` does (2026-11-30).
+//! A `$mod` compares `mod` of the value truncated to an int64 (2026-11-30).
 //! Anything else returns `None` and the pipeline is explained classically.
 
 use super::expr::{code_mask, BinOp, Expr, Slot};
@@ -58,6 +59,9 @@ enum Test {
     Type(u32),
     /// `$size`: `((getArraySize(v) == n) ?: false)`.
     Size(i32),
+    /// `$mod`, its divisor and remainder:
+    /// `((mod(convert ( trunc(v), int64), dll) == rll) ?: false)`.
+    Mod(i64, i64),
 }
 
 /// `getBSONTypeMask(Array)`.
@@ -72,7 +76,7 @@ impl Test {
         match self {
             Test::Exists | Test::Size(_) => true,
             Test::Type(mask) => mask & ARRAY_MASK != 0,
-            Test::Compare(..) | Test::In(_) | Test::Null => false,
+            Test::Compare(..) | Test::In(_) | Test::Null | Test::Mod(..) => false,
         }
     }
 }
@@ -282,7 +286,9 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         };
         let (n, v) = inner.iter().next().filter(|_| inner.len() == 1)?;
         // and the `$not: {$in}` a `$nin` of two or more values becomes.
-        if op_of(n).is_none() && !matches!(n.as_str(), "$exists" | "$in" | "$type" | "$size") {
+        if op_of(n).is_none()
+            && !matches!(n.as_str(), "$exists" | "$in" | "$type" | "$size" | "$mod")
+        {
             return None;
         }
         (name, value, negated) = (n, v, true);
@@ -307,6 +313,17 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         return Some(Leaf {
             path: parts,
             test: Test::Size(value.as_i32()?),
+            negated,
+        });
+    }
+    if name == "$mod" {
+        // The `parsedQuery` holds both as int64s.
+        let [Bson::Int64(divisor), Bson::Int64(remainder)] = value.as_array()?.as_slice() else {
+            return None;
+        };
+        return (*divisor != 0).then_some(Leaf {
+            path: parts,
+            test: Test::Mod(*divisor, *remainder),
             negated,
         });
     }
@@ -536,6 +553,10 @@ impl Filter {
                     let mask = *mask;
                     Box::new(move |v| type_test(v, mask))
                 }
+                Test::Mod(divisor, remainder) => {
+                    let (divisor, remainder) = (*divisor, *remainder);
+                    Box::new(move |v| mod_test(v, divisor, remainder))
+                }
                 Test::Exists | Test::Size(_) => {
                     unreachable!("a leaf read whole is built above")
                 }
@@ -571,6 +592,19 @@ fn size_test(v: Expr, n: i32) -> Expr {
             BinOp::Eq,
             Expr::func("getArraySize", vec![v]),
             Expr::Const(Some(Bson::Int32(n))),
+        ),
+        Expr::Const(Some(Bson::Boolean(false))),
+    )
+}
+
+/// `((mod(convert ( trunc(v), int64), dll) == rll) ?: false)`.
+fn mod_test(v: Expr, divisor: i64, remainder: i64) -> Expr {
+    let whole = Expr::ConvertInt64(Box::new(Expr::func("trunc", vec![v])));
+    Expr::fill_empty(
+        Expr::bin(
+            BinOp::Eq,
+            Expr::func("mod", vec![whole, Expr::Int64(divisor)]),
+            Expr::Int64(remainder),
         ),
         Expr::Const(Some(Bson::Boolean(false))),
     )
@@ -974,6 +1008,26 @@ mod tests {
             ),
             "(((getArraySize(s3) == 1) ?: false) && traverseF(s3, lambda(l3.0) { \
              (typeMatch(move(l3.0), 65536) ?: false) }, false))"
+        );
+    }
+
+    /// A `$mod` takes the remainder of the value truncated to an int64;
+    /// measured against mongod 8.2.11 on 2026-11-30 (RM-071).
+    #[test]
+    fn mod_is_built() {
+        assert_eq!(
+            text(doc! { "a": { "$mod": [-2_i64, 1_i64] } }, &[("a", 3)]),
+            "traverseF(s3, lambda(l2.0) { ((mod(convert ( trunc(move(l2.0)), int64), -2ll) == \
+             1ll) ?: false) }, false)"
+        );
+        assert_eq!(
+            text(
+                doc! { "d.e": { "$not": { "$mod": [2_i64, 1_i64] } } },
+                &[("d", 3)]
+            ),
+            "!(traverseF(s3, lambda(l3.0) { traverseF(getField(move(l3.0), \"e\"), lambda(l4.0) \
+             { ((mod(convert ( trunc(move(l4.0)), int64), 2ll) == 1ll) ?: false) }, false) }, \
+             false))"
         );
     }
 

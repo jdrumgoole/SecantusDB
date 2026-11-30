@@ -2482,7 +2482,7 @@ fn op_elem_match(values: &[Cand], cond: &Bson, field: &str) -> R {
 /// Decimal128 defers to Python — `int(Decimal(...))` is exact to 34 digits,
 /// which an `f64` truncation can't reproduce (the project's standing
 /// Decimal128 precision-parity deferral).
-fn mod_int(val: &Bson) -> Result<Option<i64>, Fallback> {
+pub fn mod_int(val: &Bson) -> Result<Option<i64>, Fallback> {
     Ok(match val {
         Bson::Int32(n) => Some(*n as i64),
         Bson::Int64(n) => Some(*n),
