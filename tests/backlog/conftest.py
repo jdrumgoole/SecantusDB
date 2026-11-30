@@ -275,6 +275,13 @@ def mongod_rs_no_yield() -> Iterator[Any]:
     yield from _replica_set("internalQueryExecYieldPeriodMS=86400000")
 
 
+@pytest.fixture
+def mongod_rs_failpoints() -> Iterator[Any]:
+    """`mongod_rs` with test commands on, for `configureFailPoint`; not
+    shared, as a failpoint left on would reach another test."""
+    yield from _replica_set("enableTestCommands=1")
+
+
 def _replica_set(*parameters: str) -> Iterator[Any]:
     """A throwaway single-node replica set, with `parameters` set."""
     from tests.mongod_reference import MONGOD, _host_port, _start_mongod, _stop_mongod

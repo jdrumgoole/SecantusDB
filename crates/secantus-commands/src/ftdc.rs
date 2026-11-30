@@ -205,10 +205,10 @@ fn coll_stats(ctx: &mut CommandContext, host: &Bson, db: &str, coll: &str) -> Ha
 /// The transport layer's FTDC counters (mongod's `appendStatsForFTDC`):
 /// each listener's socket backlog queue depth, then the connections it
 /// discarded because their client had already disconnected. This server
-/// lists one listener, its TCP socket, and does not measure the depth (0,
-/// as on macOS mongod; RM-690 keeps mongod's Linux measurement and its
-/// Unix domain socket). `crate::accepted` has the discarding.
+/// lists one listener, its TCP socket (RM-690 keeps mongod's Unix domain
+/// socket). `crate::accepted` has the depth and the discarding.
 fn transport_layer_stats(ctx: &CommandContext) -> Document {
+    let depth = ctx.server_params.as_ref().map_or(0, |p| p.backlog_depth());
     let listeners: Vec<Bson> = ctx
         .server_address
         .iter()
@@ -217,7 +217,7 @@ fn transport_layer_stats(ctx: &CommandContext) -> Document {
                 true => format!("[{host}]:{port}"),
                 false => format!("{host}:{port}"),
             };
-            Bson::Document(doc! {address: 0_i32})
+            Bson::Document(doc! {address: depth})
         })
         .collect();
     doc! {
@@ -354,11 +354,12 @@ mod tests {
         );
         let params = std::sync::Arc::new(crate::params::ServerParams::new());
         params.count_discarded_connection();
+        params.set_backlog_depth(7);
         ctx.server_params = Some(params);
         ctx.server_address = Some(("::1".to_string(), 27017));
         let stats = transport_layer_stats(&ctx);
         let depths = stats.get_array("listenerSocketBacklogQueueDepths").unwrap();
-        assert_eq!(depths[0], Bson::Document(doc! {"[::1]:27017": 0_i32}));
+        assert_eq!(depths[0], Bson::Document(doc! {"[::1]:27017": 7_i32}));
         assert_eq!(stats.get_i64("connsDiscardedDueToClientDisconnect"), Ok(1));
     }
 

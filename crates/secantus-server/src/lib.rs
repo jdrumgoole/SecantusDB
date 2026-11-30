@@ -24,6 +24,7 @@ pub mod service;
 
 pub use config::{ConfigOverrides, ResolvedConfig};
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -800,45 +801,97 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     Ok((listeners, skipped))
 }
 
-fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
-    let mut reaped = std::time::Instant::now();
-    let mut sessions_refreshed = std::time::Instant::now();
-    while !shared.stop.load(Ordering::SeqCst) {
+/// The periodic work the listener's thread does between accepts, and while
+/// a failpoint holds one.
+struct Housekeeping {
+    reaped: Cell<std::time::Instant>,
+    sessions_refreshed: Cell<std::time::Instant>,
+}
+
+impl Housekeeping {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            reaped: Cell::new(now),
+            sessions_refreshed: Cell::new(now),
+        }
+    }
+
+    fn run_if_due(&self, shared: &Shared) {
         // A transaction nobody ends is aborted when its lifetime runs out,
         // whether or not another request ever touches the registry: a writer
         // blocked on one of its documents is waiting for exactly that.
-        if reaped.elapsed() >= Duration::from_secs(1) {
-            reaped = std::time::Instant::now();
-            shared.transactions.reap();
-            // mongod's logical session cache refreshes and reaps every
-            // `logicalSessionRefreshMillis`. A failure is logged, as
-            // mongod logs a failed refresh, and the next run tries again.
-            if let Err(e) = secantus_commands::logical_sessions::run_if_due(
-                shared.storage.as_ref(),
-                &shared.server_params,
-                Some(&shared.cursors),
-                Some(&shared.transactions),
-                &mut sessions_refreshed,
-            ) {
-                shared.logs.log(
-                    LogEntry::new(
-                        "W",
-                        "CONTROL",
-                        20710,
-                        "LogicalSessionCacheRefresh",
-                        "Failed to refresh session cache, will try again at the next refresh interval",
-                    )
-                    .attr(doc! {"error": format!("{e:?}")}),
-                );
-            }
+        if self.reaped.get().elapsed() < Duration::from_secs(1) {
+            return;
         }
+        self.reaped.set(std::time::Instant::now());
+        shared.transactions.reap();
+        // mongod's logical session cache refreshes and reaps every
+        // `logicalSessionRefreshMillis`. A failure is logged, as
+        // mongod logs a failed refresh, and the next run tries again.
+        let mut sessions_refreshed = self.sessions_refreshed.get();
+        if let Err(e) = secantus_commands::logical_sessions::run_if_due(
+            shared.storage.as_ref(),
+            &shared.server_params,
+            Some(&shared.cursors),
+            Some(&shared.transactions),
+            &mut sessions_refreshed,
+        ) {
+            shared.logs.log(
+                LogEntry::new(
+                    "W",
+                    "CONTROL",
+                    20710,
+                    "LogicalSessionCacheRefresh",
+                    "Failed to refresh session cache, will try again at the next refresh interval",
+                )
+                .attr(doc! {"error": format!("{e:?}")}),
+            );
+        }
+        self.sessions_refreshed.set(sessions_refreshed);
+    }
+}
+
+fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
+    use secantus_commands::failpoints::{HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT};
+    let housekeeping = Housekeeping::new();
+    let pause = |name: &str| {
+        if let Some(failpoints) = &shared.failpoints {
+            failpoints.pause_while_set(name, || {
+                housekeeping.run_if_due(&shared);
+                shared.stop.load(Ordering::SeqCst)
+            });
+        }
+    };
+    // Whether each listener's accept has started and has no connection yet.
+    let mut started = vec![false; listeners.len()];
+    while !shared.stop.load(Ordering::SeqCst) {
+        housekeeping.run_if_due(&shared);
         // Every listener is polled in turn; the loop sleeps only when none
         // had a connection waiting.
         let mut idle = true;
-        for listener in &listeners {
+        for (i, listener) in listeners.iter().enumerate() {
+            // mongod starts an accept once and waits in it; polling it again
+            // is the same accept, so it measures nothing again. FTDC lists
+            // the first listener.
+            if !started[i] {
+                pause(HANG_BEFORE_ACCEPT);
+                #[cfg(target_os = "linux")]
+                if i == 0 {
+                    match secantus_commands::accepted::backlog_depth(std::os::fd::AsFd::as_fd(
+                        listener,
+                    )) {
+                        Ok(depth) => shared.server_params.set_backlog_depth(depth),
+                        Err(e) => eprintln!("cannot read the listener's backlog depth: {e}"),
+                    }
+                }
+                started[i] = true;
+            }
             match listener.accept() {
                 Ok((stream, peer)) => {
                     idle = false;
+                    started[i] = false;
+                    pause(HANG_DURING_ACCEPT);
                     // mongod's pessimistic check, which only its Linux build
                     // makes: a client that left while it queued gets no
                     // thread, connection id or log line.

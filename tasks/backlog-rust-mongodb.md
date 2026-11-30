@@ -1354,7 +1354,8 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       every `diagnosticDataCollectionMetadataCaptureFrequency` samples.
       Since 2026-11-30 Linux also discards and counts the connections
       whose client left before they were accepted, under
-      `pessimisticConnectivityCheckForAcceptedConnections`. Open, probed
+      `pessimisticConnectivityCheckForAcceptedConnections`, and measures
+      the TCP listener's backlog depth as each accept starts. Open, probed
       2026-11-30 on Linux arm64 mongod 8.2.11 (the `mongo:8.2.11` image):
       - Linux mongod's FTDC `serverStatus` has a `tcmalloc` section, its
         own allocator's counters, and this server's has none, on any
@@ -1367,13 +1368,20 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         does not listen on one. mongod opens it by default, so building it
         changes what every server start, the embedded ones included, puts
         in `/tmp`: a decision for Joe, not yet sized or asked.
-      - The backlog depth is 0 here. No probe made Linux mongod report
-        another value: it said 0 with connections queued behind an accept
-        hung by `asioTransportLayerHangDuringAcceptCallback` or
-        `asioTransportLayerHangBeforeAcceptCallback`, and after they
-        drained. When it measures the depth is not known.
-      Verify: none -- this server has no tcmalloc and no Unix domain socket listener (a decision for Joe), and no probe made mongod report a backlog depth other than 0
+      Verify: none -- this server has no tcmalloc and no Unix domain socket listener (a decision for Joe)
       Backlog-ID: RM-690
+- [ ] **`secantusd-mdb` does not build on Linux arm64 with GCC's default
+      flags.** On Ubuntu 24.04 arm64 (GCC 13), `cargo build --bin
+      secantusd-mdb` fails compiling the vendored snappy in
+      `secantus-compressors`: `arm_acle.h: inlining failed in call to
+      'always_inline' '__crc32cw': target specific option mismatch`. With
+      `CFLAGS` and `CXXFLAGS` set to `-march=armv8.2-a` it builds. Not
+      checked: which of `build_linux_aarch64`'s settings asks for the CRC
+      instructions, and the smallest flag that satisfies it. Neither
+      released platform (Linux x86_64, macOS arm64) is affected.
+      Found while working RM-690, 2026-11-30.
+      Verify: none -- a build failure on Linux arm64, which neither CI nor this Mac builds on
+      Backlog-ID: RM-921
 - [ ] **`serverStatus` gives no `opLatencies` histograms.** mongod 8.2.11
       answers `opLatencies: {histograms: true}` (and FTDC's sample, with
       `diagnosticDataCollectionEnableLatencyHistograms` on) with a

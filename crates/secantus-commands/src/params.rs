@@ -414,6 +414,9 @@ pub struct ServerParams {
     /// The accepted connections discarded because their client had left
     /// (`crate::accepted`, RM-690).
     conns_discarded: std::sync::atomic::AtomicI64,
+    /// The TCP listener's backlog depth when its last accept started
+    /// (`crate::accepted::backlog_depth`, RM-690).
+    backlog_depth: std::sync::atomic::AtomicI32,
     /// mongod's ingress admission control, which every command passes
     /// through (RM-355).
     ingress_admission: crate::admission::ingress::IngressAdmissionController,
@@ -583,6 +586,18 @@ impl ServerParams {
     /// `connsDiscardedDueToClientDisconnect`).
     pub fn discarded_connections(&self) -> i64 {
         self.conns_discarded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Keep the TCP listener's backlog depth, measured as an accept starts.
+    pub fn set_backlog_depth(&self, depth: i32) {
+        self.backlog_depth
+            .store(depth, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The depth last measured (FTDC's `listenerSocketBacklogQueueDepths`).
+    pub fn backlog_depth(&self) -> i32 {
+        self.backlog_depth
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

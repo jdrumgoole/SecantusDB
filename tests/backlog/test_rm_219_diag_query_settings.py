@@ -815,6 +815,67 @@ def test_the_pessimistic_check_discards_departed_clients(
     assert ours == theirs
 
 
+def _backlog_depths(address: tuple) -> list:
+    """The TCP listener's backlog depth in FTDC as seven clients queue behind
+    an accept: held during the first, then before the second, then during
+    the second, and once they have drained. The client polls, so that it
+    opens no connection of its own while accepts are held."""
+    during = "asioTransportLayerHangDuringAcceptCallback"
+    before = "asioTransportLayerHangBeforeAcceptCallback"
+    out, clients = [], []
+    with pymongo.MongoClient(
+        *address, directConnection=True, maxPoolSize=1, serverMonitoringMode="poll"
+    ) as client:
+        admin = client.admin
+
+        def hold(name: str, mode: str) -> None:
+            admin.command("configureFailPoint", name, mode=mode)
+
+        def depth() -> None:
+            time.sleep(1)
+            stats = _latest_sample(client)["transportLayerStats"]
+            ((_, value),) = stats["listenerSocketBacklogQueueDepths"][-1].items()
+            out.append((type(value).__name__, value))
+
+        admin.command("ping")
+        time.sleep(1)
+        try:
+            hold(during, "alwaysOn")
+            clients = [socket.create_connection(address, timeout=5) for _ in range(8)]
+            depth()
+            hold(before, "alwaysOn")
+            hold(during, "off")
+            depth()
+            hold(during, "alwaysOn")
+            hold(before, "off")
+            depth()
+            hold(during, "off")
+            depth()
+        finally:
+            hold(during, "off")
+            hold(before, "off")
+            for s in clients:
+                s.close()
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_backlog_depth_is_measured_as_each_accept_starts(
+    tmp_path: Any,
+    mongod_rs_failpoints: Any,
+) -> None:
+    """Linux mongod 8.2.11 measures the listener's backlog as it starts each
+    accept, the connection that accept then takes included, so a drained
+    listener says 0 again; macOS mongod always says 0. This server said 0,
+    and ignored the two failpoints that hold an accept."""
+    theirs = _backlog_depths(mongod_rs_failpoints.address)
+    held = 7 if OS == "linux" else 0
+    assert theirs == [("int", n) for n in (0, 0, held, 0)]
+    with rust_mongo_server(tmp_path / "store", "--enable-test-commands") as rust:
+        ours = _backlog_depths(rust.address)
+    assert ours == theirs
+
+
 @pytest.mark.backlog("RM-895")
 def test_server_status_latency_histograms(
     rust_mongo: Any,
