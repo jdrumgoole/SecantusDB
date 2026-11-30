@@ -54,7 +54,9 @@
 //! cheapest (`ordered_limit_choice`).
 
 use super::*;
-use crate::join_search::{alias_of, column_of, filter_fixes, joinrel_side, Input, Step};
+use crate::join_search::{
+    alias_of, column_of, filter_fixes, joinrel_side, where_fixes_key, Input, Step,
+};
 use secantus_pgplan::joincost::{
     InPath, JoinChoice, JoinMethod, JoinRel, JoinSide, MemoKey, RelPaths,
 };
@@ -2334,11 +2336,11 @@ impl PgHandler {
     /// `pathkeys_count_contained_in` finds one key presorted on a path in
     /// `class`'s order and none on any other. A key that is the first one
     /// again, or a member of its class, is redundant
-    /// (`pathkey_is_redundant`) and counts for none. `None` (the search
-    /// declines) for a key outside the search's tables, one a WHERE may fix
-    /// to a constant (`ec_has_const`, also redundant), and any table with
-    /// an index of several columns, whose scan is in the order of more
-    /// than one.
+    /// (`pathkey_is_redundant`) and counts for none, as does one no clause
+    /// reads that the WHERE equates to a constant (`JoinRows::where_const_keys`).
+    /// `None` (the search declines) for a key outside the search's tables,
+    /// one a filter may fix any other way, and any table with an index of
+    /// several columns, whose scan is in the order of more than one.
     fn later_order_keys_modelled(
         &self,
         search: &Search,
@@ -2351,6 +2353,18 @@ impl PgHandler {
             let t = search.aliases.iter().position(|a| a == alias_of(k))?;
             let (table, filter) = &search.tables[t];
             let field = self.lookup(table)?.field_of(column_of(k)?)?;
+            // A key no clause reads that the WHERE equates to a constant:
+            // its class is redundant (`EC_MUST_BE_REDUNDANT`: `ec_has_const`
+            // and not `ec_below_outer_join`, as an outer join's own ON over
+            // its nullable side makes it). A fixed first key is not
+            // modelled: the next one would be the search's.
+            let nullable = search
+                .outer
+                .iter()
+                .any(|&(_, right, full)| full || right & (1 << t) != 0);
+            if k != key && !nullable && search.key_ec(t, k).is_none() && where_fixes_key(k) {
+                continue;
+            }
             if filter_fixes(filter, &field) {
                 return None;
             }

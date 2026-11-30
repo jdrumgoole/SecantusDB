@@ -26,12 +26,18 @@ them. Use a PRIVATE PostgreSQL 15 cluster (the probe creates tables), e.g.
     PROBE_PG="host=127.0.0.1 port=25917 user=postgres dbname=postgres" \
     PROBE_SERVER="host=127.0.0.1 port=25918 user=postgres dbname=postgres" \
     python tools/probes/pg_join_order_matrix.py [--filter SUBSTR] [--out DIR] \
-        [--desc | --nulls-first | --desc-nulls-last]
+        [--desc | --nulls-first | --desc-nulls-last] [--then KEYS]
+        [--where COND] [--index COLS]
 
 `--then KEYS` adds KEYS after every ORDER BY's column (`--then m0.c`,
 `--then "m1.c desc"`) and leaves out the shapes with no ORDER BY: an
 ORDER BY of several columns, which PostgreSQL sorts incrementally over a
 path in its first column's order. Give it its own `--out` too.
+
+`--where COND` adds `where COND` to every shape (`--where "m1.b = 2"`, a
+later ORDER BY key it fixes to a constant is a redundant pathkey), and
+`--index COLS` makes the indexed groups' index `m1 (COLS)` rather than
+`m1 (a)` (`--index "a, b"`). Give each its own `--out` too.
 
 `--desc` makes every ORDER BY descending (`DESC`, its NULLs first), and
 `--nulls-first` ascending with its NULLs first (`NULLS FIRST`, against the
@@ -62,6 +68,7 @@ DESC = False
 NULLS_FIRST = False
 DESC_NULLS_LAST = False
 THEN: str | None = None
+WHERE: str | None = None
 
 MODS = [(7, 5), (5, 3), (3, 4), (4, 6), (6, 5)]
 
@@ -180,6 +187,12 @@ def run(dsn: str, flt: str | None) -> dict:
                 for k, q in keyed
                 if "order by" in q
             ]
+        if WHERE is not None:
+            # Before the ORDER BY or LIMIT, or at the end.
+            keyed = [
+                (k, re.sub(r"( order by | limit |$)", rf" where {WHERE}\1", q, count=1))
+                for k, q in keyed
+            ]
         conn.execute("begin")
         for s in setup(n, size, index):
             conn.execute(s)
@@ -192,8 +205,11 @@ def run(dsn: str, flt: str | None) -> dict:
 
 
 def main() -> None:
-    global DESC, NULLS_FIRST, DESC_NULLS_LAST, THEN
+    global DESC, NULLS_FIRST, DESC_NULLS_LAST, THEN, WHERE
     args = sys.argv[1:]
+    WHERE = args[args.index("--where") + 1] if "--where" in args else None
+    if "--index" in args:
+        INDEXES["idx1"] = [f"create index on m1 ({args[args.index('--index') + 1]})"]
     THEN = args[args.index("--then") + 1] if "--then" in args else None
     DESC = "--desc" in args
     NULLS_FIRST = "--nulls-first" in args

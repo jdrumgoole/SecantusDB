@@ -41,6 +41,9 @@ thread_local! {
     /// Its equalities between two tables (`JoinRows::where_equalities`).
     static WHERE_EQUALITIES: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The keys its WHERE fixes to a constant (`JoinRows::where_const_keys`).
+    static WHERE_CONST_KEYS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Those conjuncts as join filters (`JoinRows::where_filters`).
     static WHERE_FILTERS: std::cell::RefCell<Vec<secantus_pgplan::joins::JoinFilter>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -121,6 +124,12 @@ pub(crate) fn where_clauses_and_filters() -> Option<WhereClauses> {
     (spans == equalities.len() + estimated.len()).then_some((equalities, estimated))
 }
 
+/// Whether the join source's WHERE equates the joined-row key `key` to a
+/// constant in an equivalence class (`JoinRows::where_const_keys`).
+pub(crate) fn where_fixes_key(key: &str) -> bool {
+    WHERE_CONST_KEYS.with(|c| c.borrow().iter().any(|k| k == key))
+}
+
 /// The WHERE's join filter `i` (`JoinRows::where_filters`).
 pub(crate) fn where_filter(i: usize) -> Option<secantus_pgplan::joins::JoinFilter> {
     WHERE_FILTERS.with(|c| c.borrow().get(i).cloned())
@@ -162,12 +171,14 @@ pub(crate) fn with_join_where<T>(
     let outer_aliases = WHERE_SPAN_ALIASES.with(|c| c.replace(join.where_span_aliases.clone()));
     let outer_filters = WHERE_FILTERS.with(|c| c.replace(join.where_filters.clone()));
     let outer_equalities = WHERE_EQUALITIES.with(|c| c.replace(join.where_equalities.clone()));
+    let outer_consts = WHERE_CONST_KEYS.with(|c| c.replace(join.where_const_keys.clone()));
     let outer_needed = NEEDED.with(|n| n.replace(Some(join.needed.clone())));
     let out = with_projection(join.project.clone(), f);
     WHERE_SPANS_EQUALITY.with(|c| c.set(outer_eq));
     WHERE_SPAN_ALIASES.with(|c| *c.borrow_mut() = outer_aliases);
     WHERE_FILTERS.with(|c| *c.borrow_mut() = outer_filters);
     WHERE_EQUALITIES.with(|c| *c.borrow_mut() = outer_equalities);
+    WHERE_CONST_KEYS.with(|c| *c.borrow_mut() = outer_consts);
     NEEDED.with(|n| *n.borrow_mut() = outer_needed);
     out
 }

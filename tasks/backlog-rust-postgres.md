@@ -902,15 +902,34 @@ one beside it.
     810 (794), and 810 of 810 each for `--desc --then m0.c`, `--desc
     --then "m1.c desc, m0.b"`, `--then "m1.c desc"`,
     `--desc-nulls-last --then m1.c` and
-    `--nulls-first --then "m1.c desc, m0.b"`. Declined still, and wrong
-    where ties decide (19 of 52 such shapes of four tables at 20 and 300
-    rows differ, measured 2026-11-26): a later key a WHERE fixes to a
-    constant (`ec_has_const`); a table with an index of several columns,
-    whose scan is in the order of more than one key; and a two-table join
-    with a subquery side.
+    `--nulls-first --then "m1.c desc, m0.b"`. Since 2026-11-30 a later
+    key no join clause reads that the WHERE equates to an integer
+    constant is a redundant pathkey (`ec_has_const`) and counts for none.
+    The planner says which keys are (`JoinRows::where_const_keys`), by the
+    operator as parsed: `IN (2)` and `NOT (b <> 2)` are the equality, `IS
+    NOT DISTINCT FROM 2`, `= ANY ('{2}')` and `= 2.0` are not, and the
+    scan's filter tells none of those apart. On a private 15.20, with the
+    matrix's new `--where` (`--where "m1.b = 2" --then m1.b`): every
+    shape whose WHERE column no clause reads and whose first key is
+    another matches, 516 of 516 in each of five variants and 660 of 660
+    with `m1.c` (316 shapes gained over the six, none worse). What
+    differs there (22 to 89 of 810 a variant, and 126 of 1,665 with no
+    `--then`) has one of two causes. A WHERE constant on a column a
+    clause reads puts the constant in that clause's class, so each member
+    is restricted in its scan and no clause joins them: the search
+    declines (`four_table_chain`), with or without an ORDER BY. And an
+    ORDER BY whose first key the WHERE fixes is sorted by the key after
+    it, or by nothing, where the search takes it for a real key.
+    Declined still, and wrong where ties decide: those two; a later key
+    fixed in another way (an outer join's ON over its nullable side,
+    whose class is `ec_below_outer_join` and so keeps its pathkey; one
+    comparing a cast or not an integer; an OR of one equality twice,
+    which PostgreSQL folds to it); a table with an index of several
+    columns, whose scan is in the order of more than one key; and a
+    two-table join with a subquery side.
   - Sorts that spill to disk runs are not PostgreSQL's merge.
   Backlog-ID: RP-028
-  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_star_desc_then_a_key_the_where_fixes, tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index
+  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes, tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_join_on_a_key_the_where_fixes
 
 - [ ] **OPEN — RUST pgserver on LINUX: psycopg's timing tests fail in CI
       and pass on macOS (first measured 2026-10-12).** No Linux lane ran
