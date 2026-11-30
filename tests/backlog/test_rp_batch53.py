@@ -13,7 +13,6 @@ import threading
 import time
 from typing import Any
 
-import psycopg
 import psycopg.pq as pq
 import pytest
 
@@ -26,13 +25,17 @@ _LIST = ",".join(str(i) for i in range(200_000))
 CANCEL_TRACE = True
 
 
-# Where in the Parse each cancel is aimed, as a fraction of the Parse cycle
-# measured just before it: the first in the parse and analysis, the others
-# in the describe pass, which is most of the cycle.
+# Where in the Parse each cancel is first aimed, as a fraction of the Parse
+# cycle measured just before it: the first in the parse and analysis, the
+# others in the describe pass, which is most of the cycle.
 _FRACTIONS = (0.2, 0.45, 0.7)
-# How long before the Parse answers its cancel must be sent to be sure of
-# reaching it: the cancel opens a connection of its own.
+# How long before the Parse answers its cancel must be acknowledged to count
+# as having landed inside it: the cancel opens a connection of its own, and
+# the two threads' clocks are read when the scheduler lets them run.
 _ARRIVAL = 0.1
+# Attempts at landing a cancel inside the Parse, each aimed at half the
+# delay of the one before.
+_ATTEMPTS = 4
 
 
 @pytest.mark.backlog_fixed("RP-215")
@@ -47,23 +50,24 @@ def test_a_cancel_during_a_prepared_statements_parse_is_honoured(
     later. With user code present the statement plans as one transaction,
     the slower shape RP-002's tests use.
 
-    Each cancel is aimed inside the Parse as this machine runs it. The test
-    once cancelled at fixed times (0.5, 1.5 and 2.5 s): on a CI runner whose
-    Parse cycle ended near 2.5 s, that cancel landed while the backend was
-    idle between the Parse's ReadyForQuery and the Bind, where PostgreSQL
-    15.20 drops a cancel too (`PostgresMain` clears `QueryCancelPending`
-    after reading the next command), and the statement ran (RP-1115); on a
-    fast machine it landed in the Execute and tested no Parse at all."""
+    The test sends that Parse cycle itself (`PQprepare`, as psycopg does)
+    and judges only a cancel the server acknowledged while the Parse was
+    still running: such a cancel must end the Parse with 57014 within half
+    a second. A cancel aimed by time alone missed three times on CI, the
+    Parse's length moving under load: once in the idle gap between the
+    Parse's ReadyForQuery and the Bind, where PostgreSQL 15.20 drops a
+    cancel too (`PostgresMain` clears `QueryCancelPending` after reading
+    the next command; RP-1115); once 2 ms after the Parse answered (#3102);
+    and once 1 ms after it, the Parse taking 2.83 s where its two
+    calibrations took 6.29 and 6.51 s (#3292, 2026-11-30). A cancel that
+    arrives after the Parse answered tested nothing, so the test aims again,
+    earlier, rather than count it either way."""
     pg.execute("create function rp053_upper(int) returns int language sql as 'select 1'")
     pg.execute("create function upper(int) returns int language sql as 'select 1'")
     try:
         # The Parse cycle of the same shape of statement, a different text:
         # none is parsed or planned from a cache. Measured twice and the
-        # FASTER kept: a cancel aimed early still lands in the Parse, one
-        # aimed late lands after it. On CI (#3102, 2026-11-28) one
-        # calibration took 7.100 s and the Parse it aimed at 3.197 s, so
-        # the cancel at 0.45 of it arrived 2 ms after the Parse answered,
-        # in the idle gap where PostgreSQL drops it too.
+        # FASTER kept, to aim the first cancel.
         n = int(fraction * 100)
         parses = []
         for k in range(2):
@@ -78,27 +82,47 @@ def test_a_cancel_during_a_prepared_statements_parse_is_honoured(
         delay = min(fraction * parse, parse - _ARRIVAL)
         assert delay > 0, f"a Parse of {parse:.3f} s leaves no time to cancel in"
 
-        sql = f"select pg_sleep(3), {n} in ({_LIST})"
-        timer = threading.Timer(delay, pg.cancel)
-        wall = time.time()
-        t0 = time.monotonic()
-        timer.start()
-        try:
-            pg.execute(sql, prepare=True)
-            answer: tuple[str, str] = ("ok", "")
-        except psycopg.Error as e:
-            answer = ("err", e.sqlstate or "")
-        elapsed = time.monotonic() - t0
-        timer.join()
-        context = (
-            f"cancel {delay:.3f} s into a Parse measured at {parse:.3f} s"
-            f" (calibrations {', '.join(f'{p:.3f}' for p in parses)} s)"
-            + cancel_trace_window(rust_pg, wall, time.time())
-        )
-        assert answer == ("err", "57014"), context
-        assert elapsed - delay < 0.5, (
-            f"cancel honoured {elapsed - delay:.2f} s after it was sent; {context}"
-        )
+        tried = []
+        for attempt in range(_ATTEMPTS):
+            sql = f"select pg_sleep(3), {n}{attempt} in ({_LIST})"
+            acknowledged: list[float] = []
+
+            def cancel(acknowledged: list[float] = acknowledged) -> None:
+                pg.cancel()
+                acknowledged.append(time.monotonic())
+
+            timer = threading.Timer(delay, cancel)
+            wall = time.time()
+            t0 = time.monotonic()
+            timer.start()
+            result = pg.pgconn.prepare(b"rp053", sql.encode())
+            answered = time.monotonic()
+            timer.join()
+            sqlstate = (result.error_field(pq.DiagnosticField.SQLSTATE) or b"").decode()
+            if result.status == pq.ExecStatus.COMMAND_OK:
+                pg.execute("deallocate rp053")
+            landed = acknowledged[0] - t0
+            took = answered - t0
+            context = (
+                f"cancel acknowledged {landed:.3f} s into a Parse that answered at"
+                f" {took:.3f} s (aimed at {delay:.3f} s; calibrations"
+                f" {', '.join(f'{p:.3f}' for p in parses)} s; earlier attempts {tried})"
+                + cancel_trace_window(rust_pg, wall, time.time())
+            )
+            if sqlstate == "57014":
+                assert took - landed < 0.5, (
+                    f"cancel honoured {took - landed:.2f} s after it was acknowledged; {context}"
+                )
+                return
+            assert result.status == pq.ExecStatus.COMMAND_OK, (
+                f"{sqlstate}: {result.error_message!r}; {context}"
+            )
+            assert landed > took - _ARRIVAL, (
+                f"a cancel inside the Parse was not honoured; {context}"
+            )
+            tried.append(f"{landed:.3f} after {took:.3f}")
+            delay /= 2
+        pytest.fail(f"no cancel landed inside the Parse in {_ATTEMPTS} attempts: {tried}")
     finally:
         pg.execute("drop function rp053_upper(int)")
         pg.execute("drop function upper(int)")
