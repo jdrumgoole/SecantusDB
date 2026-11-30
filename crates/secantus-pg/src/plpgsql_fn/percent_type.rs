@@ -202,9 +202,11 @@ pub(super) fn resolve(
             _ => outer(&words),
         };
         if let (Some(t), Some(k)) = (&resolved, kinds.get_mut(d)) {
-            *k = Kind::Var(canonical_type(t));
+            *k = Kind::Var(declared_key(t));
         }
-        out.push((d, resolved.map(|t| canonical_type(&t))));
+        // A type key already, of a variable or a column: a user type's name
+        // in it is not text to fold (RP-1233).
+        out.push((d, resolved.map(|t| declared_key(&t))));
     }
     out
 }
