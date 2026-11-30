@@ -589,7 +589,28 @@ impl ComputedProjection {
 /// The plan for the `find` whose query is `front` and whose projection is
 /// `spec` (`None` or empty: none), over the collection whose UUID is `uuid`.
 pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Option<Plan> {
-    let mut slots = Slots(0);
+    unsorted(uuid, front, spec, &mut Slots(0)).map(|on| on.plan)
+}
+
+/// A query's plan, as a `$lookup` builds on it (RM-827).
+pub(super) struct Under {
+    pub plan: Plan,
+    /// The node id of its top stage.
+    pub node: u32,
+    /// The frame ids it took: the filter's, one per `$add` a projection
+    /// computes, a path sort key's, and two for the `let` of a sort's skip
+    /// and limit (measured 8.2.11, 2026-11-30).
+    pub frames: u32,
+}
+
+/// [`build`], its slots taken from `slots`.
+pub(super) fn unsorted(
+    uuid: &str,
+    front: &Front,
+    spec: Option<&Document>,
+    slots: &mut Slots,
+) -> Option<Under> {
+    let filter_frames = front.filter.as_ref().map_or(0, |f| f.frames());
     let Some(spec) = spec.filter(|p| !p.is_empty()) else {
         let Scanned {
             root,
@@ -597,14 +618,18 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
             env,
             query_plan,
             ..
-        } = scan(front, uuid, Default::default(), &mut slots)?;
-        return Some(Plan {
-            root,
-            result: record,
-            env,
-            query_plan,
-            eof: false,
-            collation: None,
+        } = scan(front, uuid, Default::default(), slots)?;
+        return Some(Under {
+            plan: Plan {
+                root,
+                result: record,
+                env,
+                query_plan,
+                eof: false,
+                collation: None,
+            },
+            node: front.nodes(),
+            frames: filter_frames,
         });
     };
     let p = projection(spec);
@@ -640,12 +665,19 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         fields,
         mut env,
         query_plan,
-    } = scan(&under, uuid, read, &mut slots)?;
+    } = scan(&under, uuid, read, slots)?;
     let node = under.nodes() + 1;
     let (mut root, result, mut query_plan) = match &c {
-        Some(c) => c.stage(&fields, record, node, &mut slots, root, query_plan)?,
-        None => p?.stage(&fields, record, node, &mut slots, root, query_plan)?,
+        Some(c) => c.stage(&fields, record, node, slots, root, query_plan)?,
+        None => p?.stage(&fields, record, node, slots, root, query_plan)?,
     };
+    let adds = c.as_ref().map_or(0, |c| {
+        let adds = c
+            .fields
+            .iter()
+            .filter(|(_, v)| matches!(v, Computed::Add(_)));
+        adds.count() as u32
+    });
     if front.limit > 0 {
         let limit = slots.next();
         let at = (limit, front.limit);
@@ -663,13 +695,17 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
             "inputStage": query_plan,
         };
     }
-    Some(Plan {
-        root,
-        result,
-        env,
-        query_plan,
-        eof: false,
-        collation: None,
+    Some(Under {
+        plan: Plan {
+            root,
+            result,
+            env,
+            query_plan,
+            eof: false,
+            collation: None,
+        },
+        node: node + u32::from(front.limit > 0),
+        frames: filter_frames + adds,
     })
 }
 
@@ -703,18 +739,18 @@ pub(super) fn build_sorted(
     keys: &[(String, bool)],
     spec: Option<&Document>,
 ) -> Option<Plan> {
-    sorted(uuid, front, keys, spec, &mut Slots(0)).map(|(plan, _)| plan)
+    sorted(uuid, front, keys, spec, &mut Slots(0)).map(|on| on.plan)
 }
 
-/// [`build_sorted`], its slots taken from `slots`, with the node id of its
-/// top stage: what a `$lookup` over the sort builds on (RM-827).
+/// [`build_sorted`], its slots taken from `slots`: what a `$lookup` over
+/// the sort builds on (RM-827).
 pub(super) fn sorted(
     uuid: &str,
     front: &Front,
     keys: &[(String, bool)],
     spec: Option<&Document>,
     slots: &mut Slots,
-) -> Option<(Plan, u32)> {
+) -> Option<Under> {
     let p = match spec.filter(|p| !p.is_empty()) {
         Some(spec) => Some(projection(spec)?),
         None => None,
@@ -953,8 +989,10 @@ pub(super) fn sorted(
         None => (root, carried, query_plan),
     };
     let top = top + u32::from(after.is_some());
-    Some((
-        Plan {
+    // `let_frame` is the second frame after those taken so far.
+    let paged = front.skip > 0 && front.limit > 0;
+    Some(Under {
+        plan: Plan {
             root,
             result,
             env,
@@ -962,8 +1000,9 @@ pub(super) fn sorted(
             eof: false,
             collation: None,
         },
-        top,
-    ))
+        node: top,
+        frames: let_frame - 2 + if paged { 2 } else { 0 },
+    })
 }
 
 /// The first component of a dotted path.

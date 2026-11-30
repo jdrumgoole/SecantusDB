@@ -1252,28 +1252,46 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
       Backlog-ID: RM-859
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$project`
-      or `$group` in front, and with a `$project`, `$group` or `$count`
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE after an exclusion
+      (`$project: {b: 0}`, `$unset`) or `$group` in front, and with a `$project`, `$group` or `$count`
       after it (a `$project` after it puts a projection of the fields it
       reads, plus the local field, under it; a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
       each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
-      dotted `as`, and a query a plain index on top-level fields serves
+      `$project` in front that keeps or computes fields (`find.rs`'s
+      projections; not under a collation), a dotted `as`, and a query a plain index on top-level fields serves
       (single-field, compound or multikey, its sort too, forward or
       backward). Bounds past 1,000 point intervals, or with a range
       before another bounded field, are an `ixscan_generic` in mongod and
-      stay classic here. Measured 2026-11-30, for the rest: a `$project`
-      in front is a `PROJECTION_SIMPLE` under the join: for `{a: 1}` a
-      `project` of `makeBsonObj(MakeObjSpec([_id, a], Closed, RetNothing,
-      0), s1)`, for `{b: 0}` of `MakeObjSpec([b], Open, RetInput, 0)`, and
-      for `{a: 1, _id: 0}` of `newBsonObj("a", s3)` over a scan field; a
+      stay classic here, as do a `PROJECTION_COVERED` in front (`$match` on
+      an indexed `a`, then `{a: 1, _id: 0}`: an `ixseek` with `[s2 = 0]`
+      under `makeBsonObj(MakeObjSpec([a = Add(0)], Closed, NewObj, 0),
+      null, s2)`), a `$project` of a path behind a `$sort` (a
+      `PROJECTION_DEFAULT` over the `SORT` in mongod; `shape.rs` leaves it
+      to the pipeline) and a blocking sort over a `FETCH`. Measured 2026-11-30,
+      for the rest: an exclusion in front is a `PROJECTION_SIMPLE` that
+      `find.rs` already builds, but `absorbable_projection`
+      (`secantus-core`'s `sbe.rs`, which also picks the engine) takes none:
+      mongod takes one in front of a `$lookup` and not of a `$group`, and
+      which pipelines of both it takes is unmeasured; a
       `$group` in front hands on a `newObj` (not `newBsonObj`); a `$group`
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
+- [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
+      the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
+      constant or an `$add`, the `$skip` or `$limit` before or after it)
+      mongod 8.2.11 explains a `$cursor` of the fields read and a
+      `$project`, and keeps a `$lookup` after them classic; this server
+      explains one `PROJECTION_DEFAULT` (`shape.rs`), and its push-down rule
+      (`secantus-core`'s `sbe.rs`) counts the `$project` as taken. A
+      `$project` of a path is taken behind paging on both. Found 2026-11-30
+      working RM-827.
+      Verify: tests/backlog/test_rm_computed_project_paging.py::test_a_computed_project_behind_paging_stays_in_the_pipeline
+      Backlog-ID: RM-920
 - [ ] **A `$lookup` whose `localField` goes through an array of objects
       matches nothing.** For `{w: [{y: 1}]}` with `localField: "w.y"`, or
       `{w: {y: [{b: 1}]}}` with `"w.y.b"`, mongod 8.2.11 joins on each

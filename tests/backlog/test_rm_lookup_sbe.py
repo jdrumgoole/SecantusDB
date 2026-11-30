@@ -244,12 +244,13 @@ def test_a_lookup_on_a_large_foreign_collection_is_a_nested_loop_join(
 
 
 def _shapes(client: Any) -> dict:
+    """The shapes still open; what is built is in the `backlog_fixed` tests."""
     pipelines = {
         "project after": [_join(), {"$project": {"z": 1}}],
         "match after on another field": [_join(), {"$match": {"a": 1}}],
         "group after": [_join(), {"$group": {"_id": "$a"}}],
         "count after": [_join(), {"$count": "n"}],
-        "project before": [{"$project": {"a": 1}}, _join()],
+        "exclusion before": [{"$project": {"b": 0}}, _join()],
         "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
     }
     return {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
@@ -260,7 +261,7 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$project` or
+    """mongod 8.2.11 runs a `$lookup` in SBE beside an exclusion or
     `$group` before it, a `$project`, `$group` or `$count` after it (a
     `$project` after it puts a projection of the fields it reads under it);
     this server explains each as a classic `$cursor` and `$lookup`."""
@@ -477,6 +478,105 @@ def _typed(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_typed(v) for v in value]
     return (type(value).__name__, value)
+
+
+def _projected(client: Any) -> dict:
+    def project(**spec: Any) -> dict:
+        return {"$project": spec}
+
+    over = {"$match": {"a": {"$gt": 1}}}
+    down = {"$sort": {"a": -1}}
+    add = {"$add": ["$a", 1]}
+    page = [{"$skip": 1}, {"$limit": 1}]
+    pipelines = {
+        "fields": [project(b=1, a=1), _join()],
+        "one field": [project(a=1, _id=0), _join()],
+        "local field dropped": [project(b=1, _id=0), _join()],
+        "missing field": [project(nope=1, _id=0), _join(localField="nope")],
+        "filter on another field": [
+            {"$match": {"b": {"$gt": 1}}},
+            project(a=1, _id=0),
+            _join(),
+        ],
+        "match after the project": [project(a=1), over, _join()],
+        "match after the join": [project(a=1), _join(), over],
+        "skip": [project(a=1), {"$skip": 1}, _join()],
+        "limit": [{"$limit": 2}, project(a=1), _join()],
+        "limit after the join": [project(a=1), _join(), {"$limit": 2}],
+        "skip and limit": [*page, project(a=1), _join()],
+        "sort": [down, project(a=1), _join()],
+        "sort on a dropped field": [{"$sort": {"b": -1}}, project(a=1), _join()],
+        "sort and limit": [down, {"$limit": 2}, project(a=1), _join()],
+        "sort and skip": [down, {"$skip": 1}, project(a=1), _join()],
+        "sort on two fields": [{"$sort": {"a": -1, "b": 1}}, project(a=1), _join()],
+        "sort on a path": [{"$sort": {"arr.p": -1}}, project(a=1), _join()],
+        "sort on a path, not projected": [{"$sort": {"arr.p": -1}}, _join()],
+        "sort on a field and a path": [{"$sort": {"a": 1, "arr.p": -1}}, _join()],
+        "two joins": [project(a=1, _id=0), _join(), _join(**{"as": "w"})],
+        "indexed loop join": [project(a=1, _id=0), _join(foreignField="_id")],
+        "no foreign collection": [project(a=1), _join(**{"from": "nope"})],
+        "classic after": [project(a=1), _join(), {"$addFields": {"k": 1}}],
+        "path": [project(**{"arr.p": 1}), _join()],
+        "one path, joined on": [
+            project(**{"arr.p": 1, "_id": 0}),
+            _join(localField="arr.p"),
+        ],
+        "path under a limit": [
+            {"$limit": 2},
+            project(**{"arr.p": 1}),
+            _join(localField="arr.p"),
+        ],
+        "renamed": [project(k="$a"), _join(localField="k")],
+        "renamed, indexed": [project(k="$a"), _join(localField="k", foreignField="_id")],
+        "constant": [project(a=1, k={"$literal": 5}), _join()],
+        "add": [over, project(a=1, k=add), _join()],
+        "two adds": [project(a=1, k=add, m={"$add": ["$b", 1]}), _join()],
+        "as a projected field": [project(a=1, b=1), _join(**{"as": "b"})],
+    }
+    shapes = {name: _sbe_run(client, p) for name, p in pipelines.items()}
+    for name, p in {
+        "index": [over, project(a=1), _join()],
+        "index, add": [over, project(a=1, k=add), _join()],
+        "index that sorts": [down, project(a=1), _join()],
+        "index, limit": [over, {"$limit": 1}, project(a=1), _join()],
+    }.items():
+        shapes[name] = _sbe_run(client, p, (("a", 1),))
+    return shapes
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_after_a_project_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod 8.2.11 builds a `$project` in front of a `$lookup` as a
+    `find`'s, under the join, whose frames come after the projection's and
+    the sort's; this server explained the `$lookup` as classic, and numbered
+    a join's frames over a sort on a path as if it took none, until RM-827.
+    A sort with both a skip and a limit is left out: mongod's arm64 and
+    x86-64 builds number its slots differently."""
+    ours, theirs = _projected(rust_mongo), _projected(mongod_rs_no_yield)
+    assert all(kind == "ok" and run is not None for kind, run in theirs.values())
+    for name, answer in theirs.items():
+        assert ours[name] == answer, name
+
+
+def _join_frames(client: Any) -> Any:
+    pipeline = [{"$sort": {"a": -1}}, {"$skip": 1}, {"$limit": 1}, _join()]
+    kind, run = _sbe_run(client, pipeline)
+    assert kind == "ok" and run is not None
+    return sorted(set(re.findall(r"l\d+\.0", run[0]["slotBasedPlan"]["stages"])))
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_join_over_a_paged_sort_numbers_its_frames_as_mongod(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """A sort's skip and limit are added in a `let` whose frame ids come
+    before the join's (mongod 8.2.11); this server gave both the same one
+    until RM-827. Only the frames are compared: the builds' slots differ."""
+    assert _join_frames(rust_mongo) == _join_frames(mongod_rs_no_yield)
 
 
 def _printed(client: Any) -> dict:

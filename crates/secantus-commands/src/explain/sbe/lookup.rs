@@ -28,13 +28,13 @@
 //! the other strategies are not built here (`None`).
 
 use super::expr::{BinOp, Expr, Slot};
-use super::group::{scan, Front, Scanned, Slots};
+use super::find::Under;
+use super::group::{Front, Slots};
 use super::index_join::{self, ForeignIndex};
 use super::stage::{Agg, AggFn, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
-use std::collections::BTreeSet;
 
 /// One `$lookup` stage of the pushed pipeline.
 pub(crate) struct Join {
@@ -224,6 +224,10 @@ pub(super) fn frames_taken(n: usize) -> u32 {
 /// Under `collation` (the query's) the plan's environment holds its
 /// collator, in the slot taken after the scan's, and every key set and
 /// seek is the collator's; measured over a plain collection scan only.
+///
+/// `projection`, a `$project` in front, is built as a `find`'s is, its
+/// paging and sort with it: the first join reads the projected object
+/// (measured 8.2.11, RM-827).
 pub(super) fn build(
     uuid: &str,
     front: &Front,
@@ -231,6 +235,7 @@ pub(super) fn build(
     last: bool,
     collation: Option<&Collation>,
     sort: Option<&[(String, bool)]>,
+    projection: Option<&Document>,
 ) -> Option<Plan> {
     // A query an index serves is fetched under the first join as a `find`'s
     // is (measured 8.2.11, RM-827); a `COUNT_SCAN` has no record to join.
@@ -242,35 +247,34 @@ pub(super) fn build(
             || front.filter.is_some()
             || front.skip != 0
             || front.limit != 0
-            || sort.is_some())
+            || sort.is_some()
+            || projection.is_some())
     {
         return None;
     }
     let mut slots = Slots(0);
     // A sort in the query is `buildSort`'s, as a `find` sorts, under the
     // first join (measured 8.2.11, RM-827).
-    let (mut root, record, mut env, mut query_plan, mut node) = match sort {
-        Some(keys) => {
-            let (plan, top) = super::find::sorted(uuid, front, keys, None, &mut slots)?;
-            (plan.root, plan.result, plan.env, plan.query_plan, top)
-        }
-        None => {
-            let Scanned {
-                root,
-                record,
-                env,
-                query_plan,
+    let Under {
+        plan:
+            Plan {
+                mut root,
+                result: record,
+                mut env,
+                mut query_plan,
                 ..
-            } = scan(front, uuid, BTreeSet::new(), &mut slots)?;
-            (root, record, env, query_plan, front.nodes())
-        }
+            },
+        mut node,
+        frames: mut frame_base,
+    } = match sort {
+        Some(keys) => super::find::sorted(uuid, front, keys, projection, &mut slots)?,
+        None => super::find::unsorted(uuid, front, projection, &mut slots)?,
     };
     let collator = collation.map(|c| {
         let slot = slots.next();
         env.push((slot, collator_text(c)));
         (slot, c)
     });
-    let mut frame_base = front.filter.as_ref().map_or(0, |f| f.frames());
     let mut current = record;
     for (i, join) in joins.iter().enumerate() {
         node += 1;
