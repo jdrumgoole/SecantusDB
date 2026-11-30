@@ -12210,10 +12210,13 @@ fn plan_create_index(
             // as its SQL alone, evaluated per row as a CHECK is (RP-236):
             // the storage index holds every row, which answers any scan of
             // it correctly, and a UNIQUE one is enforced among the matching
-            // rows by the executor.
+            // rows by the executor. So is one that compares by a key --
+            // under a collation, an enum's order -- where the storage
+            // compares bytes (RP-1439).
+            let keyed = enum_order::rewrite_expression(&mut w.clone(), &def)?;
             let filter = match lower_where(w, &def, params) {
-                Ok(f) => Some(f),
-                Err(Error::Unsupported(_)) => {
+                Ok(f) if !keyed => Some(f),
+                Ok(_) | Err(Error::Unsupported(_)) => {
                     plan_check_expression(&sql, &def)?;
                     None
                 }
@@ -15270,6 +15273,7 @@ pub(crate) fn plan_expression_node(
     let mut val = val.clone();
     plan_whole_row_refs(&mut val, def)?;
     plan_check_tableoid(&mut val, &def.name)?;
+    enum_order::rewrite_expression(&mut val, def)?;
     let val = &val;
     let fields: Vec<RowField> = def
         .columns

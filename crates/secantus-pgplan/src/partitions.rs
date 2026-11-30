@@ -593,6 +593,28 @@ pub fn key_decoration(def: &TableDef, i: usize, n: &str) -> String {
     out
 }
 
+/// Does a key of the partitioned table `def` compare under `collation`?
+/// The table depends on it then (`StorePartitionKey`).
+pub fn key_uses_collation(def: &TableDef, collation: &str) -> bool {
+    def.extra
+        .get_document("partition_by")
+        .and_then(|by| by.get_array("collations"))
+        .is_ok_and(|a| a.iter().any(|c| c.as_str() == Some(collation)))
+}
+
+/// Rename collation `from` to `to` in `def`'s partition key.
+pub fn rename_key_collation(def: &mut TableDef, from: &str, to: &str) {
+    if let Ok(keys) = def
+        .extra
+        .get_document_mut("partition_by")
+        .and_then(|by| by.get_array_mut("collations"))
+    {
+        for c in keys.iter_mut().filter(|c| c.as_str() == Some(from)) {
+            *c = Bson::String(to.to_string());
+        }
+    }
+}
+
 /// `pg_partitioned_table.partclass` and `partcollation`, key by key.
 pub fn key_class_and_collation(def: &TableDef) -> (Vec<i64>, Vec<i64>) {
     let Ok(by) = def.extra.get_document("partition_by") else {
@@ -652,9 +674,96 @@ pub fn render_datum(text: &str, pg_type: &str) -> String {
     }
 }
 
-/// The key columns and their types, as bound conditions need them.
+/// One key column or (parenthesised) expression, as bounds need it.
+pub struct KeyColumn<'a> {
+    pub name: &'a str,
+    pub ty: &'a str,
+    /// The collation its values compare under (`partcollation`, see
+    /// [`key_comparison`]); `None` where a plain comparison already does.
+    pub collation: Option<String>,
+}
+
+/// The partition key, as bound conditions need it.
 pub struct Key<'a> {
-    pub columns: Vec<(&'a str, &'a str)>,
+    pub columns: Vec<KeyColumn<'a>>,
+}
+
+impl KeyColumn<'_> {
+    /// The key in a bound condition: a column by its quoted name, an
+    /// expression (stored parenthesised) as written, under its collation.
+    /// PostgreSQL's partition constraint compares under `partcollation`
+    /// too, whatever the column's own is (`make_partition_op_expr`).
+    fn operand(&self) -> String {
+        match self.collation.as_deref() {
+            // citext's own operators already compare so.
+            None | Some(collation::CITEXT) => kq(self.name),
+            Some(c) => format!("{} COLLATE {}", kq(self.name), scalar::quote_identifier(c)),
+        }
+    }
+
+    /// A bound datum as bounds compare it: equal and ordered as
+    /// `partsupfunc` has it under the key's collation.
+    pub fn comparable(&self, datum: Bson) -> Result<Bson> {
+        if let Some(c) = self.collation.as_deref() {
+            return collation::keyed(c, &datum);
+        }
+        let Bson::String(text) = &datum else {
+            return Ok(datum);
+        };
+        // An enum's value is stored as its label and compares by the
+        // label's position; a network address's as its text and compares
+        // by `network_cmp`.
+        if let Some(labels) = enum_order::enum_labels(self.ty) {
+            return Ok(labels
+                .iter()
+                .position(|l| l == text)
+                .map_or(datum.clone(), |i| Bson::Int64(i as i64)));
+        }
+        if matches!(self.ty, "inet" | "cidr") {
+            return Ok(net::sort_key(text).map_or(datum.clone(), Bson::String));
+        }
+        Ok(datum)
+    }
+}
+
+/// What key `i` (`name`, of type `ty`) of the partitioned table `def`
+/// compares under, for [`KeyColumn::collation`].
+pub fn key_comparison(def: &TableDef, i: usize, name: &str, ty: &str) -> Option<String> {
+    if collation::is_citext_type(ty) {
+        return Some(collation::CITEXT.to_string());
+    }
+    let by = def.extra.get_document("partition_by").ok()?;
+    let chosen = match by.get_array("collations") {
+        Ok(a) => a.get(i)?.as_str()?.to_string(),
+        // A table of before RP-1091 recorded none: the key's own.
+        Err(_) => natural_collation(name, def)?,
+    };
+    if chosen.is_empty() || chosen == collation::INDETERMINATE {
+        return None;
+    }
+    // One that no longer resolves is kept: the comparison raises its 42704,
+    // where byte order would route rows wrongly and say nothing.
+    if collation::resolve(&chosen).map_or(true, |r| r.is_locale()) {
+        // The pattern classes compare bytes whatever the collation
+        // (`bttext_pattern_cmp`).
+        let opclass = by
+            .get_array("opclasses")
+            .ok()
+            .and_then(|a| a.get(i))
+            .and_then(Bson::as_i64)
+            .unwrap_or(0);
+        let pattern = misc_alter::all_opclasses()
+            .iter()
+            .any(|c| c.oid == opclass && c.name.ends_with("_pattern_ops"));
+        return Some(if pattern { "C".into() } else { chosen });
+    }
+    // Byte order: said only over a key that may carry another collation.
+    let plain = !name.starts_with('(')
+        && def
+            .column(name)
+            .is_some_and(|c| collation::column_collation(c).is_none())
+        && domains::declared_collation(ty).is_none();
+    (!plain).then(|| "C".to_string())
 }
 
 fn cast(value: &str, ty: &str) -> String {
@@ -676,15 +785,15 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
     };
     match bound.get_str("kind").unwrap_or_default() {
         "list" => {
-            let (col, ty) = key.columns[0];
+            let col = &key.columns[0];
             let values = strings("values");
-            let listed: Vec<String> = values.iter().flatten().map(|v| cast(v, ty)).collect();
+            let listed: Vec<String> = values.iter().flatten().map(|v| cast(v, col.ty)).collect();
             let mut parts = Vec::new();
             if !listed.is_empty() {
-                parts.push(format!("{} IN ({})", kq(col), listed.join(", ")));
+                parts.push(format!("{} IN ({})", col.operand(), listed.join(", ")));
             }
             if values.iter().any(Option::is_none) {
-                parts.push(format!("{} IS NULL", kq(col)));
+                parts.push(format!("{} IS NULL", kq(col.name)));
             }
             if parts.is_empty() {
                 "false".into()
@@ -698,7 +807,7 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
             let mut parts: Vec<String> = key
                 .columns
                 .iter()
-                .map(|(c, _)| format!("{} IS NOT NULL", kq(c)))
+                .map(|c| format!("{} IS NOT NULL", kq(c.name)))
                 .collect();
             if let Some(lo) = lexicographic(key, &from, ">") {
                 parts.push(lo);
@@ -713,7 +822,7 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
             let keys: Vec<String> = key
                 .columns
                 .iter()
-                .map(|(c, ty)| format!("'{ty}', {}", kq(c)))
+                .map(|c| format!("'{}', {}", c.ty, kq(c.name)))
                 .collect();
             format!(
                 "secantus_hash_partition({}, {}, {})",
@@ -745,7 +854,7 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
 fn lexicographic(key: &Key<'_>, bound: &[Option<String>], op: &str) -> Option<String> {
     let mut alternatives: Vec<String> = Vec::new();
     let mut prefix: Vec<String> = Vec::new();
-    for (i, (col, ty)) in key.columns.iter().enumerate() {
+    for (i, col) in key.columns.iter().enumerate() {
         let v = bound.get(i).cloned().flatten().unwrap_or_default();
         match (v.as_str(), op) {
             // Everything is above MINVALUE and below MAXVALUE: the rows equal
@@ -764,17 +873,18 @@ fn lexicographic(key: &Key<'_>, bound: &[Option<String>], op: &str) -> Option<St
             }
             _ => {}
         }
-        let lit = cast(&v, ty);
+        let lit = cast(&v, col.ty);
+        let operand = col.operand();
         let last = i + 1 == key.columns.len();
-        let strict = format!("{} {op} {lit}", kq(col));
+        let strict = format!("{operand} {op} {lit}");
         let mut here = prefix.clone();
         if last && op == ">" {
-            here.push(format!("{} >= {lit}", kq(col)));
+            here.push(format!("{operand} >= {lit}"));
         } else {
             here.push(strict);
         }
         alternatives.push(conj(&here));
-        prefix.push(format!("{} = {lit}", kq(col)));
+        prefix.push(format!("{operand} = {lit}"));
     }
     Some(disj(&alternatives))
 }
