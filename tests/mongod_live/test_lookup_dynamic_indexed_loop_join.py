@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from bson import Decimal128
 
 from tests.mongod_live.conftest import same
 from tests.mongod_live.test_lookup_indexed_loop_join import _join
@@ -111,4 +112,97 @@ def test_a_dynamic_indexed_loop_join_under_a_query_collation(
     options = {"allowDiskUse": False, **_EN2}
     theirs = explained(mongod_rs_no_yield, case, verbosity, c, options)
     assert "DynamicIndexedLoopJoin" in theirs
+    same(explained(rust_mongo, case, verbosity, c, options), theirs)
+
+
+#: Over a hashed index (RM-840's last case) the seeks are of `shardHash` of
+#: each value, under the same branch. Measured on 8.2.11, 2026-11-30.
+_MIXED = [
+    {"_id": 1, "a": 1},
+    {"_id": 2, "a": "x"},
+    {"_id": 3},
+    {"_id": 4, "a": [2, 3]},
+    {"_id": 5, "a": [2, "X"]},
+    {"_id": 6, "a": {"q": 1}},
+    {"_id": 7, "a": 2.5},
+    {"_id": 8, "a": 77},
+]
+_HASHABLE = [*_STRINGS, {"_id": 11}, {"_id": 12, "b": None}, {"_id": 13, "b": 2.25}]
+_DECIMALS = [
+    {"_id": 1, "a": Decimal128("1")},
+    {"_id": 2, "a": Decimal128("0.1")},
+    {"_id": 3, "a": [Decimal128("2"), 3]},
+    {"_id": 4, "a": Decimal128("NaN")},
+    {"_id": 5, "a": Decimal128("1E+6000")},
+    {"_id": 6, "a": Decimal128("1E-6000")},
+    {"_id": 7, "a": "x"},
+]
+_DECIMAL_FOREIGN = [
+    *_NUMBERS,
+    {"_id": 9, "b": Decimal128("0.1")},
+    {"_id": 10, "b": 0.1},
+    {"_id": 11, "b": Decimal128("NaN")},
+    {"_id": 12, "b": Decimal128("1E+6000")},
+]
+_HASHED = [([("b", "hashed")], _EN)]
+
+HASHED: dict[str, tuple[list[dict], list[dict] | None, list, list[dict]]] = {
+    "seeks_and_scans": (_MIXED, _HASHABLE, _HASHED, [_join()]),
+    "seeks_only": ([{"_id": 1, "a": 1}, {"_id": 2}], _HASHABLE, _HASHED, [_join()]),
+    "scans_only": ([{"_id": 1, "a": "x"}], _HASHABLE, _HASHED, [_join()]),
+    "empty_foreign_collection": (_MIXED, [], _HASHED, [_join()]),
+    "nested_foreign_field": (
+        _MIXED,
+        [{"_id": 1, "b": {"c": 1}}, {"_id": 2, "b": {"c": "x"}}],
+        [([("b.c", "hashed")], _EN)],
+        [_join(foreignField="b.c")],
+    ),
+    "compound_hashed_first": (
+        _MIXED,
+        _HASHABLE,
+        [([("b", "hashed"), ("x", 1)], _EN)],
+        [_join()],
+    ),
+    "compound_hashed_second": (
+        _MIXED,
+        _HASHABLE,
+        [([("b", 1), ("x", "hashed")], _EN)],
+        [_join()],
+    ),
+    "two_joins": (_MIXED, _HASHABLE, _HASHED, [_join(), _join(**{"as": "y"})]),
+    "decimals": (_DECIMALS, _DECIMAL_FOREIGN, _HASHED, [_join()]),
+    "decimals_over_a_btree_index": (_DECIMALS, _DECIMAL_FOREIGN, _INDEX, [_join()]),
+}
+
+
+@pytest.mark.parametrize("query_collation", [None, "fr"])
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize("case", list(HASHED))
+def test_a_dynamic_indexed_loop_join_over_a_hashed_index_or_decimal_keys(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    case: str,
+    verbosity: str,
+    query_collation: str | None,
+) -> None:
+    c = HASHED[case]
+    options: dict[str, Any] = {"allowDiskUse": False}
+    if query_collation:
+        options["collation"] = {"locale": query_collation}
+    theirs = explained(mongod_rs_no_yield, case, verbosity, c, options)
+    assert "DynamicIndexedLoopJoin" in theirs
+    same(explained(rust_mongo, case, verbosity, c, options), theirs)
+
+
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize("case", ["seeks_and_scans", "compound_hashed_first", "decimals"])
+def test_an_indexed_loop_join_over_a_hashed_index_of_the_query_collation(
+    rust_mongo: Any, mongod_rs_no_yield: Any, case: str, verbosity: str
+) -> None:
+    """The indexed loop join builds its seeks as the dynamic one does: under
+    a collation, `shardHash` of `collComparisonKey`."""
+    c = HASHED[case]
+    options = {"allowDiskUse": False, **_EN}
+    theirs = explained(mongod_rs_no_yield, case, verbosity, c, options)
+    assert '"IndexedLoopJoin' in theirs.replace("\\", "")
     same(explained(rust_mongo, case, verbosity, c, options), theirs)

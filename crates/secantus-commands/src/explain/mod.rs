@@ -3321,8 +3321,7 @@ fn sbe_front(
 /// and `...MaxDataSizeBytesToChooseHashJoin`, or a command with
 /// `allowDiskUse: false`), or by a dynamic indexed loop join when the only
 /// index is collated otherwise than the query (RM-840); `None` for one this
-/// server has not built: a dynamic join under a query collation, or a spec
-/// whose names are not plain strings.
+/// server has not built, such as a spec whose names are not plain strings.
 /// `collation` is the query's: an index is seeked only when its collation
 /// is the query's (RM-839).
 fn lookup_joins(
@@ -3382,7 +3381,7 @@ fn lookup_joins(
         }
         let index = lookup_index(&t.catalog, foreign, collation);
         // The seeks are made of KeyStrings: a local key the encoder cannot
-        // write (a decimal) is out of what is built here, as is a local
+        // write (a regex that is not UTF-8) is out of what is built here, as is a local
         // field an earlier join's `as` has written.
         let hashed = index
             .as_ref()
@@ -3412,13 +3411,10 @@ fn lookup_joins(
             if !allow_disk_use || docs.len() > 10_000 || bytes >= 100 * 1024 * 1024 {
                 // The dynamic join's seeks are uncollated KeyStrings, under
                 // a query collation too: its branch seeks only a key set no
-                // collation changes. A hashed index, and local keys the
-                // encoder cannot write (a decimal), were not measured.
-                let hashed_ix = index
-                    .as_ref()
-                    .is_some_and(|ix| ix.key.values().any(|v| v.as_str() == Some("hashed")));
+                // collation changes. A hashed index's are of its hash, so
+                // any local key can be written.
                 match &index {
-                    Some(_) if hashed_ix => return None,
+                    Some(_) if hashed => dynamic = true,
                     Some(_) if !sbe::seekable_keys(local_docs, local) => return None,
                     Some(_) => dynamic = true,
                     None => nested = true,
