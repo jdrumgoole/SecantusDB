@@ -6,7 +6,10 @@ SSI's bookkeeping: the scan could not be priced, and fell back to a
 relation lock.
 
 Every expected value was measured on a fresh private PostgreSQL 15.20
-cluster (autovacuum off) with the same statements.
+cluster (autovacuum off) with the same statements. The tables here turn
+autovacuum off too: its launcher wakes every minute, and an ANALYZE of its
+own between two rounds changed the plan a step measured (`40001 ok` after
+VACUUM for `interval[]`, PR #3343's CI run 46525441454).
 """
 
 from __future__ import annotations
@@ -51,7 +54,10 @@ def _by_key(a: Any, b: Any, column: str, after: tuple[str, ...]) -> str:
     """Each session reads one row by its key and updates another, none of
     them the other session's."""
     try:
-        a.execute(f"create table rp1514_k (id int primary key, n int, c {column})")
+        a.execute(
+            f"create table rp1514_k (id int primary key, n int, c {column})"
+            " with (autovacuum_enabled = off)"
+        )
         a.execute(
             f"insert into rp1514_k select g, 0, {COLUMNS[column]} from generate_series(1, 5000) g"
         )
@@ -147,7 +153,7 @@ def _chosen(a: Any, b: Any, typ: str, measure: str | None) -> str:
         return a.execute(f"select array[{items}]::{typ}::text").fetchone()[0]
 
     try:
-        a.execute(f"create table rp1514_c (a {typ})")
+        a.execute(f"create table rp1514_c (a {typ}) with (autovacuum_enabled = off)")
         a.execute("create table rp1514_o (n int)")
         a.execute("create index rp1514_ci on rp1514_c using gin (a) with (fastupdate = off)")
         a.execute(
