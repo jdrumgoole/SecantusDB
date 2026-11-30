@@ -110,6 +110,27 @@ _CROSS_TYPE = _ANALYSED + [
     "analyze f",
 ]
 
+# Those, and tables keyed on a numeric, a real, a varchar, a unique float8
+# and thirty rows of an integer, for comparisons that coerce a side
+# (RP-411, RP-1490, RP-1491, RP-1492).
+_COERCED = _CROSS_TYPE + [
+    "create table n (a numeric, b text)",
+    "insert into n select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table r (a real, b text)",
+    "insert into r select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table s (a smallint, b varchar(20))",
+    "insert into s select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table fu (a float8 primary key, b text)",
+    "insert into fu select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table t (a int)",
+    "insert into t select g from generate_series(1, 30) g",
+    "analyze n",
+    "analyze r",
+    "analyze s",
+    "analyze fu",
+    "analyze t",
+]
+
 # Two tables of ten rows never analysed (RP-1019): the planner sizes each
 # at its default 1,270 rows.
 _NEVER_ANALYSED = [
@@ -14137,10 +14158,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Across types PostgreSQL coerces the int4 side to float8 (`=` is
-    # `float8eq`, no cross-type member hashes the two), measured on 15.20
-    # (RP-411): not modelled, the scan is printed.
+    # `float8eq`, no cross-type member hashes the two), measured on 15.20:
+    # the scan was printed (RP-411, fixed).
     "an in subquery coercing its outer side is a hash semi join": (
-        "RP-411",
+        "RP-411:fixed",
         _CROSS_TYPE,
         "explain select * from e where a in (select a from f)",
         [
@@ -14149,6 +14170,330 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
             "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    # The shapes over `_COERCED` below were measured on a private 15.20.
+    # The inner side coerced, the cheaper path its unique-ified one, grouped
+    # by the cast (RP-411).
+    "an in subquery coercing its inner side is a hash join over its aggregate": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from f where a in (select a from e)",
+        [
+            "Hash Join  (cost=40.00..64.88 rows=500 width=11)",
+            "  Hash Cond: (f.a = (e.a)::double precision)",
+            "  ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=11)",
+            "  ->  Hash  (cost=27.50..27.50 rows=1000 width=4)",
+            "        ->  HashAggregate  (cost=17.50..27.50 rows=1000 width=4)",
+            "              Group Key: (e.a)::double precision",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # An EXISTS's correlation coerces as an IN's comparison does (RP-411).
+    "an exists coercing its outer side is a hash semi join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where exists (select 1 from f where f.a = e.a)",
+        [
+            "Hash Semi Join  (cost=28.50..52.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a not exists coercing its outer side is a hash anti join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where not exists (select 1 from f where f.a = e.a)",
+        [
+            "Hash Anti Join  (cost=28.50..52.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a not exists coercing its inner side is a hash anti join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from f where not exists (select 1 from e where f.a = e.a)",
+        [
+            "Hash Anti Join  (cost=27.50..134.88 rows=500 width=11)",
+            "  Hash Cond: (f.a = (e.a)::double precision)",
+            "  ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=11)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # The cast is one more operator over an expression (RP-411).
+    "an in subquery coercing an expression is a hash semi join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where a + 1 in (select a from f)",
+        [
+            "Hash Semi Join  (cost=28.50..53.06 rows=500 width=7)",
+            "  Hash Cond: (((e.a + 1))::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "an in subquery comparing a cast to real with a float8 is a hash semi join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where a::real in (select a from f)",
+        [
+            "Hash Semi Join  (cost=28.50..52.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::real = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    # `float48eq` hashes a real with a float8, neither coerced (RP-411).
+    "an in subquery across the float types is a priced hash semi join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from r where a in (select a from f)",
+        [
+            "Hash Semi Join  (cost=28.50..57.25 rows=1000 width=7)",
+            "  Hash Cond: (r.a = f.a)",
+            "  ->  Seq Scan on r  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a join across the float types is a priced hash join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from r join f on r.a = f.a",
+        [
+            "Hash Join  (cost=27.50..57.25 rows=1000 width=18)",
+            "  Hash Cond: (f.a = r.a)",
+            "  ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=11)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on r  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # An int4 against a real is `float84eq`: the int4 side alone is cast (RP-411).
+    "an in subquery of an integer over a real is a hash semi join": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where a in (select a from r)",
+        [
+            "Hash Semi Join  (cost=27.50..51.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = r.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "        ->  Seq Scan on r  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # A varchar is relabelled text, which keeps its column's statistics (RP-411).
+    "an in subquery relabelling its inner side keeps its statistics": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where b in (select b from s)",
+        [
+            "Hash Join  (cost=17.73..46.48 rows=1000 width=7)",
+            "  Hash Cond: (e.b = (s.b)::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.60..17.60 rows=10 width=3)",
+            "        ->  HashAggregate  (cost=17.50..17.60 rows=10 width=3)",
+            "              Group Key: (s.b)::text",
+            "              ->  Seq Scan on s  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "an in subquery over two varchar columns relabels both": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from s where b in (select b from s s2)",
+        [
+            "Hash Join  (cost=17.73..46.48 rows=1000 width=5)",
+            "  Hash Cond: ((s.b)::text = (s2.b)::text)",
+            "  ->  Seq Scan on s  (cost=0.00..15.00 rows=1000 width=5)",
+            "  ->  Hash  (cost=17.60..17.60 rows=10 width=3)",
+            "        ->  HashAggregate  (cost=17.50..17.60 rows=10 width=3)",
+            "              Group Key: (s2.b)::text",
+            "              ->  Seq Scan on s s2  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    # No statistics are kept of a numeric's values: the semi join is drawn
+    # unpriced (RP-411).
+    "an in subquery over a numeric column is a priced hash semi join": (
+        "RP-411",
+        _COERCED,
+        "explain select * from e where a in (select a from n)",
+        [
+            "Hash Semi Join  (cost=27.50..51.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::numeric = n.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=5)",
+            "        ->  Seq Scan on n  (cost=0.00..15.00 rows=1000 width=5)",
+        ],
+    ),
+    # The unique-ified side as the outer one is not priced (RP-411).
+    "an in subquery hashing its outer side under its aggregate": (
+        "RP-411",
+        _COERCED,
+        "explain select * from f where a in (select a from e) and b = 'v1'",
+        [
+            "Hash Join  (cost=37.25..53.25 rows=50 width=11)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  HashAggregate  (cost=17.50..27.50 rows=1000 width=4)",
+            "        Group Key: (e.a)::double precision",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=11)",
+            "        ->  Seq Scan on f  (cost=0.00..18.50 rows=100 width=11)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Arithmetic over a float8 column is not a key expression here (RP-411).
+    "an in subquery over float8 arithmetic is a hash join over its aggregate": (
+        "RP-411",
+        _COERCED,
+        "explain select * from e where a in (select a + 1 from f)",
+        [
+            "Hash Join  (cost=41.00..65.56 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = (f.a + '1'::double precision))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=28.50..28.50 rows=1000 width=8)",
+            "        ->  HashAggregate  (cost=18.50..28.50 rows=1000 width=8)",
+            "              Group Key: (f.a + '1'::double precision)",
+            "              ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    # An expression over a table of under 200 rows has its rows as its
+    # distinct count, no default estimate (RP-1490, fixed).
+    "a join on an expression over a small table": (
+        "RP-1490",
+        _COERCED,
+        "explain select * from t join t t2 on t.a + 1 = t2.a",
+        [
+            "Hash Join  (cost=1.68..3.42 rows=30 width=8)",
+            "  Hash Cond: ((t.a + 1) = t2.a)",
+            "  ->  Seq Scan on t  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Hash  (cost=1.30..1.30 rows=30 width=4)",
+            "        ->  Seq Scan on t t2  (cost=0.00..1.30 rows=30 width=4)",
+        ],
+    ),
+    "a join hashing an expression over a small table": (
+        "RP-1490",
+        _COERCED,
+        "explain select * from t join e on t.a + 1 = e.a",
+        [
+            "Hash Join  (cost=1.68..21.98 rows=30 width=11)",
+            "  Hash Cond: (e.a = (t.a + 1))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=1.30..1.30 rows=30 width=4)",
+            "        ->  Seq Scan on t  (cost=0.00..1.30 rows=30 width=4)",
+        ],
+    ),
+    "an in subquery coercing a small table's column": (
+        "RP-1490",
+        _COERCED,
+        "explain select * from t where a in (select a from f)",
+        [
+            "Hash Semi Join  (cost=28.50..30.25 rows=30 width=4)",
+            "  Hash Cond: ((t.a)::double precision = f.a)",
+            "  ->  Seq Scan on t  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "an anti join on an expression over a small table": (
+        "RP-1490",
+        _COERCED,
+        "explain select * from t left join e on t.a + 1 = e.a where e.a is null",
+        [
+            "Hash Anti Join  (cost=27.50..28.95 rows=1 width=11)",
+            "  Hash Cond: ((t.a + 1) = e.a)",
+            "  ->  Seq Scan on t  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # A join's own `=` coercing a side prints its plan unpriced (RP-1491).
+    "a join coercing a side to float8 is a priced hash join": (
+        "RP-1491",
+        _COERCED,
+        "explain select e.* from e join f on e.a = f.a",
+        [
+            "Hash Join  (cost=28.50..58.50 rows=1000 width=7)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a left join coercing a side to float8 is a priced hash join": (
+        "RP-1491",
+        _COERCED,
+        "explain select * from e left join f on e.a = f.a",
+        [
+            "Hash Left Join  (cost=28.50..58.50 rows=1000 width=18)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=11)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=11)",
+        ],
+    ),
+    "an anti join coercing a side to float8 is priced": (
+        "RP-1491",
+        _COERCED,
+        "explain select e.* from e left join f on e.a = f.a where f.a is null",
+        [
+            "Hash Anti Join  (cost=28.50..52.38 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = f.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a join relabelling a varchar is a priced hash join": (
+        "RP-1491",
+        _COERCED,
+        "explain select * from s join e on s.b = e.b",
+        [
+            "Hash Join  (cost=27.50..1170.00 rows=100000 width=12)",
+            "  Hash Cond: ((s.b)::text = e.b)",
+            "  ->  Seq Scan on s  (cost=0.00..15.00 rows=1000 width=5)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # A join to a float8 primary key is unpriced (RP-1492).
+    "a join to a float8 primary key is a priced hash join": (
+        "RP-1492",
+        _COERCED,
+        "explain select * from f join fu on f.a = fu.a",
+        [
+            "Hash Join  (cost=28.50..47.14 rows=1000 width=22)",
+            "  Hash Cond: (f.a = fu.a)",
+            "  ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=11)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=11)",
+            "        ->  Seq Scan on fu  (cost=0.00..16.00 rows=1000 width=11)",
+        ],
+    ),
+    "a join of a cast to a float8 primary key is a hash join": (
+        "RP-1492",
+        _COERCED,
+        "explain select e.* from e join fu on e.a::float8 = fu.a",
+        [
+            "Hash Join  (cost=28.50..46.26 rows=1000 width=7)",
+            "  Hash Cond: ((e.a)::double precision = fu.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on fu  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a scan of a float8 primary key is priced": (
+        "RP-1492",
+        _COERCED,
+        "explain select * from fu where a = 5",
+        [
+            "Index Scan using fu_pkey on fu  (cost=0.28..8.29 rows=1 width=11)",
+            "  Index Cond: (a = '5'::double precision)",
         ],
     ),
     # Over a bigint inner column the semi join hashes on `int48eq`,
@@ -16865,6 +17210,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1490",
         "RP-1295",
         "RP-1461",
         "RP-1462",

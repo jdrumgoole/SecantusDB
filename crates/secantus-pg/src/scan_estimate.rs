@@ -2532,8 +2532,12 @@ impl PgHandler {
         // `estimate_num_groups` counts from the column an expression reads.
         let group_nd = b.stats.0;
         for (h, e) in [(&mut a, &sj.outer_expr), (&mut b, &sj.inner_expr)] {
-            if let Some(e) = e {
-                key_is_expression(h, f64::from(e.ops), &e.pg_type);
+            match e {
+                // A RelabelType, which `examine_variable` strips: the
+                // column's own statistics.
+                Some(e) if e.is_column() => h.pg_type = e.pg_type.clone(),
+                Some(e) => key_is_expression(h, f64::from(e.ops), &e.pg_type),
+                None => {}
             }
         }
         let ((outer, inner, mut join, _, [_, index]), unique) = hash_semi_join_of(a, b, group_nd)?;
@@ -9807,12 +9811,18 @@ pub(crate) fn has_expr_join_key(sel: &secantus_pgplan::Select) -> bool {
 
 /// A join side whose key is an expression evaluating `ops` operators,
 /// of type `pg_type`: no statistics for it, so `get_variable_numdistinct`'s
-/// 200 default, no MCVs and no NULLs (`eqjoinsel`,
-/// `estimate_hash_bucket_stats`); not unique and in no index's order
-/// (RP-981, RP-411).
+/// guess -- the table's rows where it has fewer than
+/// `DEFAULT_NUM_DISTINCT`, which is no default estimate, else that 200 --
+/// no MCVs and no NULLs (`eqjoinsel`, `estimate_hash_bucket_stats`); not
+/// unique and in no index's order (RP-981, RP-411).
 fn key_is_expression(h: &mut HashSide, ops: f64, pg_type: &str) {
     h.group_nd = (h.stats.0, h.default_nd);
-    h.stats = (200.0, 0.0, Vec::new());
+    let (ndistinct, default_nd) = if h.tuples > 0.0 && h.tuples < 200.0 {
+        (costsize::clamp_row_est(h.tuples), false)
+    } else {
+        (200.0, true)
+    };
+    h.stats = (ndistinct, 0.0, Vec::new());
     h.unique = false;
     h.column = None;
     h.ordered = false;
@@ -9821,7 +9831,7 @@ fn key_is_expression(h: &mut HashSide, ops: f64, pg_type: &str) {
     h.key_index_name = None;
     h.pg_type = pg_type.to_string();
     h.key_ops = ops;
-    h.default_nd = true;
+    h.default_nd = default_nd;
 }
 
 struct JoinedSide {
@@ -11190,10 +11200,14 @@ fn nest_loop_kept(nest: (f64, f64), kept: &[(f64, f64)]) -> bool {
 /// RP-411) -- `int84eq` and its kin are hashable members of the one
 /// `integer_ops` family, so the clause hashes and merges as a same-type
 /// one does, and `eqjoinsel` matches the two columns' MCVs by value, which
-/// their shared `int_key` encoding does byte for byte.
+/// their shared `int_key` encoding does byte for byte. The `float4` and
+/// `float8` of `float_ops` (`float48eq`) are such a pair too, a `float4`
+/// kept and keyed as the `float8` it widens to.
 fn hash_key_types_match(a: &HashSide, b: &HashSide) -> bool {
     let integer = |t: &str| matches!(t, "int2" | "int4" | "int8");
-    a.pg_type == b.pg_type || (integer(&a.pg_type) && integer(&b.pg_type))
+    let float = |t: &str| matches!(t, "float4" | "float8");
+    let pair = |family: &dyn Fn(&str) -> bool| family(&a.pg_type) && family(&b.pg_type);
+    a.pg_type == b.pg_type || pair(&integer) || pair(&float)
 }
 
 /// `cost_hashjoin` over two priced sides, the hashed one PostgreSQL's

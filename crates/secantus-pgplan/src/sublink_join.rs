@@ -13,7 +13,12 @@
 //! Either side of an IN's comparison may be an expression over one column
 //! of its relation (`a::bigint in (select a::bigint + 0 from k)`): the
 //! hash clause compares the expressions, and the inner side made unique is
-//! grouped by its expression (`create_unique_path`).
+//! grouped by its expression (`create_unique_path`). A side the clause's
+//! `=` coerces is such an expression too, the cast parse analysis puts
+//! over it (`e.a = f.a` over an int4 and a float8 is `(e.a)::double
+//! precision = f.a`), in an IN and an EXISTS alike; a binary-coercible one
+//! (`varchar` to `text`) is a RelabelType, which keeps its column's
+//! statistics and indexes.
 //!
 //! Over an inner relation unique on its column, `reduce_unique_semijoins`
 //! makes the semi join an inner join: `as_inner_join` writes that join, and
@@ -39,8 +44,9 @@ pub struct SemiJoin {
     /// The outer relation's column the clause compares (or the one its
     /// expression reads).
     pub outer_col: String,
-    /// The outer side of an IN's comparison where it is an expression over
-    /// `outer_col` (RP-411); `None`: the bare column.
+    /// The outer side of the comparison where it is an expression over
+    /// `outer_col`, or the column coerced (RP-411); `None`: the bare
+    /// column.
     pub outer_expr: Option<KeyExpr>,
     /// The inner side's, over `inner_col`.
     pub inner_expr: Option<KeyExpr>,
@@ -72,7 +78,9 @@ pub struct SemiJoin {
 pub struct KeyExpr {
     /// As EXPLAIN prints it, qualified: `((k.a)::bigint + 0)`.
     pub text: String,
-    /// The operators it evaluates a row (`cost_qual_eval`).
+    /// The operators it evaluates a row (`cost_qual_eval`). None: the
+    /// column under a RelabelType alone, which `examine_variable` and
+    /// `match_index_to_operand` look through ([`Self::is_column`]).
     pub ops: u32,
     /// Its result type's name (`int8`).
     pub pg_type: String,
@@ -80,20 +88,62 @@ pub struct KeyExpr {
     pub node: pg_query::protobuf::Node,
 }
 
+impl KeyExpr {
+    /// Whether it is its column relabelled, with the column's statistics
+    /// and indexes.
+    pub fn is_column(&self) -> bool {
+        self.ops == 0
+    }
+}
+
+impl SemiJoin {
+    /// Whether the inner side is an expression no index on its column
+    /// makes unique (`innerrel_is_unique`).
+    pub fn inner_is_expression(&self) -> bool {
+        self.inner_expr.as_ref().is_some_and(|e| !e.is_column())
+    }
+}
+
+/// A cast of a bare column to a built-in type, with no type modifier: the
+/// operators it evaluates and the field it reads. `expr_side` prices one
+/// to an integer or string type alone, as its operands must be.
+fn column_cast(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Vec<String>)> {
+    let Some(N::TypeCast(tc)) = n.node.as_ref() else {
+        return None;
+    };
+    let tn = tc.type_name.as_ref()?;
+    if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
+        return None;
+    }
+    let Some(N::String(target)) = tn.names.last()?.node.as_ref() else {
+        return None;
+    };
+    let parts = column_parts(tc.arg.as_deref()?)?;
+    let col = user_column(def, parts.last()?)?;
+    let cost = pg_casts::explicit_cast_cost(
+        pgtypes::oid_of_name(&col.pg_type)?,
+        pgtypes::oid_of_name(&target.sval)?,
+    )?;
+    Some((cost as u32, vec![col.field()]))
+}
+
 /// `n`, every column of which is `def`'s (printed as `name`), as a
 /// [`KeyExpr`] with the one column it reads: an integer or string
-/// expression `expr_side` prices, reading exactly one column and
-/// evaluating at least one operator (a bare column, or a cast PostgreSQL
-/// strips, is not one).
+/// expression `expr_side` prices or a [`column_cast`], reading exactly one
+/// column and evaluating at least one operator (a bare column, or a cast
+/// PostgreSQL strips, is not one).
 fn key_expr(n: &pg_query::protobuf::Node, name: &str, def: &TableDef) -> Option<(String, KeyExpr)> {
     if !outer_only(n, name, def) {
         return None;
     }
-    let side = expr_side(n, def)?;
-    let [field] = side.fields.as_slice() else {
+    let (ops, fields) = match expr_side(n, def) {
+        Some(side) => (side.operators, side.fields),
+        None => column_cast(n, def)?,
+    };
+    let [field] = fields.as_slice() else {
         return None;
     };
-    if side.operators == 0 {
+    if ops == 0 {
         return None;
     }
     let col = def
@@ -113,11 +163,58 @@ fn key_expr(n: &pg_query::protobuf::Node, name: &str, def: &TableDef) -> Option<
         col,
         KeyExpr {
             text,
-            ops: side.operators,
+            ops,
             pg_type,
             node,
         },
     ))
+}
+
+/// A side of the clause, `e` or the bare `rel.col`, of type `from`, under
+/// the cast to `to` its operator's input adds (`make_fn_arguments`): the
+/// side as it is where the two are one type. The cast's function is one
+/// more operator, and a binary-coercible one none. `None` for a coercion
+/// that is not priced.
+fn coerced(
+    e: Option<KeyExpr>,
+    (rel, col): (&str, &str),
+    from: &str,
+    to: &str,
+) -> Option<Option<KeyExpr>> {
+    if from == to {
+        return Some(e);
+    }
+    let cost = pg_casts::coercion_cost(pgtypes::oid_of_name(from)?, pgtypes::oid_of_name(to)?)?;
+    let (text, ops, arg) = match e {
+        Some(e) => (e.text, e.ops, e.node),
+        None => (
+            format!("{rel}.{col}"),
+            0,
+            column_ref(vec![string(rel), string(col)]),
+        ),
+    };
+    let node = pg_query::protobuf::Node {
+        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+            arg: Some(Box::new(arg)),
+            type_name: Some(pg_query::protobuf::TypeName {
+                names: ["pg_catalog", to]
+                    .map(|s| pg_query::protobuf::Node {
+                        node: Some(string(s)),
+                    })
+                    .to_vec(),
+                typemod: -1,
+                location: -1,
+                ..Default::default()
+            }),
+            location: -1,
+        }))),
+    };
+    Some(Some(KeyExpr {
+        text: format!("({text})::{}", display_type(to)),
+        ops: ops + cost as u32,
+        pg_type: to.to_string(),
+        node,
+    }))
 }
 
 /// A type's name as `pg_type` names it (`bigint` -> `int8`).
@@ -383,12 +480,22 @@ pub(crate) fn semi_join_of(
         Some(e) => Some(e.pg_type.clone()),
         None => canonical_type(&user_column(def, col)?.pg_type),
     };
-    if !compared_as_written(
-        &side_type(&outer_expr, &outer_def, &outer_col)?,
-        &side_type(&inner_expr, &inner_def, &inner_col)?,
-    ) {
-        return None;
-    }
+    // The clause's `=` and the casts it puts over its operands.
+    let outer_type = side_type(&outer_expr, &outer_def, &outer_col)?;
+    let inner_type = side_type(&inner_expr, &inner_def, &inner_col)?;
+    let (outer_input, inner_input) = hashed_equality(&outer_type, &inner_type)?;
+    let outer_expr = coerced(
+        outer_expr,
+        (&outer_name, &outer_col),
+        &outer_type,
+        &outer_input,
+    )?;
+    let inner_expr = coerced(
+        inner_expr,
+        (&inner_name, &inner_col),
+        &inner_type,
+        &inner_input,
+    )?;
     let shown = |e: &Option<KeyExpr>, rel: &str, col: &str| match e {
         Some(e) => e.text.clone(),
         None => format!("{rel}.{col}"),
@@ -413,19 +520,30 @@ pub(crate) fn semi_join_of(
     }))
 }
 
-/// Whether `=` between a `left` and a `right` side resolves to an
-/// operator over the two types as they are, hashable, so the clause
-/// prints with no coercion (RP-411): one type, or a cross-type member of
-/// the `integer_ops` (`int84eq`) or `float_ops` (`float48eq`) hash
-/// families, as `pg_operator` has them with `oprcanhash`. Two types any
-/// other `=` relates need the coercion PostgreSQL adds (`int4 = numeric`
-/// is `numeric = numeric`), which is not modelled.
-fn compared_as_written(left: &str, right: &str) -> bool {
+/// The input types of the `=` PostgreSQL resolves between a `left` and a
+/// `right` side (`oper_select_candidate`), where a hash join can use it
+/// (`oprcanhash`): one type (`int4 = numeric` is `numeric = numeric`), or
+/// a cross-type member of the `integer_ops` (`int84eq`) or `float_ops`
+/// (`float48eq`) hash families. The rest of PostgreSQL 15's hashable
+/// cross-type operators, `name`'s with `text`, are not modelled.
+fn hashed_equality(left: &str, right: &str) -> Option<(String, String)> {
     const FAMILIES: [&[&str]; 2] = [&["int2", "int4", "int8"], &["float4", "float8"]];
-    left == right
+    // The types whose own `=` has no `oprcanhash` (PostgreSQL 15.20).
+    const UNHASHABLE: [&str; 10] = [
+        "bit", "box", "circle", "line", "lseg", "money", "path", "tsquery", "tsvector", "varbit",
+    ];
+    let (l, r) = match crate::funcsig::operator_inputs("=", left, right) {
+        Some(inputs) => inputs,
+        // A type the operator table does not judge (an array), against
+        // itself.
+        None if left == right => (left.to_string(), right.to_string()),
+        None => return None,
+    };
+    let hashed = (l == r && !UNHASHABLE.contains(&l.as_str()))
         || FAMILIES
             .iter()
-            .any(|f| f.contains(&left) && f.contains(&right))
+            .any(|f| f.contains(&l.as_str()) && f.contains(&r.as_str()));
+    hashed.then_some((l, r))
 }
 
 /// Every one-part column reference in `n` qualified by `rel`.
@@ -521,14 +639,20 @@ fn string(s: &str) -> N {
 /// each select-list column read from the outer side. `None` when the select
 /// list has anything but `*` and the outer side's own columns.
 pub(crate) fn as_inner_join(query: &N, sj: &SemiJoin) -> Option<N> {
+    // An expression is unique by no index on its column
+    // (`innerrel_is_unique` matches an index's own columns).
+    if sj.inner_is_expression() {
+        return None;
+    }
+    joined(query, sj)
+}
+
+/// `query` with its WHERE sublink `sj` written as a join clause of both
+/// relations ([`as_inner_join`], [`anti_join_of`]).
+fn joined(query: &N, sj: &SemiJoin) -> Option<N> {
     let N::SelectStmt(s) = query else {
         return None;
     };
-    // An expression is unique by no index on its column
-    // (`innerrel_is_unique` matches an index's own columns).
-    if sj.inner_expr.is_some() {
-        return None;
-    }
     let (link, rest) = split_where(s.where_clause.as_deref()?)?;
     let Some(N::SelectStmt(sub)) = link.subselect.as_deref()?.node.as_ref() else {
         return None;
@@ -562,7 +686,13 @@ pub(crate) fn as_inner_join(query: &N, sj: &SemiJoin) -> Option<N> {
     out.from_clause.push(pg_query::protobuf::Node {
         node: Some(N::RangeVar(inner_rv)),
     });
-    let side = |r: &str, c: &str| Box::new(column_ref(vec![string(r), string(c)]));
+    // A relabelled column is written bare: the join relabels it alike.
+    let side = |e: &Option<KeyExpr>, r: &str, c: &str| {
+        Box::new(match e {
+            Some(e) if !e.is_column() => e.node.clone(),
+            _ => column_ref(vec![string(r), string(c)]),
+        })
+    };
     // The outer relation's conjuncts name its columns bare; beside the
     // inner relation a bare name may be ambiguous.
     let mut conjuncts: Vec<pg_query::protobuf::Node> = rest
@@ -578,11 +708,8 @@ pub(crate) fn as_inner_join(query: &N, sj: &SemiJoin) -> Option<N> {
             name: vec![pg_query::protobuf::Node {
                 node: Some(string("=")),
             }],
-            lexpr: Some(match &sj.outer_expr {
-                Some(e) => Box::new(e.node.clone()),
-                None => side(outer, &sj.outer_col),
-            }),
-            rexpr: Some(side(&sj.inner.1, &sj.inner_col)),
+            lexpr: Some(side(&sj.outer_expr, outer, &sj.outer_col)),
+            rexpr: Some(side(&sj.inner_expr, &sj.inner.1, &sj.inner_col)),
             location: -1,
         }))),
     });
@@ -647,10 +774,10 @@ pub(crate) fn anti_join_of(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>)
     exists.where_clause = and_of(conjuncts).map(Box::new);
     let exists = N::SelectStmt(exists);
     let sj = semi_join_of(&exists, lookup)?;
-    let N::SelectStmt(mut joined) = as_inner_join(&exists, &sj)? else {
+    let N::SelectStmt(mut joined) = joined(&exists, &sj)? else {
         return None;
     };
-    // `as_inner_join` ends the WHERE with the equality; it is the ON.
+    // `joined` ends the WHERE with the equality; it is the ON.
     let mut rest = match joined.where_clause.take().map(|w| *w) {
         Some(pg_query::protobuf::Node {
             node: Some(N::BoolExpr(b)),
@@ -750,8 +877,22 @@ mod rp411_expression_keys {
             TableDef::new(
                 name,
                 vec![
-                    secantus_pgcatalog::Column::new("a", "int4", false),
-                    secantus_pgcatalog::Column::new("b", "text", false),
+                    secantus_pgcatalog::Column::new(
+                        "a",
+                        match name {
+                            "f" => "float8",
+                            "r" => "float4",
+                            "n" => "numeric",
+                            "m" => "money",
+                            _ => "int4",
+                        },
+                        false,
+                    ),
+                    secantus_pgcatalog::Column::new(
+                        "b",
+                        if name == "v" { "varchar" } else { "text" },
+                        false,
+                    ),
                 ],
             )
         };
@@ -813,20 +954,73 @@ mod rp411_expression_keys {
         let sj = semi("select * from e where a::bigint in (select a from k)").unwrap();
         assert_eq!(sj.hash_cond, "((e.a)::bigint = k.a)");
         assert!(sj.inner_expr.is_none());
-        assert!(compared_as_written("int8", "int2"));
-        assert!(compared_as_written("float4", "float8"));
-        assert!(!compared_as_written("int4", "numeric"));
-        assert!(!compared_as_written("int4", "float8"));
+        let inputs = |l, r| hashed_equality(l, r);
+        let pair = |l: &str, r: &str| Some((l.to_string(), r.to_string()));
+        assert_eq!(inputs("int8", "int2"), pair("int8", "int2"));
+        assert_eq!(inputs("float4", "float8"), pair("float4", "float8"));
+        assert_eq!(inputs("int4", "numeric"), pair("numeric", "numeric"));
+        assert_eq!(inputs("int4", "float4"), pair("float8", "float4"));
+        assert_eq!(inputs("varchar", "varchar"), pair("text", "text"));
+        // Mergejoinable alone, unhashable, and no operator at all.
+        assert_eq!(inputs("timestamp", "timestamptz"), None);
+        assert_eq!(inputs("money", "money"), None);
+        assert_eq!(inputs("int4", "text"), None);
     }
 
-    /// Two types `=` relates only through a coercion, an expression over
-    /// two columns, or none, are declined.
+    /// The side the clause's `=` coerces is the cast over it, in an IN and
+    /// an EXISTS, as PostgreSQL 15.20 prints them: an operator of its own,
+    /// so an expression, where the cast has a function.
+    #[test]
+    fn a_coerced_side_is_the_cast_over_it() {
+        let cond = |sql: &str| semi(sql).map(|sj| sj.hash_cond);
+        for (sql, shown) in [
+            (
+                "select * from e where a in (select a from f)",
+                "((e.a)::double precision = f.a)",
+            ),
+            (
+                "select * from e where exists (select 1 from n where n.a = e.a)",
+                "((e.a)::numeric = n.a)",
+            ),
+            (
+                "select * from e where a in (select a from r)",
+                "((e.a)::double precision = r.a)",
+            ),
+            (
+                "select * from e where a + 1 in (select a from f)",
+                "(((e.a + 1))::double precision = f.a)",
+            ),
+            (
+                "select * from e where a::real in (select a from f)",
+                "((e.a)::real = f.a)",
+            ),
+        ] {
+            assert_eq!(cond(sql).as_deref(), Some(shown), "{sql}");
+        }
+        let sj = semi("select * from f where a in (select a from k)").unwrap();
+        assert_eq!(sj.hash_cond, "(f.a = (k.a)::double precision)");
+        assert!(sj.outer_expr.is_none() && sj.inner_is_expression());
+        assert_eq!(sj.inner_expr.as_ref().unwrap().ops, 1);
+        let sj = semi("select * from e where a + 1 in (select a from f)").unwrap();
+        assert_eq!(sj.outer_expr.as_ref().unwrap().ops, 2);
+        assert_eq!(cond("select * from m where a in (select a from m x)"), None);
+    }
+
+    /// A binary-coercible side is its column relabelled: no operator, and
+    /// still unique by an index on the column.
+    #[test]
+    fn a_relabelled_side_is_still_its_column() {
+        let sj = semi("select * from e where b in (select b from v)").unwrap();
+        assert_eq!(sj.hash_cond, "(e.b = (v.b)::text)");
+        assert!(sj.inner_expr.as_ref().unwrap().is_column());
+        assert!(!sj.inner_is_expression());
+    }
+
+    /// Two types no `=` relates, an expression over two columns, or none,
+    /// are declined.
     #[test]
     fn other_shapes_are_declined() {
-        assert_eq!(
-            semi("select * from e where a::numeric in (select a from k)"),
-            None
-        );
+        assert_eq!(semi("select * from e where a in (select b from k)"), None);
         assert_eq!(
             semi("select * from e where a + b::int in (select a from k)"),
             None
