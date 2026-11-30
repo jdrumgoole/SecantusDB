@@ -54,11 +54,7 @@ fn type_name(v: &Bson) -> &'static str {
 
 /// The bucket span `mongod` gives each granularity.
 fn default_span(granularity: &str) -> i32 {
-    match granularity {
-        "minutes" => 86400,
-        "hours" => 2592000,
-        _ => 3600,
-    }
+    secantus_core::viewdefs::default_span(granularity)
 }
 
 const GRANULARITIES: &[&str] = &["seconds", "minutes", "hours"];
@@ -134,22 +130,7 @@ fn unknown(path: &str, field: &str) -> CommandError {
 /// The definition as `mongod` stores and lists it: the two field names, then
 /// either the granularity with its span or an explicit rounding and span.
 fn stored(time: &str, meta: Option<&str>, gran: Option<&str>, span: Option<i64>) -> Document {
-    let mut out = doc! { "timeField": time };
-    if let Some(meta) = meta {
-        out.insert("metaField", meta);
-    }
-    match span {
-        Some(span) if gran.is_none() => {
-            out.insert("bucketRoundingSeconds", span as i32);
-            out.insert("bucketMaxSpanSeconds", span as i32);
-        }
-        _ => {
-            let g = gran.unwrap_or("seconds");
-            out.insert("granularity", g);
-            out.insert("bucketMaxSpanSeconds", default_span(g));
-        }
-    }
-    out
+    secantus_core::viewdefs::stored_timeseries(time, meta, gran, span)
 }
 
 /// Validate `create`'s `timeseries` document and the options beside it.
@@ -556,6 +537,29 @@ pub(crate) fn modified(current: &Document, change: &Document) -> Result<Document
         return Ok(stored(time, meta, None, Some(span)));
     }
     Ok(current.clone())
+}
+
+/// A `collMod`'s `timeseries` change as mongod 8.2.11 logs it: the fields
+/// the command gave, in its own order, the spans as int32 (RM-740).
+pub(crate) fn logged_change(change: &Document) -> Result<Document, CommandError> {
+    let mut out = Document::new();
+    for field in [
+        "granularity",
+        "bucketRoundingSeconds",
+        "bucketMaxSpanSeconds",
+    ] {
+        match change.get(field) {
+            None | Some(Bson::Null) => {}
+            Some(v) if field == "granularity" => {
+                out.insert(field, v.clone());
+            }
+            Some(v) => {
+                let n = seconds("collMod.timeseries", field, v)?;
+                out.insert(field, n as i32);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `mongod` presents a time-series collection as a view, and says so when a

@@ -12458,6 +12458,7 @@ impl Storage {
         if plain_before {
             self.refuse_blocked_view_ddl(db)?;
         }
+        self.log_time_series_view_change(db, coll, opts)?;
         self.coll_mod_recording_inner(db, coll, opts, given)?;
         let options = {
             let session = self.conn.open_session()?;
@@ -12466,6 +12467,46 @@ impl Storage {
         if let Some(o) = options.filter(defines_view) {
             self.after_view_ddl(db, coll, is_plain_view(&o))?;
         }
+        Ok(())
+    }
+
+    /// A `collMod` that changes what a time-series collection's view
+    /// unpacks replaces its `system.views` document, logged before the
+    /// command, as on mongod 8.2.11 (RM-740). The registry follows with the
+    /// command; a crash between the two is mended at the next open.
+    fn log_time_series_view_change(&self, db: &str, coll: &str, opts: &Document) -> Result<()> {
+        use secantus_core::viewdefs::{view_definition, SYSTEM_VIEWS};
+        let before = {
+            let session = self.conn.open_session()?;
+            coll_options(&session, db, coll)?
+        };
+        let Some(before) = before.filter(|o| o.contains_key("timeseries")) else {
+            return Ok(());
+        };
+        let mut after = before.clone();
+        after.extend(opts.clone());
+        let Some(def) = view_definition(db, coll, &after) else {
+            return Ok(());
+        };
+        if view_definition(db, coll, &before).as_ref() == Some(&def)
+            || !self.collection_exists(db, SYSTEM_VIEWS)?
+        {
+            return Ok(());
+        }
+        self.refuse_blocked_view_ddl(db)?;
+        self.update_matching(
+            db,
+            SYSTEM_VIEWS,
+            &bson::doc! {"_id": format!("{db}.{coll}")},
+            &def,
+            false,
+            false,
+            &[],
+            &Vars::new(),
+            None,
+            None,
+            false,
+        )?;
         Ok(())
     }
 
@@ -12502,9 +12543,23 @@ impl Storage {
             // A view's `collMod` is logged as the update replacing its
             // `system.views` document (`after_view_ddl`; RM-745).
             if self.enable_oplog && !is_plain_view(&state_before) {
-                let ui = collection_uuid(session, db, coll)?;
+                // A time-series collection's is logged on its buckets, with
+                // the options mongod keeps for them (RM-740).
+                let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
+                let on_buckets = if state_before.contains_key("timeseries") {
+                    coll_options(session, db, &buckets)?.and_then(|own| {
+                        secantus_core::viewdefs::buckets_catalog_options(&own, &state_before)
+                    })
+                } else {
+                    None
+                };
+                let (logged, state_before) = match on_buckets {
+                    Some(options) => (buckets.as_str(), options),
+                    None => (coll, state_before),
+                };
+                let ui = collection_uuid(session, db, logged)?;
                 let mut o = Document::new();
-                o.insert("collMod", coll);
+                o.insert("collMod", logged);
                 // `indexOptions_old` is not part of the command: it is what an
                 // index's changed options were, kept in `o2` (mongod 8.2.11).
                 let mut index_old = None;
@@ -16394,44 +16449,98 @@ impl Storage {
             let session = self.conn.open_session()?;
             coll_options(&session, db, coll)?.filter(defines_view)
         };
-        if options.as_ref().is_some_and(is_plain_view) {
+        if options.is_some() {
             self.refuse_blocked_view_ddl(db)?;
         }
-        let existed = self.drop_collection_inner(db, coll)?;
+        let existed = match &options {
+            Some(o) if !is_plain_view(o) => self.drop_time_series(db, coll)?,
+            _ => self.drop_collection_inner(db, coll, None)?,
+        };
         if let (true, Some(o)) = (existed, options) {
             self.after_view_ddl(db, coll, is_plain_view(&o))?;
         }
         Ok(existed)
     }
 
-    fn drop_collection_inner(&self, db: &str, coll: &str) -> Result<bool> {
+    /// Drop time-series collection `db.coll` as mongod 8.2.11 logs it
+    /// (RM-740): its `system.views` document's delete, then its buckets'
+    /// drop, whose transaction also removes the collection's registry rows
+    /// (which mongod has none of). A crash between the two leaves the
+    /// collection whole, its document written again at the next open.
+    fn drop_time_series(&self, db: &str, coll: &str) -> Result<bool> {
+        let views = secantus_core::viewdefs::SYSTEM_VIEWS;
+        if self.collection_exists(db, views)? {
+            let id = bson::doc! {"_id": format!("{db}.{coll}")};
+            self.delete_matching(db, views, &id, 1, &Vars::new(), None)?;
+        }
+        let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
+        if self.collection_exists(db, &buckets)? {
+            // The delete above counted the definition's key (RM-363).
+            if self.drop_collection_inner(db, &buckets, Some(coll))? {
+                return Ok(true);
+            }
+        }
+        self.drop_collection_inner(db, coll, None)
+    }
+
+    /// Remove the registry rows of time-series collection `db.coll`, in its
+    /// buckets' drop.
+    fn remove_time_series_rows(&self, session: &Session, db: &str, coll: &str) -> Result<()> {
+        let c = session.open_cursor(COLL_TABLE, None)?;
+        c.set_key_ss(db, coll);
+        match c.search() {
+            Ok(()) => {
+                c.remove()?;
+                if self.in_user_txn() {
+                    undo_note_collection(db, coll, true);
+                }
+                note_coll_table_write(db, coll);
+            }
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.remove_index_registry_rows(session, db, coll)?;
+        self.unplace_collection(session, db, coll)
+    }
+
+    /// Drop `db.coll` and, with it, the registry rows of the time-series
+    /// collection `owner` whose buckets it is.
+    fn drop_collection_inner(&self, db: &str, coll: &str, owner: Option<&str>) -> Result<bool> {
         // An index build over it is aborted first, as mongod's drop does
         // (RM-187); the command layer asks before taking its locks, with
         // the same cause, so this only finds builds a caller below it left.
-        if !self.index_builds(Some(db), Some(coll)).is_empty() {
-            let uuid = self
-                .collection_uuid(db, coll)
-                .ok()
-                .and_then(|u| <[u8; 16]>::try_from(u.as_slice()).ok())
-                .map(|u| bson::uuid::Uuid::from_bytes(u).to_string())
-                .unwrap_or_default();
-            self.abort_index_builds_and_wait(
-                db,
-                Some(coll),
-                &IndexBuildAbort::new(
-                    276,
-                    "IndexBuildAborted",
-                    format!("Collection {db}.{coll}({uuid}) is being dropped"),
-                ),
-            );
+        for name in std::iter::once(coll).chain(owner) {
+            if !self.index_builds(Some(db), Some(name)).is_empty() {
+                let uuid = self
+                    .collection_uuid(db, name)
+                    .ok()
+                    .and_then(|u| <[u8; 16]>::try_from(u.as_slice()).ok())
+                    .map(|u| bson::uuid::Uuid::from_bytes(u).to_string())
+                    .unwrap_or_default();
+                self.abort_index_builds_and_wait(
+                    db,
+                    Some(name),
+                    &IndexBuildAbort::new(
+                        276,
+                        "IndexBuildAborted",
+                        format!("Collection {db}.{name}({uuid}) is being dropped"),
+                    ),
+                );
+            }
         }
         // Planner writes made here are released once they are visible.
         let _planner = PlannerScope::new();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // DDL excludes in-flight CRUD on this namespace (global first,
         // then the collection lock — see `lock`'s ordering rules).
-        let ns_lock = self.coll_lock(db, coll);
-        let _c = ns_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Both namespaces' locks in sorted order, as a rename takes them.
+        let mut names: Vec<&str> = std::iter::once(coll).chain(owner).collect();
+        names.sort_unstable();
+        let ns_locks: Vec<_> = names.iter().map(|c| self.coll_lock(db, c)).collect();
+        let _ns_guards: Vec<_> = ns_locks
+            .iter()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let _gen = self.ddl_generation_scope();
         if self.in_user_txn() {
             // Inside a user transaction the drop must join it atomically; the
@@ -16444,7 +16553,7 @@ impl Storage {
                     let options = coll_options(&session, db, coll)?;
                     defined.set(options.as_ref().is_some_and(defines_view));
                     let existed = options.is_some();
-                    let ui = if existed && self.enable_oplog {
+                    let ui = if existed && self.enable_oplog && !defined.get() {
                         Some(collection_uuid(&session, db, coll)?)
                     } else {
                         None
@@ -16463,6 +16572,9 @@ impl Storage {
                         Err(e) => return Err(e.into()),
                     }
                     self.unplace_collection(&session, db, coll)?;
+                    if let Some(owner) = owner {
+                        self.remove_time_series_rows(&session, db, owner)?;
+                    }
                     if let Some(ui) = ui {
                         self.emit_drop_oplog(&session, db, coll, &ui, records)?;
                     }
@@ -16485,18 +16597,20 @@ impl Storage {
         // leaves tables no placement names, which the next open drops
         // (`reconcile_idents`); a crash before it leaves the collection.
         // It writes the index catalog.
-        note_planner_write_of(db, coll);
-        let defined = Cell::new(false);
+        for name in &names {
+            note_planner_write_of(db, name);
+        }
         let existed = self.retry_write_conflicts("drop_collection", || {
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 let Some(options) = coll_options(&session, db, coll)? else {
                     return Ok(false);
                 };
-                defined.set(defines_view(&options) && !is_plain_view(&options));
                 // A view's drop is logged as its `system.views` delete
-                // (`after_view_ddl`), not as a command (RM-745).
-                let ui = if self.enable_oplog && !is_plain_view(&options) {
+                // (`after_view_ddl`), not as a command (RM-745), and a
+                // time-series collection's as that and its buckets' drop
+                // (`drop_time_series`; RM-740).
+                let ui = if self.enable_oplog && !defines_view(&options) {
                     Some(collection_uuid(&session, db, coll)?)
                 } else {
                     None
@@ -16518,6 +16632,9 @@ impl Storage {
                     0
                 };
                 self.unplace_collection(&session, db, coll)?;
+                if let Some(owner) = owner {
+                    self.remove_time_series_rows(&session, db, owner)?;
+                }
                 if let Some(ui) = ui {
                     self.emit_drop_oplog(&session, db, coll, &ui, records)?;
                 }
@@ -16527,10 +16644,9 @@ impl Storage {
         if !existed {
             return Ok(false);
         }
-        if defined.get() {
-            note_index_keys(None, Some(1));
+        for name in &names {
+            self.forget_record_ids(db, name);
         }
-        self.forget_record_ids(db, coll);
         Ok(true)
     }
 
@@ -16594,9 +16710,19 @@ impl Storage {
         // Planner writes made here are released once they are visible.
         let _planner = PlannerScope::new();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let colls = {
+        let (colls, order) = {
             let session = self.conn.open_session()?;
-            self.colls_of(&session, db)?
+            let colls = self.colls_of(&session, db)?;
+            // Views and time-series collections go last: they log no drop,
+            // and a crash part-way must not leave a time-series collection's
+            // buckets without its definition (RM-740).
+            let mut order = Vec::with_capacity(colls.len());
+            for c in &colls {
+                let defined = coll_options(&session, db, c)?.is_some_and(|o| defines_view(&o));
+                order.push((defined, c.clone()));
+            }
+            order.sort_by_key(|(defined, _)| *defined);
+            (colls, order)
         };
         // Every existing collection's write lock (sorted registry order), so
         // in-flight CRUD on the db drains before the purge. A collection
@@ -16617,14 +16743,18 @@ impl Storage {
         // and drop oplog entry commit or vanish together, so a crash
         // mid-dropDatabase leaves whole collections, never orphan rows.
         let in_user_txn = self.in_user_txn();
-        for c in &colls {
+        for (_, c) in &order {
             if in_user_txn {
                 // Joins the user transaction atomically; its dirty-budget
                 // guard bounds the size (same reasoning as drop_collection).
                 self.retry_write_conflicts("drop_database", || {
                     let session = self.op_session()?;
                     self.with_statement_txn(&session, || {
-                        let ui = if self.enable_oplog {
+                        // A view or time-series collection has no drop entry of its
+                        // own on mongod 8.2.11 (RM-740).
+                        let defined =
+                            coll_options(&session, db, c)?.is_some_and(|o| defines_view(&o));
+                        let ui = if self.enable_oplog && !defined {
                             Some(collection_uuid(&session, db, c)?)
                         } else {
                             None
@@ -16658,7 +16788,10 @@ impl Storage {
             self.retry_write_conflicts("drop_database", || {
                 let session = self.op_session()?;
                 self.with_statement_txn(&session, || {
-                    let ui = if self.enable_oplog {
+                    // A view or time-series collection has no drop entry of its
+                    // own on mongod 8.2.11 (RM-740).
+                    let defined = coll_options(&session, db, c)?.is_some_and(|o| defines_view(&o));
+                    let ui = if self.enable_oplog && !defined {
                         Some(collection_uuid(&session, db, c)?)
                     } else {
                         None

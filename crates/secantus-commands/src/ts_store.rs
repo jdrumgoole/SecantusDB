@@ -235,6 +235,27 @@ pub(crate) fn match_error(f: secantus_core::fallback::Fallback) -> CommandError 
     }
 }
 
+/// Forget the buckets the catalog holds open for `db.coll`, before its
+/// bucket collection is dropped. Whether it has one.
+pub(crate) fn forget_buckets(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+) -> Result<bool, CommandError> {
+    let ns = buckets_ns(coll);
+    if !storage
+        .collection_exists(db, &ns)
+        .map_err(crate::util::command_error)?
+    {
+        return Ok(false);
+    }
+    if let (Some(catalog), Ok(uuid)) = (storage.bucket_catalog(), storage.collection_uuid(db, &ns))
+    {
+        catalog.clear(&uuid);
+    }
+    Ok(true)
+}
+
 /// Drop the bucket collection of `db.coll`, when it has one, and forget its
 /// buckets.
 pub(crate) fn drop_buckets(
@@ -242,19 +263,11 @@ pub(crate) fn drop_buckets(
     db: &str,
     coll: &str,
 ) -> Result<(), CommandError> {
-    let ns = buckets_ns(coll);
-    if !storage
-        .collection_exists(db, &ns)
-        .map_err(crate::util::command_error)?
-    {
+    if !forget_buckets(storage, db, coll)? {
         return Ok(());
     }
-    if let (Some(catalog), Ok(uuid)) = (storage.bucket_catalog(), storage.collection_uuid(db, &ns))
-    {
-        catalog.clear(&uuid);
-    }
     storage
-        .drop_collection(db, &ns)
+        .drop_collection(db, &buckets_ns(coll))
         .map_err(crate::util::command_error)?;
     Ok(())
 }
