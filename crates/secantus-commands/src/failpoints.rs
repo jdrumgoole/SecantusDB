@@ -84,8 +84,8 @@ pub struct FailPointRegistry {
     /// `maxTimeAlwaysTimeOut`: `None` when off, `Some(-1)` for `alwaysOn`, else
     /// the firings left under `{times: N}`.
     max_time_always: Mutex<Option<i64>>,
-    /// The pause failpoints set, by name: an index build waits at each while
-    /// it is on (`-1`, `alwaysOn`; else the pauses left under `{times: N}`).
+    /// The pause failpoints set, by name: an index build, or the listener,
+    /// waits at each while it is on (`-1`, `alwaysOn`; else the pauses left under `{times: N}`).
     pauses: Mutex<std::collections::HashMap<String, i64>>,
 }
 
@@ -94,6 +94,11 @@ pub struct FailPointRegistry {
 /// commits. Tests use them to write to a collection mid-build.
 pub const INDEX_BUILD_PAUSES: &[&str] =
     &["hangAfterStartingIndexBuild", "hangIndexBuildBeforeCommit"];
+
+/// mongod's failpoint that holds its listener before it starts an accept.
+pub const HANG_BEFORE_ACCEPT: &str = "asioTransportLayerHangBeforeAcceptCallback";
+/// mongod's failpoint that holds its listener once an accept has a connection.
+pub const HANG_DURING_ACCEPT: &str = "asioTransportLayerHangDuringAcceptCallback";
 
 impl FailPointRegistry {
     pub fn new() -> Self {
@@ -107,7 +112,9 @@ impl FailPointRegistry {
             self.configure_max_time_always(mode);
             return;
         }
-        if INDEX_BUILD_PAUSES.contains(&name) {
+        if INDEX_BUILD_PAUSES.contains(&name)
+            || [HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT].contains(&name)
+        {
             let mut pauses = self.pauses.lock().unwrap_or_else(|e| e.into_inner());
             pauses.remove(&format!("{name}#held"));
             match mode {
