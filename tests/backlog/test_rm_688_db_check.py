@@ -541,7 +541,17 @@ def test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it(
 ) -> None:
     """What a key and its document cost, each snapshot's seek and the second
     read that hashes the keys: to the key, as `maxBatchTimeMillis` ends each
-    batch after the throttle's first wait."""
+    batch after the throttle's first wait.
+
+    The batch time is half the throttle's second, where the counts hold
+    while the work itself is a small part of it. Reading and hashing the
+    keys takes time of its own, which moves where each second's share runs
+    out: at 900 ms, a debug `secantusd-mdb` on a busy CI runner (about
+    0.6 ms a 2 KB key) gave `[513, 371, 285]` against mongod 8.2.12's
+    `[513, 1, 511]` (PR #3343). Modelled, 900 ms holds the answer only
+    below about 0.2 ms a 2 KB key, and 500 ms to about 1 ms. mongod 8.2.12
+    answers the same at 500 ms as at 900 ms, for both key sizes, with and
+    without the documents."""
 
     def counts(client: Any) -> list:
         _seed(client)
@@ -551,7 +561,7 @@ def test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it(
         keys.create_index("x")
         health = client.local["system.healthlog"]
         skipped = health.count_documents({})
-        options = {"maxDocsPerBatch": 10000, "maxBatchTimeMillis": 900}
+        options = {"maxDocsPerBatch": 10000, "maxBatchTimeMillis": 500}
         client[DB].command({"dbCheck": "keys", **EXTRA, **options, "skipLookupForExtraKeys": skip})
 
         def found() -> list:

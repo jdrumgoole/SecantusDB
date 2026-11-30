@@ -1223,15 +1223,99 @@ def test_startup_with_auth_does_not_warn_of_access_control(tmp_path: Any) -> Non
     assert 22120 not in warnings, warnings
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_startup_warns_that_the_server_is_bound_to_localhost(rust_mongo: Any) -> None:
     """mongod 8.2.11 given no bind option writes the warning `This server is
     bound to localhost. ...` (22140, `W`, `CONTROL`, tagged
     `startupWarnings`) on `initandlisten` right after 22120; with
     `--bind_ip` (127.0.0.1 and localhost included) or `--bind_ip_all` it
-    does not (measured 2026-11-30). This server does not write it."""
+    does not (measured 2026-11-30). This server did not write it until
+    then."""
     ids = _startup_ids(rust_mongo)
     assert 22140 in ids[ids.index(9529903) : ids.index(5853300)], ids
+    assert ids[ids.index(22120) + 1] == 22140, ids
+    line = _startup_lines(rust_mongo)[22140]
+    assert (line["s"], line["c"], line["msg"], line["tags"]) == (
+        "W",
+        "CONTROL",
+        "This server is bound to localhost. Remote systems will be unable to connect to this "
+        "server. Start the server with --bind_ip <address> to specify which IP addresses it "
+        "should serve responses from, or with --bind_ip_all to bind to all interfaces. If this "
+        "behavior is desired, start the server with --bind_ip 127.0.0.1 to disable this warning",
+        ["startupWarnings"],
+    )
+    assert "attr" not in line, line
+    assert _startup_warning_ids(rust_mongo) == [22120, 22140]
+
+
+@pytest.mark.backlog_fixed("RM-305")
+@pytest.mark.parametrize(
+    "args, bind_ip",
+    [
+        (["--bind_ip", "127.0.0.1"], "127.0.0.1"),
+        (["--bind_ip", "*"], "*"),
+        (["--bind_ip_all"], "*"),
+        (["--bind_ip_all", "--bind_ip", "127.0.0.1"], "*"),
+        (["--bind_ip", "127.0.0.1", "--bind_ip_all"], "*"),
+    ],
+    ids=["address", "star", "all", "all-then-address", "address-then-all"],
+)
+def test_a_bind_option_turns_the_localhost_warning_off(
+    tmp_path: Any, args: list[str], bind_ip: str
+) -> None:
+    """mongod 8.2.11 given a bind option does not write 22140. Its
+    `--bind_ip_all` is `bindIp: "*"`, whichever side of `--bind_ip` it
+    stands (measured 2026-11-30); this server did not take it."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", *args) as client:
+        assert _startup_warning_ids(client) == [22120]
+        parsed = client.admin.command("getCmdLineOpts")["parsed"]
+        assert parsed["net"]["bindIp"] == bind_ip, parsed
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_a_star_in_a_bind_ip_list_is_passed_over(tmp_path: Any) -> None:
+    """mongod 8.2.11 with `--bind_ip 127.0.0.1,*` serves on 127.0.0.1 alone
+    and warns (23021) that it found no address for `*` (measured
+    2026-11-30); this server did not start."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--bind_ip", "127.0.0.1,*") as client:
+        peer = _startup_lines(client)[23021]["attr"]["peer"]
+        assert peer["errmsg"] == (
+            f"Could not find address for *:{client.address[1]}: SocketException: resolve :: "
+            "caused by :: Host not found (authoritative)"
+        )
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_says_what_it_listens_on(rust_mongo: Any) -> None:
+    """mongod 8.2.11 writes `Listening on` (23015, `I`, `NETWORK`, `{address:
+    "127.0.0.1:<port>"}`) on `listener` for each address, before `Waiting
+    for connections` (23016) (measured 2026-11-30). This server writes only
+    23016."""
+    lines = [json.loads(e) for e in rust_mongo.admin.command("getLog", "global")["log"]]
+    listener = [e for e in lines if e["ctx"] == "listener"]
+    ids = [e["id"] for e in listener]
+    assert 23015 in ids[: ids.index(23016)], ids
+    host, port = rust_mongo.address
+    addresses = [e["attr"]["address"] for e in listener if e["id"] == 23015]
+    assert f"{host}:{port}" in addresses, addresses
+
+
+@pytest.mark.backlog("RM-940")
+def test_a_wildcard_bind_advertises_the_host_name(tmp_path: Any) -> None:
+    """mongod 8.2.11 with `--bind_ip_all` or `--bind_ip 0.0.0.0`, initiated
+    without a configuration, names its member by the machine's host name
+    (`Mac.lan:62487`), never 0.0.0.0, which a remote client takes for itself
+    (measured 2026-11-30). This server advertises 0.0.0.0."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--bind_ip_all") as client:
+        hello = client.admin.command("hello")
+        expected = f"{socket.gethostname()}:{client.address[1]}"
+        assert (hello["me"], hello["hosts"]) == (expected, [expected])
 
 
 @pytest.mark.backlog("RM-919")

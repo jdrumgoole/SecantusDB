@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from tests.backlog.conftest import mongo_answer
+from tests.backlog.opdebug import fresh
 
 
 @pytest.mark.backlog("RM-918")
@@ -33,3 +34,133 @@ def test_a_natural_hint_on_a_time_series_collection_gives_its_direction(
         return answer
 
     assert read(rust_mongo) == read(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-935")
+@pytest.mark.parametrize(
+    "group",
+    [{"_id": {"x": "$m"}}, {"_id": {"x": "$m"}, "a": {"$first": "$v"}}, {"_id": "$m"}],
+    ids=["covered", "fetched", "path"],
+)
+def test_a_covered_distinct_scan_groups_a_missing_field_as_null(
+    rust_mongo: Any, mongod: Any, group: dict
+) -> None:
+    """mongod 8.2.11 answers `{x: null}` for a document with no `m` when
+    its DISTINCT_SCAN is covered, and `{}` when it fetches (measured
+    2026-11-30). This server answered `{}` for both."""
+    answers = []
+    for client in (rust_mongo, mongod):
+        db = client[fresh("distinct_null")]
+        try:
+            db.g.create_index("m")
+            db.g.insert_many([{"v": 1}, {"m": 1, "v": 2}])
+            answers.append(list(db.g.aggregate([{"$group": group}])))
+        finally:
+            client.drop_database(db.name)
+    assert answers[0] == answers[1]
+
+
+def _failing_expr_write(client: Any, bad: int, many: bool) -> Any:
+    """What a contested write whose `$expr` fails on document `bad` left."""
+    db = client[fresh("expr_fails")]
+    try:
+        db.g.create_index("a")
+        db.g.create_index("b")
+        db.g.insert_many(
+            [
+                {"_id": i, "a": 1 if i % 2 else 2, "b": i % 10, "c": "x" if i == bad else 1}
+                for i in range(1000)
+            ]
+        )
+        q = {"a": 1, "b": {"$gt": 2}, "$expr": {"$gt": [{"$add": ["$c", 1]}, 0]}}
+        out = db.command(
+            {"update": "g", "updates": [{"q": q, "u": {"$set": {"q": 1}}, "multi": many}]},
+            check=False,
+        )
+        return [e["code"] for e in out.get("writeErrors", [])], db.g.count_documents({"q": 1})
+    finally:
+        client.drop_database(db.name)
+
+
+@pytest.mark.backlog("RM-936")
+def test_an_expr_is_run_on_documents_another_predicate_leaves_out(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 runs the `$expr` of `{a: 1, b: {$gt: 2}, $expr}` on
+    document 401 (`b: 1`), which fails the update after 160 documents
+    (measured 2026-11-30). This server tests `b` first and updates 400."""
+    want = _failing_expr_write(mongod, 401, True)
+    assert want == ([14], 160)
+    assert _failing_expr_write(rust_mongo, 401, True) == want
+
+
+@pytest.mark.backlog("RM-937")
+def test_an_expr_that_fails_in_the_trial_fails_a_write_of_one(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's trial reads document 5, whose `$expr` fails, and the
+    update writes nothing (measured 2026-11-30). This server updates
+    document 3."""
+    want = _failing_expr_write(mongod, 5, False)
+    assert want == ([14], 0)
+    assert _failing_expr_write(rust_mongo, 5, False) == want
+
+
+@pytest.mark.backlog("RM-938")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$limit": 7}, {"$group": {"_id": None, "s": {"$sum": "$v"}}}],
+        [{"$sort": {"m": 1, "t": 1}}, {"$group": {"_id": "$m", "a": {"$last": "$v"}}}],
+    ],
+    ids=["limit", "sort"],
+)
+def test_a_time_series_group_names_its_plan_and_engine(
+    rust_mongo: Any, mongod: Any, pipeline: list
+) -> None:
+    """mongod 8.2.11's profile entry says `COLLSCAN` and `classic` for both
+    (measured 2026-11-30). This server says `sbe`, and `IXSCAN` for the
+    `$sort`."""
+    answers = []
+    for client in (rust_mongo, mongod):
+        db = client[fresh("ts_plan")]
+        try:
+            db.create_collection("ts", timeseries={"timeField": "t", "metaField": "m"})
+            base = datetime.datetime(2024, 1, 1)
+            db.ts.insert_many(
+                [{"t": base + datetime.timedelta(seconds=i), "m": i % 5, "v": i} for i in range(30)]
+            )
+            db.command("profile", 2)
+            list(db.ts.aggregate(pipeline, comment="plan"))
+            db.command("profile", 0)
+            entry = db["system.profile"].find_one({"command.comment": "plan"}) or {}
+            answers.append((entry.get("planSummary"), entry.get("queryFramework")))
+        finally:
+            client.drop_database(db.name)
+    assert answers[1] == ("COLLSCAN", "classic")
+    assert answers[0] == answers[1]
+
+
+@pytest.mark.backlog("RM-939")
+def test_a_contested_or_with_an_expr_names_each_branch_it_tried(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11's entry for an aggregate of an `$or` with an `$expr`
+    says `IXSCAN { a: 1 }, IXSCAN { b: 1 }` (measured 2026-11-30). This
+    server says `IXSCAN { a: 1 }, IXSCAN { a: 1 }`."""
+    answers = []
+    for client in (rust_mongo, mongod):
+        db = client[fresh("expr_or")]
+        try:
+            db.g.create_index("a")
+            db.g.create_index("b")
+            db.g.insert_many([{"_id": i, "a": 1 if i % 2 else 2, "b": i % 10} for i in range(1000)])
+            first = {"a": 1, "b": {"$gt": 2}, "$expr": {"$gt": ["$b", "$$lim"]}}
+            match = {"$match": {"$or": [first, {"b": 3, "a": 1}]}}
+            db.command("profile", 2)
+            list(db.g.aggregate([match], comment="plan", let={"lim": 4}))
+            db.command("profile", 0)
+            entry = db["system.profile"].find_one({"command.comment": "plan"}) or {}
+            answers.append(entry.get("planSummary"))
+        finally:
+            client.drop_database(db.name)
+    assert answers[1] == "IXSCAN { a: 1 }, IXSCAN { b: 1 }"
+    assert answers[0] == answers[1]

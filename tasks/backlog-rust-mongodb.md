@@ -880,30 +880,54 @@ These are explicit non-goals. Don't add them without a reason.
       mongod's plan counts its keys and documents examined, and since
       RM-359 its profile entry carries its stages (`execStats`); these do
       neither:
-      - an unsorted write whose filter holds an `$expr` and whose plan
-        mongod chooses by trial: mongod 8.2.11 counts 100 keys and
-        documents, this server none. `order::trial_can_run_filters`
-        declines it, as the filters a write's trial runs itself are not
-        given the `$expr`'s variables; giving it every match first would
-        read them all before the first write (RM-390). (Contested
-        writes under a sort count as mongod's do, an `$expr`'s included, and
-        so do unsorted ones without an `$expr`, their `execStats` included,
-        in the shapes `test_a_contested_*` compares. Contested geo and
-        hinted writes are still declined, and not compared);
-      - a time-series `$group` with another stage beside it: one after a
-        `$sort`, `$set`, `$project` or `$limit`, or before a second
-        `$group` (mongod counts the five buckets, this server none); and a
-        `$group` of no accumulator on the meta field, which mongod answers
-        from a DISTINCT_SCAN of the default index (five keys and no
-        document; three keys after `m >= 2`, where this server counts three
-        documents too). The second needs the buckets' cursor to run a
-        DISTINCT_SCAN (`agg_stream::distinct_on_meta` declines it). (A
-        `$group` alone or after `$match`es, and hinted reads, count as
-        mongod's do.)
+      - contested geo and hinted writes, still declined and not compared;
+      - a time-series `$group` mongod reads another way
+        (`agg_stream::group_beside` and `time_series_distinct` decline
+        them): after a `$sort` on the meta field alone (its default index),
+        a `$sort` on the time field with a `$limit` after it (a bounded
+        sort, 96 of 300 buckets), or a `$match` on measurements and a
+        `$limit` (the slot-based engine stops at the bucket that fills it,
+        11 of 300); after a `$match` on a renamed meta field, or with a
+        `$match` after the `$group`; one with no accumulator after a
+        `$sort` or `$project` of the meta field (a DISTINCT_SCAN), or on a
+        path in it; and one after a `$sort`, or a distinct one, beside
+        indexes of the collection's own. (The other shapes
+        `test_a_time_series_group_*` compare count as mongod's do.)
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_expr_write_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_time_series_group_beside_other_stages_counts_what_it_examined
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
+- [ ] **A contested query's `$expr` is not run where another predicate fails.** mongod 8.2.11 runs the
+      `$expr` of `{a: 1, b: {$gt: 2}, $expr}` on a document `a`'s index gave
+      whose `b` fails, so one it fails on stops an update or a delete of many
+      part-way (160 updated, code 14); this server's FETCH tests `b` first and
+      writes all 400. A `find`, `count` and `distinct` answer too, where
+      mongod's fail. Measured 2026-11-30.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_is_run_on_documents_another_predicate_leaves_out
+      Backlog-ID: RM-936
+- [ ] **A trial does not fail when its `$expr` does.** mongod 8.2.11's trial
+      reads on past the first match, and fails the command when every plan
+      fails (`error while multiplanner was selecting best plan :: caused by
+      :: ...`), before a write. This server's trial takes a filter that
+      fails for no match (`exec::Env::evaluate`): a write of one updates
+      document 3, a write of many over an `$or` writes a document first,
+      and a read's error has its executor's prefix. Measured 2026-11-30.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_that_fails_in_the_trial_fails_a_write_of_one
+      Backlog-ID: RM-937
+- [ ] **A time-series `$group`'s log line names the wrong plan and engine.** mongod
+      8.2.11 runs one after a `$limit`, `$skip` or most `$sort`s in the
+      classic engine; this server's line and profile entry say `sbe`, for
+      the DISTINCT_SCAN too, and `IXSCAN` for a `$sort` on `{m: 1, t: 1}`
+      whose read is a COLLSCAN. Measured 2026-11-30.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_time_series_group_names_its_plan_and_engine
+      Backlog-ID: RM-938
+- [ ] **An aggregate of an `$or` with an `$expr` names the wrong indexes.** mongod
+      8.2.11 says `IXSCAN { a: 1 }, IXSCAN { b: 1 }`, as its branches'
+      trials chose; this server says `IXSCAN { a: 1 }` twice (`count` and
+      `distinct` too). Its writes say what mongod's do. Measured
+      2026-11-30.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_contested_or_with_an_expr_names_each_branch_it_tried
+      Backlog-ID: RM-939
 - [ ] **A time-series read ignores the direction of a `$natural` hint.**
       mongod 8.2.11 reads the buckets backward under `{$natural: -1}`
       (`v: 4, 9, 14, ...` first over five series of `v = i`, `m = i % 5`)
@@ -982,16 +1006,14 @@ These are explicit non-goals. Don't add them without a reason.
   startup complete` (8423403). Since 2026-11-30 it also writes the three lines of a
   new store's first FCV (20459, the `setFCV` 5853300 and 4915702), on
   `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
-  standalone, and the startup warning 22120 (no access control) after
-  9529903 when authorization is off. mongod writes 22140 only when it is
-  given no bind option, and its text tells the user to pass
-  `--bind_ip_all`, which this server does not have: add that option with
-  it. mongod writes about fifty more there that
-  this server does not: the network lines, the spill engine's shutdown
+  standalone, and the startup warnings 22120 (no access control) after
+  9529903 when authorization is off and 22140 (bound to localhost) when no
+  bind option is given. mongod writes about fifty more there that
+  this server does not: the network lines (`Listening on`, 23015, on
+  `listener`, first), the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
-  comes on `ReplCoord-0`) and, after 22120, the startup warning 22140 (bound to
-  localhost), and FTDC lines; nor the
+  comes on `ReplCoord-0`) and FTDC lines; nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated
   (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
@@ -1005,7 +1027,21 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_warns_that_the_server_is_bound_to_localhost
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on
+- [ ] **A server bound to every address advertises 0.0.0.0.** With
+  `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
+  `hosts` and `primary` and the member in `local.system.replset` are
+  `0.0.0.0:<port>`, so a remote client that follows the set's member list
+  connects to itself. mongod 8.2.11 with `--replSet`, initiated without a
+  configuration, names the machine's host name (`Mac.lan:62487`). It names
+  `localhost` with no bind option and `127.0.0.1` with `--bind_ip
+  127.0.0.1`. The address comes from `bind`'s `listeners[0].local_addr()`:
+  `record_replset_config`, the connections' `server_address` and the
+  binary's `set_member_host` each use it. The fix changes what clients of
+  an existing wildcard-bound server (a container with a published port,
+  say) are told to connect to. Measured 2026-11-30, found with RM-305.
+  Backlog-ID: RM-940
+  Verify: tests/backlog/test_rm_001_028.py::test_a_wildcard_bind_advertises_the_host_name
 - [ ] **`getLog`'s lines do not end with a newline.** Every string in the
   `log` of mongod 8.2.11's `getLog` ends with `\n`, for `global` and
   `startupWarnings` alike; this server's (`serverinfo::get_log`) end at the
@@ -1266,15 +1302,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
       Backlog-ID: RM-859
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE after an exclusion
-      (`$project: {b: 0}`, `$unset`) or `$group` in front, and with a `$project`, `$group` or `$count`
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
+      in front, and with an inclusion `$project`, `$group` or `$count`
       after it (a `$project` after it puts a projection of the fields it
       reads, plus the local field, under it; a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
       each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
       `$project` in front that keeps or computes fields (`find.rs`'s
-      projections; not under a collation), a dotted `as`, and a query a plain index on top-level fields serves
+      projections; not under a collation), an exclusion in front (taken
+      into the query, and so in SBE, only when the stages after it read the
+      whole document: `deps.rs`'s `takes_exclusion`; a stage it does not
+      model keeps the `$lookup` classic), a dotted `as`, and a query a plain index on top-level fields serves
       (single-field, compound or multikey, its sort too, forward or
       backward). Bounds past 1,000 point intervals, or with a range
       before another bounded field, are an `ixscan_generic` in mongod and
@@ -1284,17 +1323,23 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       null, s2)`), a `$project` of a path behind a `$sort` (a
       `PROJECTION_DEFAULT` over the `SORT` in mongod; `shape.rs` leaves it
       to the pipeline) and a blocking sort over a `FETCH`. Measured 2026-11-30,
-      for the rest: an exclusion in front is a `PROJECTION_SIMPLE` that
-      `find.rs` already builds, but `absorbable_projection`
-      (`secantus-core`'s `sbe.rs`, which also picks the engine) takes none:
-      mongod takes one in front of a `$lookup` and not of a `$group`, and
-      which pipelines of both it takes is unmeasured; a
+      for the rest: an exclusion before a `$group` that reads `$$ROOT` is
+      taken too, a `GROUP` over its projection; a
       `$group` in front hands on a `newObj` (not `newBsonObj`); a `$group`
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
+- [ ] **Two exclusions in a row are not merged.** mongod 8.2.11 makes one
+      stage of `[{$project: {b: 0}}, {$project: {d: 0}}]` (or an `$unset`):
+      the query's `{b: false, d: false}` before an `$unwind` or a
+      `$lookup` (then in SBE), one `$project` before a `$group`. This
+      server takes the first and leaves the second to the pipeline, so a
+      `$lookup` behind them runs and is explained as classic. Found
+      2026-11-30 working RM-827.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_adjacent_exclusions_are_merged
+      Backlog-ID: RM-941
 - [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
       the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
       constant or an `$add`, the `$skip` or `$limit` before or after it)
@@ -1392,8 +1437,44 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         (`/tmp/mongodb-<port>.sock`) first, on Linux and macOS; this server
         does not listen on one. mongod opens it by default, so building it
         changes what every server start, the embedded ones included, puts
-        in `/tmp`: a decision for Joe, not yet sized or asked.
-      Verify: none -- this server has no tcmalloc and no Unix domain socket listener (a decision for Joe)
+        in `/tmp`: the decision below.
+      **Decision needed (2026-11-30):** both open parts, not yet
+      asked; ask them one at a time, the socket first. Nothing else of this item is left.
+      (1) *The Unix socket.* Measured on mongod 8.2.11: macOS and Linux
+      both make it mode 0700; on macOS it is logged before the TCP address
+      (`Listening on`, 23015), a clean stop removes it, a SIGKILL leaves
+      it and the next start on the port binds over the leftover. A client
+      over it is `anonymous unix socket:27017` to `whatsmyuri` (server on
+      29417). A prefix too long for a socket address stops startup (exit
+      100, 20558 "File name too long"). Each server killed on a fresh port
+      leaves a file: this Mac's `/tmp` held over 60 `mongodb-*.sock` files
+      (some may be live; their owners were not checked).
+      `--nounixsocket`, `--unixSocketPrefix` and `--filePermissions`
+      control it; none of their names appears in the MongoDB server's Rust
+      code. Size, from reading `crates/secantus-server/src/lib.rs`: the
+      request loop (`serve`) is already generic, but the listeners, the
+      accept loop, the kill registry, the disconnect check, and the peer
+      address and loopback checks use TCP types, so each needs a Unix
+      case, beside the options, the file's lifecycle and the FTDC entry.
+      Not prototyped; how mongod treats TLS, the localhost exception and
+      the connection limits on the socket is still to be probed. Options:
+      (a) listen by default as mongod does, with its three options, the
+      embedded servers included (the faithful one, recommended); (b) the
+      same for the binary, the embedded servers without one; (c) only when
+      asked for; (d) none, as a scope decision.
+      (2) *`tcmalloc`.* Linux arm64 mongod 8.2.11 says `allocator:
+      "tcmalloc-google"` and fills the section from that allocator; this
+      server's `buildInfo` says `mimalloc`. A probe of that image with
+      `serverStatus` `tcmalloc: 2` gave no `cpuCache`, unlike the bullet
+      above (`usingPerCPUCaches: true`, `maxPerCPUCacheSizeBytes: 0` in
+      its default reply); why is not established, so re-probe before
+      building it. Options: (a) link Google's tcmalloc on Linux and report
+      its counters (the faithful one; its build, speed and size cost is
+      unmeasured, so measure that before choosing it); (b) keep mimalloc
+      and leave the section out, as a scope decision (recommended until
+      (a) is measured: the section describes an allocator this server does
+      not run). Filling it from mimalloc's numbers would be a stand-in.
+      Verify: none -- both open parts, the Unix socket and tcmalloc, are decisions for Joe
       Backlog-ID: RM-690
 - [ ] **`secantusd-mdb` does not build on Linux arm64 with GCC's default
       flags.** On Ubuntu 24.04 arm64 (GCC 13), `cargo build --bin
