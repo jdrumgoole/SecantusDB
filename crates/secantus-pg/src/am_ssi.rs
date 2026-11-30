@@ -1628,6 +1628,7 @@ impl crate::PgHandler {
             .storage
             .find_matching(self.db(), table, &Document::new())
             .map_err(|e| Self::storage_err("could not read", e))?;
+        let top_xmin = self.top_xmin();
         let mut visible: HashMap<u64, (Option<u64>, Document)> = HashMap::new();
         for b in &rows {
             let Ok(d) = crate::decode_doc(b) else {
@@ -1636,11 +1637,7 @@ impl crate::PgHandler {
             let Some(c) = crate::heap::ctid_of(&d) else {
                 continue;
             };
-            let xmin = d
-                .get("__sys_xmin")
-                .and_then(crate::bson_i64)
-                .map(|x| x as u64);
-            visible.insert(c as u64, (xmin, d));
+            visible.insert(c as u64, (top_xmin(&d), d));
         }
         let empty = secantus_core::vars::Vars::new();
         let passes = |d: &Document| {

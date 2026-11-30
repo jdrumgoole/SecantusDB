@@ -153,6 +153,7 @@ mod type_names;
 mod window_order;
 mod wire_portals;
 mod x509;
+mod xact;
 mod xids;
 
 pub use embedded::{Error, PgBuilder, PgServer, DEFAULT_CACHE_SIZE, DEFAULT_DATABASE};
@@ -3104,6 +3105,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         self.h
             .savepoint_op(&TransactionControl::Savepoint(Self::subtxn_name(token)))
             .map_err(|e| pl_error(&e))?;
+        self.h.xact(|x, env| x.begin_internal_sub(env));
         Ok(token)
     }
 
@@ -3117,6 +3119,13 @@ impl plpgsql_fn::Host for PlHost<'_> {
         self.h
             .savepoint_op(&TransactionControl::Release(name))
             .map_err(|e| pl_error(&e))?;
+        self.h.xact(|x, env| {
+            if rollback {
+                x.rollback_current_sub(env)
+            } else {
+                x.release_current_sub(env)
+            }
+        });
         Ok(())
     }
 
@@ -4890,6 +4899,14 @@ pub struct PgHandler {
     /// `RAISE NOTICE` / `WARNING` / `INFO`), sent to the client by the query
     /// handlers before the statement's own result or error.
     pending_notices: Mutex<Vec<ErrorInfo>>,
+    /// The session's transaction state, as xact.c keeps it.
+    xact: Mutex<xact::Xact>,
+    /// How many statements have advanced the command counter since the
+    /// client's statement began, those it runs included.
+    command_advances: std::sync::atomic::AtomicUsize,
+    /// The last advance closed a client's row write: see
+    /// [`PgHandler::trace_command`].
+    closing_command: AtomicBool,
     /// The PL/pgSQL statements running, outermost first, each as its
     /// CONTEXT lines (`SQL statement "..."` then `PL/pgSQL function ...
     /// line N at ...`): the `error_context_stack` a notice is framed by.
@@ -5765,6 +5782,9 @@ impl PgHandler {
             block_scans: Mutex::new(Vec::new()),
             settings: Arc::new(Mutex::new(GucMap::from(default_settings()))),
             pending_notices: Mutex::new(Vec::new()),
+            xact: Mutex::new(xact::Xact::default()),
+            command_advances: std::sync::atomic::AtomicUsize::new(0),
+            closing_command: AtomicBool::new(false),
             pl_frames: Mutex::new(Vec::new()),
             string_maps: Mutex::new(Vec::new()),
             live_notices: Mutex::new(None),
@@ -32556,6 +32576,16 @@ impl SimpleQueryHandler for PgHandler {
         self.fastpath_call(client, call).await
     }
 
+    async fn before_empty_query<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.xact_start();
+        self.xact_finish();
+        self.flush_notices(client).await
+    }
+
     async fn before_ready_for_query<C>(&self, client: &mut C) -> PgWireResult<()>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -32611,12 +32641,15 @@ impl SimpleQueryHandler for PgHandler {
         // The simple protocol carries no `Bind`, so its results are always text.
         self.binary_results
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        // `exec_simple_query` opens its transaction before it parses: a
+        // syntax error is one's error too.
+        self.xact_start();
         // A syntax error caught while splitting (`meh`) is where a simple-query
         // statement fails BEFORE `run_typed` ever sees it -- and inside a
         // transaction PostgreSQL poisons the block on it exactly as on any
         // other error, so the next statement gets `25P02`. Recording it here
         // is the simple-protocol twin of the `Describe` note in
-        // `describe_fields`.
+        // `on_describe`.
         // The text is read under the session's string syntax first (see
         // `apply_string_syntax`); an error there is a syntax error like any
         // other, and the scanner's warnings precede the error they led up to.
@@ -32714,6 +32747,11 @@ impl SimpleQueryHandler for PgHandler {
             Ok(()) => out,
             Err(e) => out.and(Err(e)),
         };
+        match &out {
+            Err(_) => self.xact_abort(),
+            Ok(_) if self.copy_in_open() => {}
+            Ok(_) => self.xact_finish(),
+        }
         self.flush_notices(_c).await?;
         // A GUC change (TimeZone, ...) is reported after the command tags,
         // just before ReadyForQuery (`before_ready_for_query`), as
@@ -32887,6 +32925,12 @@ impl PgHandler {
                 std::sync::atomic::Ordering::Relaxed,
             );
             self.set_statement_source(whole, i);
+            self.xact(|x, env| {
+                x.start(env);
+                if stmts.len() > 1 {
+                    x.begin_implicit();
+                }
+            });
             let ran = self.run(sql, &[], 0).await;
             self.sole_implicit
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -32939,6 +32983,7 @@ impl PgHandler {
             }
         }
 
+        self.xact(|x, _| x.end_implicit());
         if implicit {
             // The implicit transaction's locks end with it, as the extended
             // group's do at `Sync`: a `LOCK TABLE` run by a function called
@@ -37290,6 +37335,7 @@ impl PgHandler {
     }
 
     fn commit_implicit(&self) -> PgWireResult<()> {
+        self.xact_finish();
         // The deferred checks ran inside the commit; whichever way it ended,
         // the transaction's deferred state and `SET CONSTRAINTS` modes end
         // with it.
@@ -37434,6 +37480,16 @@ impl PgHandler {
             self.note_failure();
         }
         self.note_activity("active", Some(query));
+        if self
+            .statement_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            self.closing_command
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.command_advances
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         // Outside a block the statement is in the message cycle's implicit
         // transaction, which the statistics end with the cycle (RP-070).
         let outside = !self
@@ -37500,6 +37556,9 @@ impl PgHandler {
                 .implicit_extended
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
+            if result.is_ok() {
+                self.xact_finish_statement(0);
+            }
             self.ssi_end(false);
             xids::end(
                 &self.storage,
@@ -38043,14 +38102,18 @@ impl PgHandler {
         // COMMIT and ROLLBACK are: rolling back to a savepoint is how a client
         // RECOVERS from the error that poisoned the block.
         if let Statement::Transaction(control) = &stmt {
-            // AND CHAIN in an implicit block is `EndTransactionBlock` /
-            // `UserAbortTransactionBlock`'s 25P01, before anything ends.
+            // AND CHAIN in an implicit block, or in none, is
+            // `EndTransactionBlock` / `UserAbortTransactionBlock`'s 25P01,
+            // before anything ends. With no block it opened one.
             let chain_word = match control {
                 TransactionControl::Commit { chain: true } => Some("COMMIT AND CHAIN"),
                 TransactionControl::Rollback { chain: true } => Some("ROLLBACK AND CHAIN"),
                 _ => None,
             };
-            if let Some(word) = chain_word.filter(|_| self.in_implicit_block()) {
+            let in_block = self
+                .in_transaction
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(word) = chain_word.filter(|_| !in_block || self.in_implicit_block()) {
                 self.note_failure();
                 return Err(Self::user_error(
                     "25P01",
@@ -39222,6 +39285,9 @@ impl PgHandler {
             .storage
             .rollback_user_transaction(&mut handle)
             .map_err(|re| eprintln!("secantusd-pg: rolling back a failed statement: {re}"));
+        if out.is_ok() {
+            self.xact_finish_statement(1);
+        }
         row_waits::forget(pid);
         self.ssi_end(false);
         xids::end(&self.storage, pid);
@@ -40646,8 +40712,10 @@ impl PgHandler {
         if commit {
             self.commit_implicit()?;
         } else {
+            self.xact_abort();
             self.rollback_implicit()?;
         }
+        self.xact_start();
         let pid = self.backend_pid.load(Relaxed);
         advisory::release_xact(pid);
         table_locks::release(pid);
@@ -40903,7 +40971,19 @@ impl PgHandler {
                 format!("{word} can only be used in transaction blocks"),
             ))));
         }
-        self.savepoint_op(control)
+        let out = self.savepoint_op(control)?;
+        // The statement's finish is what starts, commits or aborts the
+        // subtransactions, before any command after it runs.
+        self.xact(|x, env| {
+            match control {
+                TransactionControl::Savepoint(name) => x.define_savepoint(name),
+                TransactionControl::Release(name) => x.release_savepoint(name),
+                TransactionControl::RollbackTo(name) => x.rollback_to_savepoint(name),
+                _ => {}
+            }
+            x.finish(env);
+        });
+        Ok(out)
     }
 
     /// The open block's write-set position (`UserTransactionHandle::
@@ -41501,6 +41581,13 @@ impl PgHandler {
             if !opens {
                 self.warning("25P01", "there is no transaction in progress".into());
             }
+        } else if !opens
+            && !self
+                .in_transaction
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // Nothing to end (TBLOCK_STARTED): the same WARNING.
+            self.warning("25P01", "there is no transaction in progress".into());
         } else if nested {
             self.warning("25001", "there is already a transaction in progress".into());
         }
@@ -41571,6 +41658,7 @@ impl PgHandler {
             // A BEGIN inside a transaction is a WARNING in PostgreSQL, not an
             // error, and the existing transaction continues.
             TransactionControl::Begin(modes) => {
+                self.xact(|x, _| x.begin_block());
                 begin(&mut guard)?;
                 // The modes are SET through their GUCs' check hooks: a
                 // BEGIN continuing a transaction that has taken a snapshot
@@ -41582,6 +41670,7 @@ impl PgHandler {
             // Same statement, different word: the tag is what a client reads
             // back, and `START TRANSACTION` answers with its own.
             TransactionControl::Start(modes) => {
+                self.xact(|x, _| x.begin_block());
                 begin(&mut guard)?;
                 // The modes are SET through their GUCs' check hooks: a
                 // BEGIN continuing a transaction that has taken a snapshot
@@ -41591,6 +41680,11 @@ impl PgHandler {
                 ("START TRANSACTION", false)
             }
             TransactionControl::Commit { chain } => {
+                // The commit's trace comes ahead of anything it does.
+                self.xact(|x, env| {
+                    x.end_block();
+                    x.finish(env);
+                });
                 self.reset_transaction_gucs();
                 self.end_txn_gucs(true);
                 self.lo_close_all();
@@ -41655,6 +41749,10 @@ impl PgHandler {
                 ("COMMIT", chain)
             }
             TransactionControl::Rollback { chain } => {
+                self.xact(|x, env| {
+                    x.abort_block();
+                    x.finish(env);
+                });
                 self.reset_transaction_gucs();
                 self.end_txn_gucs(false);
                 self.lo_close_all();
@@ -41677,6 +41775,10 @@ impl PgHandler {
                 ("ROLLBACK", chain)
             }
             TransactionControl::Prepare(gid) => {
+                self.xact(|x, env| {
+                    x.prepare_block();
+                    x.finish(env);
+                });
                 self.reset_transaction_gucs();
                 self.end_txn_gucs(true);
                 self.implicit_extended
@@ -41723,7 +41825,10 @@ impl PgHandler {
         // autocommitted one by one.
         if chain {
             begin(&mut guard)?;
+            self.xact(|x, env| x.chain(env));
         }
+        // A BEGIN's finish makes the block the one in progress.
+        self.xact_finish();
 
         // Not `Execution`: pgwire tracks the transaction status that rides on
         // every `ReadyForQuery` from these two responses, and a plain
@@ -45127,6 +45232,8 @@ impl PgHandler {
             _ => None,
         };
         let command_ids = heap::command_ids(&stmt);
+        let closes = Self::row_write(&stmt);
+        let explains = matches!(stmt, Statement::Explain { .. });
         // The heap a row write reads and leaves (RP-069, RP-193): the pages
         // a sequential scan meets are pruned as it reads them, and the rows
         // a delete removes are its dead tuples.
@@ -45173,6 +45280,27 @@ impl PgHandler {
                 self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
                 command_ids,
             );
+            // `ExplainOnePlan` closes the statement EXPLAIN ANALYZE ran.
+            if explains {
+                self.closing_command
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // A client's row write that ran no other leaves its last
+            // `CommandCounterIncrement` to whatever ends its command.
+            if command_ids > 0 {
+                let first = self
+                    .command_advances
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    == 0;
+                let top_level = self
+                    .nested_statements
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0;
+                self.closing_command.store(
+                    closes && first && top_level,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
         if let (Some(table), Ok(_)) = (&written, &out) {
             if let Err(e) = self.check_deferrable_uniques(table) {
@@ -61006,15 +61134,11 @@ impl PgHandler {
             &tz,
             Some(&run),
         )
-        .map_err(|e| Self::err(&e))
-        // psycopg learns a statement's columns with a `Describe` sent straight
-        // after `Parse`, BEFORE any `Bind`/`Execute`. When the statement is
-        // bad (`meh`), that Describe is where planning fails -- and inside a
-        // transaction PostgreSQL treats the failure like any other, poisoning
-        // the block so the next statement gets `25P02`. Without noting it here
-        // the failure went unrecorded and the aborted block kept accepting
-        // commands.
-        .inspect_err(|_| self.note_failure())?;
+        // Not `note_failure` here: a caller may keep the error to itself --
+        // Parse leaves what folding a constant raises (`1/0`) to the
+        // Execute -- and a block aborted for an error nobody was told of
+        // answers that Execute 25P02. Whoever reports it notes it.
+        .map_err(|e| Self::err(&e))?;
         // `EXECUTE p(...)` describes what `p` returns.
         if let Statement::SqlExecute { name, .. } = &stmt {
             let found = self
@@ -61245,6 +61369,18 @@ impl ExtendedQueryHandler for PgHandler {
         Ok(text)
     }
 
+    /// An error aborts the transaction (`AbortCurrentTransaction`, which
+    /// `PostgresMain` calls as it handles one), and what that raised goes
+    /// to the client before the error does.
+    async fn before_error_response<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.xact_abort();
+        self.flush_notices(client).await
+    }
+
     /// The default `Parse` handling, plus the `pg_prepared_statements` row a
     /// NAMED statement gets. The unnamed statement is not listed -- PostgreSQL
     /// does not list it either.
@@ -61265,6 +61401,11 @@ impl ExtendedQueryHandler for PgHandler {
         let parser = <Self as ExtendedQueryHandler>::query_parser(self);
         let mut message = message;
         let decoded = <Self as ExtendedQueryHandler>::decode_query_text(self, client, &message)?;
+        if self.debug_reaches_client(client_messages::DEBUG2) {
+            let name = Self::shown_name(message.name.as_deref());
+            self.debug(client_messages::DEBUG2, format!("parse {name}: {decoded}"));
+        }
+        self.xact_start();
         // Read under the session's string syntax at Parse time, when
         // PostgreSQL's scanner reads it; the scanner's warnings
         // (`escape_string_warning`) go out with the Parse they belong to, and
@@ -61487,7 +61628,13 @@ impl ExtendedQueryHandler for PgHandler {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if let Err(e) = self.close_extended_group(false) {
+        let closed = self.close_extended_group(false);
+        match &closed {
+            Ok(()) => self.xact_finish(),
+            Err(_) => self.xact_abort(),
+        }
+        self.flush_notices(client).await?;
+        if let Err(e) = closed {
             let info: ErrorInfo = e.into();
             client
                 .send(PgWireBackendMessage::ErrorResponse(info.into()))
@@ -61559,6 +61706,14 @@ impl ExtendedQueryHandler for PgHandler {
     {
         self.begin_message_cycle();
         self.apply_wire_dealloc(client.portal_store());
+        if self.debug_reaches_client(client_messages::DEBUG2) {
+            let portal = Self::shown_name(message.portal_name.as_deref());
+            let statement = Self::shown_name(message.statement_name.as_deref());
+            self.debug(
+                client_messages::DEBUG2,
+                format!("bind {portal} to {statement}"),
+            );
+        }
         let statement_name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
         // A Bind that fails aborts the block (and the statement group) as
         // any failed statement does: binding a deallocated statement is
@@ -61569,6 +61724,7 @@ impl ExtendedQueryHandler for PgHandler {
             self.note_failure();
             return Err(PgWireError::StatementNotFound(statement_name.to_owned()));
         };
+        self.xact_start();
         // The message's shape against the statement, first, as
         // `exec_bind_message` checks it (RP-078).
         let protocol = |message: String| {
@@ -61664,6 +61820,7 @@ impl ExtendedQueryHandler for PgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         self.begin_message_cycle();
+        self.xact_start();
         self.apply_wire_dealloc(client.portal_store());
         if message.target_type == TARGET_TYPE_BYTE_PORTAL {
             let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
@@ -61688,6 +61845,12 @@ impl ExtendedQueryHandler for PgHandler {
         // later, because two notices of one statement are two (RP-044).
         let mark = secantus_pgplan::fts::notices_len();
         let out = self._on_describe(client, message).await;
+        // A Describe that fails aborts the block as any message does.
+        // psycopg describes a statement before it binds it, so this can be
+        // where a bad one is first refused.
+        if out.is_err() {
+            self.note_failure();
+        }
         secantus_pgplan::fts::truncate_notices(mark);
         out
     }
@@ -61747,6 +61910,7 @@ impl ExtendedQueryHandler for PgHandler {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.xact_start();
         self.note_result_format(&portal.result_column_format);
         self.set_statement_source(&portal.statement.statement.sql, 0);
         // What Bind decoded, when nothing it read has changed since: the
@@ -61805,6 +61969,10 @@ impl ExtendedQueryHandler for PgHandler {
             std::sync::atomic::Ordering::Relaxed,
         );
         drop(live);
+        // `exec_execute_message` closes the command itself; only the Sync
+        // commits.
+        self.closing_command
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Notices go out before the result -- or the error -- they preceded.
         self.flush_notices(_c).await?;
         self.settle_failed_commit(_c);
@@ -62159,7 +62327,11 @@ impl CopyHandler for PgHandler {
             self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
             1,
         );
+        self.closing_command
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.xact_finish_statement(0);
         self.copy_end_transaction();
+        self.flush_notices(client).await?;
         let written = state.loaded;
 
         // pgwire sends ReadyForQuery after this, but NOT CommandComplete --

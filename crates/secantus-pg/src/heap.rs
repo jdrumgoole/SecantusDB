@@ -509,10 +509,36 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
     match stmt {
         S::Select(_)
         | S::SelectConstant(_)
+        | S::ValuesConstant(_)
+        | S::Aggregate(_)
+        | S::SetOp(_)
+        | S::JoinRows(_)
+        | S::CteScan(_)
         | S::Truncate { .. }
         | S::Set { .. }
+        | S::SetLocal { .. }
+        | S::SetDefault { .. }
+        | S::Reset(_)
+        | S::SetTransaction(_)
+        | S::SetSessionCharacteristics(_)
+        | S::SetConstraints { .. }
         | S::Show { .. }
+        | S::DeclareCursor { .. }
+        | S::Fetch { .. }
+        | S::CloseCursor(_)
+        | S::SqlPrepare { .. }
+        | S::Deallocate(_)
+        | S::DeallocateAll
+        | S::Discard(_)
+        | S::Notify { .. }
+        | S::Listen(_)
+        | S::Unlisten(_)
+        | S::LockTable { .. }
+        | S::CopyTo(_)
         | S::Transaction(_) => 0,
+        // What these run counts for itself.
+        S::Explain { .. } | S::SqlExecute { .. } | S::Call { .. } | S::Do { .. } => 0,
+        S::Maintenance { command, .. } if command == "CHECKPOINT" => 0,
         S::CreateTable(def, _) => {
             let serials = def.columns.iter().filter(|c| c.sequence.is_some()).count() as u32;
             let pk = def.columns.iter().any(|c| c.pk);
@@ -1575,7 +1601,8 @@ impl PgHandler {
 
 /// The command ids a statement consumes: a row write (INSERT, UPDATE,
 /// DELETE, MERGE) one, whether or not it wrote a row
-/// (`ExecInitModifyTable` takes it); DDL its measured count. A COPY FROM
+/// (`ExecInitModifyTable` takes it), and so a SELECT that locks rows
+/// (`standard_ExecutorStart`); DDL its measured count. A COPY FROM
 /// takes its one at CopyDone (`on_copy_done`): the statement returns at
 /// CopyInResponse, before any row loads, and advancing then stamped the
 /// rows with the NEXT statement's command id (RP-1069).
@@ -1583,6 +1610,7 @@ pub(crate) fn command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
     use secantus_pgplan::Statement as S;
     match stmt {
         S::Insert(_) | S::Update(_) | S::Delete(_) | S::RuleRewrite(_) => 1,
+        S::Select(_) if PgHandler::row_write(stmt) => 1,
         S::CopyFrom(_) => 0,
         _ => ddl_command_ids(stmt),
     }

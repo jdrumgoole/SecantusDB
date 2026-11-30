@@ -22,6 +22,13 @@
 //! xid, `xip` the xids other sessions hold that are below it, `xmin` the
 //! least of those (or `xmax`). The session's own xid is not in its
 //! snapshot.
+//!
+//! A subtransaction has an xid of its own from its first write
+//! (`AssignTransactionId`, its parents' assigned first), which its rows
+//! carry as `xmin`. It is in progress until the subtransaction aborts or
+//! the whole transaction ends: a released one's passes to its parent's
+//! children (`AtSubCommit_childXids`). `xact.rs` says when each starts,
+//! commits and aborts.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -52,6 +59,8 @@ struct Cluster {
     reserved: u64,
     latest_completed: u64,
     running: HashMap<i32, u64>,
+    /// Each backend's subtransactions, where it has had any.
+    subs: HashMap<i32, Subs>,
     /// Each running transaction's command counter: `(current command id,
     /// whether a row write used it)`. PostgreSQL's `currentCommandId`.
     commands: HashMap<i32, (u32, bool)>,
@@ -59,6 +68,37 @@ struct Cluster {
     /// transaction keeps (`MyProc->xmin`), by backend: what it may still
     /// read holds back the removal horizon.
     snapshots: HashMap<i32, u64>,
+}
+
+/// A transaction level's xid, if it has one, and its committed children's
+/// (`childXids`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelXids {
+    pub xid: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+/// A transaction's subtransactions: the open ones, outermost first, and
+/// the top level's committed children.
+#[derive(Default)]
+struct Subs {
+    top_children: Vec<u64>,
+    open: Vec<LevelXids>,
+    /// How many of the innermost `open` have aborted, their xids ended,
+    /// and wait to be cleaned up.
+    aborted: usize,
+}
+
+impl Subs {
+    /// The xids among them still in progress.
+    fn in_progress(&self) -> impl Iterator<Item = u64> + '_ {
+        let live = self.open.len() - self.aborted;
+        self.top_children.iter().copied().chain(
+            self.open[..live]
+                .iter()
+                .flat_map(|l| l.xid.into_iter().chain(l.children.iter().copied())),
+        )
+    }
 }
 
 /// The clusters by their store's address.
@@ -143,6 +183,7 @@ pub fn install(storage: &Arc<Storage>) -> Result<(), String> {
             reserved: next + BLOCK,
             latest_completed: next - 1,
             running: HashMap::new(),
+            subs: HashMap::new(),
             commands: HashMap::new(),
             snapshots: HashMap::new(),
         },
@@ -168,18 +209,48 @@ fn take(c: &mut Cluster) -> u64 {
     xid
 }
 
+/// `AssignTransactionId` for the innermost level of `pid`'s transaction:
+/// every level above it that has none is given its xid first, so a child's
+/// always follows its parent's. Answers the innermost level's.
+fn assign(c: &mut Cluster, pid: i32) -> u64 {
+    let top = assign_top(c, pid);
+    let depth = c.subs.get(&pid).map_or(0, |s| s.open.len());
+    let mut innermost = top;
+    for i in 0..depth {
+        let has = c.subs.get(&pid).and_then(|s| s.open[i].xid);
+        innermost = match has {
+            Some(xid) => xid,
+            None => {
+                let xid = take(c);
+                if let Some(s) = c.subs.get_mut(&pid) {
+                    s.open[i].xid = Some(xid);
+                }
+                xid
+            }
+        };
+    }
+    innermost
+}
+
+/// The top-level xid of `pid`'s transaction, given one if it has none.
+fn assign_top(c: &mut Cluster, pid: i32) -> u64 {
+    match c.running.get(&pid) {
+        Some(x) => *x,
+        None => {
+            let xid = take(c);
+            c.running.insert(pid, xid);
+            xid
+        }
+    }
+}
+
 fn answer(pid: i32, op: XidOp) -> Option<String> {
     let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     let c = all.get_mut(&CURRENT.with(Cell::get))?;
     match op {
-        XidOp::Assign => {
-            if let Some(x) = c.running.get(&pid) {
-                return Some(x.to_string());
-            }
-            let xid = take(c);
-            c.running.insert(pid, xid);
-            Some(xid.to_string())
-        }
+        // `GetTopFullTransactionId`: the top level's, in a subtransaction
+        // too.
+        XidOp::Assign => Some(assign_top(c, pid).to_string()),
         XidOp::IfAssigned => c.running.get(&pid).map(u64::to_string),
         XidOp::Stable => Some(c.running.get(&pid).copied().unwrap_or(c.next).to_string()),
         XidOp::Snapshot => {
@@ -207,19 +278,135 @@ pub fn end(storage: &Arc<Storage>, pid: i32) {
         if let Some(xid) = c.running.remove(&pid) {
             c.latest_completed = c.latest_completed.max(xid);
         }
+        if let Some(subs) = c.subs.remove(&pid) {
+            if let Some(last) = subs.in_progress().max() {
+                c.latest_completed = c.latest_completed.max(last);
+            }
+        }
         c.commands.remove(&pid);
         c.snapshots.remove(&pid);
     }
 }
 
-/// Every backend with a running (assigned, not completed) xid on this
-/// store's cluster: `(pid, xid)`, sorted by pid — `pg_locks`' granted
-/// transactionid rows.
+/// `StartSubTransaction`: `pid`'s transaction goes one level deeper. The
+/// new level has no xid until it writes.
+pub fn start_sub(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = all.get_mut(&key(storage)) {
+        c.subs
+            .entry(pid)
+            .or_default()
+            .open
+            .push(LevelXids::default());
+    }
+}
+
+/// `CommitSubTransaction`: the innermost level's xid and its children
+/// become its parent's children, and stay in progress.
+pub fn commit_sub(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(subs) = all
+        .get_mut(&key(storage))
+        .and_then(|c| c.subs.get_mut(&pid))
+    else {
+        return;
+    };
+    let Some(level) = subs.open.pop() else {
+        return;
+    };
+    if let Some(xid) = level.xid {
+        let parent = match subs.open.last_mut() {
+            Some(l) => &mut l.children,
+            None => &mut subs.top_children,
+        };
+        parent.push(xid);
+        parent.extend(level.children);
+    }
+}
+
+/// `AbortSubTransaction`: the innermost level's xid and its children's are
+/// complete (`XidCacheRemoveRunningXids`). The level keeps its xid until
+/// [`cleanup_sub`].
+pub fn abort_sub(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = all.get_mut(&key(storage)) else {
+        return;
+    };
+    let Some(subs) = c.subs.get_mut(&pid) else {
+        return;
+    };
+    let live = subs.open.len() - subs.aborted;
+    let Some(level) = live.checked_sub(1).and_then(|i| subs.open.get_mut(i)) else {
+        return;
+    };
+    let last = level.children.drain(..).chain(level.xid).max();
+    subs.aborted += 1;
+    if let Some(last) = last {
+        c.latest_completed = c.latest_completed.max(last);
+    }
+}
+
+/// `CleanupSubTransaction`: the innermost level, aborted, is gone.
+pub fn cleanup_sub(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(subs) = all
+        .get_mut(&key(storage))
+        .and_then(|c| c.subs.get_mut(&pid))
+    {
+        subs.open.pop();
+        subs.aborted = subs.aborted.saturating_sub(1);
+    }
+}
+
+/// `pid`'s transaction's subtransactions' xids still in progress: with its
+/// top-level one, what `TransactionIdIsCurrentTransactionId` takes as its
+/// own.
+pub fn sub_xids(storage: &Arc<Storage>, pid: i32) -> Vec<u64> {
+    let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&key(storage))
+        .and_then(|c| c.subs.get(&pid))
+        .map(|s| s.in_progress().collect())
+        .unwrap_or_default()
+}
+
+/// Each level of `pid`'s transaction, the top one first, with its xids.
+pub fn levels(storage: &Arc<Storage>, pid: i32) -> Vec<LevelXids> {
+    let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = all.get(&key(storage)) else {
+        return Vec::new();
+    };
+    let subs = c.subs.get(&pid);
+    let mut out = vec![LevelXids {
+        xid: c.running.get(&pid).copied(),
+        children: subs.map(|s| s.top_children.clone()).unwrap_or_default(),
+    }];
+    out.extend(subs.into_iter().flat_map(|s| s.open.iter().cloned()));
+    out
+}
+
+/// `pid`'s current command id, and whether a row write used it.
+pub fn command(storage: &Arc<Storage>, pid: i32) -> (u32, bool) {
+    let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&key(storage))
+        .and_then(|c| c.commands.get(&pid).copied())
+        .unwrap_or_default()
+}
+
+/// Every running (assigned, not completed) xid on this store's cluster,
+/// with its backend: `(pid, xid)`, sorted, a backend's top-level xid before
+/// its subtransactions' — `pg_locks`' granted transactionid rows.
 pub fn running() -> Vec<(i32, u64)> {
     let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(i32, u64)> = all
         .get(&CURRENT.with(Cell::get))
-        .map(|c| c.running.iter().map(|(p, x)| (*p, *x)).collect())
+        .map(|c| {
+            let top = c.running.iter().map(|(p, x)| (*p, *x));
+            let subs = c
+                .subs
+                .iter()
+                .flat_map(|(p, s)| s.in_progress().map(move |x| (*p, x)));
+            top.chain(subs).collect()
+        })
         .unwrap_or_default();
     out.sort_unstable();
     out
@@ -261,23 +448,15 @@ pub fn horizon() -> u64 {
         .min(c.latest_completed + 1)
 }
 
-/// What a row write of `pid`'s transaction stamps: its xid -- assigned now
-/// if it has none, as `XidOp::Assign` answers through the planner's hook --
-/// and its command id (`cmin`: its transaction's current one, marked
+/// What a row write of `pid`'s transaction stamps: its innermost level's
+/// xid -- assigned now if it has none (`GetCurrentTransactionId`) -- and its command id (`cmin`: its transaction's current one, marked
 /// used), under one hold of the clusters and
 /// without the hook's text (every written row asks, RP-014).
 pub fn writer(storage: &Arc<Storage>, pid: i32) -> (Option<u64>, u32) {
     let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     let xid = all
         .get_mut(&CURRENT.with(Cell::get))
-        .map(|c| match c.running.get(&pid) {
-            Some(x) => *x,
-            None => {
-                let xid = take(c);
-                c.running.insert(pid, xid);
-                xid
-            }
-        });
+        .map(|c| assign(c, pid));
     let cid = match all.get_mut(&key(storage)) {
         Some(c) => {
             let entry = c.commands.entry(pid).or_insert((0, false));
