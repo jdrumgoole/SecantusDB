@@ -225,6 +225,7 @@ pub(crate) struct Front {
 
 /// A `COUNT_SCAN` as `buildCountScan` builds it: an `ixseek` between two
 /// KeyStrings of a single-field index.
+#[derive(Clone)]
 pub(crate) struct Seek {
     /// The seek keys, with their discriminators.
     pub low: Vec<u8>,
@@ -439,7 +440,10 @@ fn fetch_scan(
     if f.is_none() && seek.fetch_filter.is_some() {
         return None;
     }
-    if !fields.is_empty() {
+    // Only a `find`'s projection or sort has the seek read fields (RM-543):
+    // theirs, in name order, then the filter's (measured 8.2.11,
+    // 2026-11-30).
+    if !fields.is_empty() && seek.skip_under.is_none() {
         return None;
     }
     // A skip and a limit (RM-543), as `buildLimitSkip` builds them: a skip
@@ -475,12 +479,13 @@ fn fetch_scan(
     let under_skip = under.then(|| slots.next());
     let record = slots.next();
     let fetched_id = slots.next();
-    let scan_fields: Vec<(String, Slot)> = f
-        .map(|f| f.fields())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| (n, slots.next()))
-        .collect();
+    let mut names: Vec<String> = fields.into_iter().collect();
+    for name in f.map(|f| f.fields()).unwrap_or_default() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let scan_fields: Vec<(String, Slot)> = names.into_iter().map(|n| (n, slots.next())).collect();
     let field_slot = |n: &str| scan_fields.iter().find(|(m, _)| m == n).map(|(_, s)| *s);
     let predicate = match f {
         Some(f) => Some(f.program(None, &field_slot, &mut || slots.next())?),

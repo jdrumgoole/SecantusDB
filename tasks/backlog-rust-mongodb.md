@@ -1366,14 +1366,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       alike on both servers. Found 2026-11-29 working RM-543.
       Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_explain_reports_a_projection_that_fails
       Backlog-ID: RM-898
-- [ ] **A `find` under `queryFramework: "sbe"` that is index-served with
-      a sort or projection, or projects some computed fields, is
-      explained in the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
+- [ ] **A `find` under `queryFramework: "sbe"` that an index covers, or
+      that projects some computed fields, is explained in the classic
+      shape.** mongod 8.2.11 runs it in SBE and explains it so;
       this server builds the slot program for a forward collection scan,
-      and since 2026-11-29 for an index-served `find` with none of those
+      and since 2026-11-29 for an index-served `find`
       (`nlj` of an `ixseek` and a `limit 1` `seek`, under a `filter` of
       what the index left; a single-field index, one interval or several
-      points), since 2026-11-29 with a skip, a limit or both (a skip with
+      points), since 2026-11-30 with the projections and sorts below, its
+      `seek` reading their fields (or a sort the index gives, which builds
+      no `sort`), since 2026-11-29 with a skip, a limit or both (a skip with
       no filter over it planned under the `FETCH`, a `limitskip none` over
       the index scan; a skip and a limit over a filtered `FETCH` of several
       intervals not built, unmeasured), its filter (comparisons
@@ -1391,7 +1393,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       field, a constant or an `$add` of fields and numbers, since
       2026-11-30 beside fields and paths it keeps
       (`explain/sbe/find.rs`). Also not
-      built: two sort keys under one root field (mongod's
+      built: a covered projection (`PROJECTION_COVERED` over the `IXSCAN`,
+      no `seek`); a sort of index keys below the fetch (a `SORT` of type
+      `default`); an index on a path, alone or in a compound key; two
+      sort keys under one root field (mongod's
       `generateSortKey(SortSpec(...))`); a computed field under or
       over a sort (unmeasured), of a path's name (unmeasured), or of another
       operator or a path, an `$add` with a null, a nested operator (a `let`

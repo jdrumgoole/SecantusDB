@@ -548,12 +548,13 @@ impl Stage {
                 }
                 let exhausted = tested == below.returned;
                 let eof = exhausted && demand.is_none_or(|d| out.len() < d);
-                if exhausted {
+                if eof {
                     below.trim(tested, eof);
                 } else {
-                    // Stopped part-way: what is under it counts only the
-                    // rows it was asked for, down to its own inputs (an
-                    // index seek under a fetch, RM-543).
+                    // Stopped by its consumer, be it at the last row under
+                    // it: what is under it counts only the rows it was
+                    // asked for, down to its own inputs (an index seek
+                    // under a fetch, RM-543).
                     below = input.run(docs, Some(tested as usize)).1;
                 }
                 let n = out.len() as i64;

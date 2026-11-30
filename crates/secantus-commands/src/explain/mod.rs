@@ -2688,11 +2688,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 None
             };
             // A fetch's filter is what the index left of the query (RM-695).
+            // It is parsed already: parsing it again would reorder its clauses.
             let filter = match &seek {
                 Some(sk) => sk
                     .fetch_filter
                     .as_ref()
-                    .and_then(|f| sbe::Filter::parse_find(&parsed::parsed_query(f), f)),
+                    .and_then(|f| sbe::Filter::parse_find(f, f)),
                 None => match &range {
                     Some((_, None)) => None,
                     Some((_, Some(left))) => sbe::Filter::parse_find(&parsed, left),
@@ -2814,28 +2815,40 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     )
                 );
             let scan = scan || sort_scan;
-            let simple = (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan)
-                && s.hint.is_none()
-                && collation.is_none()
-                && s.min_max.is_none()
-                && !s.return_key
-                && !s.show_record_id;
-            // An index-served `find` with no sort or projection (RM-543):
-            // the `nlj` of a `FETCH` over an `IXSCAN`, its filter what the
-            // index left of the query, under its skip and limit.
-            let seek = (own_read
-                && sorted.is_none()
-                && s.projection.as_ref().is_none_or(Document::is_empty))
-            .then(|| find_fetch_seek(&plan))
-            .flatten();
+            // An index-served `find` (RM-543): the `nlj` of a `FETCH` over
+            // an `IXSCAN`, its filter what the index left of the query,
+            // under its skip and limit, its projection, and its sort when
+            // the index does not give one (a blocking `SORT`).
+            let sort_seek = sorted.as_ref().and_then(|_| match plan.without_paging() {
+                Node::Sort {
+                    on_keys: false,
+                    keeps_metadata: false,
+                    input,
+                    ..
+                } => find_fetch_seek(input),
+                _ => None,
+            });
+            let sort_scan = sort_scan || sort_seek.is_some();
+            let seek = own_read
+                .then(|| sort_seek.or_else(|| find_fetch_seek(&plan)))
+                .flatten();
+            let simple =
+                (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan || seek.is_some())
+                    && s.hint.is_none()
+                    && collation.is_none()
+                    && s.min_max.is_none()
+                    && !s.return_key
+                    && !s.show_record_id;
             let scan = scan || seek.is_some();
             let parsed = parsed::parsed_query(&s.filter);
+            // What the index left is parsed already: parsing it again would
+            // reorder its clauses (measured 8.2.11, 2026-11-30).
             let left = match &seek {
                 Some(sk) => sk.fetch_filter.clone(),
                 None => Some(s.filter.clone()),
             };
             let filter = match &left {
-                Some(f) if seek.is_some() => sbe::Filter::parse_find(&parsed::parsed_query(f), f),
+                Some(f) if seek.is_some() => sbe::Filter::parse_find(f, f),
                 Some(f) => sbe::Filter::parse_find(&parsed, f),
                 None => None,
             };
