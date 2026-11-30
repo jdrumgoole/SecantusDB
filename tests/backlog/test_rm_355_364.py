@@ -19,7 +19,7 @@ import pymongo
 import pytest
 from pymongo.write_concern import WriteConcern
 
-from tests.backlog.opdebug import fresh, logged, no_timed_yields, seed
+from tests.backlog.opdebug import fresh, logged, no_timed_batches, no_timed_yields, seed
 
 
 def _both(
@@ -2673,8 +2673,14 @@ def _same_runs(rust_mongo: Any, mongod_rs: Any, op: Any, runs: int) -> None:
     # Each stage's saveState / restoreState is compared, so time-based
     # yields are off on both servers: on a loaded CI runner, mongod 8.2.12
     # yielded once in a 400-document update_many (saveState 1, where an
-    # unloaded run has 0; PR #3305, 2026-11-30).
-    with no_timed_yields(rust_mongo), no_timed_yields(mongod_rs):
+    # unloaded run has 0; PR #3305, 2026-11-30). A batched delete's time
+    # target is off for the same reason (`no_timed_batches`).
+    with (
+        no_timed_yields(rust_mongo),
+        no_timed_yields(mongod_rs),
+        no_timed_batches(rust_mongo),
+        no_timed_batches(mongod_rs),
+    ):
         got = _both(rust_mongo, mongod_rs, op, _many_matches)
     answers = {
         s: [

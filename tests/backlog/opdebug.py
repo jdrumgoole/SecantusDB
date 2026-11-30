@@ -119,5 +119,21 @@ def no_timed_yields(mongod: Any) -> Iterator[None]:
         mongod.admin.command("setParameter", 1, internalQueryExecYieldPeriodMS=was["was"])
 
 
+@contextlib.contextmanager
+def no_timed_batches(client: Any) -> Iterator[None]:
+    """A server whose batched deletes end a batch by its documents and bytes
+    only. mongod also ends one that has deleted for
+    `batchedDeletesTargetBatchTimeMS` (5 ms), which load decides: each batch
+    cut short is one more work and one more saveState. Measured 8.2.11,
+    2026-11-30, 400 documents of 150 index keys each: 401 works and 40 saves
+    in 25 of 25 runs with no target, up to 423 and 62 in 16 of 25 at 1 ms.
+    A CI runner's mongod cut one batch at the default."""
+    was = client.admin.command("setParameter", 1, batchedDeletesTargetBatchTimeMS=0)
+    try:
+        yield
+    finally:
+        client.admin.command("setParameter", 1, batchedDeletesTargetBatchTimeMS=was["was"])
+
+
 def keys(doc: dict, leave_out: frozenset[str] = frozenset()) -> list[str]:
     return [k for k in doc if k not in leave_out]
