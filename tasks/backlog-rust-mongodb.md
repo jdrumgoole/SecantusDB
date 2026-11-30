@@ -2927,6 +2927,21 @@ touched:
   since stopped gates leaked mongods until RM-804 (2026-11-29). Fix a leak, or
   show that the test's own 40 MB send is what needs it, before calling it
   environmental.
+  **Not reproduced (2026-11-30, at 3840a1cf), cause still unknown.** Beside
+  the other lane's pytest run, sampling `netstat -m` and the TCP queues
+  about every 0.1 s: the test alone 10 of 10, the step's 39 files under
+  `-n 4` (1295 passed), and four copies at once, 32 of 32. "Requests for
+  memory denied" stayed at 8269 in every sample. It counts since boot (42
+  days), so it neither dates nor attributes the original failure. The pool
+  peaked at 27 MB in the first two runs and 40 MB with four copies; sampled
+  send + receive queues peaked at 1.4 MB and 10.0 MB, so one test's
+  40 MB was not seen queued at once. Nothing open after the runs held
+  buffers: the two mongods left from 2026-11-28 (before RM-804, after the
+  failure) each had only a listening socket. These runs do not rule out
+  the original leak or load: the load average stayed at 6.6 or below,
+  against 11 to 24 then, and sockets leaked that day are gone. Next: take
+  the denied count before and after a run at that load, with `netstat -m`
+  and `lsof -nP -iTCP` as soon as it rises.
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
   Backlog-ID: RM-815
 
