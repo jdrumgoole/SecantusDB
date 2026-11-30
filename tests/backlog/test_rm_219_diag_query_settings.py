@@ -584,6 +584,124 @@ def test_the_archive_records_the_parameters(
     assert _archive_types(store)[:2] == _archive_types(dbpath)[:2] == [0, 2]
 
 
+def _periodic_deltas(client: Any, dbpath: str) -> list:
+    """The `type: 2` documents a run of parameter changes adds to the
+    archive, each change made once the one before it is archived: `count`,
+    the field order, and each collector's fields, the stamps' values left
+    out (a cluster parameter list is cut to the parameter changed)."""
+    directory = os.path.join(dbpath, "diagnostic.data")
+
+    def periodic() -> list:
+        out = []
+        for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+            if name.startswith("metrics.2"):
+                with open(os.path.join(directory, name), "rb") as f:
+                    data = f.read()
+                # A document still being appended is read on the next pass.
+                while len(data) >= 4 and len(data) >= (n := int.from_bytes(data[:4], "little")):
+                    document = bson.decode(data[:n])
+                    data = data[n:]
+                    if document["type"] == 2:
+                        out.append(document)
+        return out
+
+    def wait_for(count: int) -> None:
+        deadline = time.monotonic() + 15
+        while len(periodic()) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def collector(fields: dict) -> list:
+        shown = []
+        for name, value in fields.items():
+            if name in ("start", "end"):
+                value = type(value).__name__
+            elif name == "clusterParameters":
+                value = [p for p in value if p["_id"] == "changeStreamOptions"]
+            shown.append((name, value))
+        return shown
+
+    wait_for(1)
+    changes = [
+        {"setParameter": 1, "notablescan": True},
+        {"setParameter": 1, "notablescan": False, "cursorTimeoutMillis": 1234},
+        {"setParameter": 1, "cursorTimeoutMillis": 600000},
+        {
+            "setClusterParameter": {
+                "changeStreamOptions": {"preAndPostImages": {"expireAfterSeconds": 100}}
+            }
+        },
+    ]
+    for i, change in enumerate(changes):
+        client.admin.command(change)
+        wait_for(i + 2)
+        # Captures that find nothing changed write nothing.
+        time.sleep(0.5)
+    return [
+        (
+            list(document),
+            document["count"],
+            [
+                (name, collector(value) if isinstance(value, dict) else type(value).__name__)
+                for name, value in document["doc"].items()
+            ],
+        )
+        for document in periodic()[1:]
+    ]
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
+    """mongod 8.2.11 wrote a `type: 2` document for each change of a
+    parameter, counting up, holding only the changed fields of the
+    collectors that changed; this server wrote none until 2026-11-30."""
+    from tests.mongod_reference import MONGOD, _start_mongod, _stop_mongod
+
+    assert MONGOD, "no mongod on PATH: the reference server is required"
+    parameters = (
+        "--setParameter",
+        "diagnosticDataCollectionMetadataCaptureFrequency=1",
+        "--setParameter",
+        "diagnosticDataCollectionPeriodMillis=100",
+    )
+    proc, uri, dbpath = _start_mongod(extra_args=parameters)
+    try:
+        with pymongo.MongoClient(uri, directConnection=True) as client:
+            reference = _periodic_deltas(client, str(dbpath))
+    finally:
+        _stop_mongod(proc, dbpath)
+    assert [count for _, count, _ in reference] == [1, 2, 3, 4], "the probe's own check"
+    store = str(tmp_path / "store")
+    with rust_mongo_server(store, "--standalone", *parameters) as rust:
+        ours = _periodic_deltas(rust, store)
+    assert ours == reference
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_capture_frequency_is_a_parameter(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's `diagnosticDataCollectionMetadataCaptureFrequency` is
+    300 by default, at least 1, and settable at startup and at runtime; this
+    server answered 72 until 2026-11-30."""
+    name = "diagnosticDataCollectionMetadataCaptureFrequency"
+
+    def ask(client: Any) -> list:
+        def run(command: dict) -> Any:
+            try:
+                reply = client.admin.command(command)
+                return reply.get(name, reply.get("was"))
+            except pymongo.errors.OperationFailure as e:
+                return (e.code, e.details["errmsg"])
+
+        out = [run({"getParameter": {"showDetails": True}, name: 1})]
+        for value in (0, -1, 1.5, "x", None, True, 2**40, 300):
+            out.append(run({"setParameter": 1, name: value}))
+        return out
+
+    assert ask(rust_mongo) == ask(mongod_rs)
+
+
 @pytest.mark.backlog_fixed("RM-690")
 def test_the_sample_switches_are_parameters(
     rust_mongo: Any,

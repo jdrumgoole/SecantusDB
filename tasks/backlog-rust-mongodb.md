@@ -1294,19 +1294,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: none -- the import's answer is unmeasured, and the rest is timing and catalog order no reply shows
       Backlog-ID: RM-688
-- [ ] **The FTDC archive's periodic metadata is never updated.** Since
-      2026-11-14 samples go to `diagnostic.data` in mongod's format
-      (RM-417), and since 2026-11-29 each file's metadata is followed by
-      its periodic metadata in full (`type: 2`, `count: 0`, `getParameter`
-      of every runtime-settable parameter and `getClusterParameter: "*"`),
-      as mongod 8.2.11 writes it, and the two switches that add to the
-      sample are parameters (`diagnosticDataCollectionEnableLatencyHistograms`
-      asks the sample's `serverStatus` for `opLatencies` histograms, which
-      it does not yet give: RM-895). Open: mongod then writes `type: 2`
-      documents holding only what changed, counting up, at
-      `diagnosticDataCollectionMetadataCaptureFrequency` (default 300, at
-      least 1, not registered here; the delta shape is unmeasured); this
-      server writes none. `diagnosticDataCollectionVerboseTCMalloc` adds
+- [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
+      Since 2026-11-14 samples go to `diagnostic.data` in mongod's format
+      (RM-417), and since 2026-11-30 its periodic metadata is mongod
+      8.2.11's: whole at each file's first capture, then only what changed,
+      every `diagnosticDataCollectionMetadataCaptureFrequency` samples.
+      Open: `diagnosticDataCollectionVerboseTCMalloc` adds
       nothing here, as on macOS mongod, which has no `tcmalloc` section (the
       Linux request form is unprobed). In `transportLayerStats` mongod also
       lists its Unix domain socket (`/tmp/mongodb-<port>.sock`), which this
@@ -1314,7 +1307,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       backlog depth and counts the connections it discards for a client
       that left; macOS mongod reports 0 for both, as this server does
       everywhere (not probed on Linux).
-      Verify: none -- the delta shape is unmeasured; no gap test until it is
+      Verify: none -- the Linux-only parts are unprobed, and this server has no Unix domain socket listener
       Backlog-ID: RM-690
 - [ ] **`serverStatus` gives no `opLatencies` histograms.** mongod 8.2.11
       answers `opLatencies: {histograms: true}` (and FTDC's sample, with

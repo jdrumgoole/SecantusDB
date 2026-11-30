@@ -158,9 +158,6 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         "diagnosticDataCollectionSamplesPerInterimUpdate",
         ParamKind::Int32AtLeast(2),
     ),
-    // Refuse a query the planner would answer with a collection scan
-    // (`crate::notablescan`); read on every query, so it is also kept in an
-    // atomic beside the stored value.
     // The FTDC switches that add to the sample (`crate::ftdc`, RM-690):
     // latency histograms in its `serverStatus`, and tcmalloc's verbose
     // section (which this server, like macOS mongod, has none of).
@@ -169,6 +166,14 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::Bool,
     ),
     ("diagnosticDataCollectionVerboseTCMalloc", ParamKind::Bool),
+    // How many samples apart FTDC captures its periodic metadata (RM-690).
+    (
+        "diagnosticDataCollectionMetadataCaptureFrequency",
+        ParamKind::Int32AtLeast(1),
+    ),
+    // Refuse a query the planner would answer with a collection scan
+    // (`crate::notablescan`); read on every query, so it is also kept in an
+    // atomic beside the stored value.
     ("notablescan", ParamKind::Bool),
     ("quiet", ParamKind::Bool),
     // The time-series bucket catalog's idle bucket expiry reads this on every
@@ -732,6 +737,26 @@ pub fn parse_startup_parameter(
             )));
         }
         return Ok((name.to_string(), Bson::Int64(n)));
+    }
+    if name == crate::ftdc::PERIOD_PARAMETER || name == crate::ftdc_file::CAPTURE_FREQUENCY {
+        // An int of at least its runtime minimum (mongod 8.2.11, 2026-11-30).
+        let Some(ParamKind::Int32AtLeast(min)) = kind_of(name) else {
+            unreachable!("both are Int32AtLeast in SETTABLE");
+        };
+        if value.is_empty() {
+            return Err(bad("No digits"));
+        }
+        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("Did not consume whole string."));
+        }
+        let n: i32 = value.parse().map_err(|_| bad("Overflow"))?;
+        if n < min {
+            return Err(bad(&format!(
+                "Invalid value for parameter {name}: {n} is not greater than or equal to {min}"
+            )));
+        }
+        return Ok((name.to_string(), Bson::Int32(n)));
     }
     let Some((_, boolean)) = STARTUP.iter().find(|(n, _)| *n == name) else {
         if crate::serverinfo::known_params(false).contains_key(name) {
@@ -1965,6 +1990,36 @@ mod tests {
         assert!(parse_startup_parameter("notablescan=1", false, &[])
             .unwrap_err()
             .contains("does not take"));
+    }
+
+    #[test]
+    fn the_ftdc_schedule_parses_at_startup_as_mongod_does() {
+        // mongod 8.2.11, 2026-11-30.
+        for (name, min) in [
+            ("diagnosticDataCollectionMetadataCaptureFrequency", 1),
+            ("diagnosticDataCollectionPeriodMillis", 100),
+        ] {
+            let parse = |v: &str| parse_startup_parameter(&format!("{name}={v}"), false, &[]);
+            assert_eq!(parse("+250"), Ok((name.to_string(), Bson::Int32(250))));
+            let low = |n: i32| {
+                format!(
+                    "Invalid value for parameter {name}: {n} is not greater than or equal to {min}"
+                )
+            };
+            for (value, why) in [
+                ("0", low(0)),
+                ("-5", low(-5)),
+                ("1.5", "Did not consume whole string.".to_string()),
+                ("x", "Did not consume whole string.".to_string()),
+                ("", "No digits".to_string()),
+                ("99999999999", "Overflow".to_string()),
+            ] {
+                assert_eq!(
+                    parse(value),
+                    Err(format!("Bad value for parameter \"{name}\": {why}"))
+                );
+            }
+        }
     }
 
     #[test]

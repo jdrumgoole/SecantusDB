@@ -6,6 +6,14 @@
 //!
 //! - `type: 0`, metadata, `doc: {start, buildInfo, getCmdLineOpts,
 //!   hostInfo, end}`: the first document of every file;
+//! - `type: 2`, periodic metadata, `count: <n>, doc: {start, getParameter,
+//!   getClusterParameter, end}`: the first of each file (`count: 0`) whole,
+//!   each later one only what changed since (`changes`). It is captured
+//!   after the first sample and then every
+//!   `diagnosticDataCollectionMetadataCaptureFrequency` samples, a new
+//!   frequency counting from the next capture and a new file not moving
+//!   the next one; a capture that finds no change writes nothing (measured
+//!   on 8.2.11, 2026-11-30, RM-690);
 //! - `type: 1`, a metric chunk, `data: BinData(0)`: a little-endian `u32`
 //!   of the uncompressed length, then the zlib of the chunk's first sample
 //!   (the reference document), a `u32` count of the metrics extracted from
@@ -17,9 +25,10 @@
 //! samples or a sample's shape differs from its reference document. Every
 //! `diagnosticDataCollectionSamplesPerInterimUpdate` samples the chunk so far
 //! is rewritten to `metrics.interim`, which the next start copies into its
-//! new file. A file past `diagnosticDataCollectionFileSizeMB` is closed and
-//! the next sample opens `metrics.<UTC time>-<n>`; the oldest files are
-//! removed while the directory is past `diagnosticDataCollectionDirectorySizeMB`.
+//! new file. A file past `diagnosticDataCollectionFileSizeMB` is closed, the
+//! oldest files are removed while the directory is past
+//! `diagnosticDataCollectionDirectorySizeMB`, and `metrics.<UTC time>-<n>` is
+//! opened at once.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -37,6 +46,7 @@ pub struct Limits {
     pub samples_per_interim: usize,
     pub file_bytes: u64,
     pub directory_bytes: u64,
+    pub samples_per_capture: u64,
 }
 
 impl Limits {
@@ -49,10 +59,12 @@ impl Limits {
             samples_per_interim: n(SAMPLES_PER_INTERIM, 10) as usize,
             file_bytes: n(FILE_SIZE_MB, 10) * 1024 * 1024,
             directory_bytes: n(DIRECTORY_SIZE_MB, 250) * 1024 * 1024,
+            samples_per_capture: n(CAPTURE_FREQUENCY, 300),
         }
     }
 }
 
+pub const CAPTURE_FREQUENCY: &str = "diagnosticDataCollectionMetadataCaptureFrequency";
 pub const DIRECTORY_PATH: &str = "diagnosticDataCollectionDirectoryPath";
 pub const DIRECTORY_SIZE_MB: &str = "diagnosticDataCollectionDirectorySizeMB";
 pub const FILE_SIZE_MB: &str = "diagnosticDataCollectionFileSizeMB";
@@ -226,10 +238,62 @@ impl Chunk {
     }
 }
 
+/// Whether two values are the same BSON, byte for byte (so a NaN is
+/// unchanged, and a number of another type is not).
+fn same_bytes(a: &Bson, b: &Bson) -> io::Result<bool> {
+    let bytes =
+        |v: &Bson| secantus_core::bsondoc::to_vec(&doc! {"": v.clone()}).map_err(io::Error::other);
+    Ok(bytes(a)? == bytes(b)?)
+}
+
+/// What changed from `before` to `after`, two periodic metadata documents:
+/// each collector with a changed field, holding its changed fields whole
+/// between its own `start` and `end`. `None` when nothing changed but the
+/// stamps.
+fn changes(before: &Document, after: &Document) -> io::Result<Option<Document>> {
+    let stamp = |name: &str| name == "start" || name == "end";
+    let mut out = Document::new();
+    let mut changed = false;
+    for (name, value) in after {
+        let Bson::Document(collector) = value else {
+            out.insert(name, value.clone());
+            continue;
+        };
+        let old = before.get_document(name).ok();
+        let mut fields = Document::new();
+        let mut differs = false;
+        for (field, value) in collector {
+            if !stamp(field) {
+                if let Some(was) = old.and_then(|o| o.get(field)) {
+                    if same_bytes(was, value)? {
+                        continue;
+                    }
+                }
+                differs = true;
+            }
+            fields.insert(field, value.clone());
+        }
+        if differs {
+            changed = true;
+            out.insert(name, fields);
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
 /// The open archive file.
 struct Archive {
     file: File,
     size: u64,
+}
+
+/// The metadata a `Writer` asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Metadata {
+    /// The head of a new file.
+    File,
+    /// A capture of the periodic metadata.
+    Periodic,
 }
 
 /// The writer of one `diagnostic.data` directory.
@@ -238,6 +302,12 @@ pub struct Writer {
     archive: Option<Archive>,
     chunk: Chunk,
     since_interim: usize,
+    /// The last periodic metadata captured for the open file, and the
+    /// `count` of the next one written; `None` until its first capture.
+    periodic: Option<(Document, i32)>,
+    /// How many samples remain until the next capture, the sample that
+    /// triggers it included.
+    until_capture: u64,
 }
 
 fn append(file: &mut File, document: &Document) -> io::Result<u64> {
@@ -253,6 +323,8 @@ impl Writer {
             archive: None,
             chunk: Chunk::default(),
             since_interim: 0,
+            periodic: None,
+            until_capture: 1,
         }
     }
 
@@ -271,10 +343,9 @@ impl Writer {
             .expect("an unused name")
     }
 
-    /// Open a new archive file: its metadata (`type: 0`), then its periodic
-    /// metadata in full (`type: 2`, `count: 0`), as mongod 8.2.11 writes
-    /// them, and then the chunk a previous run left in `metrics.interim`.
-    fn open(&mut self, metadata: &Document, periodic: &Document) -> io::Result<()> {
+    /// Open a new archive file: its metadata (`type: 0`), and then the
+    /// chunk a previous run left in `metrics.interim`.
+    fn open(&mut self, metadata: &Document) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let now = DateTime::now();
         let path = self.archive_name(now);
@@ -286,10 +357,6 @@ impl Writer {
             &mut file,
             &doc! {"_id": now, "type": 0_i32, "doc": metadata.clone()},
         )?;
-        size += append(
-            &mut file,
-            &doc! {"_id": DateTime::now(), "type": 2_i32, "count": 0_i32, "doc": periodic.clone()},
-        )?;
         let interim = self.dir.join(INTERIM);
         if self.chunk.is_empty() && interim.exists() {
             let bytes = fs::read(&interim)?;
@@ -299,6 +366,7 @@ impl Writer {
         }
         file.sync_data()?;
         self.archive = Some(Archive { file, size });
+        self.periodic = None;
         Ok(())
     }
 
@@ -320,17 +388,16 @@ impl Writer {
         Ok(())
     }
 
-    /// Write `sample`; `metadata` is asked for when a file is opened, and
-    /// answers its metadata and its periodic metadata.
+    /// Write `sample`, then the periodic metadata when a capture is due.
+    /// `collect` answers the metadata a new file or a capture needs.
     pub fn write(
         &mut self,
         sample: &Document,
         limits: Limits,
-        metadata: impl FnOnce() -> (Document, Document),
+        mut collect: impl FnMut(Metadata) -> Document,
     ) -> io::Result<()> {
         if self.archive.is_none() {
-            let (metadata, periodic) = metadata();
-            self.open(&metadata, &periodic)?;
+            self.open(&collect(Metadata::File))?;
         }
         if !self.chunk.add(sample) {
             self.flush()?;
@@ -351,13 +418,56 @@ impl Writer {
                 fs::rename(tmp, self.dir.join(INTERIM))?;
             }
         }
+        self.rotate_if_full(limits, &mut collect)?;
+        self.until_capture -= 1;
+        if self.until_capture == 0 {
+            self.until_capture = limits.samples_per_capture;
+            self.capture(collect(Metadata::Periodic))?;
+            self.rotate_if_full(limits, &mut collect)?;
+        }
+        Ok(())
+    }
+
+    /// Write a capture of the periodic metadata: whole if it is the file's
+    /// first, else what changed, if anything did.
+    fn capture(&mut self, captured: Document) -> io::Result<()> {
+        let (count, document) = match &self.periodic {
+            None => (0, captured.clone()),
+            Some((before, count)) => match changes(before, &captured)? {
+                Some(delta) => (*count, delta),
+                None => return Ok(()),
+            },
+        };
+        let id = match captured.get("start") {
+            Some(Bson::DateTime(t)) => *t,
+            _ => DateTime::now(),
+        };
+        let archive = self.archive.as_mut().expect("opened before a capture");
+        archive.size += append(
+            &mut archive.file,
+            &doc! {"_id": id, "type": 2_i32, "count": count, "doc": document},
+        )?;
+        archive.file.sync_data()?;
+        self.periodic = Some((captured, count + 1));
+        Ok(())
+    }
+
+    /// Close an archive file past its limit, with the chunk in progress,
+    /// and open the next.
+    fn rotate_if_full(
+        &mut self,
+        limits: Limits,
+        collect: &mut impl FnMut(Metadata) -> Document,
+    ) -> io::Result<()> {
         if self
             .archive
             .as_ref()
             .is_some_and(|a| a.size >= limits.file_bytes)
         {
+            self.flush()?;
             self.archive = None;
             self.prune(limits.directory_bytes)?;
+            self.open(&collect(Metadata::File))?;
         }
         Ok(())
     }
@@ -405,6 +515,7 @@ mod tests {
             samples_per_interim: interim,
             file_bytes: 10 << 20,
             directory_bytes: 250 << 20,
+            samples_per_capture: 300,
         }
     }
 
@@ -473,8 +584,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::new(dir.path());
         for i in 0..5_i32 {
-            w.write(&doc! {"n": i}, limits(2, 10), || {
-                (doc! {"buildInfo": {}}, doc! {"getParameter": {}})
+            w.write(&doc! {"n": i}, limits(2, 10), |what| match what {
+                Metadata::File => doc! {"buildInfo": {}},
+                Metadata::Periodic => doc! {"getParameter": {}},
             })
             .unwrap();
         }
@@ -503,18 +615,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::new(dir.path());
         for i in 0..3_i32 {
-            w.write(&doc! {"n": i}, limits(300, 2), || {
-                (Document::new(), Document::new())
-            })
-            .unwrap();
+            w.write(&doc! {"n": i}, limits(300, 2), |_| Document::new())
+                .unwrap();
         }
         assert!(dir.path().join(INTERIM).exists());
         drop(w); // a crash: nothing flushed
         let mut next = Writer::new(dir.path());
-        next.write(&doc! {"n": 9}, limits(300, 2), || {
-            (Document::new(), Document::new())
-        })
-        .unwrap();
+        next.write(&doc! {"n": 9}, limits(300, 2), |_| Document::new())
+            .unwrap();
         assert!(!dir.path().join(INTERIM).exists());
         let carried: Vec<Document> = fs::read_dir(dir.path())
             .unwrap()
@@ -534,13 +642,113 @@ mod tests {
             samples_per_interim: 100,
             file_bytes: 1,
             directory_bytes: 1,
+            samples_per_capture: 300,
         };
         for i in 0..6_i32 {
-            w.write(&doc! {"n": i}, small, || (Document::new(), Document::new()))
-                .unwrap();
+            w.write(&doc! {"n": i}, small, |_| Document::new()).unwrap();
         }
         let left = fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(left, 0, "every closed file is past the directory's limit");
+        assert_eq!(
+            left, 1,
+            "every closed file is past the directory's limit, and the next is open"
+        );
+    }
+
+    #[test]
+    fn changes_hold_each_changed_field_whole() {
+        let at = DateTime::from_millis;
+        let take = |t: i64, a: i32, b: i32| {
+            doc! {
+                "start": at(t),
+                "getParameter": {
+                    "start": at(t), "a": a, "n": f64::NAN, "v": {"x": 1, "y": b}, "ok": 1.0, "end": at(t),
+                },
+                "getClusterParameter": {"start": at(t), "ok": 1.0, "end": at(t)},
+                "end": at(t),
+            }
+        };
+        assert_eq!(changes(&take(1, 5, 6), &take(2, 5, 6)).unwrap(), None);
+        assert_eq!(
+            changes(&take(1, 5, 6), &take(2, 5, 7)).unwrap(),
+            Some(doc! {
+                "start": at(2),
+                "getParameter": {"start": at(2), "v": {"x": 1, "y": 7}, "end": at(2)},
+                "end": at(2),
+            })
+        );
+    }
+
+    /// The `(sample, count)` of each capture written, with the frequency
+    /// `frequency(sample)` and a parameter that changes with every sample.
+    fn captures(samples: i64, frequency: impl Fn(i64) -> u64) -> Vec<(i64, i32)> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::new(dir.path());
+        for i in 0..samples {
+            let mut l = limits(300, 300);
+            l.samples_per_capture = frequency(i);
+            w.write(&doc! {"n": i}, l, |_| doc! {"getParameter": {"p": i}})
+                .unwrap();
+        }
+        let file = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+        documents(&file.path())
+            .iter()
+            .filter(|d| d.get_i32("type") == Ok(2))
+            .map(|d| {
+                let p = d.get_document("doc").unwrap();
+                let p = p.get_document("getParameter").unwrap();
+                (p.get_i64("p").unwrap(), d.get_i32("count").unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_capture_frequency_counts_from_the_next_capture() {
+        // As mongod 8.2.11 captured, 2026-11-30.
+        let changed = captures(48, |i| if i < 20 { 13 } else { 7 });
+        assert_eq!(
+            changed,
+            [(0, 0), (13, 1), (26, 2), (33, 3), (40, 4), (47, 5)]
+        );
+        assert_eq!(captures(60, |i| if i < 12 { 1000 } else { 7 }), [(0, 0)]);
+    }
+
+    #[test]
+    fn a_new_file_opens_at_once_and_waits_for_the_next_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::new(dir.path());
+        let mut l = limits(300, 300);
+        l.samples_per_capture = 3;
+        let mut write = |i: i64, file_bytes: u64| {
+            l.file_bytes = file_bytes;
+            w.write(&doc! {"n": i}, l, |_| doc! {"getParameter": {"p": i}})
+                .unwrap();
+        };
+        write(0, 10 << 20);
+        write(1, 1); // past the limit: closed with its chunk
+        (2..7).for_each(|i| write(i, 10 << 20));
+        w.close().unwrap();
+        let mut paths: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        let shape = |p: &PathBuf| -> Vec<(i32, Option<i32>)> {
+            documents(p)
+                .iter()
+                .map(|d| (d.get_i32("type").unwrap(), d.get_i32("count").ok()))
+                .collect()
+        };
+        assert_eq!(paths.len(), 2);
+        assert_eq!(shape(&paths[0]), [(0, None), (2, Some(0)), (1, None)]);
+        assert_eq!(
+            shape(&paths[1]),
+            [(0, None), (2, Some(0)), (2, Some(1)), (1, None)]
+        );
+        let first = &documents(&paths[1])[1];
+        assert_eq!(
+            first.get_document("doc"),
+            Ok(&doc! {"getParameter": {"p": 3_i64}})
+        );
     }
 
     #[test]
