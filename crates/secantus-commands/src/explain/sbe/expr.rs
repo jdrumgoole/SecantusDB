@@ -8,6 +8,7 @@
 
 use bson::{Bson, Document};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// One SBE value; `None` is `Nothing`.
 pub(crate) type Value = Option<Bson>;
@@ -33,6 +34,36 @@ pub(crate) enum BinOp {
     Add,
 }
 
+/// A compiled regex constant and what it prints.
+#[derive(Clone)]
+pub(crate) struct PcreRegex {
+    pub pattern: String,
+    /// The compile flags, sorted and once each; `u` is not one.
+    pub options: String,
+    compiled: Arc<secantus_core::query::Pcre>,
+}
+
+impl PcreRegex {
+    /// `None` for a pattern that does not compile.
+    pub fn new(pattern: &str, options: &str) -> Option<PcreRegex> {
+        let flags: String = ['i', 'm', 's', 'x']
+            .into_iter()
+            .filter(|f| options.contains(*f))
+            .collect();
+        Some(PcreRegex {
+            compiled: Arc::new(secantus_core::query::Pcre::new(pattern, &flags)?),
+            pattern: pattern.to_string(),
+            options: flags,
+        })
+    }
+}
+
+impl std::fmt::Debug for PcreRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PcreRegex(/{}/{})", self.pattern, self.options)
+    }
+}
+
 /// An SBE expression.
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
@@ -44,6 +75,9 @@ pub(crate) enum Expr {
     Const(Value),
     /// A 64-bit integer constant, which prints with mongod's `ll` suffix.
     Int64(i64),
+    /// A compiled regex: `PcreRegex(/pattern/flags)`, read only by the
+    /// `regexMatch` it is an argument of.
+    Pcre(PcreRegex),
     /// `EFunction`: `name(args, ...)`.
     Func(&'static str, Vec<Expr>),
     /// `EPrimBinary`.
@@ -132,6 +166,7 @@ impl Expr {
             | Expr::Local { .. }
             | Expr::Const(_)
             | Expr::Int64(_)
+            | Expr::Pcre(_)
             | Expr::ObjSpec { .. }
             | Expr::SetSpec(_)
             | Expr::AddSpec { .. } => {}
@@ -533,6 +568,7 @@ impl Expr {
                     .map(Bson::Int64),
             },
             Expr::InList(_, values) => Some(Bson::Array(values.clone())),
+            Expr::Pcre(_) => None,
             // Read only by the `makeBsonObj` it is the spec of.
             Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::AddSpec { .. } => None,
             Expr::Func(name, args) => self.call(name, args, env),
@@ -597,6 +633,14 @@ impl Expr {
                 n @ (Bson::Int32(_) | Bson::Int64(_)) => Some(n),
                 Bson::Double(d) => Some(Bson::Double(d.trunc())),
                 d @ Bson::Decimal128(_) => core_trunc(&d),
+                _ => None,
+            },
+            // `regexMatch(PcreRegex, v)`: Nothing for a value that is not a
+            // string (a symbol is one; measured 8.2.11, 2026-11-30).
+            "regexMatch" => match (&args[0], args[1].eval(env)?) {
+                (Expr::Pcre(re), Bson::String(s) | Bson::Symbol(s)) => {
+                    Some(Bson::Boolean(re.compiled.is_match(&s)))
+                }
                 _ => None,
             },
             // `isMember(v, inList)`: `v` equals one of the list's values

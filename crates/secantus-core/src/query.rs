@@ -927,6 +927,27 @@ fn field_matches_descend(
     }
 }
 
+/// A compiled `$regex`, for a caller that runs the pattern itself: the SBE
+/// program's `PcreRegex` (RM-071).
+pub struct Pcre(regexutil::CompiledRegex);
+
+impl Pcre {
+    /// `None` for a pattern that does not compile.
+    pub fn new(pattern: &str, options: &str) -> Option<Pcre> {
+        regexutil::compile(
+            &Bson::String(pattern.to_string()),
+            Some(&Bson::String(options.to_string())),
+        )
+        .ok()
+        .map(Pcre)
+    }
+
+    /// Whether the pattern matches anywhere in `s`.
+    pub fn is_match(&self, s: &str) -> bool {
+        self.0.is_match(s)
+    }
+}
+
 /// `$regex` / bare-regex matching, mirroring `secantus.query._op_regex`:
 /// `re.search` over each string value (and over string elements of array
 /// values). `pattern` is a `String` or a BSON `RegularExpression`; `options`

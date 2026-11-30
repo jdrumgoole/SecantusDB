@@ -72,6 +72,24 @@ impl Out {
     }
 }
 
+/// The bytes of a string or a regex's pattern that a constant prints.
+const CONSTANT_BYTES: usize = 160;
+
+/// Whether a constant of `s` prints as text: one cut in the middle of a
+/// character is not UTF-8 (mongod sends it all the same).
+pub(super) fn prints_as_text(s: &str) -> bool {
+    s.len() <= CONSTANT_BYTES || s.is_char_boundary(CONSTANT_BYTES)
+}
+
+/// `s` as a constant prints it, and whether it was cut: its first 160 bytes
+/// (measured 8.2.11, 2026-11-30: 160 bytes print whole, 161 do not).
+fn cut(s: &str) -> (&str, bool) {
+    if s.len() <= CONSTANT_BYTES || !prints_as_text(s) {
+        return (s, false);
+    }
+    (&s[..CONSTANT_BYTES], true)
+}
+
 /// A constant as the printer writes it.
 fn constant(v: &Option<Bson>) -> String {
     match v {
@@ -83,7 +101,15 @@ fn constant(v: &Option<Bson>) -> String {
         Some(Bson::Undefined) => "undefined".to_string(),
         Some(Bson::Double(d)) => format!("{}L", g17(*d)),
         // Written as it is, with no escaping (`value_printer.cpp`).
-        Some(Bson::String(s)) => format!("\"{s}\""),
+        Some(Bson::String(s)) => match cut(s) {
+            (s, false) => format!("\"{s}\""),
+            (s, true) => format!("\"{s}\"..."),
+        },
+        Some(Bson::RegularExpression(re)) => {
+            let (pattern, was_cut) = cut(&re.pattern);
+            let more = if was_cut { " ... " } else { "" };
+            format!("/{pattern}{more}/{}", re.options)
+        }
         Some(other) => other.to_string(),
     }
 }
@@ -135,6 +161,8 @@ fn expr(e: &Expr, out: &mut Out) {
         }
         Expr::Const(v) => out.push(&constant(v)),
         Expr::Int64(n) => out.push(&format!("{n}ll")),
+        // Its pattern whole, however long.
+        Expr::Pcre(re) => out.push(&format!("PcreRegex(/{}/{})", re.pattern, re.options)),
         Expr::Func(name, args) => {
             out.push(name);
             out.push("(");
@@ -303,7 +331,13 @@ pub(super) fn list_value(v: &Bson) -> Option<String> {
             }
         }
         Bson::String(s) if !s.contains(['"', '\\']) && !s.chars().any(char::is_control) => {
-            format!("\"{s}\"")
+            // 160 bytes or more print as the first 150 and `...` (measured
+            // 8.2.11, 2026-11-30).
+            if s.len() < 160 {
+                format!("\"{s}\"")
+            } else {
+                format!("\"{}...\"", s.get(..150)?)
+            }
         }
         _ => return None,
     })
