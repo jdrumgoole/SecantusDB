@@ -917,7 +917,11 @@ one beside it.
     `--then`) has one of two causes. A WHERE constant on a column a
     clause reads puts the constant in that clause's class, so each member
     is restricted in its scan and no clause joins them: the search
-    declines (`four_table_chain`), with or without an ORDER BY. And an
+    declines (`four_table_chain`), with or without an ORDER BY (since
+    2026-11-30, RP-1227's streamed join, such a join with NO ORDER BY
+    leaves PostgreSQL's rows in its order: 32 shapes at 20 and 40 rows,
+    interleaved duplicates in any of the four tables included, on a
+    private 15.20; its EXPLAIN is still not PostgreSQL's plan). And an
     ORDER BY whose first key the WHERE fixes is sorted by the key after
     it, or by nothing, where the search takes it for a real key.
     Declined still, and wrong where ties decide: those two; a later key
@@ -929,7 +933,7 @@ one beside it.
     two-table join with a subquery side.
   - Sorts that spill to disk runs are not PostgreSQL's merge.
   Backlog-ID: RP-028
-  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes, tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_join_on_a_key_the_where_fixes
+  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes
 
 - [ ] **OPEN — RUST pgserver on LINUX: psycopg's timing tests fail in CI
       and pass on macOS (first measured 2026-10-12).** No Linux lane ran
@@ -5491,3 +5495,19 @@ analysed tables.
       `AArrayExpr`'s elements. For the others it may also have no slot.
       Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
       Backlog-ID: RP-1505
+- [ ] **A join of set-returning functions or VALUES runs in FROM order.**
+      PostgreSQL 15.20 sizes `generate_series(1, 3)` at 3 rows through its
+      support function (`generate_series_int4_support`) and a `VALUES` list
+      at its length, and its join search puts the smaller side outermost:
+      `select i, d from generate_series(1, 3) i, generate_series(1, 2) d`
+      is a Nested Loop over `d` and leaves `(1,1), (2,1), (3,1), (1,2),
+      (2,2), (3,2)`; written the other way round, or with the larger side
+      second, FROM order and the cost agree. This server nests the items in
+      the order written, so it leaves `(1,1), (1,2), (2,1), ...`. The same
+      for `CROSS JOIN`, `JOIN ... ON true`, a `VALUES` list beside a
+      function, and three functions. Rows come out in another order with no
+      ORDER BY, and `INSERT ... SELECT` from such a join stores them in that
+      order. Found 2026-11-30 while checking RP-028 (a probe built its
+      duplicate rows with one).
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_join_of_two_functions_puts_the_smaller_outermost
+      Backlog-ID: RP-1521
