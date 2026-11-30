@@ -7222,16 +7222,7 @@ impl PgHandler {
     ) -> Option<f64> {
         use crate::array_selfuncs as af;
         let col = pt.def.columns.iter().find(|c| c.field() == q.field)?;
-        let stats = match &pt.analyzed {
-            None => af::ColumnStats::None,
-            Some(columns) => {
-                let a = columns.get(&q.field)?.as_ref()?;
-                af::ColumnStats::Analysed {
-                    null_frac: a.stats.null_frac,
-                    slots: a.elements.as_ref(),
-                }
-            }
-        };
+        let stats = Self::array_column_stats(pt, &q.field)?;
         if let Some((use_or, containment)) = q.scalar {
             return match containment {
                 Some(is_equality) => {
@@ -7255,9 +7246,29 @@ impl PgHandler {
         ))
     }
 
+    /// What `examine_variable` finds for an array column: a column with no
+    /// `pg_statistic` row (its table never analysed, though perhaps
+    /// vacuumed) has none. `None` when its statistics are not modelled.
+    pub(crate) fn array_column_stats<'a>(
+        pt: &'a PlannerTable,
+        field: &str,
+    ) -> Option<crate::array_selfuncs::ColumnStats<'a>> {
+        use crate::array_selfuncs::ColumnStats;
+        Some(match pt.analyzed.as_ref().and_then(|c| c.get(field)) {
+            None => ColumnStats::None,
+            Some(a) => {
+                let a = a.as_ref()?;
+                ColumnStats::Analysed {
+                    null_frac: a.stats.null_frac,
+                    slots: a.elements.as_ref(),
+                }
+            }
+        })
+    }
+
     /// The sort keys of an array column's element values, ascending and
     /// distinct, as ANALYZE keyed its MCELEM slot.
-    fn array_element_keys(
+    pub(crate) fn array_element_keys(
         &self,
         col: &secantus_pgcatalog::Column,
         elems: &[Bson],
@@ -7265,11 +7276,7 @@ impl PgHandler {
         let e = crate::statistic::element_column(col)?;
         let mut keys = elems
             .iter()
-            .map(|v| {
-                Self::analyze_sample(&e, Some(v), true)
-                    .flatten()
-                    .map(|(k, _)| k)
-            })
+            .map(|v| Self::element_sample(&e, v).flatten().map(|(k, _)| k))
             .collect::<Option<Vec<_>>>()?;
         keys.sort();
         keys.dedup();

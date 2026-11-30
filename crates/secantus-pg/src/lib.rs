@@ -5133,9 +5133,9 @@ pub struct PgHandler {
     catcache: Mutex<catcache::Backend>,
     /// When the session began, for `pg_stat_database.session_time`.
     stat_session_start: std::time::Instant,
-    /// The session's implicit transaction (a message cycle's statements
-    /// outside any block) has begun, and whether it failed: its end is the
-    /// statistics' transaction end.
+    /// A transaction the message cycle's end would end has begun outside
+    /// any block, and whether it failed. What ends a transaction sooner
+    /// (`stat_xact_end`) takes it, so each ends once in the statistics.
     stat_implicit: Mutex<Option<bool>>,
     /// The session's statistics have ended (a terminate ends them before the
     /// connection is torn down), and whether its client went away without a
@@ -9568,7 +9568,33 @@ impl PgHandler {
         table: &str,
         table_count: &dyn Fn() -> Option<usize>,
     ) -> Option<PlannerTable> {
+        self.planner_table_sized(table, table_count, false)
+    }
+
+    /// [`Self::planner_table_lazy`] for choosing the scan a statement runs,
+    /// which PostgreSQL's planner always does. EXPLAIN declines to print
+    /// costs over a table whose row widths are not modelled; a SERIALIZABLE
+    /// scan that declined would lock the whole table, so every write of it
+    /// by another transaction failed with a 40001 PostgreSQL does not
+    /// raise, from the first autovacuum of the table on (RP-1514). A table
+    /// with a heap of its own is sized by that heap whatever its columns'
+    /// types. The scan's pricing reads no extended statistics either.
+    pub(crate) fn scan_planner_table(
+        &self,
+        table: &str,
+        table_count: &dyn Fn() -> Option<usize>,
+    ) -> Option<PlannerTable> {
+        self.planner_table_sized(table, table_count, true)
+    }
+
+    fn planner_table_sized(
+        &self,
+        table: &str,
+        table_count: &dyn Fn() -> Option<usize>,
+        for_scan: bool,
+    ) -> Option<PlannerTable> {
         use secantus_pgplan::hashagg;
+        let by_heap = for_scan && self.has_heap(table);
         let def = self
             .all_table_defs()
             .ok()?
@@ -9609,9 +9635,10 @@ impl PgHandler {
         // whole table, has statistics (the visibility map, histograms of a
         // random sample) this model does not keep.
         let relstats = self.relstats(table);
-        if relstats
-            .as_ref()
-            .is_some_and(|d| d.get_bool("statistics").unwrap_or(false))
+        if !by_heap
+            && relstats
+                .as_ref()
+                .is_some_and(|d| d.get_bool("statistics").unwrap_or(false))
         {
             return None;
         }
@@ -9654,7 +9681,7 @@ impl PgHandler {
             });
         // Extended statistics (`CREATE STATISTICS`), which ANALYZE fills,
         // are not modelled (`estimate_multivariate_ndistinct`).
-        if analyzed.is_some() && self.has_statistics_objects(table) {
+        if !for_scan && analyzed.is_some() && self.has_statistics_objects(table) {
             return None;
         }
         // `get_rel_data_width`: each column's `get_typavgwidth`, or its
@@ -9685,7 +9712,7 @@ impl PgHandler {
         // `RelationGetNumberOfBlocks`: the heap's length, which reads no
         // row -- whether its rows' sizes are modelled is a question of the
         // column types alone (RP-297).
-        let heap_pages = Self::heap_pages_modelled(&def)
+        let heap_pages = (by_heap || Self::heap_pages_modelled(&def))
             .then(|| self.measured_pages(table, &def))
             .flatten();
         let rows = match heap_pages {
@@ -21036,8 +21063,11 @@ impl PgHandler {
     /// modelled is recorded as such (`unmodelled`), and a table with more
     /// rows than ANALYZE samples (300 x `default_statistics_target`), whose
     /// sample is random, or whose heap is not modelled, is recorded as
-    /// unmodelled entirely (`statistics`). An empty table keeps the
-    /// statistics it had, as ANALYZE computes none from no rows.
+    /// unmodelled entirely (`statistics`). One with a heap of its own whose
+    /// row widths are not modelled is too, for EXPLAIN, but keeps its
+    /// columns' statistics, which choosing a scan reads (RP-1514). An empty
+    /// table keeps the statistics it had, as ANALYZE computes none from no
+    /// rows.
     fn record_analyze(&self, table: &str, columns: &[String]) -> PgWireResult<()> {
         let Some(def) = self.lookup(table) else {
             return Ok(());
@@ -21053,7 +21083,8 @@ impl PgHandler {
         // The extended statistics on the table (RP-099), over ANALYZE's
         // sample of it, whatever its columns' types.
         self.build_extended_statistics(table, &def, &docs, columns, target as usize)?;
-        if !Self::heap_pages_modelled(&def) {
+        let modelled = Self::heap_pages_modelled(&def);
+        if !modelled && !self.has_heap(table) {
             return self.record_relstats(table, true);
         }
         let Some(pages) = self.measured_pages(table, &def) else {
@@ -21081,9 +21112,10 @@ impl PgHandler {
                 stats.insert(field, entry);
             }
         }
-        let statistics = previous
-            .as_ref()
-            .is_some_and(|d| d.get_bool("statistics").unwrap_or(false));
+        let statistics = !modelled
+            || previous
+                .as_ref()
+                .is_some_and(|d| d.get_bool("statistics").unwrap_or(false));
         let mut doc = bson::doc! {
             "_id": table,
             "reltuples": totalrows as i64,
@@ -21174,11 +21206,9 @@ impl PgHandler {
                 }
                 // `compute_array_stats`' element slots, over the arrays the
                 // scalar stats compared.
-                // (`array_typanalyze` leaves an element type without `<` to
-                // the standard statistics.)
-                if statistic::array_element(&c.pg_type).is_some()
-                    && statistic::operators(&c.pg_type).is_some()
-                {
+                // (`array_typanalyze` leaves an element type without `<` or
+                // a hash function to the standard statistics.)
+                if statistic::array_element(&c.pg_type).is_some_and(statistic::element_analyzed) {
                     let arrays: Vec<Vec<Option<Vec<u8>>>> = values
                         .iter()
                         .flatten()
@@ -21305,12 +21335,17 @@ impl PgHandler {
             let elem_type = statistic::array_element(&c.pg_type)?;
             let mut keys = Vec::with_capacity(items.len());
             let mut sizes = Vec::with_capacity(items.len());
+            // An element `analyze_sample` does not size (or `char(n)`'s,
+            // padded to the column's typmod) is sized as the heap lays it.
+            let laid =
+                statistic::element_keyed(elem_type) || matches!(elem_type, "bpchar" | "character");
             for item in items {
                 // A multi-dimensional array is not modelled.
                 if matches!(item, Bson::Array(_)) {
                     return None;
                 }
-                match Self::analyze_sample(&e, Some(item), true)? {
+                match Self::element_sample(&e, item)? {
+                    Some((k, _)) if laid => keys.push(Some(k)),
                     None => {
                         keys.push(None);
                         sizes.push(None);
@@ -21334,7 +21369,11 @@ impl PgHandler {
                 }
             }
             // Stored with a 1-byte header when it fits one, as any varlena.
-            let size = statistic::array_datum_size(elem_type, &sizes);
+            let size = if laid {
+                heap::array_datum_len(elem_type, c.typmod, v)?
+            } else {
+                statistic::array_datum_size(elem_type, &sizes)
+            };
             let stored = if size - 4 < 127 && !computed {
                 size - 3
             } else {
@@ -21436,6 +21475,19 @@ impl PgHandler {
             }
             _ => None,
         }
+    }
+
+    /// One element of an array column, `e` its type as a column: its key
+    /// and size as [`Self::analyze_sample`] has them, or the key alone
+    /// (`statistic::element_key`) for a type only arrays' statistics model.
+    fn element_sample(
+        e: &secantus_pgcatalog::Column,
+        item: &Bson,
+    ) -> Option<secantus_pgplan::hashagg::Sampled> {
+        if !matches!(item, Bson::Null) && statistic::element_keyed(&e.pg_type) {
+            return Some(Some((statistic::element_key(&e.pg_type, item)?, 0)));
+        }
+        Self::analyze_sample(e, Some(item), true)
     }
 
     /// Drop the `pg_statistic` rows ANALYZE recorded for `fields` of
@@ -32779,8 +32831,10 @@ impl SimpleQueryHandler for PgHandler {
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.begin_message_cycle();
         self.xact_start();
         self.xact_finish();
+        self.end_message_cycle();
         self.flush_notices(client).await
     }
 
@@ -32855,6 +32909,7 @@ impl SimpleQueryHandler for PgHandler {
             Ok(query) => query,
             Err(e) => {
                 self.note_failure();
+                self.xact_abort();
                 self.flush_notices(_c).await?;
                 return Err(e);
             }
@@ -32872,6 +32927,7 @@ impl SimpleQueryHandler for PgHandler {
                 Ok(stmts) => stmts,
                 Err(e) => {
                     self.note_failure();
+                    self.xact_abort();
                     self.flush_notices(_c).await?;
                     let map = self.string_map(query);
                     return Err(Self::restore_position(
@@ -37529,6 +37585,7 @@ impl PgHandler {
         row_waits::forget(pid);
         self.ssi_end(false);
         xids::end(&self.storage, pid);
+        self.stat_xact_end(false);
         self.end_txn_gucs(false);
         self.lo_close_all();
         self.settle_notifies(false);
@@ -37554,6 +37611,7 @@ impl PgHandler {
         // with it.
         let out = self.commit_implicit_inner();
         self.clear_deferred();
+        self.stat_xact_end(out.is_ok());
         out
     }
 
@@ -37610,6 +37668,7 @@ impl PgHandler {
     }
 
     fn rollback_implicit(&self) -> PgWireResult<()> {
+        self.stat_xact_end(false);
         self.end_txn_gucs(false);
         self.lo_close_all();
         self.settle_notifies(false);
@@ -37708,12 +37767,7 @@ impl PgHandler {
         let outside = !self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
-        if outside {
-            self.stat_implicit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert(false);
-        }
+        self.stat_xact_start();
         self.stats().set_state(true, !outside);
         // The catalog reads PostgreSQL makes for the statement, and what a
         // catalog change it makes invalidates (RP-225).
@@ -37746,19 +37800,8 @@ impl PgHandler {
                 self.stats().deadlock();
             }
         }
-        if result.is_err()
-            && !self
-                .in_transaction
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Some(failed) = self
-                .stat_implicit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
-                *failed = true;
-            }
+        if result.is_err() {
+            self.stat_xact_failed();
         }
         // A statement outside any transaction (block or extended-protocol
         // group) is its own: an xid it was given is complete now.
@@ -37946,16 +37989,20 @@ impl PgHandler {
         let in_block = self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
+        // A COPY FROM STDIN's transaction goes on past its Query, until its
+        // data ends (`copy_end_transaction`).
+        if self.copy_in_open() {
+            return;
+        }
         let implicit = self
             .stat_implicit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let stats = self.stats();
         if let (Some(failed), false) = (implicit, in_block) {
-            stats.end_xact(!failed);
-            self.catcache_end_xact(!failed);
+            self.stat_xact_end(!failed);
         }
+        let stats = self.stats();
         stats.report(in_block);
         stats.set_state(false, in_block);
         // The heaps that changed go to the store, at most once a second
@@ -41947,8 +41994,7 @@ impl PgHandler {
                             .map_err(|e| Self::storage_err("could not roll back", e))?;
                         self.commit_failed
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.stats().end_xact(false);
-                        self.catcache_end_xact(false);
+                        self.stat_xact_end(false);
                         return Err(e);
                     }
                     self.storage
@@ -41957,8 +42003,7 @@ impl PgHandler {
                     self.ssi_end(true);
                 }
                 self.settle_notifies(true);
-                self.stats().end_xact(true);
-                self.catcache_end_xact(true);
+                self.stat_xact_end(true);
                 ("COMMIT", chain)
             }
             TransactionControl::Rollback { chain } => {
@@ -41983,8 +42028,7 @@ impl PgHandler {
                         .map_err(|e| Self::storage_err("could not roll back", e))?;
                 }
                 self.settle_notifies(false);
-                self.stats().end_xact(false);
-                self.catcache_end_xact(false);
+                self.stat_xact_end(false);
                 ("ROLLBACK", chain)
             }
             TransactionControl::Prepare(gid) => {
@@ -42014,10 +42058,11 @@ impl PgHandler {
                     self.settle_notifies(false);
                     self.commit_failed
                         .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.stats().end_xact(false);
-                    self.catcache_end_xact(false);
+                    self.stat_xact_end(false);
                     return Err(e);
                 }
+                // Neither a commit nor a rollback yet.
+                self.stat_xact_take();
                 self.stats().prepare(&gid);
                 ("PREPARE TRANSACTION", false)
             }
@@ -62584,6 +62629,7 @@ impl CopyHandler for PgHandler {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.xact_finish_statement(0);
         self.copy_end_transaction();
+        self.copy_end_cycle(true);
         self.flush_notices(client).await?;
         let written = state.loaded;
 
@@ -63141,6 +63187,22 @@ impl PgHandler {
             }
         }
         self.copy_end_transaction();
+        self.copy_end_cycle(false);
+    }
+
+    /// A COPY FROM STDIN's data has ended, and with it the message cycle of
+    /// the Query that began it, which `end_message_cycle` left open. An
+    /// extended-protocol one goes on to its `Sync`.
+    fn copy_end_cycle(&self, ok: bool) {
+        if !ok {
+            self.stat_xact_failed();
+        }
+        if !self
+            .implicit_extended
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.end_message_cycle();
+        }
     }
 
     /// Outside a block (and an extended-protocol group, which ends at its

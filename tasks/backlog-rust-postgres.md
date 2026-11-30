@@ -1525,7 +1525,9 @@ batch, their tests regression tests:
       before:
       - GIN `=` on arrays; a key or an array element of a type other than
         those below, whose indexes `pg_relation_size` reads as 0; an
-        ANALYZEd array column (MCELEM statistics);
+        ANALYZEd array column holding an array of more than one dimension
+        or over 1,024 bytes, whose statistics are not modelled (the others'
+        MCELEM statistics price the scan since RP-1514);
       - `jsonb_ops` scans (`@>`, `?`, `?|`, `?&`): its pages and keys are
         modelled, its `extractQuery` and consistent functions are not;
       - `jsonb_path_ops` scans (`@>`, `@?`, `@@`): its pages and keys
@@ -1875,21 +1877,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **A stats snapshot outlives its transaction once the session has
-      made a function.** Under the default `stats_fetch_consistency =
-      cache`, a session that has run `CREATE FUNCTION` (SQL or PL/pgSQL)
-      keeps the values it first read past the end of each autocommit
-      statement: after `pg_stat_reset_single_table_counters('t1'::regclass)`
-      the next `pg_stat_get_numscans('t1'::regclass)` still reads 1 where
-      PostgreSQL 15.20 reads 0, and `pg_stat_get_db_xact_commit` of the
-      current database reads an older count. A `CREATE VIEW` in its place
-      does not do it, and under `stats_fetch_consistency = none` both read
-      right, so the snapshot `end_xact` clears is either not cleared or
-      refilled: how the statement after a `CREATE FUNCTION` reaches the
-      end of its transaction is the part to find (found while working
-      RP-1143).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_stats_snapshot_ends_with_its_transaction_after_create_function
-      Backlog-ID: RP-1318
 - [ ] **An unknown literal for an `oid` parameter is not read by `oidin`.**
       PostgreSQL 15.20 coerces an untyped literal given an `oid`
       parameter with `oidin` at parse analysis: `pg_get_userbyid('abc')`
@@ -5463,28 +5450,21 @@ analysed tables.
       its database by a hash, not its OID.
       Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
       Backlog-ID: RP-1504
-- [ ] **A serialization failure is sometimes followed by false ones.**
-      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages`
-      runs six rounds of the same pair of SERIALIZABLE transactions: `a`
-      scans a GIN index over an array for one key and `b` inserts another
-      row, then each writes what the other read. PostgreSQL 15.20 fails a
-      round (40001) only when `b`'s key lands on a page `a`'s scan locked,
-      so for `bit(40)` it answers `ok 40001 40001 40001 ok ok`. Now and then
-      this server keeps failing every round after the first failure, though
-      each round's transactions begin after the last round's ended: CI
-      read `ok 40001 40001 40001 40001 40001` for `bit` (PR #3329,
-      2026-11-30, run 46442982937), and a local run of the whole file read
-      `ok ok 40001 40001 40001 40001` for a type whose answer is
-      `ok ok 40001 ok ok ok` (1 run in 8 on the M1; the file's lock tests
-      alone passed 4 runs of 13). So something of a failed round -- the
-      rolled-back transaction's SIREAD locks, or the committed one's,
-      which PostgreSQL clears once no transaction that overlapped it is
-      still running (`ClearOldPredicateLocks`) -- still counts in the next
-      round. A client sees a 40001 PostgreSQL would not raise. Not yet
-      reproduced on demand; reproduce first (run the file serially in a
-      loop and trace `ssi.rs`'s conflicts), then fix the cause.
-      Verify: none -- intermittent, not reproduced on demand; `test_rp_btree_gin_types.py`'s GIN lock test, run with the whole file serially and repeatedly, is where it shows
-      Backlog-ID: RP-1514
+- [ ] **ANALYZE keeps other elements than PostgreSQL where they tie.**
+      `compute_array_stats` keeps at most ten times the statistics target
+      (1,000) most common elements. Where the cut falls among elements of
+      one frequency, PostgreSQL 15.20 keeps the ones its hash table's scan
+      (`dynahash`, its buckets and splits) and `pg_qsort` by frequency alone
+      leave first; `statistic::array_element_stats` breaks the tie by the
+      element's key, so it keeps the least. 3,000 rows of
+      `array[g % 50, g]`: PostgreSQL keeps 950 of the 2,951 elements of one
+      array each (56, 62, 63, ..., 3000, the same at each run; `1234` is
+      one), this server 50 to 999. So `most_common_elems` differs, and
+      `a && '{7,1234}'` is estimated at 60 rows for PostgreSQL's 61. The
+      fix is PostgreSQL's own order: each element type's hash function,
+      `dynahash`'s table and `pg_qsort` (found while working RP-1514).
+      Verify: tests/backlog/test_rp_1514.py::test_tied_elements_past_the_mcelem_cutoff_are_postgresqls
+      Backlog-ID: RP-1518
 - [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
       turns a built-in's named arguments, an operator's function (`int4pl`)
       and a cast in call form (`date('2020-01-02')`) into what PostgreSQL

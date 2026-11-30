@@ -468,6 +468,60 @@ impl PgHandler {
         }
     }
 
+    /// A command starts a transaction, unless it is in a block: one the
+    /// message cycle's end ends, if nothing does sooner.
+    pub(crate) fn stat_xact_start(&self) {
+        if !self
+            .in_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.stat_implicit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(false);
+        }
+    }
+
+    /// An error ended the command: outside a block, the transaction it was
+    /// in rolls back.
+    pub(crate) fn stat_xact_failed(&self) {
+        if self
+            .in_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Some(failed) = self
+            .stat_implicit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            *failed = true;
+        }
+    }
+
+    /// The transaction is over, or set aside: the message cycle's end has
+    /// none of it left to end.
+    pub(crate) fn stat_xact_take(&self) {
+        self.stat_implicit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// A transaction has ended (`AtEOXact_PgStat`, and the catalog caches'
+    /// `AtEOXact_Inval`): its counts are kept, and its reads' snapshot goes
+    /// (RP-1318). Every way a transaction ends comes here, and once.
+    pub(crate) fn stat_xact_end(&self, commit: bool) {
+        self.stat_xact_take();
+        if self.backend_pid.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.stats().end_xact(commit);
+        self.catcache_end_xact(commit);
+    }
+
     /// The session ends (`pgstat_shutdown_hook`), once: an open block
     /// aborts, and its counts and times go out with how it ended.
     pub(crate) fn stat_end_session(&self, in_block: bool) {

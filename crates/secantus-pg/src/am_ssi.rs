@@ -781,34 +781,19 @@ fn commute(op: &str) -> Option<&'static str> {
     })
 }
 
-/// `restriction_selectivity` of a qual whose estimator ignores statistics
-/// (`positionsel`, `areasel`, `contsel`), or `arraycontsel` on a column
-/// with none; `None` for one that would read statistics.
-fn qual_selectivity(q: &OpQual, column_type: &str, analyzed: bool) -> Option<f64> {
-    let geo = matches!(column_type, "point" | "box");
-    if geo {
-        return match (column_type, q.op.as_str()) {
-            ("point", "<<" | ">>" | "<^" | ">^" | "<<|" | "|>>") => Some(0.1),
-            ("point", "<@") => Some(0.001),
-            ("box", "<<" | ">>" | "&<" | "&>" | "<<|" | "|>>" | "&<|" | "|&>" | "<^" | ">^") => {
-                Some(0.1)
-            }
-            ("box", "@>" | "<@") => Some(0.001),
-            ("box", "&&") => Some(0.005),
-            _ => None,
-        };
+/// `restriction_selectivity` of a `point` or `box` qual, whose estimators
+/// ignore statistics (`positionsel`, `areasel`, `contsel`).
+fn geo_selectivity(column_type: &str, op: &str) -> Option<f64> {
+    match (column_type, op) {
+        ("point", "<<" | ">>" | "<^" | ">^" | "<<|" | "|>>") => Some(0.1),
+        ("point", "<@") => Some(0.001),
+        ("box", "<<" | ">>" | "&<" | "&>" | "<<|" | "|>>" | "&<|" | "|&>" | "<^" | ">^") => {
+            Some(0.1)
+        }
+        ("box", "@>" | "<@") => Some(0.001),
+        ("box", "&&") => Some(0.005),
+        _ => None,
     }
-    if !column_type.ends_with("[]") || analyzed {
-        return None;
-    }
-    let Bson::Array(elems) = &q.value else {
-        return None;
-    };
-    let has_null = elems.iter().any(|e| matches!(e, Bson::Null));
-    let mut vals: Vec<&Bson> = elems.iter().filter(|e| !matches!(e, Bson::Null)).collect();
-    vals.sort_by(|a, b| crate::compare_values(a, b));
-    vals.dedup_by(|a, b| crate::compare_values(a, b) == std::cmp::Ordering::Equal);
-    arraycontsel_default(&q.op, vals.len(), has_null)
 }
 
 /// `arraycontsel` over a column with no statistics, its constant having
@@ -1307,7 +1292,12 @@ impl crate::PgHandler {
         }
     }
 
-    /// VACUUM's index pass: the dead TIDs leave each model.
+    /// VACUUM's index pass: the dead TIDs leave each model. With none dead
+    /// it is the cleanup VACUUM always makes (`amvacuumcleanup`), which
+    /// moves a GIN index's pending list into its tree and counts its
+    /// statistics afresh. A page that move splits keeps its SIREAD locks on
+    /// both halves (`PredicateLockPageSplit`); VACUUM's own transaction is
+    /// never serializable, so it conflicts with none.
     pub(crate) fn am_bulk_delete(&self, table: &str, dead: &std::collections::HashSet<i64>) {
         let work_mem = self.kb_setting("maintenance_work_mem", 65536);
         for shape in self.am_shapes(table) {
@@ -1315,13 +1305,21 @@ impl crate::PgHandler {
                 AmShape::Gin(s) => Some(GinOps::of(s)),
                 AmShape::Gist(_) => None,
             };
-            self.with_am_model(table, &shape, |m| match (m, &ops) {
+            let events = self.with_am_model(table, &shape, |m| match (m, &ops) {
                 (Model::Gin(g), Some(ops)) => {
                     g.vacuum(ops, &|t| dead.contains(&(t as i64)), work_mem)
                 }
-                (Model::Gist(g), _) => g.vacuum(&|t| dead.contains(&(t as i64))),
-                _ => {}
+                (Model::Gist(g), _) => {
+                    g.vacuum(&|t| dead.contains(&(t as i64)));
+                    Vec::new()
+                }
+                _ => Vec::new(),
             });
+            for e in events {
+                if let gin_index::Event::Split(old, new) = e {
+                    self.ssi_page_split(shape.oid(), old, new);
+                }
+            }
         }
     }
 
@@ -1402,6 +1400,36 @@ impl crate::PgHandler {
         Ok(())
     }
 
+    /// `arraycontsel` of an array column's qual, over the column's element
+    /// statistics when ANALYZE recorded them; `None` for another type's, or
+    /// when the column's statistics are not modelled.
+    fn array_op_selectivity(&self, pt: &crate::PlannerTable, q: &OpQual) -> Option<f64> {
+        use crate::array_selfuncs::{arraycontsel, ArrayOp, ColumnStats};
+        let col = pt.def.columns.iter().find(|c| c.field() == q.field)?;
+        if !col.pg_type.ends_with("[]") {
+            return None;
+        }
+        let Bson::Array(elems) = &q.value else {
+            return None;
+        };
+        let has_null = elems.iter().any(|e| matches!(e, Bson::Null));
+        let mut vals: Vec<Bson> = elems
+            .iter()
+            .filter(|e| !matches!(e, Bson::Null))
+            .cloned()
+            .collect();
+        let stats = Self::array_column_stats(pt, &q.field)?;
+        if matches!(stats, ColumnStats::None) {
+            // Only how many elements are distinct matters, so one too wide
+            // for ANALYZE to key is no obstacle.
+            vals.sort_by(crate::compare_values);
+            vals.dedup_by(|a, b| crate::compare_values(a, b) == std::cmp::Ordering::Equal);
+            return arraycontsel_default(&q.op, vals.len(), has_null);
+        }
+        let keys = self.array_element_keys(col, &vals)?;
+        Some(arraycontsel(ArrayOp::of(&q.op)?, &keys, has_null, &stats))
+    }
+
     /// The residual of the SELECT reading `table` priced for the planner,
     /// with the GIN and GiST paths its quals open; `None` when there is no
     /// residual, or one this cannot price.
@@ -1424,11 +1452,14 @@ impl crate::PgHandler {
                 .find(|c| c.field() == f)
                 .map(|c| c.pg_type.clone())
         };
-        let analyzed = |f: &str| pt.analyzed.as_ref().is_some_and(|a| a.contains_key(f));
         let mut sels = Vec::with_capacity(quals.len());
         for q in &quals {
             let ty = column_type(&q.field)?;
-            sels.push(qual_selectivity(q, &ty, analyzed(&q.field))?);
+            sels.push(if matches!(ty.as_str(), "point" | "box") {
+                geo_selectivity(&ty, &q.op)?
+            } else {
+                self.array_op_selectivity(pt, q)?
+            });
         }
         let selectivity: f64 = sels.iter().product();
         let rows = (rows_before * selectivity).round().max(1.0);

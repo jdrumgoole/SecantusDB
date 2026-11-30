@@ -76,7 +76,7 @@ const PG_EPOCH_DAYS: i64 = 10_957;
 
 /// A stored date's `DateADT`: days since 2000-01-01, the infinities
 /// `DATEVAL_NOEND` / `DATEVAL_NOBEGIN`.
-fn date_days(text: &str) -> Option<i32> {
+pub fn date_days(text: &str) -> Option<i32> {
     match text.trim() {
         "infinity" => return Some(i32::MAX),
         "-infinity" => return Some(i32::MIN),

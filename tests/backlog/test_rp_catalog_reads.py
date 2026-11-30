@@ -3576,8 +3576,10 @@ def test_a_stat_function_takes_a_regclass(rust_pg: Any) -> None:
 # under the default `stats_fetch_consistency = cache`, ends a statement's
 # stats snapshot with its transaction whether or not the session has made a
 # function: a single table's counters reset in one autocommit statement read
-# 0 in the next. This server kept the snapshot once a CREATE FUNCTION had run.
-@pytest.mark.backlog("RP-1318")
+# 0 in the next. This server kept the snapshot once a CREATE FUNCTION had run:
+# a statement that might run user code never ended its statistics'
+# transaction (fixed 2026-11-30; test_rp_transaction_stats.py).
+@pytest.mark.backlog_fixed("RP-1318")
 def test_a_stats_snapshot_ends_with_its_transaction_after_create_function(
     rust_pg: Any,
 ) -> None:

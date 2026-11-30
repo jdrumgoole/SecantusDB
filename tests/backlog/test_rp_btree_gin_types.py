@@ -133,10 +133,11 @@ def _pages(conn: Any, name: str) -> tuple:
         conn.execute("rollback")
 
 
-def _conflicts(a: Any, b: Any, name: str) -> str:
+def _conflicts(a: Any, b: Any, name: str, measure: str | None = None) -> str:
     """Session `a` scans for row 1234's element and `b` inserts another
     row: the two fail to serialize exactly when that row's key falls on a
-    page the scan locked."""
+    page the scan locked. `measure` (an ANALYZE or a VACUUM of `rp287_c`)
+    runs before the fourth round, as autovacuum's may at any moment."""
     typ = TYPES[name][0]
     out = []
     try:
@@ -155,6 +156,8 @@ def _conflicts(a: Any, b: Any, name: str) -> str:
 
         scanned = literal(1234)
         for g in (5, 1233, 1234, 1235, 1300, 700):
+            if measure is not None and g == 1235:
+                a.execute(measure)
             inserted = literal(g)
             for s in (a, b):
                 s.execute("begin isolation level serializable")
