@@ -39,15 +39,21 @@ def _send(a: Any, cp: Any, data: str) -> None:
     a.pgconn.flush()
 
 
-def _settled(b: Any, pid: int, before: Any) -> Any:
-    """What `b` reads of `pid`'s COPY once it has moved past `before`: the
-    data a write sends reaches the server when the network and the
-    server's scheduler let it, so a fixed pause can read too soon (a CI
-    runner read nothing 0.3 s after a write)."""
+def _settled(b: Any, pid: int, before: Any, rows: int) -> Any:
+    """What `b` reads of `pid`'s COPY once it has moved past `before` and
+    counted the `rows` complete rows the write sent: the data reaches the
+    server when the network and the server's scheduler let it, so a fixed
+    pause can read too soon (a CI runner read nothing 0.3 s after a write).
+
+    Moving past `before` is not enough. PostgreSQL, like this server, adds
+    `bytes_processed` as a CopyData message arrives and `tuples_processed`
+    after the rows load, so another session can read the slot between the
+    two (a CI runner read 4 bytes and 0 tuples, 2026-11-30, PR #3270)."""
     deadline = time.monotonic() + 10
     while True:
         got = b.execute(_PROGRESS, (pid,)).fetchall()
-        if got != before or time.monotonic() > deadline:
+        caught_up = bool(got) and got[0][4] == rows
+        if (got != before and caught_up) or time.monotonic() > deadline:
             return got
         time.sleep(0.05)
 
@@ -66,9 +72,9 @@ def copy_progress(dsn: str) -> list[Any]:
                 # The third row is split between two messages.
                 started = [("COPY FROM", "PIPE", 0, 0, 0, 0, "rp56_c", "postgres", True)]
                 _send(a, cp, "1\tone\n2\ttwo\n3\tth")
-                out.append(_settled(b, pid, started))
+                out.append(_settled(b, pid, started, 2))
                 _send(a, cp, "ree\n")
-                out.append(_settled(b, pid, out[-1]))
+                out.append(_settled(b, pid, out[-1], 3))
             out.append(b.execute(_PROGRESS, (pid,)).fetchall())
             with a.cursor().copy("copy rp56_c (x) from stdin with (format csv, header)") as cp:
                 _send(a, cp, "x\n7\n")
@@ -77,6 +83,7 @@ def copy_progress(dsn: str) -> list[Any]:
                         b,
                         pid,
                         [("COPY FROM", "PIPE", 0, 0, 0, 0, "rp56_c", "postgres", True)],
+                        1,
                     )
                 )
             out.append(a.execute("select x, t from rp56_c order by x").fetchall())
