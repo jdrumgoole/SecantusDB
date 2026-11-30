@@ -12292,7 +12292,9 @@ impl PgHandler {
                 };
                 let rows = match scanned {
                     Some(rows) => rows,
-                    None => self.run_sql_rows(sql, &bound)?,
+                    None => secantus_pgplan::func_join::with_known_params(base.len(), || {
+                        self.run_sql_rows(sql, &bound)
+                    })?,
                 };
                 let docs = rows
                     .into_iter()

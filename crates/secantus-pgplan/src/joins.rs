@@ -1435,6 +1435,14 @@ fn finish_join_source(
         }
         keys
     };
+    let read: Vec<(&str, &str, i32)> = needed
+        .iter()
+        .filter_map(|k| {
+            let c = scope.cols.iter().find(|c| c.key == *k)?;
+            Some((k.as_str(), c.pg_type.as_str(), c.typmod))
+        })
+        .collect();
+    let tree = crate::func_join::reorder(tree, s, params, &read);
     let project = projection(&out, &scope, &tree, &where_filters, &where_equalities);
     let name = PLANNED_JOINS.with(|j| {
         let mut j = j.borrow_mut();
@@ -2532,6 +2540,39 @@ fn function_scan(
     function: bool,
     def: &TableDef,
 ) -> Option<FunctionScan> {
+    let (rf, ordinality) = lone_from_function(inner, function)?;
+    // The columns come back from the SQL path as the function made them
+    // only for types its output conversion leaves alone (`resolve_cell`
+    // rewrites a timestamp, a text-search value).
+    let passes_through = |t: &str| {
+        matches!(
+            t,
+            "int2" | "int4" | "int8" | "oid" | "text" | "name" | "bool" | "varchar"
+        )
+    };
+    if !def.columns.iter().all(|c| passes_through(&c.pg_type)) {
+        return None;
+    }
+    let mut bare = rf.clone();
+    bare.alias = None;
+    bare.ordinality = false;
+    bare.lateral = false;
+    Some(FunctionScan {
+        from: pg_query::protobuf::Node {
+            node: Some(N::RangeFunction(bare)),
+        },
+        ordinality,
+        width: def.columns.len(),
+    })
+}
+
+/// The one function `inner` selects every column of, and whether WITH
+/// ORDINALITY: `SELECT * FROM f(...)` where `function`, else the shape
+/// `rowsfrom` makes of `f(...) WITH ORDINALITY` (see [`function_scan`]).
+pub(crate) fn lone_from_function(
+    inner: &pg_query::protobuf::SelectStmt,
+    function: bool,
+) -> Option<(&pg_query::protobuf::RangeFunction, bool)> {
     fn star_only(s: &pg_query::protobuf::SelectStmt) -> bool {
         matches!(s.target_list.as_slice(), [t] if matches!(t.node.as_ref(),
             Some(N::ResTarget(rt)) if rt.name.is_empty() && matches!(
@@ -2594,9 +2635,9 @@ fn function_scan(
         }
         Some(rf)
     }
-    let (rf, ordinality) = if function {
+    if function {
         let rf = lone_function(inner)?;
-        (rf, rf.ordinality)
+        Some((rf, rf.ordinality))
     } else {
         // The rowsfrom shape: `s.*` and `row_number() OVER () AS ordinality`
         // over `(SELECT * FROM f(...)) s`.
@@ -2641,31 +2682,8 @@ fn function_scan(
         if rf.ordinality {
             return None;
         }
-        (rf, true)
-    };
-    // The columns come back from the SQL path as the function made them
-    // only for types its output conversion leaves alone (`resolve_cell`
-    // rewrites a timestamp, a text-search value).
-    let passes_through = |t: &str| {
-        matches!(
-            t,
-            "int2" | "int4" | "int8" | "oid" | "text" | "name" | "bool" | "varchar"
-        )
-    };
-    if !def.columns.iter().all(|c| passes_through(&c.pg_type)) {
-        return None;
+        Some((rf, true))
     }
-    let mut bare = rf.clone();
-    bare.alias = None;
-    bare.ordinality = false;
-    bare.lateral = false;
-    Some(FunctionScan {
-        from: pg_query::protobuf::Node {
-            node: Some(N::RangeFunction(bare)),
-        },
-        ordinality,
-        width: def.columns.len(),
-    })
 }
 
 /// The rows a [`FunctionScan`] produces for one left row's values (`params`,
