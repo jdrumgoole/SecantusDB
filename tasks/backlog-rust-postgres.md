@@ -5395,6 +5395,28 @@ analysed tables.
       its database by a hash, not its OID.
       Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
       Backlog-ID: RP-1504
+- [ ] **A serialization failure is sometimes followed by false ones.**
+      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages`
+      runs six rounds of the same pair of SERIALIZABLE transactions: `a`
+      scans a GIN index over an array for one key and `b` inserts another
+      row, then each writes what the other read. PostgreSQL 15.20 fails a
+      round (40001) only when `b`'s key lands on a page `a`'s scan locked,
+      so for `bit(40)` it answers `ok 40001 40001 40001 ok ok`. Now and then
+      this server keeps failing every round after the first failure, though
+      each round's transactions begin after the last round's ended: CI
+      read `ok 40001 40001 40001 40001 40001` for `bit` (PR #3329,
+      2026-11-30, run 46442982937), and a local run of the whole file read
+      `ok ok 40001 40001 40001 40001` for a type whose answer is
+      `ok ok 40001 ok ok ok` (1 run in 8 on the M1; the file's lock tests
+      alone passed 4 runs of 13). So something of a failed round -- the
+      rolled-back transaction's SIREAD locks, or the committed one's,
+      which PostgreSQL clears once no transaction that overlapped it is
+      still running (`ClearOldPredicateLocks`) -- still counts in the next
+      round. A client sees a 40001 PostgreSQL would not raise. Not yet
+      reproduced on demand; reproduce first (run the file serially in a
+      loop and trace `ssi.rs`'s conflicts), then fix the cause.
+      Verify: tests/backlog/test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages (intermittent: run the whole file serially, repeatedly)
+      Backlog-ID: RP-1514
 - [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
       turns a built-in's named arguments, an operator's function (`int4pl`)
       and a cast in call form (`date('2020-01-02')`) into what PostgreSQL
