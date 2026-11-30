@@ -9165,6 +9165,8 @@ fn type_name(names: &[pg_query::protobuf::Node]) -> String {
         [n] | ["public", n] if pgtypes::user_type_key(n) != *n => pgtypes::user_type_key(n),
         // `pg_catalog."int"` names no type at all (42704 on 15.19).
         ["pg_catalog", n] if pgtypes::user_type_key(n) != *n => format!("pg_catalog.{n}"),
+        // A user type made in `pg_catalog` keeps its schema, its key.
+        ["pg_catalog", n] if schemas::catalog_user_type(n) => format!("pg_catalog.{n}"),
         [n] | ["pg_catalog", n] => (*n).to_string(),
         // `public.tid` is not the built-in `tid` (see `shadowed_by_catalog`).
         ["public", n] if !pgtypes::shadowed_by_catalog(n) => (*n).to_string(),
@@ -34066,7 +34068,7 @@ pub(crate) fn session_function(name: &str) -> Option<Bson> {
             "PostgreSQL 15.19 (SecantusDB) on {}, compiled by rust",
             std::env::consts::ARCH
         )),
-        "current_schema" => Bson::String("public".into()),
+        "current_schema" => schemas::current_schema().map_or(Bson::Null, Bson::String),
         _ => return None,
     })
 }
@@ -34106,7 +34108,7 @@ fn sql_value_function(svf: &pg_query::protobuf::SqlValueFunction) -> Result<Bson
             current_user().map_or(Bson::Null, Bson::String)
         }
         Op::SvfopCurrentCatalog => Bson::String(session_database()),
-        Op::SvfopCurrentSchema => Bson::String("public".into()),
+        Op::SvfopCurrentSchema => schemas::current_schema().map_or(Bson::Null, Bson::String),
         Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => scalar::now_value(),
         Op::SqlvalueFunctionOpUndefined => {
             return Err(Error::Unsupported("this keyword function".into()))
@@ -37212,7 +37214,7 @@ fn plan_const_target(
                 Op::SvfopCurrentCatalog => ("current_catalog", ConstCol::CurrentDatabase),
                 Op::SvfopCurrentSchema => (
                     "current_schema",
-                    ConstCol::Value(Bson::String("public".into())),
+                    ConstCol::Value(schemas::current_schema().map_or(Bson::Null, Bson::String)),
                 ),
                 other => {
                     // The date/time keywords: folded now, as
@@ -43446,7 +43448,8 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
                     Ok(Bson::String(label))
                 } else {
                     Err(Error::InvalidText(format!(
-                        "invalid input value for enum {target}: \"{label}\""
+                        "invalid input value for enum {}: \"{label}\"",
+                        schemas::type_visible_name(target)
                     )))
                 }
             }

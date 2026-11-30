@@ -40,6 +40,30 @@ thread_local! {
     /// unqualified name never resolves into one and nothing is created there.
     static UNUSABLE_SCHEMAS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The names of the user types `pg_catalog` holds (a range's multirange
+    /// among them), installed per catalog version. Almost always empty, so a
+    /// statement's type names cost nothing more to resolve.
+    static CATALOG_USER_TYPES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Install the names of the user types made in `pg_catalog`.
+pub fn set_catalog_user_types(names: std::collections::HashSet<String>) {
+    bump_resolve_epoch();
+    CATALOG_USER_TYPES.with(|t| *t.borrow_mut() = names);
+}
+
+/// Does `pg_catalog` hold any user type?
+pub fn has_catalog_user_types() -> bool {
+    CATALOG_USER_TYPES.with(|t| !t.borrow().is_empty())
+}
+
+/// Does `pg_catalog` hold a user type called `name`?
+pub(crate) fn catalog_user_type(name: &str) -> bool {
+    CATALOG_USER_TYPES.with(|t| {
+        let t = t.borrow();
+        !t.is_empty() && t.contains(crate::pgtypes::user_type_catalog_name(name))
+    })
 }
 
 /// Install the schemas the current role cannot use (no `USAGE`).
@@ -333,10 +357,10 @@ pub fn routine_rank(written: &str, schema: &str, bare: &str, path: &[String]) ->
 }
 
 /// Split a catalog key into `(schema, name)`: `schema.name` when the prefix
-/// is a user schema, else `public`.
+/// is a user schema or `pg_catalog`, else `public`.
 pub fn split_key(key: &str) -> (String, String) {
     if let Some((s, n)) = key.split_once('.') {
-        if is_user_schema(s) || s.starts_with("pg_temp_") {
+        if is_user_schema(s) || s == "pg_catalog" || s.starts_with("pg_temp_") {
             return (s.to_string(), n.to_string());
         }
     }
@@ -365,6 +389,17 @@ pub fn search_path() -> Vec<String> {
             (!p.is_empty() && schema_usable(&p)).then_some(p)
         })
         .collect()
+}
+
+/// The search path a routine is looked up on: `pg_catalog` is searched
+/// first unless the path places it (`recomputeNamespacePath`). The
+/// temporary schema is never searched for one (`FuncnameGetCandidates`).
+pub fn routine_search_path() -> Vec<String> {
+    let mut path = search_path();
+    if !path.iter().any(|s| s == "pg_catalog") {
+        path.insert(0, "pg_catalog".into());
+    }
+    path
 }
 
 /// A stored name (`name` for `public`'s, `schema.name` for another schema's)
@@ -550,21 +585,25 @@ pub fn type_key(parts: &[String]) -> String {
 /// The schemas an unqualified user type name is looked up in, in
 /// `activeSearchPath`'s order (`recomputeNamespacePath`): the session's
 /// temporary schema first, once it exists, unless the path names
-/// `pg_temp` itself, which puts it there; then the path's other schemas.
-/// `pg_catalog` is left out: [`resolve_type_names`] checks a temporary
-/// type ahead of the built-ins, and the path's others after. Relations and types are found in the temporary schema;
-/// functions and operators never are (`FuncnameGetCandidates`).
+/// `pg_temp` itself, which puts it there; then `pg_catalog`, unless the
+/// path names that; then the path. Only `pg_catalog`'s user types are
+/// looked for there ([`type_in`]): [`resolve_type_names`] checks a
+/// temporary type ahead of the built-ins, and every other after. Relations
+/// and types are found in the temporary schema; functions and operators
+/// never are (`FuncnameGetCandidates`).
 pub(crate) fn type_search_order() -> Vec<String> {
     let temp = temp_schema_in_use();
     let path = search_path();
-    let explicit = path.iter().any(|s| s == "pg_temp");
-    let mut out: Vec<String> = Vec::with_capacity(path.len() + 1);
-    if !explicit {
+    let explicit = |name: &str| path.iter().any(|s| s == name);
+    let mut out: Vec<String> = Vec::with_capacity(path.len() + 2);
+    if !explicit("pg_temp") {
         out.extend(temp.clone());
+    }
+    if !explicit("pg_catalog") {
+        out.push("pg_catalog".into());
     }
     for s in path {
         match s.as_str() {
-            "pg_catalog" => {}
             "pg_temp" => out.extend(temp.clone()),
             _ => out.push(s),
         }
@@ -576,9 +615,17 @@ pub(crate) fn type_search_order() -> Vec<String> {
 /// last part) names, as `TypenameGetTypid` finds it: the first in
 /// [`type_search_order`] that has one.
 pub fn type_schema_of(name: &str) -> Option<String> {
-    type_search_order()
-        .into_iter()
-        .find(|s| crate::column_type_exists(&relation_key(s, name)))
+    type_search_order().into_iter().find(|s| type_in(s, name))
+}
+
+/// Does `schema` hold the user type `name`? A built-in's name is one of
+/// `pg_catalog`'s, which is not asked here.
+fn type_in(schema: &str, name: &str) -> bool {
+    if schema == "pg_catalog" {
+        catalog_user_type(name)
+    } else {
+        crate::column_type_exists(&relation_key(schema, name))
+    }
 }
 
 /// A stored user type's name (`name` for `public`'s, `schema.name`
@@ -625,7 +672,11 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
     let path = search_path();
     let public_on_path = path.iter().any(|s| s == "public");
     let temp = temp_schema_in_use();
-    if public_on_path && temp.is_none() && path.iter().all(|s| !is_user_schema(s)) {
+    if public_on_path
+        && temp.is_none()
+        && path.iter().all(|s| !is_user_schema(s))
+        && !has_catalog_user_types()
+    {
         return Ok(());
     }
     let schema_node = |schema: &str| pg_query::protobuf::Node {
@@ -982,12 +1033,38 @@ pub fn resolve_unqualified(name: &str) -> String {
     name.to_string()
 }
 
-/// The schema an unqualified CREATE lands in.
+/// The schema an unqualified CREATE lands in: the first the path names that
+/// exists (`recomputeNamespacePath`'s `activeCreationNamespace`). That may be
+/// `pg_catalog`, which is skipped only where it is implicit, so not in
+/// [`search_path`]. (`information_schema` is still skipped, RP-1394.)
 pub fn creation_schema() -> Result<String> {
-    search_path()
-        .into_iter()
-        .find(|s| schema_exists(s) && !matches!(s.as_str(), "pg_catalog" | "information_schema"))
+    creation_schema_on(search_path())
         .ok_or_else(|| Error::Sqlstate("3F000", "no schema has been selected to create in".into()))
+}
+
+/// `current_schema()`: the first schema of the path that exists
+/// (`fetch_search_path(false)`), `None` when none does.
+pub fn current_schema() -> Option<String> {
+    search_path().into_iter().find_map(|s| match s.as_str() {
+        "pg_temp" => temp_schema_in_use(),
+        _ => schema_exists(&s).then_some(s),
+    })
+}
+
+fn creation_schema_on(path: Vec<String>) -> Option<String> {
+    path.into_iter()
+        .find(|s| schema_exists(s) && s != "information_schema")
+}
+
+/// The key of a relation to be made in `pg_catalog`. One a system relation
+/// has keeps its bare name, which finds it (42P07); any other is refused
+/// once its name is known to be free, under its own key (`heap_create`).
+fn catalog_target_key(name: &str) -> String {
+    if crate::system_relation("pg_catalog", name).is_some() {
+        name.to_string()
+    } else {
+        relation_key("pg_catalog", name)
+    }
 }
 
 fn qualify_target(r: &mut RangeVar) -> Result<()> {
@@ -1013,9 +1090,16 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
     }
     if r.schemaname.is_empty() {
         let schema = creation_schema()?;
-        if schema != "public" {
+        if schema == "pg_catalog" {
+            r.relname = catalog_target_key(&r.relname);
+        } else if schema != "public" {
             r.relname = relation_key(&schema, &r.relname);
         }
+        return Ok(());
+    }
+    if r.schemaname == "pg_catalog" {
+        r.relname = catalog_target_key(&r.relname);
+        r.schemaname.clear();
         return Ok(());
     }
     if is_builtin(&r.schemaname) {
@@ -1263,7 +1347,9 @@ pub fn qualify(node: &mut N) -> Result<()> {
     let path = search_path();
     let trivial = path_is_trivial(&path);
     let has_qualified = node_mentions_schema(node);
-    if trivial && !has_qualified {
+    // A path `pg_catalog` leads has nothing to rewrite but a CREATE's target.
+    let creates_in_catalog = || creation_schema_on(path.clone()).as_deref() == Some("pg_catalog");
+    if trivial && !has_qualified && !creates_in_catalog() {
         return Ok(());
     }
     // The CREATE target, handled first (and skipped by the general walk).
@@ -1293,6 +1379,13 @@ pub fn qualify(node: &mut N) -> Result<()> {
         }
         N::CreateTableAsStmt(c) => {
             if let Some(r) = c.into.as_mut().and_then(|i| i.rel.as_mut()) {
+                qualify_target(r)?;
+                target = Some(r as *const _);
+            }
+        }
+        // `SELECT ... INTO t` is CREATE TABLE AS in other clothes.
+        N::SelectStmt(s) => {
+            if let Some(r) = s.into_clause.as_mut().and_then(|i| i.rel.as_mut()) {
                 qualify_target(r)?;
                 target = Some(r as *const _);
             }
@@ -1790,6 +1883,22 @@ mod tests {
                 deparsed("create table public.t (a int)"),
                 "CREATE TABLE public.t (a int)"
             );
+        });
+        // `pg_catalog` counts where the path names it, and only there
+        // (RP-1222); its relation is refused under the key it would have.
+        with_env("pg_catalog, public", &[], &[], || {
+            assert_eq!(creation_schema().unwrap(), "pg_catalog");
+            assert_eq!(
+                deparsed("create table t (a int)"),
+                "CREATE TABLE \"pg_catalog.t\" (a int)"
+            );
+        });
+        with_env("public, pg_catalog", &[], &[], || {
+            assert_eq!(creation_schema().unwrap(), "public");
+            assert_eq!(routine_search_path(), ["public", "pg_catalog"]);
+        });
+        with_env("public", &[], &[], || {
+            assert_eq!(routine_search_path(), ["pg_catalog", "public"]);
         });
         with_env("nope", &[], &[], || {
             let mut node = pg_query::parse("create table t (a int)")

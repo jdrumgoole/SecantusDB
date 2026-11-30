@@ -671,6 +671,11 @@ pub fn sql_creation_schemas(sql: &str) -> Vec<String> {
                 .as_ref()
                 .and_then(|i| i.rel.as_ref())
                 .and_then(range_var_schema),
+            N::SelectStmt(s) => s
+                .into_clause
+                .as_ref()
+                .and_then(|i| i.rel.as_ref())
+                .and_then(range_var_schema),
             N::CompositeTypeStmt(c) => c.typevar.as_ref().and_then(range_var_schema),
             N::CreateFunctionStmt(f) => {
                 let names = names_of(&f.funcname);

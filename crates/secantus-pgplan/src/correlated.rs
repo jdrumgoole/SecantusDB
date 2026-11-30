@@ -2391,7 +2391,7 @@ pub(crate) fn user_function_named(name: &str) -> bool {
     if USER_FUNCTIONS.with(|f| f.borrow().is_empty()) {
         return false;
     }
-    let path = crate::schemas::search_path();
+    let path = crate::schemas::routine_search_path();
     USER_FUNCTIONS.with(|f| {
         f.borrow()
             .iter()
@@ -2853,7 +2853,7 @@ pub fn set_user_procedures(procs: Vec<(String, String, usize)>) {
 /// Whether a procedure of this name takes `nargs` inputs -- what an
 /// expression calling it resolves to, before 42809 refuses it.
 pub fn is_user_procedure(name: &str, nargs: usize) -> bool {
-    let path = crate::schemas::search_path();
+    let path = crate::schemas::routine_search_path();
     USER_PROCEDURES.with(|p| {
         p.borrow().iter().any(|(s, n, k)| {
             *k == nargs && crate::schemas::routine_rank(name, s, n, &path).is_some()
@@ -2876,7 +2876,7 @@ pub(crate) fn user_functions() -> Vec<UserFn> {
 /// literal matching any. Several equally good candidates are PostgreSQL's
 /// `42725 function ... is not unique`, surfaced by the caller as no match.
 pub(crate) fn user_function_for(name: &str, args: &[pg_query::protobuf::Node]) -> Option<UserFn> {
-    let path = crate::schemas::search_path();
+    let path = crate::schemas::routine_search_path();
     let mut candidates: Vec<(usize, UserFn)> = USER_FUNCTIONS.with(|f| {
         f.borrow()
             .iter()
