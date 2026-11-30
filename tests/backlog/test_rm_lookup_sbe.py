@@ -250,7 +250,6 @@ def _shapes(client: Any) -> dict:
         "match after on another field": [_join(), {"$match": {"a": 1}}],
         "group after": [_join(), {"$group": {"_id": "$a"}}],
         "count after": [_join(), {"$count": "n"}],
-        "exclusion before": [{"$project": {"b": 0}}, _join()],
         "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
     }
     return {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
@@ -261,9 +260,9 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 runs a `$lookup` in SBE beside an exclusion or
-    `$group` before it, a `$project`, `$group` or `$count` after it (a
-    `$project` after it puts a projection of the fields it reads under it);
+    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$group` before it, a
+    `$project`, `$group` or `$count` after it (a `$project` after it puts a
+    projection of the fields it reads under it);
     this server explains each as a classic `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
 
@@ -557,6 +556,110 @@ def test_a_lookup_after_a_project_is_explained_as_sbe(
     x86-64 builds number its slots differently."""
     ours, theirs = _projected(rust_mongo), _projected(mongod_rs_no_yield)
     assert all(kind == "ok" and run is not None for kind, run in theirs.values())
+    for name, answer in theirs.items():
+        assert ours[name] == answer, name
+
+
+def _excluded(client: Any) -> dict:
+    def drop(*fields: str) -> dict:
+        return {"$project": dict.fromkeys(fields, 0)}
+
+    down = {"$sort": {"a": -1}}
+    pipelines = {
+        "field": [drop("b"), _join()],
+        "_id": [drop("_id"), _join()],
+        "_id and a field": [drop("_id", "b"), _join()],
+        "_id kept by name": [{"$project": {"_id": 1, "b": 0}}, _join()],
+        "local field": [drop("a"), _join()],
+        "path": [drop("arr.p"), _join()],
+        "nested path": [{"$project": {"arr": {"p": 0}}}, _join()],
+        "unset": [{"$unset": "b"}, _join()],
+        "unset of a field and a path": [{"$unset": ["b", "arr.p"]}, _join()],
+        "filter": [{"$match": {"b": {"$gt": 1}}}, drop("b"), _join()],
+        "match after": [drop("b"), {"$match": {"a": 1}}, _join()],
+        "limit": [{"$limit": 2}, drop("b"), _join()],
+        "limit, path": [{"$limit": 2}, drop("arr.p"), _join()],
+        "skip": [drop("b"), {"$skip": 1}, _join()],
+        "sort on a kept field": [down, drop("b"), _join()],
+        "sort on a dropped field": [down, drop("a"), _join()],
+        "sort, path": [down, drop("arr.p"), _join()],
+        "sort and limit, path": [down, {"$limit": 2}, drop("arr.p"), _join()],
+        "two joins": [drop("b"), _join(), _join(**{"as": "w"})],
+        "indexed loop join": [drop("b"), _join(foreignField="_id")],
+        "local field, indexed": [drop("a"), _join(foreignField="_id")],
+        "no foreign collection": [drop("b"), _join(**{"from": "nope"})],
+        "as the dropped field": [drop("b"), _join(**{"as": "b"})],
+        "add fields after": [drop("b"), _join(), {"$addFields": {"k": "$a"}}],
+        "exclusion after": [drop("b"), _join(), drop("a")],
+        "unset after": [drop("b"), _join(), {"$unset": "z"}],
+        "redact after": [drop("b"), _join(), {"$redact": "$$KEEP"}],
+        "facet after": [drop("b"), _join(), {"$facet": {"x": [{"$limit": 1}]}}],
+        "union after": [drop("b"), _join(), {"$unionWith": "d"}],
+    }
+    return {name: _sbe_run(client, p) for name, p in pipelines.items()}
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_after_an_exclusion_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod 8.2.11 takes an exclusion in front of a `$lookup` into the
+    query, and runs both in SBE, when the stages after it read the whole
+    document; this server explained the `$lookup` as classic until RM-827."""
+    ours, theirs = _excluded(rust_mongo), _excluded(mongod_rs_no_yield)
+    assert all(kind == "ok" and run is not None for kind, run in theirs.values())
+    for name, answer in theirs.items():
+        assert ours[name] == answer, name
+
+
+def _left(client: Any) -> dict:
+    drop = {"$project": {"b": 0}}
+    group = {"$group": {"_id": "$a"}}
+    pipelines = {
+        "group": [drop, group],
+        "group on the dropped field": [drop, {"$group": {"_id": "$b"}}],
+        "group on nothing": [drop, {"$group": {"_id": None}}],
+        "count": [drop, {"$count": "n"}],
+        "unset": [{"$unset": "b"}, group],
+        "sort": [{"$sort": {"b": 1}}, drop, group],
+        "limit": [{"$limit": 2}, drop, group],
+        "unwind": [drop, {"$unwind": "$arr"}, group],
+        "replace root": [drop, {"$replaceRoot": {"newRoot": {"x": "$a"}}}],
+        "join, group": [drop, _join(), group],
+        "join, group on its as": [drop, _join(), {"$group": {"_id": "$z"}}],
+        "join, dotted as": [drop, _join(**{"as": "arr.z"}), {"$group": {"_id": "$arr"}}],
+        "join, count": [drop, _join(), {"$count": "n"}],
+        "join, project": [drop, _join(), {"$project": {"z": 1}}],
+        "join, exclusion, group": [drop, _join(), {"$unset": "z"}, group],
+        "join, facet": [drop, _join(), {"$facet": {"x": [{"$count": "n"}]}}],
+        "join, sort by count": [drop, _join(), {"$sortByCount": "$a"}],
+        "join, bucket auto": [drop, _join(), {"$bucketAuto": {"groupBy": "$a", "buckets": 2}}],
+        "join, sort": [{"$unset": ["b", "arr.p"]}, _join(), {"$sort": {"a": 1}}],
+    }
+    return {name: (_classic(client, p), _classic_plan(client, p)) for name, p in pipelines.items()}
+
+
+def _classic_plan(client: Any, pipeline: list) -> Any:
+    """The cursor's winning plan, over the collection `_classic` made."""
+
+    def run() -> Any:
+        reply = client.rm683lk.command("aggregate", "c", pipeline=pipeline, explain=True)
+        return reply["stages"][0]["$cursor"]["queryPlanner"]["winningPlan"]
+
+    return mongo_answer(run)
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_an_exclusion_stays_when_later_stages_read_some_fields(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 projects the fields the later stages read and leaves
+    the exclusion to the pipeline, so nothing behind it runs in SBE; this
+    server took every exclusion into the query until RM-827."""
+    ours, theirs = _left(rust_mongo), _left(mongod_rs)
+    assert all(stages[0] == "ok" and plan[0] == "ok" for stages, plan in theirs.values())
     for name, answer in theirs.items():
         assert ours[name] == answer, name
 

@@ -1302,15 +1302,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
       Backlog-ID: RM-859
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE after an exclusion
-      (`$project: {b: 0}`, `$unset`) or `$group` in front, and with a `$project`, `$group` or `$count`
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
+      in front, and with an inclusion `$project`, `$group` or `$count`
       after it (a `$project` after it puts a projection of the fields it
       reads, plus the local field, under it; a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
       each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
       `$project` in front that keeps or computes fields (`find.rs`'s
-      projections; not under a collation), a dotted `as`, and a query a plain index on top-level fields serves
+      projections; not under a collation), an exclusion in front (taken
+      into the query, and so in SBE, only when the stages after it read the
+      whole document: `deps.rs`'s `takes_exclusion`; a stage it does not
+      model keeps the `$lookup` classic), a dotted `as`, and a query a plain index on top-level fields serves
       (single-field, compound or multikey, its sort too, forward or
       backward). Bounds past 1,000 point intervals, or with a range
       before another bounded field, are an `ixscan_generic` in mongod and
@@ -1320,17 +1323,23 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       null, s2)`), a `$project` of a path behind a `$sort` (a
       `PROJECTION_DEFAULT` over the `SORT` in mongod; `shape.rs` leaves it
       to the pipeline) and a blocking sort over a `FETCH`. Measured 2026-11-30,
-      for the rest: an exclusion in front is a `PROJECTION_SIMPLE` that
-      `find.rs` already builds, but `absorbable_projection`
-      (`secantus-core`'s `sbe.rs`, which also picks the engine) takes none:
-      mongod takes one in front of a `$lookup` and not of a `$group`, and
-      which pipelines of both it takes is unmeasured; a
+      for the rest: an exclusion before a `$group` that reads `$$ROOT` is
+      taken too, a `GROUP` over its projection; a
       `$group` in front hands on a `newObj` (not `newBsonObj`); a `$group`
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
+- [ ] **Two exclusions in a row are not merged.** mongod 8.2.11 makes one
+      stage of `[{$project: {b: 0}}, {$project: {d: 0}}]` (or an `$unset`):
+      the query's `{b: false, d: false}` before an `$unwind` or a
+      `$lookup` (then in SBE), one `$project` before a `$group`. This
+      server takes the first and leaves the second to the pipeline, so a
+      `$lookup` behind them runs and is explained as classic. Found
+      2026-11-30 working RM-827.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_adjacent_exclusions_are_merged
+      Backlog-ID: RM-941
 - [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
       the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
       constant or an `$add`, the `$skip` or `$limit` before or after it)

@@ -879,10 +879,11 @@ pub(super) fn sorted(
     }
     let before = p.as_ref().filter(|p| front.limit <= 0 && p.keeps(keys));
     let after = p.as_ref().filter(|_| before.is_none());
-    // A path's projection with a sort: measured only over the sort,
-    // keeping no key, and keeping more than one field.
+    // A path's inclusion with a sort: measured only over the sort, keeping
+    // no key, and keeping more than one field. An exclusion of one is
+    // placed as any other (measured 8.2.11, 2026-11-30, RM-827).
     if p.as_ref()
-        .is_some_and(|p| p.nested() && (p.single().is_some() || p.keeps(keys)))
+        .is_some_and(|p| p.inclusion && p.nested() && (p.single().is_some() || p.keeps(keys)))
     {
         return None;
     }

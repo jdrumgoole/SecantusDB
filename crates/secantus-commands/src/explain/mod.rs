@@ -683,7 +683,15 @@ pub(crate) fn sbe_pushdown(
     // with nothing pushed after it (RM-542).
     let try_sbe_engine =
         crate::query_settings::framework() == Some(crate::query_settings::Framework::Sbe);
-    secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine)
+    let stages: Vec<Document> = hoisted
+        .iter()
+        .filter_map(|s| s.as_document().cloned())
+        .collect();
+    let takes_exclusion = stages
+        .iter()
+        .position(shape::is_exclusion_stage)
+        .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
+    secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
 }
 
 /// Whether the read uses the collection's own collation.
@@ -2749,7 +2757,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .projection
                     .as_ref()
                     .filter(|p| s.projection_stage.is_some() && !p.is_empty())
-                    .map(dotted_projection);
+                    .map(dotted_projection)
+                    .map(|mut p| {
+                        // SBE names only the fields an exclusion drops.
+                        if secantus_core::sbe::is_exclusion(&p) && p.get_bool("_id") == Ok(true) {
+                            p.remove("_id");
+                        }
+                        p
+                    });
                 let projection = projection.as_ref();
                 // mongod leaves one that computes a field to the pipeline
                 // behind a skip or limit, and the `$lookup` with it.
@@ -3451,13 +3466,16 @@ fn sbe_front(
                     .any(|j| k == j || k.strip_prefix(j).is_some_and(|r| r.starts_with('.')))
             })
     };
-    let whole = s.rest[pushed..]
-        .iter()
-        .all(|st| match st.keys().next().map(String::as_str) {
-            Some("$addFields" | "$set") => true,
-            Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
-            _ => false,
-        });
+    let after = &s.rest[pushed..];
+    let whole = deps::takes_exclusion(after) == Some(true)
+        && after
+            .iter()
+            .all(|st| match st.keys().next().map(String::as_str) {
+                Some("$addFields" | "$set" | "$facet" | "$redact" | "$unionWith") => true,
+                Some("$project" | "$unset") => shape::is_exclusion_stage(st),
+                Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
+                _ => false,
+            });
     let lookups = if lookups.len() == pushed && whole {
         lookups
     } else {

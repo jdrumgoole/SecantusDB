@@ -266,9 +266,8 @@ fn falsy(v: &Bson) -> bool {
     }
 }
 
-/// A `$project` the find layer takes: anything but an exclusion, and behind
-/// a `$sort` nothing computed.
-fn absorbable_projection(spec: &Document, after_sort: bool) -> bool {
+/// Whether a `$project` is an exclusion: it drops fields and keeps the rest.
+pub fn is_exclusion(spec: &Document) -> bool {
     fn excludes(spec: &Document, top: bool) -> bool {
         spec.iter().any(|(k, v)| match v {
             Bson::Document(d) if d.keys().next().is_some_and(|k| !k.starts_with('$')) => {
@@ -277,9 +276,14 @@ fn absorbable_projection(spec: &Document, after_sort: bool) -> bool {
             v => falsy(v) && !(top && k == "_id"),
         })
     }
-    let only_id_excluded = spec.len() == 1 && spec.get("_id").is_some_and(falsy);
+    excludes(spec, true) || (spec.len() == 1 && spec.get("_id").is_some_and(falsy))
+}
+
+/// An inclusion or computed `$project` the find layer takes: behind a
+/// `$sort`, one that computes nothing.
+fn absorbable_projection(spec: &Document, after_sort: bool) -> bool {
     let computed = spec.values().any(|v| !is_flag(v));
-    !excludes(spec, true) && !only_id_excluded && !(after_sort && computed)
+    !is_exclusion(spec) && !(after_sort && computed)
 }
 
 fn accumulator_compatible(acc: &Bson) -> bool {
@@ -379,7 +383,7 @@ fn pushed(
 /// in SBE: the find layer and the chain pushed down after it. `None` when the
 /// whole pipeline runs in the classic engine.
 pub fn pushdown(pipeline: &[Bson], foreign_is_view: &dyn Fn(&str) -> bool) -> Option<usize> {
-    pushdown_under(pipeline, foreign_is_view, false)
+    pushdown_under(pipeline, foreign_is_view, false, false)
 }
 
 /// [`pushdown`] under a framework control: `try_sbe_engine` is mongod's
@@ -389,10 +393,16 @@ pub fn pushdown(pipeline: &[Bson], foreign_is_view: &dyn Fn(&str) -> bool) -> Op
 /// `$set` stages that follow it (measured 8.2.11, 2026-11-14: `[]`,
 /// `[{$sort}]`, `[{$match}, {$addFields}]`, `[{$match}, {$unwind}]` all
 /// run their query in SBE; a `$jsonSchema` filter keeps it classic).
+///
+/// `takes_exclusion`: the stages after an exclusion (`$project` or
+/// `$unset`) in front read the whole document, so the find layer takes it
+/// (measured 8.2.11, 2026-11-30, RM-827); otherwise it stays in the
+/// pipeline, and nothing behind it is pushed down.
 pub fn pushdown_under(
     pipeline: &[Bson],
     foreign_is_view: &dyn Fn(&str) -> bool,
     try_sbe_engine: bool,
+    takes_exclusion: bool,
 ) -> Option<usize> {
     let mut at = 0;
     let mut layer_ok = true;
@@ -417,14 +427,20 @@ pub fn pushdown_under(
         }
     };
     skip_limit(&mut at);
-    if let Some(("$project", Bson::Document(p))) = name_at(at) {
-        let absorbed = absorbable_projection(p, sorted)
-            || (try_sbe_engine && p.values().all(is_flag) && p.values().all(falsy));
-        if absorbed {
-            layer_ok &= projection_compatible(p);
-            at += 1;
-            skip_limit(&mut at);
+    let absorbed = match name_at(at) {
+        Some(("$project", Bson::Document(p))) if is_exclusion(p) => {
+            try_sbe_engine || takes_exclusion
         }
+        Some(("$project", Bson::Document(p))) if absorbable_projection(p, sorted) => {
+            layer_ok &= projection_compatible(p);
+            true
+        }
+        Some(("$unset", _)) => try_sbe_engine || takes_exclusion,
+        _ => false,
+    };
+    if absorbed {
+        at += 1;
+        skip_limit(&mut at);
     }
     if try_sbe_engine {
         while let Some(("$addFields" | "$set", Bson::Document(p))) = name_at(at) {
@@ -857,7 +873,7 @@ mod tests {
         ];
         for (stages, want) in cases {
             assert_eq!(
-                pushdown_under(&p(stages.clone()), &no_view, true),
+                pushdown_under(&p(stages.clone()), &no_view, true, false),
                 want,
                 "{stages:?}"
             );
@@ -867,6 +883,23 @@ mod tests {
             pushdown(&p(vec![doc! {"$match": {"x": 1}}]), &no_view),
             None
         );
+    }
+
+    /// An exclusion is in the find layer only when what follows reads the
+    /// whole document (measured 8.2.11, 2026-11-30; RM-827).
+    #[test]
+    fn a_taken_exclusion_lets_a_lookup_be_pushed() {
+        let l = doc! {"$lookup": {"from": "f", "localField": "a", "foreignField": "k", "as": "j"}};
+        for front in [
+            doc! {"$project": {"b": 0}},
+            doc! {"$project": {"_id": 0}},
+            doc! {"$project": {"_id": 1, "d": {"e": 0}}},
+            doc! {"$unset": "b"},
+        ] {
+            let stages = p(vec![doc! {"$sort": {"a": 1}}, front, l.clone()]);
+            assert_eq!(pushdown_under(&stages, &no_view, false, true), Some(3));
+            assert_eq!(pushdown_under(&stages, &no_view, false, false), None);
+        }
     }
 
     #[test]
