@@ -2258,6 +2258,16 @@ fn stage_of(
     Ok(stage)
 }
 
+/// The statement ran out of time at a batched delete's yield point.
+fn out_of_time() -> StorageError {
+    use secantus_core::deadline::MaxTimeMsExpired as E;
+    StorageError::WriteError {
+        code: E::CODE,
+        errmsg: E::MESSAGE.to_string(),
+        exec: false,
+    }
+}
+
 /// A read in progress: the plan and where it stands.
 pub(crate) struct Stream {
     db: String,
@@ -2309,6 +2319,8 @@ pub(crate) struct Stream {
     /// finds it at its end (measured 8.2.11: the FETCH over an IXSCAN works
     /// once more than the scan).
     ran_out: bool,
+    /// A batched delete's read ([`Stream::works_to_end`]).
+    drains: bool,
     /// The plan is the plan cache's, run under mongod's CACHED_PLAN
     /// ([`Stream::buffer_trial`]).
     cached: Option<CachedRun>,
@@ -2510,6 +2522,7 @@ impl Stream {
             failed: None,
             carried: (0, 0),
             ran_out: false,
+            drains: false,
             cached: None,
         }))
     }
@@ -2560,6 +2573,7 @@ impl Stream {
             failed: None,
             carried: (0, 0),
             ran_out: false,
+            drains: false,
             cached: None,
         }
     }
@@ -2609,6 +2623,7 @@ impl Stream {
             failed: None,
             carried: (0, 0),
             ran_out: false,
+            drains: false,
             cached: None,
         }))
     }
@@ -2727,14 +2742,7 @@ impl Stream {
                 // The executor's yield point before the work that finds the
                 // next document, or the end.
                 if self.boundaries {
-                    secantus_core::deadline::yield_point().map_err(|_| {
-                        use secantus_core::deadline::MaxTimeMsExpired as E;
-                        StorageError::WriteError {
-                            code: E::CODE,
-                            errmsg: E::MESSAGE.to_string(),
-                            exec: false,
-                        }
-                    })?;
+                    secantus_core::deadline::yield_point().map_err(|_| out_of_time())?;
                 }
                 let Some(m) = self.root.next(&mut cx)? else {
                     self.done = true;
@@ -2910,7 +2918,7 @@ impl Stream {
             .map_or(0, |r| r.works)
     }
 
-    /// A write of one's read, now that it is done: `at` the plan's works
+    /// A write's read, now that it is done: `at` the plan's works
     /// when its trial stopped, `handed` the trial's results the write took.
     pub(crate) fn tried_run(&self, plan: &Node, at: i64, handed: i64) -> TriedRun {
         TriedRun {
@@ -2919,11 +2927,42 @@ impl Stream {
         }
     }
 
-    /// A write that inserts nothing when its plan is at its end is at its
-    /// end too, and never works the plan its trial ran out again; an upsert
+    /// The read below a write, its trial buffered. A write whose plan is at
+    /// its end, with nothing to insert, is at its end too, and never works
+    /// the plan its trial ran out again; an upsert that matched nothing
     /// does (measured 8.2.11).
-    pub(crate) fn ends_with_trial(&mut self) {
+    pub(crate) fn ends_with_trial(&mut self, upsert: bool) {
+        if !upsert || !self.stashed.is_empty() {
+            self.ran_out = false;
+        }
+    }
+
+    /// [`Stream::ends_with_trial`] for a batched delete, which works its
+    /// plan until that says it is at its end, the plan its trial ran out
+    /// included (measured 8.2.11).
+    pub(crate) fn works_to_end(&mut self) {
+        self.drains = true;
+    }
+
+    /// Where a batched delete's executor may yield, before a `work()` call
+    /// that reads nothing: one that takes a result its trial buffered, or
+    /// finds the plan its trial ran out at its end. `false`: the statement
+    /// is out of time, which ends the read as a failure reading does
+    /// ([`Stream::read`]).
+    fn boundary(&mut self) -> Result<bool, StorageError> {
+        if !self.boundaries || secantus_core::deadline::yield_point().is_ok() {
+            return Ok(true);
+        }
+        self.done = true;
         self.ran_out = false;
+        self.stashed.clear();
+        match &mut self.failed {
+            Some(failed) => {
+                *failed = Some(out_of_time());
+                Ok(false)
+            }
+            None => Err(out_of_time()),
+        }
     }
 
     /// The command ends with no batch read (`batchSize: 0`): the plan
@@ -2953,7 +2992,7 @@ impl Stream {
             self.keys = keys;
         }
         let out = result?;
-        let exhausted = self.done && self.stashed.is_empty();
+        let exhausted = self.done && self.stashed.is_empty() && !(self.drains && self.ran_out);
         let mut batch = Batch {
             docs: Vec::with_capacity(out.len()),
             rids: Vec::with_capacity(out.len()),
@@ -3012,8 +3051,12 @@ impl Stream {
                 break;
             }
             let mut fresh: VecDeque<Found> = std::mem::take(&mut self.stashed);
+            let buffered = !fresh.is_empty();
             if fresh.is_empty() {
                 if self.done {
+                    if self.ran_out && !self.boundary()? {
+                        break;
+                    }
                     // The work that finds the trial's winner at its end
                     // again: the topmost stage's own, which asks no input.
                     // Under a CACHED_PLAN, the work is that stage's: it
@@ -3043,7 +3086,13 @@ impl Stream {
                     break;
                 }
             }
-            while let Some(found) = fresh.pop_front() {
+            while !fresh.is_empty() {
+                if buffered && !self.boundary()? {
+                    break 'fill;
+                }
+                let Some(found) = fresh.pop_front() else {
+                    break;
+                };
                 if self.skip > 0 {
                     self.skip -= 1;
                     continue;
@@ -3161,17 +3210,17 @@ impl Stream {
                 let works = c.works + i64::from(self.limit_eof_work);
                 let eof = self.limit_reached || c.eof;
                 let eof_work = self.limit_eof_work || c.eof_work;
+                // The work that found a plan at its end again is the LIMIT's
+                // end too, not a work that needs more time (measured 8.2.11).
+                let passed_on = Tally {
+                    eof_again: self.root.tally().eof_again,
+                    ..Default::default()
+                };
                 Some(Report {
                     stats: Stats {
                         n_returned: c.advanced,
                         work: Some(work_counts(
-                            works,
-                            c.advanced,
-                            eof,
-                            eof_work,
-                            &Tally::default(),
-                            y,
-                            c.millis,
+                            works, c.advanced, eof, eof_work, &passed_on, y, c.millis,
                         )),
                         children: vec![c.stats],
                         ..Default::default()
@@ -3512,11 +3561,11 @@ pub(crate) struct WriteRun {
     /// An `_id` point write's keys and documents examined.
     pub examined: i64,
     pub started_ms: i64,
-    /// A write of one whose plan was contested: what came after its trial.
+    /// A write whose plan was contested: what came after its trial.
     pub tried: Option<TriedRun>,
 }
 
-/// A write of one's read past its plan's trial (RM-363): the write stage's
+/// A write's read past its plan's trial (RM-363): the write stage's
 /// works are its own, not the trial's, and the plan cache's plan runs
 /// under a CACHED_PLAN (measured 8.2.11).
 #[derive(Clone, Debug)]

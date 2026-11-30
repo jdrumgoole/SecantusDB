@@ -2683,11 +2683,11 @@ def _same_runs(rust_mongo: Any, mongod_rs: Any, op: Any, runs: int) -> None:
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_contested_sorted_update_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's WRITE line for a contested update under a sort counts
     what the winner examined (7 keys and documents, walking `_id` back to
-    the first match, measured 2026-11-30). This server's has no counts."""
+    the first match, measured 2026-11-30). This server's had no counts."""
     update = {
         "q": {"a": 1, "b": {"$gt": 2}},
         "u": {"$set": {"q": 1}},
@@ -2703,10 +2703,10 @@ def test_a_contested_sorted_update_counts_what_it_examined(rust_mongo: Any, mong
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_contested_write_of_many_works_past_its_trial(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's UPDATE over a contested plan works once per result its
-    trial buffered (40, measured 2026-11-30). This server's counts the works
+    trial buffered (40, measured 2026-11-30). This server's counted the works
     of the trial too (101)."""
     got = _both(
         rust_mongo,
@@ -2720,6 +2720,166 @@ def test_a_contested_write_of_many_works_past_its_trial(rust_mongo: Any, mongod_
     }
     assert works["mongod"] and all(works["mongod"])
     assert works["rust"] == works["mongod"]
+
+
+_WRITES_OF_MANY = {
+    "update": lambda d, q: d.g.update_many(q, {"$set": {"q": 1}}),
+    "update-upsert": lambda d, q: d.g.update_many(q, {"$set": {"q": 1}}, upsert=True),
+    "delete": lambda d, q: d.g.delete_many(q),
+}
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("query", list(_ONE))
+@pytest.mark.parametrize("write", list(_WRITES_OF_MANY))
+def test_a_contested_write_of_many_runs_as_its_trial(
+    rust_mongo: Any, mongod_rs: Any, write: str, query: str
+) -> None:
+    """mongod 8.2.11's profile entry for a contested write of many, run four
+    times (the later ones through the plan cache): the write's works are not
+    its trial's, a batched delete works a plan its trial ran out once more,
+    and an upsert only when nothing matched (measured 2026-11-30). This
+    server's write counted its trial's works and showed no CACHED_PLAN."""
+    _same_runs(
+        rust_mongo,
+        mongod_rs,
+        lambda d: [_WRITES_OF_MANY[write](d, _ONE[query]) for _ in range(4)],
+        4,
+    )
+
+
+def _sorted_update(d: Any, q: dict, sort: dict, **more: Any) -> None:
+    update = {"q": q, "u": {"$set": {"q": 1}}, "sort": sort, **more}
+    d.command({"update": "g", "updates": [update]})
+
+
+_SORTED_WRITES = {
+    "update": _sorted_update,
+    "update-upsert": lambda d, q, s: _sorted_update(d, q, s, upsert=True),
+    "findAndModify": lambda d, q, s: d.g.find_one_and_update(
+        q, {"$set": {"q": 1}}, sort=list(s.items())
+    ),
+    "findAndModify-remove": lambda d, q, s: d.g.find_one_and_delete(q, sort=list(s.items())),
+}
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    ("query", "sort"),
+    [
+        (q, s)
+        for q in _ONE
+        for s in ("_id", "b", "c")
+        # A SORT_MERGE under an `$or` counts no duplicates tested (RM-913,
+        # `test_a_sort_merge_of_an_or_tests_for_duplicates`).
+        if (q, s) != ("or", "b")
+    ],
+)
+@pytest.mark.parametrize("write", list(_SORTED_WRITES))
+def test_a_contested_sorted_write_runs_as_its_trial(
+    rust_mongo: Any, mongod_rs: Any, write: str, query: str, sort: str
+) -> None:
+    """mongod 8.2.11's profile entry for a contested write under a sort, run
+    four times (the later ones through the plan cache): its trial asks for
+    one result, and a rooted `$or`'s SORT is the write's too (`type:
+    default`; measured 2026-11-30). This server's had no counts or stages."""
+    by = {sort: -1 if sort == "_id" else 1}
+    _same_runs(
+        rust_mongo,
+        mongod_rs,
+        lambda d: [_SORTED_WRITES[write](d, _ONE[query], by) for _ in range(4)],
+        4,
+    )
+
+
+def _same_line_counts(rust_mongo: Any, mongod_rs: Any, op: Any, setup: Any) -> None:
+    got = _both(rust_mongo, mongod_rs, op, setup)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("docsExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+@pytest.mark.parametrize("write", list(_WRITES_OF_ONE) + ["update-many", "delete-many"])
+def test_a_contested_expr_write_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, write: str
+) -> None:
+    """mongod 8.2.11 counts 100 keys and documents for an unsorted contested
+    write whose filter holds an `$expr` (measured 2026-11-30). This server
+    counts none."""
+    op = {
+        **_WRITES_OF_ONE,
+        "update-many": _WRITES_OF_MANY["update"],
+        "delete-many": _WRITES_OF_MANY["delete"],
+    }[write]
+    query = {"a": 1, "b": {"$gt": 2}, "$expr": {"$gt": ["$b", 0]}}
+    _same_line_counts(rust_mongo, mongod_rs, lambda d: op(d, query), _many_matches)
+
+
+@pytest.mark.backlog("RM-363")
+@pytest.mark.parametrize("hint", ["m_1_t_1", {"$natural": 1}], ids=["index", "natural"])
+def test_a_hinted_time_series_read_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, hint: Any
+) -> None:
+    """mongod 8.2.11 reads one of five buckets through the hinted index (one
+    key, one document), and all five under `$natural` with no key (measured
+    2026-11-30). This server counts five of each for both."""
+    _same_line_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.command({"find": "ts", "filter": {"m": 1}, "hint": hint}),
+        _series,
+    )
+
+
+@pytest.mark.backlog("RM-363")
+@pytest.mark.parametrize("key", ["$m", "$v"])
+def test_a_time_series_group_of_measurements_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, key: str
+) -> None:
+    """mongod 8.2.11 counts the five buckets a `$group` over the measurements
+    read (measured 2026-11-30). This server counts none."""
+    _same_line_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: list(d.ts.aggregate([{"$group": {"_id": key, "s": {"$sum": "$v"}}}])),
+        _series,
+    )
+
+
+@pytest.mark.backlog("RM-913")
+def test_a_sort_merge_of_an_or_tests_for_duplicates(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's SORT_MERGE of an `$or`'s branches tests each result
+    for a duplicate over plain indexes too (35 tested, 5 dropped, measured
+    2026-11-30). This server counts none, in `explain` and the profile."""
+
+    def stages(stage: Any) -> Iterator[dict]:
+        if isinstance(stage, dict):
+            yield stage
+            for value in stage.values():
+                yield from stages(value)
+        elif isinstance(stage, list):
+            for value in stage:
+                yield from stages(value)
+
+    answers = {}
+    for server, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
+        db = client[fresh("sort_merge")]
+        try:
+            db.g.create_index([("a", 1), ("b", 1)])
+            db.g.create_index([("c", 1), ("b", 1)])
+            db.g.insert_many([{"_id": i, "a": i % 4, "b": i % 5, "c": i % 3} for i in range(60)])
+            find = {"find": "g", "filter": {"$or": [{"a": 1}, {"c": 1}]}, "sort": {"b": 1}}
+            out = db.command("explain", find, verbosity="executionStats")
+            answers[server] = [
+                (s.get("dupsTested"), s.get("dupsDropped"))
+                for s in stages(out["executionStats"]["executionStages"])
+                if s.get("stage") == "SORT_MERGE"
+            ]
+        finally:
+            client.drop_database(db.name)
+    assert answers["mongod"] == [(35, 5)]
+    assert answers["rust"] == answers["mongod"]
 
 
 @pytest.mark.backlog("RM-901")
