@@ -1427,7 +1427,7 @@ impl PgHandler {
             rel.paths.set_filter_cost(CPU_OPERATOR_COST * filter_ops);
             if full {
                 rel.paths
-                    .add_full_paths_general(combo, a_class, b_class, &ra, &rb, rows);
+                    .add_full_paths_general(combo, a_class, b_class, &ra, &rb, rows, None);
             } else {
                 rel.paths.add_paths_general(
                     combo,

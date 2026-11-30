@@ -49013,7 +49013,12 @@ impl PgHandler {
                                 hash_expr_key(join_node);
                             }
                             if hash_of_two_scans(join_node) {
-                                explain::apply_join_pick(join_node, &sel, est, &options.join_conds);
+                                explain::apply_join_pick(
+                                    join_node,
+                                    &sel,
+                                    est,
+                                    &options.join_key_conds(),
+                                );
                                 if let (Some(join), Statement::Aggregate(agg)) =
                                     (join_node.estimate, stmt)
                                 {
@@ -49086,7 +49091,7 @@ impl PgHandler {
                                 &mut tree,
                                 sel,
                                 (a, b, join, pick, indexes),
-                                &options.join_conds,
+                                &options.join_key_conds(),
                             );
                         }
                     }

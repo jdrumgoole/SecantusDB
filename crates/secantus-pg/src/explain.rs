@@ -1151,7 +1151,8 @@ pub(crate) fn price_nest_loop(
 /// Draw and price a two-table join's tree as the path
 /// [`PgHandler::hash_join_estimate`] picked (RP-330 to RP-978): a hash, merge
 /// or parameterized nested loop join, each side's scan named after the
-/// index it reads.
+/// index it reads. `join_conds` are the joins' clauses without their join
+/// filters (`ExplainOptions::join_key_conds`, RP-1240).
 pub(crate) fn apply_join_pick(
     tree: &mut PlanNode,
     sel: &secantus_pgplan::Select,
@@ -3485,6 +3486,11 @@ pub(crate) fn attach_join_conds(
         if let (Some((hash, rest)), "Hash Cond" | "Merge Cond") = (split, label) {
             if !n.skip_cond {
                 let c = switched_clauses(n, hash);
+                let c = if label == "Merge Cond" {
+                    merge_cond_text(&c)
+                } else {
+                    c
+                };
                 n.details.insert(0, ("Join Filter".into(), rest.clone()));
                 n.details.insert(0, (label.into(), c));
             }
@@ -4749,6 +4755,37 @@ mod join_type_tests {
         assert_eq!(root.details[0].1, on);
     }
 
+    /// An ON split into its join clauses and its join filter gives a merge
+    /// join its clauses as any `Merge Cond` prints them, an expression
+    /// operand the Sort's projected value (RP-1240); a hash join's
+    /// `Hash Cond` prints the expression itself.
+    #[test]
+    fn a_split_on_prints_a_merge_conds_expressions_as_projected() {
+        let on = "((e.b = (e2.b || 'x'::text)) AND (e.a < e2.a))".to_string();
+        let split = Some((
+            "(e.b = (e2.b || 'x'::text))".to_string(),
+            "(e.a < e2.a)".to_string(),
+        ));
+        for (name, label, cond) in [
+            ("Merge Join", "Merge Cond", "(e.b = ((e2.b || 'x'::text)))"),
+            ("Hash Join", "Hash Cond", "(e.b = (e2.b || 'x'::text))"),
+        ] {
+            let mut root = PlanNode::new(name);
+            attach_join_conds(
+                &mut root,
+                std::slice::from_ref(&on),
+                std::slice::from_ref(&split),
+            );
+            assert_eq!(
+                root.details,
+                vec![
+                    (label.to_string(), cond.to_string()),
+                    ("Join Filter".to_string(), "(e.a < e2.a)".to_string()),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn a_join_name_splits_into_node_and_join_type() {
         // `ExplainNode` builds the text name from the two (RP-353).
@@ -5224,8 +5261,8 @@ fn attach_verbose_join_node(root: &mut PlanNode, v: &secantus_pgplan::ruleutils:
         attach_verbose_nested_loop(root, v);
         return;
     }
-    if !v.all_equal
-        || join_filters != usize::from(v.join_filter)
+    if !(v.all_equal || v.on_filter)
+        || join_filters != usize::from(v.join_filter || v.on_filter)
         || !root.name.starts_with("Hash ")
         || join_type_of(&root.name).is_none()
     {
@@ -5304,9 +5341,9 @@ fn attach_verbose_merge_join(root: &mut PlanNode, v: &secantus_pgplan::ruleutils
         .iter()
         .filter(|(k, _)| k == "Join Filter")
         .count();
-    if !v.all_equal
+    if !(v.all_equal || v.on_filter)
         || v.unprinted_filter
-        || join_filters != usize::from(v.join_filter)
+        || join_filters != usize::from(v.join_filter || v.on_filter)
         || join_type_of(&root.name).is_none()
         || root
             .details
@@ -5377,7 +5414,7 @@ fn attach_verbose_merge_join(root: &mut PlanNode, v: &secantus_pgplan::ruleutils
         return;
     };
     // An ON over an expression is a merge key one side sorts by.
-    if o == i || v.expr_on == (o_exprs.is_empty() && i_exprs.is_empty()) {
+    if o == i || v.expr_key == (o_exprs.is_empty() && i_exprs.is_empty()) {
         return;
     }
     fn scan_of(n: &PlanNode) -> &PlanNode {

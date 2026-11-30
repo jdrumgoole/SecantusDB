@@ -3201,7 +3201,10 @@ impl JoinRel {
     /// [`JoinRel::add_paths_general`] for `a FULL JOIN b` on its one
     /// equality: merge joins (`sort_inner_and_outer`, then each outer path
     /// already in its key's order with the inner sorted or presorted) and
-    /// hash joins, never a nested loop; the output is in no order.
+    /// hash joins, never a nested loop; the output is in no order. With
+    /// `join_filter`, the cost a tuple and the selectivity of the ON's
+    /// other conjuncts, only the hash joins: a merge full join cannot
+    /// apply them (`select_mergejoin_clauses`, RP-1240).
     #[allow(clippy::too_many_arguments)]
     pub fn add_full_paths_general(
         &mut self,
@@ -3211,7 +3214,10 @@ impl JoinRel {
         a: &RelPaths<'_>,
         b: &RelPaths<'_>,
         rows: f64,
+        join_filter: Option<(f64, f64)>,
     ) {
+        let mergeable = join_filter.is_none();
+        let (qp, filter_sel) = join_filter.unwrap_or((0.0, 1.0));
         let startup_counts = self.startup_counts;
         let extra = self.extra;
         let paths = &mut self.paths;
@@ -3261,10 +3267,15 @@ impl JoinRel {
             };
             let (oct, ict) = (outer.cheapest_total, inner.cheapest_total);
             let (os, is) = (outer.sorted_on(oct, o_class), inner.sorted_on(ict, i_class));
-            if let Some(cost) = merge_join(&outer.at(oct, os), &inner.at(ict, is), os, is) {
-                consider(cost, merge(os, is), ids(oct, ict), None);
+            if mergeable {
+                if let Some(cost) = merge_join(&outer.at(oct, os), &inner.at(ict, is), os, is) {
+                    consider(cost, merge(os, is), ids(oct, ict), None);
+                }
             }
             for oi in 0..outer.paths.len() {
+                if !mergeable {
+                    break;
+                }
                 if outer.paths[oi].req_outer != 0 || !outer.sorted_on(oi, o_class) {
                     continue;
                 }
@@ -3287,7 +3298,9 @@ impl JoinRel {
             let cso = outer.cheapest_startup;
             let i = inner.at(ict, false);
             for o in std::iter::once(cso).chain((oct != cso).then_some(oct)) {
-                let cost = hash_join(&outer.at(o, false), &i);
+                let o_side = outer.at(o, false);
+                let sel = join_selectivity(&o_side, &i);
+                let cost = hash_join_core(&o_side, &i, qp, sel, filter_sel, &[], None);
                 let rescan = hash_rescan((cost.0, cost.1 + extra), &i);
                 consider(cost, hash, ids(o, ict), Some(rescan));
             }
@@ -4575,7 +4588,7 @@ mod tests {
         let rows = full_join_rows(&ra.side, &rb.side);
         assert_eq!(rows, 8064.0);
         let mut full = JoinRel::new(false);
-        full.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, rows);
+        full.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, rows, None);
         let (i, _) = full.set_cheapest().expect("paths");
         let best = full.pathlist()[i];
         assert!(
@@ -4591,5 +4604,22 @@ mod tests {
             .expect("a merge plan");
         assert!(close(plan.outer_sort.0, 88.17) && close(plan.outer_sort.1, 91.35));
         assert!(close(plan.inner_sort.0, 88.17) && plan.material.is_none());
+        // Beside a join filter of one operator and `DEFAULT_INEQ_SEL` only
+        // the hash joins are paths (`explain select * from n full join n n2
+        // on n.a + 1 = n2.a and n.b < n2.b` is 15.20's `Hash Full Join
+        // (cost=38.58..568.49 rows=2688 width=72)`, RP-1240).
+        let mut filtered = JoinRel::new(false);
+        let join_filter = Some((CPU_OPERATOR_COST, 1.0 / 3.0));
+        filtered.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, 2688.0, join_filter);
+        assert!(filtered
+            .pathlist()
+            .iter()
+            .all(|p| matches!(p.method, JoinMethod::HashFullA | JoinMethod::HashFullB)));
+        let (i, _) = filtered.set_cheapest().expect("paths");
+        let best = filtered.pathlist()[i];
+        assert!(
+            close(best.startup, 38.58) && close(best.total, 568.49),
+            "{best:?}"
+        );
     }
 }
