@@ -303,6 +303,7 @@ impl Model<'_> {
             extra: Default::default(),
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         };
         Some(Side { join, index_only })
     }
@@ -487,6 +488,7 @@ mod tests {
             extra: Default::default(),
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         }
     }
 

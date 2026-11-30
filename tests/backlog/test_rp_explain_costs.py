@@ -21,6 +21,7 @@ which prints each scenario that differs from what is written here.
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from typing import Any
 
@@ -205,6 +206,40 @@ _ANALYSED_TOP_MERGE = [
     "analyze p20",
     "analyze h3000",
     "analyze i3000",
+]
+
+# Tables of 20 to 3,000 rows, with and without a primary key or another
+# index, for a chain's merge joins (RP-1059).
+_ANALYSED_CHAIN = [
+    "create table s30 (a int, b int, c text)",
+    "insert into s30 select g, g % 10, 'c' || (g % 7) from generate_series(1, 30) g",
+    "analyze s30",
+    "create table p20 (a int primary key, b int, c text)",
+    "insert into p20 select g, g % 5, 'c' || (g % 7) from generate_series(1, 20) g",
+    "analyze p20",
+    "create table n300 (a int, b int, c text)",
+    "create index n300_a on n300 (a)",
+    "insert into n300 select g, g % 60, 'c' || (g % 7) from generate_series(1, 300) g",
+    "analyze n300",
+    "create table i3000 (a int primary key, b int, c text)",
+    "create index i3000_b on i3000 (b)",
+    "insert into i3000 select g, g % 50, 'c' || (g % 7) from generate_series(1, 3000) g",
+    "analyze i3000",
+    "create table k1000 (a int primary key, b int, c text)",
+    "insert into k1000 select g, g % 40, 'c' || (g % 7) from generate_series(1, 1000) g",
+    "analyze k1000",
+]
+
+# Those, never analysed.
+_UNANALYSED_CHAIN = [
+    f"{s} with (autovacuum_enabled = false)" if s.startswith("create table") else s
+    for s in _ANALYSED_CHAIN
+    if not s.startswith("analyze")
+]
+
+_UNANALYSED_H3000 = [
+    "create table h3000 (a int, b int, c text) with (autovacuum_enabled = false)",
+    "insert into h3000 select g, g % 100, 'c' || (g % 7) from generate_series(1, 3000) g",
 ]
 
 # Those, and a text column a quarter NULL (RP-1130).
@@ -3937,10 +3972,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
     # (3)): over analysed tables of 20 and 3,000 rows the top join is a
     # merge join, `y` read through its index on `b` against a Sort of the
-    # hash join of `z` and `x`. The search weighs it; the drawing declines
-    # a merge join at the top of the chain.
+    # hash join of `z` and `x`. The search weighed it; the drawing declined
+    # a merge join at the top of the chain until 2026-11-30.
     "a three-way join merges its top join over a hashed pair": (
-        "RP-1059",
+        "RP-1059:fixed",
         _ANALYSED_TOP_MERGE,
         "explain (costs off) select x.c from p20 x join i3000 y on y.b = x.b "
         "join h3000 z on z.a = x.a",
@@ -3955,6 +3990,218 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on h3000 z",
             "              ->  Hash",
             "                    ->  Seq Scan on p20 x",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-30, RP-1059
+    # (3)). The pair's own merge join is in the top one's key order: no
+    # Sort over it.
+    "a three-way join merges its top join over a merged pair in order": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select z.b from i3000 x right join k1000 y on y.a "
+        "= x.b join s30 z on x.b = z.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (y.a = z.b)",
+            "  ->  Merge Join",
+            "        Merge Cond: (x.b = y.a)",
+            "        ->  Index Only Scan using i3000_b on i3000 x",
+            "        ->  Index Only Scan using k1000_pkey on k1000 y",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on s30 z",
+        ],
+    ),
+    # Measured as above. A merge join supports no mark and restore, so as
+    # an inner read in order it is under a Materialize
+    # (`ExecSupportsMarkRestore`).
+    "a three-way join materialises a merged pair it reads in order": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select z.b from s30 x join i3000 y on y.b = x.b "
+        "join s30 z on x.b = z.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (z.b = y.b)",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on s30 z",
+            "  ->  Materialize",
+            "        ->  Merge Join",
+            "              Merge Cond: (y.b = x.b)",
+            "              ->  Index Only Scan using i3000_b on i3000 y",
+            "              ->  Sort",
+            "                    Sort Key: x.b",
+            "                    ->  Seq Scan on s30 x",
+        ],
+    ),
+    # Measured as above. The search ran the pair as its cheapest path, a
+    # hash join, under a Merge Right Join that reads it unsorted.
+    "a three-way join's merge right join reads its pair in order": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select x.c from p20 x join i3000 y on y.b = x.a "
+        "right join s30 z on z.b = x.a",
+        [
+            "Merge Right Join",
+            "  Merge Cond: (x.a = z.b)",
+            "  ->  Merge Join",
+            "        Merge Cond: (y.b = x.a)",
+            "        ->  Index Only Scan using i3000_b on i3000 y",
+            "        ->  Sort",
+            "              Sort Key: x.a",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on s30 z",
+        ],
+    ),
+    # Measured as above. The Sort's key is the first column of the pair's
+    # target list in the class, not the one the Merge Cond reads
+    # (`prepare_sort_from_pathkeys`).
+    "a three-way join's sorted pair prints its target list's first key": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select x.c from s30 x join p20 y on y.b = x.a "
+        "join n300 z on z.a = x.a where x.b > 2",
+        [
+            "Merge Join",
+            "  Merge Cond: (z.a = y.b)",
+            "  ->  Index Only Scan using n300_a on n300 z",
+            "  ->  Sort",
+            "        Sort Key: x.a",
+            "        ->  Hash Join",
+            "              Hash Cond: (y.b = x.a)",
+            "              ->  Seq Scan on p20 y",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s30 x",
+            "                          Filter: (b > 2)",
+        ],
+    ),
+    # Measured as above. The WHERE reads no column of the index: it is the
+    # index scan's Filter.
+    "a three-way join merges a filtered side read through its index": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select z.a from i3000 x join n300 y on y.b = x.a "
+        "join s30 z on z.a = x.a where x.c <> 'c1'",
+        [
+            "Hash Join",
+            "  Hash Cond: (y.b = x.a)",
+            "  ->  Seq Scan on n300 y",
+            "  ->  Hash",
+            "        ->  Merge Join",
+            "              Merge Cond: (x.a = z.a)",
+            "              ->  Index Scan using i3000_pkey on i3000 x",
+            "                    Filter: (c <> 'c1'::text)",
+            "              ->  Sort",
+            "                    Sort Key: z.a",
+            "                    ->  Seq Scan on s30 z",
+        ],
+    ),
+    # Measured as above. The WHERE bounds the key the index-only scan is
+    # read in the order of.
+    "a three-way join merges an index-only side on its index cond": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select z.b from s30 x left join i3000 y on y.b = "
+        "x.a join p20 z on z.b = y.b where y.b > 2",
+        [
+            "Merge Join",
+            "  Merge Cond: (y.b = z.b)",
+            "  ->  Merge Join",
+            "        Merge Cond: (y.b = x.a)",
+            "        ->  Index Only Scan using i3000_b on i3000 y",
+            "              Index Cond: (b > 2)",
+            "        ->  Sort",
+            "              Sort Key: x.a",
+            "              ->  Seq Scan on s30 x",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on p20 z",
+        ],
+    ),
+    # Measured as above. `x`'s WHERE names an indexed column, but its
+    # sequential scan is cheaper; the chain drew the index scan.
+    "a three-way join draws the scan its search priced": (
+        "RP-1059:fixed",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select z.c, y.c from n300 x right join n300 y on "
+        "y.b = x.a join i3000 z on y.a = z.a where x.a < 200",
+        [
+            "Merge Join",
+            "  Merge Cond: (z.a = y.a)",
+            "  ->  Index Scan using i3000_pkey on i3000 z",
+            "  ->  Sort",
+            "        Sort Key: y.a",
+            "        ->  Hash Join",
+            "              Hash Cond: (y.b = x.a)",
+            "              ->  Seq Scan on n300 y",
+            "              ->  Hash",
+            "                    ->  Seq Scan on n300 x",
+            "                          Filter: (a < 200)",
+        ],
+    ),
+    # Measured as above, the tables never analysed: their indexes were not
+    # named, and the chain was drawn as written.
+    "a three-way join merges never analysed tables through their indexes": (
+        "RP-1059:fixed",
+        _UNANALYSED_CHAIN,
+        "explain (costs off) select x.c from s30 x left join i3000 y on y.b = x.a "
+        "join n300 z on y.b = z.a",
+        [
+            "Merge Join",
+            "  Merge Cond: (y.b = x.a)",
+            "  ->  Index Only Scan using i3000_b on i3000 y",
+            "  ->  Materialize",
+            "        ->  Merge Join",
+            "              Merge Cond: (z.a = x.a)",
+            "              ->  Index Only Scan using n300_a on n300 z",
+            "              ->  Sort",
+            "                    Sort Key: x.a",
+            "                    ->  Seq Scan on s30 x",
+        ],
+    ),
+    # Measured as above. Nothing above the left join reads its order
+    # (`truncate_useless_pathkeys`), so its two merge joins compete on cost
+    # alone; a Merge Right Join is in no order (`build_join_pathkeys`).
+    "a three-way join drops a pair's order nothing above it reads": (
+        "RP-1059:fixed",
+        _UNANALYSED_CHAIN + _UNANALYSED_H3000,
+        "explain (costs off) select x.b, y.b from h3000 x "
+        "left join p20 y on y.b = x.a join h3000 z on x.b = z.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (z.b = x.b)",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on h3000 z",
+            "  ->  Sort",
+            "        Sort Key: x.b",
+            "        ->  Merge Right Join",
+            "              Merge Cond: (y.b = x.a)",
+            "              ->  Sort",
+            "                    Sort Key: y.b",
+            "                    ->  Seq Scan on p20 y",
+            "              ->  Sort",
+            "                    Sort Key: x.a",
+            "                    ->  Seq Scan on h3000 x",
+        ],
+    ),
+    # Measured as above (RP-1486): the removed join's clause read `x.b`,
+    # which stays in `x`'s target list, so its scan is not index-only.
+    "a merge join beside a removed join reads a plain index scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select x.a from k1000 x right join p20 y on y.a = x.a "
+        "left join p20 z on z.a = x.b",
+        [
+            "Merge Right Join",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Index Scan using k1000_pkey on k1000 x",
+            "  ->  Sort",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y",
         ],
     ),
     # Measured as above (RP-1299, fixed): a merge join's side read through
@@ -16876,6 +17123,74 @@ _CHAIN_VACUUMED = [
     "vacuum analyze i3000",
     "vacuum analyze n300",
 ]
+
+
+@pytest.mark.backlog("RP-1059")
+def test_a_chain_over_never_analysed_tables_draws_its_filtered_scan(rust_pg: Any) -> None:
+    """A three-table chain over tables never analysed prints the index scan
+    the storage engine picks for `y`'s WHERE, not the sequential scan the
+    join order search prices. The plan is a private PostgreSQL 15.20
+    cluster's (2026-11-30, RP-1059 (3)). In autocommit: with the tables
+    created in the same transaction, the sequential scan is printed."""
+    steps = _UNANALYSED_CHAIN + [
+        "explain (costs off) select x.b from p20 x join i3000 y on y.a = x.a "
+        "join i3000 z on x.b = z.b where y.b > 20"
+    ]
+    assert run_autocommit(fresh_db(_dsn(rust_pg)), steps)[-1] == [
+        "Hash Join",
+        "  Hash Cond: (z.b = x.b)",
+        "  ->  Seq Scan on i3000 z",
+        "  ->  Hash",
+        "        ->  Hash Join",
+        "              Hash Cond: (x.a = y.a)",
+        "              ->  Seq Scan on p20 x",
+        "              ->  Hash",
+        "                    ->  Seq Scan on i3000 y",
+        "                          Filter: (b > 20)",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1059")
+def test_a_merge_right_join_reads_a_chains_pair_in_order(rust_pg: Any) -> None:
+    """A Merge Right Join atop a three-table chain reads the pair in its
+    merge join's order, under a Materialize. The search ran that pair as a
+    hash join, and the 15,000 rows came back in an order PostgreSQL has
+    none of from row 30 on. The plan and the digest of every row in order
+    are a private PostgreSQL 15.20 cluster's (2026-11-30, RP-1059)."""
+    off = " with (autovacuum_enabled = false)"
+    tables = "from h3000 x left join k1000 y on y.b = x.b join p20 z on z.b = x.b"
+    setup = [
+        "create table h3000 (a int, b int)" + off,
+        "insert into h3000 select g, g % 100 from generate_series(1, 3000) g",
+        "create table k1000 (a int primary key, b int)" + off,
+        "insert into k1000 select g, g % 40 from generate_series(1, 1000) g",
+        "create table p20 (a int primary key, b int)" + off,
+        "insert into p20 select g, g % 5 from generate_series(1, 20) g",
+    ]
+    steps = setup + [
+        f"explain (costs off) select z.a, y.a, z.b {tables}",
+        f"select concat_ws(',', z.a, y.a, z.b) {tables}",
+    ]
+    plan, rows = run_autocommit(fresh_db(_dsn(rust_pg)), steps)[len(setup) :]
+    assert plan == [
+        "Merge Right Join",
+        "  Merge Cond: (y.b = x.b)",
+        "  ->  Sort",
+        "        Sort Key: y.b",
+        "        ->  Seq Scan on k1000 y",
+        "  ->  Materialize",
+        "        ->  Merge Join",
+        "              Merge Cond: (z.b = x.b)",
+        "              ->  Sort",
+        "                    Sort Key: z.b",
+        "                    ->  Seq Scan on p20 z",
+        "              ->  Sort",
+        "                    Sort Key: x.b",
+        "                    ->  Seq Scan on h3000 x",
+    ]
+    assert len(rows) == 15000
+    digest = hashlib.sha256("\n".join(rows).encode()).hexdigest()
+    assert digest == "dea97c282bf95282e276292660110e964b1180742a80bb4e24fe856373ca6eeb"
 
 
 @pytest.mark.backlog_fixed("RP-1059")

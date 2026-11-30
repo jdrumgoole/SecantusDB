@@ -62,6 +62,11 @@ pub struct JoinSide {
     /// never analysed.
     pub null_frac: f64,
     pub mcv_freq: f64,
+    /// Its path in the key's order supports mark and restore
+    /// (`ExecSupportsMarkRestore`): an index scan does, a join's output
+    /// does not, so a merge join reading one as its inner unsorted puts a
+    /// Materialize over it.
+    pub markable: bool,
 }
 
 /// Up to three more join keys of a side, each its distinct count, whether
@@ -1513,7 +1518,7 @@ fn merge_join_scansel(
 
 /// [`merge_join_scansel`] and whether the path reads its inner through a
 /// Materialize (`final_cost_mergejoin`'s `materialize_inner`: when that
-/// is the cheaper way to rescan it).
+/// is the cheaper way to rescan it, or the only one).
 fn merge_join_scansel_material(
     outer: &JoinSide,
     inner: &JoinSide,
@@ -1574,9 +1579,11 @@ fn merge_join_scansel_material(
     let ratio = 1.0 + rescanned / inner_rows;
     let bare = inner_run * ratio;
     let materialized = inner_run + CPU_OPERATOR_COST * mat_rows * ratio;
-    // An index scan supports mark and restore, a Sort too; the
-    // materialised inner is chosen only when cheaper.
-    let materialize = !skip_mark_restore && materialized < bare;
+    // An index scan supports mark and restore, a Sort too: over one, the
+    // materialised inner is chosen only when cheaper. A join's output read
+    // in its own order supports neither, and is always materialised.
+    let materialize =
+        !skip_mark_restore && (materialized < bare || (inner_by_index && !inner.markable));
     run += if materialize { materialized } else { bare };
     let qual = clause_cost(outer, inner);
     startup += qual * skipped;
@@ -1674,6 +1681,36 @@ pub enum JoinMethod {
     /// A plan whose rows come in both sides' scan order, `a` outer: a
     /// nested loop, or a hash join on a unique `b`.
     Other,
+}
+
+impl JoinMethod {
+    /// A merge join's two inputs, `a` then `b`: whether it reads each in
+    /// its key's order already, with no Sort. `None` for any other method.
+    pub fn merge_inputs(self) -> Option<(bool, bool)> {
+        match self {
+            JoinMethod::MergeOuterA {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeOuterB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeRightB {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeFullA {
+                a_by_index,
+                b_by_index,
+            }
+            | JoinMethod::MergeFullB {
+                a_by_index,
+                b_by_index,
+            } => Some((a_by_index, b_by_index)),
+            _ => None,
+        }
+    }
 }
 
 /// One path `add_path` weighs: its `(startup, total)`, whether it comes
@@ -2261,6 +2298,8 @@ impl JoinRel {
         // `a` outer emits its rows in both sides' scan order.
         for b_outer in [false, true] {
             let (outer, inner) = if b_outer { (b, a) } else { (a, b) };
+            // A right join's rows are in no order: its null-extended ones break
+            // the key's (`build_join_pathkeys`).
             let right = b_outer && left;
             let merge = |oi: bool, ii: bool| {
                 if right {
@@ -2293,7 +2332,7 @@ impl JoinRel {
             )
             .filter(|_| clause)
             {
-                consider(cost, true, merge(os, is));
+                consider(cost, !right, merge(os, is));
             }
             let nest = if b_outer {
                 JoinMethod::NestOuterB
@@ -2336,7 +2375,7 @@ impl JoinRel {
                     sel_of(outer, inner),
                     scansels[usize::from(b_outer)],
                 ) {
-                    consider(cost, true, merge(oi, ii));
+                    consider(cost, !right, merge(oi, ii));
                 }
             }
             let hash = if right {
@@ -3682,6 +3721,7 @@ mod tests {
             },
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         };
         let (startup, total) = hash_join_stats(&side(false), &side(true), 0.1 * 0.001, &[b, a]);
         assert!((startup - 30.0).abs() < 1e-9, "{startup}");
@@ -3821,6 +3861,7 @@ mod tests {
             extra: ExtraKeys::default(),
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         }
     }
     fn plain() -> JoinSide {
@@ -3856,6 +3897,7 @@ mod tests {
             extra: ExtraKeys::default(),
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         };
         let s = JoinSide {
             rows: 30.0,
@@ -3904,6 +3946,7 @@ mod tests {
             extra: ExtraKeys::default(),
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         };
         let s = JoinSide {
             rows: 30.0,
@@ -3951,6 +3994,29 @@ mod tests {
             merge_join_scansel_material(&outer, &dup, (false, true), 0.0, sel, WHOLE)
                 .expect("a cost");
         assert!(material);
+        // One read once is not, unless it supports no mark and restore: a
+        // join's output read in its own order (RP-1059).
+        let once = JoinSide {
+            ndistinct: 1000.0,
+            ..dup
+        };
+        let (one, few) = (
+            JoinSide { rows: 1.0, ..outer },
+            JoinSide {
+                markable: false,
+                ..once
+            },
+        );
+        let read = |inner: &JoinSide, by_index: bool| {
+            let sel = join_selectivity(&one, inner);
+            merge_join_scansel_material(&one, inner, (false, by_index), 0.0, sel, WHOLE)
+                .expect("a cost")
+        };
+        assert!(!read(&once, true).2);
+        assert!(read(&few, true).2);
+        assert!(read(&few, true).1 > read(&once, true).1);
+        // Sorted, it is its Sort that is rescanned.
+        assert!(!read(&few, false).2);
     }
 
     /// A hashed side's measured key carried on its `JoinSide` (RP-1059)
@@ -3977,11 +4043,13 @@ mod tests {
             null_frac: 0.2,
             // As `pg_statistic` stores it, a float4.
             mcv_freq: f64::from(0.05f32),
+            markable: true,
         };
         let outer = JoinSide {
             ndistinct: 1000.0,
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
             unique: true,
             ..inner
         };
@@ -4009,6 +4077,7 @@ mod tests {
         // Without its MCV the bucket is the plain `1 / nd`, cheaper.
         let flat = JoinSide {
             mcv_freq: 0.0,
+            markable: true,
             ..inner
         };
         assert!(hash_join(&outer, &flat).1 < hash_join(&outer, &inner).1);
@@ -4330,6 +4399,24 @@ mod tests {
             dropped.cheapest(None, 20808.0).map(|c| c.total),
             kept.cheapest(None, 20808.0).map(|c| c.total)
         );
+    }
+
+    /// `build_join_pathkeys` gives a right join none (RP-1059): a LEFT
+    /// join's ordered paths are its merge joins with the preserved side
+    /// outer, a Merge Right Join never one of them.
+    #[test]
+    fn a_merge_right_join_is_in_no_order() {
+        let mut rel = JoinRel::new(false);
+        rel.add_paths(0, &pk(), &plain(), true, true);
+        assert!(rel
+            .paths
+            .iter()
+            .filter(|p| matches!(p.method, JoinMethod::MergeRightB { .. }))
+            .all(|p| !p.keyed));
+        assert!(matches!(
+            rel.cheapest_keyed().map(|c| c.method),
+            Some(JoinMethod::MergeOuterA { .. })
+        ));
     }
 
     #[test]

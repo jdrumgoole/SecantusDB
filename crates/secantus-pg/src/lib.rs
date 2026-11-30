@@ -9750,6 +9750,7 @@ impl PgHandler {
             extra: joincost::ExtraKeys::default(),
             null_frac: 0.0,
             mcv_freq: 0.0,
+            markable: true,
         })
     }
 
@@ -48441,8 +48442,8 @@ impl PgHandler {
                 // picks, each join's condition as it prints (RP-1059).
                 // VERBOSE's and ANALYZE's lists follow the written chain.
                 let mut chain_conds: Option<Vec<String>> = None;
-                // Its first join a merge join, drawn on the tree below.
-                let mut chain_merge: Option<explain::ChainMerge> = None;
+                // Its merge joins, drawn on the tree below.
+                let mut chain_merge: Option<explain::ChainMerges> = None;
                 if let (None, Statement::Select(sel)) = (&reordered, inner.as_ref()) {
                     // A LEFT join of a table to an inner pair that
                     // `price_nested_outer_join` prices (RP-978) is drawn by
@@ -48474,7 +48475,7 @@ impl PgHandler {
                 };
                 let mut tree = explain::plan_tree(reordered.as_ref().unwrap_or(&inner), &chooser);
                 if let Some(m) = &chain_merge {
-                    if !explain::merge_chain_pair(&mut tree, m) {
+                    if !explain::merge_chain_joins(&mut tree, m) {
                         // Drawn as written when the tree is not the
                         // chain's (`reorder_three_table_chain`), its
                         // conditions as `class_conds` above derives them.
