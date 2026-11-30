@@ -3297,23 +3297,7 @@ fn write_plan(
     let input = if never(q) {
         Node::Eof("predicateEvalsToFalse")
     } else {
-        match wrap(access(&read, catalog, None), &read) {
-            // The one document a write sorts for: mongod labels it so.
-            Node::Sort {
-                pattern,
-                limit,
-                keeps_metadata,
-                input,
-                ..
-            } => Node::Sort {
-                pattern,
-                limit,
-                on_keys: true,
-                keeps_metadata,
-                input,
-            },
-            other => other,
-        }
+        sorts_for_write(wrap(access(&read, catalog, None), &read))
     };
     let node = if delete {
         Node::Delete {
@@ -3330,6 +3314,29 @@ fn write_plan(
             input: Box::new(node),
         },
         None => node,
+    }
+}
+
+/// The plan of a write's read, its SORT labelled as mongod labels the sort
+/// of the one document a write takes (`default`), a rooted `$or`'s under
+/// its SUBPLAN included (measured 8.2.11).
+fn sorts_for_write(read: Node) -> Node {
+    match read {
+        Node::Sort {
+            pattern,
+            limit,
+            keeps_metadata,
+            input,
+            ..
+        } => Node::Sort {
+            pattern,
+            limit,
+            on_keys: true,
+            keeps_metadata,
+            input,
+        },
+        Node::Subplan(input) => Node::Subplan(Box::new(sorts_for_write(*input))),
+        other => other,
     }
 }
 

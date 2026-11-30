@@ -1091,20 +1091,82 @@ def test_startup_reports_the_wire_specification(tmp_path: Any) -> None:
     assert line["attr"] == {"oldSpec": spec(0, 6), "newSpec": spec(27, 27)}
 
 
-@pytest.mark.backlog("RM-305")
-def test_a_new_set_reports_its_fcv_and_wire_specification(rust_mongo: Any) -> None:
-    """mongod 8.2.11 writes, on `ReplCoord-0` as a new set is initiated, FCV's
-    `current featureCompatibilityVersion value` (5853300) with `context`
-    `"setFCV"` and version `"8.2"`, then `Updated wire specification`
-    (4915702) (measured 2026-11-30). This server, whose set is initiated as
-    a new store opens, writes neither."""
-    lines = [
-        e
-        for e in map(json.loads, rust_mongo.admin.command("getLog", "global")["log"])
-        if e["ctx"] == "ReplCoord-0" and e["id"] in (5853300, 4915702)
+def _wire_spec(internal_min: int, outgoing_min: int) -> dict:
+    return {
+        "incomingExternalClient": {"minWireVersion": 0, "maxWireVersion": 27},
+        "incomingInternalClient": {"minWireVersion": internal_min, "maxWireVersion": 27},
+        "outgoing": {"minWireVersion": outgoing_min, "maxWireVersion": 27},
+        "isInternalClient": True,
+    }
+
+
+_INITIAL_FCV_LINES = [
+    ("REPL", 20459, {"newVersion": "8.2"}),
+    ("REPL", 5853300, {"featureCompatibilityVersion": "8.2", "context": "setFCV"}),
+    ("NETWORK", 4915702, {"oldSpec": _wire_spec(0, 6), "newSpec": _wire_spec(27, 27)}),
+]
+
+
+def _fcv_lines(client: Any) -> list[dict]:
+    """The FCV and wire specification lines, and the last of the start."""
+    lines = map(json.loads, client.admin.command("getLog", "global")["log"])
+    return [e for e in lines if e["id"] in (20459, 5853300, 4915702, 8423403)]
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_a_new_set_reports_its_fcv_and_wire_specification(tmp_path: Any) -> None:
+    """mongod 8.2.11 writes, on `ReplCoord-0` as a new set is initiated
+    (after `mongod startup complete`), `Setting featureCompatibilityVersion`
+    (20459), FCV's `current featureCompatibilityVersion value` (5853300)
+    with `context` `"setFCV"` and version `"8.2"`, then `Updated wire
+    specification` (4915702) (measured 2026-11-30). A restart initiates
+    nothing and writes none there. This server, whose set is initiated as a
+    new store opens, wrote none of them until 2026-11-30."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    store = tmp_path / "store"
+    with rust_mongo_server(store) as client:
+        lines = _fcv_lines(client)
+    ids = [e["id"] for e in lines]
+    assert ids == [5853300, 8423403, 20459, 5853300, 4915702], lines
+    initiated = lines[2:]
+    assert {e["ctx"] for e in initiated} == {"ReplCoord-0"}, lines
+    assert [(e["c"], e["id"], e["attr"]) for e in initiated] == _INITIAL_FCV_LINES
+    with rust_mongo_server(store) as client:
+        lines = _fcv_lines(client)
+    assert [e["id"] for e in lines] == [4915702, 5853300, 8423403], lines
+    assert {e["ctx"] for e in lines} == {"initandlisten"}, lines
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_a_new_standalone_reports_its_fcv_and_wire_specification(tmp_path: Any) -> None:
+    """A new STANDALONE mongod 8.2.11 writes its FCV on `initandlisten`, so
+    the three lines a new set writes on `ReplCoord-0` come there, then
+    4915702 again, its old specification now the new one, and the startup
+    5853300 says `"8.2"` (measured 2026-11-30). This server wrote only the
+    last, with `"unset"`, until then."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--standalone") as client:
+        lines = _fcv_lines(client)
+    assert {e["ctx"] for e in lines} == {"initandlisten"}, lines
+    assert lines[-1]["id"] == 8423403, lines
+    assert [(e["c"], e["id"], e["attr"]) for e in lines[:-1]] == [
+        *_INITIAL_FCV_LINES,
+        ("NETWORK", 4915702, {"oldSpec": _wire_spec(27, 27), "newSpec": _wire_spec(27, 27)}),
+        ("REPL", 5853300, {"featureCompatibilityVersion": "8.2", "context": "startup"}),
     ]
-    assert [e["id"] for e in lines] == [5853300, 4915702], lines
-    assert lines[0]["attr"] == {"featureCompatibilityVersion": "8.2", "context": "setFCV"}
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_warns_that_access_control_is_off(rust_mongo: Any) -> None:
+    """mongod 8.2.11 without `--auth` writes the warning `Access control is
+    not enabled for the database. ...` (22120, `W`, `CONTROL`, tagged
+    `startupWarnings`) on `initandlisten` between `Initializing all
+    collections in durable catalog` (9529903) and FCV's 5853300 (measured
+    2026-11-30, a new set and a new standalone). This server does not."""
+    ids = _startup_ids(rust_mongo)
+    assert 22120 in ids[ids.index(9529903) : ids.index(5853300)], ids
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:

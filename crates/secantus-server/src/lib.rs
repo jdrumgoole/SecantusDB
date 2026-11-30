@@ -587,31 +587,40 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
-    // FCV, as mongod read it before it wrote one: a new store has none yet.
-    let fcv = if times.new_store {
-        "unset".to_string()
-    } else {
-        storage
-            .find(
-                "admin",
-                "system.version",
-                &doc! {"_id": "featureCompatibilityVersion"},
-                None,
-                None,
-            )
-            .map_err(|e| io::Error::other(format!("reading the FCV: {e:?}")))?
-            .first()
-            .map(|raw| secantus_commands::bsondoc::from_bytes(raw))
-            .transpose()
-            .map_err(|e| io::Error::other(format!("decoding the FCV: {e}")))?
-            .and_then(|d| d.get_str("version").ok().map(str::to_string))
-            .unwrap_or_else(|| "unset".to_string())
-    };
-    // Only a stored FCV moves the wire specification.
-    if fcv != "unset" {
-        logs.log(secantus_commands::diagnostics::wire_specification_line());
+    // FCV, as mongod has it at this point: a new set has none until it is
+    // initiated, and a new standalone has just written its own.
+    let stored_fcv = storage
+        .find(
+            "admin",
+            "system.version",
+            &doc! {"_id": "featureCompatibilityVersion"},
+            None,
+            None,
+        )
+        .map_err(|e| io::Error::other(format!("reading the FCV: {e:?}")))?
+        .first()
+        .map(|raw| secantus_commands::bsondoc::from_bytes(raw))
+        .transpose()
+        .map_err(|e| io::Error::other(format!("decoding the FCV: {e}")))?
+        .and_then(|d| d.get_str("version").ok().map(str::to_string))
+        .unwrap_or_else(|| "unset".to_string());
+    let new_set = times.new_store && times.replica_set;
+    let new_standalone = times.new_store && !times.replica_set;
+    if new_standalone {
+        for line in secantus_commands::diagnostics::initial_fcv_lines("initandlisten", &stored_fcv)
+        {
+            logs.log(line);
+        }
     }
-    logs.log(secantus_commands::diagnostics::fcv_startup_line(&fcv));
+    let fcv = if new_set { "unset" } else { &stored_fcv };
+    // Only an FCV that is set moves the wire specification.
+    if fcv != "unset" {
+        logs.log(secantus_commands::diagnostics::wire_specification_line(
+            "initandlisten",
+            new_standalone,
+        ));
+    }
+    logs.log(secantus_commands::diagnostics::fcv_startup_line(fcv));
     // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
     // after loading its catalog and before dropping the spill idents.
     if let Some(dbpath) = storage.data_path().filter(|p| !p.is_empty()) {
@@ -694,6 +703,14 @@ pub fn bind(
     shared
         .logs
         .log(secantus_commands::diagnostics::startup_complete(&times));
+    // A new set's FCV lines come with its initiation, which mongod runs on
+    // `ReplCoord-0` once it is up. The store was initiated as it opened, so
+    // the lines are written here, where mongod's log has them.
+    if new_set {
+        for line in secantus_commands::diagnostics::initial_fcv_lines("ReplCoord-0", &stored_fcv) {
+            shared.logs.log(line);
+        }
+    }
 
     Ok(RunningServer {
         shared,

@@ -2365,8 +2365,13 @@ fn streamed<T>(
     let mut failed: Option<StorageError> = None;
     let (mut keys_examined, mut docs_examined) = (0i64, 0i64);
     let mut out = None;
+    let mut untried = read.buffer;
+    let mut tried_at = None;
+    let mut pulled = 0usize;
     {
         let stream = &mut read.stream;
+        let (plan, upsert, profiled) = (write_read(&read.plan), read.upsert, read.profiled);
+        let batched = matches!(read.plan, Node::Delete { batched: true, .. });
         let mut source = |want: usize, max_bytes: usize, boundaries: bool| {
             if failed.is_some() {
                 return Pulled {
@@ -2376,11 +2381,26 @@ fn streamed<T>(
                     stopped: true,
                 };
             }
+            // The trial ran before the write took its first document: one
+            // that fails has written nothing.
+            if let Some(buffer) = untried.take() {
+                if let Err(e) = buffer_write_trial(stream, storage, plan, buffer, upsert, batched) {
+                    failed = Some(e);
+                    return Pulled {
+                        rows: Vec::new(),
+                        yields: Vec::new(),
+                        exhausted: true,
+                        stopped: true,
+                    };
+                }
+                tried_at = profiled.then(|| stream.works(plan));
+            }
             let (batch, error) = stream.pull_for_write(storage, want, max_bytes, boundaries);
             let (rows, yields, exhausted) = match batch {
                 Ok(batch) => {
                     keys_examined += batch.keys_examined;
                     docs_examined += batch.docs_examined;
+                    pulled += batch.docs.len();
                     (
                         batch.rids.into_iter().zip(batch.docs).collect(),
                         batch.yields,
@@ -2413,6 +2433,10 @@ fn streamed<T>(
             out = f.take().map(|run| run());
         }
     }
+    let tried = tried_at.zip(read.buffer).map(|(at, buffer)| {
+        let handed = pulled.min(buffer.results) as i64;
+        read.stream.tried_run(write_read(&read.plan), at, handed)
+    });
     crate::profiler::note_statement_exec(crate::profiler::StatementExec {
         summary: Some(read.summary.clone()),
         keys_examined,
@@ -2424,7 +2448,7 @@ fn streamed<T>(
             plan: read.plan.clone(),
             examined: 0,
             started_ms: read.started_ms,
-            tried: None,
+            tried,
         }),
     });
     match (failed, out) {
@@ -2621,6 +2645,9 @@ fn counted_tried(
     };
     let (skip, limit) = match planned {
         Planned::Count { skip, limit } => (skip, limit),
+        // A write under a sort is of one document, its query's limit; one
+        // under none has no limit, a `findAndModify`'s included.
+        Planned::Write { .. } => (0, i64::from(ask.sort.is_some_and(|s| !s.is_empty()))),
         _ => (0, ask.limit),
     };
     let query = Query {
@@ -2729,9 +2756,13 @@ fn counted_tried(
 /// counts what the winner examined (RM-363). A write's trial runs the
 /// filters itself ([`trial_can_run_filters`]), an index intersection among
 /// its candidates included (RM-363): it is not given every match first,
-/// which would read them all before the first write.
+/// which would read them all before the first write. A write under a sort
+/// is of one document, and is tried over every match, as a sorted `find` is.
 fn tries_write(ask: &Ask, planned: Planned) -> bool {
     match planned {
+        Planned::Write { .. } if ask.sort.is_some_and(|s| !s.is_empty()) => {
+            ask.hint.is_none() && !mentions_geo(ask.filter)
+        }
         Planned::Write { .. } => trial_can_run_filters(ask),
         Planned::Distinct(_) | Planned::Count { .. } => !mentions_geo(ask.filter),
     }
@@ -2816,8 +2847,9 @@ fn tried_by_cache(
     // A trial that cannot run the filters itself (an index intersection
     // among the candidates, an `$expr`) is given every match, as a
     // `find`'s is ([`tried`]); a write's runs them, an intersection
-    // included ([`tries_write`]).
-    let rows = if trial_runs_filters(&ask, query, catalog) || write {
+    // included, but for one under a sort ([`tries_write`]).
+    let runs_filters = write && trial_can_run_filters(&ask);
+    let rows = if runs_filters || trial_runs_filters(&ask, query, catalog) {
         None
     } else {
         match storage.matching_rows(
@@ -2855,16 +2887,9 @@ fn tried_by_cache(
         });
     }
     // A rooted `$or`'s branches are tried one by one and their results
-    // dropped. A write's query has no limit without a sort, and a contested
-    // one has none here ([`trial_can_run_filters`]), so its trial asks for
-    // as much as any other, a `findAndModify`'s included.
-    let buffer = (!subplanned(write_read(&plan))).then(|| {
-        let need = plan::trial_need(&Query {
-            limit: if write { 0 } else { query.limit },
-            ..query.clone()
-        });
-        trial_buffer(&trial, need)
-    });
+    // dropped.
+    let buffer =
+        (!subplanned(write_read(&plan))).then(|| trial_buffer(&trial, plan::trial_need(query)));
     Ok(Some((plan, buffer)))
 }
 
@@ -2902,6 +2927,10 @@ pub(crate) struct PendingRead {
     summary: String,
     started_ms: i64,
     profiled: bool,
+    /// What the trial of a contested plan left buffered, read by the first
+    /// pull, before the first write; and whether the write upserts.
+    buffer: Option<TrialBuffer>,
+    upsert: bool,
 }
 
 /// The read below a write's UPDATE or DELETE stage.
@@ -2910,6 +2939,30 @@ fn write_read(plan: &Node) -> &Node {
         Node::Update(input) | Node::Delete { input, .. } => input.as_ref(),
         other => other,
     }
+}
+
+/// Read what the trial of a write's contested plan, whose read is `read`,
+/// left buffered, before the write takes its first document.
+fn buffer_write_trial(
+    stream: &mut super::stream::Stream,
+    storage: &dyn Storage,
+    read: &Node,
+    buffer: TrialBuffer,
+    upsert: bool,
+    batched: bool,
+) -> Result<(), StorageError> {
+    stream.buffer_trial(
+        storage,
+        buffer.results,
+        buffer.ended,
+        buffer.cached.then_some(read),
+    )?;
+    if batched {
+        stream.works_to_end();
+    } else {
+        stream.ends_with_trial(upsert);
+    }
+    Ok(())
 }
 
 /// The documents a write takes ([`pinned`]).
@@ -3068,6 +3121,8 @@ pub(crate) fn write_selection(
                 summary,
                 started_ms,
                 profiled,
+                buffer,
+                upsert,
             })),
         }));
     }
@@ -3076,15 +3131,7 @@ pub(crate) fn write_selection(
     // first, it counts what the winner examined in it (RM-363).
     if let Some(buffer) = buffer {
         let _active = secantus_core::collation::activate(ask.collation);
-        stream.buffer_trial(
-            storage,
-            buffer.results,
-            buffer.ended,
-            buffer.cached.then_some(read),
-        )?;
-        if !upsert {
-            stream.ends_with_trial();
-        }
+        buffer_write_trial(&mut stream, storage, read, buffer, upsert, false)?;
     }
     let tried_at = (profiled && buffer.is_some()).then(|| stream.works(read));
     let batch = stream.next_batch(storage, 1, usize::MAX)?;

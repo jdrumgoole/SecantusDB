@@ -823,48 +823,38 @@ These are explicit non-goals. Don't add them without a reason.
       mongod's plan counts its keys and documents examined, and since
       RM-359 its profile entry carries its stages (`execStats`); these do
       neither:
-      - a read two or more plans could serve, which mongod chooses by
-        trial, other than a `find`'s or an `aggregate`'s: an update's under
-        a sort, and a `findAndModify`'s (a contested `update` sorted by
-        `{_id: -1}` counts none, where mongod 8.2.11's WRITE line counts
-        the 7 keys its winner walked: `order::trial_can_run_filters`
-        declines a sort; since 2026-11-29 a `distinct`'s, a `count`'s and a
-        write of many's, an index intersection among its candidates
-        included, run their trial through the plan cache and count what
-        the winner examined, and since 2026-11-30 an unsorted write of
-        one's, its `execStats` included). A contested write of many's
-        `execStats` still counts its trial's works in the UPDATE or DELETE
-        (101 where mongod's does 40, one per result its trial buffered) and
-        shows no CACHED_PLAN: its pending read is not given the trial's
-        buffer (`Stream::buffer_trial`), as a write of one's is. mongod counts what the winner examined in its trial, and
-        since RM-349 a `find` and an `aggregate` (one that streams, sorts
-        or, since 2026-11-17, groups what its `$match` reads, and since
-        2026-11-29 what a `$match` and a `$skip` / `$limit` read, the read
-        bounded by the limit as mongod's LIMIT stops it) run the
-        winner after its trial's buffer and count as mongod's do; the
-        other readers still decline a contested plan
-        (`order::stream_plan`);
-      - a read of a time-series collection made whole: under a
-        `$group` (since 2026-11-18 a `$group` on the
-        meta field that only counts, which mongod runs over the buckets,
-        counts as mongod's does, and since 2026-11-18 one on a constant,
-        `count_documents`'s, a `$count` stage, and since 2026-11-27 a `$group`
-        after a `$match` on a measurement field, which mongod runs in SBE,
-        and since 2026-11-28 one after a `$match` on the meta field, which
-        mongod reads through the bounded scan of its index over the buckets,
-        keys counted), an inclusion `$project` (RM-456), a hint or a
-        collation. mongod
-        counts the buckets its cursor stage buffered (five of five for a
-        sorted `find`). Since RM-455 a `find` is the aggregation mongod
-        converts it to, and counts where a time-series `aggregate` streams,
-        and since 2026-11-17 under a `$sort`.
-      (Since 2026-11-28 a `find`'s `$geoWithin` / `$geoIntersects` counts
-      what `explain`'s run of its plan examines, and a `find`'s `$near` also
-      its density estimator's last scan, as mongod's do. A `$text` read is
-      out of scope with text search, §4.)
-      Measured 2026-10-27, 2026-11-07, 2026-11-10, 2026-11-13, 2026-11-28, 2026-11-29 and 2026-11-30.
+      - an unsorted write whose filter holds an `$expr` and whose plan
+        mongod chooses by trial: mongod 8.2.11 counts 100 keys and
+        documents, this server none. `order::trial_can_run_filters`
+        declines it, as the filters a write's trial runs itself are not
+        given the `$expr`'s variables; giving it every match first would
+        read them all before the first write (RM-390). (Contested
+        writes under a sort count as mongod's do, an `$expr`'s included, and
+        so do unsorted ones without an `$expr`, their `execStats` included,
+        in the shapes `test_a_contested_*` compares. Contested geo and
+        hinted writes are still declined, and not compared);
+      - a time-series read under a hint: mongod reads one of five buckets
+        through a hinted `m_1_t_1` and all five, with no key, under
+        `$natural`; this server counts five keys and five documents for
+        both;
+      - a time-series `$group` over the measurements with no `$match`
+        (`{_id: "$m", s: {$sum: "$v"}}`): mongod counts the five buckets,
+        this server none. (A `$group` mongod runs over the buckets, one on
+        a constant, and one after a `$match` count as mongod's do.)
+      (A `$text` read is out of scope with text search, §4.)
+      Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_sorted_update_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_contested_write_of_many_works_past_its_trial
+      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_expr_write_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_hinted_time_series_read_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_time_series_group_of_measurements_counts_what_it_examined
+- [ ] **A SORT_MERGE of an `$or`'s branches counts no duplicates tested.**
+      mongod 8.2.11's tests every result it merges for an `$or`, over plain
+      indexes too (`dupsTested: 35, dupsDropped: 5`); this server says 0 and
+      0, in `explain`'s `executionStats` and a profile entry's `execStats`,
+      a write's included. `stream::Merge` and `trial.rs` take the flag from
+      whether a child reads a multikey index, which is right for the scans
+      mongod explodes an `$in` into (0 and 0 there) and not for an `$or`:
+      the plan's `SortMerge` does not say which it is. Measured 2026-11-30.
+      Backlog-ID: RM-913
+      Verify: tests/backlog/test_rm_355_364.py::test_a_sort_merge_of_an_or_tests_for_duplicates
 - [ ] **A write's `Slow query` lines say how its plan was chosen in the
       wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
       `fromPlanCache` on the WRITE line of a contested update or delete and
@@ -914,19 +904,23 @@ These are explicit non-goals. Don't add them without a reason.
   list` (10735900, since 2026-11-28), FTDC's `Initializing full-time
   diagnostic data capture` (20625, since 2026-11-29), FCV's `current
   featureCompatibilityVersion value` (5853300, `"unset"` on a new store,
-  the stored version on a restart, since 2026-11-29), before it on a
-  restart `Updated wire specification` (4915702, since 2026-11-30: mongod
-  writes it there only when the store holds an FCV), `Clearing temp
+  the stored version on a restart, since 2026-11-29; `"8.2"` on a new
+  standalone), before it on a restart `Updated wire specification`
+  (4915702, since 2026-11-30: mongod writes it there only when the store
+  holds an FCV), `Clearing temp
   directory` (5071100, emptying `<dbpath>/_tmp` but its `spilldb`, since
   2026-11-29) and, last, `mongod
-  startup complete` (8423403). mongod writes about fifty more there that
+  startup complete` (8423403). Since 2026-11-30 it also writes the three lines of a
+  new store's first FCV (20459, the `setFCV` 5853300 and 4915702), on
+  `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
+  standalone. mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
   comes on `ReplCoord-0`) and the startup warnings 22120 (no access
   control) and 22140 (bound to localhost), and FTDC lines; nor the
-  `setFCV` 5853300 and then the 4915702 mongod writes on `ReplCoord-0` as
-  a new set is initiated (measured 2026-10-24,
+  other lines mongod writes on `ReplCoord-0` as a new set is initiated
+  (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -938,7 +932,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_a_new_set_reports_its_fcv_and_wire_specification
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_warns_that_access_control_is_off
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
