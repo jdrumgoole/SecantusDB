@@ -13,7 +13,10 @@
 //! `MakeObj` specs. An index-served `find` with no sort or projection is
 //! the `nlj` of a `FETCH` over an `IXSCAN` (`group.rs`'s `fetch_scan`,
 //! RM-543), under its skip and limit; with either it is not built (`None`), nor a
-//! sort on a path, nor a projection of a computed field or a `$` operator.
+//! projection of a `$` operator. A projection whose every field is
+//! computed, unsorted, from a top-level field, a constant or an `$add` of
+//! fields and numbers is built (`computed`, RM-543); any other computed
+//! one is not.
 //!
 //! The same plan is what mongod runs for a `distinct`, and for an
 //! `aggregate` whose stages it takes into the query, under
@@ -23,7 +26,7 @@
 //! a slot, then `makeBsonObj` over the record (measured 8.2.11,
 //! 2026-11-14).
 
-use super::expr::{BinOp, Expr, Slot, SpecField};
+use super::expr::{BinOp, Expr, Slot, SpecField, NULLISH_MASK};
 use super::group::{arg_of, scan, Arg, Front, Scanned, Slots};
 use super::stage::Stage;
 use super::Plan;
@@ -267,6 +270,248 @@ impl Projection {
     }
 }
 
+/// A computed field's value.
+enum Computed {
+    /// A top-level field or a constant.
+    Arg(Arg),
+    /// `$add` of top-level fields and numbers, at least one a field.
+    Add(Vec<Arg>),
+}
+
+/// A projection whose every field but `_id` is computed.
+struct ComputedProjection {
+    fields: Vec<(String, Computed)>,
+    keep_id: bool,
+    /// The projection node's `transformBy`.
+    transform_by: Document,
+}
+
+/// An argument's text in `transformBy`.
+fn described(arg: &Arg) -> Option<Bson> {
+    match arg {
+        Arg::Field(f) => Some(Bson::String(format!("${f}"))),
+        Arg::Const(c) => Some(Bson::Document(doc! { "$const": c.clone() })),
+        _ => None,
+    }
+}
+
+/// `spec` as a projection of computed fields. `None` for one that also
+/// includes a field (mongod's `MakeObjSpec` with `Add(n)`), computes
+/// `_id` or a path, or computes anything but a field, a constant or an
+/// `$add` of fields and numbers. mongod folds an `$add` of constants
+/// alone, and prints a null or an operator in one differently: not built.
+fn computed(spec: &Document) -> Option<ComputedProjection> {
+    let mut fields = Vec::new();
+    let mut keep_id = true;
+    let mut transform_by = Document::new();
+    for (name, v) in spec {
+        if name == "_id" {
+            keep_id = truth(v)?;
+            transform_by.insert("_id", keep_id);
+            continue;
+        }
+        if name.is_empty() || name.starts_with('$') || name.contains('.') {
+            return None;
+        }
+        let add = match v {
+            Bson::Document(d) if d.len() == 1 => d.get("$add"),
+            // A bare number, boolean or null is not an expression here.
+            Bson::Document(_) | Bson::String(_) => None,
+            _ => return None,
+        };
+        let (value, text) = match add {
+            Some(Bson::Array(items)) => {
+                let args: Vec<Arg> = items.iter().map(arg_of).collect::<Option<_>>()?;
+                let number = |c: &Bson| match c {
+                    Bson::Int32(_) | Bson::Int64(_) => true,
+                    Bson::Double(d) => d.is_finite(),
+                    _ => false,
+                };
+                let known = args.iter().all(|a| match a {
+                    Arg::Field(_) => true,
+                    Arg::Const(c) => number(c),
+                    _ => false,
+                });
+                if !known || !args.iter().any(|a| matches!(a, Arg::Field(_))) {
+                    return None;
+                }
+                let text: Vec<Bson> = args.iter().map(described).collect::<Option<_>>()?;
+                (Computed::Add(args), Bson::Document(doc! { "$add": text }))
+            }
+            Some(_) => return None,
+            None => {
+                let arg = arg_of(v)?;
+                let text = described(&arg)?;
+                (Computed::Arg(arg), text)
+            }
+        };
+        transform_by.insert(name.clone(), text);
+        fields.push((name.clone(), value));
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    if !spec.contains_key("_id") {
+        transform_by.insert("_id", true);
+    }
+    Some(ComputedProjection {
+        fields,
+        keep_id,
+        transform_by,
+    })
+}
+
+/// `exprs` joined by `||` as mongod's balanced tree: the first half, then
+/// the rest (three: `a || (b || c)`).
+fn balanced_or(exprs: &[Expr]) -> Option<Expr> {
+    match exprs {
+        [] => None,
+        [one] => Some(one.clone()),
+        _ => {
+            let (l, r) = exprs.split_at(exprs.len() / 2);
+            Some(Expr::bin(BinOp::LogicOr, balanced_or(l)?, balanced_or(r)?))
+        }
+    }
+}
+
+/// `$add`'s program: null when a field is null or missing, else the sum,
+/// once every field is a number or a date and at most one is a date.
+fn add_program(args: &[Arg], slot: &dyn Fn(&str) -> Option<Slot>) -> Option<Expr> {
+    let fail = |code: i32, text: &str| {
+        Expr::func(
+            "fail",
+            vec![
+                Expr::Const(Some(Bson::Int32(code))),
+                Expr::Const(Some(Bson::String(text.into()))),
+            ],
+        )
+    };
+    let int = |n: i32| Expr::Const(Some(Bson::Int32(n)));
+    let mut nullish = Vec::new();
+    let mut dates = Vec::new();
+    let mut values = Vec::new();
+    for arg in args {
+        match arg {
+            Arg::Field(f) => {
+                let x = Expr::Slot(slot(f)?);
+                nullish.push(Expr::fill_empty(
+                    Expr::TypeMatch(Box::new(x.clone()), NULLISH_MASK),
+                    Expr::Const(Some(Bson::Boolean(true))),
+                ));
+                dates.push(Expr::if_(
+                    Expr::func("isNumber", vec![x.clone()]),
+                    int(0),
+                    Expr::if_(
+                        Expr::func("isDate", vec![x.clone()]),
+                        int(1),
+                        fail(
+                            7157723,
+                            "only numbers and dates are allowed in an $add expression",
+                        ),
+                    ),
+                ));
+                values.push(x);
+            }
+            Arg::Const(c) => {
+                dates.push(int(0));
+                values.push(Expr::Const(Some(c.clone())));
+            }
+            _ => return None,
+        }
+    }
+    let sum = |v: Vec<Expr>| v.into_iter().reduce(|l, r| Expr::bin(BinOp::Add, l, r));
+    Some(Expr::if_(
+        balanced_or(&nullish)?,
+        Expr::null(),
+        Expr::if_(
+            Expr::bin(BinOp::Gt, sum(dates)?, int(1)),
+            fail(7157722, "only one date allowed in an $add expression"),
+            sum(values)?,
+        ),
+    ))
+}
+
+impl ComputedProjection {
+    /// The top-level fields the scan reads for it.
+    fn reads(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if self.keep_id {
+            out.insert("_id".to_string());
+        }
+        for (_, value) in &self.fields {
+            let args = match value {
+                Computed::Arg(a) => std::slice::from_ref(a),
+                Computed::Add(args) => args.as_slice(),
+            };
+            out.extend(args.iter().filter_map(|a| match a {
+                Arg::Field(f) => Some(f.clone()),
+                _ => None,
+            }));
+        }
+        out
+    }
+
+    /// As [`Projection::stage`]: a `project` binding each constant and
+    /// `$add` (none when every value is a field's slot), then one of
+    /// `newBsonObj`, `_id` first wherever the projection names it, both
+    /// the one node's (measured 8.2.11, 2026-11-29).
+    fn stage(
+        &self,
+        fields: &[(String, Slot)],
+        node: u32,
+        slots: &mut Slots,
+        input: Stage,
+        plan: Document,
+    ) -> Option<(Stage, Slot, Document)> {
+        let slot = |f: &str| fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
+        let mut binds = Vec::new();
+        let mut object = Vec::new();
+        let mut put = |name: &str, s: Slot| {
+            object.push(Expr::Const(Some(Bson::String(name.to_string()))));
+            object.push(Expr::Slot(s));
+        };
+        if self.keep_id {
+            put("_id", slot("_id")?);
+        }
+        for (name, value) in &self.fields {
+            let value = match value {
+                Computed::Arg(Arg::Field(f)) => {
+                    put(name, slot(f)?);
+                    continue;
+                }
+                Computed::Arg(Arg::Const(c)) => Expr::Const(Some(c.clone())),
+                Computed::Arg(_) => return None,
+                Computed::Add(args) => add_program(args, &slot)?,
+            };
+            let s = slots.next();
+            binds.push((s, value));
+            put(name, s);
+        }
+        let input = if binds.is_empty() {
+            input
+        } else {
+            Stage::Project {
+                node,
+                binds,
+                input: Box::new(input),
+            }
+        };
+        let result = slots.next();
+        let root = Stage::Project {
+            node,
+            binds: vec![(result, Expr::func("newBsonObj", object))],
+            input: Box::new(input),
+        };
+        let plan = doc! {
+            "stage": "PROJECTION_DEFAULT",
+            "planNodeId": node as i32,
+            "transformBy": self.transform_by.clone(),
+            "inputStage": plan,
+        };
+        Some((root, result, plan))
+    }
+}
+
 /// The plan for the `find` whose query is `front` and whose projection is
 /// `spec` (`None` or empty: none), over the collection whose UUID is `uuid`.
 pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Option<Plan> {
@@ -288,9 +533,21 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
             collation: None,
         });
     };
-    let p = projection(spec)?;
+    let p = projection(spec);
+    let c = match &p {
+        Some(_) => None,
+        None => Some(computed(spec)?),
+    };
     // One field kept: `newBsonObj` of the field the scan reads.
-    let read: BTreeSet<String> = p.single().map(|f| f.name.clone()).into_iter().collect();
+    let read: BTreeSet<String> = match &c {
+        Some(c) => c.reads(),
+        None => p
+            .as_ref()?
+            .single()
+            .map(|f| f.name.clone())
+            .into_iter()
+            .collect(),
+    };
     // The projection sits over the skip and under the limit: the scan
     // builds the skip, the limit goes on top here, so with both the skip
     // takes the first slot, the projection the next and the limit the
@@ -311,8 +568,10 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         query_plan,
     } = scan(&under, uuid, read, &mut slots)?;
     let node = under.nodes() + 1;
-    let (mut root, result, mut query_plan) =
-        p.stage(&fields, record, node, &mut slots, root, query_plan)?;
+    let (mut root, result, mut query_plan) = match &c {
+        Some(c) => c.stage(&fields, node, &mut slots, root, query_plan)?,
+        None => p?.stage(&fields, record, node, &mut slots, root, query_plan)?,
+    };
     if front.limit > 0 {
         let limit = slots.next();
         let at = (limit, front.limit);
@@ -847,6 +1106,41 @@ mod tests {
         )
     }
 
+    /// Computed projections, measured on mongod 8.2.11 2026-11-29.
+    #[test]
+    fn computed_projection_plans_are_mongods() {
+        let f = front(doc! {}, 0, 0);
+        let (slots, stages) = projected(&f, Some(doc! { "b": "$a", "a": "$b" }));
+        assert_eq!(slots, "$$RESULT=s6 env: {  }");
+        assert_eq!(
+            stages,
+            "[2] project [s6 = newBsonObj(\"_id\", s3, \"b\", s4, \"a\", s5)] \n\
+             [1] scan s1 s2 none none none none none none \
+             [s3 = _id, s4 = a, s5 = b] @\"u\" true false "
+        );
+        let (slots, stages) = projected(
+            &f,
+            Some(doc! { "z": { "$add": ["$x", "$y", "$w"] }, "_id": 0 }),
+        );
+        assert_eq!(slots, "$$RESULT=s7 env: {  }");
+        assert!(stages.contains(
+            "if ((typeMatch(s4, 1088) ?: true) || \
+             ((typeMatch(s5, 1088) ?: true) || (typeMatch(s3, 1088) ?: true))) \n"
+        ));
+        assert!(stages.contains("else ((s4 + s5) + s3) \n"));
+        // Shapes mongod prints in ways not built here.
+        for p in [
+            doc! { "y": 1, "z": { "$add": ["$x", 1] } },
+            doc! { "z": { "$add": [1, 2] } },
+            doc! { "z": { "$add": ["$x", null] } },
+            doc! { "z": { "$add": ["$x", { "$add": ["$y", 1] }] } },
+            doc! { "z": { "$multiply": ["$x", 2] } },
+            doc! { "z": "$x.y" },
+        ] {
+            assert!(build("u", &f, Some(&p)).is_none(), "{p}");
+        }
+    }
+
     /// The slot programs mongod 8.2.11 runs a `find` with under
     /// `queryFramework: "sbe"`, measured 2026-11-10.
     #[test]
@@ -1091,12 +1385,13 @@ mod tests {
             qp.get_document("transformBy").unwrap(),
             &doc! { "d": { "e": true, "f": true }, "y": true, "_id": true }
         );
-        // Not built: a computed field, a mixed spec, a path collision.
-        for spec in [
-            doc! { "d": 1, "d.e": 1 },
-            doc! { "y": "$x" },
-            doc! { "y": 1, "z": 0 },
-        ] {
+        // A field's value: the slot the filter reads too (measured 8.2.11,
+        // 2026-11-29).
+        let (slots, stages) = projected(&x1(), Some(doc! { "y": "$x" }));
+        assert_eq!(slots, "$$RESULT=s5 env: {  }");
+        assert!(stages.starts_with("[2] project [s5 = newBsonObj(\"_id\", s3, \"y\", s4)] \n"));
+        // Not built: a mixed spec, a path collision.
+        for spec in [doc! { "d": 1, "d.e": 1 }, doc! { "y": 1, "z": 0 }] {
             assert!(build("u", &x1(), Some(&spec)).is_none(), "{spec}");
         }
     }

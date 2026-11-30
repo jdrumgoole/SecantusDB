@@ -211,19 +211,23 @@ pub(crate) fn add(a: &Bson, b: &Bson) -> Value {
                 None => Double(x as f64 + y as f64),
             }
         }
-        (Decimal128(_), _) | (_, Decimal128(_)) => {
-            return secantus_core::expressions::evaluate(
-                &Document::new(),
-                &Bson::Document(bson::doc! { "$add": [
-                    { "$literal": a.clone() }, { "$literal": b.clone() }
-                ] }),
-                &secantus_core::vars::Vars::new(),
-            )
-            .ok()
-        }
+        (Decimal128(_), _) | (_, Decimal128(_)) => return core_add(a, b),
         _ if is_number(a) && is_number(b) => Double(as_f64(a)? + as_f64(b)?),
         _ => return None,
     })
+}
+
+/// `$add` of two values as the expression engine adds them: a decimal, or
+/// a date and a number.
+fn core_add(a: &Bson, b: &Bson) -> Value {
+    secantus_core::expressions::evaluate(
+        &Document::new(),
+        &Bson::Document(bson::doc! { "$add": [
+            { "$literal": a.clone() }, { "$literal": b.clone() }
+        ] }),
+        &secantus_core::vars::Vars::new(),
+    )
+    .ok()
 }
 
 fn as_i64(v: &Bson) -> Option<i64> {
@@ -413,7 +417,8 @@ impl Expr {
                                     p.checked_add(*q)
                                         .map_or(Bson::Int64(*p as i64 + *q as i64), Bson::Int32),
                                 ),
-                                _ => Some(Bson::Double(as_f64(&x)? + as_f64(&y)?)),
+                                (Bson::DateTime(_), _) | (_, Bson::DateTime(_)) => core_add(&x, &y),
+                                _ => add(&x, &y),
                             },
                             BinOp::Div => {
                                 let (p, q) = (as_f64(&x)?, as_f64(&y)?);
@@ -565,6 +570,9 @@ impl Expr {
             // mongod 8.2.11 too (measured 2026-11-28), so it is Nothing.
             "fail" => None,
             "isNumber" => args[0].eval(env).map(|v| Bson::Boolean(is_number(&v))),
+            "isDate" => args[0]
+                .eval(env)
+                .map(|v| Bson::Boolean(matches!(v, Bson::DateTime(_)))),
             // `mod(x, y)` (`genericMod`): the remainder with the dividend's
             // sign, in the wider of the two integer types, or `fmod` when
             // either is a double; a zero integer divisor is the command's

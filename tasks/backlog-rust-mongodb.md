@@ -1300,8 +1300,20 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       only at the next start (mongod's op observer reloads it).
       Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
       Backlog-ID: RM-418
+- [ ] **An `executionStats` explain of a `find` whose projection fails
+      reports success.** mongod 8.2.11 answers `executionSuccess: false`
+      with the error (`errorCode`, `errorMessage`), and the stages' counts
+      up to the document that failed (classic's also say `failed: true`,
+      SBE's have `closes: 0`, `isEOF: 0`); this server answers
+      `executionSuccess: true` and runs the plan over every document, in
+      both the classic and the SBE shape. To reproduce: `{z: {$add: ["$x",
+      1]}}` over `x` of 1, "s", 3 (code 14 classic, 7157723 SBE, each
+      `nReturned: 1`, `totalDocsExamined: 2`); the `find` itself fails
+      alike on both servers. Found 2026-11-29 working RM-543.
+      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_explain_reports_a_projection_that_fails
+      Backlog-ID: RM-898
 - [ ] **A `find` under `queryFramework: "sbe"` that is index-served with
-      a sort or projection, or projects a computed field, is
+      a sort or projection, or projects some computed fields, is
       explained in the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
       this server builds the slot program for a forward collection scan,
       and since 2026-11-29 for an index-served `find` with none of those
@@ -1320,10 +1332,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       (`PROJECTION_DEFAULT`, nested `MakeObj` specs), over the sort when
       sorted, and since 2026-11-29 a sort on a path (`traverseP` of each
       level, `getNonLeafSortKeyAsc` over an array; a path of three levels
-      or more only as the one key) (`explain/sbe/find.rs`). Also not
+      or more only as the one key), and since 2026-11-29 an unsorted
+      projection whose every field but `_id` is computed, each a top-level
+      field, a constant or an `$add` of fields and numbers
+      (`explain/sbe/find.rs`). Also not
       built: two sort keys under one root field (mongod's
-      `generateSortKey(SortSpec(...))`); a computed field in a
-      projection; a sorted projection of paths that keeps a sort key or
+      `generateSortKey(SortSpec(...))`); a computed field beside an
+      included one (measured: `MakeObjSpec([y, z = Add(0), _id], Closed,
+      NewObj, 0)`), under or over a sort (unmeasured), or of another
+      operator or a path, an `$add` with a null, a nested operator (a `let`
+      per operand, its frame 3) or constants alone (folded); a sorted projection of paths that keeps a sort key or
       keeps one field (unmeasured). For an `aggregate` (RM-542) the `$addFields`
       after its query are built when they set new top-level fields to
       constants or one field path; an `aggregate` whose query is sorted or
