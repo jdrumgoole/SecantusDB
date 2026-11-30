@@ -2670,7 +2670,12 @@ def test_a_contested_upsert_works_its_ended_plan_again(rust_mongo: Any, mongod_r
 
 
 def _same_runs(rust_mongo: Any, mongod_rs: Any, op: Any, runs: int) -> None:
-    got = _both(rust_mongo, mongod_rs, op, _many_matches)
+    # Each stage's saveState / restoreState is compared, so time-based
+    # yields are off on both servers: on a loaded CI runner, mongod 8.2.12
+    # yielded once in a 400-document update_many (saveState 1, where an
+    # unloaded run has 0; PR #3305, 2026-11-30).
+    with no_timed_yields(rust_mongo), no_timed_yields(mongod_rs):
+        got = _both(rust_mongo, mongod_rs, op, _many_matches)
     answers = {
         s: [
             (e.get("keysExamined"), e.get("docsExamined"), _timeless(e.get("execStats")))
