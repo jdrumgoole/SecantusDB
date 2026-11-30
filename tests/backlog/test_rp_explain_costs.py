@@ -454,6 +454,23 @@ _N10 = [
     "analyze n",
 ]
 
+# Tables of 1,000, 1,000 (keyed), 30 and 3,000 rows for the joins whose
+# VERBOSE lists follow the plan drawn (RP-966, RP-1059).
+_VERBOSE_CHAIN = [
+    "create table e (a int, b text)",
+    "insert into e select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze e",
+    "create table k (a int primary key, b text)",
+    "insert into k select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze k",
+    "create table s (a int, b text)",
+    "insert into s select g, 'v' || (g % 5) from generate_series(1, 30) g",
+    "analyze s",
+    "create table h (a int, b text)",
+    "insert into h select g, 'v' || (g % 13) from generate_series(1, 3000) g",
+    "analyze h",
+]
+
 # name: (item, setup, query, PostgreSQL 15.19's rows)
 SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # ------------------------------------------- RP-314 a single Seq Scan
@@ -3862,6 +3879,177 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on k",
             "  ->  Hash",
             "        ->  Seq Scan on e e2",
+        ],
+    ),
+    # Fixed (RP-1059, in part; a private PostgreSQL 15.20 cluster,
+    # 2026-11-30): VERBOSE drew the written chain, another plan than
+    # EXPLAIN's. A pair's list is its lower relation's columns first.
+    "explain verbose of a chain in the order the search picks": (
+        "RP-1059:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.a, t1.b, t1.a from e t0 join h t1 on t0.a = t1.a "
+        "join e t2 on t2.a = t0.a",
+        [
+            "Hash Join",
+            "  Output: t2.a, t1.b, t1.a",
+            "  Hash Cond: (t1.a = t0.a)",
+            "  ->  Hash Join",
+            "        Output: t1.b, t1.a, t2.a",
+            "        Hash Cond: (t1.a = t2.a)",
+            "        ->  Seq Scan on public.h t1",
+            "              Output: t1.a, t1.b",
+            "        ->  Hash",
+            "              Output: t2.a",
+            "              ->  Seq Scan on public.e t2",
+            "                    Output: t2.a",
+            "  ->  Hash",
+            "        Output: t0.a",
+            "        ->  Seq Scan on public.e t0",
+            "              Output: t0.a",
+        ],
+    ),
+    # The same, its pair a Merge Right Join: the index-ordered side its
+    # physical target list, the sorted one its needed columns.
+    "explain verbose of a chain over a merge right join": (
+        "RP-1059:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.a, t2.b, t1.a from e t0 join s t1 on t0.a = t1.a "
+        "left join k t2 on t1.a = t2.a",
+        [
+            "Hash Join",
+            "  Output: t2.a, t2.b, t1.a",
+            "  Hash Cond: (t0.a = t1.a)",
+            "  ->  Seq Scan on public.e t0",
+            "        Output: t0.a, t0.b",
+            "  ->  Hash",
+            "        Output: t1.a, t2.a, t2.b",
+            "        ->  Merge Right Join",
+            "              Output: t1.a, t2.a, t2.b",
+            "              Merge Cond: (t2.a = t1.a)",
+            "              ->  Index Scan using k_pkey on public.k t2",
+            "                    Output: t2.a, t2.b",
+            "              ->  Sort",
+            "                    Output: t1.a",
+            "                    Sort Key: t1.a",
+            "                    ->  Seq Scan on public.s t1",
+            "                          Output: t1.a",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a RIGHT JOIN in a chain.
+    "explain verbose of a right join atop an inner pair": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.b, t0.a, t2.a from h t0 join e t1 on t1.a = t0.a "
+        "right join k t2 on t2.a = t0.a",
+        [
+            "Hash Right Join",
+            "  Output: t2.b, t0.a, t2.a",
+            "  Inner Unique: true",
+            "  Hash Cond: (t0.a = t2.a)",
+            "  ->  Hash Join",
+            "        Output: t0.a",
+            "        Hash Cond: (t0.a = t1.a)",
+            "        ->  Seq Scan on public.h t0",
+            "              Output: t0.a, t0.b",
+            "        ->  Hash",
+            "              Output: t1.a",
+            "              ->  Seq Scan on public.e t1",
+            "                    Output: t1.a",
+            "  ->  Hash",
+            "        Output: t2.b, t2.a",
+            "        ->  Seq Scan on public.k t2",
+            "              Output: t2.b, t2.a",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a WHERE reduces a FULL JOIN,
+    # its relation's Filter, and the LEFT JOIN below it.
+    "explain verbose of a full join a where reduces in a chain": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.a, t2.b, t1.a from h t0 left join s t1 "
+        "on t0.a = t1.a full join s t2 on t1.a = t2.a where t2.b <> 'v1'",
+        [
+            "Hash Right Join",
+            "  Output: t2.a, t2.b, t1.a",
+            "  Hash Cond: (t1.a = t2.a)",
+            "  ->  Hash Join",
+            "        Output: t1.a",
+            "        Hash Cond: (t0.a = t1.a)",
+            "        ->  Seq Scan on public.h t0",
+            "              Output: t0.a, t0.b",
+            "        ->  Hash",
+            "              Output: t1.a",
+            "              ->  Seq Scan on public.s t1",
+            "                    Output: t1.a",
+            "  ->  Hash",
+            "        Output: t2.a, t2.b",
+            "        ->  Seq Scan on public.s t2",
+            "              Output: t2.a, t2.b",
+            "              Filter: (t2.b <> 'v1'::text)",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a FULL JOIN below an inner
+    # join whose ON is strict in one side.
+    "explain verbose of a full join an inner join above reduces": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t0.a from k t0 full join s t1 on t1.a = t0.a "
+        "join e t2 on t0.a = t2.a",
+        [
+            "Hash Left Join",
+            "  Output: t0.a",
+            "  Hash Cond: (t0.a = t1.a)",
+            "  ->  Hash Join",
+            "        Output: t0.a",
+            "        Inner Unique: true",
+            "        Hash Cond: (t2.a = t0.a)",
+            "        ->  Seq Scan on public.e t2",
+            "              Output: t2.a, t2.b",
+            "        ->  Hash",
+            "              Output: t0.a",
+            "              ->  Seq Scan on public.k t0",
+            "                    Output: t0.a",
+            "  ->  Hash",
+            "        Output: t1.a",
+            "        ->  Seq Scan on public.s t1",
+            "              Output: t1.a",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a RIGHT JOIN of two tables.
+    "explain verbose of a right join of two tables": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t1.b, t0.b from h t0 right join s t1 on t0.a = t1.a",
+        [
+            "Hash Right Join",
+            "  Output: t1.b, t0.b",
+            "  Hash Cond: (t0.a = t1.a)",
+            "  ->  Seq Scan on public.h t0",
+            "        Output: t0.a, t0.b",
+            "  ->  Hash",
+            "        Output: t1.b, t1.a",
+            "        ->  Seq Scan on public.s t1",
+            "              Output: t1.b, t1.a",
+        ],
+    ),
+    # Measured on that cluster: a WHERE the outer join's NULLs may pass is
+    # the join's `Filter`, its column in the list below.
+    "explain verbose of an outer join with a filter above it": (
+        "RP-966",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t1.b, t0.a from e t0 left join h t1 on t0.a = t1.a "
+        "where t1.b is null",
+        [
+            "Hash Right Join",
+            "  Output: t1.b, t0.a",
+            "  Hash Cond: (t1.a = t0.a)",
+            "  Filter: (t1.b IS NULL)",
+            "  ->  Seq Scan on public.h t1",
+            "        Output: t1.a, t1.b",
+            "  ->  Hash",
+            "        Output: t0.a",
+            "        ->  Seq Scan on public.e t0",
+            "              Output: t0.a",
         ],
     ),
     # Measured on PostgreSQL 15.19 (2026-11-18): a WHERE comparing two

@@ -48644,7 +48644,9 @@ impl PgHandler {
                 };
                 // A chain of three tables in the plan the join order search
                 // picks, each join's condition as it prints (RP-1059).
-                // VERBOSE's and ANALYZE's lists follow the written chain.
+                // VERBOSE plans nothing of its own: its lists follow the
+                // plan drawn (RP-966). ANALYZE's counts follow the written
+                // chain.
                 let mut chain_conds: Option<Vec<String>> = None;
                 // Its merge joins, drawn on the tree below.
                 let mut chain_merge: Option<explain::ChainMerges> = None;
@@ -48658,7 +48660,7 @@ impl PgHandler {
                         let mut written = explain::plan_tree(&inner, &chooser);
                         self.price_nested_outer_join(sel, &mut written, &options.join_conds)
                     };
-                    if !options.verbose && !options.analyze && !nested_priced() {
+                    if !options.analyze && !nested_priced() {
                         if let Some((s, conds, merge)) =
                             self.reorder_three_table_chain(sel, &options.join_conds)
                         {

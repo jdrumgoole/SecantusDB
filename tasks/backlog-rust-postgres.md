@@ -2072,28 +2072,35 @@ a regression test.
       a LEFT JOIN at any level of such a chain does too, each hashing its
       nullable relation alone: `VerboseChain::nullable`.) (Since 2026-11-18
       a FULL JOIN topping such a chain with no WHERE does too:
-      `VerboseChain::full`.) (Since 2026-11-18 so does a FULL JOIN at any
-      level below only outer joins, and a LEFT JOIN above or below one:
-      an outer join's ON reduces nothing below it.) Still the plain plan: a nested loop or merge
-      join in a chain, a RIGHT join in one (its plain plan matches over analysed tables
-      since 2026-11-28), a FULL JOIN
-      below an inner join (its plain plan differs too), a WHERE over a FULL JOIN (`... full join e e2
-      on e2.a = k.a where e.b <> 'x'` is reduced to a `Hash Left Join` on
-      PostgreSQL 15.19, `reduce_outer_joins`, whose plain plan matches here), a LEFT JOIN an inner ON above reduces to an inner one (its plain
-      plan matches since 2026-11-25), a WHERE on a LEFT JOIN's nullable side (its plain plan differs
-      too: `... left join e e2 on e2.a = k.a where e2.b <> 'x'` is reduced
-      and reordered on PostgreSQL 15.19, `where e2.b is null` a `Hash Right
-      Join` of `e2` and `k` under a Hash), and a WHERE conjunct
+      `VerboseChain::full`.) Since 2026-11-30 VERBOSE draws the plan the
+      join order search picks, as EXPLAIN does (it drew the written
+      chain, another plan), and one model prints every hash and merge
+      join of such a chain, or of two relations, in any order and of any
+      kind `reduce_outer_joins` leaves: RIGHT joins, FULL joins anywhere,
+      and a WHERE or an ON that reduces one (`VerboseChain::outer` is
+      `make_outerjoininfo`'s `min_lefthand` and `min_righthand`, whose
+      union is the `ojscope` an outer ON's columns are needed for; it
+      replaces `nullable` and `full`). Of 1,800 random chains of three
+      over analysed tables against a private PostgreSQL 15.20 cluster
+      (autovacuum off), 1,316 have PostgreSQL's plain plan; of those
+      1,272 now print its VERBOSE, 44 the plain plan and none a wrong
+      list (of the first 400: 297, of which 37, 215 and 45 before). Still
+      the plain plan: a WHERE the outer join's NULLs may pass (`... e
+      left join h on e.a = h.a where h.b is null`, the join's `Filter`,
+      its column needed up to it), in a pair or a chain; a nested loop in
+      a chain; a RIGHT join among four relations or more; a scan through
+      a bitmap or an Index Only Scan of any index but a one-column
+      primary key; and a WHERE conjunct
       reading two of its relations (`explain (verbose, costs off) select
       e.b, e2.b from e join k on e.a = k.a join e e2 on e2.a = e.a where
       e2.b <> k.b` on PostgreSQL 15.19 prints each node's `Output` and the
       `Join Filter` on the join below it; that query's plain plan also
-      joins in another order here, RP-1059). As of 2026-11-18 every
-      remaining shape probed has a plain plan that differs too, so each
+      joins in another order here, RP-1059). Of these, the filter
+      above an outer join has PostgreSQL's plain plan and waits on
+      nothing; the plain plans of the others named below differ too, so each
       waits on the item named: a WHERE conjunct reading two relations of a
       chain (RP-1059, all three pairings), a nested loop in a chain (RP-1059
-      for `where e.a < 5`); a RIGHT join's plain plan matches since
-      2026-11-28, so only its VERBOSE half is left. Work those first; the
+      for `where e.a < 5`). Work those first; the
       VERBOSE half then follows the chain's `Output` rules above. (Since
       2026-11-26 a join of two relations or a chain whose class a WHERE
       constant fixes, RP-1065's Nested Loops, prints every node's
@@ -2118,7 +2125,7 @@ a regression test.
       e.a`, still prints the plain plan, PostgreSQL 15.20 printing it
       as the join's `Join Filter` on the preserved side and an `Index
       Cond` or `Filter` on the nullable side's scan.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of an outer join with a filter above it]
       Backlog-ID: RP-966
 
 - [ ] **A three-way join over analysed tables is drawn in its written
@@ -2192,8 +2199,8 @@ a regression test.
       inner one, or a FULL one reduced to it, since 2026-11-26; each over
       analysed tables since 2026-11-28), a LEFT pair below a RIGHT join, a
       WHERE conjunct over two tables beside a RIGHT join, an ON that is
-      not plain column equalities, a join filter, and VERBOSE and ANALYZE,
-      whose lists follow the written chain.
+      not plain column equalities, a join filter, and ANALYZE, whose counts
+      follow the written chain.
       (5) costs: every node of a three-way chain prints `cost=0.00..0.00
       rows=0 width=0`; the search's estimates match PostgreSQL's
       (`83.58..123.68` for `select e.b, e2.b from e join k on e.a =
