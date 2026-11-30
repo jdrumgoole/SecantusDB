@@ -912,24 +912,34 @@ pub fn numeric_text_to_f64(text: &str) -> Option<f64> {
     }
 }
 
-/// Exact sum of numeric texts with PostgreSQL's `sum(numeric)` scale (the
-/// largest input scale). `None` if any input is not numeric.
-pub fn sum_numeric_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<Bson> {
-    let mut acc: Option<Dec> = None;
-    let mut non_finite: Option<String> = None;
-    for t in texts {
-        let canonical = canonical_numeric_text(t).ok()?;
+/// A running exact sum of numerics, as `sum(numeric)`'s transition state
+/// (`NumericAggState`) keeps one: the finite values' total at the largest
+/// scale added, and what the NaN and infinite ones make of it.
+#[derive(Debug, Clone, Default)]
+pub struct NumericSum {
+    finite: Option<Dec>,
+    non_finite: Option<String>,
+}
+
+impl NumericSum {
+    /// Add one value's text; `None`, adding nothing, if it is not numeric.
+    pub fn add(&mut self, text: &str) -> Option<()> {
+        let canonical = canonical_numeric_text(text).ok()?;
         if non_finite_class(&canonical).is_some() {
-            non_finite = Some(match (non_finite.as_deref(), canonical.as_str()) {
+            self.non_finite = Some(match (self.non_finite.as_deref(), canonical.as_str()) {
                 (Some("NaN"), _) | (_, "NaN") => "NaN".to_string(),
                 (Some(prev), cur) if prev != cur => "NaN".to_string(),
                 (_, cur) => cur.to_string(),
             });
-            continue;
+            return Some(());
         }
         let d = Dec::parse(&canonical)?;
-        acc = Some(match acc {
+        self.finite = Some(match self.finite.take() {
             None => d,
+            Some(mut a) if a.scale == d.scale => {
+                a.unscaled += d.unscaled;
+                a
+            }
             Some(a) => {
                 let scale = a.scale.max(d.scale);
                 Dec {
@@ -938,11 +948,26 @@ pub fn sum_numeric_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option
                 }
             }
         });
+        Some(())
     }
-    if let Some(nf) = non_finite {
-        return Some(numeric_bson(&nf));
+
+    /// The total; `None` when nothing was added.
+    pub fn total(&self) -> Option<Bson> {
+        if let Some(nf) = &self.non_finite {
+            return Some(numeric_bson(nf));
+        }
+        self.finite.as_ref().map(|d| numeric_bson(&d.render()))
     }
-    acc.map(|d| numeric_bson(&d.render()))
+}
+
+/// Exact sum of numeric texts with PostgreSQL's `sum(numeric)` scale (the
+/// largest input scale). `None` if any input is not numeric.
+pub fn sum_numeric_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<Bson> {
+    let mut sum = NumericSum::default();
+    for t in texts {
+        sum.add(t)?;
+    }
+    sum.total()
 }
 
 /// `i128` form of a rounded integer, for the fixed-width integer casts.
