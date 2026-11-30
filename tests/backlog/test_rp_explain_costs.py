@@ -145,6 +145,53 @@ _ANALYSED_THIRTY = _ANALYSED + [
     "analyze s",
 ]
 
+# Those, and two rows out of their key's order (RP-978).
+_ANALYSED_TWO = _ANALYSED + [
+    "create table s2 (a int, c text)",
+    "insert into s2 values (2, 'x'), (1, 'y')",
+    "analyze s2",
+]
+
+# Ten rows, a fifth of their keys NULL, and a thousand (RP-1299, RP-1483).
+_FEW_NULL_KEYS = [
+    "create table e (a int, b text)",
+    "insert into e select case when g % 5 = 0 then null else g end, 'v' || (g % 10)"
+    " from generate_series(1, 10) g",
+    "create table k (a int primary key, b text)",
+    "insert into k select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze e",
+    "analyze k",
+]
+
+# Ten rows of an indexed key from 2, and a thousand (RP-1480).
+_FEW_INDEXED_KEYS = [
+    "create table e (a int, b text)",
+    "insert into e select g + 1, 'v' || (g % 10) from generate_series(1, 10) g",
+    "create index e_a on e (a)",
+    "create table k (a int primary key, b text)",
+    "insert into k select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze e",
+    "analyze k",
+]
+
+
+def _indexed_pair(key: str) -> list[str]:
+    """An indexed `e.a` of `key`, `k`, and two rows of `s` out of their
+    key's order (RP-1481)."""
+    return [
+        "create table e (a int, b text)",
+        f"insert into e select {key}, 'v' || (g % 10) from generate_series(1, 1000) g",
+        "create table k (a int primary key, b text, c int)",
+        "insert into k select g, 'v' || (g % 10), g % 20 from generate_series(1, 1000) g",
+        "create table s (a int, c text)",
+        "insert into s select 3 - g, repeat('x', g % 50) from generate_series(1, 2) g",
+        "create index e_a on e (a)",
+        "analyze e",
+        "analyze k",
+        "analyze s",
+    ]
+
+
 # Three analysed tables of 20 and 3,000 rows, one with a second index
 # (RP-1059 (3)).
 _ANALYSED_TOP_MERGE = [
@@ -3910,10 +3957,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    ->  Seq Scan on p20 x",
         ],
     ),
-    # Measured as above (RP-1299): a merge join's side read through its
-    # index reads no column the index lacks, and is index-only.
+    # Measured as above (RP-1299, fixed): a merge join's side read through
+    # its index reads no column the index lacks, and is index-only; it
+    # printed as a plain Index Scan.
     "a two-table merge join reads an index-only side": (
-        "RP-1299",
+        "RP-1299:fixed",
         _ANALYSED_THIRTY,
         "explain (costs off) select k.a, s.c from k join s on k.a = s.a",
         [
@@ -15443,11 +15491,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on s  (cost=0.00..1.30 rows=30 width=4)",
         ],
     ),
-    # Still open: a LEFT join keyed on a column a B-tree of the pair's
-    # table leads with, where the pair could take a path parameterized by
-    # the preserved table, which is not weighed (RP-978).
+    # A LEFT join keyed on a column a B-tree of the pair's table leads
+    # with was not priced: the pair could take a path parameterized by the
+    # preserved table, which was not weighed (RP-978, fixed).
     "a nested join keyed on an indexed column under a left join": (
-        "RP-978",
+        "RP-978:fixed",
         _ANALYSED_THIRTY,
         "explain select * from s left join (e join k on k.a = e.a) on s.a = k.a",
         [
@@ -15461,6 +15509,188 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash  (cost=1.30..1.30 rows=30 width=20)",
             "        ->  Seq Scan on s  (cost=0.00..1.30 rows=30 width=20)",
         ],
+    ),
+    # Over two rows PostgreSQL 15.20 loops into the pair, its key table
+    # probed by the outer row: unpriced, and drawn as a hash join (RP-978,
+    # fixed).
+    "a left join loops into a pair probed by its key": (
+        "RP-978:fixed",
+        _ANALYSED_TWO,
+        "explain select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
+        [
+            "Nested Loop Left Join  (cost=8.30..44.62 rows=2 width=20)",
+            "  ->  Seq Scan on s2  (cost=0.00..1.02 rows=2 width=6)",
+            "  ->  Hash Join  (cost=8.30..25.94 rows=1 width=14)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.29..8.29 rows=1 width=7)",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "                    Index Cond: (a = s2.a)",
+        ],
+    ),
+    # Its target lists, the probe's column prefixed (RP-978, fixed).
+    "verbose of a left join looping into a pair probed by its key": (
+        "RP-978:fixed",
+        _ANALYSED_TWO,
+        "explain (verbose, costs off)"
+        " select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
+        [
+            "Nested Loop Left Join",
+            "  Output: s2.a, s2.c, e.a, e.b, k.a, k.b",
+            "  ->  Seq Scan on public.s2",
+            "        Output: s2.a, s2.c",
+            "  ->  Hash Join",
+            "        Output: e.a, e.b, k.a, k.b",
+            "        Inner Unique: true",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.a, e.b",
+            "        ->  Hash",
+            "              Output: k.a, k.b",
+            "              ->  Index Scan using k_pkey on public.k",
+            "                    Output: k.a, k.b",
+            "                    Index Cond: (k.a = s2.a)",
+        ],
+    ),
+    # That plan's rows come in the outer table's order; they came in the
+    # hash right join's, 1 then 2 (RP-978, fixed).
+    "rows of a left join looping into a pair keep the outer order": (
+        "RP-978:fixed",
+        _ANALYSED_TWO,
+        "select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
+        [
+            "2",
+            "1",
+        ],
+    ),
+    # A merge join's presorted input priced as an index-only scan was
+    # drawn as an Index Scan (RP-1299, fixed).
+    "a presorted merge join input is read index-only": (
+        "RP-1299:fixed",
+        _FEW_NULL_KEYS,
+        "explain select e.b from e join k on k.a = e.a",
+        [
+            "Merge Join  (cost=1.54..2.08 rows=8 width=3)",
+            "  Merge Cond: (k.a = e.a)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=4)",
+            "  ->  Sort  (cost=1.27..1.29 rows=10 width=7)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..1.10 rows=10 width=7)",
+        ],
+    ),
+    # So was one under a LEFT join's hash (RP-1299, fixed).
+    "a merge under a left join's hash reads an index-only side": (
+        "RP-1299:fixed",
+        [
+            "create table i3000 (a int primary key, b int, c text)",
+            "create index i3000_b on i3000 (b)",
+            "insert into i3000 select g, g % 50, 'c' || (g % 17) from generate_series(1, 3000) g",
+            "create table s30 (a int, b int, c text)",
+            "insert into s30 select g, g % 7 + g, 'x' from generate_series(1, 30) g",
+            "create table n300 (a int, b int, c text)",
+            "insert into n300 select g, g % 40, 'y' from generate_series(1, 300) g",
+            "analyze i3000",
+            "analyze s30",
+            "analyze n300",
+        ],
+        "explain select z.a, y.c from i3000 x join s30 y on x.a = y.b"
+        " right join n300 z on z.b = y.a",
+        [
+            "Hash Left Join  (cost=4.42..12.80 rows=300 width=6)",
+            "  Hash Cond: (z.b = y.a)",
+            "  ->  Seq Scan on n300 z  (cost=0.00..5.00 rows=300 width=8)",
+            "  ->  Hash  (cost=4.05..4.05 rows=30 width=6)",
+            "        ->  Merge Join  (cost=2.32..4.05 rows=30 width=6)",
+            "              Merge Cond: (x.a = y.b)",
+            "              ->  Index Only Scan using i3000_pkey on i3000 x"
+            "  (cost=0.28..109.28 rows=3000 width=4)",
+            "              ->  Sort  (cost=2.04..2.11 rows=30 width=10)",
+            "                    Sort Key: y.b",
+            "                    ->  Seq Scan on s30 y  (cost=0.00..1.30 rows=30 width=10)",
+        ],
+    ),
+    # Its matched tuples ignored the keys' NULL fraction, so it cost too
+    # much (RP-1483, fixed).
+    "a presorted merge join counts its keys' nulls": (
+        "RP-1483:fixed",
+        _FEW_NULL_KEYS,
+        "explain select * from e join k on k.a = e.a",
+        [
+            "Merge Join  (cost=1.54..2.08 rows=8 width=14)",
+            "  Merge Cond: (k.a = e.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=1.27..1.29 rows=10 width=7)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..1.10 rows=10 width=7)",
+        ],
+    ),
+    # Still open: its startup is 1.54 here (RP-1480).
+    "a merge join sorting an indexed side starts after the rows it skips": (
+        "RP-1480",
+        _FEW_INDEXED_KEYS,
+        "explain select * from e join k on k.a = e.a",
+        [
+            "Merge Join  (cost=1.59..2.19 rows=10 width=14)",
+            "  Merge Cond: (k.a = e.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=1.27..1.29 rows=10 width=7)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..1.10 rows=10 width=7)",
+        ],
+    ),
+    # Still open: the pair read in its key's order is weighed, not drawn
+    # (RP-978).
+    "a merge right join over a nested loop in its key's order": (
+        "RP-978",
+        _ANALYSED_THIRTY,
+        "explain select s.c, e.b from s left join (k join e on k.b = e.b) on s.a = k.a",
+        [
+            "Merge Right Join  (cost=2.31..506.63 rows=3000 width=19)",
+            "  Merge Cond: (k.a = s.a)",
+            "  ->  Nested Loop  (cost=0.28..15060.77 rows=100000 width=7)",
+            "        Join Filter: (k.b = e.b)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=3)",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=2.04..2.11 rows=30 width=20)",
+            "        Sort Key: s.a",
+            "        ->  Seq Scan on s  (cost=0.00..1.30 rows=30 width=20)",
+        ],
+    ),
+    # Still open: no counts below the loop (RP-978).
+    "analyze of a nested loop into a parameterized hash join": (
+        "RP-978",
+        _ANALYSED_TWO,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
+        [
+            "Nested Loop Left Join (actual rows=2 loops=1)",
+            "  ->  Seq Scan on s2 (actual rows=2 loops=1)",
+            "  ->  Hash Join (actual rows=1 loops=2)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e (actual rows=1000 loops=2)",
+            "        ->  Hash (actual rows=1 loops=2)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 9kB",
+            "              ->  Index Scan using k_pkey on k (actual rows=1 loops=2)",
+            "                    Index Cond: (a = s2.a)",
+        ],
+    ),
+    # Still open: 1 then 2 here (RP-1481).
+    "rows of a left join into a pair of index scans keep the outer order": (
+        "RP-1481",
+        _indexed_pair("g % 50 + 1"),
+        "select * from s left join (e join k on k.a = e.a and e.b = 'v3') on s.a = k.a",
+        [
+            "2",
+            "1",
+        ],
+    ),
+    # Still open: 1, 2, 1 here (RP-1481). Each row of 1 matches 334 rows.
+    "rows of a merge right join over a nested loop come in key order": (
+        "RP-1481",
+        _indexed_pair("case when g % 3 = 0 then 1 else g end"),
+        "select * from s left join (e join k on k.c = e.a) on s.a = k.a",
+        ["1"] * 334 + ["2"],
     ),
     # ANALYZE's counts below a Hash Right Join probing with the pair's
     # nested loop, which printed no actual block below its top (RP-978,

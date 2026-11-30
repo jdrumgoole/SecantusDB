@@ -951,10 +951,46 @@ impl PgHandler {
             ));
             sides.push((a, b));
         }
-        let choice = top.cheapest(None, rows3?)?;
+        let mut choice = top.cheapest(None, rows3?)?;
         let c = &combos[choice.combo];
         let p = &pairs[c.pair];
         let rel = &rels[c.pair];
+        // A LEFT join to the pair as a nested loop into it parameterized by
+        // its row (RP-978), as EXPLAIN draws it: the preserved table outer,
+        // and for each row the pair's other table probing its key table
+        // hashed.
+        let mut param_first = None;
+        if right2 {
+            let key = if alias_of(&c.pair_key) == bases[p.a].alias {
+                p.a
+            } else {
+                p.b
+            };
+            let key_first = key == p.a;
+            let pair_key = if key_first { &p.a_key } else { &p.b_key };
+            if let (Some(x), Some(y), Some(s), Some(k)) = (
+                key_side(p.a, &p.a_key)?.1,
+                key_side(p.b, &p.b_key)?.1,
+                key_side(c.base, &c.base_key)?.1,
+                key_side(key, &c.pair_key)?.1,
+            ) {
+                if crate::scan_estimate::AnalysedSide::nested_param_loop(
+                    (&x, &y),
+                    &s,
+                    &k,
+                    key_first,
+                    *pair_key == c.pair_key,
+                ) {
+                    choice.method = JoinMethod::Other;
+                    choice.hash = false;
+                    param_first = Some(if key_first {
+                        JoinMethod::HashOuterB
+                    } else {
+                        JoinMethod::Other
+                    });
+                }
+            }
+        }
         // The pair runs in its key order when the top merge join reads it
         // unsorted.
         let pair_unsorted = match choice.method {
@@ -978,6 +1014,15 @@ impl PgHandler {
             (rel.keyed.as_ref()?, rel.keyed_material)
         } else {
             (&rel.total, rel.total_material)
+        };
+        let param_pair = param_first.map(|method| JoinChoice {
+            method,
+            hash: true,
+            ..rel.total
+        });
+        let (first, first_material) = match &param_pair {
+            Some(pair) => (pair, None),
+            None => (first, first_material),
         };
         // A merge join's tables read through the index leading with each
         // key (an analysed table's; one never analysed has none drawn).

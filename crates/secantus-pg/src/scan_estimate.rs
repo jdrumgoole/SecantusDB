@@ -2566,8 +2566,10 @@ impl PgHandler {
     /// index of that table gives a base relation's paths -- a join
     /// relation is never proven unique (`rel_supports_distinctness`), and
     /// none of its paths is an index scan. A key a B-tree of its table
-    /// leads with could make a path of the joined relation parameterized
-    /// by the other side, which is not modelled: `None`.
+    /// leads with can make a path of the joined relation parameterized by
+    /// the other side, or one in the key's order, which are not weighed
+    /// here: `None`, but where `rel.weighed` says they were
+    /// ([`Self::nested_pair_plan`]).
     pub(crate) fn hash_join_estimate_over(
         &self,
         sel: &secantus_pgplan::Select,
@@ -2598,7 +2600,7 @@ impl PgHandler {
                 .all(|f| *f == p.field);
             self.mark_key_only(&mut h, key_only);
             if let Some(rel) = over.filter(|r| r.alias == p.alias) {
-                if h.key_indexed || p.key_expr.is_some() {
+                if (h.key_indexed && !rel.weighed) || p.key_expr.is_some() {
                     return None;
                 }
                 rel.stand_in(&mut h);
@@ -2647,6 +2649,89 @@ impl PgHandler {
         let mut est = hash_join_of(priced(&a)?, priced(&b)?, &more, left_join, false, filter)?;
         est.2 .3 += target_width;
         Some(est)
+    }
+
+    /// The plan of `s LEFT JOIN (x JOIN y)` whose ON reads the pair's key
+    /// table through a column a B-tree leads with (RP-978), as
+    /// `standard_join_search` weighs it: the pair's whole pathlist first --
+    /// that table read whole in the index's order or probed by `s`'s key
+    /// beside its other scans, a path still needing `s` kept as `s` is the
+    /// outer join's (`param_source_rels`) -- then `s` joined to every path
+    /// of it. `pair` is the inner join's statement, `top` the LEFT join's
+    /// with the pair standing as its key's table, and `rel` the pair as
+    /// priced alone.
+    ///
+    /// `None` where a part is not modelled, or the plan is one not drawn:
+    /// a merge join of either level, a nested loop in the pair. A clause's
+    /// selectivity here is its keys' distinct counts', so a clause whose
+    /// MCV lists say otherwise is declined, as is a pair whose cheapest
+    /// path is not the one `rel` was priced with.
+    pub(crate) fn nested_pair_plan(
+        &self,
+        pair: &secantus_pgplan::Select,
+        top: &secantus_pgplan::Select,
+        rel: &JoinedRel,
+    ) -> Option<NestedPairPlan> {
+        let plain = |f: &JoinFilterCost| f.count == 0 && f.pushed_selectivity == 1.0;
+        let (a, b, more, filter, left, _, full) = self.joined_sides_of(pair, false)?;
+        if left || full || !more.is_empty() || !plain(&filter) {
+            return None;
+        }
+        let (s, k, more, filter, left, target_width, _) = self.joined_sides_of(top, false)?;
+        if !left || !more.is_empty() || !plain(&filter) || k.alias != rel.alias {
+            return None;
+        }
+        if [&a, &b, &s, &k]
+            .iter()
+            .any(|p| p.key_expr.is_some() || !p.exprs.is_empty())
+        {
+            return None;
+        }
+        let key_first = a.alias == rel.alias;
+        let pair_key = if key_first { &a } else { &b };
+        let side = |p: &JoinedSide, field: &str, read: &[String]| -> Option<HashSide> {
+            if filter_names(&p.filter, field) {
+                return None;
+            }
+            let mut h = self.hash_side_with(&p.table, &p.filter, &[], field, read, &p.above)?;
+            self.mark_key_only(&mut h, read.iter().all(|f| f == field));
+            (!h.one_row && h.index.is_none() && !h.no_stats && !h.default_nd).then_some(h)
+        };
+        let (ha, hb) = (side(&a, &a.field, &a.read)?, side(&b, &b.field, &b.read)?);
+        let hs = side(&s, &s.field, &s.read)?;
+        // The key table under the LEFT join's key, its scan reading what
+        // the pair needs of it.
+        let hk = side(pair_key, &k.field, &pair_key.read)?;
+        let same_key = pair_key.field == k.field;
+        let found = nested_search(&ha, &hb, &hs, &hk, (key_first, same_key), rel.est.3)?;
+        if found.pair.2 != rel.est.2 || (found.pair.1 - rel.est.1).abs() > 1e-6 {
+            return None;
+        }
+        let (won, inner, key_path) = match found.plan {
+            NestedPlan::Hash { total } => return Some(NestedPairPlan::Hash { total }),
+            NestedPlan::Param { top, pair, key } => (top, pair, key),
+        };
+        let h_other = if key_first { &hb } else { &ha };
+        Some(NestedPairPlan::Param(Box::new(ParamPair {
+            preserved: hs.scan,
+            other: h_other.scan,
+            key: (key_path.0, key_path.1, key_path.2, hk.scan.3),
+            pair: (inner.0, inner.1, inner.2, rel.est.3),
+            top: (won.0, won.1, won.2, hs.above + rel.above + target_width),
+            key_left: key_first,
+            scan: ParamScan {
+                index: hk.key_index_name.clone()?,
+                alias: rel.alias.clone(),
+                column: k
+                    .key
+                    .rsplit(secantus_pgplan::joins::SEP)
+                    .next()?
+                    .to_string(),
+                index_only: hk.key_only_read,
+                read: Vec::new(),
+                memoize: None,
+            },
+        })))
     }
 
     /// The two sides of an inner join of two stored tables planned as
@@ -4400,7 +4485,7 @@ impl PgHandler {
         cleared.order.clear();
         let (_, _, _, pick, _) = self.hash_join_estimate(&cleared)?;
         match pick {
-            JoinPick::Merge { b_outer, plan }
+            JoinPick::Merge { b_outer, plan, .. }
                 if !(b_outer && *kind == JoinKind::Left)
                     && (suffix.is_empty() || !(plan.presorted.0 || plan.presorted.1)) =>
             {
@@ -9946,6 +10031,9 @@ pub(crate) struct JoinedRel {
     /// The width of what it passes above that join: the columns the query
     /// reads (`build_joinrel_tlist` of the join above).
     pub(crate) above: i64,
+    /// Its paths over an index leading with its key were weighed, and the
+    /// hash join over its cheapest path kept ([`PgHandler::nested_pair_plan`]).
+    pub(crate) weighed: bool,
 }
 
 impl JoinedRel {
@@ -9962,6 +10050,31 @@ impl JoinedRel {
         h.key_index_name = None;
         h.key_only_read = false;
     }
+}
+
+/// [`PgHandler::nested_pair_plan`]'s answer.
+pub(crate) enum NestedPairPlan {
+    /// A hash join, either side hashed, of the pair's cheapest path and the
+    /// preserved table: priced as two tables are, at this total.
+    Hash { total: f64 },
+    /// A nested loop of the preserved table into the pair parameterized by
+    /// its row.
+    Param(Box<ParamPair>),
+}
+
+/// The pair probed by the preserved table's key: its other table hash
+/// joined to the key table's index scan (hashed), each node's estimate one
+/// run's, as PostgreSQL prints it.
+pub(crate) struct ParamPair {
+    pub(crate) preserved: Estimate,
+    pub(crate) other: Estimate,
+    pub(crate) key: Estimate,
+    pub(crate) pair: Estimate,
+    pub(crate) top: Estimate,
+    /// The key table is the pair's left one.
+    pub(crate) key_left: bool,
+    /// The key table's index scan.
+    pub(crate) scan: ParamScan,
 }
 
 /// One analysed side of the three-table join search (RP-1059,
@@ -9989,6 +10102,38 @@ impl AnalysedSide {
     pub(crate) fn ordered_index(&self) -> Option<(String, bool)> {
         self.hash.key_index.as_ref()?;
         Some((self.hash.key_index_name.clone()?, self.hash.key_only_read))
+    }
+
+    /// Whether the LEFT join of `s` to the pair of `a` and `b` runs as the
+    /// nested loop [`nested_search`] finds; `key` is the pair's table its
+    /// clause reads, under that clause.
+    pub(crate) fn nested_param_loop(
+        (a, b): (&AnalysedSide, &AnalysedSide),
+        s: &AnalysedSide,
+        key: &AnalysedSide,
+        key_first: bool,
+        same_key: bool,
+    ) -> bool {
+        let width = a.hash.scan.3 + b.hash.scan.3;
+        let sides = [a, b, s, key];
+        if sides.iter().any(|x| x.hash.index.is_some()) {
+            return false;
+        }
+        let found = nested_search(
+            &a.hash,
+            &b.hash,
+            &s.hash,
+            &key.hash,
+            (key_first, same_key),
+            width,
+        );
+        matches!(
+            found,
+            Some(NestedSearch {
+                plan: NestedPlan::Param { .. },
+                ..
+            })
+        )
     }
 
     /// `mergejoinscansel` of a merge join of this key with `other`'s:
@@ -10689,8 +10834,17 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         } => {
             let b_outer = matches!(best.method, JoinMethod::MergeFullB { .. });
             let plan = rel.merge_plan(&best, &ra, &rb, false)?;
+            let (first, second) = if b_outer { (&b, &a) } else { (&a, &b) };
+            let index_only = (
+                plan.presorted.0 && first.key_only_read,
+                plan.presorted.1 && second.key_only_read,
+            );
             (
-                JoinPick::Merge { b_outer, plan },
+                JoinPick::Merge {
+                    b_outer,
+                    plan,
+                    index_only,
+                },
                 b_outer,
                 (a_by_index, b_by_index),
             )
@@ -11267,6 +11421,7 @@ fn hash_join_of_with(
             JoinPick::Merge {
                 b_outer: false,
                 plan: m_a,
+                index_only: (false, false),
             },
             (m_a.startup, m_a.total),
         ));
@@ -11277,6 +11432,7 @@ fn hash_join_of_with(
             JoinPick::Merge {
                 b_outer: true,
                 plan: m_b,
+                index_only: (false, false),
             },
             (m_b.startup, m_b.total),
         ));
@@ -11480,7 +11636,14 @@ fn hash_join_of_with(
                 first.scan,
                 second.scan,
                 (plan.startup, plan.total, rows, width),
-                JoinPick::Merge { b_outer, plan },
+                JoinPick::Merge {
+                    b_outer,
+                    plan,
+                    index_only: (
+                        plan.presorted.0 && first.key_only_read,
+                        plan.presorted.1 && second.key_only_read,
+                    ),
+                },
                 indexes,
             ));
         }
@@ -11527,6 +11690,352 @@ type UniqueKeyPaths = (
     Option<(bool, bool, Estimate, f64)>,
 );
 
+/// What [`nested_search`] finds: the pair's cheapest path alone
+/// (`(startup, total, rows)`), and the plan over it.
+struct NestedSearch {
+    pair: (f64, f64, f64),
+    plan: NestedPlan,
+}
+
+/// [`NestedPairPlan`] before it is drawn, each cost `(startup, total,
+/// rows)`.
+enum NestedPlan {
+    Hash {
+        total: f64,
+    },
+    Param {
+        top: (f64, f64, f64),
+        pair: (f64, f64, f64),
+        key: (f64, f64, f64),
+    },
+}
+
+/// [`PgHandler::nested_pair_plan`]'s search, which the executor's
+/// (`three_table_plan`) asks too: `ha` and `hb` the pair's sides under its
+/// clause, `hs` the preserved table, `hk` the key table under the LEFT
+/// join's clause; `key_first` where that is the pair's left table, and
+/// `same_key` where both clauses read one column of it.
+fn nested_search(
+    ha: &HashSide,
+    hb: &HashSide,
+    hs: &HashSide,
+    hk: &HashSide,
+    (key_first, same_key): (bool, bool),
+    pair_width: i64,
+) -> Option<NestedSearch> {
+    use secantus_pgplan::joincost::{
+        self, base_pathlist, InPath, JoinMethod, JoinRel, JoinSide, KeyStats, RelPaths,
+    };
+    // The equivalence classes of the top join's key and, where it is
+    // another column of the key table, of the pair's clause.
+    const TOP: usize = 2;
+    const PAIR: usize = 3;
+    // Each table's bit: the pair's left and right, then `s`.
+    const S: u32 = 4;
+    // A key that repeats would also be probed by both other tables'
+    // keys at once, for fewer rows than either probe returns.
+    if !hk.unique
+        || hk
+            .key_index
+            .as_ref()
+            .is_none_or(|ix| ix.index.columns.len() != 1)
+    {
+        return None;
+    }
+    let pair_class = if same_key { TOP } else { PAIR };
+    if !same_key && (if key_first { ha } else { hb }).key_indexed {
+        return None;
+    }
+    fn key(h: &HashSide) -> KeyStats<'_> {
+        KeyStats {
+            ndistinct: h.stats.0,
+            default_ndistinct: h.default_nd,
+            null_frac: h.stats.1,
+            mcv: &h.stats.2,
+        }
+    }
+    let join_side = |h: &HashSide| JoinSide {
+        rows: h.scan.2,
+        tuples: h.tuples,
+        scan: (h.scan.0, h.scan.1),
+        startup_scan: (h.scan.0, h.scan.1),
+        ordered: None,
+        scan_ordered: false,
+        unique: h.unique,
+        ndistinct: h.stats.0,
+        default_ndistinct: h.default_nd,
+        key_ops: 0.0,
+        rel_rows: h.rel_rows,
+        width: Some(h.scan.3),
+        extra: joincost::ExtraKeys::default(),
+        null_frac: h.stats.1,
+        mcv_freq: h.stats.2.first().map_or(0.0, |m| f64::from(m.1)),
+    };
+    // `mergejoinscansel`, and the clause's selectivity where the keys'
+    // distinct counts and NULLs give it.
+    let clause = |x: &HashSide, y: &HashSide| -> Option<(f64, f64, f64, f64)> {
+        let counted = (1.0 - x.stats.1) * (1.0 - y.stats.1) / x.stats.0.max(y.stats.0).max(1.0);
+        let sel = joincost::eqjoinsel_inner(&key(x), &key(y));
+        if !hash_key_types_match(x, y) || (sel - counted).abs() > counted * 1e-9 {
+            return None;
+        }
+        joincost::mergejoinscansel(&merge_column(x)?, &merge_column(y)?)
+    };
+    fn rel_paths<'p>(
+        side: JoinSide,
+        paths: &'p [InPath],
+        (cheapest_total, cheapest_startup): (usize, usize),
+        set: u32,
+        key_table: u32,
+    ) -> RelPaths<'p> {
+        RelPaths {
+            side,
+            paths,
+            cheapest_total,
+            cheapest_startup,
+            set,
+            width: side.width.unwrap_or(0),
+            unique: side.unique,
+            key_table,
+        }
+    }
+    let keep = |cands: Vec<InPath>| -> Option<(Vec<InPath>, (usize, usize))> {
+        let (kept, total, startup) = base_pathlist(&cands, false)?;
+        Some((kept.iter().map(|&i| cands[i]).collect(), (total, startup)))
+    };
+
+    // The pair: `param_source_rels` is `s`, the LEFT join's other side.
+    let candidates = |h: &HashSide, other: &HashSide, bit: u32, is_key: bool| {
+        let mut out = if is_key {
+            whole_paths(hk, TOP)?
+        } else {
+            whole_paths(h, pair_class)?
+        };
+        out.extend(probe_paths(h, other, bit)?);
+        if is_key {
+            out.extend(probe_paths(hk, hs, S)?);
+        }
+        Some(out)
+    };
+    let (pa, ca) = keep(candidates(ha, hb, 2, key_first)?)?;
+    let (pb, cb) = keep(candidates(hb, ha, 1, !key_first)?)?;
+    let ra = rel_paths(join_side(ha), &pa, ca, 1, 1);
+    let rb = rel_paths(join_side(hb), &pb, cb, 2, 2);
+    let pair_rows = joincost::join_rows(&ra.side, &rb.side, false);
+    let mut pair_rel = JoinRel::new(false);
+    pair_rel.set_merge_scansel(clause(ha, hb)?);
+    pair_rel.add_paths_general(
+        0,
+        Some(pair_class),
+        Some(pair_class),
+        (false, false),
+        &|c| c == TOP,
+        &ra,
+        &rb,
+        false,
+        pair_rows,
+        S,
+    );
+    let choices = pair_rel.pathlist();
+    let cheapest = pair_rel.set_cheapest()?;
+    let best = choices[cheapest.0];
+    let pair_cost = (best.startup, best.total, pair_rows);
+    // A merge join sorting a side whose key an index leads with starts
+    // later in PostgreSQL than it is priced here.
+    if let JoinMethod::MergeOuterA {
+        a_by_index,
+        b_by_index,
+    }
+    | JoinMethod::MergeOuterB {
+        a_by_index,
+        b_by_index,
+    } = best.method
+    {
+        if (ha.key_indexed && !a_by_index) || (hb.key_indexed && !b_by_index) {
+            return None;
+        }
+    }
+
+    // The LEFT join over every path of it.
+    let paths: Vec<InPath> = choices
+        .iter()
+        .map(|c| InPath {
+            req_outer: c.req_outer,
+            rescan: c.rescan,
+            ..InPath::scan(c.startup, c.total, c.rows, c.class)
+        })
+        .collect();
+    let (ps, cs) = keep(whole_paths(hs, TOP)?)?;
+    let rs = rel_paths(join_side(hs), &ps, cs, S, S);
+    // Never unique, its key's statistics its base table's
+    // (`examine_variable`).
+    let pair_side = JoinSide {
+        rows: pair_rows,
+        scan: (best.startup, best.total),
+        startup_scan: (choices[cheapest.1].startup, choices[cheapest.1].total),
+        unique: false,
+        width: Some(pair_width),
+        ..join_side(hk)
+    };
+    let key_bit = if key_first { 1 } else { 2 };
+    let rp = rel_paths(pair_side, &paths, cheapest, 3, key_bit);
+    let rows = joincost::join_rows(&rs.side, &rp.side, true);
+    let mut top_rel = JoinRel::new(false);
+    top_rel.set_merge_scansel(clause(hs, hk)?);
+    top_rel.add_paths_general(
+        0,
+        Some(TOP),
+        Some(TOP),
+        (false, false),
+        &|_| false,
+        &rs,
+        &rp,
+        true,
+        rows,
+        0,
+    );
+    let (won, _) = top_rel.set_cheapest()?;
+    let won = top_rel.pathlist()[won];
+    let inner = choices[won.b_path];
+    if won.hash && won.b_path == cheapest.0 {
+        return Some(NestedSearch {
+            pair: pair_cost,
+            plan: NestedPlan::Hash { total: won.total },
+        });
+    }
+    // The nested loop of `s` into a hash join of the pair whose key
+    // table is probed by `s`'s key.
+    if won.hash
+        || won.memoized
+        || !matches!(won.method, JoinMethod::Other)
+        || inner.req_outer != S
+        || !inner.hash
+    {
+        return None;
+    }
+    let (key_path, other_path) = if key_first {
+        (pa[inner.a_path], pb[inner.b_path])
+    } else {
+        (pb[inner.b_path], pa[inner.a_path])
+    };
+    let (h_other, key_hashed) = if key_first {
+        (hb, inner.method == JoinMethod::HashOuterB)
+    } else {
+        (ha, inner.method != JoinMethod::HashOuterB)
+    };
+    // Drawn over `s`'s sequential scan, the key table's index scan
+    // under the Hash and the other table's sequential scan probing it.
+    let probe = probe_paths(hk, hs, S)?;
+    if !key_hashed
+        || key_path != probe[0]
+        || other_path != InPath::scan(h_other.scan.0, h_other.scan.1, h_other.scan.2, None)
+        || ps[won.a_path] != InPath::scan(hs.scan.0, hs.scan.1, hs.scan.2, None)
+    {
+        return None;
+    }
+    Some(NestedSearch {
+        pair: pair_cost,
+        plan: NestedPlan::Param {
+            top: (won.startup, won.total, rows),
+            pair: (inner.startup, inner.total, inner.rows),
+            key: (key_path.startup, key_path.total, key_path.rows),
+        },
+    })
+}
+
+/// `s`'s unparameterized paths: its cheapest scan, and where a B-tree leads
+/// with its key that index read whole, in the order of the key's class
+/// `class`. `None` where that index is not modelled.
+fn whole_paths(s: &HashSide, class: usize) -> Option<Vec<secantus_pgplan::joincost::InPath>> {
+    use secantus_pgplan::joincost::InPath;
+    let mut out = vec![InPath::scan(s.scan.0, s.scan.1, s.scan.2, None)];
+    if !s.key_indexed {
+        return Some(out);
+    }
+    let k = s.key_index.as_ref()?;
+    // A side read through its key's index already scans it in the key's
+    // order: no whole-index scan beside it (RP-978).
+    if s.index.is_some() && s.index == s.key_index_name {
+        out[0] = InPath::scan(s.scan.0, s.scan.1, s.scan.2, Some(class));
+    } else {
+        let (st, tt) = costsize::ordered_index_scan_with(
+            &k.rel,
+            &k.index,
+            &k.quals,
+            costsize::ColSel::Ndistinct(k.ndistinct),
+        );
+        out.push(InPath::scan(st, tt, s.scan.2, Some(class)));
+    }
+    Some(out)
+}
+
+/// `s`'s paths probed by `other`'s key, its table's bit `other_bit`: the
+/// index scan and the bitmap heap scan of the B-tree leading with `s`'s
+/// key, none where there is no such index. `None` where one is not
+/// modelled.
+fn probe_paths(
+    s: &HashSide,
+    other: &HashSide,
+    other_bit: u32,
+) -> Option<Vec<secantus_pgplan::joincost::InPath>> {
+    use secantus_pgplan::joincost::{InPath, MemoKey};
+    if !s.key_indexed {
+        return Some(Vec::new());
+    }
+    let k = s.key_index.as_ref()?;
+    // The Memoize over it is keyed on the other side's column: its
+    // statistics, or a table never analysed's defaults (RP-1019); over an
+    // expression the column it reads (RP-1032).
+    if !other.no_stats && other.key_ops == 0.0 {
+        other.column.as_ref()?;
+    }
+    // `get_parameterized_baserel_size`: the WHERE's selectivity and the
+    // clause's (`var_eq_non_const`), at most the rows.
+    let ppi_rows =
+        costsize::clamp_row_est(k.rel.tuples * k.where_sel / k.ndistinct.max(1.0)).min(s.scan.2);
+    let memo_key = MemoKey::column(
+        other.group_nd.0,
+        other.group_nd.1,
+        other.tuples,
+        other.scan.2,
+    );
+    // `genericcostestimate`'s `qual_arg_cost`: the index qual's other
+    // operand, an expression over the outer row, evaluated once a scan to
+    // make its runtime key -- on the index's startup and total, and so on
+    // a bitmap heap scan's (RP-1032).
+    let arg_ops = other.key_ops;
+    let param = |(startup, total): (f64, f64)| InPath {
+        startup,
+        total,
+        class: None,
+        rows: ppi_rows,
+        req_outer: other_bit,
+        rescan: (startup, total),
+        indexed: true,
+        memo_key: Some(memo_key),
+    };
+    let loops = other.scan.2;
+    Some(vec![
+        param(costsize::param_index_scan(
+            &k.rel,
+            &k.index,
+            &k.quals,
+            k.ndistinct,
+            arg_ops,
+            loops,
+        )?),
+        param(costsize::param_bitmap_heap_scan(
+            &k.rel,
+            &k.index,
+            &k.quals,
+            k.ndistinct,
+            arg_ops,
+            loops,
+            ppi_rows,
+        )?),
+    ])
+}
+
 /// The cheapest total of the merge joins and nested loops PostgreSQL's
 /// `add_paths_to_joinrel` builds for `a` joined to `b` on one key, unique
 /// on a side (RP-377): each side's pathlist as `set_base_rel_pathlists`
@@ -11545,80 +12054,12 @@ fn unique_key_other_paths(
     left_join: bool,
     filter: JoinFilterCost,
 ) -> Option<UniqueKeyPaths> {
-    use secantus_pgplan::joincost::{
-        base_pathlist, InPath, JoinMethod, JoinRel, MemoKey, RelPaths,
-    };
+    use secantus_pgplan::joincost::{base_pathlist, InPath, JoinMethod, JoinRel, RelPaths};
     // The join clause's own class (an edge's, `Search`'s numbering).
     const CLASS: usize = 2;
-    let paths = |s: &HashSide, other: &HashSide, other_bit: u32| -> Option<Vec<InPath>> {
-        let mut out = vec![InPath::scan(s.scan.0, s.scan.1, s.scan.2, None)];
-        if !s.key_indexed {
-            return Some(out);
-        }
-        let k = s.key_index.as_ref()?;
-        // A side read through its key's index already scans it in the
-        // key's order: no whole-index scan beside it (RP-978).
-        let by_key = s.index.is_some() && s.index == s.key_index_name;
-        // The Memoize over it is keyed on the other side's column: its
-        // statistics, or a table never analysed's defaults (RP-1019); over
-        // an expression the column it reads (RP-1032).
-        if !other.no_stats && other.key_ops == 0.0 {
-            other.column.as_ref()?;
-        }
-        let (st, tt) = costsize::ordered_index_scan_with(
-            &k.rel,
-            &k.index,
-            &k.quals,
-            costsize::ColSel::Ndistinct(k.ndistinct),
-        );
-        if by_key {
-            out[0] = InPath::scan(s.scan.0, s.scan.1, s.scan.2, Some(CLASS));
-        } else {
-            out.push(InPath::scan(st, tt, s.scan.2, Some(CLASS)));
-        }
-        // `get_parameterized_baserel_size`: the WHERE's selectivity and the
-        // clause's (`var_eq_non_const`), at most the rows.
-        let ppi_rows = costsize::clamp_row_est(k.rel.tuples * k.where_sel / k.ndistinct.max(1.0))
-            .min(s.scan.2);
-        let memo_key = MemoKey::column(
-            other.group_nd.0,
-            other.group_nd.1,
-            other.tuples,
-            other.scan.2,
-        );
-        // `genericcostestimate`'s `qual_arg_cost`: the index qual's other
-        // operand, an expression over the outer row, evaluated once a scan
-        // to make its runtime key -- on the index's startup and total, and
-        // so on a bitmap heap scan's (RP-1032).
-        let arg_ops = other.key_ops;
-        let param = |(startup, total): (f64, f64)| InPath {
-            startup,
-            total,
-            class: None,
-            rows: ppi_rows,
-            req_outer: other_bit,
-            rescan: (startup, total),
-            indexed: true,
-            memo_key: Some(memo_key),
-        };
-        let loops = other.scan.2;
-        out.push(param(costsize::param_index_scan(
-            &k.rel,
-            &k.index,
-            &k.quals,
-            k.ndistinct,
-            arg_ops,
-            loops,
-        )?));
-        out.push(param(costsize::param_bitmap_heap_scan(
-            &k.rel,
-            &k.index,
-            &k.quals,
-            k.ndistinct,
-            arg_ops,
-            loops,
-            ppi_rows,
-        )?));
+    let paths = |s: &HashSide, other: &HashSide, other_bit: u32| {
+        let mut out = whole_paths(s, CLASS)?;
+        out.extend(probe_paths(s, other, other_bit)?);
         Some(out)
     };
     let (pa, pb) = (paths(a, b, 2)?, paths(b, a, 1)?);
@@ -11634,7 +12075,12 @@ fn unique_key_other_paths(
         bit: u32,
     ) -> RelPaths<'p> {
         RelPaths {
-            side: *side,
+            // `approx_tuple_count` takes the clause's selectivity, the
+            // keys' NULLs among it (RP-978).
+            side: secantus_pgplan::joincost::JoinSide {
+                null_frac: s.stats.1,
+                ..*side
+            },
             paths,
             cheapest_total,
             cheapest_startup,
@@ -11774,6 +12220,9 @@ pub(crate) enum JoinPick {
     Merge {
         b_outer: bool,
         plan: secantus_pgplan::joincost::MergePlan,
+        /// Whether the outer and the inner, read presorted through its
+        /// key's index, reads it index-only (`check_index_only`).
+        index_only: (bool, bool),
     },
     /// A nested loop over the outer side's scan, its inner the index scan
     /// on the inner side's unique key parameterized by the outer row

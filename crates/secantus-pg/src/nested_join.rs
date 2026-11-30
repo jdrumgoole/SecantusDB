@@ -12,6 +12,13 @@
 //! ([`crate::scan_estimate::JoinedRel`]): its path's cost, rows and width,
 //! its key's statistics its base table's.
 //!
+//! Where an index leads with the pair's key column, the pair may also take
+//! a path in that index's order or one parameterized by the preserved
+//! table, the outer join keeping the two apart (`param_source_rels`):
+//! [`PgHandler::nested_pair_plan`] weighs them all, and the plan is drawn
+//! where it is a hash join over the pair's cheapest path or a nested loop
+//! into the pair hash joined to its key table's parameterized index scan.
+//!
 //! Modelled: no WHERE, the LEFT join's ON one column equality between the
 //! preserved table and a table of the pair, or nothing (`ON true`); the
 //! pair a join of two plain tables priced as two tables are. Anything else
@@ -20,7 +27,7 @@
 use super::*;
 use crate::explain::PlanNode;
 use crate::join_search::alias_of;
-use crate::scan_estimate::JoinedRel;
+use crate::scan_estimate::{JoinedRel, NestedPairPlan};
 use secantus_pgplan::joins::{JoinKind, JoinNode};
 
 /// The alias a plain table leaf's joined keys carry.
@@ -286,17 +293,46 @@ impl PgHandler {
             self.price_pair(&bare_sel, &mut bare, join_conds)?;
             bare.estimate?.3
         };
-        let rel = JoinedRel {
+        let mut rel = JoinedRel {
             alias: key_alias.to_string(),
             est,
             above,
+            weighed: false,
         };
 
         // The LEFT join, the pair standing as its key's table.
         let top = over_leaf(&j.tree, key_leaf)?;
         let top_sel = with_tree(sel, top, &[])?;
         if hashed {
-            let (a, b, join, pick, indexes) = self.hash_join_estimate_over(&top_sel, Some(&rel))?;
+            // Over an index leading with its key, the pair's other paths
+            // are weighed first: the plan is the hash join over its
+            // cheapest one, or the loop into the pair probed by the
+            // preserved table's key.
+            let mut weighed = None;
+            let est = match self.hash_join_estimate_over(&top_sel, Some(&rel)) {
+                Some(est) => est,
+                None => {
+                    match self.nested_pair_plan(&pair_sel, &top_sel, &rel)? {
+                        NestedPairPlan::Hash { total } => weighed = Some(total),
+                        NestedPairPlan::Param(plan) => {
+                            let mut drawn = tree.clone();
+                            explain::param_pair_loop(&mut drawn, *plan)?;
+                            *tree = drawn;
+                            return Some(());
+                        }
+                    }
+                    rel.weighed = true;
+                    self.hash_join_estimate_over(&top_sel, Some(&rel))?
+                }
+            };
+            let (a, b, join, pick, indexes) = est;
+            // Both searches must have kept the same path.
+            if weighed.is_some_and(|total| {
+                !matches!(pick, scan_estimate::JoinPick::Hash { .. })
+                    || (total - join.1).abs() > 1e-6
+            }) {
+                return None;
+            }
             match pick {
                 // The pair never takes a parameterized path here.
                 scan_estimate::JoinPick::NestParam { .. }
