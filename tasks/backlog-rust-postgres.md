@@ -4543,27 +4543,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
-## Found while working RP-1124 (2026-11-28)
-
-- [ ] **A nested loop over an index equality beside a `<>` of another
-      column is unpriced, and reads the indexed side by a Seq Scan.**
-      `explain select e.b from e join k on e.a < k.a where k.a = 5 and
-      k.b <> 'x'` (`e`, `k` 1,000 analysed rows, `k.a` the primary key)
-      prints zero costs over `Seq Scan on e` and `Seq Scan on k`, `Filter:
-      ((b <> 'x'::text) AND (a = 5))`; a private PostgreSQL 15.20 cluster
-      prints `Nested Loop (cost=0.28..35.80 rows=333 width=3)`, `Join
-      Filter: (e.a < k.a)`, over `Index Scan using k_pkey on k
-      (cost=0.28..8.29 rows=1 width=4)`, `Index Cond: (a = 5)`, `Filter:
-      (b <> 'x'::text)`, outer, and `Seq Scan on e`. `nest_loop_estimate`'s
-      side check takes an indexed side an inequality reads only where its
-      own quals are all `<>`, all bounds or equalities of one column
-      (RP-979, RP-1124), or on no indexed column; a parameterized scan of
-      this one has the `=` an index qual and the `<>` a filter, whose
-      selectivity `bounds_sel` would wrongly fold into the index's.
-      Found while working RP-1124.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside another column's not-equal is priced]
-      Backlog-ID: RP-1244
-
 ## Found while working RP-1126 (2026-11-28)
 
 - [ ] **An error at an operator expression is placed at the operator, not
@@ -5036,3 +5015,45 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       is looked up as a bare one.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_pg_catalog_call_does_not_reach_public
       Backlog-ID: RP-1403
+
+## Found while working RP-1244 (2026-11-30)
+
+- [ ] **A filter the scan's Index Cond implies is still printed.**
+      `explain select a from k where a = 5 and a <> 7` (`k` 1,000 analysed
+      rows, `a` the primary key) prints `Filter: (a <> 7)` under `Index
+      Cond: (a = 5)`; PostgreSQL 15.20 (a private cluster) prints the Index
+      Cond alone. `create_indexscan_plan` and `create_bitmap_scan_plan`
+      drop a clause the index quals imply (`predicate_implied_by`), though
+      it was costed, so the costs agree. It is the same in a nested loop's
+      side, parameterized or not. `move_param_conds` drops only a `<>` of
+      the same two operands as a join's `<` or `>`, by its text; constants
+      need `operator_predicate_proof` over typed values (`5 <> 7`), not
+      their text.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter the index condition implies is not printed], tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop side's filter its index condition implies is not printed]
+      Backlog-ID: RP-1443
+
+- [ ] **A nested loop whose join bound reads a later index column, the
+      leading one held by a constant, is unpriced.** With an index on `c2
+      (x, y)`, `explain select e.b from e join c2 on e.a < c2.y where c2.x
+      = 5` prints zero costs; PostgreSQL 15.20 (a private cluster) prints
+      `Nested Loop (cost=4.59..631.19 rows=13333 width=3)` over `Seq Scan
+      on e` and a Materialize of a Bitmap Heap Scan on c2. Its scan
+      parameterized by the join takes both quals (`Index Cond: ((x = 5) AND
+      (y > e.a))`), bounded by both (`btcostestimate`'s `indexBoundQuals`),
+      and loses. `param_range_index_scan` refuses a qual on any index
+      column but the one the join bounds, so the estimate is unmodelled.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop bounding a later index column is priced]
+      Backlog-ID: RP-1444
+
+- [ ] **A nested loop over an index equality beside an `OR` that reads the
+      index's column is unpriced.** `explain select e.b from e join k on
+      e.a < k.a where k.a = 5 and (k.a = 7 or k.b = 'v5')` prints zero
+      costs; PostgreSQL 15.20 (a private cluster) prints `Nested Loop
+      (cost=0.28..35.80 rows=333 width=3)` over an Index Scan, `Filter:
+      ((a = 7) OR (b = 'v5'::text))`. `quals_index_one_column` refuses an
+      `OR` reading any indexed column: where every arm has an index qual
+      it is a BitmapOr, which `choose_bitmap_and` may AND with the
+      parameterized scan's bitmap, and is not priced there. This one is no
+      BitmapOr, as its second arm has no index qual.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside an or of its column is priced]
+      Backlog-ID: RP-1445

@@ -131,6 +131,14 @@ _FEW_OUTER_VALUES = _ANALYSED + [
     "analyze d",
 ]
 
+# Those, and a table indexed on two columns (RP-1446).
+_COMPOSITE_BESIDE = _ANALYSED + [
+    "create table c2 (x int, y int, t text)",
+    "insert into c2 select g % 50, g, 'v' || (g % 10) from generate_series(1, 2000) g",
+    "create index c2_xy on c2 (x, y)",
+    "analyze c2",
+]
+
 _ANALYSED_THIRTY = _ANALYSED + [
     "create table s (a int, c text)",
     "insert into s select g, repeat('x', g % 50) from generate_series(1, 30) g",
@@ -6690,7 +6698,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1124): the `=` the one-row path's Index Cond, the `<>` its Filter.
+    # RP-1124; fixed, RP-1244): the `=` the one-row path's Index Cond, the
+    # `<>` its Filter. It printed zero costs.
     "a nested loop over an index equality beside another column's not-equal is priced": (
         "RP-1244",
         _ANALYSED,
@@ -6701,6 +6710,183 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
             "        Index Cond: (a = 5)",
             "        Filter: (b <> 'x'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1244): the bound alone is
+    # the index's selectivity, the `<>` a filter.
+    "a nested loop materialises an index range beside another column's not-equal": (
+        "RP-1244",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a < k.a where k.a > 990 and k.b <> 'v1'",
+        [
+            "Nested Loop  (cost=0.28..158.50 rows=3000 width=3)",
+            "  Join Filter: (e.a < k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=0.28..8.52 rows=9 width=4)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.47 rows=9 width=4)",
+            "              Index Cond: (a > 990)",
+            "              Filter: (b <> 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1244): the `=` joins the
+    # parameterized scan's Index Cond, and the `<>` takes none of the
+    # tuples it reads.
+    "a parameterized index scan filters by the side's other column": (
+        "RP-1244",
+        _FEW_OUTER_VALUES,
+        "explain select d.b from w join d on w.a < d.a where d.a = 1 and d.b <> 'v1'",
+        [
+            "Nested Loop  (cost=0.29..153.62 rows=9000 width=3)",
+            "  ->  Seq Scan on w  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Memoize  (cost=0.29..10.32 rows=300 width=7)",
+            "        Cache Key: w.a",
+            "        Cache Mode: binary",
+            "        ->  Index Scan using d_a on d  (cost=0.28..10.31 rows=300 width=7)",
+            "              Index Cond: ((a > w.a) AND (a = 1))",
+            "              Filter: (b <> 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1244): an `=` of a column
+    # no index holds is a filter too.
+    "a parameterized index scan filters by an equality of no index": (
+        "RP-1244",
+        _FEW_OUTER_VALUES,
+        "explain select d.b from w join d on w.a < d.a where d.a = 1 and d.b = 'v1'",
+        [
+            "Nested Loop  (cost=0.29..54.16 rows=1000 width=3)",
+            "  ->  Seq Scan on w  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Memoize  (cost=0.29..10.32 rows=33 width=7)",
+            "        Cache Key: w.a",
+            "        Cache Mode: binary",
+            "        ->  Index Scan using d_a on d  (cost=0.28..10.31 rows=33 width=7)",
+            "              Index Cond: ((a > w.a) AND (a = 1))",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1244): an `OR` reading no
+    # indexed column is a filter.
+    "a nested loop over an index equality beside an or of another column": (
+        "RP-1244",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a < k.a"
+        " where k.a = 5 and (k.b = 'v1' or k.b = 'v5')",
+        [
+            "Nested Loop  (cost=0.28..35.80 rows=333 width=3)",
+            "  Join Filter: (e.a < k.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 5)",
+            "        Filter: ((b = 'v1'::text) OR (b = 'v5'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1244): a LEFT join's
+    # nullable side.
+    "a left nested loop over an index equality beside a not-equal": (
+        "RP-1244",
+        _FEW_OUTER_VALUES,
+        "explain select w.a, k.b from w left join k on w.a < k.a and k.a = 5 and k.b <> 'x'",
+        [
+            "Nested Loop Left Join  (cost=0.29..8.41 rows=30 width=7)",
+            "  ->  Seq Scan on w  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Memoize  (cost=0.29..1.64 rows=1 width=7)",
+            "        Cache Key: w.a",
+            "        Cache Mode: binary",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..1.63 rows=1 width=7)",
+            "              Index Cond: ((a > w.a) AND (a = 5))",
+            "              Filter: (b <> 'x'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1244; fixed, RP-1446): it printed `Filter: (x = 5)` and no Index
+    # Cond.
+    "a nested loop's bitmap scan prints its recheck and index conditions": (
+        "RP-1446",
+        _COMPOSITE_BESIDE,
+        "explain select e.b from e join c2 on e.a < c2.x where c2.x = 5",
+        [
+            "Nested Loop  (cost=4.59..631.19 rows=13333 width=3)",
+            "  Join Filter: (e.a < c2.x)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=4.59..16.29 rows=40 width=4)",
+            "        ->  Bitmap Heap Scan on c2  (cost=4.59..16.09 rows=40 width=4)",
+            "              Recheck Cond: (x = 5)",
+            "              ->  Bitmap Index Scan on c2_xy  (cost=0.00..4.58 rows=40 width=0)",
+            "                    Index Cond: (x = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1244; fixed, RP-1447): the loop totals 8.415, which summed without
+    # fused multiply-adds printed 8.41.
+    "a memoized scan's rescan is summed as postgres sums it": (
+        "RP-1447",
+        _FEW_OUTER_VALUES,
+        "explain select k.b from w join k on w.a < k.a where k.a = 5 and k.b <> 'x' and k.b <> 'y'",
+        [
+            "Nested Loop  (cost=0.29..8.42 rows=10 width=3)",
+            "  ->  Seq Scan on w  (cost=0.00..1.30 rows=30 width=4)",
+            "  ->  Memoize  (cost=0.29..1.64 rows=1 width=7)",
+            "        Cache Key: w.a",
+            "        Cache Mode: binary",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..1.63 rows=1 width=7)",
+            "              Index Cond: ((a > w.a) AND (a = 5))",
+            "              Filter: ((b <> 'x'::text) AND (b <> 'y'::text))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1244): `a = 5` implies `a <> 7`.
+    "a filter the index condition implies is not printed": (
+        "RP-1443",
+        _ANALYSED,
+        "explain select a from k where a = 5 and a <> 7",
+        [
+            "Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "  Index Cond: (a = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1244): the same in a nested loop's outer.
+    "a nested loop side's filter its index condition implies is not printed": (
+        "RP-1443",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a < k.a where k.a = 5 and k.a <> 7",
+        [
+            "Nested Loop  (cost=0.28..35.80 rows=333 width=3)",
+            "  Join Filter: (e.a < k.a)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: (a = 5)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1244): the join bounds `y`, a constant holds `x`.
+    "a nested loop bounding a later index column is priced": (
+        "RP-1444",
+        _COMPOSITE_BESIDE,
+        "explain select e.b from e join c2 on e.a < c2.y where c2.x = 5",
+        [
+            "Nested Loop  (cost=4.59..631.19 rows=13333 width=3)",
+            "  Join Filter: (e.a < c2.y)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=4.59..16.29 rows=40 width=4)",
+            "        ->  Bitmap Heap Scan on c2  (cost=4.59..16.09 rows=40 width=4)",
+            "              Recheck Cond: (x = 5)",
+            "              ->  Bitmap Index Scan on c2_xy  (cost=0.00..4.58 rows=40 width=0)",
+            "                    Index Cond: (x = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1244): an `OR` with an arm no index serves is a filter.
+    "a nested loop over an index equality beside an or of its column is priced": (
+        "RP-1445",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a < k.a where k.a = 5 and (k.a = 7 or k.b = 'v5')",
+        [
+            "Nested Loop  (cost=0.28..35.80 rows=333 width=3)",
+            "  Join Filter: (e.a < k.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 5)",
+            "        Filter: ((a = 7) OR (b = 'v5'::text))",
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
@@ -15930,6 +16116,9 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1244",
+        "RP-1446",
+        "RP-1447",
         "RP-1243",
         "RP-1414",
         "RP-1242",

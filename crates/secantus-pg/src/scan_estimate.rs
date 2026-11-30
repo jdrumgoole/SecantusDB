@@ -924,7 +924,7 @@ impl PgHandler {
                                 unparameterized
                                     || q.iter().all(|(_, q)| matches!(q, costsize::Qual::Ne))
                                     || own_bounds_only(&q)
-                                    || self.quals_unindexed(&leaf.table, &q)
+                                    || self.quals_index_one_column(&leaf.table, &leaf.filter, &q)
                             }))))
             {
                 return None;
@@ -976,20 +976,20 @@ impl PgHandler {
                 self.own_quals(&leaf.table, &leaf.filter)
                     .unwrap_or_default()
             };
-            // Bounds of one column of its own join that column's index
-            // quals (RP-979): their `clauselist_selectivity` scales the
-            // parameterized scan's.
-            let bounds_sel = if own_bounds_only(&quals) {
-                self.restriction_selectivity(&leaf.table, &leaf.filter)?
+            // Its own index quals on the column the join bounds join that
+            // scan's Index Cond (RP-979, RP-1124): their selectivity, and
+            // not its filters' (RP-1244), scales the parameterized scan's.
+            let index_sel = if quals.is_empty() {
+                HashMap::new()
             } else {
-                1.0
+                self.own_index_selectivity(&leaf.table, &leaf.filter)?
             };
             leaves.push(SideLeaf {
                 table: leaf.table.clone(),
                 keys,
                 read,
                 quals,
-                bounds_sel,
+                index_sel,
             });
             Some((scan, width.3, index))
         };
@@ -1671,7 +1671,7 @@ impl PgHandler {
             read: l.read.clone(),
             // A chain's indexed table has no filter of its own.
             quals: Vec::new(),
-            bounds_sel: 1.0,
+            index_sel: HashMap::new(),
         };
         let mut params: Vec<Option<(u32, secantus_pgplan::joincost::ParamInner, ParamScan)>> =
             vec![None; n];
@@ -2157,11 +2157,7 @@ impl PgHandler {
             if index_only {
                 ki.index.visible = ki.allvisfrac;
             }
-            let own_sel = if leaf.quals.first().is_some_and(|(f, _)| *f == field) {
-                leaf.bounds_sel
-            } else {
-                1.0
-            };
+            let own_sel = leaf.index_sel.get(&field).copied().unwrap_or(1.0);
             let Some((startup, total)) = costsize::param_range_index_scan(
                 &ki.rel, &ki.index, &field, &rest, &bounds, own_sel, arg_ops, outer_rows,
             ) else {
@@ -6927,13 +6923,19 @@ impl PgHandler {
         ))
     }
 
-    /// The quals `filter` is over user table `table`, as its scan's cost
-    /// model sees them; none for an empty filter.
-    /// Whether no qual of `quals` reads a column an index of `table`
-    /// covers, so none can be an index scan's (`match_clause_to_index`)
-    /// and the table's only path under them is its sequential scan
-    /// (RP-1038). An index over an expression could match any qual.
-    fn quals_unindexed(&self, table: &str, quals: &[(String, costsize::Qual)]) -> bool {
+    /// Whether the quals of `quals` on columns an index of `table` covers
+    /// are each a `<>`, never an index qual, or a bound or an equality,
+    /// those all of one column (RP-1244). Every other qual reads no indexed
+    /// column, so is only a filter of each row a scan fetches
+    /// (`match_clause_to_index`, RP-1038). An index over an expression
+    /// could match any qual, and beside a qual on an indexed column an
+    /// `OR` of `filter` reading one could be a BitmapOr ANDed with it.
+    fn quals_index_one_column(
+        &self,
+        table: &str,
+        filter: &Document,
+        quals: &[(String, costsize::Qual)],
+    ) -> bool {
         let Some(def) = self.lookup(table) else {
             return false;
         };
@@ -6956,9 +6958,48 @@ impl PgHandler {
                 indexed.push(f);
             }
         }
-        !quals.is_empty() && quals.iter().all(|(f, _)| !indexed.contains(f))
+        if quals.iter().all(|(f, _)| !indexed.contains(f)) {
+            return !quals.is_empty();
+        }
+        let on_index: Vec<_> = quals
+            .iter()
+            .filter(|(f, q)| indexed.contains(f) && !matches!(q, costsize::Qual::Ne))
+            .cloned()
+            .collect();
+        let mut or_reads = Vec::new();
+        (on_index.is_empty() || own_bounds_only(&on_index))
+            && or_fields(filter, &mut or_reads).is_some()
+            && !or_reads.iter().any(|f| indexed.contains(f))
     }
 
+    /// [`MeasuredWhere::index_selectivity`](crate::MeasuredWhere) of
+    /// `filter` over user table `table`; empty where it was never analysed.
+    fn own_index_selectivity(
+        &self,
+        table: &str,
+        filter: &Document,
+    ) -> Option<HashMap<String, f64>> {
+        let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
+        let count = || {
+            *counted.get_or_init(|| {
+                self.storage
+                    .count_matching(self.db(), table, &Document::new(), None)
+                    .ok()
+            })
+        };
+        let pt = self.planner_table_lazy(table, &count)?;
+        let Some(stats) = &pt.analyzed else {
+            return Some(HashMap::new());
+        };
+        let indexes = self.cost_indexes(table, &pt.def, count()? as u64);
+        let w = self.analyzed_where(
+            table, &pt.def, &pt.unique, stats, pt.tuples, filter, &indexes,
+        )?;
+        Some(w.index_selectivity)
+    }
+
+    /// The quals `filter` is over user table `table`, as its scan's cost
+    /// model sees them; none for an empty filter.
     fn own_quals(&self, table: &str, filter: &Document) -> Option<Vec<(String, costsize::Qual)>> {
         if filter.is_empty() {
             return Some(Vec::new());
@@ -8108,6 +8149,28 @@ mod join_class_tests {
         }];
         let equi = vec![(key("e", "a"), key("k", "a"))];
         assert!(join_classes(&equi, &[false], &apart).is_none());
+    }
+}
+
+#[cfg(test)]
+mod or_fields_tests {
+    use super::or_fields;
+    use bson::doc;
+
+    /// Only the columns an `OR` reads, however deep its conjunction (RP-1244).
+    #[test]
+    fn an_or_is_found_through_nested_ands() {
+        let read = |filter| {
+            let mut out = Vec::new();
+            or_fields(&filter, &mut out).map(|()| out)
+        };
+        assert_eq!(read(doc! { "a": 5, "b": { "$ne": "x" } }), Some(vec![]));
+        let nested = doc! { "$and": [
+            { "$and": [{ "a": 5 }, { "b": { "$ne": "x" } }] },
+            { "$and": [{ "$or": [{ "b": "y" }, { "c": 1 }] }] },
+        ] };
+        assert_eq!(read(nested), Some(vec!["b".to_string(), "c".to_string()]));
+        assert_eq!(read(doc! { "a": 5, "$expr": { "$gt": ["$b", 1] } }), None);
     }
 }
 
@@ -10113,13 +10176,15 @@ struct SideLeaf {
     table: String,
     keys: Vec<(String, String, String)>,
     read: Vec<String>,
-    /// The side's own restriction, none an index qual: a parameterized
-    /// scan of it checks them on each row it fetches (RP-918).
+    /// The side's own restriction: a parameterized scan of it takes those
+    /// on the column the join bounds that are index quals in its Index
+    /// Cond (RP-979, RP-1124), and checks the rest on each row it fetches
+    /// (RP-918, RP-1244).
     quals: Vec<(String, costsize::Qual)>,
-    /// The selectivity of `quals` where they are all bounds of one column
-    /// ([`own_bounds_only`]), which join a parameterized scan's Index Cond
-    /// on that column (RP-979); else 1.
-    bounds_sel: f64,
+    /// By stored field, the selectivity of those of `quals` that are index
+    /// quals (`MeasuredWhere::index_selectivity`); empty for a table never
+    /// analysed, whose parameterized scan is not priced.
+    index_sel: HashMap<String, f64>,
 }
 
 /// Whether a side's own quals are all constant bounds (`>`, `<`, ...) or
@@ -11917,6 +11982,27 @@ fn top_conjuncts(filter: &Document) -> Option<Vec<Document>> {
         }
     }
     Some(out)
+}
+
+/// The stored fields the `OR`s of a filter's conjunction read, added to
+/// `out`; `None` where one is not of plain comparisons.
+fn or_fields(filter: &Document, out: &mut Vec<String>) -> Option<()> {
+    for (k, v) in filter {
+        match (k.as_str(), v) {
+            ("$and", bson::Bson::Array(items)) => {
+                for item in items {
+                    or_fields(item.as_document()?, out)?;
+                }
+            }
+            (op, _) if op.starts_with('$') => {
+                let mut or = Document::new();
+                or.insert(op, v.clone());
+                crate::filter_fields(&or, out)?;
+            }
+            _ => {}
+        }
+    }
+    Some(())
 }
 
 /// A filter over joined keys as its scan's filter reads it, each key the

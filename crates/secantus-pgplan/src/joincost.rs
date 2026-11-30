@@ -2752,11 +2752,17 @@ fn memoize(inner: &InPath, key: &MemoKey, calls: f64, width: i64) -> InPath {
     };
     let held = est_cache_entries.min(ndistinct);
     let evict_ratio = 1.0 - held / ndistinct;
-    let hit_ratio = (1.0 / ndistinct * held - ndistinct / calls).max(0.0);
-    let mut total = inner.total * (1.0 - hit_ratio) + CPU_OPERATOR_COST;
-    total += CPU_TUPLE_COST * evict_ratio;
-    total += CPU_OPERATOR_COST / 10.0 * evict_ratio * tuples;
-    total += CPU_TUPLE_COST + CPU_OPERATOR_COST * tuples;
+    // Each `a * b + c` within one C statement is one fused multiply-add, as
+    // clang contracts it in PostgreSQL's arm64 build: unfused, a nested
+    // loop totalling 8.415 printed 8.41 for its 8.42. The startup is two
+    // statements, the product first, so it is not fused.
+    let hit_ratio = (1.0 / ndistinct)
+        .mul_add(held, -(ndistinct / calls))
+        .max(0.0);
+    let mut total = inner.total.mul_add(1.0 - hit_ratio, CPU_OPERATOR_COST);
+    total = CPU_TUPLE_COST.mul_add(evict_ratio, total);
+    total = (CPU_OPERATOR_COST / 10.0 * evict_ratio).mul_add(tuples, total);
+    total += CPU_OPERATOR_COST.mul_add(tuples, CPU_TUPLE_COST);
     let startup = inner.startup * (1.0 - hit_ratio) + CPU_TUPLE_COST;
     InPath {
         startup: inner.startup + CPU_TUPLE_COST,
@@ -4621,5 +4627,33 @@ mod tests {
             close(best.startup, 38.58) && close(best.total, 568.49),
             "{best:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod memoize_tests {
+    use super::*;
+
+    /// Thirty calls of three values over a one-row scan costing
+    /// `0.275..1.6333`: PostgreSQL 15.20's nested loop over it is 8.415,
+    /// printed 8.42, which an unfused sum falls short of (RP-1447).
+    #[test]
+    fn a_rescan_is_fused_as_postgres_sums_it() {
+        let io = 5.0 * 4.0 / 30.0;
+        let index = 2.0f64.mul_add(0.005, io) + 0.025 + 0.25;
+        let run = index - 0.275 + io + 0.015;
+        let scan = InPath::scan(0.275, 0.275 + run, 1.0, None);
+        let key = MemoKey {
+            default: false,
+            ndistinct: 3.0,
+            max_ndistinct: 3.0,
+            vars: 1,
+            tuples: 30.0,
+            rel_rows: 30.0,
+        };
+        let memo = memoize(&scan, &key, 30.0, 7);
+        let outer = InPath::scan(0.0, 1.3, 30.0, None);
+        let (_, total) = nestloop_cost(&outer, &memo, None, false, 0.0);
+        assert_eq!(format!("{total:.2}"), "8.42");
     }
 }
