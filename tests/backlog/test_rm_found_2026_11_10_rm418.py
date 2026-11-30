@@ -67,9 +67,7 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 
 FINDS = [
-    ({"find": "a", "filter": {"x": 1}, "projection": {"y": 1}}, True),
-    ({"find": "a", "filter": {"x": {"$gte": 1}}, "sort": {"y": 1}}, True),
-    ({"find": "a", "filter": {"x": {"$gte": 1}}, "sort": {"x": 1}}, True),
+    ({"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "x": 1}}, True),
     ({"find": "a", "filter": {}, "projection": {"z": {"$multiply": ["$x", 2]}}}, False),
 ]
 
@@ -79,9 +77,7 @@ FINDS = [
     "cmd,index",
     FINDS,
     ids=[
-        "indexed projection",
-        "indexed blocking sort",
-        "sort the index gives",
+        "covered projection",
         "$multiply projection",
     ],
 )
@@ -423,9 +419,9 @@ def test_sbe_sorted_find_is_mongods(
     `getNonLeafSortKeyDesc` over an array."""
     if cmd.get("skip") and cmd.get("limit"):
         only_on(
-            "linux",
-            why="mongod numbers the skip's slot before the limit's on Linux (8.2.11, 8.2.12), "
-            "the limit's first on macOS arm64 (8.2.11); Linux is the exemplar",
+            "x86_64",
+            why="mongod numbers the skip's slot before the limit's on x86_64 (Linux 8.2.12), "
+            "the limit's first on arm64 (Linux and macOS 8.2.11); Linux x86_64 is the exemplar",
         )
     assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
 
@@ -445,6 +441,30 @@ INDEXED_FINDS = [
     _find(filter={"x": {"$in": [1, 3]}}, limit=1),
     _find(filter={"x": {"$in": [1, 3]}}, skip=1),
     _find(filter={"x": {"$in": [1, 3]}}, skip=1, limit=1),
+    # What the index left keeps its order in the filter.
+    _find(filter={"x": {"$gte": 1}, "y": {"$gte": 0}, "z": None}),
+    # A limit met at the index's last entry.
+    _find(filter={"x": {"$gte": 0, "$lte": 3}, "y": 1}, limit=2),
+    _find(filter={"x": 1}, projection={"y": 1}),
+    _find(filter={"x": 1}, projection={"_id": 0, "y": 1}),
+    _find(filter={"x": 1}, projection={"y": 0}),
+    _find(filter={"x": 1}, projection={"_id": 0, "d.e": 1}),
+    _find(filter={"x": 1}, projection={"y": 1, "z": "$x"}),
+    _find(filter={"x": 1}, projection={"z": {"$add": ["$y", 1]}}),
+    _find(filter={"x": {"$gte": 1}}, projection={"_id": 0, "y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, projection={"y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$in": [1, 3]}, "y": 0}, projection={"_id": 0, "y": 1}),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}),
+    _find(filter={"x": {"$gte": 1}}, sort={"d.e": 1}),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, sort={"y": -1, "z": 1}),
+    _find(filter={"x": {"$in": [1, 3]}}, sort={"y": 1}, limit=2),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, skip=1),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, projection={"y": 1}),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, projection={"_id": 0, "z": 1}, limit=2),
+    _find(filter={"x": {"$gte": 1}}, sort={"x": 1}),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, sort={"x": -1}, limit=2),
+    _find(filter={"x": {"$in": [1, 3]}}, sort={"x": -1}, projection={"y": 1}, skip=1),
 ]
 
 
@@ -461,7 +481,18 @@ def test_sbe_indexed_find_is_mongods(
     in the classic shape; it now prints and runs as mongod's `nlj` of an
     `ixseek` and a `limit 1` `seek` of each document, under a `filter` of
     what the index left of the query, and under its skip and limit (a skip
-    with no filter over it planned over the `ixseek`)."""
+    with no filter over it planned over the `ixseek`). One with a
+    projection or a sort was explained classic until 2026-11-30; the
+    `seek` now reads the fields those need, and a sort the index gives
+    builds no `sort`. Until then too the filter was printed in another
+    order than mongod's, and a limit met at the last entry said the
+    `ixseek` was at its end."""
+    if cmd.get("sort") == {"y": 1} and cmd.get("skip") and cmd.get("limit"):
+        only_on(
+            "x86_64",
+            why="mongod numbers the skip's slot before the limit's on x86_64 (Linux 8.2.12), "
+            "the limit's first on arm64 (Linux and macOS 8.2.11); Linux x86_64 is the exemplar",
+        )
     assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)
 
 

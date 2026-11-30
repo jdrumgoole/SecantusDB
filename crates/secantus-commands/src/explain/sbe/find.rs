@@ -10,10 +10,10 @@
 //! or the projected one. A sort on top-level fields is built, with a
 //! simple projection under or over it (`build_sorted`, RM-543). A
 //! projection of paths is a `PROJECTION_DEFAULT`, its levels nested
-//! `MakeObj` specs. An index-served `find` with no sort or projection is
-//! the `nlj` of a `FETCH` over an `IXSCAN` (`group.rs`'s `fetch_scan`,
-//! RM-543), under its skip and limit; with either it is not built (`None`), nor a
-//! projection of a `$` operator. An unsorted projection that computes
+//! `MakeObj` specs. An index-served `find` is the `nlj` of a `FETCH` over
+//! an `IXSCAN` (`group.rs`'s `fetch_scan`, RM-543), under its skip and
+//! limit, or under the same projections and blocking sort, whose fields
+//! the `seek` reads. A projection of a `$` operator is not built (`None`). An unsorted projection that computes
 //! top-level fields, beside any it keeps, each from a top-level field, a
 //! constant or an `$add` of fields and numbers, is built (`computed`,
 //! RM-543); any other computed one is not.
@@ -632,7 +632,7 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
         filter: front.filter.clone(),
         skip: front.skip,
         limit: 0,
-        seek: None,
+        seek: front.seek.clone(),
     };
     let Scanned {
         root,
@@ -687,7 +687,9 @@ pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Optio
 /// the two slots (the limit's, then the skip's) guarded by `typeMatch`,
 /// its frame the one after the filter's, and the skip a `limitskip none`
 /// over the sort on the skip's slot, with no limit stage (measured 8.2.11,
-/// 2026-11-28). The skip's slot comes before the limit's, as on Linux. `None` for a `seek`.
+/// 2026-11-28). The skip's slot comes before the limit's, as on x86-64. Over a
+/// `FETCH` of an `IXSCAN`, its `seek` reads the fields (measured 8.2.11,
+/// 2026-11-30); `None` over a `seek` that is no `find`'s.
 ///
 /// A projection `spec` of top-level fields goes where mongod's planner
 /// puts it (measured 8.2.11, 2026-11-28): under the sort, its node the
@@ -717,7 +719,7 @@ pub(super) fn sorted(
         Some(spec) => Some(projection(spec)?),
         None => None,
     };
-    if front.seek.is_some()
+    if front.seek.as_ref().is_some_and(|s| s.skip_under.is_none())
         || keys.is_empty()
         || keys
             .iter()
@@ -736,7 +738,7 @@ pub(super) fn sorted(
         filter: front.filter.clone(),
         skip: 0,
         limit: 0,
-        seek: None,
+        seek: front.seek.clone(),
     };
     let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| path_root(f).to_string()).collect();
     if read.len() != keys.len() {
@@ -875,10 +877,10 @@ pub(super) fn sorted(
         binds,
         input: Box::new(root),
     };
-    // The skip's slot before the limit's, as Linux mongod numbers them
+    // The skip's slot before the limit's, as x86-64 mongod numbers them
     // (8.2.11 and 8.2.12 on Linux x86-64, the exemplar build: `env: { s6 =
-    // <skip>, s7 = <limit> }`); macOS arm64's 8.2.11 numbers the limit's
-    // first (measured 2026-11-28, PR #3151).
+    // <skip>, s7 = <limit> }`); arm64's 8.2.11 numbers the limit's first,
+    // on macOS (measured 2026-11-28, PR #3151) and on Linux (2026-11-30).
     let skip = (front.skip > 0).then(|| {
         let s = slots.next();
         env.push((s, front.skip.to_string()));
