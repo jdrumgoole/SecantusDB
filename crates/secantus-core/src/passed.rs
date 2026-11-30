@@ -14,6 +14,7 @@ use std::sync::Arc;
 struct Asked {
     reaching: usize,
     stages: Vec<usize>,
+    totals: Vec<usize>,
 }
 
 /// What a pipeline's run kept.
@@ -22,7 +23,8 @@ pub struct Passed {
     /// How many documents reached the stage asked of (or the end).
     pub reaching: usize,
     /// For each stage asked of, by its place: how many documents it passed
-    /// on for each it took, in the order it took them.
+    /// on for each it took, in the order it took them. For one whose total
+    /// was asked of, that alone.
     pub each: BTreeMap<usize, Arc<[usize]>>,
 }
 
@@ -42,11 +44,18 @@ impl Drop for Watch {
 }
 
 /// While the guard lives, the next pipeline `apply_pipeline` runs keeps how
-/// many documents reach its stage `reaching`, and what each of `stages`
-/// passes on.
-pub fn watch(reaching: usize, stages: Vec<usize>) -> Watch {
+/// many documents reach its stage `reaching`, what each of `stages` passes
+/// on for each document it takes, and what each of `totals` (stages that
+/// drain their input, as a `$group` does) passes on in all.
+pub fn watch(reaching: usize, stages: Vec<usize>, totals: Vec<usize>) -> Watch {
     KEPT.with(|k| k.borrow_mut().take());
-    ASKED.with(|a| *a.borrow_mut() = Some(Asked { reaching, stages }));
+    ASKED.with(|a| {
+        *a.borrow_mut() = Some(Asked {
+            reaching,
+            stages,
+            totals,
+        })
+    });
     Watch(())
 }
 
@@ -70,8 +79,14 @@ impl Keeper {
 
     /// `n` documents reach stage `at`.
     pub(crate) fn reach(&mut self, at: usize, n: usize) {
-        if let Some((_, kept)) = self.0.as_mut().filter(|(asked, _)| asked.reaching == at) {
+        let Some((asked, kept)) = self.0.as_mut() else {
+            return;
+        };
+        if asked.reaching == at {
             kept.reaching = n;
+        }
+        if let Some(before) = at.checked_sub(1).filter(|b| asked.totals.contains(b)) {
+            kept.each.insert(before, [n].into());
         }
     }
 
@@ -108,7 +123,7 @@ mod tests {
 
     #[test]
     fn a_watched_run_keeps_what_its_stages_pass_on() {
-        let watch = super::watch(1, vec![1, 2]);
+        let watch = super::watch(1, vec![1, 2], vec![]);
         let pipeline = [
             bson!({"$match": {"_id": {"$gte": 1}}}),
             bson!({"$unwind": "$a"}),
@@ -126,8 +141,24 @@ mod tests {
     }
 
     #[test]
+    fn a_watched_group_keeps_its_total() {
+        let _watch = super::watch(1, vec![1], vec![2, 3]);
+        run(&[
+            bson!({"$match": {"_id": {"$gte": 1}}}),
+            bson!({"$unwind": "$a"}),
+            bson!({"$group": {"_id": "$a"}}),
+            bson!({"$count": "n"}),
+        ]);
+        let kept = super::take().expect("kept");
+        assert_eq!(kept.reaching, 3);
+        assert_eq!(kept.each[&1][..], [1, 2, 3]);
+        assert_eq!(kept.each[&2][..], [3]);
+        assert_eq!(kept.each[&3][..], [1]);
+    }
+
+    #[test]
     fn a_sort_before_a_watched_stage_keeps_its_storage_path() {
-        let _watch = super::watch(1, vec![2]);
+        let _watch = super::watch(1, vec![2], vec![]);
         run(&[
             bson!({"$addFields": {"q": 1}}),
             bson!({"$sort": {"_id": -1}}),

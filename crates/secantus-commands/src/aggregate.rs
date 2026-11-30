@@ -1329,16 +1329,16 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .map(|(after, many)| {
             let start = working_pipeline.len() - after;
             // Only a stage that runs where it was planned is kept.
-            let stages = many
+            let (totals, stages): (Vec<_>, Vec<_>) = many
                 .iter()
                 .filter(|(j, planned)| {
                     working_pipeline
                         .get(start + j)
                         .is_some_and(|s| stage_name(s) == planned)
                 })
-                .map(|(j, _)| start + j)
-                .collect();
-            secantus_core::passed::watch(start, stages)
+                .partition(|(_, name)| matches!(name.as_str(), "$group" | "$count"));
+            let places = |of: Vec<&(usize, String)>| of.iter().map(|(j, _)| start + j).collect();
+            secantus_core::passed::watch(start, places(stages), places(totals))
         });
     let result = run_segmented(
         input,
@@ -1445,17 +1445,28 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // `$sort` that took in a `$limit`, or a `$skip` or `$limit` after
         // them, passes on.
         let groups = passed.as_ref().map_or(total, |p| p.reaching);
-        // The last `$sort` after the `$group` drains the stages before it:
-        // each is pulled once per document it passes on, which a `$redact`
-        // or `$unwind` makes fewer or more, and once more for the end.
+        // The last `$sort`, `$group` or `$count` after the `$group` drains
+        // the stages before it: each is pulled once per document it passes
+        // on, which a `$redact`, `$unwind`, `$group` or `$count` makes fewer
+        // or more, and once more for the end.
         let (mut sorted, mut held_ticks) = (groups, 0);
         for j in 0..held {
             held_ticks += sorted + 1;
             let many = sorted_after_sbe
                 .as_ref()
                 .and_then(|a| a.many.iter().position(|(at, _)| *at == j));
-            if let Some(each) = many.and_then(|k| passed.as_ref()?.each.values().nth(k)) {
-                sorted = each.iter().sum();
+            if let Some(k) = many {
+                if let Some(each) = passed.as_ref().and_then(|p| p.each.values().nth(k)) {
+                    sorted = each.iter().sum();
+                }
+                // A `$count` is a `$group` and a `$project`, pulled too; the
+                // last one's `$project` is among the stages passing on.
+                let counts = sorted_after_sbe
+                    .as_ref()
+                    .is_some_and(|a| a.many[k].1 == "$count");
+                if counts && j + 1 < held {
+                    held_ticks += sorted + 1;
+                }
             }
         }
         tail = sorted_after_sbe
@@ -8122,8 +8133,8 @@ struct AfterCursorStage {
     /// The blocking stage pulls every document, however few the pipeline
     /// returns (a `$sort` that took in a `$limit`, a `$group`).
     limited: bool,
-    /// The stages after a `$group` up to and including the last `$sort`
-    /// after it, each pulled once per document the stage passes on and
+    /// The stages after a `$group` up to and including the last `$sort`,
+    /// `$group` or `$count` after it, each pulled once per document the stage passes on and
     /// once more for the end, as the `$group` is.
     held: usize,
     /// The stages after those, each pulled once per document returned.
@@ -8137,7 +8148,8 @@ struct AfterCursorStage {
     after_group: Option<usize>,
     /// The `$match`es, `$redact`s and `$unwind`s among those stages, by
     /// their place after the `$group` and name: each pulls until it has a document
-    /// to pass on, so its ticks turn on what it makes of each.
+    /// to pass on, so its ticks turn on what it makes of each. So are the
+    /// `$group`s and `$count`s among them, whose total alone is kept.
     many: Vec<(usize, String)>,
     /// The most documents the last `$sort` after the `$group` keeps, when
     /// it took in a `$limit`.
@@ -8242,13 +8254,26 @@ fn sort_after_cursor_stage(
             && query.skip == 0
             && query.limit == 0
         {
-            // The stages before the last `$sort` after it pull every group
-            // and one more for the end; the rest pass on the batch's.
-            let last_sort = after.iter().rposition(|s| name(s) == "$sort");
-            let (held, rest) = match last_sort {
+            // A second `$group` or `$count` drains the stages before it as
+            // a `$sort` does, and passes on its own groups (measured 8.2.11
+            // 2026-11-30: `[{$addFields}, {$group}, {$group}]` of 300
+            // groups and 300 again 16 and a `getMore` of 4).
+            let regroups = |s: &Bson| {
+                matches!(name(s).as_str(), "$group" | "$count")
+                    && !crate::agg_stream::mentions_meta(s)
+            };
+            // The stages before the last of these or `$sort` after it pull
+            // every group and one more for the end; the rest pass on the
+            // batch's.
+            let last_drain = after
+                .iter()
+                .rposition(|s| name(s) == "$sort" || regroups(s));
+            let (held, rest) = match last_drain {
                 Some(i) => (i + 1, &after[i + 1..]),
                 None => (0, after),
             };
+            let drain = last_drain.map(|i| name(&after[i]));
+            let sorts_last = drain.as_deref() == Some("$sort");
             let sortable = |s: &Bson| {
                 name(s) == "$sort"
                     && !crate::agg_meta::reads_sort_key(s)
@@ -8271,7 +8296,7 @@ fn sort_after_cursor_stage(
             if !unmoved
                 && after[..held]
                     .iter()
-                    .all(|s| one_for_one(s) || sortable(s) || remade(s))
+                    .all(|s| one_for_one(s) || sortable(s) || remade(s) || regroups(s))
             {
                 // After them, a `$skip` or `$limit` (not one a `$sort`
                 // takes in, nor one beside another, which mongod's
@@ -8281,10 +8306,14 @@ fn sort_after_cursor_stage(
                 let mut tail = Vec::new();
                 use crate::cursors::TailStage;
                 let mut ok = true;
+                // The `$project` a `$count` ends in.
+                if drain.as_deref() == Some("$count") {
+                    tail.push(TailStage::One);
+                }
                 let mut many: Vec<_> = after[..held]
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| remade(s))
+                    .filter(|(_, s)| remade(s) || regroups(s))
                     .map(|(j, s)| (j, name(s)))
                     .collect();
                 for (j, s) in rest.iter().enumerate() {
@@ -8299,8 +8328,7 @@ fn sort_after_cursor_stage(
                         "$match"
                             if j > 0
                                 && matches!(name(&rest[j - 1]).as_str(), "$skip" | "$limit")
-                                && !(last_sort.is_some()
-                                    && moves_past_sort(&rest[..j], &one_for_one))
+                                && !(sorts_last && moves_past_sort(&rest[..j], &one_for_one))
                                 && !crate::agg_stream::mentions_meta(s) =>
                         {
                             tail.push(TailStage::Many {
@@ -8353,7 +8381,7 @@ fn sort_after_cursor_stage(
                 // `[{$addFields}, {$group}, {$skip: 7}, {$skip: 5}]` of
                 // 300 groups 15, as one `$skip: 12`).
                 fold_skips_and_limits(&mut tail);
-                let kept = if last_sort.is_some() {
+                let kept = if sorts_last {
                     sort_takes_limits(&mut tail)
                 } else {
                     None

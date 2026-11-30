@@ -775,7 +775,8 @@ These are explicit non-goals. Don't add them without a reason.
         included, a `$match` after one of them, and a `$limit` a `$sort`
         before it takes in, and since 2026-11-30 by `$unwind`s and
         `$redact`s, before a `$sort` too unless mongod moves the `$sort`
-        ahead of the `$unwind` and this server does not, RM-912): a
+        ahead of the `$unwind` and this server does not, RM-912, and by
+        further `$group`s and `$count`s): a
         `$group` or `$count` with other stages after it, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`

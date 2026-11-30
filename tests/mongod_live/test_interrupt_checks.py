@@ -55,7 +55,9 @@ and so does a `$redact`, while an `$unwind` pulls again once it has passed
 on the array it holds. A `$limit` right after an `$unwind` that keeps empty
 arrays is copied ahead of it, and a `$sort` that takes in a `$limit` passes
 on no more than it kept; one after a `$redact` or `$unwind` drains what that
-passed on, not every group.
+passed on, not every group. A second `$group` or `$count` drains the stages
+before it as a `$sort` does and passes on its own groups, a `$count` through
+the `$project` mongod expands it into.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -119,6 +121,10 @@ _KEEPING = {"$unwind": {"path": "$a", "preserveNullAndEmptyArrays": True}}
 _REDACT = {"$redact": {"$cond": [{"$eq": ["$n", 1]}, "$$PRUNE", "$$KEEP"]}}
 
 _BY_A = {"$sort": {"a": 1, "_id": 1}}
+
+_AGAIN = {"$group": {"_id": "$n", "k": {"$sum": 1}}}
+
+_EACH = {"$group": {"_id": "$_id", "k": {"$sum": 1}}}
 
 _GROUP_SORT = [{"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}]
 
@@ -982,6 +988,57 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
         _PIPELINE,
     ),
 }
+
+#: Stages after a classic `$group` of 300 groups that group them again: the
+#: second `$group` or `$count` drains the stages before it, and passes on
+#: its own groups.
+_REGROUPED: dict[str, tuple[list, dict[str, Any]]] = {
+    "a $group": ([_AGAIN], {}),
+    "a $group of as many groups": ([_EACH], {}),
+    "a $group of as many groups, batches of 40": ([_EACH], {"batchSize": 40}),
+    "a $group of as many groups, batchSize 0": ([_EACH], {"batchSize": 0}),
+    "a $project and a $group": ([{"$project": {"n": 1}}, _EACH], {}),
+    "a $sort and a $group": ([{"$sort": {"_id": 1}}, _EACH], {}),
+    "a $sort and a $group of $first": (
+        [{"$sort": {"n": 1, "_id": 1}}, {"$group": {"_id": "$n", "f": {"$first": "$_id"}}}],
+        {},
+    ),
+    "an $unwind and a $group": ([{"$unwind": "$a"}, _EACH], {}),
+    "a $redact and a $group": ([_REDACT, _EACH], {"batchSize": 40}),
+    "a $group and a $sort": ([_EACH, {"$sort": {"_id": 1}}], {"batchSize": 40}),
+    "a $group, a $sort and a $limit": ([_EACH, {"$sort": {"_id": 1}}, {"$limit": 50}], {}),
+    "a $group and a $limit": ([_EACH, {"$limit": 50}], {}),
+    "a $group and a $skip": ([_EACH, {"$skip": 9}], {"batchSize": 40}),
+    "a $sort, a $group, a $project and a $limit": (
+        [{"$sort": {"_id": 1}}, _EACH, {"$project": {"k": 1}}, {"$limit": 50}],
+        {},
+    ),
+    "a $group, an $addFields and a $group": ([_EACH, _ADD, _EACH], {}),
+    "a $group to few and a $group": ([_AGAIN, _EACH], {}),
+    "a $count": ([{"$count": "k"}], {}),
+    "a $group and a $count": ([_EACH, {"$count": "k"}], {}),
+    "a $redact and a $count": ([_REDACT, {"$count": "k"}], {}),
+    "an $unwind and a $count": ([{"$unwind": "$a"}, {"$count": "k"}], {}),
+    "a $count and a $count": ([{"$count": "k"}, {"$count": "j"}], {}),
+    "a $count and a $limit": ([{"$count": "k"}, {"$limit": 1}], {}),
+    "a $group, a $skip and a $match": ([_EACH, {"$skip": 9}, {"$match": {"k": 1}}], {}),
+    "an $unwind, a $sort it lets ahead and a $group": (
+        [{"$unwind": "$a"}, {"$sort": {"_id": 1}}, _EACH],
+        {"batchSize": 40},
+    ),
+    "a $count and a $group": ([{"$count": "k"}, {"$group": {"_id": "$k"}}], {}),
+}
+
+PIPELINES.update(
+    {
+        f"aggregate grouping after an $addFields, then {label}": (
+            _documents(300),
+            _pipeline([_MOD, _GROUP_A, *stages], **options),
+            _PIPELINE,
+        )
+        for label, (stages, options) in _REGROUPED.items()
+    }
+)
 
 
 _W1 = WriteConcern(w=1)
