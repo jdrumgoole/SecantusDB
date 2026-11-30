@@ -2003,9 +2003,11 @@ a regression test.
       an ON clause reading it reaches outside the join:
       `explain::attach_verbose_class_loop`,
       `explain::attach_verbose_class_chain`. Its shapes whose plain plan
-      differs wait on RP-1138. A LEFT JOIN whose WHERE fixes its outer
-      key, RP-1103's `Nested Loop Left Join`, still prints the plain plan:
-      no `Output`, its quals bare.) (Since 2026-11-27 an inner ON's
+      differs wait on RP-1138. Since 2026-11-30 a LEFT JOIN on one column
+      equality whose WHERE fixes its outer key prints them too, its scans'
+      quals prefixed: `explain::attach_verbose_left_fixed`, RP-1149. Beside
+      a test of its nullable side or an ON conjunct over that side alone it
+      still prints the plain plan.) (Since 2026-11-27 an inner ON's
       conjunct over one relation, `e join k on e.a > 998 and k.a = e.a`,
       is that relation's scan `Filter`, prefixed, as a WHERE's is, and a
       nested loop's Index Only Scan of a one-column primary key prints
@@ -2018,7 +2020,7 @@ a regression test.
       e.a`, still prints the plain plan, PostgreSQL 15.20 printing it
       as the join's `Join Filter` on the preserved side and an `Index
       Cond` or `Filter` on the nullable side's scan.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a left join whose where fixes its outer key]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where]
       Backlog-ID: RP-966
 
 - [ ] **A three-way join over analysed tables is drawn in its written
@@ -2187,49 +2189,28 @@ a regression test.
       Backlog-ID: RP-1303
 
 
-- [ ] **A LEFT JOIN whose WHERE fixes the outer key is still an unpriced
-      Hash Left Join where the select list is `*`, the WHERE also tests
-      the nullable side or runs an expression comparison on the preserved
-      side, or the nullable side is a Bitmap Heap Scan.** Each of
-      `explain select * from e left join k on e.a = k.a where e.a = 3`,
-      `... select e.b, k.b ... where e.a = 3 and k.b is null` and `...
-      where e.a = 3 and length(e.b) > 1` prints a `Hash Left Join` with
-      every cost zero here; a private PostgreSQL 15.20 cluster prints the
-      `Nested Loop Left Join (cost=0.28..25.80 rows=1 ...)` (`30.80` over
-      `Seq Scan on e (cost=0.00..22.50 ...)` for the expression) with the
-      ON its `Join Filter` and `Index Cond: (a = 3)` on `k`, that RP-1103
-      and RP-1149 draw on the narrow path. Those three are planned as
-      joined rows (`sel.sub`, a `JoinRows`), not on the narrow
-      `Select::join` path `join_select_hash_estimate` prices, and the
-      joined-rows path models no `reconsider_outer_join_clauses` at all:
-      `joined_sides` refuses a LEFT join's WHERE unless it is an anti
-      join's, a nullable side's `IS NULL` tests (RP-1130) or only
-      expression comparisons over the preserved side (RP-423), so the
-      first and third stop there; the second passes it but
-      `hash_join_estimate_over`'s `priced` refuses a side filter naming
-      the key, and calls `hash_join_of` with `redundant` false;
-      `joined_implied_estimate` refuses every LEFT join; and the plan
-      drawn never gives the nullable side the implied `Filter: (a = 3)`
-      (`mark_implied_filters` is reached only through
-      `join_select_left_implied`, which reads `sel.join`). The fix is that
-      path: the outer key's constant carried to the nullable side's scan,
-      the ON kept as a redundant join clause, and the loop drawn with the
-      WHERE's other conjuncts where PostgreSQL puts them. On the narrow
-      path, `explain select e.b, t.b from e left join t on e.a = t.a where
-      e.a = 3` (`t` 10000 rows, ten per key, `t_a` a plain index) is
-      15.20's loop `cost=4.36..49.20 rows=10` over a `Bitmap Heap Scan on
-      t (cost=4.36..31.58 ...)` and its `Bitmap Index Scan on t_a`; here
-      the unpriced Hash Left Join, its inner a bare `Seq Scan on t` with
-      no `Filter: (a = 3)`, as a bitmap path is not a join side
-      `hash_side` prices. Found while working RP-1103, RP-1147 and
-      RP-1149. A plain comparison of the preserved side beside the
-      constant, `... where e.a = 3 and e.b <> 'x'`, is the unpriced Hash
-      Left Join here too (joined rows: the narrow path takes no `<>`);
-      PostgreSQL 15.20 prints the loop at `cost=0.28..28.30`, `Filter:
-      ((b <> 'x'::text) AND (a = 3))` on `e`. (Found while working
-      RP-1137.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a comparison of the preserved side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key under select star], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a test of the nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression qual], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key into a bitmap heap scan]
-      Backlog-ID: RP-1149
+- [ ] **A LEFT JOIN whose WHERE fixes its outer key is still unpriced
+      beside a further ON clause, as an anti join, over keys of two types
+      or under two different constants.** Each prints a join with every
+      cost zero here, with no implied filter on the nullable side.
+      Measured on a private PostgreSQL 15.20 cluster (`e`, `k` analysed,
+      1000 rows; `k.a` the primary key), `select * from e left join k on
+      ...`: `e.a = k.a and e.b = k.b where e.a = 3` is the `Nested Loop
+      Left Join (cost=0.28..25.81 ...)` over `Index Cond: (a = 3)`, `Join
+      Filter: ((e.a = k.a) AND (e.b = k.b))`; `e.a = k.a and e.b < k.b
+      where e.a = 3` is the same loop, its `Join Filter` the thrown-back
+      equality last (`((e.b < k.b) AND (e.a = k.a))`); `e.a = k.a where
+      e.a = 3 and k.a is null` is a `Nested Loop Anti Join
+      (cost=0.28..25.80 ...)` over the same scans; an `int` outer key and a
+      `bigint` inner one is the loop with the cross-type `Index Cond: (a =
+      3)`; and `where e.a = 3 and e.a = 4` is a `Result` with `One-Time
+      Filter: false`. `carry_outer_constant`, which carries the constant
+      for joined rows, is called for one join clause and no anti join, and
+      declines keys of two types and several constants;
+      `hash_join_of_with` prices no join filter beside a redundant clause.
+      Found while working RP-1149.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key of another type], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's outer key fixed to two constants]
+      Backlog-ID: RP-1495
 
 - [ ] **A LEFT JOIN whose preserved side a WHERE range cuts to a few rows
       is an unpriced Hash Left Join, not a nested loop into the nullable
@@ -2310,7 +2291,7 @@ a regression test.
 
 - [ ] **A class-constant join is still unpriced where its further ON
       equality wins a hash join, orders it, or holds a constant, and
-      under an aggregate, a LEFT join's ORDER BY and LIMIT, or VERBOSE.**
+      under an aggregate or VERBOSE.**
       RP-1138 drew the Nested Loop a WHERE constant's class leaves under a
       LIMIT and beside further ON equalities (`joined_implied_estimate`,
       the loop weighed against the hash and merge paths with
@@ -2328,17 +2309,14 @@ a regression test.
       'v3'::text))` and `k` `Filter: (b = 'v3'::text)` beside its `Index
       Cond`. `select count(*) from e join k on e.a = k.a and e.b = k.b
       where e.a = 3` is the Aggregate over the Nested Loop (the RP-1104
-      block reaches no estimate for it). `... from e left join k on e.a =
-      k.a where e.a = 3 order by e.b limit 5` is RP-1103's Nested Loop
-      Left Join under the Sort and Limit: with ORDER BY and LIMIT it is
-      planned as joined rows, which the LIMIT's lift does not price. Also
-      unmodelled: VERBOSE over a loop with a Join Filter (PostgreSQL adds
+      block reaches no estimate for it). Also unmodelled: VERBOSE over a
+      loop with a Join Filter (PostgreSQL adds
       `Inner Unique: true` and the loop's `Output`), a self join (`e join e
       e2 on e.a = e2.a and e.b = e2.b where e.a = 3`: two filtered Seq
       Scans), and a LIMIT smaller than the join's rows, whose fractional
       path is not weighed (the lift leaves such a plan as it was). Found
       while working RP-1138.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join sorted by its further equality's key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality holds a constant], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a class constant join with a further equality], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant left join sorted under a limit]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join sorted by its further equality's key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality holds a constant], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a class constant join with a further equality]
       Backlog-ID: RP-1320
 
 - [ ] **A LEFT JOIN nothing reads, to a subquery distinct on its ON or by
@@ -4362,7 +4340,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Scan on i (cost=9.90..17.90 rows=190 width=7)` of a BitmapOr. Here an
       unpriced Hash Join over a Seq Scan (a primary key's `k.a = 7 or k.a =
       5` too). A lone scan prices the path (`user_paths`); a join side takes
-      no bitmap path (`hash_side_with`).
+      no bitmap path (`hash_side_with`), but for one over a single index
+      where a constant fixes the join key (RP-1149, RP-1497): a BitmapOr
+      is declined there too (`cheapest_filtered_scan`), as
+      `attach_join_where` places the quals of a single bitmap index scan
+      only.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join side read through a bitmap or]
       Backlog-ID: RP-1413
 

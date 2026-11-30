@@ -1211,7 +1211,8 @@ pub(crate) fn apply_join_pick(
                 k.split_once('.')
                     .map(|(a, c)| (a.to_string(), c.to_string()))
             });
-            if let (Some((alias, column)), Some(index)) = (inner_key, indexes[1].clone()) {
+            let index = indexes[1].as_ref().map(|ix| ix.name.clone());
+            if let (Some((alias, column)), Some(index)) = (inner_key, index) {
                 price_param_nest_loop(
                     tree,
                     a,
@@ -1260,10 +1261,10 @@ pub(crate) fn apply_join_pick(
                 ..
             } => {
                 let [first, second] = indexes;
-                name_scan_indexes(
-                    tree,
-                    &[first.map(|n| (n, outer)), second.map(|n| (n, inner))],
-                );
+                let only = |ix: Option<crate::scan_estimate::ScanIndex>, only| {
+                    ix.map(|ix| crate::scan_estimate::ScanIndex { only, ..ix })
+                };
+                name_scan_indexes(tree, &[only(first, outer), only(second, inner)]);
             }
             _ => name_index_scans(tree, &indexes),
         }
@@ -1283,17 +1284,7 @@ pub(crate) fn apply_nest_loop(tree: &mut PlanNode, est: crate::scan_estimate::Ne
     // placed later by the index each names.
     if tree.children.len() == 2 {
         for (side, index) in tree.children.iter_mut().zip(indexes) {
-            let table = side
-                .name
-                .strip_prefix("Seq Scan on ")
-                .or_else(|| {
-                    side.name
-                        .strip_prefix("Index Scan using ")
-                        .or_else(|| side.name.strip_prefix("Index Only Scan using "))
-                        .and_then(|r| r.split_once(" on "))
-                        .map(|(_, t)| t)
-                })
-                .map(str::to_string);
+            let table = scanned_table(&side.name);
             if let (Some(table), true) = (table, side.children.is_empty()) {
                 scan_path_node(side, index, &table);
             }
@@ -2279,26 +2270,29 @@ pub(crate) fn price_param_nest_loop(
 /// Name a priced join's two scans, outer then inner, after the index each
 /// reads (RP-369): `Index Scan using <index> on <table>`, its `Index Name`
 /// first among its properties, as [`table_scan`] builds one; a `None`
-/// is the Seq Scan the cost model priced. A scan already drawn index-only
-/// (a parameterized inner, [`param_index_inner`]) is left as it is.
-pub(crate) fn name_index_scans(root: &mut PlanNode, indexes: &[Option<String>; 2]) {
-    let [a, b] = indexes;
-    name_two_scans(
-        root,
-        &[a.clone().map(|n| (n, false)), b.clone().map(|n| (n, false))],
-        true,
-    );
+/// is the Seq Scan the cost model priced, and a bitmap path the Bitmap
+/// Heap Scan over its Bitmap Index Scan (RP-1149). A scan already drawn
+/// index-only (a parameterized inner, [`param_index_inner`]) is left as it
+/// is.
+pub(crate) fn name_index_scans(
+    root: &mut PlanNode,
+    indexes: &[Option<crate::scan_estimate::ScanIndex>; 2],
+) {
+    name_two_scans(root, indexes, true);
 }
 
-/// [`name_index_scans`] for scans that may be index-only (RP-1065): each
-/// `(index, index-only)`, an Index Only Scan where its flag is set.
-pub(crate) fn name_scan_indexes(root: &mut PlanNode, indexes: &[Option<(String, bool)>; 2]) {
+/// [`name_index_scans`] where a scan already drawn index-only may be
+/// another path (RP-1065).
+pub(crate) fn name_scan_indexes(
+    root: &mut PlanNode,
+    indexes: &[Option<crate::scan_estimate::ScanIndex>; 2],
+) {
     name_two_scans(root, indexes, false);
 }
 
 fn name_two_scans(
     root: &mut PlanNode,
-    indexes: &[Option<(String, bool)>; 2],
+    indexes: &[Option<crate::scan_estimate::ScanIndex>; 2],
     keep_index_only: bool,
 ) {
     fn leaves<'a>(n: &'a mut PlanNode, out: &mut Vec<&'a mut PlanNode>) {
@@ -2319,24 +2313,34 @@ fn name_two_scans(
         if keep_index_only && scan.name.starts_with("Index Only Scan using ") {
             continue;
         }
-        name_scan_index(scan, index);
+        match index {
+            Some(ix) if ix.bitmap.is_some() => {
+                if let Some(table) = scanned_table(&scan.name) {
+                    index_path_node(scan, ix.clone(), &table);
+                }
+            }
+            _ => name_scan_index(scan, &index.as_ref().map(|ix| (ix.name.clone(), ix.only))),
+        }
     }
+}
+
+/// The table, and its alias, a relation's Seq Scan or index scan names.
+fn scanned_table(name: &str) -> Option<String> {
+    name.strip_prefix("Seq Scan on ")
+        .or_else(|| {
+            name.strip_prefix("Index Scan using ")
+                .or_else(|| name.strip_prefix("Index Only Scan using "))
+                .and_then(|r| r.split_once(" on "))
+                .map(|(_, t)| t)
+        })
+        .map(str::to_string)
 }
 
 /// Name one scan after the index it reads, `(index, index-only)`; `None`
 /// the Seq Scan. A node that is no table's scan is left as it is.
 pub(crate) fn name_scan_index(scan: &mut PlanNode, index: &Option<(String, bool)>) {
-    let table = match scan.name.strip_prefix("Seq Scan on ") {
-        Some(t) => t.to_string(),
-        None => match scan
-            .name
-            .strip_prefix("Index Scan using ")
-            .or_else(|| scan.name.strip_prefix("Index Only Scan using "))
-            .and_then(|r| r.split_once(" on "))
-        {
-            Some((_, t)) => t.to_string(),
-            None => return,
-        },
+    let Some(table) = scanned_table(&scan.name) else {
+        return;
     };
     scan.props.retain(|(k, _)| k != "Index Name");
     match index {
@@ -3710,12 +3714,35 @@ type LeafFilters = (
     Option<String>,
 );
 
+/// A class equality an index scan takes as an index qual: the scan's
+/// alias, its column and its text.
+type ClassCond = (String, String, String);
+
 pub(crate) fn apply_implied_filters(
     root: &mut PlanNode,
     index_columns: &dyn Fn(&str) -> Vec<String>,
     class_ranks: &[Vec<(String, String)>],
     costly: &dyn Fn(&str) -> usize,
 ) {
+    // `(col = constant)`'s constant, its closing parenthesis kept, and the
+    // column as its class holds it: bare, or a varchar's `(col)::text`.
+    // `col = ANY (...)` is no equality to a constant (an IN list is a
+    // `ScalarArrayOpExpr`).
+    fn class_rhs<'p>(part: &'p str, col: &str) -> Option<(bool, &'p str)> {
+        [false, true].into_iter().find_map(|cast| {
+            let rhs = part
+                .strip_prefix(&format!("({}", class_key(col, cast)))?
+                .strip_prefix(" = ")?;
+            (!rhs.starts_with("ANY ")).then_some((cast, rhs))
+        })
+    }
+    fn class_key(col: &str, cast: bool) -> String {
+        if cast {
+            format!("({col})::text")
+        } else {
+            col.to_string()
+        }
+    }
     // The place of the class `alias.col` is a member of.
     let rank = |alias: &str, col: &str| {
         class_ranks
@@ -3727,8 +3754,12 @@ pub(crate) fn apply_implied_filters(
     fn class_column(part: &str) -> Option<&str> {
         let ident =
             |c: &str| !c.is_empty() && c.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
-        let (col, _) = part.strip_prefix('(')?.split_once(" = ")?;
-        if ident(col) {
+        let (key, rhs) = part.strip_prefix('(')?.split_once(" = ")?;
+        let col = key
+            .strip_prefix('(')
+            .and_then(|k| k.strip_suffix(")::text"))
+            .unwrap_or(key);
+        if ident(col) && !rhs.starts_with("ANY ") {
             return Some(col);
         }
         let (_, col) = part.strip_suffix(')')?.rsplit_once(" = ")?;
@@ -3796,20 +3827,37 @@ pub(crate) fn apply_implied_filters(
             format!("({})", parts.join(" AND "))
         }
     }
+    // A relation's scan: a Bitmap Heap Scan has its index scans as
+    // children (RP-1149).
+    fn bitmap_heap(n: &PlanNode) -> bool {
+        n.name.starts_with("Bitmap Heap Scan on ")
+    }
+    fn is_leaf(n: &PlanNode) -> bool {
+        n.children.is_empty() || bitmap_heap(n)
+    }
+    // The node whose `Index Cond` holds its index quals, the key on the
+    // left: a Bitmap Heap Scan's index scan (its own `Recheck Cond` holds
+    // them as written).
+    fn index_node(n: &PlanNode) -> Option<&PlanNode> {
+        if bitmap_heap(n) {
+            n.children.first()
+        } else {
+            Some(n)
+        }
+    }
     let mut found: Vec<LeafFilters> = Vec::new();
     fn collect(n: &PlanNode, out: &mut Vec<LeafFilters>) {
-        if n.children.is_empty() {
+        if is_leaf(n) {
             let filter = n
                 .details
                 .iter()
                 .find(|(k, v)| k == "Filter" && v != FILTER_PLACEHOLDER)
                 .map(|(_, v)| v.clone());
-            let cond = n
-                .details
-                .iter()
-                .find(|(k, _)| k == "Index Cond")
+            let cond = index_node(n)
+                .and_then(|n| n.details.iter().find(|(k, _)| k == "Index Cond"))
                 .map(|(_, v)| v.clone());
             out.push((alias_of(n), n.implied_filter.clone(), filter, cond));
+            return;
         }
         for c in &n.children {
             collect(c, out);
@@ -3818,7 +3866,7 @@ pub(crate) fn apply_implied_filters(
     collect(root, &mut found);
     // The new Filter text for each alias.
     let mut texts: Vec<(String, String)> = Vec::new();
-    let mut conds: Vec<(String, String)> = Vec::new();
+    let mut conds: Vec<ClassCond> = Vec::new();
     for (alias, implied, filter, _) in &found {
         let (Some(alias), Some((own_col, (from_alias, from_col)))) = (alias, implied) else {
             continue;
@@ -3829,7 +3877,6 @@ pub(crate) fn apply_implied_filters(
         else {
             continue;
         };
-        let head = format!("({from_col} = ");
         // A class of more than the fixing key and its constant is rebuilt
         // by `generate_base_implied_equalities_const` as each member's
         // `member = constant`, whichever side the WHERE wrote the
@@ -3842,16 +3889,19 @@ pub(crate) fn apply_implied_filters(
             _ => true,
         };
         let in_filter = src.as_deref().and_then(conjuncts).and_then(|mut parts| {
-            let at = parts
-                .iter()
-                .position(|p| p.starts_with(&head) || class_key_reversed(p, from_col).is_some())?;
+            let at = parts.iter().position(|p| {
+                class_rhs(p, from_col).is_some() || class_key_reversed(p, from_col).is_some()
+            })?;
             let written = parts.remove(at);
             let key = class_key_reversed(&written, from_col).unwrap_or_else(|| written.clone());
             Some((key, written, parts, at))
         });
-        let rhs = match in_filter {
+        let (cast, rhs) = match in_filter {
             Some((key, written, mut src_parts, at)) => {
-                let rhs = key[head.len()..].to_string();
+                let Some((cast, rhs)) = class_rhs(&key, from_col) else {
+                    continue;
+                };
+                let rhs = (cast, rhs.to_string());
                 let key = if rebuilt { key } else { written };
                 match place(&src_parts, from_alias, from_col, Some(at)) {
                     Some(i) => src_parts.insert(i, key),
@@ -3864,14 +3914,15 @@ pub(crate) fn apply_implied_filters(
             // constant is its Index Cond, its Filter left as it is
             // (RP-1065).
             None => {
-                let Some(key) = src_cond
-                    .as_deref()
-                    .and_then(conjuncts)
-                    .and_then(|parts| parts.into_iter().find(|p| p.starts_with(&head)))
-                else {
+                let Some(key) = src_cond.as_deref().and_then(conjuncts).and_then(|parts| {
+                    parts
+                        .iter()
+                        .find_map(|p| class_rhs(p, from_col))
+                        .map(|(cast, rhs)| (cast, rhs.to_string()))
+                }) else {
                     continue;
                 };
-                key[head.len()..].to_string()
+                key
             }
         };
         let mut own = match filter {
@@ -3881,12 +3932,12 @@ pub(crate) fn apply_implied_filters(
             },
             None => Vec::new(),
         };
-        let generated = format!("({own_col} = {rhs}");
+        let generated = format!("({} = {rhs}", class_key(own_col, cast));
         // An index scan over the class's own column takes the generated
         // constant as an index qual (`match_clause_to_indexcol`): its
         // Index Cond, not a Filter (RP-977).
         if index_scan_reads(root, alias, own_col, index_columns) {
-            conds.push((alias.clone(), generated));
+            conds.push((alias.clone(), own_col.clone(), generated));
             if !own.is_empty() {
                 texts.push((alias.clone(), render(&own)));
             }
@@ -3900,35 +3951,69 @@ pub(crate) fn apply_implied_filters(
         own.insert(at, generated);
         texts.push((alias.clone(), render(&own)));
     }
+    // The index a leaf reads.
+    fn leaf_index(n: &PlanNode) -> Option<&str> {
+        let name = &index_node(n)?.name;
+        name.strip_prefix("Bitmap Index Scan on ").or_else(|| {
+            name.strip_prefix("Index Scan using ")
+                .or_else(|| name.strip_prefix("Index Only Scan using "))
+                .and_then(|r| r.split_once(" on "))
+                .map(|(ix, _)| ix)
+        })
+    }
     fn index_scan_reads(
         n: &PlanNode,
         alias: &str,
         col: &str,
         index_columns: &dyn Fn(&str) -> Vec<String>,
     ) -> bool {
-        if n.children.is_empty() {
+        if is_leaf(n) {
             return alias_of(n).as_deref() == Some(alias)
-                && n.name
-                    .strip_prefix("Index Scan using ")
-                    .or_else(|| n.name.strip_prefix("Index Only Scan using "))
-                    .and_then(|r| r.split_once(" on "))
-                    .is_some_and(|(ix, _)| index_columns(ix).iter().any(|c| c == col));
+                && leaf_index(n).is_some_and(|ix| index_columns(ix).iter().any(|c| c == col));
         }
         n.children
             .iter()
             .any(|c| index_scan_reads(c, alias, col, index_columns))
     }
-    fn apply(n: &mut PlanNode, texts: &[(String, String)], conds: &[(String, String)]) {
-        if n.children.is_empty() {
+    // `cond`, on column `col`, ANDed to a node's index quals under
+    // `label`: before those on a later column of the index, whose order
+    // `match_clauses_to_index` lists them in.
+    fn add_cond(n: &mut PlanNode, label: &str, (col, cond): (&str, &str), columns: &[String]) {
+        let place = |c: &str| columns.iter().position(|x| x == c);
+        match n.details.iter_mut().find(|(k, _)| k == label) {
+            Some((_, c)) => {
+                let mut parts = conjuncts(c).unwrap_or_else(|| vec![c.clone()]);
+                let at = parts.iter().position(|p| {
+                    let key = p.trim_start_matches('(');
+                    let end = key
+                        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .unwrap_or(key.len());
+                    place(&key[..end]) > place(col)
+                });
+                parts.insert(at.unwrap_or(parts.len()), cond.to_string());
+                *c = render(&parts);
+            }
+            None => n.details.insert(0, (label.into(), cond.to_string())),
+        }
+    }
+    fn apply(
+        n: &mut PlanNode,
+        texts: &[(String, String)],
+        conds: &[ClassCond],
+        index_columns: &dyn Fn(&str) -> Vec<String>,
+    ) {
+        if is_leaf(n) {
             if let Some(alias) = alias_of(n) {
-                if let Some((_, cond)) = conds.iter().find(|(a, _)| *a == alias) {
-                    match n.details.iter_mut().find(|(k, _)| k == "Index Cond") {
-                        Some((_, c)) => {
-                            let mut parts = conjuncts(c).unwrap_or_else(|| vec![c.clone()]);
-                            parts.push(cond.clone());
-                            *c = render(&parts);
+                if let Some((_, col, cond)) = conds.iter().find(|(a, _, _)| *a == alias) {
+                    let columns = leaf_index(n).map(index_columns).unwrap_or_default();
+                    let cond = (col.as_str(), cond.as_str());
+                    if bitmap_heap(n) {
+                        add_cond(n, "Recheck Cond", cond, &columns);
+                        if let Some(scan) = n.children.first_mut() {
+                            add_cond(scan, "Index Cond", cond, &columns);
                         }
-                        None => n.details.insert(0, ("Index Cond".into(), cond.clone())),
+                    } else {
+                        add_cond(n, "Index Cond", cond, &columns);
                     }
                     if !texts.iter().any(|(a, _)| *a == alias) {
                         drop_filter_placeholder(n);
@@ -3943,12 +4028,13 @@ pub(crate) fn apply_implied_filters(
                 }
             }
             n.implied_filter = None;
+            return;
         }
         for c in &mut n.children {
-            apply(c, texts, conds);
+            apply(c, texts, conds, index_columns);
         }
     }
-    apply(root, &texts, &conds);
+    apply(root, &texts, &conds, index_columns);
 }
 
 /// Make a narrow-path `Hash Join` whose clause an equivalence class
@@ -4542,6 +4628,79 @@ mod join_type_tests {
                 ("Filter".to_string(), "(b <> 'x'::text)".to_string()),
             ]
         );
+    }
+
+    /// A Bitmap Heap Scan rechecks the class's constant and its index scan
+    /// takes it, in the index's column order; the constant is read from a
+    /// bitmap's own `Index Cond`, its key on the left (RP-1149).
+    #[test]
+    fn implied_constant_of_a_bitmap_heap_scan() {
+        let bitmap = |recheck: &str, cond: &str| {
+            let mut heap = PlanNode::new("Bitmap Heap Scan on c");
+            heap.props.push(("Relation Name".into(), "c".into()));
+            heap.details.push(("Recheck Cond".into(), recheck.into()));
+            let mut index = PlanNode::new("Bitmap Index Scan on c_ab");
+            index.details.push(("Index Cond".into(), cond.into()));
+            heap.children.push(index);
+            heap
+        };
+        let seq = |filter: Option<&str>| {
+            let mut e = PlanNode::new("Seq Scan on e");
+            e.props.push(("Relation Name".into(), "e".into()));
+            e.details
+                .extend(filter.map(|f| ("Filter".to_string(), f.to_string())));
+            e
+        };
+        let apply = |outer: PlanNode, inner: PlanNode| {
+            let mut root = PlanNode::new("Nested Loop Left Join");
+            root.children = vec![outer, inner];
+            let columns = |_: &str| vec!["a".to_string(), "b".to_string()];
+            apply_implied_filters(&mut root, &columns, &[], &|_| 0);
+            root
+        };
+        let mut c = bitmap("(b = 'v3'::text)", "(b = 'v3'::text)");
+        c.implied_filter = Some(("a".into(), ("e".into(), "a".into())));
+        let root = apply(seq(Some("(a = 3)")), c);
+        let both = "((a = 3) AND (b = 'v3'::text))".to_string();
+        let c = &root.children[1];
+        assert_eq!(c.details, vec![("Recheck Cond".to_string(), both.clone())]);
+        assert_eq!(
+            c.children[0].details,
+            vec![("Index Cond".to_string(), both)]
+        );
+        let mut e = seq(None);
+        e.implied_filter = Some(("a".into(), ("c".into(), "a".into())));
+        let root = apply(bitmap("(3 = a)", "(a = 3)"), e);
+        assert_eq!(
+            root.children[1].details,
+            vec![("Filter".to_string(), "(a = 3)".to_string())]
+        );
+    }
+
+    /// A varchar key's class holds it cast to text (RP-1496), and an IN
+    /// list on the key is not its constant (RP-1149).
+    #[test]
+    fn implied_constant_of_a_varchar_key_and_beside_an_in_list() {
+        let scan = |table: &str, filter: Option<&str>| {
+            let mut n = PlanNode::new(format!("Seq Scan on {table}"));
+            n.props.push(("Relation Name".into(), table.into()));
+            n.details
+                .extend(filter.map(|f| ("Filter".to_string(), f.to_string())));
+            n
+        };
+        for (written, implied) in [
+            ("((a)::text = 'v3'::text)", "((a)::text = 'v3'::text)"),
+            ("((a = ANY ('{3,4}'::integer[])) AND (a = 3))", "(a = 3)"),
+        ] {
+            let mut k = scan("k", None);
+            k.implied_filter = Some(("a".into(), ("e".into(), "a".into())));
+            let mut root = PlanNode::new("Nested Loop");
+            root.children = vec![scan("e", Some(written)), k];
+            apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
+            let filter = |f: &str| vec![("Filter".to_string(), f.to_string())];
+            assert_eq!(root.children[0].details, filter(written));
+            assert_eq!(root.children[1].details, filter(implied));
+        }
     }
 
     /// The class's generated equality goes before the scan's costlier
@@ -5385,6 +5544,9 @@ pub(crate) fn attach_verbose_join(
 }
 
 fn attach_verbose_join_node(root: &mut PlanNode, v: &secantus_pgplan::ruleutils::VerboseJoin) {
+    if attach_verbose_left_fixed(root, v) {
+        return;
+    }
     if root.name.starts_with("Merge ") {
         attach_verbose_merge_join(root, v);
         return;
@@ -5885,8 +6047,8 @@ fn printed_conjuncts(text: &str) -> Vec<String> {
     vec![text.to_string()]
 }
 
-/// A scan whose every detail is a `Filter` or an `Index Cond` made of
-/// `quals` and `class_quals` (plain, prefixed): each detail prefixed, in
+/// A scan whose every detail is a `Filter`, an `Index Cond` or a `Recheck
+/// Cond` made of `quals` and `class_quals` (plain, prefixed): each detail prefixed, in
 /// order, and whether a class equality was among them. `None` when a
 /// detail holds anything else.
 fn class_scan_quals(
@@ -5897,7 +6059,7 @@ fn class_scan_quals(
     let mut out = Vec::new();
     let mut class = false;
     for (k, text) in &n.details {
-        if k != "Filter" && k != "Index Cond" {
+        if !matches!(k.as_str(), "Filter" | "Index Cond" | "Recheck Cond") {
             return None;
         }
         let mut parts = Vec::new();
@@ -5905,8 +6067,20 @@ fn class_scan_quals(
             if let Some((_, full)) = class_quals.iter().find(|(bare, _)| *bare == part) {
                 class = true;
                 parts.push(full.clone());
+            } else if let Some((_, full)) = quals.iter().find(|(bare, _)| *bare == part) {
+                parts.push(full.clone());
+            } else if k == "Index Cond" {
+                // A clause written constant first has its key on the left
+                // there (`fix_indexqual_clause`).
+                parts.push(quals.iter().find_map(|(bare, full)| {
+                    let column = |t: &str| {
+                        let (_, col) = t.strip_suffix(')')?.rsplit_once(' ')?;
+                        Some(index_key_left(t, col))
+                    };
+                    (column(bare)? == part).then(|| column(full))?
+                })?);
             } else {
-                parts.push(quals.iter().find(|(bare, _)| *bare == part)?.1.clone());
+                return None;
             }
         }
         out.push(match parts.as_slice() {
@@ -5936,8 +6110,9 @@ fn physical_output(
 }
 
 /// Print a class-constant scan under VERBOSE: its relation's name, its
-/// `Output` and its prefixed quals. `false`, the node untouched, when it
-/// is not such a scan: a member's scan must hold its class equality.
+/// `Output` and its prefixed quals, a Bitmap Heap Scan's index scan's too
+/// (RP-1149). `false`, the node untouched, when it is not such a scan: a
+/// member's scan must hold its class equality.
 fn verbose_class_scan(
     n: &mut PlanNode,
     plain: &str,
@@ -5947,11 +6122,20 @@ fn verbose_class_scan(
     quals: &[(String, String)],
     class_quals: &[(String, String)],
 ) -> bool {
+    let bitmap = n.name.starts_with("Bitmap Heap Scan on ")
+        && matches!(n.children.as_slice(), [c] if c.children.is_empty());
     if !is_scan_name(&n.name)
-        || !n.children.is_empty()
+        || !(n.children.is_empty() || bitmap)
         || !n.name.ends_with(&format!(" on {plain}"))
     {
         return false;
+    }
+    let mut below = Vec::new();
+    for c in &n.children {
+        let Some((details, _)) = class_scan_quals(c, quals, class_quals) else {
+            return false;
+        };
+        below.push(details);
     }
     let Some((details, class)) = class_scan_quals(n, quals, class_quals) else {
         return false;
@@ -5967,7 +6151,83 @@ fn verbose_class_scan(
     for ((_, text), full) in n.details.iter_mut().zip(details) {
         *text = full;
     }
+    for (c, details) in n.children.iter_mut().zip(below) {
+        for ((_, text), full) in c.details.iter_mut().zip(details) {
+            *text = full;
+        }
+    }
     n.details.insert(0, ("Output".into(), output));
+    true
+}
+
+/// `EXPLAIN VERBOSE` of a two-relation LEFT join whose WHERE fixes its
+/// outer key (RP-1149), its nullable side's scan holding the constant the
+/// key's class gives it: a nested loop, its ON the `Join Filter`, or a hash
+/// join on it, either side hashed. A scan under a Materialize or a Hash
+/// returns only the columns the join needs (`CP_SMALL_TLIST`), any other
+/// its physical target list. `false`, the plan untouched, for any other.
+fn attach_verbose_left_fixed(
+    root: &mut PlanNode,
+    v: &secantus_pgplan::ruleutils::VerboseJoin,
+) -> bool {
+    let label = match root.name.as_str() {
+        "Nested Loop Left Join" => "Join Filter",
+        "Hash Left Join" | "Hash Right Join" => "Hash Cond",
+        _ => return false,
+    };
+    if !matches!(root.details.as_slice(), [(k, _)] if k == label)
+        || root.children.len() != 2
+        || v.join_filter
+        || !v.all_equal
+        || v.expr_on
+        || v.rels.iter().all(|r| r.class_quals.is_empty())
+    {
+        return false;
+    }
+    let mut drawn = root.clone();
+    let mut used = Vec::new();
+    for child in &mut drawn.children {
+        let narrow = matches!(child.name.as_str(), "Materialize" | "Hash");
+        if narrow && (child.children.len() != 1 || !child.details.is_empty()) {
+            return false;
+        }
+        let mut scan = if narrow {
+            child.children[0].clone()
+        } else {
+            child.clone()
+        };
+        let Some(at) = (0..2).find(|&i| {
+            let r = &v.rels[i];
+            !used.contains(&i)
+                && verbose_class_scan(
+                    &mut scan,
+                    &r.plain,
+                    &r.relation,
+                    &r.columns,
+                    &r.pkey,
+                    &r.quals,
+                    &r.class_quals,
+                )
+        }) else {
+            return false;
+        };
+        used.push(at);
+        if narrow {
+            let needed = v.rels[at].needed.join(", ");
+            // An Index Only Scan returns its index's columns all the same.
+            if !scan.name.starts_with("Index Only Scan ") {
+                scan.details[0].1.clone_from(&needed);
+            }
+            child.details.insert(0, ("Output".into(), needed));
+            child.children[0] = scan;
+        } else {
+            *child = scan;
+        }
+    }
+    drawn
+        .details
+        .insert(0, ("Output".into(), v.output.join(", ")));
+    *root = drawn;
     true
 }
 
