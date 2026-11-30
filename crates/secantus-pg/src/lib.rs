@@ -50344,7 +50344,7 @@ impl PgHandler {
                 if let Some(sj) = &options.semi_join {
                     // An expression over the inner column is unique by no
                     // index (`innerrel_is_unique`).
-                    if sj.inner_expr.is_some()
+                    if sj.inner_is_expression()
                         || !self
                             .unique_index_fixed(&sj.inner.0, std::slice::from_ref(&sj.inner_col))
                     {

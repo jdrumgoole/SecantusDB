@@ -2839,15 +2839,27 @@ a regression test.
       `e.a in (select a from g)` over a bigint `g.a`, and the EXISTS and
       NOT EXISTS forms): `=` is then the cross-type `int48eq` and kin,
       hashable members of the one `integer_ops` family, so the clause
-      prints with no coercion (`sublink_join::compared_as_written`) and is
-      priced as a same-type one is. (2)
-      Wider shapes still print the scan: a comparison PostgreSQL makes
-      through a coercion (`a in (select a from f)` over a float8 `f.a` is
-      15.20's `Hash Semi Join (cost=28.50..52.38 rows=500 width=7)` on
-      `((e.a)::double precision = f.a)`), a float key expression
-      (`a::real in (select a from f)`, `expr_side` prices none), the
-      `float4 = float8` pair of bare columns (recognised, unpriced), an
-      expression over two columns, an EXISTS whose correlation compares an
+      prints with no coercion (`sublink_join::hashed_equality`) and is
+      priced as a same-type one is. Since 2026-11-30 a side the clause's
+      `=` coerces is the cast over it (`sublink_join::coerced`, as
+      `make_fn_arguments` puts it there), in the IN, EXISTS and NOT EXISTS
+      forms: an expression key where the cast has a function (`(e.a)::
+      double precision = f.a`), the column itself where it is a RelabelType
+      (`(s.b)::text`); a cast of a column to any built-in type is a key,
+      and a float4 hashes against a float8. Where the hash paths lose, the
+      unpriced `Hash Semi Join` is still drawn: `select * from f where a in
+      (select a from e) and b = 'v1'` is 15.20's `Hash Join
+      (cost=37.25..53.25 rows=50 width=11)` with the `HashAggregate` outer.
+      A numeric column's values have no statistics here, so `a in (select a
+      from n)` draws 15.20's `Hash Semi Join (cost=27.50..51.38 rows=500
+      width=7)` unpriced. (2)
+      Wider shapes still print the scan: arithmetic over a float8 or
+      numeric column (`a in (select a + 1 from f)`, 15.20's `Hash Join
+      (cost=41.00..65.56 rows=500 width=7)` on `((e.a)::double precision =
+      (f.a + '1'::double precision))`; `expr_side` takes integers and
+      strings), a pair only a merge join takes (`t in (select a from dz)`
+      over a timestamp and a timestamptz is a `Merge Semi Join`), a name
+      against a text, an expression over two columns, an EXISTS whose correlation compares an
       expression (`not exists (select 1 from e e2 where e2.a + 0 = e.a)`,
       15.20's `Hash Anti Join (cost=27.50..133.88 rows=500 width=7)`), and
       an outer conjunct other than a comparison of an
@@ -2856,7 +2868,7 @@ a regression test.
       scan (`sublink_join::split_where`); one that does not lower is priced
       as an `ExprQual` (`SemiJoin::outer_exprs`).
       Backlog-ID: RP-411
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery coercing its outer side is a hash semi join]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over a numeric column is a priced hash semi join], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over float8 arithmetic is a hash join over its aggregate]
 - [ ] **A node above an InitPlan's scan is unpriced.** Since
       RP-440's first slices (2026-11-16) a SELECT over one relation whose WHERE
       compares columns with uncorrelated FROM-less scalar subqueries plans
@@ -5258,3 +5270,38 @@ analysed `e` and `k`.
       RP-978).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a left join into a pair of index scans keep the outer order], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join over a nested loop come in key order]
       Backlog-ID: RP-1481
+
+## Found while working RP-411 (2026-11-30)
+
+Measured on PostgreSQL 15.20 (a private cluster), over the gap tests'
+analysed tables.
+
+- [ ] **A join whose `=` coerces a side is unpriced.** `explain select e.*
+      from e join f on e.a = f.a` (`f.a` a float8) is in PostgreSQL `Hash
+      Join (cost=28.50..58.50 rows=1000 width=7)` on `((e.a)::double
+      precision = f.a)`; here it is the same plan with every cost zero, and
+      so are the LEFT join and its anti-join form (`where f.a is null`,
+      28.50..52.38 rows=500), a numeric key, and a varchar key against a
+      text one (`s.b = e.b`, 27.50..1170.00 rows=100000, a RelabelType,
+      which keeps its column's statistics). Written with the cast
+      (`e.a::float8 = f.a`) the float8 joins are priced. The ON's bare
+      pair goes to `equi` uncoerced, and `hash_key_types_match` declines
+      its two types. Parse analysis casts the operand
+      (`make_fn_arguments`), so the coerced side has to be an expression
+      key (`ExprEquality`) and its class member the cast, as
+      `sublink_join::coerced` makes a sublink's; the rows a join returns,
+      its merge order and EXPLAIN ANALYZE's recount read `equi` too.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a join relabelling a varchar is a priced hash join]
+      Backlog-ID: RP-1491
+- [ ] **A join to a table keyed on a float8 is unpriced.** `explain select
+      * from f join fu on f.a = fu.a` (`fu.a` a float8 primary key) is in
+      PostgreSQL `Hash Join (cost=28.50..47.14 rows=1000 width=22)`; here
+      it is the same plan with every cost zero. `select e.* from e join fu
+      on e.a::float8 = fu.a` is there `Hash Join (cost=28.50..46.26
+      rows=1000 width=7)` and here an unpriced Nested Loop with a Join
+      Filter, which is also how `select * from e where a in (select a from
+      fu)`, the same join after `reduce_unique_semijoins`, prints. `select
+      * from fu where a = 5` is an unpriced Index Scan (8.29 there). The
+      same joins to a bigint key are priced.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join to a float8 primary key is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join of a cast to a float8 primary key is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan of a float8 primary key is priced]
+      Backlog-ID: RP-1492
