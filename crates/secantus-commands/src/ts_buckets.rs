@@ -319,6 +319,8 @@ pub(crate) struct BucketScan {
     trial: usize,
     /// The buckets passing the filter that earlier buffers took.
     taken: usize,
+    /// mongod runs this read in its slot-based engine.
+    sbe: bool,
 }
 
 /// The buckets the next buffer takes when `taken` are read and a trial left
@@ -344,12 +346,34 @@ struct IndexPosition {
     /// The scan's bounds: per key field, the intervals an entry's value
     /// lies in; none for a scan of the whole index.
     bounds: Option<Vec<Vec<EncodedInterval>>>,
+    /// No key outside the bounds is examined: they are one run of keys, or
+    /// (under `seeks`) intervals the slot-based engine seeks on its own.
+    contiguous: bool,
+    seeks: bool,
+    /// What the scan checks on a key before it fetches the bucket.
+    key_filter: Option<Document>,
     /// What the scan's stage rechecks on each bucket it fetches.
     filters: Vec<Document>,
     /// The scan has met a key within its bounds since the last one past
     /// them: the next key past them is the one mongod's IXSCAN examines
     /// before it seeks on (or ends).
     entered: bool,
+}
+
+impl IndexPosition {
+    /// The start of `scan`.
+    fn of(scan: &UnionScan) -> IndexPosition {
+        IndexPosition {
+            name: scan.index.clone(),
+            last: None,
+            bounds: Some(scan.bounds.clone()),
+            contiguous: scan.contiguous,
+            seeks: scan.seeks,
+            key_filter: scan.key_filter.clone(),
+            filters: scan.filters.clone(),
+            entered: false,
+        }
+    }
 }
 
 /// An interval of one key field, as the index's sort-key encodings.
@@ -368,6 +392,13 @@ pub(crate) struct EncodedInterval {
 pub(crate) struct UnionScan {
     pub index: String,
     pub bounds: Vec<Vec<EncodedInterval>>,
+    /// The bounds are one run of keys: the scan ends at the run's end and
+    /// examines no key past it.
+    pub contiguous: bool,
+    /// The slot-based engine seeks each interval of the bounds on its own.
+    pub seeks: bool,
+    /// What the IXSCAN itself checks on a key, before the bucket is fetched.
+    pub key_filter: Option<Document>,
     pub filters: Vec<Document>,
 }
 
@@ -420,6 +451,7 @@ impl BucketScan {
             seen: Default::default(),
             trial: 0,
             taken: 0,
+            sbe: false,
         }))
     }
 
@@ -446,16 +478,18 @@ impl BucketScan {
         {
             return Ok(None);
         }
-        let (bounds, filters) = match bounds {
-            Some(b) => (Some(b.bounds), b.filters),
-            None => (None, Vec::new()),
-        };
-        self.indexes = vec![IndexPosition {
-            name: name.to_string(),
-            last: None,
-            bounds,
-            filters,
-            entered: false,
+        self.indexes = vec![match bounds {
+            Some(scan) => IndexPosition::of(&scan),
+            None => IndexPosition {
+                name: name.to_string(),
+                last: None,
+                bounds: None,
+                contiguous: true,
+                seeks: true,
+                key_filter: None,
+                filters: Vec::new(),
+                entered: false,
+            },
         }];
         Ok(Some(self))
     }
@@ -489,13 +523,7 @@ impl BucketScan {
             {
                 return Ok(None);
             }
-            positions.push(IndexPosition {
-                name: child.index.clone(),
-                last: None,
-                bounds: Some(child.bounds.clone()),
-                filters: child.filters.clone(),
-                entered: false,
-            });
+            positions.push(IndexPosition::of(child));
         }
         self.indexes = positions;
         Ok(Some(self))
@@ -522,6 +550,12 @@ impl BucketScan {
             })
         }
         names_meta(&self.filter)
+    }
+
+    /// mongod runs this read in its slot-based engine, which counts the
+    /// keys of a scan its own way.
+    pub(crate) fn run_in_sbe(&mut self, sbe: bool) {
+        self.sbe = sbe;
     }
 
     /// A trial between several plans handed `buckets` over before this scan
@@ -648,11 +682,15 @@ impl BucketScan {
                 pos.last = Some((resume, rid.clone()));
                 // An entry outside the scan's bounds is not read. mongod
                 // seeks over those below an interval, and examines the key
-                // past one, which ends it (RM-363: three keys for `m >= 2`
-                // over five series).
+                // past one, unless the bounds are one run of keys, whose end
+                // ends the cursor (one key for `m: 1`, four for `m` in
+                // `[1, 3]`), or the slot-based engine seeks each interval
+                // (two for the same; measured 8.2.11, 2026-11-30, RM-363).
                 if pos.bounds.as_ref().is_some_and(|b| !within(&raw, b)) {
                     if pos.entered {
-                        out.keys += 1;
+                        if !(pos.contiguous || (self.sbe && pos.seeks)) {
+                            out.keys += 1;
+                        }
                         pos.entered = false;
                     }
                     continue;
@@ -673,9 +711,17 @@ impl BucketScan {
                 else {
                     continue;
                 };
-                out.examined += 1;
                 let document = secantus_core::bsondoc::from_bytes(&raw[..])
                     .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
+                // The scan's own filter reads the key, so a bucket it leaves
+                // out is not fetched (only the bucket's own fields are in a
+                // key this reads, so the bucket gives the same answer).
+                if let Some(f) = &self.indexes[self.at].key_filter {
+                    if !bucket_matches(&document, f)? {
+                        continue;
+                    }
+                }
+                out.examined += 1;
                 let mut passes = self.filter.is_empty() || bucket_matches(&document, &self.filter)?;
                 for f in &self.indexes[self.at].filters {
                     passes = passes && bucket_matches(&document, f)?;
