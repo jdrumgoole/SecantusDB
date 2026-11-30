@@ -221,6 +221,21 @@ _ANALYSED_TWO_INDEXES = _ANALYSED + [
     "analyze c4",
 ]
 
+# Those, a longer primary key, an index of repeated values and a small
+# table (RP-1295).
+_ANALYSED_ANTI = _ANALYSED + [
+    "create table k9 (a int primary key, b text)",
+    "insert into k9 select g, 'v' from generate_series(1, 9000) g",
+    "create table kx (a int, b text)",
+    "insert into kx select g % 100, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create index kx_a on kx (a)",
+    "create table sm (a int, b text)",
+    "insert into sm select g, 'v' from generate_series(1, 20) g",
+    "analyze k9",
+    "analyze kx",
+    "analyze sm",
+]
+
 # Those, twenty and thirty analysed rows, the second's key its primary key,
 # and a weakly correlated column under a non-unique index (RP-354).
 _ANALYSED_INDEXED_SMALL = _ANALYSED + [
@@ -11415,6 +11430,199 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = (e.a - 1))",
         ],
     ),
+    # ------------- RP-1295 its neighbours, measured on a private 15.20
+    # cluster over `_ANALYSED_ANTI`.
+    # The inner reads no column but its key (`check_index_only`).
+    "an anti join reading only a primary key probes it index-only": (
+        "RP-1295",
+        _ANALYSED_ANTI,
+        "explain select e.* from e left join k on k.a = e.a where k.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..42.71 rows=1 width=7)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..6.29 rows=1 width=4)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # One outer row more, and hashing `k` is the cheaper path.
+    "an anti join past the probe's crossover is a hash anti join": (
+        "RP-1295",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k on k.a = e.a where k.a is null and e.a < 6",
+        [
+            "Hash Anti Join  (cost=27.50..45.02 rows=1 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=5 width=7)",
+            "        Filter: (a < 6)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Each probe counted, one of the four finding nothing.
+    "analyze of an anti join probing a primary key": (
+        "RP-1295",
+        _ANALYSED_ANTI,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select e.* from e left join k on k.a = e.a - 1"
+        " where k.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join (actual rows=1 loops=1)",
+            "  ->  Seq Scan on e (actual rows=4 loops=1)",
+            "        Filter: (a < 5)",
+            "        Rows Removed by Filter: 996",
+            "  ->  Index Only Scan using k_pkey on k (actual rows=1 loops=4)",
+            "        Index Cond: (a = (e.a - 1))",
+            "        Heap Fetches: 3",
+        ],
+    ),
+    # One outer row reads the 20 rows once, cheaper than hashing them. It
+    # was unpriced.
+    "an anti join over a small table is a nested loop": (
+        "RP-1461",
+        _ANALYSED_ANTI,
+        "explain select * from e left join sm on sm.a = e.a where sm.a is null and e.a < 2",
+        [
+            "Nested Loop Anti Join  (cost=0.00..18.95 rows=1 width=13)",
+            "  Join Filter: (sm.a = e.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a < 2)",
+            "  ->  Seq Scan on sm  (cost=0.00..1.20 rows=20 width=6)",
+        ],
+    ),
+    # Two outer rows, and hashing is the cheaper, by 0.03.
+    "an anti join over a small table past one row is a hash anti join": (
+        "RP-1461",
+        _ANALYSED_ANTI,
+        "explain select * from e left join sm on sm.a = e.a where sm.a is null and e.a < 3",
+        [
+            "Hash Anti Join  (cost=1.45..18.98 rows=2 width=13)",
+            "  Hash Cond: (e.a = sm.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Hash  (cost=1.20..1.20 rows=20 width=6)",
+            "        ->  Seq Scan on sm  (cost=0.00..1.20 rows=20 width=6)",
+        ],
+    ),
+    # `match_unsorted_outer` builds no merge over an unordered outer path,
+    # so `k9_pkey` presorts none here. It was weighed as if it did, and the
+    # join was unpriced.
+    "an anti join against a long primary key is a hash anti join": (
+        "RP-1462",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k9 on k9.a = e.a where k9.a is null and e.b = 'v1'",
+        [
+            "Hash Anti Join  (cost=242.50..260.38 rows=1 width=13)",
+            "  Hash Cond: (e.a = k9.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = 'v1'::text)",
+            "  ->  Hash  (cost=130.00..130.00 rows=9000 width=6)",
+            "        ->  Seq Scan on k9  (cost=0.00..130.00 rows=9000 width=6)",
+        ],
+    ),
+    # The same bound, where the probe wins.
+    "an anti join probing a long primary key is a nested loop": (
+        "RP-1462",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k9 on k9.a = e.a where k9.a is null and e.a < 30",
+        [
+            "Nested Loop Anti Join  (cost=0.29..190.56 rows=1 width=13)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=29 width=7)",
+            "        Filter: (a < 30)",
+            "  ->  Index Scan using k9_pkey on k9  (cost=0.29..5.96 rows=1 width=6)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # The filtered scan and everything under the join printed no counts.
+    "analyze of an anti join with a filtered outer side": (
+        "RP-1464",
+        _ANALYSED_ANTI,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e left join k on k.a = e.a"
+        " where k.a is null and e.a < 10",
+        [
+            "Hash Anti Join (actual rows=0 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=9 loops=1)",
+            "        Filter: (a < 10)",
+            "        Rows Removed by Filter: 991",
+            "  ->  Hash (actual rows=1000 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 47kB",
+            "        ->  Seq Scan on k (actual rows=1000 loops=1)",
+        ],
+    ),
+    # It is unpriced.
+    "an anti join probing a primary key beside a join filter is priced": (
+        "RP-1465",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k on k.a = e.a and k.b <> e.b"
+        " where k.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..42.72 rows=1 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..6.30 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b <> e.b)",
+        ],
+    ),
+    # It is drawn as a Hash Left Join filtered by the null test.
+    "an anti join under an aggregate is an anti join": (
+        "RP-1466",
+        _ANALYSED_ANTI,
+        "explain (costs off)"
+        " select count(*) from e left join k on k.a = e.a"
+        " where k.a is null and e.a < 5",
+        [
+            "Aggregate",
+            "  ->  Nested Loop Anti Join",
+            "        ->  Seq Scan on e",
+            "              Filter: (a < 5)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    # The same under a Limit.
+    "an anti join under a limit is an anti join": (
+        "RP-1466",
+        _ANALYSED_ANTI,
+        "explain (costs off)"
+        " select * from e left join k on k.a = e.a"
+        " where k.a is null and e.a < 5 limit 1",
+        [
+            "Limit",
+            "  ->  Nested Loop Anti Join",
+            "        ->  Seq Scan on e",
+            "              Filter: (a < 5)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    # It is unpriced.
+    "an anti join probing an index of repeated values is priced": (
+        "RP-1467",
+        _ANALYSED_ANTI,
+        "explain select * from e left join kx on kx.a = e.a where kx.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..23.34 rows=4 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..8.43 rows=10 width=7)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # It is unpriced.
+    "a merge anti join of two primary keys is priced": (
+        "RP-1468",
+        _ANALYSED_ANTI,
+        "explain select * from k left join k9 on k9.a = k.a where k9.a is null",
+        [
+            "Merge Anti Join  (cost=0.56..90.34 rows=1 width=13)",
+            "  Merge Cond: (k.a = k9.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Index Scan using k9_pkey on k9  (cost=0.29..286.29 rows=9000 width=6)",
+        ],
+    ),
     # ------------- RP-902 a reduced LEFT join's one-sided ON conjunct
     # A WHERE rejecting the nullable side's NULLs makes the join inner,
     # and the ON's conjunct over one side is pushed to its scan.
@@ -16116,6 +16324,10 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1295",
+        "RP-1461",
+        "RP-1462",
+        "RP-1464",
         "RP-1244",
         "RP-1446",
         "RP-1447",

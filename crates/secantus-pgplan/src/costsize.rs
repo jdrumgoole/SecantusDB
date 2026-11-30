@@ -573,13 +573,19 @@ fn index_scan_loops(
 /// its index qual an equality of its leading column to the outer side's
 /// key (`var_eq_non_const`: one of `ndistinct` values), repeated
 /// `loop_count` times (`get_loop_count`: the outer relation's rows), its
-/// other `quals` checked on each row fetched. `(startup, total)`; an
-/// index-only scan when `index.visible` says so (`cost_index`).
+/// other `quals` checked on each row fetched. `arg_ops` are the operators
+/// of the equality's outer-side operand (`a = e.a - 1`), evaluated once a
+/// scan: `genericcostestimate`'s `qual_arg_cost`, summed where it sums it,
+/// before the index's own CPU costs (RP-1295: `6.295` prints as `6.29`
+/// that way and as `6.30` added onto the scan's total). `(startup,
+/// total)`; an index-only scan when `index.visible` says so
+/// (`cost_index`).
 pub fn param_index_scan(
     rel: &Rel,
     index: &Index,
     quals: &[(String, Qual)],
     ndistinct: f64,
+    arg_ops: f64,
     loop_count: f64,
 ) -> Option<(f64, f64)> {
     let mut quals = quals.to_vec();
@@ -591,7 +597,7 @@ pub fn param_index_scan(
         ColSel::Ndistinct(ndistinct),
         false,
         loop_count,
-        0.0,
+        arg_ops * CPU_OPERATOR_COST,
     )
 }
 
@@ -701,12 +707,14 @@ pub fn param_range_index_scan(
 /// (`cost_bitmap_tree_node`, `rows` the parameterized scan's), the heap
 /// pages all the scans fetch pro-rated per scan (`compute_bitmap_pages`),
 /// and each row fetched checked against the join clause and `quals`
-/// (`get_restriction_qual_cost`). `(startup, total)`.
+/// (`get_restriction_qual_cost`). `arg_ops` as [`param_index_scan`]'s.
+/// `(startup, total)`.
 pub fn param_bitmap_heap_scan(
     rel: &Rel,
     index: &Index,
     quals: &[(String, Qual)],
     ndistinct: f64,
+    arg_ops: f64,
     loop_count: f64,
     rows: f64,
 ) -> Option<(f64, f64)> {
@@ -723,7 +731,7 @@ pub fn param_bitmap_heap_scan(
         ColSel::Ndistinct(ndistinct),
         false,
         loop_count,
-        0.0,
+        arg_ops * CPU_OPERATOR_COST,
     )?;
     let startup = index_total + 0.1 * CPU_OPERATOR_COST * rows;
     let startup = startup + qual_startup(all.iter().map(|(_, q)| q));
@@ -1946,9 +1954,37 @@ mod tests {
             pages: 10.0,
             tuples: 2040.0,
         };
-        let (s, t) = param_index_scan(&rel, &pkey(), &[], 2040.0, 2040.0).unwrap();
+        let (s, t) = param_index_scan(&rel, &pkey(), &[], 2040.0, 0.0, 2040.0).unwrap();
         assert!((s - 0.1525).abs() < 1e-9, "{s}");
         assert!((t - 0.19).abs() < 0.005, "{t}");
+    }
+
+    /// `explain select * from e left join k on k.a = e.a - 1 where k.a is
+    /// null and e.a < 5` on PostgreSQL 15.20 (arm64), `k` as below and
+    /// four outer rows: each `Index Scan using k_pkey on k` costs 6.295,
+    /// printed as 6.29, as `genericcostestimate` adds its `qual_arg_cost`
+    /// before the index's CPU costs. Added onto the scan's total it
+    /// printed as 6.30 (RP-1295). `(e.a * 2) + 1` is 6.30, `e.a` 6.29.
+    #[test]
+    fn a_probes_operand_is_charged_before_the_indexs_cpu_costs() {
+        let rel = Rel {
+            pages: 5.0,
+            tuples: 1000.0,
+        };
+        let index = Index {
+            pages: 5.0,
+            height: 1,
+            correlation: Some(1.0),
+            ..pkey()
+        };
+        let total = |arg_ops: f64| {
+            let (_, t) = param_index_scan(&rel, &index, &[], 1000.0, arg_ops, 4.0).unwrap();
+            format!("{t:.2}")
+        };
+        assert_eq!(
+            [total(0.0), total(1.0), total(2.0)],
+            ["6.29", "6.29", "6.30"]
+        );
     }
 
     /// `explain select * from k left join k k2 on k.a < k2.a and k.a > 990

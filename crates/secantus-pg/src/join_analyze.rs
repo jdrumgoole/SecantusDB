@@ -1375,8 +1375,11 @@ impl PgHandler {
         if !tree.details.is_empty() {
             return;
         }
+        // An anti join returns each outer row its probe finds nothing for,
+        // and leaves a probe at its first match (`ExecNestLoop`, RP-1295).
+        let anti = tree.name == "Nested Loop Anti Join";
         let left = match tree.name.as_str() {
-            "Nested Loop" => false,
+            "Nested Loop" | "Nested Loop Anti Join" => false,
             "Nested Loop Left Join" => true,
             _ => return,
         };
@@ -1546,6 +1549,15 @@ impl PgHandler {
                 },
             }
         }
+        // A B-tree holds equal keys in their rows' heap order, so the one
+        // match an anti join reads is its earliest row. Nothing is cached
+        // for an anti join, so `keyed_docs` need not follow.
+        if anti {
+            if memoized {
+                return;
+            }
+            keyed.sort_by_key(|(_, c)| *c);
+        }
         let Ok(visible) = self.with_heap_read(&inner_table, |h| {
             keyed
                 .iter()
@@ -1639,6 +1651,9 @@ impl PgHandler {
                                 memory += 16 + row_lens[i];
                             }
                         }
+                        if anti {
+                            break;
+                        }
                     }
                 }
             }
@@ -1651,7 +1666,13 @@ impl PgHandler {
                 miss_rows += here;
             }
             total += here;
-            joined += if left { here.max(1) } else { here };
+            joined += if anti {
+                usize::from(here == 0)
+            } else if left {
+                here.max(1)
+            } else {
+                here
+            };
         }
         if joined != actual {
             return;

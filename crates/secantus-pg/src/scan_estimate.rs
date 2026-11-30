@@ -2246,7 +2246,11 @@ impl PgHandler {
         let Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
             return None;
         };
-        if !j.where_modelled {
+        // An anti join absorbs its `IS NULL` tests, and every other
+        // conjunct is one its preserved side's leaf holds whole
+        // ([`Self::left_anti_tests`]): each scan's filter is its leaf's.
+        let anti = Self::left_anti_key(sel).is_some();
+        if !j.where_modelled && !anti {
             return None;
         }
         let JoinNode::Join {
@@ -2256,7 +2260,7 @@ impl PgHandler {
             return None;
         };
         // A LEFT join's WHERE runs above it (`reduce_outer_joins`).
-        if *kind != JoinKind::Inner && !sel.filter.is_empty() {
+        if *kind != JoinKind::Inner && !sel.filter.is_empty() && !anti {
             return None;
         }
         let prefix = format!("{alias}{SEP}");
@@ -2286,7 +2290,12 @@ impl PgHandler {
             clauses.push(bson::Bson::Document(leaf.filter.clone()));
         }
         let pushed = PushedConjuncts::new(&leaf.filter);
-        for (k, v) in conjuncts_above(&sel.filter, &[left, right])?.0 {
+        let above = if anti {
+            Vec::new()
+        } else {
+            conjuncts_above(&sel.filter, &[left, right])?.0
+        };
+        for (k, v) in above {
             if !k.starts_with(&prefix) {
                 // Another table's: it must be some leaf's own column.
                 if !k.contains(SEP) {
@@ -10563,25 +10572,6 @@ fn hash_semi_join_of(
     ))
 }
 
-/// The Hash Anti Join of `a`, the preserved side, to `b` hashed (RP-908):
-/// `final_cost_hashjoin`'s JOIN_ANTI over `compute_semi_anti_join_factors`
-/// (`eqjoinsel_semi` the outer match fraction, `eqjoinsel_inner` over the
-/// inner rows the match count), its rows the outer rows matching none
-/// (`calc_joinrel_size_estimate`). PostgreSQL 15 hashes only the nullable
-/// side of an anti join. It also weighs a Merge Anti Join, which is not
-/// priced here: the hash join is answered only where it is cheaper than
-/// the Sorts a merge must start with, so no merge can beat it. A side
-/// whose key a B-tree leads with (a primary key, RP-1133) may be read
-/// presorted by it, which bounds that side's input by the index's read
-/// instead; over a nullable side so keyed, `match_unsorted_outer` also
-/// probes the index once an outer row, by an index scan and by a bitmap
-/// heap scan ([`joincost::nest_loop_anti_param`]). The nested loop over
-/// the nullable side's cheapest path, or a Material of it, is weighed too
-/// ([`joincost::cheapest_nest_loop_anti`]). Where any of them comes
-/// within the fuzz factor, the plan is not priced: a nested loop anti
-/// join probing the index is not drawn. A preserved side read through an
-/// index for its own WHERE, and a keyed side read through any index, are
-/// not priced.
 /// A FULL join of two priced sides on their one join clause (RP-1297):
 /// `add_paths_to_joinrel` for `JOIN_FULL`, each side outer in turn --
 /// the merge join of both inputs sorted (`sort_inner_and_outer`), merge
@@ -10723,15 +10713,37 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
     })
 }
 
-/// The anti join of `a`, the preserved side, to `b` hashed, its join
-/// filters `filter` (RP-1237): one more of its quals each, so
+/// The anti join of `a`, the preserved side, to `b` (RP-908), the path
+/// `set_cheapest` takes of the Hash Anti Join and the nested loop probing
+/// `b`'s index. The hash join hashes `b`, as PostgreSQL 15 hashes only the
+/// nullable side of an anti join: `final_cost_hashjoin`'s JOIN_ANTI over
+/// `compute_semi_anti_join_factors` (`eqjoinsel_semi` the outer match
+/// fraction, `eqjoinsel_inner` over the inner rows the match count), its
+/// rows the outer rows matching none (`calc_joinrel_size_estimate`).
+///
+/// Over a nullable side whose key a B-tree leads with (a primary key,
+/// RP-1133), `match_unsorted_outer` probes the index once an outer row, by
+/// an index scan and by a bitmap heap scan
+/// ([`joincost::nest_loop_anti_param`]). The index scan's loop is
+/// [`JoinPick::NestParam`] where it is the cheapest path (RP-1295); the
+/// bitmap one is not drawn, so nothing is priced where it is. The loop
+/// over the nullable side's cheapest path, or a Material of it
+/// ([`joincost::cheapest_nest_loop_anti`]), is [`JoinPick::Nest`].
+///
+/// PostgreSQL also weighs a Merge Anti Join, which is not priced here: a
+/// path is answered only where it is cheaper than the inputs a merge must
+/// start with, so no merge can beat it. A preserved side read through an
+/// index for its own WHERE, and a keyed side read through any index, are
+/// not priced.
+///
+/// Its join filters are `filter` (RP-1237): one more of its quals each, so
 /// `compute_semi_anti_join_factors` multiplies their JOIN_ANTI
 /// selectivity into the clause's, and their inner one into its inner
 /// selectivity (`clauselist_selectivity` over every joinqual), and
 /// `final_cost_hashjoin` charges their operators on each outer row that
 /// finds no match.
 fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option<JoinEstimate> {
-    use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
+    use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
         return None;
     }
@@ -10802,10 +10814,15 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
             startup
         }
     };
-    // A side whose key's B-tree presorts it (RP-1133) is read through
-    // that index across `mergejoinscansel`'s fraction of it
-    // (`initial_cost_mergejoin`), or sorted, the cheaper. The preserved
-    // side of an anti join is read whole.
+    // A preserved side whose key's B-tree presorts it (RP-1133) is read
+    // through that index, or sorted, the cheaper; an anti join reads it
+    // whole. The nullable side's index, read across `mergejoinscansel`'s
+    // fraction of it (`initial_cost_mergejoin`), is a merge's input only
+    // under an outer path already in the key's order:
+    // `match_unsorted_outer` builds no merge over an unordered one, and
+    // `sort_inner_and_outer` sorts both sides' cheapest paths. An anti
+    // join is never run the other way round, so over a preserved side with
+    // no such index every merge sorts the nullable one (RP-1295).
     let scansel = if a.key_ops > 0.0 || b.key_ops > 0.0 || a.no_stats || b.no_stats {
         None
     } else if a.key_indexed || b.key_indexed {
@@ -10827,18 +10844,29 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         Some(sort(s).min(st + (tt - st) * (frac.1 - frac.0)))
     };
     let inner_frac = scansel.map_or((0.0, 1.0), |(_, _, rs, re)| (rs, re));
-    let sorts = input(&a, (0.0, 1.0))? + input(&b, inner_frac)?;
-    if total >= sorts {
-        return None;
-    }
+    let sorts = input(&a, (0.0, 1.0))?
+        + if a.key_indexed {
+            input(&b, inner_frac)?
+        } else {
+            sort(&b)
+        };
     // The nested loops (`match_unsorted_outer`, the preserved side outer):
     // each pair pays the join clause, its `=` and each side's operators.
     let qual = costsize::CPU_OPERATOR_COST * (1.0 + a.key_ops + b.key_ops) + qp;
-    let total_hash = total;
     let plain = joincost::cheapest_nest_loop_anti(a.scan, b.scan, qual, (jselec, match_count));
-    if plain.total <= total_hash * 1.01 {
-        return None;
+    let rows = costsize::clamp_row_est(outer.rows * (1.0 - jselec));
+    // The join's paths in the order `add_paths_to_joinrel` makes them: the
+    // nested loops, the unparameterized one first (`set_cheapest` puts the
+    // cheapest total path at the head of `cheapest_parameterized_paths`),
+    // then the hash join.
+    enum Path {
+        Plain,
+        /// The index scan a probe: its `(startup, total, rows)`.
+        Index((f64, f64, f64)),
+        Bitmap,
+        Hash,
     }
+    let mut paths = vec![(Path::Plain, (plain.startup, plain.total))];
     // A parameterized probe keeps the join filter as the loop's qual,
     // which the probe's pricing does not charge.
     if b.key_indexed && filter.count != 0 {
@@ -10853,37 +10881,80 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
             .min(b.scan.2);
         // The outer operand of the index qual, evaluated once a probe
         // (`genericcostestimate`'s `qual_arg_cost`, RP-1032).
-        let qual_arg = a.key_ops * costsize::CPU_OPERATOR_COST;
+        let arg_ops = a.key_ops;
         let probes = [
-            costsize::param_index_scan(&k.rel, &k.index, &k.quals, k.ndistinct, loops)?,
+            costsize::param_index_scan(&k.rel, &k.index, &k.quals, k.ndistinct, arg_ops, loops)?,
             costsize::param_bitmap_heap_scan(
                 &k.rel,
                 &k.index,
                 &k.quals,
                 k.ndistinct,
+                arg_ops,
                 loops,
                 ppi_rows,
             )?,
         ];
-        for (startup, total) in probes {
-            let (_, nest) = joincost::nest_loop_anti_param(
+        // `set_cheapest` keeps the probes `add_path` kept, so the bitmap's
+        // loop is a path only where its scan is one.
+        let scans = probes.map(|(s, t)| InPath::scan(s, t, ppi_rows, None));
+        let (kept, ..) = joincost::base_pathlist(&scans, false)?;
+        for i in kept {
+            let probe = (probes[i].0, probes[i].1, ppi_rows);
+            let nest = joincost::nest_loop_anti_param(
                 (a.scan.0, a.scan.1, a.scan.2),
-                (startup + qual_arg, total + qual_arg, ppi_rows),
+                probe,
                 (jselec, match_count),
             );
-            if nest <= total_hash * 1.01 {
-                return None;
-            }
+            let path = if i == 0 {
+                Path::Index(probe)
+            } else {
+                Path::Bitmap
+            };
+            paths.push((path, nest));
         }
     }
-    let rows = costsize::clamp_row_est(outer.rows * (1.0 - jselec));
-    Some((
-        a.scan,
-        b.scan,
-        (startup, total, rows, a.above + b.above),
-        JoinPick::Hash { swap: false },
-        [a.index, b.index],
-    ))
+    paths.push((Path::Hash, (startup, total)));
+    let costs: Vec<InPath> = paths
+        .iter()
+        .map(|&(_, (s, t))| InPath::scan(s, t, rows, None))
+        .collect();
+    let (kept, cheapest, _) = joincost::base_pathlist(&costs, false)?;
+    let (path, (startup, total)) = &paths[*kept.get(cheapest)?];
+    if *total >= sorts {
+        return None;
+    }
+    let join = (*startup, *total, rows, a.above + b.above);
+    match path {
+        Path::Hash => Some((
+            a.scan,
+            b.scan,
+            join,
+            JoinPick::Hash { swap: false },
+            [a.index, b.index],
+        )),
+        // Index-only where the inner reads no column but its key
+        // (`check_index_only`), as `unique_key_other_paths` has it.
+        Path::Index((s, t, r)) if b.key_index.as_ref()?.index.columns.len() == 1 => Some((
+            a.scan,
+            (*s, *t, *r, b.scan.3),
+            join,
+            JoinPick::NestParam {
+                b_outer: false,
+                index_only: b.key_only_read,
+            },
+            [a.index, b.key_index_name],
+        )),
+        // Beside a join filter, the `Join Filter` would list its conjuncts
+        // out of PostgreSQL's order, which puts an outer join's clause last.
+        Path::Plain if filter.count == 0 => Some((
+            a.scan,
+            b.scan,
+            join,
+            JoinPick::Nest { plan: plain },
+            [a.index, b.index],
+        )),
+        Path::Index(_) | Path::Bitmap | Path::Plain => None,
+    }
 }
 
 /// Whether a nested loop costing `nest` is the path `set_cheapest` takes
@@ -11519,14 +11590,14 @@ fn unique_key_other_paths(
         // operand, an expression over the outer row, evaluated once a scan
         // to make its runtime key -- on the index's startup and total, and
         // so on a bitmap heap scan's (RP-1032).
-        let qual_arg = other.key_ops * costsize::CPU_OPERATOR_COST;
+        let arg_ops = other.key_ops;
         let param = |(startup, total): (f64, f64)| InPath {
-            startup: startup + qual_arg,
-            total: total + qual_arg,
+            startup,
+            total,
             class: None,
             rows: ppi_rows,
             req_outer: other_bit,
-            rescan: (startup + qual_arg, total + qual_arg),
+            rescan: (startup, total),
             indexed: true,
             memo_key: Some(memo_key),
         };
@@ -11536,6 +11607,7 @@ fn unique_key_other_paths(
             &k.index,
             &k.quals,
             k.ndistinct,
+            arg_ops,
             loops,
         )?));
         out.push(param(costsize::param_bitmap_heap_scan(
@@ -11543,6 +11615,7 @@ fn unique_key_other_paths(
             &k.index,
             &k.quals,
             k.ndistinct,
+            arg_ops,
             loops,
             ppi_rows,
         )?));

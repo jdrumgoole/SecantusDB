@@ -136,3 +136,24 @@ def test_a_distinct_subquery_inner_side_is_unique(
             c.rollback()
     top = _top_join(plan)
     assert (top["Join Type"], top["Inner Unique"]) == (join_type, unique)
+
+
+@pytest.mark.backlog_fixed("RP-1463")
+@pytest.mark.parametrize(("where", "node"), [("e.a < 5", "Nested Loop"), ("e.a < 6", "Hash Join")])
+def test_an_anti_joins_inner_side_is_never_proven_unique(
+    rust_pg: Any, where: str, node: str
+) -> None:
+    """`add_paths_to_joinrel` leaves `inner_unique` unproven for JOIN_ANTI,
+    so PostgreSQL 15.20 (a private cluster) says `Inner Unique: false` over
+    a primary key too; the server said `true`."""
+    with psycopg.connect(fresh_db(_dsn(rust_pg))) as c:
+        try:
+            for s in _ANALYSED:
+                c.execute(s)
+            plan = c.execute(
+                "explain (format json) select * from e left join k on k.a = e.a"
+                f" where k.a is null and {where}"
+            ).fetchone()[0][0]["Plan"]
+        finally:
+            c.rollback()
+    assert (plan["Node Type"], plan["Join Type"], plan["Inner Unique"]) == (node, "Anti", False)
