@@ -26,7 +26,7 @@
 
 use super::expr::{BinOp, Expr, Slot, NULLISH_MASK};
 use super::filter::Filter;
-use super::stage::{Agg, AggFn, Stage};
+use super::stage::{Agg, AggFn, IndexKeys, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
 use std::collections::BTreeSet;
@@ -229,9 +229,8 @@ pub(crate) struct Seek {
     /// The seek keys, with their discriminators.
     pub low: Vec<u8>,
     pub high: Vec<u8>,
-    /// The index's (top-level) key field and its direction.
-    pub path: String,
-    pub descending: bool,
+    /// The index's keys and the direction it is read in.
+    pub keys: IndexKeys,
     pub index: String,
     /// The index's key pattern, as the plan's environment prints it.
     pub key_pattern: String,
@@ -305,8 +304,7 @@ pub(super) fn scan(
                 record_id,
                 low: seek.low.clone(),
                 high: seek.high.clone(),
-                path: seek.path.clone(),
-                descending: seek.descending,
+                keys: seek.keys.clone(),
                 index: seek.index.clone(),
                 uuid: uuid.to_string(),
                 fetch: None,
@@ -498,8 +496,7 @@ fn fetch_scan(
             record_id,
             low: seek.low.clone(),
             high: seek.high.clone(),
-            path: seek.path.clone(),
-            descending: seek.descending,
+            keys: seek.keys.clone(),
             index: seek.index.clone(),
             uuid: uuid.to_string(),
             fetch: Some((key, snapshot, ident)),
@@ -547,13 +544,23 @@ fn fetch_scan(
                     index: seek.index.clone(),
                     uuid: uuid.to_string(),
                     local: Some(std::sync::Arc::new(super::stage::LocalSeeks {
-                        path: seek.path.clone(),
-                        descending: seek.descending,
+                        keys: seek.keys.clone(),
                         intervals: seek.intervals.clone(),
                     })),
                 }),
             }
         }
+    };
+    // A multikey index returns a document once for each of its keys
+    // between the ends (measured 8.2.11, RM-827).
+    let outer = if seek.keys.multikey {
+        Stage::UniqueRoaring {
+            node: 1,
+            slot: record_id,
+            input: Box::new(outer),
+        }
+    } else {
+        outer
     };
     let outer = match under_skip {
         Some(slot) => {

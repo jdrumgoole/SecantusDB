@@ -46,6 +46,7 @@ pub(crate) use filter::Filter;
 pub(crate) use group::{Front, Seek};
 pub(crate) use index_join::{seekable_keys, ForeignIndex};
 pub(crate) use lookup::Join;
+pub(crate) use stage::IndexKeys;
 use stage::{Counted, Stage};
 
 /// A built slot-based plan.

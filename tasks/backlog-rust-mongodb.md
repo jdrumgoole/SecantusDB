@@ -1234,12 +1234,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       after it (a `$project` after it puts a projection of the fields it
       reads, plus the local field, under it; a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
-      `$cursor` holding the `$lookup`'s SBE plan), over a sort an index
-      serves, and over a compound or multikey index; this server explains each as a classic `$cursor` and
-      `$lookup`. A query an index serves (the single-field, non-multikey
-      indexes `find_fetch_seek` takes) and a dotted `as` are built since
-      2026-11-30. Measured then, for the rest: a `$project` in front is a
-      `makeBsonObj` project (`PROJECTION_SIMPLE`) under the join; a
+      `$cursor` holding the `$lookup`'s SBE plan); this server explains
+      each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
+      dotted `as`, and a query a plain index on top-level fields serves
+      (single-field, compound or multikey, its sort too, forward or
+      backward). Bounds past 1,000 point intervals, or with a range
+      before another bounded field, are an `ixscan_generic` in mongod and
+      stay classic here. Measured 2026-11-30, for the rest: a `$project`
+      in front is a `PROJECTION_SIMPLE` under the join: for `{a: 1}` a
+      `project` of `makeBsonObj(MakeObjSpec([_id, a], Closed, RetNothing,
+      0), s1)`, for `{b: 0}` of `MakeObjSpec([b], Open, RetInput, 0)`, and
+      for `{a: 1, _id: 0}` of `newBsonObj("a", s3)` over a scan field; a
       `$group` in front hands on a `newObj` (not `newBsonObj`); a `$group`
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
