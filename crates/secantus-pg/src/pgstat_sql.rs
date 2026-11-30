@@ -558,13 +558,7 @@ impl PgHandler {
                 Some(Bson::Null) | None => -1,
                 Some(v) => crate::bson_i64(v)
                     .or_else(|| secantus_pgplan::regclass_oid(v))
-                    .unwrap_or_else(|| match v {
-                        Bson::String(t) => t
-                            .trim()
-                            .parse()
-                            .unwrap_or_else(|_| self.relation_oid(t.trim()).unwrap_or(-1)),
-                        _ => -1,
-                    }),
+                    .unwrap_or(-1),
             }
         };
         let int = |v: i64| Bson::Int64(v);

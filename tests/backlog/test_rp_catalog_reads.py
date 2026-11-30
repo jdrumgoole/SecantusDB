@@ -3598,8 +3598,10 @@ def test_a_stats_snapshot_ends_with_its_transaction_after_create_function(
 # Found while working RP-1143: PostgreSQL 15.20 (port 5415, 2026-11-29)
 # coerces an unknown literal given an `oid` parameter with `oidin`, so a
 # relation name there is 22P02 and padded digits read as the oid; a `text`
-# argument matches no `pg_stat_get_numscans(oid)` (42883).
-@pytest.mark.backlog("RP-1319")
+# argument matches no `pg_stat_get_numscans(oid)` (42883). Fixed 2026-11-30:
+# the literal was read by each function, as a name or as no oid
+# (test_rp_oid_literal.py).
+@pytest.mark.backlog_fixed("RP-1319")
 def test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin(rust_pg: Any) -> None:
     out = []
     with rust_pg.connect() as conn:

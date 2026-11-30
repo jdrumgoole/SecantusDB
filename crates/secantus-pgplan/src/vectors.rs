@@ -180,31 +180,49 @@ pub fn oidvector_in(text: &str) -> crate::Result<Vec<Bson>> {
         if at >= bytes.len() {
             return Ok(out);
         }
-        let (negative, magnitude, len) = strto_digits(&bytes[at..]);
-        if len == 0 {
-            return Err(crate::Error::InvalidText(format!(
-                "invalid input syntax for type oid: \"{}\"",
-                rest(text, at)
-            )));
-        }
-        // `strtoul` negates a `-` magnitude as an unsigned long; then the
-        // value is an oid when it fits 32 bits, or is a sign-extended
-        // 32-bit int (`cvt == (unsigned long) (int) result`).
-        let oid = magnitude
-            .map(|m| if negative { m.wrapping_neg() } else { m })
-            .and_then(|cvt| {
-                let result = cvt as u32;
-                let sign_extended = i64::from(result as i32) as u64;
-                (cvt == u64::from(result) || cvt == sign_extended).then_some(result)
-            });
-        let Some(oid) = oid else {
-            return Err(crate::Error::NumericOutOfRange(format!(
-                "value \"{}\" is out of range for type oid",
-                rest(text, at)
-            )));
-        };
+        let (oid, len) = oidin_subr(rest(text, at))?;
         out.push(Bson::Int64(i64::from(oid)));
         at += len;
+    }
+}
+
+fn bad_oid(text: &str) -> crate::Error {
+    crate::Error::InvalidText(format!("invalid input syntax for type oid: \"{text}\""))
+}
+
+/// `oidin_subr` (PostgreSQL 15.20, `oid.c`): the oid `strtoul` reads at the
+/// start of `s`, after any whitespace, and the bytes it took. Both errors
+/// quote all of `s`.
+fn oidin_subr(s: &str) -> crate::Result<(u32, usize)> {
+    let bytes = s.as_bytes();
+    let blanks = bytes.iter().take_while(|b| c_isspace(**b)).count();
+    let (negative, magnitude, len) = strto_digits(&bytes[blanks..]);
+    if len == 0 {
+        return Err(bad_oid(s));
+    }
+    // `strtoul` negates a `-` magnitude as an unsigned long; then the
+    // value is an oid when it fits 32 bits, or is a sign-extended
+    // 32-bit int (`cvt == (unsigned long) (int) result`).
+    magnitude
+        .map(|m| if negative { m.wrapping_neg() } else { m })
+        .and_then(|cvt| {
+            let result = cvt as u32;
+            let sign_extended = i64::from(result as i32) as u64;
+            (cvt == u64::from(result) || cvt == sign_extended).then_some(result)
+        })
+        .map(|oid| (oid, blanks + len))
+        .ok_or_else(|| {
+            crate::Error::NumericOutOfRange(format!("value \"{s}\" is out of range for type oid"))
+        })
+}
+
+/// `oidin`: one oid, with only whitespace around it.
+pub fn oid_in(text: &str) -> crate::Result<u32> {
+    let (oid, len) = oidin_subr(text)?;
+    if text.as_bytes()[len..].iter().all(|b| c_isspace(*b)) {
+        Ok(oid)
+    } else {
+        Err(bad_oid(text))
     }
 }
 
@@ -376,6 +394,36 @@ mod tests {
             err(oidvector_in("-2147483648 -2147483649")),
             range("-2147483649")
         );
+    }
+
+    /// Every answer measured on PostgreSQL 15.20.
+    #[test]
+    fn oidin_reads_one_number_by_strtoul() {
+        for (text, oid) in [
+            (" 12 ", 12),
+            ("+5", 5),
+            ("-1", u32::MAX),
+            ("-2147483648", 1 << 31),
+            ("4294967295", u32::MAX),
+        ] {
+            assert_eq!(oid_in(text).unwrap(), oid, "{text}");
+        }
+        for text in ["", " ", " abc ", "- 1", "12abc", "1.5", "0x10"] {
+            let e = oid_in(text).unwrap_err();
+            assert!(
+                matches!(&e, crate::Error::InvalidText(m)
+                    if *m == format!("invalid input syntax for type oid: \"{text}\"")),
+                "{text}: {e:?}"
+            );
+        }
+        for text in ["4294967296", "-2147483649", "99999999999999999999999"] {
+            let e = oid_in(text).unwrap_err();
+            assert!(
+                matches!(&e, crate::Error::NumericOutOfRange(m)
+                    if *m == format!("value \"{text}\" is out of range for type oid")),
+                "{text}: {e:?}"
+            );
+        }
     }
 
     #[test]

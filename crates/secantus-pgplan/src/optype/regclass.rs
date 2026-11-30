@@ -1,5 +1,5 @@
-//! A string literal read as a `regclass` while the statement is analysed
-//! (RP-458).
+//! A string literal read as a `regclass` (RP-458) or an `oid` (RP-1319)
+//! while the statement is analysed.
 //!
 //! PostgreSQL coerces an untyped literal to the type it is given as the
 //! expression is transformed: `coerce_type` turns an `unknown` Const into a
@@ -18,6 +18,13 @@
 //!   `regclass 't'`), coerced by `transformTypeCast`;
 //! - the call form `regclass('t')`, which `func_get_detail` takes as a
 //!   coercion of an unknown literal rather than a call of `regclass(text)`.
+//!
+//! An `oid` is read by `oidin` in the first two. `unknown_args` has cast
+//! the argument by the time this pass sees it, so that one is told from a
+//! cast the statement wrote ([`crate::unknown_args::coerced_oid`]): it is
+//! still `unknown` to the function's lookup, and is read after it. A call
+//! of a catalog function none of whose overloads takes the arguments is
+//! 42883 here too ([`oid_arguments`]).
 //!
 //! The lookup is the one the cast already makes when it runs
 //! ([`crate::cast_value`]), so the error, the oid a digit string stands for
@@ -115,6 +122,72 @@ fn untyped_literal(n: &pg_query::protobuf::Node) -> Option<&pg_query::protobuf::
     }
 }
 
+/// `oidin` over the literal: its error at the literal.
+fn read_oid(c: &pg_query::protobuf::AConst) -> Result<()> {
+    let Some(pg_query::protobuf::a_const::Val::Sval(s)) = c.val.as_ref() else {
+        return Ok(());
+    };
+    crate::vectors::oid_in(&s.sval)
+        .map(|_| ())
+        .inspect_err(|_| {
+            set_error_location(c.location);
+        })
+}
+
+/// A call of a built-in with an `oid` parameter: 42883 when no overload
+/// takes the arguments, else its untyped literals in the `oid` positions,
+/// read once the function is found.
+fn oid_arguments(f: &pg_query::protobuf::FuncCall, name: &str, scope: &Scope) -> Result<()> {
+    use crate::funcsig::{oid_call, OidCall};
+    if f.args
+        .iter()
+        .any(|a| matches!(a.node, Some(N::NamedArgExpr(_))))
+    {
+        return Ok(());
+    }
+    let types: Vec<String> = f
+        .args
+        .iter()
+        .map(|a| match a.node.as_ref() {
+            Some(N::AConst(c)) if c.isnull => "unknown".to_string(),
+            _ if untyped_literal(a).is_some() || crate::unknown_args::coerced_oid(a).is_some() => {
+                "unknown".to_string()
+            }
+            _ => call_arg_type(a, scope).unwrap_or_default(),
+        })
+        .collect();
+    match oid_call(name, &types) {
+        Some(OidCall::Missing) if types.iter().all(|t| !t.is_empty()) => {
+            set_error_location(f.location);
+            let written: Vec<&str> = f
+                .funcname
+                .iter()
+                .filter_map(|n| match n.node.as_ref() {
+                    Some(N::String(s)) => Some(s.sval.as_str()),
+                    _ => None,
+                })
+                .collect();
+            Err(Error::UndefinedFunction(format!(
+                "function {}({}) does not exist",
+                written.join("."),
+                types
+                    .iter()
+                    .map(|t| crate::display_type(t))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+        }
+        Some(OidCall::Takes(oids)) => f
+            .args
+            .iter()
+            .zip(oids)
+            .filter(|(_, oid)| *oid)
+            .filter_map(|(a, _)| untyped_literal(a).or(crate::unknown_args::coerced_oid(a)))
+            .try_for_each(read_oid),
+        _ => Ok(()),
+    }
+}
+
 /// `regclassin` over the literal: its error at the literal.
 fn read(c: &pg_query::protobuf::AConst) -> Result<()> {
     let Some(pg_query::protobuf::a_const::Val::Sval(s)) = c.val.as_ref() else {
@@ -130,13 +203,20 @@ fn read(c: &pg_query::protobuf::AConst) -> Result<()> {
     }
 }
 
-/// A cast of an untyped literal to `regclass`.
+/// A cast the statement wrote of an untyped literal to `regclass` or `oid`.
 pub(super) fn cast(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Result<()> {
     let (Some(arg), Some(tn)) = (tc.arg.as_deref(), tc.type_name.as_ref()) else {
         return Ok(());
     };
     match untyped_literal(arg) {
-        Some(c) if type_name_of(tn) == "regclass" && readable(scope) => read(c),
+        // A coercion ([`crate::unknown_args::coerced_oid`]) is read after the
+        // function it is an argument of is found.
+        Some(c) if tc.location >= 0 && tc.location == c.location => Ok(()),
+        Some(c) if readable(scope) => match type_name_of(tn).as_str() {
+            "regclass" => read(c),
+            "oid" => read_oid(c),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
 }
@@ -144,7 +224,7 @@ pub(super) fn cast(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Result<(
 /// A call's untyped literals in the `regclass` positions of the built-in it
 /// resolves to, once its arguments are transformed.
 pub(super) fn arguments(f: &pg_query::protobuf::FuncCall, scope: &Scope) -> Result<()> {
-    if f.agg_star || f.func_variadic || !f.args.iter().any(|a| untyped_literal(a).is_some()) {
+    if f.agg_star || f.func_variadic {
         return Ok(());
     }
     let Some(name) = func_name(f) else {
@@ -155,6 +235,10 @@ pub(super) fn arguments(f: &pg_query::protobuf::FuncCall, scope: &Scope) -> Resu
         || !crate::funcsig::is_builtin_function_name(&name)
         || !readable(scope)
     {
+        return Ok(());
+    }
+    oid_arguments(f, &name, scope)?;
+    if !f.args.iter().any(|a| untyped_literal(a).is_some()) {
         return Ok(());
     }
     // `regclass('t')`: a type's name over one unknown literal is a coercion
@@ -210,4 +294,22 @@ pub(super) fn scan(n: &pg_query::protobuf::Node, scope: &Scope) -> Result<()> {
         }
     });
     found.into_inner().map_or(Ok(()), Err)
+}
+
+/// [`scan`] over the expressions of an ORDER BY.
+pub(super) fn scan_sort(items: &[pg_query::protobuf::Node], scope: &Scope) -> Result<()> {
+    items
+        .iter()
+        .filter_map(|n| match n.node.as_ref() {
+            Some(N::SortBy(b)) => b.node.as_deref(),
+            _ => None,
+        })
+        .try_for_each(|n| scan(n, scope))
+}
+
+/// [`scan`] over a window's ORDER BY, then its PARTITION BY, the order
+/// `transformWindowDefinitions` takes them in.
+pub(super) fn scan_window(w: &pg_query::protobuf::WindowDef, scope: &Scope) -> Result<()> {
+    scan_sort(&w.order_clause, scope)?;
+    w.partition_clause.iter().try_for_each(|n| scan(n, scope))
 }

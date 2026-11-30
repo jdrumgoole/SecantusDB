@@ -1873,23 +1873,48 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **An unknown literal for an `oid` parameter is not read by `oidin`.**
-      PostgreSQL 15.20 coerces an untyped literal given an `oid`
-      parameter with `oidin` at parse analysis: `pg_get_userbyid('abc')`
-      and `pg_stat_get_numscans('pg_class')` are 22P02 `invalid input
-      syntax for type oid: "abc"` (`""` for an empty string), positioned
-      at the literal, while `' 1259 '` reads as 1259; and a `text`
-      argument matches no candidate (`pg_stat_get_numscans('pg_class'::text)`
-      is 42883 `function pg_stat_get_numscans(text) does not exist`). Here
-      the first two answer `unknown (OID=-1)` and NULL, the `pg_stat_*`
-      helper in `pgstat_sql.rs` looks a non-numeric string up as a user
-      relation's name, and the `text` call answers NULL. The faithful fix
-      coerces the literal to `oid` where the planner resolves the
-      function's argument types, for every function with an `oid`
-      parameter, not inside each executor helper (found while working
-      RP-1143).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin
-      Backlog-ID: RP-1319
+- [ ] **An untyped literal for a catalog function's parameter of a type
+      other than `oid` is not coerced.** PostgreSQL 15.20 reads it with the
+      parameter type's input function as the call is analysed:
+      `col_description('1259', 'x')` is 22P02 for type integer and
+      `pg_get_indexdef('2662', 0, 'x')` 22P02 for type boolean, at the
+      literal, where this server answers NULL and the definition. A call
+      its unknown arguments leave ambiguous is 42725
+      (`pg_size_pretty('5')`, `pg_get_viewdef('abc', null)`); here they
+      answer. `funcsig.rs`'s `select_candidates`, `unknown_resolution` and
+      `polymorphic_args` pass over every `pg_*` name and catalog reader
+      because the catalog columns' types once only approximated
+      PostgreSQL's. They no longer do: of 1,956 columns in the 202 catalog
+      relations both servers read, 7 differ (2026-11-30: four of
+      `pg_statistic_ext_data`'s, three of `pg_stats_ext`'s), so the
+      exclusion can go. `oid` parameters are judged already (`oid_call`,
+      RP-1319). The check of a SQL function's body at CREATE misses the
+      same for any function, `select abs('x')::int` among them: it types a
+      constant as the parameter that would stand in its place, and
+      `infer_param_types` takes only an `oid` from a function's signature.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_a_literal_for_a_parameter_of_another_type_is_coerced, tests/backlog/test_rp_oid_literal.py::test_a_function_body_reads_a_literal_argument
+      Backlog-ID: RP-1534
+- [ ] **A function given an argument analysis cannot type is not looked up
+      by its type.** PostgreSQL 15.20: `pg_get_userbyid(upper('x'))` is
+      42883 `function pg_get_userbyid(text) does not exist` and
+      `pg_get_userbyid(array[1])` 42883 for `integer[]`, at the call. Here
+      `call_arg_type` (`optype.rs`) gives no type for `upper`, whose
+      overloads include a polymorphic one, nor for an ARRAY constructor, so
+      the call is not judged and the value reaches the function: 22P02 for
+      `"X"`, and 0A000 `a cast of array to oid`.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_an_expression_argument_is_looked_up_by_its_type
+      Backlog-ID: RP-1535
+- [ ] **A catalog function given the name of an object that does not exist
+      answers.** PostgreSQL 15.20: `pg_get_viewdef('nosuch')` is 42P01
+      `relation "nosuch" does not exist` and `pg_database_size('nosuchdb')`
+      3D000 `database "nosuchdb" does not exist`; here NULL and a size.
+      Each takes the `text` / `name` overload, whose lookup fails as the
+      function runs, so neither error has a position. The same lookups in
+      `has_table_privilege('nosuch', 'select')` and
+      `pg_has_role('nosuch', 'member')` give the right error here with a
+      position PostgreSQL does not send.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
+      Backlog-ID: RP-1536
 - [ ] **A superuser cannot signal the two launchers.** PostgreSQL 15.20
       (private cluster, 2026-11-29) has the autovacuum launcher and the
       logical replication launcher in its proc array, so a superuser's
@@ -2576,6 +2601,14 @@ a regression test.
       on the other lane's build (medians of 6, interleaved; 4.65 s and
       4.75 s the longest), which had RP-1074's change instead, so the two
       differ by more than RP-1521.
+      Seen a sixth time while working RP-1319 (2026-11-30, the M1, 110
+      slice, differential, corpora and backlog files at `-n 3`, load
+      average 2-3.4): the server of
+      `test_rust_pgserver_differential.py::test_parameterised_query_matches_postgres[SELECT
+      %s::jsonb -> 'a'-...]`, 1 error beside 6,015 passes, and no crash
+      report. All 69 of its cases pass alone. 150 starts on empty stores,
+      three at a time, took 3.05 s (median) and 4.91 s (the longest) with
+      RP-1319's change, 3.96 s and 4.94 s without it, run after it.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334

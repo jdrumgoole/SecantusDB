@@ -2156,8 +2156,12 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
             None | Some(Bson::Null) => Bson::Null,
             Some(Bson::Int32(i)) => Bson::String(crate::regobj::role_name(i64::from(*i))),
             Some(Bson::Int64(i)) => Bson::String(crate::regobj::role_name(*i)),
+            // A regclass, or another type with an implicit cast to `oid`.
             Some(other) => Bson::String(crate::regobj::role_name(
-                crate::value_text(other).trim().parse().unwrap_or(-1),
+                match crate::cast_value(other.clone(), "oid")? {
+                    Bson::Int64(oid) => oid,
+                    _ => return Ok(Bson::Null),
+                },
             )),
         }),
         // `pg_relation_is_updatable(rel, include_triggers)`: the events a

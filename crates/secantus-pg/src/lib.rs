@@ -176,7 +176,7 @@ use encoding::ClientEncoding;
 use async_trait::async_trait;
 use bson::{Bson, Document};
 use bytes::{BufMut, Bytes, BytesMut};
-use futures::{stream, Sink, SinkExt, StreamExt, TryStreamExt};
+use futures::{stream, FutureExt, Sink, SinkExt, StreamExt, TryStreamExt};
 use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
 use pgwire::api::copy::CopyHandler;
 use pgwire::api::portal::{Format, Portal};
@@ -44655,8 +44655,15 @@ impl PgHandler {
         }
     }
 
-    /// Encode `docs` through a projection -- a SELECT's select list or an
-    /// INSERT's RETURNING list -- as a query response tagged `SELECT`.
+    /// Encode a write's `docs` through its RETURNING list, as a query
+    /// response tagged `SELECT`.
+    ///
+    /// Every row is evaluated before this returns, while the statement's
+    /// transaction is open: PostgreSQL computes RETURNING as it writes each
+    /// row, so an error there undoes the whole write. Left to the stream,
+    /// the list ran as the rows were sent, after an autocommit write had
+    /// committed: `insert ... returning 1/0` failed and kept its row
+    /// (RP-1532).
     fn project_rows(
         &self,
         docs: Vec<Document>,
@@ -44665,7 +44672,18 @@ impl PgHandler {
         casts: &[Option<secantus_pgplan::ColumnExpr>],
         env: &RowEnv,
     ) -> PgWireResult<QueryResponse> {
-        self.project_rows_where(docs, None, def, columns, casts, env)
+        let mut response = self.project_rows_where(docs, None, def, columns, casts, env)?;
+        let stream = std::mem::replace(&mut response.data_rows, stream::empty().boxed());
+        // The rows are in memory, so the stream never waits. Not `block_on`,
+        // which panics inside another: a function a query calls can write.
+        let rows: Vec<_> = stream
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .ok_or_else(|| Self::user_error("XX000", "a RETURNING list did not complete".into()))?
+            .into_iter()
+            .collect::<PgWireResult<_>>()?;
+        response.data_rows = stream::iter(rows.into_iter().map(Ok)).boxed();
+        Ok(response)
     }
 
     /// `project_rows`, keeping only the rows `residual` (a WHERE that did
