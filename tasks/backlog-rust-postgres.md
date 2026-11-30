@@ -5415,7 +5415,7 @@ analysed tables.
       round. A client sees a 40001 PostgreSQL would not raise. Not yet
       reproduced on demand; reproduce first (run the file serially in a
       loop and trace `ssi.rs`'s conflicts), then fix the cause.
-      Verify: tests/backlog/test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages (intermittent: run the whole file serially, repeatedly)
+      Verify: none -- intermittent, not reproduced on demand; `test_rp_btree_gin_types.py`'s GIN lock test, run with the whole file serially and repeatedly, is where it shows
       Backlog-ID: RP-1514
 - [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
       turns a built-in's named arguments, an operator's function (`int4pl`)
