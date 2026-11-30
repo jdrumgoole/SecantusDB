@@ -1266,20 +1266,29 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         options are not applied.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_operations_row_has_mongods_fields, tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_cursors_row_has_mongods_fields
-- [ ] **`dbCheck` runs before it answers; `applyOps` does not import a collection.**
-      Since 2026-11-29 the check walks every index kind mongod 8.2.11 checks
-      (KeyString V1 bytes, `crates/secantus-commands/src/key_string.rs`) and
-      abandons the others (text, 2dsphere, 2d, wildcard) as mongod does, and
-      an `applyOps` `importCollection` entry is parsed as mongod parses it.
-      Open: a well-formed `importCollection` entry is refused (115; mongod
-      imports the WiredTiger files it names -- with an empty `catalogEntry`
-      8.2.11 exits, so its answer is unmeasured). `dbCheck` also runs before
-      it answers (mongod runs it in the background), walks a database's
-      collections in name order (mongod's is its catalog's internal order)
-      and does not apply `maxBytesPerBatch` / `maxBatchTimeMillis` /
-      `maxCountPerSecond`.
+- [ ] **A running `dbCheck` is not in `currentOp`; `applyOps` does not import a collection.**
+      Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
+      queues its background runs, throttles them and writes its health log
+      as mongod 8.2.11 does. (`maxBytesPerBatch` and `maxCountPerSecond`
+      are no options of 8.2.11's, and a database's collections are checked
+      in an order that changes from run to run there.) Open:
+      - mongod's `$currentOp` with `idleConnections` lists a running check
+        (`desc: "dbCheck"`, its parameters as the command, and `progress`);
+      - an `extraIndexKeysCheck` reads all its keys on one snapshot, from
+        the documents, and is not throttled or cut by `maxBatchTimeMillis`
+        (how mongod cuts one is unmeasured);
+      - a run that fails inside (a storage error, a key this server cannot
+        encode) is a health-log error record in this server's own words;
+      - `batchWriteConcern` is only checked to be an object;
+      - a deliberate difference for Joe to confirm: runs with the same
+        parameters take turns here. 8.2.11 starts them all at once and its
+        queue can then stop until a restart (`sample` shows its
+        `DbCheckJob` threads waiting in `run()` for a turn);
+      - a well-formed `importCollection` entry is refused (115; mongod
+        imports the WiredTiger files it names -- with an empty
+        `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: none -- the import's answer is unmeasured, and the rest is timing and catalog order no reply shows
+      Verify: tests/backlog/test_rm_688_db_check.py::test_a_running_db_check_is_listed_by_current_op
       Backlog-ID: RM-688
 - [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
       Since 2026-11-14 samples go to `diagnostic.data` in mongod's format

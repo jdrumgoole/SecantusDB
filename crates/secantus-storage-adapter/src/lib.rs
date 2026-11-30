@@ -1520,11 +1520,17 @@ impl CmdStorage for StorageAdapter {
         self.inner.prune_oplog(None).map_err(map_err)
     }
 
-    fn append_command_entry(&self, ns: &str, o: bson::Document) -> Result<(), StorageError> {
-        self.inner
-            .append_command_entry(ns, o)
-            .map(|_| ())
-            .map_err(map_err)
+    fn append_command_entry(
+        &self,
+        ns: &str,
+        o: bson::Document,
+    ) -> Result<bson::Timestamp, StorageError> {
+        let seq = self.inner.append_command_entry(ns, o).map_err(map_err)?;
+        // An oplog entry's position is its timestamp (store format 10).
+        Ok(bson::Timestamp {
+            time: (seq as u64 >> 32) as u32,
+            increment: seq as u32,
+        })
     }
 
     fn current_term(&self) -> i64 {

@@ -325,6 +325,9 @@ impl RunningServer {
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
+        // A `dbCheck` in progress reads and writes the store: each ends
+        // between two documents, and none starts after this.
+        self.shared.server_params.db_checks().shutdown();
         // Connection threads notice the flag within READ_POLL (plain reads) or
         // wake from a tailable getMore's ~1s oplog wait, then drop their storage
         // ref. Poll until none remain; bounded so a wedged thread can't hang stop.

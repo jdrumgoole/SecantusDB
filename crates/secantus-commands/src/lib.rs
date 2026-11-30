@@ -54,7 +54,7 @@ pub mod cluster_admin;
 pub mod cluster_params;
 pub mod crud;
 pub mod cursors;
-mod db_check;
+pub mod db_check;
 pub mod dbhash;
 mod ddl_checks;
 pub mod diagnostics;
