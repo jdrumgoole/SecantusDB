@@ -1404,13 +1404,30 @@ impl Stage {
                     return Ok(None);
                 }
                 *done = true;
-                let Some(matched) = cx
-                    .storage
-                    .matching_rows(cx.db, cx.coll, filter, None, None, cx.vars)?
-                else {
-                    return Err(StorageError::Internal("this store cannot stream".into()));
+                // A clustered collection's `_id` is its record's key, which
+                // `matching_rows` does not offer (RM-816).
+                let id = filter
+                    .get_document("_id")
+                    .ok()
+                    .and_then(|p| p.get("$eq"))
+                    .filter(|_| !*keyed);
+                let found = if let Some(id) = id {
+                    let Some(rid) = cx.storage.cluster_key(cx.db, cx.coll, id)? else {
+                        return Err(StorageError::Internal(
+                            "a clustered lookup in a collection keyed by no _id".into(),
+                        ));
+                    };
+                    cx.read(rid.clone())?.map(|blob| (rid, blob))
+                } else {
+                    let Some(matched) = cx
+                        .storage
+                        .matching_rows(cx.db, cx.coll, filter, None, None, cx.vars)?
+                    else {
+                        return Err(StorageError::Internal("this store cannot stream".into()));
+                    };
+                    matched.rows.into_iter().next()
                 };
-                let Some((rid, blob)) = matched.rows.into_iter().next() else {
+                let Some((rid, blob)) = found else {
                     return Ok(None);
                 };
                 cx.keys += i64::from(*keyed);
@@ -2032,8 +2049,12 @@ pub(crate) fn scan_reach(
 }
 
 /// Whether an index scan can stream (see the module's doc).
+///
+/// Never a clustered collection's key: it has no index table, and reading
+/// one that is not there finds no entries, which would pass for no matches
+/// (RM-816: a `delete` of an `_id` range deleted nothing).
 fn streams(ix: &IxScan) -> bool {
-    ix.filter.is_none() && ix.index.plain
+    ix.filter.is_none() && ix.index.plain && ix.index.clustered.is_none()
 }
 
 /// The stage `node` is, when it streams. `top`: the topmost FETCH, which

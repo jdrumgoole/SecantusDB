@@ -3064,25 +3064,33 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_844_startup_yield_parameter.py::test_the_yield_period_is_a_startup_parameter
       Backlog-ID: RM-844
 
-- [ ] **`count`, `distinct`, `update` and `delete` over an `_id` range of a
-      clustered collection still plan through the `_id_` index.** A `find` is
-      planned as mongod plans it since RM-739 (a scan of the table between
-      two `_id`s, `CLUSTERED_IXSCAN`, or `EXPRESS_CLUSTERED_IXSCAN` for one
-      `_id`); the other commands plan from the catalog with the clustered
-      key still in it as an index. Measured on mongod 8.2.11 (2026-11-26),
-      `_id`s 1..5: `count` of `{_id: {$gt: 1}}` is `COUNT <- CLUSTERED_IXSCAN`
-      (`minRecord: 1`, `maxRecord: Infinity`), `count` of `{_id: 2}` the same
-      with `[2, 2]` (no IDHACK), an `update` with `multi` `UPDATE <-
-      CLUSTERED_IXSCAN`, a `delete` of the range `BATCHED_DELETE <-
-      CLUSTERED_IXSCAN` and a `distinct` over it a lone `CLUSTERED_IXSCAN`;
-      this server names `COUNT_SCAN`, `IDHACK`, `UPDATE <- FETCH <- IXSCAN`
-      and a `FETCH <- IXSCAN`. The `EXPRESS_UPDATE` / `EXPRESS_DELETE` of one
-      `_id` already name no index and examine no key. The fix is
-      `plan::count`, `plan::distinct` and `plan::write` taking the cluster
-      from the catalog as `plan::plan` does (`split_cluster`), and the write
-      stages' counters (`docsExamined` of a range, as for a find) with them.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_count_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_distinct_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_an_update_over_an_id_range_reads_the_clustered_scan, tests/backlog/test_rm_clustered_explain.py::test_a_delete_over_an_id_range_reads_the_clustered_scan
-      Backlog-ID: RM-816
+- [ ] **A string `_id` under a collation is a `COLLSCAN` of a clustered
+      collection, where mongod bounds it to the strings.** mongod 8.2.11
+      explains `{_id: "a"}` with `collation: {locale: "en"}` as a
+      `CLUSTERED_IXSCAN` with `minRecord: ""`, `maxRecord: {}` and the
+      predicate as its filter; `$gt`, `$lt` and an `$in` of strings the
+      same, `{$in: ["k002", 2]}` from 2 to `{}`, and `{_id: {a: 1}}`
+      `[{a: 1}, {a: 1}]`. `plan::rid_clause` bounds none of them
+      (`stringy`), for a find and every other command. Found fixing RM-816.
+      Verify: tests/backlog/test_rm_816_found.py::test_a_collated_string_id_bounds_the_clustered_scan
+      Backlog-ID: RM-915
+
+- [ ] **`explain` of a contested `count` reports its winner's keys and
+      documents twice.** On any collection, `count` of
+      `{x: 1, y: {$gt: 20}}` with indexes of `x` and `y` has
+      `totalKeysExamined` and `totalDocsExamined` 58 where mongod 8.2.11 has
+      29, `nReturned` 17 where mongod has 0, and a rejected plan without the
+      `COUNT` stage mongod puts on it. Found fixing RM-816.
+      Verify: tests/backlog/test_rm_816_found.py::test_a_contested_count_counts_its_winner_once
+      Backlog-ID: RM-916
+
+- [ ] **`explain` of a `count`, an update or a delete gives its stages no
+      `works` or `advanced`.** On any collection, mongod 8.2.11 reports both
+      on the `COUNT` / `UPDATE` / `BATCHED_DELETE` stage and its input
+      (6 and 6 for a `count` over five documents, 2 and 2 for an update of
+      one); this server reports neither. Found fixing RM-816.
+      Verify: tests/backlog/test_rm_816_found.py::test_a_count_and_a_write_report_their_works
+      Backlog-ID: RM-917
 
 - [ ] **`{_id: {$gt: NaN}}` on a clustered collection is a plain
       `COLLSCAN`, where mongod bounds it (2026-11-26).** mongod 8.2.11
