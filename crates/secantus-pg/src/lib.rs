@@ -54247,11 +54247,12 @@ impl PgHandler {
         // A temp (or schema-qualified) table's catalog key carries its
         // schema; PostgreSQL's message and `table_name` field name the
         // relation alone, the schema going in its own field.
-        let bare = def
-            .name
-            .split_once('.')
-            .map_or(def.name.as_str(), |(_, n)| n)
-            .to_string();
+        let (schema, bare) = if def.temp {
+            let bare = def.name.split_once('.').map_or(&*def.name, |(_, n)| n);
+            (Self::schema_of(def), bare.to_string())
+        } else {
+            secantus_pgplan::schemas::split_key(&def.name)
+        };
         let message = if bare == def.name {
             message
         } else {
@@ -54259,9 +54260,10 @@ impl PgHandler {
         };
         let mut info = ErrorInfo::new("ERROR".into(), code.into(), message);
         info.detail = Some(detail);
-        info.schema = Some(Self::schema_of(def));
+        info.schema = Some(schema);
         info.table = Some(bare);
-        info.constraint = constraint.map(str::to_string);
+        // A constraint's name may carry its table's schema, as the key does.
+        info.constraint = constraint.map(|c| secantus_pgplan::schemas::split_key(c).1);
         info.column = column.map(str::to_string);
         PgWireError::UserError(Box::new(info))
     }

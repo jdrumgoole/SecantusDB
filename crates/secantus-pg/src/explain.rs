@@ -4029,8 +4029,12 @@ pub(crate) fn attach_join_where(
         if let Some(n) = target {
             // An index scan takes the conjuncts on its key columns as its
             // `Index Cond`, the rest as its `Filter`, as a lone scan does
-            // (RP-369).
-            if home.is_some() && n.props.iter().any(|(k, _)| k == "Index Name") {
+            // (RP-369); so does a bitmap heap scan, whose index is its
+            // child's.
+            let indexed = |n: &PlanNode| n.props.iter().any(|(k, _)| k == "Index Name");
+            let bitmap = n.name.starts_with("Bitmap Heap Scan on ")
+                && n.children.first().is_some_and(indexed);
+            if home.is_some() && (indexed(n) || bitmap) {
                 quals_on_scan(n, &with_columns, index_columns);
                 continue;
             }

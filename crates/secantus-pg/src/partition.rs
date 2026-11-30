@@ -34,7 +34,8 @@ pub(crate) fn parent_of(def: &TableDef) -> Option<&str> {
     def.extra.get_str("partition_of").ok()
 }
 
-/// `pg_get_partkeydef`: the strategy and the key, `LIST (k)`. An
+/// `pg_get_partkeydef`: the strategy and the key, `LIST (k)`. A column
+/// key prints through `quote_identifier`, `LIST ("X")` (RP-1229). An
 /// expression key prints as ruleutils prints it, `RANGE (((x + 1)))`; one
 /// its printer does not reproduce keeps the SQL it was declared with.
 pub(crate) fn partkey_text(def: &TableDef) -> Option<String> {
@@ -54,7 +55,7 @@ pub(crate) fn partkey_text(def: &TableDef) -> Option<String> {
             let shown = if k.starts_with('(') {
                 secantus_pgplan::ruleutils::partkey_expr_def(&k, def).unwrap_or(k)
             } else {
-                k
+                secantus_pgplan::scalar::quote_identifier(&k)
             };
             format!("{shown}{decoration}")
         })
@@ -785,17 +786,19 @@ impl PgHandler {
                             secantus_pgplan::scalar::quote_identifier(&n)
                         });
                     }
-                    let mut info = ErrorInfo::new(
-                        "ERROR".into(),
-                        "23514".into(),
+                    // `errtable(rel)`: the level that has no partition for it.
+                    return Err(Self::constraint_error(
+                        "23514",
                         format!("no partition of relation \"{}\" found for row", level.name),
-                    );
-                    info.detail = Some(format!(
-                        "Partition key of the failing row contains ({}) = ({}).",
-                        names.join(", "),
-                        values.join(", ")
+                        format!(
+                            "Partition key of the failing row contains ({}) = ({}).",
+                            names.join(", "),
+                            values.join(", ")
+                        ),
+                        &level,
+                        None,
+                        None,
                     ));
-                    return Err(PgWireError::UserError(Box::new(info)));
                 }
             }
         }

@@ -57,11 +57,11 @@ def test_a_range_key_routes_under_its_collation(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1229")
+@pytest.mark.backlog_fixed("RP-1229")
 def test_pg_get_partkeydef_quotes_a_column_key(dsn: str) -> None:
     """`pg_get_partkeydef` prints a column key through `quote_identifier`:
-    `partition by list ("X")` is `LIST ("X")` on PostgreSQL 15.19. Here
-    it is `LIST (X)`."""
+    `partition by list ("X")` is `LIST ("X")` on PostgreSQL 15.19. It was
+    `LIST (X)`."""
     assert _script(
         dsn,
         [
@@ -71,6 +71,48 @@ def test_pg_get_partkeydef_quotes_a_column_key(dsn: str) -> None:
             "drop table pq1091",
         ],
     ) == ["DROP TABLE", "CREATE TABLE", [('LIST ("X")',)], "DROP TABLE"]
+
+
+@pytest.mark.backlog_fixed("RP-1229")
+def test_pg_get_partkeydef_quotes_only_the_names_that_need_it(dsn: str) -> None:
+    """A reserved word, an embedded quote, a space, a leading digit and a
+    non-ASCII letter are quoted; a plain name and an unreserved keyword
+    (`zone`) are not, and a key's COLLATE and operator class follow the
+    quoted name. Measured on PostgreSQL 15.20 (a private cluster)."""
+    key = "select pg_get_partkeydef('pr1229'::regclass)"
+    assert _script(
+        dsn,
+        [
+            "drop table if exists pr1229",
+            'create table pr1229 ("select" int, "a""b" text, "my col" int, plain int,'
+            ' zone int) partition by range ("select", "a""b", "my col", plain, zone)',
+            key,
+            "drop table pr1229",
+            'create table pr1229 ("T" text) partition by range ("T" collate "C" text_pattern_ops)',
+            key,
+            "drop table pr1229",
+            'create table pr1229 ("X" int, y int) partition by hash ((("X" + 1)), abs("X"), y)',
+            key,
+            "drop table pr1229",
+            'create table pr1229 ("1a" int, "é" int) partition by hash ("1a", "é")',
+            key,
+            "drop table pr1229",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        [('RANGE ("select", "a""b", "my col", plain, zone)',)],
+        "DROP TABLE",
+        "CREATE TABLE",
+        [('RANGE ("T" COLLATE "C" text_pattern_ops)',)],
+        "DROP TABLE",
+        "CREATE TABLE",
+        [('HASH ((("X" + 1)), abs("X"), y)',)],
+        "DROP TABLE",
+        "CREATE TABLE",
+        [('HASH ("1a", "é")',)],
+        "DROP TABLE",
+    ]
 
 
 def _hinted(dsn: str, statements: list[str]) -> list[object]:
