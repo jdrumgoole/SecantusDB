@@ -1099,7 +1099,10 @@ def test_a_pipeline_line_counts_mongods_interrupt_checks(
 
 #: How many times a pipeline is run on mongod before ours is held not to be
 #: one of its answers (`test_a_pipeline_line_counts_mongods_interrupt_checks`).
-_DRAWS = 8
+#: Two answers can be nearly even: the `$unwind` pipeline's gave ours 27 times
+#: of 60 (8.2.11 on macOS, 2026-11-30; the longest run without it was 4 of 360
+#: more), so eight draws all missed it about once in 120 runs, and did.
+_DRAWS = 30
 
 
 @pytest.mark.parametrize("label", list(SCENARIOS))
