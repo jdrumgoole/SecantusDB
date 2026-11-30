@@ -1,6 +1,6 @@
 # pymongo async Validation Report (Rust server)
 
-Measured 2026-10-15 (raw artifact), generated 2026-10-15 — SecantusDB 0.7.0b3 vs pymongo f2103a95870a (`vendor/pymongo-tests/test/asynchronous/`).
+Measured 2026-11-30 (raw artifact), generated 2026-11-30 — SecantusDB 0.7.0b3 vs pymongo f2103a95870a (`vendor/pymongo-tests/test/asynchronous/`).
 
 Run `uv run python -m invoke validate-pymongo-async --server rust` to refresh. This is the async-driver analogue of the R8 conformance gate: pymongo's native `AsyncMongoClient` suite pointed at the **Rust server**.
 
@@ -11,7 +11,7 @@ Run `uv run python -m invoke validate-pymongo-async --server rust` to refresh. T
 | `test_bulk.py` | 34 | 0 | 0 | 4 | 38 | 100.0% |
 | `test_change_stream.py` | 122 | 0 | 0 | 33 | 155 | 100.0% |
 | `test_collation.py` | 16 | 0 | 0 | 0 | 16 | 100.0% |
-| `test_collection.py` | 86 | 2 | 0 | 3 | 91 | 97.7% |
+| `test_collection.py` | 87 | 1 | 0 | 3 | 91 | 98.8% |
 | `test_collection_management.py` | 7 | 0 | 0 | 0 | 7 | 100.0% |
 | `test_command_logging.py` | 27 | 0 | 0 | 9 | 36 | 100.0% |
 | `test_command_monitoring.py` | 33 | 0 | 0 | 5 | 38 | 100.0% |
@@ -28,14 +28,13 @@ Run `uv run python -m invoke validate-pymongo-async --server rust` to refresh. T
 | `test_run_command.py` | 17 | 0 | 0 | 4 | 21 | 100.0% |
 | `test_transactions_unified.py` | 181 | 0 | 0 | 83 | 264 | 100.0% |
 | `test_versioned_api_integration.py` | 40 | 0 | 0 | 3 | 43 | 100.0% |
-| **Overall** | **1111** | **6** | **0** | **306** | **1423** | **99.4%** |
+| **Overall** | **1112** | **5** | **0** | **306** | **1423** | **99.5%** |
 
-## Failures (6)
+## Failures (5)
 
 First 30 failure node-ids for manual triage:
 
 ```
-vendor/pymongo-tests/test/asynchronous/test_collection.py::AsyncTestCollection::test_index_hashed
 vendor/pymongo-tests/test/asynchronous/test_collection.py::AsyncTestCollection::test_index_text
 vendor/pymongo-tests/test/asynchronous/test_cursor.py::TestCursor::test_maxtime_ms_message
 vendor/pymongo-tests/test/asynchronous/test_cursor.py::TestCursor::test_to_list_csot_applied
