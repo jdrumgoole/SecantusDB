@@ -77,6 +77,7 @@ pub mod mdb_catalog;
 mod scan_bounds;
 mod sizes;
 pub mod store_format;
+mod tuple_headers;
 
 pub use catalog_changes::CatalogChange;
 pub use index_build::{IndexBuildAbort, IndexBuildInfo, IndexBuildSpec};
@@ -226,6 +227,11 @@ pub struct StorageOptions {
     /// does: unlogged for a member, logged for a standalone (RM-808). `None`
     /// keeps the mode the store was made in.
     pub replica_set: Option<bool>,
+    /// This is the PostgreSQL server's store: a SQL row's tuple header
+    /// (`xmin`, `cmin`/`cmax`, `xmax`, `ctid`) is kept beside its record, and
+    /// read and written as fields of the row (RP-1074). Without it a record
+    /// is read alone, and a write to it drops its header.
+    pub sql_rows: bool,
 }
 
 /// What opening the store did and how long it took, for the startup lines
@@ -719,8 +725,11 @@ const COLL_TABLE: &str = "table:secantus_collections";
 ///
 /// A cursor on one collection's table. Its `set_key_ssq` / `get_key_ssq`
 /// keep the call shape the shared tables had, over the RecordId key alone,
-/// so a scan's `(db, coll)` prefix check always holds; every other method is
-/// the WiredTiger cursor's.
+/// so a scan's `(db, coll)` prefix check always holds. Every other method is
+/// the WiredTiger cursor's, over records that carry their tuple headers where
+/// the collection has any ([`tuple_headers`]). It is the only way to the
+/// records of a collection a SQL table can be, so it does not deref to the
+/// cursor: a method used past it would miss the headers.
 struct DocCursor {
     cur: Cursor,
     db: String,
@@ -728,16 +737,107 @@ struct DocCursor {
     /// The table is keyed by the KeyString of `_id` (`key_format=u`) rather
     /// than by an int64 RecordId.
     clustered: bool,
-}
-
-impl std::ops::Deref for DocCursor {
-    type Target = Cursor;
-    fn deref(&self) -> &Cursor {
-        &self.cur
-    }
+    /// The records' tuple headers, when there can be any.
+    headers: Option<tuple_headers::Headers>,
 }
 
 impl DocCursor {
+    /// The record under the cursor, with its tuple header. The record cursor
+    /// is positioned, so outside a transaction too both reads are of one
+    /// snapshot.
+    fn get_value_u(&self) -> std::result::Result<Vec<u8>, WtError> {
+        if let Some(headers) = self.headers.as_ref().filter(|h| h.merges()) {
+            if let Some(header) = headers.read(self.cur.get_key_q()?)? {
+                return self
+                    .cur
+                    .with_value_u(|body| tuple_headers::merge(body, &header));
+            }
+        }
+        self.cur.get_value_u()
+    }
+
+    /// Set the record to write; its tuple header is written with it.
+    fn set_value_u(&self, blob: &[u8]) -> Result<()> {
+        let body = match &self.headers {
+            Some(headers) => headers.take(blob)?,
+            None => None,
+        };
+        self.cur.set_value_u(body.as_deref().unwrap_or(blob));
+        Ok(())
+    }
+
+    /// The bytes `blob`, a record as this cursor reads or is given it, takes
+    /// in the collection's table: what its `dataSize` counts.
+    fn stored_len(&self, blob: &[u8]) -> usize {
+        self.headers
+            .as_ref()
+            .map_or(blob.len(), |h| h.stored_len(blob))
+    }
+
+    fn insert(&self) -> std::result::Result<(), WtError> {
+        let Some(headers) = &self.headers else {
+            return self.cur.insert();
+        };
+        let rid = self.cur.get_key_q()?;
+        self.cur.insert()?;
+        headers.write(rid)
+    }
+
+    fn update(&self) -> std::result::Result<(), WtError> {
+        let Some(headers) = &self.headers else {
+            return self.cur.update();
+        };
+        let rid = self.cur.get_key_q()?;
+        self.cur.update()?;
+        headers.write(rid)
+    }
+
+    fn remove(&self) -> std::result::Result<(), WtError> {
+        let Some(headers) = &self.headers else {
+            return self.cur.remove();
+        };
+        let rid = self.cur.get_key_q()?;
+        self.cur.remove()?;
+        headers.remove(rid)
+    }
+
+    /// Let the header cursor go: the record cursor is about to move other
+    /// than by a step, and may read a newer snapshot.
+    fn release_header(&self) -> std::result::Result<(), WtError> {
+        self.headers.as_ref().map_or(Ok(()), |h| h.release())
+    }
+
+    fn reset(&self) -> std::result::Result<(), WtError> {
+        self.release_header()?;
+        self.cur.reset()
+    }
+
+    fn search(&self) -> std::result::Result<(), WtError> {
+        self.release_header()?;
+        self.cur.search()
+    }
+
+    fn search_near(&self) -> std::result::Result<i32, WtError> {
+        self.release_header()?;
+        self.cur.search_near()
+    }
+
+    fn next(&self) -> std::result::Result<bool, WtError> {
+        let more = self.cur.next();
+        if !matches!(more, Ok(true)) {
+            self.release_header()?;
+        }
+        more
+    }
+
+    fn prev(&self) -> std::result::Result<bool, WtError> {
+        let more = self.cur.prev();
+        if !matches!(more, Ok(true)) {
+            self.release_header()?;
+        }
+        more
+    }
+
     /// Position on RecordId `recordid` (`db` and `coll` are the cursor's own).
     #[inline]
     fn set_key_ssq(&self, db: &str, coll: &str, recordid: &RecordId) {
@@ -767,16 +867,16 @@ impl DocCursor {
     /// Position the cursor at the first row of the table; whether there is
     /// one.
     fn first(&self) -> std::result::Result<bool, WtError> {
-        self.cur.reset()?;
-        self.cur.next()
+        self.reset()?;
+        self.next()
     }
 
     /// Position the cursor at the first row whose RecordId is at or after
     /// `rid`; whether there is one.
     fn seek_ge(&self, rid: &RecordId) -> std::result::Result<bool, WtError> {
         self.set_key_ssq(&self.db, &self.coll, rid);
-        match self.cur.search_near() {
-            Ok(cmp) if cmp < 0 => self.cur.next(),
+        match self.search_near() {
+            Ok(cmp) if cmp < 0 => self.next(),
             Ok(_) => Ok(true),
             Err(e) if e.is_not_found() => Ok(false),
             Err(e) => Err(e),
@@ -786,8 +886,8 @@ impl DocCursor {
     /// [`Self::seek_ge`] past `rid`: the first row strictly after it.
     fn seek_gt(&self, rid: &RecordId) -> std::result::Result<bool, WtError> {
         self.set_key_ssq(&self.db, &self.coll, rid);
-        match self.cur.search_near() {
-            Ok(cmp) if cmp <= 0 => self.cur.next(),
+        match self.search_near() {
+            Ok(cmp) if cmp <= 0 => self.next(),
             Ok(_) => Ok(true),
             Err(e) if e.is_not_found() => Ok(false),
             Err(e) => Err(e),
@@ -797,8 +897,8 @@ impl DocCursor {
     /// Position at the last row strictly before `rid`; whether there is one.
     fn seek_lt(&self, rid: &RecordId) -> std::result::Result<bool, WtError> {
         self.set_key_ssq(&self.db, &self.coll, rid);
-        match self.cur.search_near() {
-            Ok(cmp) if cmp >= 0 => self.cur.prev(),
+        match self.search_near() {
+            Ok(cmp) if cmp >= 0 => self.prev(),
             Ok(_) => Ok(true),
             Err(e) if e.is_not_found() => Ok(false),
             Err(e) => Err(e),
@@ -810,13 +910,13 @@ impl DocCursor {
     fn seek_le(&self, rid: Option<&RecordId>) -> std::result::Result<bool, WtError> {
         match rid {
             None => {
-                self.cur.reset()?;
-                self.cur.prev()
+                self.reset()?;
+                self.prev()
             }
             Some(rid) => {
                 self.set_key_ssq(&self.db, &self.coll, rid);
-                match self.cur.search_near() {
-                    Ok(cmp) if cmp > 0 => self.cur.prev(),
+                match self.search_near() {
+                    Ok(cmp) if cmp > 0 => self.prev(),
                     Ok(_) => Ok(true),
                     Err(e) if e.is_not_found() => Ok(false),
                     Err(e) => Err(e),
@@ -870,6 +970,7 @@ fn open_doc_cursor(
         db: db.to_string(),
         coll: coll.to_string(),
         clustered,
+        headers: tuple_headers::Headers::open(session, coll, &ident, clustered)?,
     })
 }
 
@@ -3287,6 +3388,8 @@ const BOOTSTRAP: &[(&str, &str)] = &[
     // unstable checkpoint, and as unlogged as the data tables are, so the
     // checkpoint holds it atomically with the data it describes.
     (REPLAY_FROM_TABLE, "key_format=u,value_format=u"),
+    // The SQL rows' tuple headers (RP-1074), as logged as the rows are.
+    (tuple_headers::HEADERS_TABLE, tuple_headers::HEADERS_CFG),
 ];
 
 /// See [`BOOTSTRAP`]: the table of the one row, [`REPLAY_FROM_KEY`].
@@ -8997,6 +9100,34 @@ impl Storage {
             // Drop any table a crash or a rollback left that no catalog row
             // or placement names.
             reconcile_idents(&boot)?;
+            // Whether the rows' tuple headers have to be kept in step: they
+            // are written by the PostgreSQL server alone, so a store that
+            // holds none as another server opens it gets none.
+            let mut flags = 0;
+            if opts.sql_rows || tuple_headers::any(&boot)? {
+                flags |= tuple_headers::KEEP;
+            }
+            if opts.sql_rows {
+                flags |= tuple_headers::SQL;
+            }
+            if table_mode && !in_memory {
+                flags |= tuple_headers::TIMESTAMPED;
+            }
+            conn.set_flags(flags);
+            // Those of a collection table that is gone, which a crash
+            // between the two drops leaves.
+            let gone = {
+                let placed: HashSet<String> = mdb_catalog::all_placements(&boot)?
+                    .into_iter()
+                    .map(|(_, _, p)| p.ident)
+                    .collect();
+                let mut idents = tuple_headers::idents(&boot)?;
+                idents.retain(|i| !placed.contains(i));
+                idents
+            };
+            for ident in gone {
+                tuple_headers::drop_of(&boot, &ident)?;
+            }
             (state, oplog, replay_from, truncation, reconciled.unfinished)
         };
         let (mut state, oplog_table, replay_from, truncation, unfinished_builds) = state;
@@ -11756,6 +11887,7 @@ impl Storage {
     /// applies the oplog from its stable timestamp. Runs before the store
     /// serves.
     fn recover_from_oplog(&mut self) -> Result<()> {
+        let _replaying = tuple_headers::Replaying::begin();
         let floor = self.stable_seq.load(Ordering::Acquire);
         let was_enabled = self.enable_oplog;
         self.enable_oplog = false;
@@ -12792,7 +12924,7 @@ impl Storage {
             };
             doc_cur.reset()?;
             doc_cur.set_key_ssq(db, coll, &recordid);
-            doc_cur.set_value_u(blob);
+            doc_cur.set_value_u(blob)?;
             doc_cur.insert()?;
             self.sizes
                 .adjust(session, db, coll, Delta::insert(blob.len()));
@@ -15233,10 +15365,10 @@ impl Storage {
                 note_row(db, coll, &recordid)?;
                 undo_note_row(db, coll, &key, None, blob)?;
                 cur.set_key_ssq(db, coll, &recordid);
-                cur.set_value_u(blob);
+                cur.set_value_u(blob)?;
                 cur.insert()?;
                 self.sizes
-                    .adjust(&session, db, coll, Delta::insert(blob.len()));
+                    .adjust(&session, db, coll, Delta::insert(cur.stored_len(blob)));
                 // Maintain secondary indexes: write this doc's entries (each
                 // carries the RecordId an IXSCAN fetches by), and lazily flag
                 // any index this doc makes multikey.
@@ -15632,10 +15764,10 @@ impl Storage {
                     note_row(db, coll, &recordid)?;
                     undo_note_row(db, coll, &key, None, blob)?;
                     doc_cur.set_key_ssq(db, coll, &recordid);
-                    doc_cur.set_value_u(blob);
+                    doc_cur.set_value_u(blob)?;
                     doc_cur.insert()?;
                     self.sizes
-                        .adjust(&session, db, coll, Delta::insert(blob.len()));
+                        .adjust(&session, db, coll, Delta::insert(doc_cur.stored_len(blob)));
                     self.write_index_entries(&session, db, coll, doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, None, Some(doc), &descs)?;
                     self.maybe_mark_multikey(&session, db, coll, doc, &descs)?;
@@ -15901,13 +16033,13 @@ impl Storage {
                 note_row(db, coll, &recordid)?;
                 undo_note_row(db, coll, &key, Some((&recordid, &old_blob)), &old_blob)?;
                 cur.set_key_ssq(db, coll, &recordid);
-                cur.set_value_u(&blob);
+                cur.set_value_u(&blob)?;
                 cur.update()?;
                 self.sizes.adjust(
                     &session,
                     db,
                     coll,
-                    Delta::replace(old_blob.len(), blob.len()),
+                    Delta::replace(cur.stored_len(&old_blob), cur.stored_len(&blob)),
                 );
 
                 // Maintain secondary indexes as a set diff (additions first, removals
@@ -15989,7 +16121,7 @@ impl Storage {
                 undo_note_row(db, coll, &key, Some((&recordid, &old_blob)), &old_blob)?;
                 cur.remove()?;
                 self.sizes
-                    .adjust(&session, db, coll, Delta::remove(old_blob.len()));
+                    .adjust(&session, db, coll, Delta::remove(cur.stored_len(&old_blob)));
                 note_deleted(db, coll, &old_blob);
                 let old_doc = decode_doc(&old_blob)?;
                 let descs = self.index_descs(&session, db, coll)?;
@@ -16756,7 +16888,7 @@ impl Storage {
             return Ok(0);
         }
         let mut n = 0i64;
-        self.visit_docs(session, db, coll, |_, _| {
+        self.visit_stored(session, db, coll, |_, _| {
             n += 1;
             Ok(())
         })?;
@@ -17301,6 +17433,12 @@ impl Storage {
         self.walk_sizes(&session, db, coll)
     }
 
+    /// How many tuple headers the store holds (RP-1074), for tests.
+    #[doc(hidden)]
+    pub fn tuple_header_count(&self) -> Result<usize> {
+        tuple_headers::count(&self.conn.open_session()?)
+    }
+
     /// How many times this store's sizes were made by reading every table
     /// (at an open after an unclean shutdown, or of a store that never kept
     /// them), for tests.
@@ -17311,7 +17449,7 @@ impl Storage {
 
     fn walk_sizes(&self, session: &Session, db: &str, coll: &str) -> Result<CollectionSizes> {
         let mut out = CollectionSizes::default();
-        self.visit_docs(session, db, coll, |_, blob| {
+        self.visit_stored(session, db, coll, |_, blob| {
             out.records += 1;
             out.data_size += blob.len() as i64;
             Ok(())
@@ -17399,7 +17537,7 @@ impl Storage {
         // Lock-free read (see the `lock` field's invariants).
         let session = self.conn.open_session()?;
         let mut total = 0i64;
-        self.visit_docs(&session, db, coll, |_, blob| {
+        self.visit_stored(&session, db, coll, |_, blob| {
             total += blob.len() as i64;
             Ok(())
         })?;
@@ -19256,16 +19394,42 @@ impl Storage {
         session: &Session,
         db: &str,
         coll: &str,
+        f: impl FnMut(&RecordId, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_records(session, db, coll, true, f)
+    }
+
+    /// [`Self::visit_docs`] over the records as the collection's table holds
+    /// them, without their tuple headers: what a size or a count reads.
+    fn visit_stored(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        f: impl FnMut(&RecordId, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_records(session, db, coll, false, f)
+    }
+
+    fn visit_records(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        headers: bool,
         mut f: impl FnMut(&RecordId, &[u8]) -> Result<()>,
     ) -> Result<()> {
         COLLECTION_WALKS.with(|w| w.set(w.get() + 1));
         // A collection's table is made lazily: an absent table (empty or
         // never-created collection) is empty.
-        let cur = match open_doc_cursor(session, db, coll, None) {
+        let mut cur = match open_doc_cursor(session, db, coll, None) {
             Ok(c) => c,
             Err(e) if e.is_missing_table() => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        if !headers {
+            cur.headers = None;
+        }
         let mut more = cur.first()?;
         while more {
             // The COLLSCAN is the loop whose length is the collection's size,
@@ -19761,7 +19925,7 @@ impl Storage {
                     doc_cur.set_key_ssq(db, coll, &recordid);
                     doc_cur.remove()?;
                     self.sizes
-                        .adjust(session, db, coll, Delta::remove(blob.len()));
+                        .adjust(session, db, coll, Delta::remove(doc_cur.stored_len(&blob)));
                     self.delete_index_entries(session, db, coll, &doc, descs, &recordid)?;
                     self.count_index_keys(session, db, coll, Some(&doc), None, descs)?;
                     self.delete_nat_entry(
@@ -23006,7 +23170,7 @@ impl Storage {
             let session = self.op_session()?;
             if filter.is_empty() {
                 let mut n = 0usize;
-                self.visit_docs(&session, db, coll, |_, _| {
+                self.visit_stored(&session, db, coll, |_, _| {
                     n += 1;
                     Ok(())
                 })?;
@@ -23101,7 +23265,7 @@ impl Storage {
         });
         note_row(db, coll, recordid)?;
         cur.set_key_ssq(db, coll, recordid);
-        cur.set_value_u(&value);
+        cur.set_value_u(&value)?;
         cur.update()?;
         Ok(())
     }
@@ -23150,7 +23314,7 @@ impl Storage {
             });
             note_row(db, coll, recordid)?;
             cur.set_key_ssq(db, coll, recordid);
-            cur.set_value_u(blob);
+            cur.set_value_u(blob)?;
             cur.update()?;
         }
         Ok(rows.len())
@@ -23806,13 +23970,13 @@ impl Storage {
             let id_k = id_key_of_blob(&blob)?;
             undo_note_row(db, coll, &id_k, Some((&recordid, &blob)), &blob)?;
             cur.set_key_ssq(db, coll, &recordid);
-            cur.set_value_u(&new_blob);
+            cur.set_value_u(&new_blob)?;
             cur.update()?;
             self.sizes.adjust(
                 session,
                 db,
                 coll,
-                Delta::replace(blob.len(), new_blob.len()),
+                Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
             );
             self.remove_index_entries(session, db, coll, &removals)?;
             self.maybe_mark_multikey(session, db, coll, &new, &descs)?;
@@ -23980,13 +24144,13 @@ impl Storage {
                         let id_k = id_key_of_blob(&blob)?;
                         undo_note_row(db, coll, &id_k, Some((&recordid, &blob)), &blob)?;
                         cur.set_key_ssq(db, coll, &recordid);
-                        cur.set_value_u(&new_blob);
+                        cur.set_value_u(&new_blob)?;
                         cur.update()?;
                         self.sizes.adjust(
                             &session,
                             db,
                             coll,
-                            Delta::replace(blob.len(), new_blob.len()),
+                            Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
                         );
                         self.remove_index_entries(&session, db, coll, &removals)?;
                         self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
@@ -24220,10 +24384,10 @@ impl Storage {
                     note_row(db, coll, &recordid)?;
                     undo_note_row(db, coll, &new_id_key, None, &new_blob)?;
                     cur.set_key_ssq(db, coll, &recordid);
-                    cur.set_value_u(&new_blob);
+                    cur.set_value_u(&new_blob)?;
                     cur.insert()?;
                     self.sizes
-                        .adjust(&session, db, coll, Delta::insert(new_blob.len()));
+                        .adjust(&session, db, coll, Delta::insert(cur.stored_len(&new_blob)));
                     self.write_index_entries(&session, db, coll, &new, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, None, Some(&new), &descs)?;
                     self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
@@ -24741,7 +24905,7 @@ impl Storage {
             cur.set_key_ssq(db, coll, &recordid);
             cur.remove()?;
             self.sizes
-                .adjust(session, db, coll, Delta::remove(blob.len()));
+                .adjust(session, db, coll, Delta::remove(cur.stored_len(&blob)));
             note_deleted(db, coll, &blob);
             self.delete_index_entries(session, db, coll, &doc, &descs, &recordid)?;
             self.count_index_keys(session, db, coll, Some(&doc), None, &descs)?;
@@ -24841,7 +25005,7 @@ impl Storage {
                     cur.set_key_ssq(db, coll, &recordid);
                     cur.remove()?;
                     self.sizes
-                        .adjust(&session, db, coll, Delta::remove(blob.len()));
+                        .adjust(&session, db, coll, Delta::remove(cur.stored_len(&blob)));
                     note_deleted(db, coll, &blob);
                     self.delete_index_entries(&session, db, coll, &doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, Some(&doc), None, &descs)?;
@@ -27086,11 +27250,21 @@ fn reap_drop_pending(conn: &Connection, pending: &DropPending) {
         match session.drop_table(&mdb_catalog::table_uri(&ident), Some("force=true")) {
             Ok(()) => {}
             Err(e) if e.is_missing_table() || e.is_not_found() => {}
-            Err(e) if e.is_busy() => kept.push((ident, at)),
+            Err(e) if e.is_busy() => {
+                kept.push((ident, at));
+                continue;
+            }
             Err(e) => {
                 eprintln!("secantus-storage: dropping table {ident}: {e:?}");
                 kept.push((ident, at));
+                continue;
             }
+        }
+        // Its rows' tuple headers go after it. Kept for the next attempt if
+        // that fails: the drop of a table already gone is not an error.
+        if let Err(e) = tuple_headers::drop_of(&session, &ident) {
+            eprintln!("secantus-storage: dropping the tuple headers of {ident}: {e:?}");
+            kept.push((ident, at));
         }
     }
     pending.put_back(kept);

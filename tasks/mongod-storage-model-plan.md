@@ -1016,8 +1016,9 @@ landing and phase 6 landing**, so no user ever holds an intermediate format.
    becomes an untimestamped write to a logged table), as mongod; the
    stable timestamp is the newest committed entry. Built in the next
    slice, with the reverse direction. The SQL server's
-   store opens in mongod too now; its documents carry the `__sys_*` columns
-   (RP-1074).
+   store opens in mongod too now; its documents carried the `__sys_*`
+   columns until store format 14, which keeps them in
+   `secantus_pg_tuple_headers` (RP-1074).
 
    **The reverse direction is not built** (RM-723 stays open). Today
    `store_format::prepare` refuses a mongod store by name and touches

@@ -51,7 +51,9 @@ pub struct StorageAdapter {
 /// The fields the PostgreSQL server stamps on a SQL table's row for its
 /// system columns (`ctid`, `xmin`, ...): that server's alone. The MongoDB
 /// server shows the row without them, so a table written over the
-/// PostgreSQL wire reads as its columns (Joe, 2026-10-23).
+/// PostgreSQL wire reads as its columns (Joe, 2026-10-23). They are kept
+/// beside the record (RP-1074), except in a row a replay of the oplog wrote,
+/// until the PostgreSQL server next writes it.
 const SQL_SYSTEM_PREFIX: &str = "__sys_";
 
 /// Might `blob` hold a SQL system field? (Every document a MongoDB client
