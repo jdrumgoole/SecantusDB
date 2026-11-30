@@ -44,32 +44,44 @@ impl PgRegex {
 
     /// The first match's groups, or `None`.
     pub(crate) fn captures(&self, s: &str) -> Result<Option<Groups>> {
+        self.captures_at(s, 0)
+    }
+
+    /// The first match's groups from byte `start` on, what is before it
+    /// still there for an anchor or a lookbehind to see.
+    fn captures_at(&self, s: &str, start: usize) -> Result<Option<Groups>> {
         match self {
             PgRegex::Linear(re) => Ok(re
-                .captures(s)
+                .captures_at(s, start)
                 .map(|c| c.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect())),
             PgRegex::Backtracking(re) => Ok(re
-                .captures(s)
+                .captures_from_pos(s, start)
                 .map_err(engine_error)?
                 .map(|c| c.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect())),
         }
     }
 
-    /// Every non-overlapping match, left to right.
+    /// Every match, left to right, as `setup_regexp_matches` finds them:
+    /// each search starts where the last match ended, a character later
+    /// after an empty one. So an empty match may follow a match that is
+    /// not empty, which the engines' own iterators skip.
     pub(crate) fn captures_all(&self, s: &str) -> Result<Vec<Groups>> {
-        match self {
-            PgRegex::Linear(re) => Ok(re
-                .captures_iter(s)
-                .map(|c| c.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect())
-                .collect()),
-            PgRegex::Backtracking(re) => re
-                .captures_iter(s)
-                .map(|c| {
-                    c.map(|c| c.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect())
-                        .map_err(engine_error)
-                })
-                .collect(),
+        let mut all = Vec::new();
+        let mut start = 0;
+        while start <= s.len() {
+            let Some(groups) = self.captures_at(s, start)? else {
+                break;
+            };
+            let Some((from, to)) = groups.first().copied().flatten() else {
+                break;
+            };
+            all.push(groups);
+            start = to;
+            if from == to {
+                start += s[to..].chars().next().map_or(1, char::len_utf8);
+            }
         }
+        Ok(all)
     }
 
     /// `s` with the first match (or every one, `all`) replaced by
@@ -142,5 +154,27 @@ mod tests {
     fn a_plain_pattern_stays_linear() {
         assert!(matches!(PgRegex::new("a+b").unwrap(), PgRegex::Linear(_)));
         assert!(PgRegex::new("(").is_err());
+    }
+
+    /// An empty match may follow a match that is not empty, in either
+    /// engine, and an empty match moves on by a whole character. The
+    /// spans are those PostgreSQL 15.20's `regexp_replace(..., 'g')`
+    /// replaces (RP-1489).
+    #[test]
+    fn an_empty_match_follows_a_match() {
+        for source in ["b?", "(?=)b?"] {
+            let re = PgRegex::new(source).unwrap();
+            let spans: Vec<_> = re
+                .captures_all("\u{e9}ab")
+                .unwrap()
+                .iter()
+                .map(|g| g[0].unwrap())
+                .collect();
+            assert_eq!(spans, [(0, 0), (2, 2), (3, 4), (4, 4)], "{source}");
+        }
+        assert!(matches!(
+            PgRegex::new("(?=)b?").unwrap(),
+            PgRegex::Backtracking(_)
+        ));
     }
 }

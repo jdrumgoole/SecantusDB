@@ -2767,34 +2767,28 @@ a regression test.
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop into a parameterized hash join]
       Backlog-ID: RP-978
-- [ ] **EXPLAIN prints no estimate for a scan filtered by a regex with a
-      lookaround of a set or a word boundary, or by a call whose overloads
-      differ in `procost`.** Since 2026-11-28 a regex's fixed prefix is
-      read from the NFA `regcomp` builds and optimises: `regnfa.rs` ports
-      `regc_nfa.c`'s construction primitives and `optimize` (`cleanup`,
-      `fixempties`, `fixconstraintloops`' self loops, `pullback`,
-      `pushfwd`) and `regprefix.c`'s `findprefix`, and `regcomp.rs`'s
-      parser builds the NFA as `parseqatom` and `repeat` do (of 3,004
-      generated regexes 15.20 compiles, the model answers 2,552, each as
-      15.20 does; the 452 others are the cases below). Its colors are
-      modelled, not ported: a character is its own color, and a set of
-      characters one color that `split_sets` divides by the characters
-      that have colors of their own, as `subcolor` / `okcolors` do. A
-      lookaround constraint whose color is a set meets plain arcs color by
-      color (`combine`), and two sets' colors overlap in ways the model
-      does not track, so `regprefix` answers `None` -- zeros -- for a
-      positive lookaround of a set (or of a letter under `~*`), any
-      negative lookaround (`colorcomplement`), and a word boundary (`\m`,
-      `\M`, `\y`, `\Y`, `[[:<:]]`, `[[:>:]]`). 15.20 over the gap test's
-      table `w`: `^w(?=[0-9])00` and `^w(?!x)00` are `rows=91`, `^w0\y`
-      `rows=1`. The faithful fix ports `regc_color.c`'s colormap
-      (`subcolor`, `okcolors`, `colorcomplement`, the high colormap) and
-      lets the arcs carry its colors. A constraint loop (`breakconstraintloop`)
-      is not modelled either. Also still zeros, from RP-404's slice: a call
-      of a function whose overloads differ in `procost` (in 15.20's catalog
-      only `ts_rewrite`; `expr_side` in `secantus-pgplan`). Measured on the
-      15.20 reference on port 5415.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a regex match with a lookahead of a set]
+- [ ] **EXPLAIN prints no estimate for a scan filtered by a call whose
+      overloads differ in `procost`, or by any expression over a type
+      other than an integer or a string.** In PostgreSQL 15.20's catalog
+      only `ts_rewrite`'s overloads differ: `ts_rewrite(tsquery, text)` is
+      100 and `ts_rewrite(tsquery, tsquery, tsquery)` 1, so
+      `plain_call_procost` (`secantus-pgplan/src/joins.rs`) has no cost for
+      it. But that is not what stops it first. `expr_side`
+      (`secantus-pgplan/src/lib.rs`) takes only integer and string columns
+      and constants, no cast and no tsquery, so `explain select * from w
+      where numnode(c::tsquery) = 1`, whose functions have one cost each,
+      prints zeros here too (15.20: `Seq Scan on w (cost=0.00..26.00 rows=5
+      width=10)`). Over the gap test's table `w`, `numnode(ts_rewrite(
+      c::tsquery, 'select 1')) = 1` is `cost=0.00..276.00 rows=5` on
+      15.20. The fix types `expr_side`'s nodes as PostgreSQL does, casts
+      included (a cast through text I/O costs its input and output
+      functions, `cost_qual_eval_walker`'s `CoerceViaIO`), and takes the
+      `procost` of the overload `funcsig` resolves. (The regex estimates
+      this item was about are done: the colormap, word boundaries and
+      constraint loops are ported. A regex whose NFA is past the port's
+      size caps still prints zeros, which is RP-1305.) Measured on a
+      private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a call whose overloads differ in cost]
       Backlog-ID: RP-423
 - [ ] **A semi join cheaper unique-ified keeps the semi join's shape.**
       Since RP-411's first slice (2026-11-16) a WHERE that is one
@@ -4042,7 +4036,12 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `v->spaceused`); `(?:a{100}){100}` compiles. Here the first two
       run. `regcomp.rs` checks a regex without building its NFA; the NFA
       port `regnfa.rs` (RP-423) builds one for the prefix, capped at
-      20,000 states, without PostgreSQL's batch accounting. The fix counts
+      20,000 states and 1,000,000 arcs (`MAX_STATES`, `MAX_ARCS`, counting
+      every one made, as freed ones are not reused), without PostgreSQL's
+      batch accounting. So a regex past a cap that PostgreSQL compiles
+      also has no estimate here: EXPLAIN prints zeros. Only generated
+      regexes of nested, repeated constraint groups have been seen to
+      reach one (219 of 1,316 that 15.20 compiled, 2026-11-30). The fix counts
       the batches `newstate` and `allocarc` allocate (their doubling
       sizes, `STATEBATCHSIZE` / `ARCBATCHSIZE`) while `regcomp` builds the
       NFA, and refuses where PostgreSQL does.

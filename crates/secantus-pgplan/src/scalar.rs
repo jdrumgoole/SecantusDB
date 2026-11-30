@@ -457,19 +457,40 @@ pub fn pg_regex_source(pattern: &str) -> String {
 /// when `nlstop` (`REG_NLSTOP`: `select E'a\nb' ~ '(?n)a[^x]b'` is `f` on
 /// 15.20, where `\D` and `\W` still match it).
 pub fn pg_regex_source_nl(pattern: &str, nlstop: bool) -> String {
+    const WORD: &str = r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}";
+    // A word boundary as `regcomp` builds one: a word character, or none
+    // (the string's end included), behind and ahead. Spelled out for the
+    // same reason as the class escapes below: `secantus-core` reads `\b`
+    // as mongod does, over ASCII word characters.
+    let boundary = |behind: bool, ahead: bool| {
+        let side = |word: bool| if word { '=' } else { '!' };
+        format!("(?<{}[{WORD}])(?{}[{WORD}])", side(behind), side(ahead))
+    };
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
     let mut in_bracket = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        // `[[:<:]]` and `[[:>:]]`, the older spellings of `\m` and `\M`.
+        if !in_bracket && c == '[' {
+            let word = match chars.get(i..i + 7) {
+                Some(['[', '[', ':', '<', ':', ']', ']']) => Some(boundary(false, true)),
+                Some(['[', '[', ':', '>', ':', ']', ']']) => Some(boundary(true, false)),
+                _ => None,
+            };
+            if let Some(word) = word {
+                out.push_str(&word);
+                i += 7;
+                continue;
+            }
+        }
         if c == '\\' {
             // The class escapes are spelled out as the `regex` crate's own
             // Unicode definitions. A pattern lowered to a MongoDB `$regex`
             // filter is compiled by `secantus-core`, which reads `\w`, `\d`
             // and `\s` as mongod's ASCII classes; spelled out, they mean the
             // same on every path here.
-            const WORD: &str = r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}";
             let spelled = match chars.get(i + 1) {
                 Some('w') if in_bracket => Some(WORD.to_string()),
                 Some('w') => Some(format!("[{WORD}]")),
@@ -478,6 +499,18 @@ pub fn pg_regex_source_nl(pattern: &str, nlstop: bool) -> String {
                 Some('D') => Some(r"\P{Nd}".to_string()),
                 Some('s') => Some(r"\p{White_Space}".to_string()),
                 Some('S') => Some(r"\P{White_Space}".to_string()),
+                Some('m') if !in_bracket => Some(boundary(false, true)),
+                Some('M') if !in_bracket => Some(boundary(true, false)),
+                Some('y') if !in_bracket => Some(format!(
+                    "(?:{}|{})",
+                    boundary(false, true),
+                    boundary(true, false)
+                )),
+                Some('Y') if !in_bracket => Some(format!(
+                    "(?:{}|{})",
+                    boundary(true, true),
+                    boundary(false, false)
+                )),
                 _ => None,
             };
             if let Some(spelled) = spelled {
@@ -1672,25 +1705,28 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
             }
             let flags = if args.len() == 3 { s(2) } else { String::new() };
             crate::regcomp::check(&s(1), crate::regcomp::options_cflags(&flags))?;
-            let re = regex::RegexBuilder::new(&crate::regex_flavour::compile_source(
+            let re = crate::pg_regex::PgRegex::new(&crate::regex_flavour::compile_source(
                 &s(1),
                 crate::regex_flavour::ReFlags::options(&flags),
             ))
-            .build()
-            .map_err(|e| Error::InvalidText(format!("invalid regular expression: {e}")))?;
+            .map_err(|e| Error::InvalidRegex(format!("invalid regular expression: {e}")))?;
             let subject = s(0);
-            // An EMPTY pattern splits into characters, as PostgreSQL does;
-            // Rust's own split on an empty match yields empty edge pieces.
-            let parts: Vec<Bson> = if re.as_str().is_empty() {
-                subject
-                    .chars()
-                    .map(|c| Bson::String(c.to_string()))
-                    .collect()
-            } else {
-                re.split(&subject)
-                    .map(|p| Bson::String(p.to_string()))
-                    .collect()
-            };
+            // `setup_regexp_matches` with `ignore_degenerate`: an empty
+            // match at the start or the end of the string, or just after
+            // the match before it, splits nothing.
+            let mut parts: Vec<Bson> = Vec::new();
+            let (mut piece, mut prev_end) = (0, 0);
+            for groups in re.captures_all(&subject)? {
+                let Some((start, end)) = groups.first().copied().flatten() else {
+                    continue;
+                };
+                if start < subject.len() && end > prev_end {
+                    parts.push(Bson::String(subject[piece..start].to_string()));
+                    piece = end;
+                }
+                prev_end = end;
+            }
+            parts.push(Bson::String(subject[piece..].to_string()));
             Ok(Bson::Array(parts))
         }
         "unistr" => {

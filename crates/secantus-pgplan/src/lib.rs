@@ -25,6 +25,7 @@ mod join_alias;
 mod join_removal;
 mod pg_regex;
 mod record_image;
+mod regcolor;
 mod regcomp;
 pub mod regex_flavour;
 mod regnfa;
@@ -52245,12 +52246,12 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 return Ok(Bson::Null);
             };
             regcomp::check(pattern, regcomp::ADVANCED)?;
-            let re = regex::Regex::new(&regex_flavour::compile_source(
+            let re = pg_regex::PgRegex::new(&regex_flavour::compile_source(
                 pattern,
                 regex_flavour::ReFlags::operator(false),
             ))
-            .map_err(|err| Error::InvalidText(format!("invalid regular expression: {err}")))?;
-            let hit = re.is_match(subject);
+            .map_err(|err| Error::InvalidRegex(format!("invalid regular expression: {err}")))?;
+            let hit = re.is_match(subject)?;
             return Ok(Bson::Boolean(if operator_name(e)? == "!~" {
                 !hit
             } else {
