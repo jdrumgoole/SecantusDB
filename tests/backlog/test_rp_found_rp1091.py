@@ -31,11 +31,11 @@ def _script(dsn: str, statements: list[str]) -> list[object]:
     return out
 
 
-@pytest.mark.backlog("RP-1228")
+@pytest.mark.backlog_fixed("RP-1228")
 def test_a_range_key_routes_under_its_collation(dsn: str) -> None:
     """Under `partition by range (t collate "und-x-icu")`, `'A'` falls in
     `from ('a') to ('b')`, since ICU sorts `a < A < b`: PostgreSQL 15.19
-    routes it there. Here the bound compares bytewise, and the row finds no
+    routes it there. The bound compared bytewise, and the row found no
     partition (23514)."""
     assert _script(
         dsn,

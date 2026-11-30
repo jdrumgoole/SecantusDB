@@ -3954,6 +3954,45 @@ fn citext_collation_compares_lowercased_bytes() {
 }
 
 #[test]
+fn a_collated_value_is_keyed_at_any_depth_of_an_array() {
+    let k = |v: Bson| collation::keyed("und-x-icu", &v).unwrap();
+    let text = |s: &str| Bson::String(s.into());
+    let key = |s: &str| Bson::String(collation::sort_key("und-x-icu", s).unwrap());
+    assert_eq!(k(text("A")), key("A"));
+    assert_eq!(
+        k(Bson::Array(vec![
+            text("a"),
+            Bson::Null,
+            Bson::Array(vec![text("B")]),
+        ])),
+        Bson::Array(vec![key("a"), Bson::Null, Bson::Array(vec![key("B")])])
+    );
+    assert_eq!(k(Bson::Int32(3)), Bson::Int32(3));
+}
+
+/// A bound condition names the key's collation; byte order over a column of
+/// no other collation is left as it is (RP-1228).
+#[test]
+fn a_bound_condition_compares_under_the_keys_collation() {
+    let condition = |collation: Option<&str>| {
+        let key = partitions::Key {
+            columns: vec![partitions::KeyColumn {
+                name: "t",
+                ty: "text",
+                collation: collation.map(str::to_string),
+            }],
+        };
+        partitions::bound_condition(&key, &doc! {"kind": "list", "values": ["a"]}, &[])
+    };
+    assert_eq!(condition(None), "(t IN ('a'::text))");
+    assert_eq!(condition(Some(collation::CITEXT)), "(t IN ('a'::text))");
+    assert_eq!(
+        condition(Some("und-x-icu")),
+        "(t COLLATE \"und-x-icu\" IN ('a'::text))"
+    );
+}
+
+#[test]
 fn citext_column_collation_needs_the_extension() {
     let col = Column::new("name", "citext", false);
     set_installed_extensions(vec![]);

@@ -1,13 +1,14 @@
 //! `CREATE COLLATION` / `DROP COLLATION`: stored in `__sql_collations__`,
 //! installed into the planner (`secantus_pgplan::collation`), which applies
 //! them, and listed in `pg_collation`. A column that names a collation
-//! depends on it.
+//! depends on it, and so does a table whose partition key does.
 
 use bson::{Bson, Document};
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::TableDef;
 use secantus_pgplan::collation::UserCollation;
+use secantus_pgplan::partitions;
 
 use crate::PgHandler;
 
@@ -88,7 +89,7 @@ impl PgHandler {
     }
 
     /// `ALTER COLLATION name RENAME TO new`: the collation keeps its oid,
-    /// and every column that names it follows.
+    /// and every column and partition key that names it follows.
     pub(crate) fn rename_collation(&self, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
         let Some(mut doc) = self
             .type_catalog_docs(COLLATION_COLLECTION)?
@@ -109,6 +110,13 @@ impl PgHandler {
                 c.extra.insert("collation", to);
             }
             self.rewrite_catalog(&def.name.clone(), &def)?;
+        }
+        // Read again: the columns above may be of the same tables.
+        for mut def in self.all_table_defs()? {
+            if partitions::key_uses_collation(&def, name) {
+                partitions::rename_key_collation(&mut def, name, to);
+                self.rewrite_catalog(&def.name.clone(), &def)?;
+            }
         }
         doc.insert("_id", to);
         self.delete_type_doc(COLLATION_COLLECTION, name)?;
@@ -166,7 +174,26 @@ impl PgHandler {
                     format!("collation \"{name}\" for encoding \"UTF8\" does not exist"),
                 ));
             }
-            let dependents = self.collation_columns(name)?;
+            // A table whose partition key compares under it depends on it as
+            // a whole, its own columns not listed apart; `None` is that
+            // table. Its partitions go with it.
+            let keyed: Vec<String> = self
+                .all_table_defs()?
+                .iter()
+                .filter(|t| partitions::key_uses_collation(t, name))
+                .map(|t| t.name.clone())
+                .collect();
+            let mut dependents: Vec<(TableDef, Option<String>)> = Vec::new();
+            for (t, c) in self.collation_columns(name)? {
+                if !keyed.contains(&t.name) && !self.partition_under(&t, &keyed) {
+                    dependents.push((t, Some(c)));
+                }
+            }
+            for t in self.all_table_defs()? {
+                if keyed.contains(&t.name) && !self.partition_under(&t, &keyed) {
+                    dependents.push((t, None));
+                }
+            }
             if !dependents.is_empty() {
                 if !cascade {
                     let mut info = ErrorInfo::new(
@@ -177,11 +204,14 @@ impl PgHandler {
                     info.detail = Some(
                         dependents
                             .iter()
-                            .map(|(t, c)| {
-                                format!(
+                            .map(|(t, c)| match c {
+                                Some(c) => format!(
                                     "column {c} of table {} depends on collation {name}",
                                     t.name
-                                )
+                                ),
+                                None => {
+                                    format!("table {} depends on collation {name}", t.name)
+                                }
                             })
                             .collect::<Vec<_>>()
                             .join("\n"),
@@ -194,20 +224,29 @@ impl PgHandler {
                 // (measured on 15.19), each table's in one ALTER TABLE, as
                 // one statement changes a table's definition.
                 let mut by_table: Vec<(String, Vec<String>)> = Vec::new();
+                let mut tables: Vec<String> = Vec::new();
                 for (t, c) in dependents {
+                    let Some(c) = c else {
+                        tables.push(t.name);
+                        continue;
+                    };
                     match by_table.iter_mut().find(|(n, _)| *n == t.name) {
                         Some((_, cols)) => cols.insert(0, c),
                         None => by_table.push((t.name.clone(), vec![c])),
                     }
                 }
-                let descs: Vec<String> = by_table
-                    .iter()
-                    .flat_map(|(t, cols)| {
-                        let shown = secantus_pgplan::schemas::visible_name(t);
-                        cols.iter()
-                            .map(move |c| format!("column {c} of table {shown}"))
-                    })
-                    .collect();
+                let descs: Vec<String> =
+                    by_table
+                        .iter()
+                        .flat_map(|(t, cols)| {
+                            let shown = secantus_pgplan::schemas::visible_name(t);
+                            cols.iter()
+                                .map(move |c| format!("column {c} of table {shown}"))
+                        })
+                        .chain(tables.iter().map(|t| {
+                            format!("table {}", secantus_pgplan::schemas::visible_name(t))
+                        }))
+                        .collect();
                 self.cascade_notice(&descs);
                 for (table, cols) in by_table {
                     self.execute_inner(
@@ -225,10 +264,34 @@ impl PgHandler {
                         0,
                     )?;
                 }
+                if !tables.is_empty() {
+                    self.execute_inner(
+                        secantus_pgplan::Statement::DropTable(secantus_pgplan::DropTable {
+                            tables,
+                            if_exists: true,
+                            cascade: true,
+                        }),
+                        0,
+                    )?;
+                }
             }
             self.delete_type_doc(COLLATION_COLLECTION, name)?;
         }
         Ok(vec![Response::Execution(Tag::new("DROP COLLATION"))])
+    }
+
+    /// Is `t` a partition, at any depth, of one of `tables`?
+    fn partition_under(&self, t: &TableDef, tables: &[String]) -> bool {
+        let mut parent = crate::partition::parent_of(t).map(str::to_string);
+        while let Some(name) = parent {
+            if tables.contains(&name) {
+                return true;
+            }
+            parent = self
+                .lookup(&name)
+                .and_then(|p| crate::partition::parent_of(&p).map(str::to_string));
+        }
+        false
     }
 
     /// `pg_collation`'s rows for the user collations and PostgreSQL 15's ICU

@@ -3729,26 +3729,57 @@ answers all pass on that cluster.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 tests are in `tests/backlog/test_rp_found_rp1091.py`.
 
-- [ ] **A partition key's COLLATE does not order its bounds or route its
-      rows.** Under `partition by range (t collate "und-x-icu")` with a
-      partition `from ('a') to ('b')`, `insert ... values ('A')` lands in
-      it on PostgreSQL 15.19 (ICU sorts `a < A < b`); here it is 23514 `no
-      partition of relation "pr" found for row`, because the bound
-      condition compares the key bytewise. The key's collation is in the
-      catalog now (`partition_by.collations`, RP-1091), but
-      `partitions::bound_condition` and `partition::cmp_end` (the overlap
-      check between sibling bounds) never apply it; the faithful fix
-      compares each key column under its `partcollation`, as
-      `partition_rbound_cmp` / `FunctionCall2Coll` do.
-      Verify: tests/backlog/test_rp_found_rp1091.py::test_a_range_key_routes_under_its_collation
-      Backlog-ID: RP-1228
-
 - [ ] **`pg_get_partkeydef` does not quote a column key's name.** `create
       table pq ("X" int) partition by list ("X")` prints `LIST ("X")` on
       PostgreSQL 15.19 (`quote_identifier(attname)`); here `LIST (X)`.
       `partition::partkey_text` prints a column key as stored.
       Verify: tests/backlog/test_rp_found_rp1091.py::test_pg_get_partkeydef_quotes_a_column_key
       Backlog-ID: RP-1229
+
+## Found while working RP-1228 (2026-11-30)
+
+Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
+gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
+
+- [ ] **An error in a partition bound, or in a CHECK's collations, has no
+      cursor position.** `create table pb partition of p for values from
+      ('A') to ('B')` that overlaps is 42P17 at the lower bound's datum on
+      PostgreSQL (position 49; a list's clashing value likewise, 47), and
+      an empty range at its lower bound (`check_new_partition_bound`'s
+      `parser_errposition`). Here none of them has a position:
+      `partitions::bound_document` keeps each datum's SQL and not its
+      location. A CHECK comparing two explicit collations (42P21, position
+      50) has none either, as its SQL is parsed again from text.
+      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_bound_error_points_at_its_datum, tests/backlog/test_rp_found_rp1228.py::test_a_checks_collation_conflict_points_at_the_clause
+      Backlog-ID: RP-1435
+
+- [ ] **Hash partitioning ignores a nondeterministic collation.** Under
+      `partition by hash (t collate ci)`, `ci` case-insensitive, `'a'` and
+      `'A'` are equal and land in one partition on PostgreSQL
+      (`hashtextextended` hashes `ucol_getSortKey`'s bytes); here
+      `hashpart` hashes the text's own bytes, so equal keys can be in two
+      partitions. The same partition as PostgreSQL's needs ICU4C's sort
+      key bytes, which ICU4X's collator may not produce: compare the two
+      before choosing.
+      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_hash_key_hashes_under_its_collation
+      Backlog-ID: RP-1436
+
+- [ ] **`pg_get_partition_constraintdef` is refused (0A000).** PostgreSQL
+      prints the partition's constraint as `get_partition_qual_relid`
+      builds it, each comparison under the key's collation:
+      `((t IS NOT NULL) AND (t = ANY (ARRAY['a'::text, 'b'::text])))`.
+      Verify: tests/backlog/test_rp_found_rp1228.py::test_pg_get_partition_constraintdef_prints_the_constraint
+      Backlog-ID: RP-1437
+
+- [ ] **A failing row's detail prints stored values, not their types'
+      output.** `Failing row contains (8.0.0.1).` for an `inet` column is
+      `(8.0.0.1/32)` here, and a `char(3)`'s padding is dropped, in `no
+      partition of relation`'s detail too. PostgreSQL calls each type's
+      output function (`ExecBuildSlotValueDescription`,
+      `ExecBuildSlotPartitionKeyDescription`); `failing_row_detail` and
+      `check_partition_route` call `value_text`.
+      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_failing_rows_detail_uses_the_types_output
+      Backlog-ID: RP-1438
 
 ## Found while working RP-1054 (2026-11-25)
 

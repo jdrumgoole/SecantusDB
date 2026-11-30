@@ -905,14 +905,7 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
             // (collation, array): each element's key, a NULL kept NULL.
             need(2)?;
             match arg(1) {
-                Bson::Array(items) => items
-                    .iter()
-                    .map(|v| match v {
-                        Bson::String(t) => crate::collation::sort_key(&s(0), t).map(Bson::String),
-                        other => Ok(other.clone()),
-                    })
-                    .collect::<Result<Vec<_>>>()
-                    .map(Bson::Array),
+                v @ Bson::Array(_) => crate::collation::keyed(&s(0), &v),
                 other => Ok(other),
             }
         }
