@@ -24,7 +24,9 @@
 //! path (`exists(s)` of its slot; `$exists: false` is `!(exists(s))`).
 //! A top-level `$or` of those leaves is right-nested `||`s,
 //! numbered as an `$and` is, and an `$and` / `$or` nested in either is
-//! its own parenthesised `&&`s / `||`s (measured 8.2.11, 2026-11-29).
+//! its own parenthesised `&&`s / `||`s (measured 8.2.11, 2026-11-29). A
+//! `$nor` is the `!` of its children's `||`s, and a `$not` of any of the
+//! comparisons the `!` of its traversal (measured 8.2.11, 2026-11-30).
 //! Anything else returns `None` and the pipeline is explained classically.
 
 use super::expr::{BinOp, Expr, Slot};
@@ -105,8 +107,9 @@ pub(crate) struct Filter {
     /// The conjuncts (or disjuncts) in canonical order; one for a lone
     /// comparison.
     leaves: Vec<Leaf>,
-    /// A top-level `$or` of leaves: right-nested `||`s (measured 8.2.11).
-    or: bool,
+    /// How the top level's children are joined: by `&&`, by `||`, or by
+    /// `||` and negated. `And` for a lone comparison.
+    logic: Logic,
     /// The top level's children: each a leaf (the next of `leaves`, in
     /// order) or a nested `$and` / `$or` of its own children, which prints
     /// as its own right-nested `&&`s / `||`s in parentheses (measured
@@ -118,8 +121,29 @@ pub(crate) struct Filter {
 #[derive(Clone, Debug)]
 enum Shape {
     Leaf,
-    /// A nested `$or` (`true`) or `$and` (`false`).
-    Group(bool, Vec<Shape>),
+    Group(Logic, Vec<Shape>),
+}
+
+/// How a group joins its children's programs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Logic {
+    And,
+    Or,
+    /// `!(...)` of the children joined as an `$or`'s are; of the lone
+    /// child's program when there is one (measured 8.2.11, 2026-11-30).
+    Nor,
+}
+
+/// The `$and`, `$or` or `$nor` that `clause` is, with its children.
+fn group(clause: &Document) -> Option<(Logic, &Vec<Bson>)> {
+    let (name, value) = clause.iter().next().filter(|_| clause.len() == 1)?;
+    let logic = match name.as_str() {
+        "$and" => Logic::And,
+        "$or" => Logic::Or,
+        "$nor" => Logic::Nor,
+        _ => return None,
+    };
+    Some((logic, value.as_array()?))
 }
 
 /// The children of `clauses` as shapes, pushing their leaves onto `leaves`
@@ -129,42 +153,41 @@ fn shapes(clauses: &[Bson], raw: Option<&Document>, leaves: &mut Vec<Leaf>) -> O
         .iter()
         .map(|c| {
             let c = c.as_document()?;
-            match (c.get("$and"), c.get("$or")) {
-                (Some(Bson::Array(inner)), _) if c.len() == 1 => {
-                    Some(Shape::Group(false, shapes(inner, raw, leaves)?))
-                }
-                (_, Some(Bson::Array(inner))) if c.len() == 1 => {
-                    Some(Shape::Group(true, shapes(inner, raw, leaves)?))
-                }
-                _ => {
-                    leaves.push(leaf(c, raw)?);
-                    Some(Shape::Leaf)
-                }
+            if let Some((logic, inner)) = group(c) {
+                return Some(Shape::Group(logic, shapes(inner, raw, leaves)?));
             }
+            leaves.push(leaf(c, raw)?);
+            Some(Shape::Leaf)
         })
         .collect()
 }
 
-/// `parts` joined right-nested by `op`: `(a op (b op c))`.
-fn joined(mut parts: Vec<Expr>, or: bool) -> Option<Expr> {
-    let op = if or { BinOp::LogicOr } else { BinOp::LogicAnd };
+/// `parts` joined right-nested: `(a op (b op c))`, negated for a `$nor`.
+fn joined(mut parts: Vec<Expr>, logic: Logic) -> Option<Expr> {
+    let op = match logic {
+        Logic::And => BinOp::LogicAnd,
+        Logic::Or | Logic::Nor => BinOp::LogicOr,
+    };
     let mut out = parts.pop()?;
     while let Some(prev) = parts.pop() {
         out = Expr::bin(op, prev, out);
     }
-    Some(out)
+    Some(match logic {
+        Logic::Nor => Expr::Not(Box::new(out)),
+        Logic::And | Logic::Or => out,
+    })
 }
 
 /// The program of `shape`, taking its leaves' programs from `built` in order.
-fn assemble(shape: &[Shape], or: bool, built: &mut std::vec::IntoIter<Expr>) -> Option<Expr> {
+fn assemble(shape: &[Shape], logic: Logic, built: &mut std::vec::IntoIter<Expr>) -> Option<Expr> {
     let parts = shape
         .iter()
         .map(|s| match s {
             Shape::Leaf => built.next(),
-            Shape::Group(inner_or, inner) => assemble(inner, *inner_or, built),
+            Shape::Group(inner_logic, inner) => assemble(inner, *inner_logic, built),
         })
         .collect::<Option<Vec<Expr>>>()?;
-    joined(parts, or)
+    joined(parts, logic)
 }
 
 fn op_of(name: &str) -> Option<BinOp> {
@@ -206,13 +229,14 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
     let (mut name, mut value) = cond.iter().next().filter(|_| cond.len() == 1)?;
     let mut negated = false;
     if name == "$not" {
-        // Only the `$not: {$eq: c}` a `$ne` becomes (measured 2026-11-14).
+        // The `$not: {$eq: c}` a `$ne` becomes (measured 2026-11-14), the
+        // `$not` of another comparison (measured 2026-11-30),
         let Bson::Document(inner) = value else {
             return None;
         };
         let (n, v) = inner.iter().next().filter(|_| inner.len() == 1)?;
         // and the `$not: {$in}` a `$nin` of two or more values becomes.
-        if n != "$eq" && n != "$exists" && n != "$in" {
+        if op_of(n).is_none() && n != "$exists" && n != "$in" {
             return None;
         }
         (name, value, negated) = (n, v, true);
@@ -238,7 +262,7 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
     if name == "$in" {
         // A `$nin` is `$not: {$in}`: the `$in`'s program negated
         // (measured 2026-11-28, one field and dotted).
-        let values = raw_in(raw?, path, if negated { "$nin" } else { "$in" })?;
+        let values = raw_in(raw?, path, value.as_array()?)?;
         if negated && parts.len() > 1 && values.iter().any(|v| matches!(v, Bson::Null)) {
             // A dotted `$nin` holding null: unmeasured.
             return None;
@@ -262,32 +286,42 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
     })
 }
 
-/// The one `op` (`$in` or `$nin`) on `path` in the command's filter `raw`,
-/// at its top level or in an `$and` or `$or` at any depth; `None` when
-/// there is not exactly one.
-fn raw_in(raw: &Document, path: &str, op: &str) -> Option<Vec<Bson>> {
-    let mut found = Vec::new();
-    let mut look = |d: &Document| {
-        if let Some(Bson::Document(cond)) = d.get(path) {
-            if let Some(Bson::Array(values)) = cond.get(op) {
-                found.push(values.clone());
+/// The `$in` or `$nin` list on `path` in the command's filter `raw` that
+/// `parsed`, the sorted list of the `parsedQuery`, was made from, in the
+/// command's own order. A `$nor` or `$not` around it can have turned one
+/// operator into the other, so it is the values that say which list it is.
+/// `None` when no list holds them, or lists of different orders do.
+fn raw_in(raw: &Document, path: &str, parsed: &[Bson]) -> Option<Vec<Bson>> {
+    fn lists<'a>(cond: &'a Document, found: &mut Vec<&'a Vec<Bson>>) {
+        for (op, v) in cond {
+            match (op.as_str(), v) {
+                ("$in" | "$nin", Bson::Array(values)) => found.push(values),
+                ("$not", Bson::Document(inner)) => lists(inner, found),
+                _ => {}
             }
         }
-    };
-    fn walk(d: &Document, look: &mut dyn FnMut(&Document)) {
-        look(d);
-        for key in ["$and", "$or"] {
+    }
+    fn walk<'a>(d: &'a Document, path: &str, found: &mut Vec<&'a Vec<Bson>>) {
+        if let Some(Bson::Document(cond)) = d.get(path) {
+            lists(cond, found);
+        }
+        for key in ["$and", "$or", "$nor"] {
             if let Some(Bson::Array(clauses)) = d.get(key) {
-                for c in clauses {
-                    if let Bson::Document(c) = c {
-                        walk(c, look);
-                    }
+                for c in clauses.iter().filter_map(Bson::as_document) {
+                    walk(c, path, found);
                 }
             }
         }
     }
-    walk(raw, &mut look);
-    (found.len() == 1).then(|| found.remove(0))
+    let within = |a: &[Bson], b: &[Bson]| {
+        a.iter()
+            .all(|x| b.iter().any(|y| secantus_core::order::cmp(x, y).is_eq()))
+    };
+    let mut found = Vec::new();
+    walk(raw, path, &mut found);
+    found.retain(|values| within(values, parsed) && within(parsed, values));
+    let first = *found.first()?;
+    found.iter().all(|v| *v == first).then(|| first.clone())
 }
 
 impl Filter {
@@ -305,20 +339,20 @@ impl Filter {
     }
 
     fn parse_with(parsed: &Document, raw: Option<&Document>) -> Option<Filter> {
-        let (clauses, or) = match (parsed.get("$and"), parsed.get("$or")) {
-            (Some(Bson::Array(c)), _) if parsed.len() == 1 => (Some(c), false),
-            (_, Some(Bson::Array(c))) if parsed.len() == 1 => (Some(c), true),
-            _ => (None, false),
-        };
+        let top = group(parsed);
         let mut leaves = Vec::new();
-        let shape = match clauses {
-            Some(clauses) => shapes(clauses, raw, &mut leaves)?,
+        let (logic, shape) = match top {
+            Some((logic, clauses)) => (logic, shapes(clauses, raw, &mut leaves)?),
             None => {
                 leaves.push(leaf(parsed, raw)?);
-                vec![Shape::Leaf]
+                (Logic::And, vec![Shape::Leaf])
             }
         };
-        Some(Filter { leaves, or, shape })
+        Some(Filter {
+            leaves,
+            logic,
+            shape,
+        })
     }
 
     /// The top-level fields the filter reads, sorted.
@@ -450,7 +484,7 @@ impl Filter {
             let t = traverse(top, l, &*test, 0, &mut frame);
             built.push(if l.negated { Expr::Not(Box::new(t)) } else { t });
         }
-        assemble(&self.shape, self.or, &mut built.into_iter())
+        assemble(&self.shape, self.logic, &mut built.into_iter())
     }
 }
 
@@ -829,7 +863,7 @@ mod tests {
         for parsed in [
             doc! {},
             doc! { "a": { "$in": [1, 2] } },
-            doc! { "a": { "$not": { "$gt": 2 } } },
+            doc! { "$nor": [{ "a": { "$eq": 1 } }, { "a.0": { "$gt": 1 } }] },
             doc! { "a.0": { "$gt": 1 } },
             doc! { "a": { "$gt": f64::NAN } },
         ] {
@@ -843,7 +877,7 @@ mod tests {
     fn a_top_level_or_is_built() {
         let f = Filter::parse(&doc! { "$or": [{ "a": { "$eq": 2 } }, { "b": { "$eq": 1 } }] });
         let f = f.expect("built");
-        assert!(f.or);
+        assert_eq!(f.logic, super::Logic::Or);
         assert_eq!(f.frames(), 4);
     }
 
@@ -854,7 +888,7 @@ mod tests {
         let parsed = doc! { "$or": [{ "a": { "$in": [1, 2] } }, { "b": { "$eq": 1 } }] };
         let raw = doc! { "$or": [{ "a": { "$in": [2, 1] } }, { "b": 1 }] };
         let f = Filter::parse_find(&parsed, &raw).expect("built");
-        assert!(f.or);
+        assert_eq!(f.logic, super::Logic::Or);
     }
 
     /// An `$or` holding an `$and`, and an `$and` holding an `$or`, print
@@ -870,7 +904,7 @@ mod tests {
             { "a": { "$eq": 1 } },
         ] };
         let f = Filter::parse(&parsed).expect("built");
-        assert!(f.or);
+        assert_eq!(f.logic, super::Logic::Or);
         assert_eq!(f.lambdas(), 5);
         let mut n = 10;
         let slot = |p: &str| {
@@ -899,5 +933,53 @@ mod tests {
             printed.contains(") || traverseF(s3, lambda(l10.0)"),
             "{printed}"
         );
+    }
+
+    /// A `$nor` negates its children's `||`s, and a `$not` its comparison
+    /// (measured mongod 8.2.11, 2026-11-30).
+    #[test]
+    fn nor_and_not_are_built() {
+        let slots = [("a", 3), ("b", 4), ("s", 5)];
+        assert_eq!(
+            text(doc! { "a": { "$not": { "$gt": 2 } } }, &slots),
+            "!(traverseF(s3, lambda(l2.0) { ((move(l2.0) > 2) ?: false) }, false))"
+        );
+        assert_eq!(
+            text(
+                doc! { "$nor": [{ "$and": [{ "a": { "$lt": 9 } }, { "a": { "$gt": 2 } }] }] },
+                &slots
+            ),
+            "!((traverseF(s3, lambda(l3.0) { ((move(l3.0) < 9) ?: false) }, false) && \
+             traverseF(s3, lambda(l4.0) { ((move(l4.0) > 2) ?: false) }, false)))"
+        );
+        assert_eq!(
+            text(
+                doc! { "$or": [
+                    { "a": { "$eq": 3 } },
+                    { "$nor": [{ "b": { "$eq": 1 } }, { "s": { "$eq": "2" } }] },
+                ] },
+                &slots
+            ),
+            "(traverseF(s3, lambda(l4.0) { ((move(l4.0) == 3) ?: false) }, false) || \
+             !((traverseF(s4, lambda(l5.0) { ((move(l5.0) == 1) ?: false) }, false) || \
+             traverseF(s5, lambda(l6.0) { ((move(l6.0) == \"2\") ?: false) }, false))))"
+        );
+    }
+
+    /// Two lists on one path are told apart by their values, whichever
+    /// operator a `$nor` has turned them into.
+    #[test]
+    fn an_in_list_is_found_by_its_values() {
+        let raw = doc! {
+            "a": { "$nin": [2, 1] },
+            "$nor": [{ "a": { "$in": [4, 3] } }, { "b": { "$eq": 1 } }],
+        };
+        let found = |v: &[i32]| {
+            let v: Vec<bson::Bson> = v.iter().map(|i| (*i).into()).collect();
+            super::raw_in(&raw, "a", &v)
+        };
+        assert_eq!(found(&[1, 2]), Some(vec![2.into(), 1.into()]));
+        assert_eq!(found(&[3, 4]), Some(vec![4.into(), 3.into()]));
+        assert_eq!(found(&[1, 3]), None);
     }
 }
