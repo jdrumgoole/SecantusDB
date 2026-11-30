@@ -4056,17 +4056,90 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       clauses in the ON's order (found while working RP-1239).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair ordered by the column]
       Backlog-ID: RP-1367
-- [ ] **A join on a cast of an expression is unpriced.** `explain select
-      * from e join e e2 on (e.a + 1)::bigint = e2.a` is in PostgreSQL
+
+## Found while working RP-1241 (2026-11-30)
+
+- [ ] **A join on a cast that adds no work is unpriced.** A cast to the
+      operand's own type builds no node (`e join e e2 on e.a::int =
+      e2.a`), and a binary-coercible one is a RelabelType that costs
+      nothing (`(e.b || 'x')::varchar = e2.b`). PostgreSQL 15.20 (a private
+      cluster, the gap tests' analysed `e`) plans the first as `Hash Join
+      (cost=27.50..56.25 rows=1000 width=14)`, `Hash Cond: (e.a = e2.a)`.
+      Here each is an unpriced Nested Loop whose Join Filter is printed
+      without the cast, as PostgreSQL prints it: `explicit_cast_cost`
+      answers `None` for both. Charging nothing is not the whole fix: an
+      operand cast to its own type is the same equivalence class member as
+      the operand, and `join_classes` compares the expressions with the
+      cast still in them.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a column to its own type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of an expression to its own type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a binary coercible cast of an expression is a merge join]
+      Backlog-ID: RP-1387
+- [ ] **A join on a cast key beside a column pair is unpriced.**
+      `explain select * from e join e e2 on e.a::bigint = e2.a and e.b =
+      e2.b` is in PostgreSQL 15.20 (a private cluster, the gap tests'
+      analysed `e`) `Hash Join (cost=30.00..54.75 rows=100 width=14)`;
+      here the same Hash Join with every cost zero, as with a cast of an
+      expression (`(e.a + 1)::bigint`, 30.00..56.00). Both casts are priced
+      as the only clause, and `e.a + 1 = e2.a` is priced beside the pair.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast key beside a column pair is a hash join]
+      Backlog-ID: RP-1388
+- [ ] **An anti join whose cheapest path is a merge on an expression is
+      unpriced.** `explain select * from e left join e e2 on e.a = e2.a +
+      1 + 1 where e2.a is null` is in PostgreSQL 15.20 (a private cluster,
+      the gap tests' analysed `e`) `Merge Anti Join (cost=129.66..159.66
+      rows=500 width=14)`, as is the same join on `(e2.a + 1)::bigint`;
+      here an unpriced `Nested Loop Anti Join`. With one operator in the
+      key (`e2.a + 1`) PostgreSQL hashes it, and that is priced.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on a costlier expression key is a merge anti join]
+      Backlog-ID: RP-1389
+- [ ] **EXPLAIN loses a condition that concatenates an integer with a
+      literal.** `explain select * from e join e e2 on e.a || 'x' = e2.b`
+      prints no join condition at all, under an unpriced Hash Join, and
+      `select * from e where a || 'x' = b` prints `Filter: (...)`.
+      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
+      prints `Merge Cond: ((((e.a)::text || 'x'::text)) = e2.b)` under a
+      `Merge Join (cost=129.66..254.66 rows=5000 width=14)`, and `Filter:
+      (((a)::text || 'x'::text) = b)` under `Seq Scan on e
+      (cost=0.00..25.00 rows=5 width=7)`: the SQL function behind
+      `anynonarray || text` is inlined.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer concatenated with a literal prints its condition], tests/backlog/test_rp_explain_costs.py::test_plan[a filter on an integer concatenated with a literal is printed]
+      Backlog-ID: RP-1390
+- [ ] **EXPLAIN does not fold a constant operand of a condition.**
+      `explain select * from e join e e2 on e.a + 2 * 3 = e2.a` prints
+      `Hash Cond: ((e.a + (2 * 3)) = e2.a)`; PostgreSQL 15.20 (a private
+      cluster, the gap tests' analysed `e`) prints `((e.a + 6) = e2.a)`, as
+      `eval_const_expressions` has folded it. A Seq Scan's `Filter` is the
+      same. A join key's cost does not charge the folded operator since
+      RP-1241 (`expr_ops`); a join filter's does: `e.b = e2.b and e.a + 2 *
+      3 < e2.a` costs 1920.00 here and 1670.00 in PostgreSQL
+      (`operator_count`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join key's constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a join filter's constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's constant operand is folded]
+      Backlog-ID: RP-1391
+- [ ] **A join inequality that coerces an indexed key is priced as a probe
+      of its index.** `explain select * from e join k on e.a + 1.5 < k.a`
+      (`k.a` the integer primary key) is in PostgreSQL 15.20 (a private
+      cluster, the gap tests' analysed tables) `Nested Loop
+      (cost=0.00..22532.50 rows=333333 width=14)`, `Join Filter:
+      (((e.a)::numeric + 1.5) < (k.a)::numeric)`, over a Materialize of a
+      Seq Scan on `k`: an index on `k.a` does not serve `(k.a)::numeric`.
+      Here `Nested Loop (cost=0.28..9490.00 ...)` over an `Index Scan using
+      k_pkey` with that same Join Filter and no Index Cond. `key_bounds`
+      and `inequality_keys` take a bare key as indexable without asking
+      whether the operator coerces it (`funcsig::operator_inputs` says).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join inequality that coerces an indexed key does not probe its index]
+      Backlog-ID: RP-1392
+- [ ] **A join on a call, a COALESCE or a CASE is unpriced.** `explain
+      select * from e join e e2 on length(e.b) = e2.a` is in PostgreSQL
       15.20 (a private cluster, the gap tests' analysed `e`) `Hash Join
-      (cost=27.50..58.75 rows=1000 width=14)`, `Hash Cond: (((e.a +
-      1))::bigint = e2.a)`. Here an unpriced `Nested Loop` with the ON its
-      `Join Filter`, while `e.a::bigint = e2.a::bigint * 2` (a cast of a
-      column, RP-1032) is priced: the operator count `ExprEquality` takes
-      (`cast_cost`) is `None` for a cast whose operand is not a column, so
-      the clause is not one `expr_key_pair` prices.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of an expression is a hash join]
-      Backlog-ID: RP-1241
+      (cost=27.50..57.50 rows=1000 width=14)`, `Hash Cond: (length(e.b) =
+      e2.a)`; `length(e.b)::bigint` (58.75), `coalesce(e.a, 1)` (56.25) and
+      a CASE are Hash Joins too. Here each is an unpriced Nested Loop:
+      `expr_equalities` takes a key built only of operators, casts,
+      constants and columns, as a call may be VOLATILE. Pricing one also
+      needs `expr_ops` and `operand_coercions` to count it. A key over two
+      columns of one side (`h.a + h.s = e.a`) is unpriced as well:
+      `expr_key_pair` takes an expression over one column.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a coalesce is a hash join]
+      Backlog-ID: RP-1393
 
 ## Found while working RP-980 (2026-11-17)
 

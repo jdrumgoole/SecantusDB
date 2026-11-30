@@ -287,6 +287,20 @@ pub fn explicit_cast_cost(source: i64, target: i64) -> Option<usize> {
     }
 }
 
+/// [`explicit_cast_cost`] for the coercion an operator adds to an operand
+/// of type `source` to make it its input type `target`: none where the two
+/// are one type or binary coercible (a RelabelType costs nothing).
+pub fn coercion_cost(source: i64, target: i64) -> Option<usize> {
+    if source == target
+        || BUILTIN_CASTS
+            .iter()
+            .any(|(_, s, t, _, _, m)| *s == source && *t == target && *m == b'b')
+    {
+        return Some(0);
+    }
+    explicit_cast_cost(source, target)
+}
+
 /// Does PostgreSQL refuse `x::target` for an `x` of type `source`, both
 /// spelled as the planner spells them? It does when both are built-in scalar
 /// types, they differ, there is no `pg_cast` row between them, and neither
@@ -407,5 +421,19 @@ mod tests {
         assert_eq!(explicit_cast_cost(23, 23), None);
         // int4 to date: no cast at all.
         assert_eq!(explicit_cast_cost(23, 1082), None);
+    }
+
+    /// An operator's coercion of its operand: none where the types agree
+    /// or are binary coercible, the cast function's call otherwise.
+    #[test]
+    fn operator_coercion_costs() {
+        use super::coercion_cost;
+        assert_eq!(coercion_cost(23, 23), Some(0));
+        // varchar to text: binary coercible.
+        assert_eq!(coercion_cost(1043, 25), Some(0));
+        // int4 to numeric: `numeric(int4)`.
+        assert_eq!(coercion_cost(23, 1700), Some(1));
+        // int4 to date: no cast at all.
+        assert_eq!(coercion_cost(23, 1082), None);
     }
 }
