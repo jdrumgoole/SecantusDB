@@ -2399,6 +2399,34 @@ pub(crate) fn user_function_named(name: &str) -> bool {
     })
 }
 
+/// For a call `name` that may reach a user function: whether every one it
+/// may reach, at any arity, is STRICT, and the first argument one that is
+/// VARIADIC packs into its array. `None` when it reaches none. Asked of
+/// the name alone, as a column argument's type is not known everywhere a
+/// call's strictness is.
+pub(crate) fn user_strictness(name: &str) -> Option<(bool, Option<usize>)> {
+    if USER_FUNCTIONS.with(|f| f.borrow().is_empty()) {
+        return None;
+    }
+    let path = crate::schemas::routine_search_path();
+    USER_FUNCTIONS.with(|f| {
+        let f = f.borrow();
+        let mut reached = f
+            .iter()
+            .filter(|u| u.answers_to(name, &path).is_some())
+            .peekable();
+        reached.peek()?;
+        Some(reached.fold((true, None), |(strict, from), u| {
+            let packs = u.variadic.then(|| u.arg_types.len().saturating_sub(1));
+            let from = match (from, packs) {
+                (Some(a), Some(b)) => Some(std::cmp::min::<usize>(a, b)),
+                (a, b) => a.or(b),
+            };
+            (strict && u.strict, from)
+        }))
+    })
+}
+
 /// Does the session have a temporary function or procedure (one in
 /// `pg_temp`)? Its first one makes the session's temp namespace, as a
 /// temporary relation does.

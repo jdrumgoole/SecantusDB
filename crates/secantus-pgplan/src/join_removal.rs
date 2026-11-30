@@ -108,7 +108,7 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
     // the WHERE or a join above reduces to a LEFT join is one (RP-1118).
     // The reduced kinds keep the tree's shape, so its joins are numbered
     // as the written ones, which the rewrite below replaces.
-    let reduced = joins::reduced_join_kinds(s);
+    let reduced = joins::reduced_join_kinds(s, lookup);
     let mut joins = Vec::new();
     for item in &reduced.from_clause {
         collect_joins(item, &mut joins);

@@ -9017,6 +9017,195 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (length(b) > 1)",
         ],
     ),
+    # Measured on PostgreSQL 15.20 (a private cluster): more strict
+    # conjuncts that make an outer join inner, or a FULL join a RIGHT one.
+    "a left join beside a like over its nullable side is inner": (
+        "RP-1243",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where e2.b like 'v1%'",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b ~~ 'v1%'::text)",
+        ],
+    ),
+    "a left join beside an in list over its nullable side is inner": (
+        "RP-1243",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where e2.b in ('v1', 'v2')",
+        [
+            "Hash Join  (cost=20.00..40.75 rows=200 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=200 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=200 width=7)",
+            "              Filter: (b = ANY ('{v1,v2}'::text[]))",
+        ],
+    ),
+    "a left join beside a strict comparison over both sides is inner": (
+        "RP-1243",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where length(e2.b) > e.a",
+        [
+            "Hash Join  (cost=27.50..61.25 rows=333 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Join Filter: (length(e2.b) > e.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join beside a negated and over its nullable side is inner": (
+        "RP-1243",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where not (e2.b = 'v1' and e2.a = 4)",
+        [
+            "Hash Join  (cost=27.50..61.25 rows=1000 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..20.00 rows=1000 width=7)",
+            "        Filter: ((b <> 'v1'::text) OR (a <> 4))",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a right join beside a strict call over its nullable side is inner": (
+        "RP-1243",
+        _ANALYSED,
+        "explain select * from e e2 right join e on e.a = e2.a where upper(e2.b) = 'V1'",
+        [
+            "Hash Join  (cost=20.06..38.86 rows=5 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: (upper(b) = 'V1'::text)",
+        ],
+    ),
+    "a full join beside a strict call over one side is a right join": (
+        "RP-1243",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.a = e2.a where length(e2.b) > 1",
+        [
+            "Hash Right Join  (cost=24.16..46.24 rows=333 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=333 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a left join beside an or over two nullable columns is inner": (
+        "RP-1414",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where (e2.b = 'v1' or e2.a = 4)",
+        [
+            "Hash Join  (cost=21.26..41.02 rows=101 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=101 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..20.00 rows=101 width=7)",
+            "              Filter: ((b = 'v1'::text) OR (a = 4))",
+        ],
+    ),
+    # The reduced join is drawn as PostgreSQL's, its null test of the key
+    # unpriced as an inner join's is.
+    "a left join made inner beside a null test of its key is priced": (
+        "RP-1364",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a"
+        " where length(e2.b) > 1 and e2.a is null",
+        [
+            "Hash Join  (cost=20.01..38.77 rows=1 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=1 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..20.00 rows=1 width=7)",
+            "              Filter: ((a IS NULL) AND (length(b) > 1))",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: filters and a Join Filter that leave a
+    # hash join unpriced (found while working RP-1243).
+    "a hash join beside a between over an expression is priced": (
+        "RP-1432",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where length(e2.b) between 1 and 3",
+        [
+            "Hash Join  (cost=25.06..43.86 rows=5 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=25.00..25.00 rows=5 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..25.00 rows=5 width=7)",
+            "              Filter: ((length(b) >= 1) AND (length(b) <= 3))",
+        ],
+    ),
+    "a hash join beside a not null test of an expression is priced": (
+        "RP-1432",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where length(e2.b) is not null",
+        [
+            "Hash Join  (cost=27.50..58.68 rows=995 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..17.50 rows=995 width=7)",
+            "        Filter: (length(b) IS NOT NULL)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a hash join beside a coalesce comparison is priced": (
+        "RP-1432",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where coalesce(e2.b, 'zz') = 'zz'",
+        [
+            "Hash Join  (cost=17.56..36.36 rows=5 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=5 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=5 width=7)",
+            "              Filter: (COALESCE(b, 'zz'::text) = 'zz'::text)",
+        ],
+    ),
+    "a hash join beside an or of an expression is priced": (
+        "RP-1432",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where (length(e2.b) > 1 or e2.a > 590)",
+        [
+            "Hash Join  (cost=30.09..54.91 rows=607 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=22.50..22.50 rows=607 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..22.50 rows=607 width=7)",
+            "              Filter: ((length(b) > 1) OR (a > 590))",
+        ],
+    ),
+    "a hash join beside a boolean test is priced": (
+        "RP-1432",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where (e2.a > 4) is true",
+        [
+            "Hash Join  (cost=27.50..58.70 rows=996 width=14)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e e2  (cost=0.00..17.50 rows=996 width=7)",
+            "        Filter: ((a > 4) IS TRUE)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a hash join filtered by an or over both sides is priced": (
+        "RP-1432",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where (e2.b = 'v1' or e.b = 'v2')",
+        [
+            "Hash Join  (cost=27.50..61.25 rows=190 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Join Filter: ((e2.b = 'v1'::text) OR (e.b = 'v2'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on PostgreSQL 15.19: a temporary table's scan names the
     # relation bare, as any other (found while working RP-981).
     "a scan of a temporary table names it bare": (
@@ -15741,6 +15930,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1243",
+        "RP-1414",
         "RP-1242",
         "RP-1408",
         "RP-1409",

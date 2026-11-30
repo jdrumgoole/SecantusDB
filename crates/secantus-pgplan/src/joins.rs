@@ -17,6 +17,7 @@
 //! binding to the wrong side.
 
 use super::*;
+use crate::nonnullable::strict_aliases;
 
 /// The separator inside a joined row's keys. A unit separator: no identifier
 /// carries one, and unlike `.` an MQL filter does not read it as a path.
@@ -661,7 +662,7 @@ pub(crate) fn plan_join_source(
     // A constant TRUE ON conjunct is folded away (RP-394), and an inner
     // join's ON conjunct over one table is that table's restriction, as a
     // WHERE conjunct is (RP-391).
-    let hoisted = prepare_on_quals(s);
+    let hoisted = prepare_on_quals(s, lookup);
     let s = hoisted.as_ref().unwrap_or(s);
     // An outer join's ON conjunct over its nullable side alone runs in
     // that side's scan (RP-395).
@@ -2982,9 +2983,15 @@ fn build_join(
         (_, Some(q)) => {
             let mut conjuncts = Vec::new();
             split_and(q, &mut conjuncts);
+            let type_of = |n: &pg_query::protobuf::Node| {
+                let item = pg_query::protobuf::Node {
+                    node: Some(N::JoinExpr(Box::new(j.clone()))),
+                };
+                optype::type_in_from(std::slice::from_ref(&item), n, lookup)
+            };
             conjuncts
                 .iter()
-                .flat_map(|c| strict_aliases(c, &|_| None))
+                .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
                 .collect()
         }
     };
@@ -4862,7 +4869,7 @@ fn pushdown_filters(
     }
     let nonnullable: Vec<String> = conjuncts
         .iter()
-        .flat_map(|c| strict_aliases(c, &owner))
+        .flat_map(|c| strict_aliases(c, &owner, &|n| optype::type_in_statement(s, n, lookup)))
         .collect();
     let mut preserved = Vec::new();
     for item in &s.from_clause {
@@ -4931,12 +4938,13 @@ fn pushdown_filters(
 /// ON (`sink_where_join_equalities`, RP-1127).
 pub(crate) fn prepare_on_quals(
     s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<pg_query::protobuf::SelectStmt> {
     let deduped = drop_redundant_equalities(s);
     let s = deduped.as_ref().unwrap_or(s);
     let folded = fold_constant_on_quals(s).or(deduped.clone());
     let base = folded.as_ref().unwrap_or(s);
-    let reduced = reduce_outer_joins(base).or(folded);
+    let reduced = reduce_outer_joins(base, lookup).or(folded);
     let base = reduced.as_ref().unwrap_or(s);
     let hoisted = hoist_inner_on_conjuncts(base).or(reduced);
     let base = hoisted.as_ref().unwrap_or(s);
@@ -5155,14 +5163,16 @@ fn drop_redundant_equalities(
 /// which hides its leaves from the WHERE, and a FULL join are left alone.
 pub(crate) fn reduce_outer_joins(
     s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<pg_query::protobuf::SelectStmt> {
     use pg_query::protobuf::JoinType;
     let w = s.where_clause.as_deref()?;
     let mut conjuncts = Vec::new();
     split_and(w, &mut conjuncts);
+    let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
     let nonnull: Vec<String> = conjuncts
         .iter()
-        .flat_map(|c| strict_aliases(c, &|_| None))
+        .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
         .collect();
     if nonnull.is_empty() {
         return None;
@@ -5224,19 +5234,25 @@ pub(crate) fn reduce_outer_joins(
 /// reduced kinds must take from the written one.
 pub(crate) fn reduced_join_kinds(
     s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> pg_query::protobuf::SelectStmt {
     use pg_query::protobuf::JoinType;
-    fn proved(q: Option<&pg_query::protobuf::Node>) -> Vec<String> {
+    let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
+    let proved = |q: Option<&pg_query::protobuf::Node>| -> Vec<String> {
         let mut conjuncts = Vec::new();
         if let Some(q) = q {
             split_and(q, &mut conjuncts);
         }
         conjuncts
             .iter()
-            .flat_map(|c| strict_aliases(c, &|_| None))
+            .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
             .collect()
-    }
-    fn walk(item: &mut pg_query::protobuf::Node, nonnull: &[String]) {
+    };
+    fn walk(
+        item: &mut pg_query::protobuf::Node,
+        nonnull: &[String],
+        proved: &dyn Fn(Option<&pg_query::protobuf::Node>) -> Vec<String>,
+    ) {
         let Some(N::JoinExpr(j)) = item.node.as_mut() else {
             return;
         };
@@ -5279,16 +5295,16 @@ pub(crate) fn reduced_join_kinds(
             _ => (Vec::new(), Vec::new()),
         };
         if let Some(larg) = j.larg.as_deref_mut() {
-            walk(larg, &to_left);
+            walk(larg, &to_left, proved);
         }
         if let Some(rarg) = j.rarg.as_deref_mut() {
-            walk(rarg, &to_right);
+            walk(rarg, &to_right, proved);
         }
     }
     let nonnull = proved(s.where_clause.as_deref());
     let mut out = s.clone();
     for item in &mut out.from_clause {
-        walk(item, &nonnull);
+        walk(item, &nonnull, &proved);
     }
     out
 }
@@ -5952,85 +5968,6 @@ fn equivalence_classes(
     Some((plan, absorbed, consts))
 }
 
-/// The aliases a WHERE conjunct is false or NULL for when their columns are
-/// NULL (`find_nonnullable_rels`): a comparison's columns, under a cast or
-/// not, and an `IS NOT NULL`'s. Anything else proves nothing here.
-pub(crate) fn strict_aliases(
-    n: &pg_query::protobuf::Node,
-    owner: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    use pg_query::protobuf::{AExprKind, NullTestType};
-    fn column(
-        n: &pg_query::protobuf::Node,
-        owner: &dyn Fn(&str) -> Option<String>,
-        out: &mut Vec<String>,
-    ) -> bool {
-        match n.node.as_ref() {
-            Some(N::ColumnRef(c)) => {
-                let parts: Option<Vec<&str>> = c
-                    .fields
-                    .iter()
-                    .map(|f| match f.node.as_ref() {
-                        Some(N::String(s)) => Some(s.sval.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let alias = match parts.as_deref() {
-                    Some([q, _]) => Some(q.to_string()),
-                    Some([name]) => owner(name),
-                    _ => None,
-                };
-                if let Some(a) = alias {
-                    out.push(a);
-                }
-                true
-            }
-            Some(N::AConst(_)) | Some(N::ParamRef(_)) => true,
-            Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(|a| column(a, owner, out)),
-            // Arithmetic is strict (`find_nonnullable_rels` descends into a
-            // strict operator's arguments): NULL in, NULL out.
-            Some(N::AExpr(e))
-                if e.kind == AExprKind::AexprOp as i32
-                    && matches!(crate::operator_name(e), Ok("+" | "-" | "*" | "/" | "%")) =>
-            {
-                e.lexpr.as_deref().is_none_or(|l| column(l, owner, out))
-                    && e.rexpr.as_deref().is_some_and(|r| column(r, owner, out))
-            }
-            _ => false,
-        }
-    }
-    // A BETWEEN is the AND of its two clauses (`transformAExprBetween`),
-    // and an AND proves non-NULL what either arm does
-    // (`find_nonnullable_rels`, RP-399).
-    if let Some(halves) = crate::ruleutils::between_clauses(n) {
-        return halves
-            .iter()
-            .flat_map(|h| strict_aliases(h, owner))
-            .collect();
-    }
-    let mut out = Vec::new();
-    let strict = match n.node.as_ref() {
-        Some(N::AExpr(e))
-            if e.kind == AExprKind::AexprOp as i32
-                && matches!(operator_name(e), Ok("=" | "<>" | "<" | "<=" | ">" | ">=")) =>
-        {
-            match (e.lexpr.as_deref(), e.rexpr.as_deref()) {
-                (Some(l), Some(r)) => column(l, owner, &mut out) && column(r, owner, &mut out),
-                _ => false,
-            }
-        }
-        Some(N::NullTest(t)) if t.nulltesttype == NullTestType::IsNotNull as i32 => {
-            t.arg.as_deref().is_some_and(|a| column(a, owner, &mut out))
-        }
-        _ => false,
-    };
-    if strict {
-        out
-    } else {
-        Vec::new()
-    }
-}
-
 /// The aliases of the FROM items below `item`: tables and subqueries, through
 /// its joins.
 fn subtree_aliases(item: &pg_query::protobuf::Node, out: &mut Vec<String>) {
@@ -6563,7 +6500,7 @@ mod tests {
         else {
             panic!("a SELECT");
         };
-        **s = prepare_on_quals(s)?;
+        **s = prepare_on_quals(s, &|_| None)?;
         Some(parsed.deparse().unwrap())
     }
 

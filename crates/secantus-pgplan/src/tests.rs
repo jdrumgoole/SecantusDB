@@ -8771,7 +8771,7 @@ fn outer_join_kinds_as_reduce_outer_joins_leaves_them() {
         let Ok(N::SelectStmt(s)) = parse_one(sql) else {
             panic!("{sql}");
         };
-        let r = joins::reduced_join_kinds(&s);
+        let r = joins::reduced_join_kinds(&s, &|_| None);
         let mut out = Vec::new();
         for item in &r.from_clause {
             kinds(item.node.as_ref().unwrap(), &mut out);
