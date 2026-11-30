@@ -686,6 +686,7 @@ impl PgHandler {
                         reads[i].push(f);
                     }
                 }
+                crate::scan_estimate::add_removed_reads(&mut reads[i], &b.alias, &def);
             }
             Some(reads)
         };

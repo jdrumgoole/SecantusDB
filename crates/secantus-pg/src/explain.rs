@@ -6972,6 +6972,7 @@ mod heap_fetches_tests {
             semi_join: None,
             join_removals: Vec::new(),
             joins_removed: false,
+            removed_reads: Vec::new(),
             init_plans: Vec::new(),
             modify_table: None,
             sort_keys: None,

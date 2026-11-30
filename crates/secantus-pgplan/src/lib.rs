@@ -3950,6 +3950,10 @@ pub struct ExplainOptions {
     /// removed relation stays in the range table, so the keys print
     /// qualified (`show_sort_group_keys`'s `useprefix`).
     pub joins_removed: bool,
+    /// What the ONs of the removed joins read of the relations left, each
+    /// an alias and a column of it: still in that relation's target list,
+    /// so its scan reads it and nothing above it does (RP-1486).
+    pub removed_reads: Vec<(String, String)>,
     /// The uncorrelated scalar subqueries the scan's quals compare with,
     /// each an InitPlan run once (RP-440).
     pub init_plans: Vec<InitPlan>,
@@ -12977,6 +12981,7 @@ fn plan_explain(
         semi_join: None,
         join_removals: Vec::new(),
         joins_removed: join_removal::joins_removed(),
+        removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
     };
     let (mut timing, mut summary) = (None, None);
@@ -13068,7 +13073,7 @@ fn plan_explain(
         if let Some(pulled) = dml_pullup::pull_up_select_constant_subqueries(&query) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(pulled) }));
-            return join_removal::with_joins_removed(|| plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
         }
     }
     // One with a FROM item left is planned as the join it is (RP-435).
@@ -13116,14 +13121,15 @@ fn plan_explain(
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query.clone()),
             }));
-            return join_removal::with_joins_removed(|| plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
         }
         for c in candidates.into_iter().take(3) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query),
             }));
-            let removed = join_removal::with_joins_removed(|| plan_explain(&alt, lookup, params))?;
+            let removed =
+                join_removal::with_joins_removed(&c.reads, || plan_explain(&alt, lookup, params))?;
             options.join_removals.push(JoinRemoval {
                 table: c.table,
                 fixed: c.fixed,

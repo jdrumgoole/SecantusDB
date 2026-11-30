@@ -2233,21 +2233,69 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a nested loop in its outer order]
       Backlog-ID: RP-1059
 
-- [ ] **A merge join beside a removed join reads an index-only scan
-      PostgreSQL does not.** `explain (costs off) select x.a from k1000 x
-      right join p20 y on y.a = x.a left join p20 z on z.a = x.b`
-      (analysed, `a` each table's primary key) prints `Index Only Scan
-      using k1000_pkey on k1000 x`; a private PostgreSQL 15.20 cluster
-      prints `Index Scan`. The join to `z` is removed (`remove_useless_joins`),
-      but the `x.b` its clause read stays in `x`'s target list, so
-      `check_index_only` refuses. Without that join both print an Index
-      Only Scan. Since RP-1299 was fixed a two-table merge join's presorted
-      side is named index-only from the columns the query reads, without a
-      removed join's (the sweep over plain `pg-batch` at dacdcec7e lost
-      plans to it that its RP-1059 baseline matched). Found while working
-      RP-1059.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge join beside a removed join reads a plain index scan]
-      Backlog-ID: RP-1486
+- [ ] **A LEFT JOIN another removed join's ON ties to a third table is
+      removed.** `explain (costs off) select y.c from s30 y left join p20 x
+      on x.a = y.a join s30 w on w.a = y.b left join p20 z on z.a = w.b and
+      z.b = x.b` (analysed) joins `y` to `w` alone; a private PostgreSQL
+      15.20 cluster keeps the left join to `x`. Removing `z` takes only `z`
+      out of `x.b`'s `attr_needed` (`remove_rel_from_query`), leaving the
+      rest of the clause's `ojscope`, `w` among it, which is not inside
+      `x`'s own join (`join_is_removable`'s test against `min_lefthand` and
+      the inner side). With no third table in that ON `x` is removed on
+      both. The faithful fix keeps each removed ON's `ojscope` beside its
+      reads (`join_removal.rs`, `removed_reads`), which needs
+      `make_outerjoininfo`'s `min_lefthand`, strictness included. Found
+      while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join a removed join's on ties to a third table is kept]
+      Backlog-ID: RP-1540
+
+- [ ] **A LEFT JOIN to a system catalog nothing reads is not removed.**
+      `explain (costs off) select c.relname from pg_class c left join
+      pg_namespace n on n.oid = c.relnamespace` is a Hash Left Join here; a
+      private PostgreSQL 15.20 cluster prints `Seq Scan on pg_class c`,
+      `pg_namespace_oid_index` proving `n` unique. The removal is taken
+      only where `PgHandler::unique_index_fixed` finds a unique index of
+      the inner table. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a catalog nothing reads is removed]
+      Backlog-ID: RP-1541
+
+- [ ] **EXPLAIN draws a DISTINCT with no ORDER BY as a Unique.** `explain
+      select distinct b from s30` (analysed, 30 rows, no index) is an
+      unpriced `Unique` over the Seq Scan, which is not sorted; a private
+      PostgreSQL 15.20 cluster prints `HashAggregate (cost=1.38..1.48
+      rows=10 width=4)` with its Group Key. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of a bare column is a hashaggregate]
+      Backlog-ID: RP-1542
+
+- [ ] **EXPLAIN does not price a GROUP BY over a table with an index.**
+      `explain select b, count(*) from k1000 group by b` (analysed, 1000
+      rows, `a` the primary key) is a HashAggregate and Seq Scan at
+      `cost=0.00..0.00`; a private PostgreSQL 15.20 cluster prices it
+      `cost=21.00..21.40 rows=40 width=12`. The same over `s30`, which has
+      no index, is priced. RP-1503, over an indexed text column, may have
+      the same cause. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over an indexed table is priced]
+      Backlog-ID: RP-1543
+
+- [ ] **A descending LIMIT over a range does not read the index
+      backward.** `explain select a from k1000 where a < 20 order by a desc
+      limit 3` (analysed, `a` the primary key) is an unpriced Limit, Sort
+      and Seq Scan; a private PostgreSQL 15.20 cluster prints `Limit
+      (cost=0.28..1.59 rows=3 width=4)` over an `Index Only Scan Backward`.
+      With no WHERE both print the backward scan. Found while working
+      RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a descending limit over a range reads the index backward]
+      Backlog-ID: RP-1544
+
+- [ ] **A range beside an expression filter does not read the index.**
+      `explain select a from k1000 where a < 20 and length(c) > 1`
+      (analysed, `a` the primary key) is an unpriced Seq Scan; a private
+      PostgreSQL 15.20 cluster prints `Index Scan using k1000_pkey
+      (cost=0.28..8.70 rows=6 width=4)` with `Filter: (length(c) > 1)`.
+      `residual_scan_beside` (scan_estimate.rs) declines a filtered table
+      with an index. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range beside an expression filter reads the index]
+      Backlog-ID: RP-1545
 
 - [ ] **A scan's class equality goes after a costlier IN list.**
       `explain (costs off) select e.b, k.b from e join k on e.a = k.a

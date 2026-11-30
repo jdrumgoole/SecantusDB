@@ -48695,6 +48695,22 @@ impl PgHandler {
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _join_exprs = scan_estimate::explain_join_exprs(&options.join_expr_quals);
+                // What a removed join's ON read stays in its relation's
+                // target list (RP-1486).
+                let single = match inner.as_ref() {
+                    Statement::Select(sel) if sel.sub.is_none() && sel.join.is_none() => {
+                        Some(&sel.table)
+                    }
+                    Statement::Aggregate(agg) if agg.sub.is_none() => Some(&agg.table),
+                    _ => None,
+                }
+                .filter(|table| !options.removed_reads.is_empty() && !table.is_empty())
+                .map(|table| {
+                    let alias = options.scan_alias.clone();
+                    let alias = alias.unwrap_or_else(|| explain::display_alias(table));
+                    (table.clone(), alias)
+                });
+                let _removed = scan_estimate::explain_removed_reads(&options.removed_reads, single);
                 let db = self.db().to_string();
                 let chooser = |table: &str, filter: &Document| -> Option<String> {
                     match self.storage.explain_plan(&db, table, filter).ok()? {

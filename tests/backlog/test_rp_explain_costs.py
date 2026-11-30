@@ -4560,8 +4560,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    ->  Seq Scan on h3000 x",
         ],
     ),
-    # Measured as above (RP-1486): the removed join's clause read `x.b`,
-    # which stays in `x`'s target list, so its scan is not index-only.
+    # Measured as above (RP-1486, fixed): the removed join's clause read
+    # `x.b`, which stays in `x`'s target list, so its scan is not index-only;
+    # it printed as an Index Only Scan.
     "a merge join beside a removed join reads a plain index scan": (
         "RP-1486",
         _ANALYSED_CHAIN,
@@ -4574,6 +4575,278 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Sort",
             "        Sort Key: y.a",
             "        ->  Seq Scan on p20 y",
+        ],
+    ),
+    # Measured as above (RP-1486): what a removed join's ON read of its outer
+    # side stays in that relation's target list (`remove_rel_from_query`), so
+    # its scan is as wide as it makes it and index-only only where the index
+    # holds it. No join above carries it. A join to one row leaves nothing
+    # (`remove_useless_result_rtes`).
+    "a removed join's outer column widens a hashed side": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join i3000 y on y.a = x.a left join p20 z on z.a = x.b",
+        [
+            "Hash Join  (cost=28.50..83.39 rows=1000 width=4)",
+            "  Hash Cond: (y.a = x.a)",
+            "  ->  Seq Scan on i3000 y  (cost=0.00..47.00 rows=3000 width=4)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on k1000 x  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "two removed joins' outer columns widen both sides": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join i3000 y on y.a = x.a left join p20 z on "
+        "z.a = x.b left join p20 w on w.a = y.b",
+        [
+            "Hash Join  (cost=28.50..83.39 rows=1000 width=4)",
+            "  Hash Cond: (y.a = x.a)",
+            "  ->  Seq Scan on i3000 y  (cost=0.00..47.00 rows=3000 width=8)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on k1000 x  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a removed join's outer columns widen a merge join's sides": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join p20 y on y.a = x.a left join p20 z on z.a "
+        "= x.b + y.b",
+        [
+            "Merge Join  (cost=1.91..3.14 rows=20 width=4)",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..44.27 rows=1000 width=8)",
+            "  ->  Sort  (cost=1.63..1.68 rows=20 width=8)",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y  (cost=0.00..1.20 rows=20 width=8)",
+        ],
+    ),
+    "a removed join's on over its outer side alone is still read": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join p20 y on y.a = x.a left join p20 z on z.a "
+        "= x.a and x.c = 'c1'",
+        [
+            "Merge Join  (cost=1.91..3.14 rows=20 width=4)",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..44.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=1.63..1.68 rows=20 width=4)",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y  (cost=0.00..1.20 rows=20 width=4)",
+        ],
+    ),
+    "a removed join's outer column beside a filtered hash side": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.b from n300 x join s30 y on y.b = x.b left join p20 z on z.a = "
+        "x.a where y.a < 9",
+        [
+            "Hash Join  (cost=1.46..9.06 rows=35 width=4)",
+            "  Hash Cond: (x.b = y.b)",
+            "  ->  Seq Scan on n300 x  (cost=0.00..5.00 rows=300 width=8)",
+            "  ->  Hash  (cost=1.38..1.38 rows=7 width=4)",
+            "        ->  Seq Scan on s30 y  (cost=0.00..1.38 rows=7 width=4)",
+            "              Filter: (a < 9)",
+        ],
+    ),
+    "a removed join's outer column beside a class constant": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join p20 y on y.a = x.a left join p20 z on z.a "
+        "= x.b where y.a = 3",
+        [
+            "Nested Loop  (cost=0.28..9.55 rows=1 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.29 rows=1 width=8)",
+            "        Index Cond: (a = 3)",
+            "  ->  Seq Scan on p20 y  (cost=0.00..1.25 rows=1 width=4)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a removed join's outer column under a non-equality join": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from s30 x join s30 y on x.a < y.a left join p20 z on z.a = x.b",
+        [
+            "Nested Loop  (cost=0.00..16.18 rows=300 width=4)",
+            "  Join Filter: (x.a < y.a)",
+            "  ->  Seq Scan on s30 x  (cost=0.00..1.30 rows=30 width=8)",
+            "  ->  Materialize  (cost=0.00..1.45 rows=30 width=4)",
+            "        ->  Seq Scan on s30 y  (cost=0.00..1.30 rows=30 width=4)",
+        ],
+    ),
+    "a removed join's outer column under a cross join": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from s30 x cross join s30 y left join p20 z on z.a = x.b",
+        [
+            "Nested Loop  (cost=0.00..13.93 rows=900 width=4)",
+            "  ->  Seq Scan on s30 x  (cost=0.00..1.30 rows=30 width=8)",
+            "  ->  Materialize  (cost=0.00..1.45 rows=30 width=0)",
+            "        ->  Seq Scan on s30 y  (cost=0.00..1.30 rows=30 width=0)",
+        ],
+    ),
+    "a removed join's outer column in a three-way chain": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select x.a from k1000 x join p20 y on y.a = x.a join s30 w "
+        "on w.a = x.a left join p20 z on z.a = x.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Merge Join",
+            "        Merge Cond: (x.a = w.a)",
+            "        ->  Index Scan using k1000_pkey on k1000 x",
+            "        ->  Sort",
+            "              Sort Key: w.a",
+            "              ->  Seq Scan on s30 w",
+            "  ->  Sort",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y",
+        ],
+    ),
+    "a removed join's outer column makes a range a plain index scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join p20 z on z.a = x.b where x.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's outer column makes an ordered scan a plain index scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join p20 z on z.a = x.b order by x.a limit 5",
+        [
+            "Limit  (cost=0.28..0.49 rows=5 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..44.27 rows=1000 width=4)",
+        ],
+    ),
+    "a removed join's outer column under an aggregate": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select count(*) from k1000 x left join p20 z on z.a = x.b where x.a < 20",
+        [
+            "Aggregate  (cost=8.65..8.66 rows=1 width=8)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=0)",
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's outer column with no alias": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select k1000.a from k1000 left join p20 on p20.a = k1000.b where k1000.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's using column is read": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join (select a as b from p20) z using (b) "
+        "where x.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's bare outer column is read": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join (select a as za from p20) z on za = b "
+        "where x.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join reading the index's column leaves an index-only scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join p20 z on z.a = x.a where x.a < 20",
+        [
+            "Index Only Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a join removed to one row leaves an index-only scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join (select 1 q) z on x.b = 1 where x.a < 20",
+        [
+            "Index Only Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    # Measured as above, found while working RP-1486.
+    "a left join a removed join's on ties to a third table is kept": (
+        "RP-1540",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select y.c from s30 y left join p20 x on x.a = y.a join s30 "
+        "w on w.a = y.b left join p20 z on z.a = w.b and z.b = x.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (y.b = w.a)",
+            "  ->  Hash Left Join",
+            "        Hash Cond: (y.a = x.a)",
+            "        ->  Seq Scan on s30 y",
+            "        ->  Hash",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Hash",
+            "        ->  Seq Scan on s30 w",
+        ],
+    ),
+    "a left join to a catalog nothing reads is removed": (
+        "RP-1541",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select c.relname from pg_class c left join pg_namespace n "
+        "on n.oid = c.relnamespace",
+        [
+            "Seq Scan on pg_class c",
+        ],
+    ),
+    "a distinct of a bare column is a hashaggregate": (
+        "RP-1542",
+        _ANALYSED_CHAIN,
+        "explain select distinct b from s30",
+        [
+            "HashAggregate  (cost=1.38..1.48 rows=10 width=4)",
+            "  Group Key: b",
+            "  ->  Seq Scan on s30  (cost=0.00..1.30 rows=30 width=4)",
+        ],
+    ),
+    "a group by over an indexed table is priced": (
+        "RP-1543",
+        _ANALYSED_CHAIN,
+        "explain select b, count(*) from k1000 group by b",
+        [
+            "HashAggregate  (cost=21.00..21.40 rows=40 width=12)",
+            "  Group Key: b",
+            "  ->  Seq Scan on k1000  (cost=0.00..16.00 rows=1000 width=4)",
+        ],
+    ),
+    "a descending limit over a range reads the index backward": (
+        "RP-1544",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 order by a desc limit 3",
+        [
+            "Limit  (cost=0.28..1.59 rows=3 width=4)",
+            (
+                "  ->  Index Only Scan Backward using k1000_pkey on k1000  (cost=0.28..8.61 "
+                "rows=19 width=4)"
+            ),
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a range beside an expression filter reads the index": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1",
+        [
+            "Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=4)",
+            "  Index Cond: (a < 20)",
+            "  Filter: (length(c) > 1)",
         ],
     ),
     # Measured as above (RP-1299, fixed): a merge join's side read through
@@ -18260,6 +18533,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1486",
         "RP-1490",
         "RP-1295",
         "RP-1461",
