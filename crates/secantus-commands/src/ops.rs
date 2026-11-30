@@ -38,6 +38,8 @@ pub struct RunningOp {
     /// `IndexBuildsCoordinatorMongod-N`): its `desc`, and what `killOp`
     /// does to it -- asks the build to abort (RM-187).
     build: Option<BuildOp>,
+    /// A `dbCheck` run's own operation (RM-688).
+    check: Option<CheckOp>,
     /// The command's ingress and execution admissions, which its row
     /// reports as `queues` (RM-355).
     admission: Option<Admissions>,
@@ -76,7 +78,109 @@ struct BuildOp {
     on_kill: Box<dyn Fn() + Send + Sync>,
 }
 
+/// What a `dbCheck` run's operation adds to a running operation.
+struct CheckOp {
+    state: Mutex<CheckState>,
+    /// Wakes the run, so that it sees it was killed.
+    on_kill: Box<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Default)]
+struct CheckState {
+    /// Whether its turn has come: until then mongod's row has no clock.
+    started: bool,
+    /// The documents checked, of how many.
+    progress: Option<(i64, i64)>,
+    /// The throttle's MB/s, over its last second and on average.
+    throughput: Option<(f32, f32)>,
+}
+
 impl RunningOp {
+    /// Whether mongod counts the operation active: a `dbCheck` run is not,
+    /// so only `idleConnections` (`currentOp`'s `$all`) lists it.
+    pub fn active(&self) -> bool {
+        self.check.is_none()
+    }
+
+    fn check_state(&self) -> Option<MutexGuard<'_, CheckState>> {
+        let check = self.check.as_ref()?;
+        Some(check.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// List a `dbCheck` run as checking `ns` with `command`. Its clock
+    /// starts at its first collection.
+    pub fn check_collection(&self, ns: &str, command: Document) {
+        let Some(mut state) = self.check_state() else {
+            return;
+        };
+        let mut listing = self.listing_lock();
+        listing.ns = ns.to_string();
+        listing.command = command;
+        if !state.started {
+            state.started = true;
+            listing.started = Instant::now();
+        }
+        state.progress = None;
+    }
+
+    pub fn check_progress(&self, done: i64, total: i64) {
+        if let Some(mut state) = self.check_state() {
+            state.progress = Some((done, total));
+        }
+    }
+
+    pub fn check_throughput(&self, last_second: f32, average: f32) {
+        if let Some(mut state) = self.check_state() {
+            state.throughput = Some((last_second, average));
+        }
+    }
+
+    /// A `dbCheck` run's row, in mongod 8.2.11's field order.
+    fn describe_check(&self, host: &str, state: &CheckState) -> Document {
+        let Listing {
+            op,
+            ns,
+            command,
+            started,
+        } = self.listing();
+        let mut out = doc! {
+            "type": "op",
+            "host": host,
+            "desc": "dbCheck",
+            "active": false,
+            "isFromUserConnection": false,
+            "opid": Bson::Int64(self.opid),
+        };
+        if state.started {
+            let elapsed = started.elapsed();
+            out.insert("secs_running", Bson::Int64(elapsed.as_secs() as i64));
+            out.insert("microsecs_running", Bson::Int64(elapsed.as_micros() as i64));
+        }
+        out.insert("op", op);
+        out.insert("ns", ns.clone());
+        out.insert("redacted", false);
+        out.insert("command", command);
+        if let Some((done, total)) = state.progress {
+            // mongod gives its progress meter's name twice.
+            let percent = done.saturating_mul(100) / total.max(1);
+            out.insert(
+                "msg",
+                format!(
+                    "Scanning namespace {ns} Scanning namespace {ns}: {done}/{total} {percent}%"
+                ),
+            );
+            out.insert("progress", doc! {"done": done, "total": total});
+        }
+        if let Some((last, average)) = state.throughput {
+            out.insert("dataThroughputLastSecond", f64::from(last));
+            out.insert("dataThroughputAverage", f64::from(average));
+        }
+        if self.killed() {
+            out.insert("killPending", true);
+        }
+        out
+    }
+
     /// Whether `killOp` has been sent for this operation.
     pub fn killed(&self) -> bool {
         self.killed.load(Ordering::Acquire)
@@ -98,6 +202,9 @@ impl RunningOp {
 
     /// The operation as `currentOp` lists it, in mongod's field order.
     pub fn describe(&self, host: &str) -> Document {
+        if let Some(state) = self.check_state() {
+            return self.describe_check(host, &state);
+        }
         let listing = self.listing();
         let cursor_id = listing.cursor_id();
         let Listing {
@@ -205,16 +312,21 @@ impl OpRegistry {
 
     /// Mark the operation `opid` killed. `false` when none is running.
     pub fn kill(&self, opid: i64) -> bool {
-        match self
+        // `on_kill` takes locks of its own: the registry's is let go first.
+        let op = self
             .ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&opid)
-        {
+            .cloned();
+        match op {
             Some(op) => {
                 op.killed.store(true, Ordering::Release);
                 if let Some(build) = &op.build {
                     (build.on_kill)();
+                }
+                if let Some(check) = &op.check {
+                    (check.on_kill)();
                 }
                 true
             }
@@ -276,6 +388,7 @@ impl OpRegistry {
                 uuid,
                 on_kill,
             }),
+            check: None,
         });
         self.ops
             .lock()
@@ -288,7 +401,48 @@ impl OpRegistry {
     }
 }
 
-/// An index build's registered operation, unregistered on drop.
+impl OpRegistry {
+    /// Register a `dbCheck` run's own operation, for as long as the guard
+    /// lives. It names no collection until [`RunningOp::check_collection`].
+    pub fn begin_db_check(
+        self: &Arc<Self>,
+        on_kill: Box<dyn Fn() + Send + Sync>,
+    ) -> (Arc<RunningOp>, BuildOpGuard) {
+        let opid = self.next_opid.fetch_add(1, Ordering::Relaxed);
+        let running = Arc::new(RunningOp {
+            opid,
+            connection_id: 0,
+            client: None,
+            client_metadata: None,
+            listing: Mutex::new(Listing {
+                op: "none",
+                ns: String::new(),
+                command: Document::new(),
+                started: Instant::now(),
+            }),
+            killed: Arc::new(AtomicBool::new(false)),
+            session: None,
+            admission: None,
+            build: None,
+            check: Some(CheckOp {
+                state: Mutex::default(),
+                on_kill,
+            }),
+        });
+        self.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(opid, running.clone());
+        let guard = BuildOpGuard {
+            registry: self.clone(),
+            opid,
+        };
+        (running, guard)
+    }
+}
+
+/// An index build's or a `dbCheck` run's registered operation, unregistered
+/// on drop.
 #[must_use = "the operation is unregistered when this guard drops"]
 pub struct BuildOpGuard {
     registry: Arc<OpRegistry>,
@@ -416,6 +570,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         killed: Arc::new(AtomicBool::new(false)),
         session,
         build: None,
+        check: None,
         admission: Some((
             ctx.ingress_admission.clone(),
             ctx.execution_admission.clone(),
@@ -490,15 +645,20 @@ pub fn current_killed() -> bool {
     CURRENT.with(|c| c.borrow().as_ref().is_some_and(|cur| cur.op.killed()))
 }
 
-/// The rows `$currentOp` lists: every running operation and, asked for,
-/// every idle cursor -- one no running `getMore` is reading. `None` when no
+/// The rows `$currentOp` lists: every active operation and, asked for, the
+/// inactive ones (`idleConnections`: running `dbCheck`s) and every idle
+/// cursor -- one no running `getMore` is reading. `None` when no
 /// registry is in place (an off-server context).
-pub fn current_op_rows(idle_cursors: bool) -> Option<Vec<Document>> {
+pub fn current_op_rows(idle_connections: bool, idle_cursors: bool) -> Option<Vec<Document>> {
     CURRENT.with(|c| {
         let c = c.borrow();
         let cur = c.as_ref()?;
         let ops = cur.registry.snapshot();
-        let mut rows: Vec<Document> = ops.iter().map(|op| op.describe(&cur.host)).collect();
+        let mut rows: Vec<Document> = ops
+            .iter()
+            .filter(|op| idle_connections || op.active())
+            .map(|op| op.describe(&cur.host))
+            .collect();
         if idle_cursors {
             if let Some(cursors) = &cur.cursors {
                 for snap in cursors.snapshot() {

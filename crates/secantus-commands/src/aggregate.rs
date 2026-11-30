@@ -3259,12 +3259,12 @@ pub(crate) fn run_segmented(
             } else if name == "$currentOp" {
                 // The registry's operations, and its idle cursors when asked
                 // (RM-216); the synthetic row only off-server.
-                let idle = stage
-                    .as_document()
-                    .and_then(|d| d.get_document(name).ok())
-                    .and_then(|spec| spec.get_bool("idleCursors").ok())
-                    .unwrap_or(false);
-                crate::ops::current_op_rows(idle)
+                let spec = stage.as_document().and_then(|d| d.get_document(name).ok());
+                let option = |option: &str| {
+                    spec.and_then(|spec| spec.get_bool(option).ok())
+                        .unwrap_or(false)
+                };
+                crate::ops::current_op_rows(option("idleConnections"), option("idleCursors"))
                     .unwrap_or_else(|| apply_source_stage(name, db, coll, cmd_doc, client_metadata))
             } else if name == "$listSessions" {
                 recorded_sessions(storage, stage.as_document().and_then(|d| d.get(name)))?

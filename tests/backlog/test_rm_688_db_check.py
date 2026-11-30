@@ -323,13 +323,185 @@ def _listed(client: Any) -> list:
     ]
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_a_running_db_check_is_listed_by_current_op(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 lists a running check (`desc: "dbCheck"`, `op: "none"`)
-    with its parameters as the command."""
+    with its parameters as the command; it was not listed at all."""
     theirs = _listed(mongod_rs)
     assert theirs, "mongod listed no running check"
     assert _listed(rust_mongo) == theirs
+
+
+def _rows(client: Any, **options: Any) -> list:
+    rows = client.admin.aggregate([{"$currentOp": options}])
+    return [r for r in rows if r.get("desc") == "dbCheck"]
+
+
+# What a row has beside what is compared: RM-216's fields, which no row of
+# this server has, and the throttle's measured rates.
+ROW = ("type", "desc", "active", "isFromUserConnection", "op", "ns", "redacted", "command")
+
+
+def _row(row: dict) -> Any:
+    picked = {k: v for k, v in row.items() if k in (*ROW, "msg", "progress")}
+    return _stable(picked), "secs_running" in row, "dataThroughputAverage" in row
+
+
+def _big(client: Any) -> None:
+    _seed(client)
+    _set(client, maxDbCheckMBperSec=1)
+    big = client[DB].big
+    big.insert_many([{"_id": i, "x": i, "s": "y" * 20000} for i in range(600)])
+    big.create_index("x")
+
+
+def _progress(client: Any, cmd: dict) -> list:
+    """A run's row in its first batch and in its second, and who lists it."""
+    _big(client)
+    client[DB].command(cmd)
+    everything = {"allUsers": True, "idleConnections": True}
+    _wait("not listed", lambda: any(r["ns"] for r in _rows(client, **everything)))
+    time.sleep(0.4)
+    out: list = [_row(r) for r in _rows(client, **everything)]
+    out.append([len(_rows(client, **o)) for o in ({}, {"allUsers": True}, {"idleCursors": True})])
+    for command in ({"currentOp": 1}, {"currentOp": 1, "$all": True}):
+        listed = client.admin.command(command)["inprog"]
+        out.append(sum(r.get("desc") == "dbCheck" for r in listed))
+    _wait(
+        "no rate",
+        lambda: any("dataThroughputAverage" in r for r in _rows(client, **everything)),
+    )
+    time.sleep(0.2)
+    out += [_row(r) for r in _rows(client, **everything)]
+    client[DB].big.drop()
+    _wait("still listed", lambda: not _rows(client, **everything))
+    _seed(client)
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        {"dbCheck": "big"},
+        {"dbCheck": "big", "start": {"_id": 100}, "end": {"_id": 500}, "batchWriteConcern": {}},
+        {"dbCheck": "big", "maxCount": 5000, "maxSize": 99999999, "batchWriteConcern": {"w": 1}},
+    ],
+    ids=["plain", "bounds", "limits"],
+)
+def test_a_db_check_row_has_its_progress(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    cmd: dict,
+) -> None:
+    """A throttled run's row: its progress over the whole collection, whatever
+    its bounds, and which requests list it (not being active, few do)."""
+    assert _progress(rust_mongo, cmd) == _progress(mongod_rs, cmd)
+
+
+def _killed(client: Any, cmd: dict) -> Any:
+    """The records and oplog markers of a run `killOp` ends."""
+    _big(client)
+    if cmd["dbCheck"] == 1:
+        # One collection, so that mongod's order does not matter.
+        for name in client[DB].list_collection_names():
+            if name != "big":
+                client[DB].drop_collection(name)
+    oplog, health = client.local["oplog.rs"], client.local["system.healthlog"]
+    skip = health.count_documents({})
+    since = {"ts": {"$gt": oplog.find_one(sort=[("$natural", -1)])["ts"]}}
+    client[DB].command(cmd)
+    everything = {"allUsers": True, "idleConnections": True}
+    _wait("not listed", lambda: any(r["ns"] for r in _rows(client, **everything)))
+    time.sleep(0.3)
+    (row,) = _rows(client, **everything)
+    command = _stable(row["command"])
+    client.admin.command({"killOp": 1, "op": row["opid"]})
+    _wait("still listed", lambda: not _rows(client, **everything), 5)
+    _wait(
+        "no stop",
+        lambda: any(r["operation"] == "dbCheckStop" for r in health.find().skip(skip)),
+    )
+    records = [_stable(r) for r in health.find().skip(skip)]
+    markers = [e["o"]["type"] for e in oplog.find({**since, "o.dbCheck": {"$exists": True}})]
+    _seed(client)
+    return command, records, markers
+
+
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize("target", ["big", 1], ids=["collection", "database"])
+def test_kill_op_ends_a_db_check(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    target: Any,
+) -> None:
+    """`killOp` ends a run: its health log says so, and its oplog has no
+    stop entry."""
+    theirs = _killed(mongod_rs, {"dbCheck": target})
+    assert theirs[2] == ["start"]
+    assert _killed(rust_mongo, {"dbCheck": target}) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_kill_op_ends_a_queued_db_check(rust_mongo: Any) -> None:
+    """A queued run is listed with no namespace, command or clock, and killed
+    leaves one record (as mongod 8.2.11's, measured 2026-11-30). Not compared
+    live: there its place in the queue is never given up, so no later run
+    starts; here the next one does."""
+    client = rust_mongo
+    _big(client)
+    client[DB].other.insert_one({"_id": 1})
+    health = client.local["system.healthlog"]
+    skip = health.count_documents({})
+    everything = {"allUsers": True, "idleConnections": True}
+    client[DB].command({"dbCheck": "big"})
+    client[DB].command({"dbCheck": "other"})
+    _wait("not listed", lambda: len(_rows(client, **everything)) == 2)
+    _wait("not started", lambda: any(r["ns"] for r in _rows(client, **everything)))
+    (queued,) = [r for r in _rows(client, **everything) if not r["ns"]]
+    assert (queued["command"], "secs_running" in queued) == ({}, False)
+    client.admin.command({"killOp": 1, "op": queued["opid"]})
+    _wait("still listed", lambda: len(_rows(client, **everything)) == 1, 5)
+    ours = [r for r in health.find().skip(skip) if r.get("namespace") == f"{DB}.other"]
+    assert [(r["severity"], r["scope"], r["operation"], r["msg"]) for r in ours] == [
+        ("error", "cluster", "dbCheckBatch", "dbCheck failed")
+    ]
+    assert ours[0]["data"]["error"] == "Interrupted: operation was interrupted"
+    client[DB].command({"dbCheck": "other"})
+    client[DB].big.drop()
+    _wait("the queue is stuck", lambda: not _rows(client, **everything))
+    ours = [r for r in health.find().skip(skip) if r.get("namespace") == f"{DB}.other"]
+    assert [r["operation"] for r in ours[1:]] == ["dbCheckStart", "dbCheckStop"]
+    _seed(client)
+
+
+def _extra_keys_row(client: Any) -> list:
+    _seed(client)
+    _set(client, maxDbCheckMBperSec=1)
+    keys = client[DB].keys
+    keys.insert_many([{"_id": i, "x": "z" * 900 + str(i)} for i in range(6000)])
+    keys.create_index("x")
+    client[DB].command({"dbCheck": "keys", **EXTRA})
+    time.sleep(1.5)
+    everything = {"allUsers": True, "idleConnections": True}
+    out = [_row(r) for r in _rows(client, **everything)]
+    keys.drop()
+    _wait("still listed", lambda: not _rows(client, **everything))
+    _seed(client)
+    return out
+
+
+@pytest.mark.backlog("RM-688")
+def test_an_extra_index_keys_check_is_throttled(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 holds an `extraIndexKeysCheck` to `maxDbCheckMBperSec`
+    too: 5 MB of keys are still being checked after a second and a half, in a
+    row with a rate and no progress."""
+    theirs = _extra_keys_row(mongod_rs)
+    assert theirs, "mongod listed no running check"
+    assert _extra_keys_row(rust_mongo) == theirs

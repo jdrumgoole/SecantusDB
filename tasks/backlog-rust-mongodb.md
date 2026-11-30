@@ -1277,14 +1277,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         options are not applied.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_operations_row_has_mongods_fields, tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_cursors_row_has_mongods_fields
-- [ ] **A running `dbCheck` is not in `currentOp`; `applyOps` does not import a collection.**
+- [ ] **An `extraIndexKeysCheck` is not throttled; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
-      queues its background runs, throttles them and writes its health log
-      as mongod 8.2.11 does. (`maxBytesPerBatch` and `maxCountPerSecond`
+      queues its background runs, throttles its checks of documents, writes
+      its health log, lists each run in `currentOp` (inactive, so under
+      `idleConnections` or `$all`) and ends one on `killOp` as mongod
+      8.2.11 does. (`maxBytesPerBatch` and `maxCountPerSecond`
       are no options of 8.2.11's, and a database's collections are checked
       in an order that changes from run to run there.) Open:
-      - mongod's `$currentOp` with `idleConnections` lists a running check
-        (`desc: "dbCheck"`, its parameters as the command, and `progress`);
+      - a run's row lacks `currentOpTime`, `numYields`, `delinquencyInfo`,
+        `numInterruptChecks`, `queues`, `locks`, `lockStats` and
+        `flowControlStats` (RM-216 has the other operations' rows);
       - an `extraIndexKeysCheck` reads all its keys on one snapshot, from
         the documents, and is not throttled or cut by `maxBatchTimeMillis`
         (how mongod cuts one is unmeasured);
@@ -1294,12 +1297,14 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a deliberate difference for Joe to confirm: runs with the same
         parameters take turns here. 8.2.11 starts them all at once and its
         queue can then stop until a restart (`sample` shows its
-        `DbCheckJob` threads waiting in `run()` for a turn);
+        `DbCheckJob` threads waiting in `run()` for a turn). A `killOp` of
+        a queued run stops its queue as well (it keeps its place, measured
+        2026-11-30); here the place is given up;
       - a well-formed `importCollection` entry is refused (115; mongod
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_a_running_db_check_is_listed_by_current_op
+      Verify: tests/backlog/test_rm_688_db_check.py::test_an_extra_index_keys_check_is_throttled
       Backlog-ID: RM-688
 - [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
       Since 2026-11-14 samples go to `diagnostic.data` in mongod's format

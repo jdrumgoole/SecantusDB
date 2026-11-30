@@ -5693,9 +5693,11 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 Some((h, p)) => format!("{h}:{p}"),
                 None => "secantus".to_string(),
             };
+            let all = doc.get("$all").is_some_and(crate::util::truthy);
             registry
                 .snapshot()
                 .iter()
+                .filter(|op| all || op.active())
                 .map(|op| op.describe(&host))
                 .collect()
         }
