@@ -9577,7 +9577,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1131): a cast whose operand is an expression, hashed.
+    # RP-1131, fixed by RP-1241): a cast whose operand is an expression,
+    # hashed.
     "a join on a cast of an expression is a hash join": (
         "RP-1241",
         _ANALYSED,
@@ -9585,6 +9586,323 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         [
             "Hash Join  (cost=27.50..58.75 rows=1000 width=14)",
             "  Hash Cond: (((e.a + 1))::bigint = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1241, fixed): the
+    # cast's operand an expression on either side, an I/O conversion, a cast
+    # within a cast's operand, and a coercion the operand's operator adds
+    # (`(e.a)::numeric + 1.5`), each charged.
+    "a left join on a cast of an expression is a hash left join": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e2.a = (e.a + 1)::bigint",
+        [
+            "Hash Left Join  (cost=27.50..58.75 rows=1000 width=14)",
+            "  Hash Cond: (((e.a + 1))::bigint = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of an expression to text is a merge join": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a + 1)::text = e2.b",
+        [
+            "Merge Join  (cost=129.66..254.66 rows=5000 width=14)",
+            "  Merge Cond: ((((e.a + 1))::text) = e2.b)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a + 1))::text)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of an expression of each side is a merge join": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a + 1)::bigint = (e2.a + 2)::bigint",
+        [
+            "Merge Join  (cost=129.66..269.66 rows=5000 width=14)",
+            "  Merge Cond: ((((e.a + 1))::bigint) = (((e2.a + 2))::bigint))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a + 1))::bigint)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e2.a + 2))::bigint)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast within a cast's operand is a hash join": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e join e e2 on ((e.a + 1)::bigint + 1)::int = e2.a",
+        [
+            "Hash Join  (cost=27.50..61.25 rows=1000 width=14)",
+            "  Hash Cond: (((((e.a + 1))::bigint + 1))::integer = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of an expression its operator coerces is a hash join": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a * 1.5 + e.a)::int = e2.a",
+        [
+            "Hash Join  (cost=27.50..62.50 rows=1000 width=14)",
+            "  Hash Cond: (((((e.a)::numeric * 1.5) + (e.a)::numeric))::integer = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of an expression beside an inequality is a merge join": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a + 1)::text = e2.b and e.a < e2.a",
+        [
+            "Merge Join  (cost=129.66..267.16 rows=1667 width=14)",
+            "  Merge Cond: ((((e.a + 1))::text) = e2.b)",
+            "  Join Filter: (e.a < e2.a)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a + 1))::text)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join filter over a cast of an expression is priced": (
+        "RP-1241",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and (e.a + 1)::bigint < e2.a",
+        [
+            "Hash Join  (cost=27.50..1920.00 rows=33333 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: (((e.a + 1))::bigint < e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): a join filter's operators coerce both columns to numeric, each
+    # a function call a pair.
+    "a join inequality its operators coerce is charged the coercions": (
+        "RP-1386",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a + 1.5 < e2.a",
+        [
+            "Hash Join  (cost=27.50..2170.00 rows=33333 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: (((e.a)::numeric + 1.5) < (e2.a)::numeric)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join not-equal its operands' operators coerce is charged the coercions": (
+        "RP-1386",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a + 1.5 <> e2.a",
+        [
+            "Hash Join  (cost=27.50..2170.00 rows=99500 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: (((e.a)::numeric + 1.5) <> (e2.a)::numeric)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): a cast to the operand's own type is no node, a binary
+    # coercible one a RelabelType that costs nothing.
+    "a join on a cast of a column to its own type is a hash join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a::int = e2.a",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of an expression to its own type is a hash join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a + 1)::int = e2.a",
+        [
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+            "  Hash Cond: ((e.a + 1) = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a binary coercible cast of an expression is a merge join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.b || 'x')::varchar = e2.b",
+        [
+            "Merge Join  (cost=129.66..224.66 rows=5000 width=14)",
+            "  Merge Cond: (((e.b || 'x'::text)) = e2.b)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.b || 'x'::text))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): two hash clauses, one between two integer types.
+    "a join on a cast key beside a column pair is a hash join": (
+        "RP-1388",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a::bigint = e2.a and e.b = e2.b",
+        [
+            "Hash Join  (cost=30.00..54.75 rows=100 width=14)",
+            "  Hash Cond: (((e.a)::bigint = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): the anti join's cheapest path a merge on the expression.
+    "an anti join on a costlier expression key is a merge anti join": (
+        "RP-1389",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a + 1 + 1 where e2.a is null",
+        [
+            "Merge Anti Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: (e.a = (((e2.a + 1) + 1)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e2.a + 1) + 1))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): `int4 || unknown` is `textanycat`'s `anynonarray || text`,
+    # inlined to `(a)::text || 'x'::text`.
+    "a join on an integer concatenated with a literal prints its condition": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a || 'x' = e2.b",
+        [
+            "Merge Join  (cost=129.66..254.66 rows=5000 width=14)",
+            "  Merge Cond: ((((e.a)::text || 'x'::text)) = e2.b)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a)::text || 'x'::text))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a filter on an integer concatenated with a literal is printed": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e where a || 'x' = b",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=5 width=7)",
+            "  Filter: (((a)::text || 'x'::text) = b)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): `eval_const_expressions` folds `2 * 3` before the plan.
+    "a join key's constant operand is folded": (
+        "RP-1391",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 2 * 3 = e2.a",
+        [
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+            "  Hash Cond: ((e.a + 6) = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join filter's constant operand is folded": (
+        "RP-1391",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a + 2 * 3 < e2.a",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=33333 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a + 6) < e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a filter's constant operand is folded": (
+        "RP-1391",
+        _ANALYSED,
+        "explain select * from e where a + 2 * 3 = 10",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((a + 6) = 10)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): the comparison is numeric's, `(k.a)::numeric`, which no index
+    # on `k.a` serves.
+    "a join inequality that coerces an indexed key does not probe its index": (
+        "RP-1392",
+        _ANALYSED,
+        "explain select * from e join k on e.a + 1.5 < k.a",
+        [
+            "Nested Loop  (cost=0.00..22532.50 rows=333333 width=14)",
+            "  Join Filter: (((e.a)::numeric + 1.5) < (k.a)::numeric)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1241): a call, a COALESCE and a CASE as a join key.
+    "a join on a call is a hash join": (
+        "RP-1393",
+        _ANALYSED,
+        "explain select * from e join e e2 on length(e.b) = e2.a",
+        [
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+            "  Hash Cond: (length(e.b) = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of a call is a hash join": (
+        "RP-1393",
+        _ANALYSED,
+        "explain select * from e join e e2 on length(e.b)::bigint = e2.a",
+        [
+            "Hash Join  (cost=27.50..58.75 rows=1000 width=14)",
+            "  Hash Cond: ((length(e.b))::bigint = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a coalesce is a hash join": (
+        "RP-1393",
+        _ANALYSED,
+        "explain select * from e join e e2 on coalesce(e.a, 1) = e2.a",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (COALESCE(e.a, 1) = e2.a)",
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
@@ -15136,6 +15454,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1241",
+        "RP-1386",
         "RP-1240",
         "RP-1245",
         "RP-1372",
@@ -15316,6 +15636,29 @@ def test_expression_group_key_is_printed(query: str, key: str, rust_pg: Any) -> 
     unpriced (RP-1310), so only the key's line is compared (RP-1162)."""
     plan = run(fresh_db(_dsn(rust_pg)), _ANALYSED, "explain " + query)
     assert plan[1] == f"  Group Key: {key}"
+
+
+@pytest.mark.backlog_fixed("RP-1391")
+@pytest.mark.parametrize(
+    ("query", "top"),
+    [
+        (
+            "select * from e join e e2 on e.a + 2 * 3 = e2.a",
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+        ),
+        (
+            "select * from e join e e2 on (e.a + 2 * 3)::bigint = e2.a",
+            "Hash Join  (cost=27.50..58.75 rows=1000 width=14)",
+        ),
+    ],
+)
+def test_join_key_is_not_charged_for_a_folded_operator(query: str, top: str, rust_pg: Any) -> None:
+    """A join key's `2 * 3` was charged as an operator a row; PostgreSQL
+    15.20 (a private cluster) folds it before the plan is priced. The
+    condition still prints it unfolded (RP-1391), so only the join's line
+    is compared."""
+    plan = run(fresh_db(_dsn(rust_pg)), _ANALYSED, "explain " + query)
+    assert plan[0] == top
 
 
 # Run in autocommit, as VACUUM cannot run in a transaction block.

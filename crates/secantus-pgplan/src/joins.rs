@@ -108,8 +108,9 @@ pub enum JoinNode {
 /// (`JoinNode::Join::expr_keys`), at least one side not a bare column.
 /// Each side's expression reads only that side's keys; `*_ops` is how many
 /// operators it evaluates, which the join clause's cost charges
-/// (`cost_qual_eval`): each operator, and each cast of a key its `pg_cast`
-/// function or I/O conversion (`e.a::bigint` is `int48`, RP-1032). `None`
+/// (`cost_qual_eval`): each operator, and each cast of a key or of an
+/// expression its `pg_cast` function or I/O conversion (`e.a::bigint` is
+/// `int48`, RP-1032; `(e.a + 1)::bigint`, RP-1241). `None`
 /// where a cast is one [`cast_cost`] does not price.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExprEquality {
@@ -1293,7 +1294,7 @@ fn finish_join_source(
                     if aliases.len() < 2 {
                         return None;
                     }
-                    let (kind, ops) = filter_kind_and_ops(c, &scope);
+                    let (kind, ops) = filter_kind_and_ops(c, &scope, params);
                     let expr = on_expr(c, &scope, params).ok()?;
                     Some(JoinFilter {
                         aliases,
@@ -3276,8 +3277,8 @@ fn build_join(
                     Ok(ExprEquality {
                         left: on_expr(l, &side_scope, params)?,
                         right: on_expr(r, &side_scope, params)?,
-                        left_ops: key_expr_ops(l, &side_scope),
-                        right_ops: key_expr_ops(r, &side_scope),
+                        left_ops: key_expr_ops(l, &side_scope, params),
+                        right_ops: key_expr_ops(r, &side_scope, params),
                         left_column: bare_key(l),
                         right_column: bare_key(r),
                         position,
@@ -3303,7 +3304,7 @@ fn build_join(
                     {
                         continue;
                     }
-                    let (kind, ops) = filter_kind_and_ops(c, &side_scope);
+                    let (kind, ops) = filter_kind_and_ops(c, &side_scope, params);
                     on_filters.push(JoinFilter {
                         aliases: key_aliases(c),
                         expr: on_expr(c, &side_scope, params)?,
@@ -3718,20 +3719,14 @@ pub struct CastKey {
 
 /// `cost_qual_eval`'s charge, in `cpu_operator_cost` units, for the casts
 /// in `n`, a conjunct over joined keys: a cast of a constant nothing
-/// (`eval_const_expressions` has folded it), a cast of a key what
-/// [`crate::pg_casts::explicit_cast_cost`] charges from its column's type
-/// in `scope`. `None` where a cast is of anything else, carries a type
-/// modifier or an array bound, or is one that function does not price.
-fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<usize> {
-    fn has_column(n: &pg_query::protobuf::Node) -> bool {
-        let mut found = false;
-        let mut node = n.clone();
-        let _ = walk_expr(&mut node, &mut |x| {
-            found |= matches!(x.node.as_ref(), Some(N::ColumnRef(_)));
-            Ok(())
-        });
-        found
-    }
+/// (`eval_const_expressions` has folded it), a cast of a key or of an
+/// expression over keys (`(e.a + 1)::bigint`, RP-1241) what
+/// [`crate::pg_casts::explicit_cast_cost`] charges from its operand's type,
+/// and the coercions an expression's operators add to their operands
+/// ([`operand_coercions`]). `None` where a cast's operand is not typed or
+/// its coercions are not priced, where a cast carries a type modifier or an
+/// array bound, or where it is one that function does not price.
+fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<usize> {
     let mut total = Some(0usize);
     let mut node = n.clone();
     let _ = walk_expr(&mut node, &mut |x| {
@@ -3742,11 +3737,13 @@ fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<usize> {
             total = None;
             return Ok(());
         };
-        if !has_column(arg) {
+        if !reads_column(arg) {
             return Ok(());
         }
-        let cost = cast_key_target(tc, scope)
-            .and_then(|(source, target)| crate::pg_casts::explicit_cast_cost(source, target));
+        let cost = operand_type(arg, scope, params)
+            .zip(cast_target(tc))
+            .and_then(|(source, target)| crate::pg_casts::explicit_cast_cost(source, target))
+            .and_then(|c| Some(c + operand_coercions(arg, scope, params)?));
         total = match (total, cost) {
             (Some(t), Some(c)) => Some(t + c),
             _ => None,
@@ -3756,11 +3753,104 @@ fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<usize> {
     total
 }
 
+/// Does `n` read a column? One that reads none is folded to a constant
+/// (`eval_const_expressions`).
+fn reads_column(n: &pg_query::protobuf::Node) -> bool {
+    let mut found = false;
+    let mut node = n.clone();
+    let _ = walk_expr(&mut node, &mut |x| {
+        found |= matches!(x.node.as_ref(), Some(N::ColumnRef(_)));
+        Ok(())
+    });
+    found
+}
+
+/// The type of `n`, an operand over joined keys, as a built-in oid: a bare
+/// key's column's, or an expression's result type. `None` for one that is
+/// not built in, or an expression that does not lower.
+fn operand_type(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<i64> {
+    match bare_key(n) {
+        Some(key) => {
+            let col = scope.cols.iter().find(|c| c.key == key)?;
+            crate::pgtypes::oid_of_name(&col.pg_type)
+        }
+        None => crate::pgtypes::oid_of_name(column_expr_type(&on_expr(n, scope, params).ok()?)),
+    }
+}
+
+/// `cost_qual_eval`'s charge, in `cpu_operator_cost` units, for the
+/// implicit casts the operators in `n` add to the operands that read a
+/// column (`make_op`'s `make_fn_arguments`): `e.a + 1.5` adds `1.5` to
+/// `(e.a)::numeric`, one `numeric(int4)` a row. An untyped literal is taken
+/// as the other operand's type (`binary_oper_exact`). A cast within `n` charges
+/// for its own operand ([`cast_cost`] visits each cast). `None` where `n`
+/// holds anything but operators, casts, keys, constants and parameters, or
+/// an operator or coercion that is not resolved.
+fn operand_coercions(
+    n: &pg_query::protobuf::Node,
+    scope: &Scope,
+    params: &[Bson],
+) -> Option<usize> {
+    if !reads_column(n) {
+        return Some(0);
+    }
+    match n.node.as_ref()? {
+        N::ColumnRef(_) | N::TypeCast(_) => Some(0),
+        N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+            let r = e.rexpr.as_deref()?;
+            let Some(l) = e.lexpr.as_deref() else {
+                return operand_coercions(r, scope, params);
+            };
+            let below = operand_coercions(l, scope, params)? + operand_coercions(r, scope, params)?;
+            let untyped = |x: &pg_query::protobuf::Node| {
+                use pg_query::protobuf::a_const::Val;
+                matches!(x.node.as_ref(), Some(N::AConst(c))
+                    if c.isnull || matches!(c.val, Some(Val::Sval(_))))
+            };
+            let (lt, rt) = match (untyped(l), untyped(r)) {
+                (true, _) => {
+                    let t = operand_type(r, scope, params)?;
+                    (t, t)
+                }
+                (_, true) => {
+                    let t = operand_type(l, scope, params)?;
+                    (t, t)
+                }
+                _ => (
+                    operand_type(l, scope, params)?,
+                    operand_type(r, scope, params)?,
+                ),
+            };
+            let (li, ri) = crate::funcsig::operator_inputs(
+                operator_name(e).ok()?,
+                crate::pgtypes::name_of_oid(lt)?,
+                crate::pgtypes::name_of_oid(rt)?,
+            )?;
+            let mut total = below;
+            for (x, from, to) in [(l, lt, li), (r, rt, ri)] {
+                if reads_column(x) {
+                    total +=
+                        crate::pg_casts::coercion_cost(from, crate::pgtypes::oid_of_name(&to)?)?;
+                }
+            }
+            Some(total)
+        }
+        _ => None,
+    }
+}
+
 /// A cast of a bare joined key: its column's type and the cast's target
 /// type, both built-in oids. `None` for a cast of anything else, or one
-/// with a type modifier, an array bound or SETOF.
+/// [`cast_target`] does not read.
 fn cast_key_target(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Option<(i64, i64)> {
-    let key = bare_key(tc.arg.as_deref()?)?;
+    let arg = tc.arg.as_deref()?;
+    bare_key(arg)?;
+    Some((operand_type(arg, scope, &[])?, cast_target(tc)?))
+}
+
+/// A cast's target type, a built-in oid. `None` for one with a type
+/// modifier, an array bound or SETOF.
+fn cast_target(tc: &pg_query::protobuf::TypeCast) -> Option<i64> {
     let tn = tc.type_name.as_ref()?;
     if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
         return None;
@@ -3769,29 +3859,43 @@ fn cast_key_target(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Option<(
         N::String(s) => s.sval.clone(),
         _ => return None,
     };
-    let col = scope.cols.iter().find(|c| c.key == key)?;
-    Some((
-        crate::pgtypes::oid_of_name(&col.pg_type)?,
-        crate::pgtypes::oid_of_name(&name)?,
-    ))
+    crate::pgtypes::oid_of_name(&name)
 }
 
 /// `c`'s estimate and its `cost_qual_eval` charge in operator costs: a
 /// conjunct whose casts [`cast_cost`] cannot price is not estimated
 /// ([`FilterKind::Other`]); a `<>` over a cast key, or one whose operator
 /// coerces an operand, is [`FilterKind::NotEqualCast`].
-fn filter_kind_and_ops(c: &pg_query::protobuf::Node, scope: &Scope) -> (FilterKind, f64) {
+fn filter_kind_and_ops(
+    c: &pg_query::protobuf::Node,
+    scope: &Scope,
+    params: &[Bson],
+) -> (FilterKind, f64) {
     let ops = qual_operators(c);
-    let Some(casts) = cast_cost(c, scope) else {
+    let Some(casts) = cast_cost(c, scope, params) else {
         return (FilterKind::Other, ops);
     };
     let Some(calls) = call_cost(c) else {
         return (FilterKind::Other, ops);
     };
     let ops = ops + calls;
+    // The coercions the conjunct's operators add (`e.a + 1.5 < e2.a` makes
+    // both columns numeric). `not_equal_cast` counts its own operator's, so
+    // only its operands' are added to them. One not resolved is not charged.
+    let coerced = |n: &pg_query::protobuf::Node| operand_coercions(n, scope, params).unwrap_or(0);
     match not_equal_cast(c, scope) {
-        Some((kind, coercions)) => (kind, ops + (casts + coercions) as f64),
-        None => (filter_kind(c), ops + casts as f64),
+        Some((kind, own)) => {
+            let below = match c.node.as_ref() {
+                Some(N::AExpr(e)) => [e.lexpr.as_deref(), e.rexpr.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(coerced)
+                    .sum(),
+                _ => 0,
+            };
+            (kind, ops + (casts + own + below) as f64)
+        }
+        None => (filter_kind(c), ops + (casts + coerced(c)) as f64),
     }
 }
 
@@ -4402,15 +4506,20 @@ fn bare_key(n: &pg_query::protobuf::Node) -> Option<String> {
 }
 
 /// What a join key's expression costs `cost_qual_eval`, in
-/// `cpu_operator_cost` units: its operators and its casts of keys
+/// `cpu_operator_cost` units: its operators and its casts
 /// ([`cast_cost`]). `None` where a cast is not priced.
-fn key_expr_ops(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<u32> {
-    let casts = u32::try_from(cast_cost(n, scope)?).ok()?;
+fn key_expr_ops(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<u32> {
+    let casts = u32::try_from(cast_cost(n, scope, params)?).ok()?;
     Some(expr_ops(n) + casts)
 }
 
-/// The operators an expression evaluates, each a `cpu_operator_cost`.
+/// The operators an expression evaluates, each a `cpu_operator_cost`: none
+/// for a part that reads no column, folded to a constant (`e.a + 2 * 3` is
+/// one).
 fn expr_ops(n: &pg_query::protobuf::Node) -> u32 {
+    if !reads_column(n) {
+        return 0;
+    }
     match n.node.as_ref() {
         Some(N::TypeCast(t)) => t.arg.as_deref().map_or(0, expr_ops),
         Some(N::AExpr(e)) => {
