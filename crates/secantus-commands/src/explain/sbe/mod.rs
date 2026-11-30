@@ -100,8 +100,9 @@ pub(crate) fn added_plan(uuid: &str, front: &Front, adds: &[Document]) -> Option
 
 /// The plan for `joins` (`$lookup` stages on `localField` / `foreignField`,
 /// in order) over `front`, a collection scan of the collection whose UUID
-/// is `uuid` (RM-683); `last`: nothing classic follows. `None` when it is
-/// outside what is built here.
+/// is `uuid` (RM-683), under the `$project` in front `projection`
+/// (RM-827); `last`: nothing classic follows. `None` when it is outside
+/// what is built here.
 pub(crate) fn lookup_plan(
     uuid: &str,
     front: &Front,
@@ -109,8 +110,9 @@ pub(crate) fn lookup_plan(
     last: bool,
     collation: Option<&secantus_core::collation::Collation>,
     sort: Option<&[(String, bool)]>,
+    projection: Option<&Document>,
 ) -> Option<Plan> {
-    lookup::build(uuid, front, joins, last, collation, sort)
+    lookup::build(uuid, front, joins, last, collation, sort, projection)
 }
 
 /// The plan mongod builds over a collection that does not exist.

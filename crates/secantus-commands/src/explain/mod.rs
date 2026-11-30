@@ -2743,23 +2743,44 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
             } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
                 let sort = sorted_scan(s, &plan);
-                t.docs(storage)
-                    .ok()
-                    .and_then(|local| {
+                // A `$project` in front, not the fields later stages read.
+                let projection = s
+                    .projection
+                    .as_ref()
+                    .filter(|p| s.projection_stage.is_some() && !p.is_empty())
+                    .map(dotted_projection);
+                let projection = projection.as_ref();
+                // mongod leaves one that computes a field to the pipeline
+                // behind a skip or limit, and the `$lookup` with it.
+                let computes =
+                    projection.is_some_and(|p| p.values().any(|v| !matches!(v, Bson::Boolean(_))));
+                if computes && (s.skip > 0 || s.limit > 0) {
+                    None
+                } else {
+                    t.docs(storage).ok().and_then(|local| {
                         let disk =
                             !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
-                        lookup_joins(ctx, &front.lookups, local, disk, collation.as_ref())
-                    })
-                    .and_then(|joins| {
-                        sbe::lookup_plan(
-                            &uuid,
-                            &on,
-                            &joins,
-                            last,
+                        lookup_joins(
+                            ctx,
+                            &front.lookups,
+                            local,
+                            disk,
                             collation.as_ref(),
-                            sort.as_deref(),
+                            projection,
                         )
                     })
+                }
+                .and_then(|joins| {
+                    sbe::lookup_plan(
+                        &uuid,
+                        &on,
+                        &joins,
+                        last,
+                        collation.as_ref(),
+                        sort.as_deref(),
+                        projection,
+                    )
+                })
             } else {
                 None
             }
@@ -3402,9 +3423,13 @@ fn sbe_front(
     };
     // A `$lookup` is built under a collation (RM-839); a `$group` is not.
     // A `$lookup` sorts under it as a `find` does (RM-827).
-    let plain = ((group.is_some() && pushed == 1 && collation.is_none() && s.sort.is_none())
+    // It is built over a `$project` too (RM-827).
+    let plain = ((group.is_some()
+        && pushed == 1
+        && collation.is_none()
+        && s.sort.is_none()
+        && s.projection_stage.is_none())
         || !lookups.is_empty())
-        && s.projection_stage.is_none()
         && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
         pushed,
@@ -3423,13 +3448,14 @@ fn sbe_front(
 /// index is collated otherwise than the query (RM-840); `None` for one this
 /// server has not built, such as a spec whose names are not plain strings.
 /// `collation` is the query's: an index is seeked only when its collation
-/// is the query's (RM-839).
+/// is the query's (RM-839). `projection` is the `$project` in front.
 fn lookup_joins(
     ctx: &CommandContext,
     specs: &[Document],
     local_docs: &[Document],
     allow_disk_use: bool,
     collation: Option<&Collation>,
+    projection: Option<&Document>,
 ) -> Option<Vec<sbe::Join>> {
     let storage = ctx.storage().ok()?;
     let db = &ctx.db_name;
@@ -3483,11 +3509,23 @@ fn lookup_joins(
         // The seeks are made of KeyStrings: a local key the encoder cannot
         // write (a regex that is not UTF-8) is out of what is built here, as is a local
         // field an earlier join's `as` has written.
+        // A field the `$project` renames is read from the one it names.
+        let (root, below) = match local.split_once('.') {
+            Some((root, below)) => (root, Some(below)),
+            None => (local, None),
+        };
+        let source = match projection.and_then(|p| p.get_str(root).ok()) {
+            Some(from) => {
+                let from = from.trim_start_matches('$');
+                below.map_or(from.to_string(), |b| format!("{from}.{b}"))
+            }
+            None => local.to_string(),
+        };
         let hashed = index
             .as_ref()
             .is_some_and(|ix| ix.key.values().next().and_then(Bson::as_str) == Some("hashed"));
         if index.as_ref().is_some_and(|ix| ix.seekable)
-            && (!hashed && !sbe::seekable_keys(local_docs, local)
+            && (!hashed && !sbe::seekable_keys(local_docs, &source)
                 || specs.iter().take_while(|s| *s != spec).any(|s| {
                     s.get_str("as").is_ok_and(|a| {
                         local == a || local.strip_prefix(a).is_some_and(|r| r.starts_with('.'))
@@ -3515,7 +3553,7 @@ fn lookup_joins(
                 // any local key can be written.
                 match &index {
                     Some(_) if hashed => dynamic = true,
-                    Some(_) if !sbe::seekable_keys(local_docs, local) => return None,
+                    Some(_) if !sbe::seekable_keys(local_docs, &source) => return None,
                     Some(_) => dynamic = true,
                     None => nested = true,
                 }
@@ -4602,6 +4640,25 @@ fn sort_keys(d: &Document) -> Option<Vec<(String, bool)>> {
             _ => None,
         })
         .collect()
+}
+
+/// `spec`, a projection as a pipeline lists it (`{a: {b: true}}`), with
+/// each path named by its dots (`{"a.b": true}`), as a `find` names it.
+fn dotted_projection(spec: &Document) -> Document {
+    let mut out = Document::new();
+    for (name, value) in spec {
+        match value {
+            Bson::Document(d) if d.keys().next().is_some_and(|k| !k.starts_with('$')) => {
+                for (below, v) in dotted_projection(d) {
+                    out.insert(format!("{name}.{below}"), v);
+                }
+            }
+            _ => {
+                out.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    out
 }
 
 /// The keys of the query's sort when the plan is a blocking `SORT` over a
