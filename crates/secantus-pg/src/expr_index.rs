@@ -73,6 +73,9 @@ impl ExprIndex {
                 return Ok(None);
             }
         }
+        // Every expression is computed, as `FormIndexDatum` does: one after a
+        // NULL may still error (RP-1458).
+        let mut no_key = false;
         let mut values = Vec::with_capacity(self.exprs.len());
         for (e, bpchar) in self.exprs.iter().zip(&self.bpchar) {
             let v = secantus_pgplan::apply_row_expr(e, row).map_err(|e| PgHandler::err(&e))?;
@@ -80,10 +83,11 @@ impl ExprIndex {
                 Bson::String(s) if *bpchar => Bson::String(s.trim_end_matches(' ').to_string()),
                 v => v,
             };
-            if v == Bson::Null && !self.nulls_not_distinct {
-                return Ok(None);
-            }
+            no_key |= v == Bson::Null && !self.nulls_not_distinct;
             values.push(v);
+        }
+        if no_key {
+            return Ok(None);
         }
         Ok(Some(match values.len() {
             1 => values.remove(0),
@@ -107,44 +111,66 @@ impl PgHandler {
             .map_err(|e| Self::storage_err("could not list the indexes", e))?;
         let mut out = Vec::new();
         for ix in indexes.iter() {
-            let Some((exprs, keys)) = Self::index_expressions(ix) else {
-                continue;
-            };
-            let name = ix.get_str("name").unwrap_or_default().to_string();
-            FIELDS.with(|f| {
-                f.borrow_mut().insert(
-                    Self::expression_index_field(&name),
-                    (name.clone(), keys.clone()),
-                )
-            });
-            let planned = exprs
-                .iter()
-                .map(|e| secantus_pgplan::plan_check_expression(e, def).map_err(|e| Self::err(&e)))
-                .collect::<PgWireResult<Vec<_>>>()?;
-            let bpchar = exprs
-                .iter()
-                .zip(&planned)
-                .map(|(sql, e)| is_bpchar_key(def, sql, e))
-                .collect();
-            let predicate = ix
-                .get_str("sqlPredicate")
-                .ok()
-                .or_else(|| {
-                    ix.get_document("options")
-                        .ok()
-                        .and_then(|o| o.get_str("sqlPredicate").ok())
-                })
-                .map(|p| secantus_pgplan::plan_check_expression(p, def).map_err(|e| Self::err(&e)))
-                .transpose()?;
-            out.push(ExprIndex {
-                field: Self::expression_index_field(&name),
-                exprs: planned,
-                bpchar,
-                predicate,
-                nulls_not_distinct: crate::nulls_not_distinct(ix),
-            });
+            out.extend(Self::plan_expr_index(def, ix)?);
         }
         Ok(out)
+    }
+
+    /// The index `ix` describes, planned; `None` for one without expressions.
+    fn plan_expr_index(def: &TableDef, ix: &Document) -> PgWireResult<Option<ExprIndex>> {
+        let Some((exprs, keys)) = Self::index_expressions(ix) else {
+            return Ok(None);
+        };
+        let name = ix.get_str("name").unwrap_or_default().to_string();
+        FIELDS.with(|f| {
+            f.borrow_mut().insert(
+                Self::expression_index_field(&name),
+                (name.clone(), keys.clone()),
+            )
+        });
+        let planned = exprs
+            .iter()
+            .map(|e| secantus_pgplan::plan_check_expression(e, def).map_err(|e| Self::err(&e)))
+            .collect::<PgWireResult<Vec<_>>>()?;
+        let bpchar = exprs
+            .iter()
+            .zip(&planned)
+            .map(|(sql, e)| is_bpchar_key(def, sql, e))
+            .collect();
+        let predicate = ix
+            .get_str("sqlPredicate")
+            .ok()
+            .or_else(|| {
+                ix.get_document("options")
+                    .ok()
+                    .and_then(|o| o.get_str("sqlPredicate").ok())
+            })
+            .map(|p| secantus_pgplan::plan_check_expression(p, def).map_err(|e| Self::err(&e)))
+            .transpose()?;
+        Ok(Some(ExprIndex {
+            field: Self::expression_index_field(&name),
+            exprs: planned,
+            bpchar,
+            predicate,
+            nulls_not_distinct: crate::nulls_not_distinct(ix),
+        }))
+    }
+
+    /// Compute the key of every row of `def` for the index `ix` describes,
+    /// which is not made yet: the first that errors is the build's error.
+    pub(crate) fn check_expr_keys(&self, def: &TableDef, ix: &Document) -> PgWireResult<()> {
+        let Some(index) = Self::plan_expr_index(def, ix)? else {
+            return Ok(());
+        };
+        let rows = self
+            .storage
+            .find_matching(self.db(), &def.name, &Document::new())
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows {
+            let row = decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            index.value(&row)?;
+        }
+        Ok(())
     }
 
     /// Set (or clear) every expression index's field on `row`.
