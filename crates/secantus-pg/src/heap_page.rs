@@ -442,6 +442,38 @@ impl Heap {
         self.prunable.insert(b);
     }
 
+    /// The transaction that inserted the tuple at `ctid` (of `len`) rolled
+    /// back: it is dead whatever the horizon. As in PostgreSQL the page's
+    /// prune xid is not set (`heap_insert` sets none), so the tuple waits
+    /// for a prune something else on its page calls for.
+    pub(crate) fn abort_insert(&mut self, ctid: i64, len: u32) {
+        let Some((b, off)) = untid(ctid) else {
+            return;
+        };
+        let Some(page) = self.pages.get_mut(b as usize) else {
+            return;
+        };
+        if off == 0 || off > page.nlp {
+            return;
+        }
+        match page.lps.get_mut(&off) {
+            Some(Lp::Normal(t)) => t.xmin_aborted = true,
+            Some(_) => {}
+            None => {
+                page.lps.insert(
+                    off,
+                    Lp::Normal(Tuple {
+                        len,
+                        heap_only: false,
+                        hot_next: None,
+                        xmax: None,
+                        xmin_aborted: true,
+                    }),
+                );
+            }
+        }
+    }
+
     /// `heap_update`: the tuple at `old` (of `old_len`) marked by `xid`,
     /// and its new version of `len` placed -- on the old page while it fits
     /// there, a heap-only tuple of a HOT chain when `hot` (no indexed

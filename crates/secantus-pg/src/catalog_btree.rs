@@ -661,6 +661,7 @@ impl PgHandler {
                     if let Some(h) = HeapView::new(store, db, table) {
                         stats.pages(table, 0..i64::from(h.blocks()), capacity);
                     }
+                    crate::catalog_places::read(store, db, table, None);
                     continue;
                 }
                 PageScan::Index(index, key) => (index, key, None, None),
@@ -708,6 +709,7 @@ impl PgHandler {
             }
             stats.pages(index, blocks, capacity);
             if let (false, Some(table)) = (heap.is_empty(), table) {
+                crate::catalog_places::read(store, db, table, Some(&heap));
                 stats.pages(table, heap, capacity);
             }
         }

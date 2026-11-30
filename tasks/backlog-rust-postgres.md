@@ -1722,8 +1722,8 @@ a regression test.
       Backlog-ID: RP-290
       Verify: tests/backlog/test_rp_catalog_reads.py::test_gap[a statistics view]
 - [ ] **A catalog row DDL other than CREATE TABLE, VIEW or FUNCTION
-      writes counts no heap block** in `pg_statio_sys_tables`, nor does a
-      dead row's space take new rows. A catalog scan counts its index
+      writes counts no heap block** in `pg_statio_sys_tables`, nor does
+      any row DDL wrote after a restart. A catalog scan counts its index
       pages (`catalog_btree.rs`, from `pg15_catalog_indexes.txt`) and the
       heap blocks behind the rows it returns: `initdb`'s own
       (`pg15_catalog_heaps.txt`, `catalog_heap.rs`), and since 2026-11-25
@@ -1749,7 +1749,15 @@ a regression test.
       `relhasrules` makes), and CREATE FUNCTION's `pg_proc` row; a DROP
       (or a CASCADE) of either leaves them dead (regression tests
       `test_a_views_and_a_functions_rows_are_read_from_the_heap` and
-      `test_the_tenth_cycles_rows_read_what_the_firsts_do`).
+      `test_the_tenth_cycles_rows_read_what_the_firsts_do`). Since
+      2026-11-30 a dead row's space takes new rows: a DROP marks its rows
+      with its xid, its transaction's end settles them, and a read of
+      their page prunes it (`heap_page_prune_opt`, the user tables'
+      `heap_page.rs` model) -- a counted catalog scan's, or one of the
+      DDL's own reads that PostgreSQL 15.20's WAL order showed
+      (regression tests `test_a_dead_rows_space_takes_new_rows` and
+      `catalog_places.rs`'s crate tests, which hold `pg_type`'s last page
+      to PostgreSQL's after each of 20 cycles).
       **Decided** (Joe, 2026-11-01): option A, the full model, landed as a
       sequence of PRs, this item open until the last. Remaining:
       - every other DDL's rows: GRANT's out-of-line `relacl` update (217
@@ -1771,24 +1779,29 @@ a regression test.
         only `initdb`'s tuples and are shared by every database (a scan's
         leaf pages are read over `initdb`'s tree), with a non-HOT update's
         new version and entries, and VACUUM's removal of dead ones;
-      - a dead row's space: on-access pruning (`heap_page_prune_opt`) and
-        VACUUM do not free it, so each cycle of DDL in a database puts
-        its rows after the last cycle's, where PostgreSQL puts them in the
-        space pruning gave back. After 20 cycles of the module's DDL in
-        one database PostgreSQL 15.20's `pg_class` and `pg_type` are 14 and
-        15 blocks, as after one; here 16 and 18, and 26 and 23 after 60
-        (`test_a_dead_rows_space_takes_new_rows`). The `heap_page.rs`
-        model a user table's heap uses has the pruning (`prune_opt`,
-        `delete`); the catalog heaps only mark a dropped row dead. The
-        tenth-cycle `pg_attribute` difference RP-1111 found was the
-        unplaced view's and function's rows, not this. Also, a scan never meets a dead
-        row's entry (it reads as killed at once, where PostgreSQL's first
-        scan reads its block before `_bt_killitems`); a ROLLBACK TO
-        SAVEPOINT past a CREATE TABLE keeps its rows live;
+      - the rest of pruning: the DDL reads the model leaves out prune
+        nothing, so a page can be pruned later in a cycle than
+        PostgreSQL prunes it. One is known from the WAL and not
+        identified: a read of `pg_type` after CREATE VIEW's array type
+        row and before its `pg_depend` row (cycle 10 of the module's DDL;
+        the page is PostgreSQL's again by the cycle's end). A backtrace
+        of `heap_page_prune` would name it, which needs a debugger (off
+        on this Mac). Scans are walked only while `track_counts` is on,
+        so with it off only DDL's own reads prune. VACUUM does not free
+        a pruned row's line pointer. A counted scan that meets a dead
+        row's entry counts no block for it and kills nothing (only the
+        DDL's lookups do), where PostgreSQL's first scan reads its block
+        before `_bt_killitems`; a ROLLBACK TO SAVEPOINT past a CREATE
+        TABLE keeps its rows live. Which `pg_class` pages four or five
+        cycles of DDL write is no test of any of this: PostgreSQL 15.20
+        with autovacuum on gave two answers in two runs of each
+        (2026-11-30), one of them this server's;
       - a restart: the places are kept in memory, so after one the rows
         read as unplaced again (a row returned beyond the placed ones is
         fetched as a block of its own by an index-only scan, and counts no
-        block in a plain one); and the template a CREATE DATABASE copies
+        block in a plain one;
+        `test_a_placed_row_is_read_from_the_heap_after_a_restart`); and
+        the template a CREATE DATABASE copies
         is always `initdb`'s.
       Also open: the shared buffer pool keys a page by relation oid and
       block, not database, so two databases' copies of one catalog share
@@ -1803,7 +1816,7 @@ a regression test.
       blocks, not 56; `pg_class`, `pg_type`, `pg_index` and `pg_database`
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_dead_rows_space_takes_new_rows
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
 - [ ] **A stats snapshot outlives its transaction once the session has
       made a function.** Under the default `stats_fetch_consistency =
       cache`, a session that has run `CREATE FUNCTION` (SQL or PL/pgSQL)
@@ -3751,18 +3764,23 @@ Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1230.py`, whose expected
 answers all pass on that cluster.
 
-- [ ] **A transaction takes its xid only from a row write.** On PostgreSQL
-      15.19 DDL (`CREATE TABLE`, `COMMENT`, ...), `nextval`, a row lock
-      (`SELECT ... FOR UPDATE`) and an ACCESS EXCLUSIVE table lock each
-      assign one, at the first change; here none does, so
-      `txid_current_if_assigned()` is null after them and the DEBUG5
+- [ ] **A transaction takes its xid only from a row write or a placed
+      catalog row.** On PostgreSQL 15.19 DDL (`CREATE TABLE`, `COMMENT`,
+      ...), `nextval`, a row lock (`SELECT ... FOR UPDATE`) and an ACCESS
+      EXCLUSIVE table lock each assign one, at the first change; here,
+      of these, only DDL whose catalog rows are placed does, since
+      2026-11-30 (`catalog_places.rs`, RP-291: making or dropping a
+      table, a view, a function or a database; regression test
+      `test_ddl_that_writes_a_placed_catalog_row_takes_an_xid`). After
+      the rest `txid_current_if_assigned()` is null and the DEBUG5
       trace prints 0. The other way round, a write in a block that
       touches no row (and a COPY that fails on its first) takes none
       there and one here: `wait_for_table_locks` assigns it as the
       statement starts, for `pg_locks`. `xids::assign` already gives the
-      innermost subtransaction's; what is missing is calling it where a
-      catalog row is written (not per statement: `CREATE TABLE IF NOT
-      EXISTS` of a table that exists takes none).
+      innermost subtransaction's; what is missing is calling it where
+      any other catalog row is written (`xids::catalog_writer`; not per
+      statement: `CREATE TABLE IF NOT EXISTS` of a table that exists
+      takes none).
       Verify: tests/backlog/test_rp_found_rp1230.py::test_a_transaction_takes_its_xid_at_its_first_change
       Backlog-ID: RP-1418
 

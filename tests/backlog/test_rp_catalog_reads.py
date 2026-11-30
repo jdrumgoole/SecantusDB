@@ -2629,7 +2629,7 @@ def test_the_tenth_cycles_rows_read_what_the_firsts_do(rust_pg: Any) -> None:
     assert got == EXPECTED_CATALOG_BLOCKS
 
 
-# RP-291, what is left of it: a dead row's space. PostgreSQL prunes the
+# RP-291: a dead row's space. PostgreSQL prunes the
 # rows a DROP left dead (`heap_page_prune_opt`, when a later scan meets
 # them) and puts new rows in that space again, so a catalog's heap stops
 # growing: after 20 cycles of the module's DDL in one database, and the
@@ -2637,8 +2637,10 @@ def test_the_tenth_cycles_rows_read_what_the_firsts_do(rust_pg: Any) -> None:
 # and one of `pg_type` 15, as after one cycle (a private PostgreSQL 15.20
 # cluster, 2026-11-26, set up as `EXPECTED_CLEARED_VM_BLOCKS` was; its
 # `pg_class` and `pg_type` heaps are 15.19's page for page, its
-# `pg_attribute` is not, so that is left out). The model never frees that
-# space, so each cycle's rows go after the last cycle's: 16 and 18 blocks.
+# `pg_attribute` is not, so that is left out). The model never freed that
+# space, so each cycle's rows went after the last cycle's: 16 and 18
+# blocks. `catalog_places.rs`'s `pg_types_page_is_postgresqls_after_each_
+# cycle_of_ddl` holds `pg_type`'s last page to PostgreSQL's, cycle by cycle.
 DEAD_SPACE_CYCLES = 21
 
 DEAD_SPACE_STEPS = [
@@ -2651,13 +2653,46 @@ DEAD_SPACE_STEPS = [
 ]
 
 
-@pytest.mark.backlog("RP-291")
+@pytest.mark.backlog_fixed("RP-291")
 def test_a_dead_rows_space_takes_new_rows(rust_pg: Any) -> None:
     """PostgreSQL 15.20: twenty cycles of DDL in one database leave
     `pg_class` and `pg_type` as long as one does, because pruning gave the
-    dead rows' space back to the cycles after."""
+    dead rows' space back to the cycles after. Nothing pruned a catalog's
+    pages, and they grew to 16 and 18 blocks."""
     got = after_ddl_cycles(_dsn(rust_pg), DEAD_SPACE_CYCLES, DEAD_SPACE_STEPS)
     assert got[1] == {"pg_class": 14, "pg_type": 15}
+
+
+# RP-291, part of what is left of it: a restart.
+RESTART_DB = "rp291_restart"
+
+
+@pytest.mark.backlog("RP-291")
+def test_a_placed_row_is_read_from_the_heap_after_a_restart(tmp_path: Any) -> None:
+    """PostgreSQL 15.20 (a private cluster restarted with `pg_ctl`, twice,
+    2026-11-30): after a restart and the module's WARM, a new session's
+    first use of its view and its function reads the blocks it read before
+    (`EXPECTED_OTHER_DDL_BLOCKS`). Here the rows' places are kept in memory,
+    so neither the view's `pg_rewrite` row nor the function's `pg_proc` row
+    is read from the heap."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    def run(dsn: str, group: list[str]) -> None:
+        with _connect(dsn, f"w:{RESTART_DB}") as c:
+            for s in group:
+                c.execute(s)
+
+    with _Server(tmp_path) as server:
+        with psycopg.connect(_dsn(server) + " dbname=postgres", autocommit=True) as c:
+            c.execute(f"create database {RESTART_DB}")
+        run(_dsn(server), SETUP)
+        run(_dsn(server), WARM)
+    with _Server(tmp_path) as server:
+        run(_dsn(server), WARM)
+        got = _block_deltas(
+            _dsn(server), OTHER_DDL_STEPS, "pg_stat_sys_tables", "relid", False, RESTART_DB
+        )
+    assert got[1:] == EXPECTED_OTHER_DDL_BLOCKS
 
 
 # RP-935 (fixed): the index a catalog read directly is scanned through, and how
