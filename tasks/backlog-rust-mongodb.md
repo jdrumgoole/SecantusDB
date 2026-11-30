@@ -2127,32 +2127,6 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **RUST MongoDB server: the Boolean simplifier differs from mongod's
-      on about 0.3 percent of random trees, and on nested `$nor`.** The
-      simplifier (`crates/secantus-commands/src/explain/simplify.rs`, RM-774)
-      is built from what mongod 8.2.11 was measured to do -- a DNF and
-      Quine-McCluskey at every node (no Petrick: a term a merge made does
-      not absorb its neighbours, except after an `$and`'s product), the
-      common predicates of an `$and`'s terms taken out, the result kept
-      only if smaller -- not from a port of
-      `query/boolean_simplification/`, which is not on this box. A seeded
-      run of 4,000 random `$and` / `$or` trees over nine predicates differs
-      on 13 (the smallest are the gap tests), and one with nested `$nor`
-      on about 1 in 140: mongod keeps a `b` a merge here removes, simplifies
-      a contained `$or` in its `$and`'s context where this server does not,
-      and does not simplify a tree whose `$nor` holds a contradiction this
-      server folds. The residue points at a rule not yet found (how a
-      negated node is converted, and what its size counts), not at noise.
-      Reproduce with `tests/mongod_live/test_boolean_simplifier.py`'s
-      random run at other seeds (2026-11-24, found working RM-774). The
-      smallest such case: mongod keeps `{$nor: [{$and: [a, b]}], c: 1}`
-      (and `{a: {$not: {$lt: 9, $gt: 3}}, b: 1}`, which parses to that
-      shape) as it is, where this server turns the `$nor` into an `$or` of
-      `$not`s. Counting a `$not` leaf as two nodes fixes these two and makes
-      the seeded fuzz worse (11 -> 52 of 1,500 with `$nor`), so it is not
-      the rule (2026-11-26, working RM-660).
-      Verify: tests/backlog/test_rm_found_2026_11_24_rm774.py::test_a_random_tree_is_simplified_as_mongod_does
-      Backlog-ID: RM-778
 - [ ] **Two `$or`s in one `$and` are planned through the first only.**
       mongod 8.2.11 plans `{$and: [{$or: [{a: 1}, {b: 2}]}, {$or: [{c: 3},
       {d: 4}]}]}` over `a_1`, `b_1`, `c_1` and `d_1` through either `$or`
