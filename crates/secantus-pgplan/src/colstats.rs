@@ -1215,17 +1215,29 @@ pub fn clauselist(clauses: &[(&Column, Op, Vec<u8>)]) -> Option<f64> {
 /// comparisons with a constant (an `IN` list, a null test, an `OR`) --
 /// multiplied in as they are.
 pub fn clauselist_with(clauses: &[(&Column, Op, Vec<u8>)], others: &[f64]) -> Option<f64> {
+    let sels = clauses
+        .iter()
+        .map(|(col, op, key)| Some((*col, *op, col.clause_sel(*op, key)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(clauselist_of(&sels, others))
+}
+
+/// `clauselist_with` over comparisons whose own selectivities are known:
+/// a comparison with a value unknown at plan time (`non_const_sel`) pairs
+/// with a column's other bounds as one with a constant does, its operand
+/// being pseudoconstant (RP-440).
+pub fn clauselist_of(clauses: &[(&Column, Op, f64)], others: &[f64]) -> f64 {
     match (clauses, others) {
-        ([(col, op, key)], []) => return col.clause_sel(*op, key),
-        ([], [only]) => return Some(*only),
+        ([(_, _, s)], []) => return *s,
+        ([], [only]) => return *only,
         _ => {}
     }
     let mut s1: f64 = others.iter().product();
     // (column, lobound, hibound), newest first as `addRangeClause` links
     // them.
     let mut ranges: Vec<(&Column, Option<f64>, Option<f64>)> = Vec::new();
-    for (col, op, key) in clauses {
-        let s2 = col.clause_sel(*op, key)?;
+    for (col, op, s2) in clauses {
+        let s2 = *s2;
         let lower = match op {
             Op::Gt | Op::Ge => true,
             Op::Lt | Op::Le => false,
@@ -1263,12 +1275,36 @@ pub fn clauselist_with(clauses: &[(&Column, Op, Vec<u8>)], others: &[f64]) -> Op
             (None, None) => 1.0,
         };
     }
-    Some(s1)
+    s1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bound whose value is unknown at plan time pairs with the column's
+    /// other bound: `a > $0 and a < 100` selects `DEFAULT_RANGE_INEQ_SEL`,
+    /// 5 of 1000 rows on PostgreSQL 15.20, not a product (RP-440).
+    #[test]
+    fn an_unknown_bound_pairs_into_a_range() {
+        let col = Column {
+            stats: None,
+            unique: false,
+            boolean: false,
+            numeric: true,
+            ordered: true,
+            string: false,
+            c_collation: false,
+            actual: None,
+            pad: 0,
+            tuples: 1000.0,
+        };
+        let unknown = col.non_const_sel(Op::Gt);
+        assert_eq!(unknown, DEFAULT_INEQ_SEL);
+        let pair = [(&col, Op::Gt, unknown), (&col, Op::Lt, 0.099)];
+        assert_eq!(clauselist_of(&pair, &[]), DEFAULT_RANGE_INEQ_SEL);
+        assert_eq!(clauselist_of(&pair[..1], &[0.5]), 0.5 * unknown);
+    }
 
     #[test]
     fn distinct_stats_follow_the_track_list() {

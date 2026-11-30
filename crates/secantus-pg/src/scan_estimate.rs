@@ -104,6 +104,10 @@ pub(crate) struct PathWant {
     /// An ORDER BY's stored fields, in order and one direction: the index
     /// scans that return them in that order are priced too.
     pub order: Vec<String>,
+    /// Price an index scan in that order whose correlation is not
+    /// modelled at a correlation of 1, the least `cost_index` charges: a
+    /// floor, which shows only that the scan loses (RP-440).
+    pub floor: bool,
 }
 
 /// A user table's chosen scan and its presorted alternatives (RP-382).
@@ -5585,6 +5589,7 @@ impl PgHandler {
         let want = PathWant {
             limit: Some((count + sel.offset.max(0)) as f64),
             order: Vec::new(),
+            floor: false,
         };
         let (estimate, index, _) = self.upper_scan(&sel.table, &sel.filter, &fields, &want)?;
         Some((estimate, index, limit_estimate(estimate, sel.offset, count)))
@@ -6055,7 +6060,7 @@ impl PgHandler {
             return None;
         }
         match self
-            .user_paths(table, filter, fields, reads, &PathWant::default())?
+            .user_paths(table, filter, &[], fields, reads, &PathWant::default())?
             .chosen
         {
             Some(chosen) => Some(chosen),
@@ -6081,7 +6086,7 @@ impl PgHandler {
         let def = defs.iter().find(|d| d.name == table)?;
         let fields: Vec<String> = def.columns.iter().map(|c| c.field()).collect();
         Some(
-            self.user_paths(table, filter, &fields, &[], &PathWant::default())?
+            self.user_paths(table, filter, &[], &fields, &[], &PathWant::default())?
                 .chosen
                 .and_then(|(_, index)| index),
         )
@@ -6094,7 +6099,7 @@ impl PgHandler {
         fields: &[String],
         reads: &[String],
     ) -> Option<ScanEstimate> {
-        self.user_paths(table, filter, fields, reads, &PathWant::default())?
+        self.user_paths(table, filter, &[], fields, reads, &PathWant::default())?
             .chosen
     }
 
@@ -6118,24 +6123,30 @@ impl PgHandler {
         {
             return None;
         }
-        let mut path = self.user_paths(table, filter, fields, &[], want)?;
+        let mut path = self.user_paths(table, filter, &[], fields, &[], want)?;
         if path.chosen.is_none() {
             path.chosen = Some((self.user_seq_scan(table, filter, fields)?, None));
         }
         Some(path)
     }
 
+    /// The paths of one user table's scan through `filter` and its
+    /// comparisons with the outputs of `inits` (RP-440), as
+    /// [`Self::user_index_path`] describes them. A scan reading an
+    /// InitPlan is priced over a table never analysed too, from
+    /// PostgreSQL's defaults and an index correlation of 0.
     fn user_paths(
         &self,
         table: &str,
         filter: &Document,
+        inits: &[secantus_pgplan::InitPlan],
         fields: &[String],
         reads: &[String],
         want: &PathWant,
     ) -> Option<UserPath> {
         // With no WHERE only an ORDER BY makes an index worth a path
         // (`build_index_paths`' useful pathkeys, RP-1066).
-        if filter.is_empty() && want.order.is_empty() {
+        if filter.is_empty() && inits.is_empty() && want.order.is_empty() {
             return None;
         }
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
@@ -6147,13 +6158,30 @@ impl PgHandler {
             })
         };
         let pt = self.planner_table_lazy(table, &count)?;
-        let stats = pt.analyzed.as_ref()?;
+        let never = HashMap::new();
+        let stats = match &pt.analyzed {
+            Some(stats) => stats,
+            None if !inits.is_empty() => &never,
+            None => return None,
+        };
         let mut indexes = self.cost_indexes(table, &pt.def, count()? as u64);
-        let w = self.analyzed_where(
-            table, &pt.def, &pt.unique, stats, pt.tuples, filter, &indexes,
+        let w = self.analyzed_where_with(
+            table, &pt.def, &pt.unique, stats, pt.tuples, filter, inits, &indexes,
         )?;
+        // The columns a qual an index could take names. A coerced
+        // column's clause is never one, but the scan reads its column.
         let mut named = Vec::new();
         filter_fields(filter, &mut named)?;
+        let mut coerced = Vec::new();
+        for ip in inits {
+            let on_index = ip.coercion != secantus_pgplan::Coercion::Column
+                && ip.op != secantus_pgplan::colstats::Op::Ne;
+            if on_index && !named.contains(&ip.field) {
+                named.push(ip.field.clone());
+            } else if !on_index {
+                coerced.push(ip.field.clone());
+            }
+        }
         // Each index's name, by its key fields.
         let relations = self.index_relations();
         let name_of = |columns: &[String]| -> Option<String> {
@@ -6174,10 +6202,21 @@ impl PgHandler {
         };
         let index_sel = |f: &str| w.index_selectivity.get(f).copied();
         let correlations = Self::stats_correlations(&pt.def, stats);
+        let correlation_of = |f: &str| -> Option<Option<f64>> {
+            if pt.analyzed.is_none() {
+                return Some(Some(0.0));
+            }
+            correlations.get(f).copied()
+        };
         let leads: Vec<String> = indexes.iter().map(|ix| ix.field.clone()).collect();
         // The columns the scan reads: its output, its WHERE, and what a
         // computed select list reads.
-        let read: Vec<&String> = fields.iter().chain(named.iter()).chain(reads).collect();
+        let read: Vec<&String> = fields
+            .iter()
+            .chain(named.iter())
+            .chain(reads)
+            .chain(coerced.iter())
+            .collect();
         let mut serving: Vec<(String, costsize::Index)> = Vec::new();
         let mut index_only: Vec<bool> = Vec::new();
         // The indexes whose order is the ORDER BY's (`pathkeys_useful`):
@@ -6210,8 +6249,11 @@ impl PgHandler {
                             ordered.visible = pt.allvisfrac;
                         }
                         let lead = ordered.columns.first()?.clone();
-                        let c = correlations.get(&lead).copied().flatten()?;
-                        ordered.correlation = Some(if ordered.columns.len() > 1 {
+                        let c = match correlation_of(&lead)? {
+                            None if want.floor => 1.0,
+                            c => c?,
+                        };
+                        ordered.correlation = Some(if ordered.columns.len() > 1 && !want.floor {
                             c * 0.75
                         } else {
                             c
@@ -6284,7 +6326,7 @@ impl PgHandler {
             // A correlation measured in an order not modelled (text) is
             // unknown: the scan is priced only where it does not matter
             // (`costsize::Index::correlation`, RP-1070).
-            let c = *correlations.get(&lead)?;
+            let c = correlation_of(&lead)?;
             ix.correlation = c.map(|c| if ix.columns.len() > 1 { c * 0.75 } else { c });
             if !ix.unique {
                 if let Some(Some((pages, height))) = self.dedup_index_size(table, ix) {
@@ -6439,21 +6481,22 @@ impl PgHandler {
                     let (c, bc) = (s + f * (t - s), bs + f * (bt - bs));
                     c < bc || (c == bc && (t < bt || (t == bt && s < bs)))
                 }
-                None => t < bt || (t == bt && s < bs),
+                // A path in a wanted order is kept beside one `add_path`
+                // finds fuzzily cheaper, and `set_cheapest` compares them
+                // exactly.
+                None if matches!(pick, Pick::Index(i)
+                    if presorted.iter().any(|(p, _)| p.columns == serving[i].1.columns)) =>
+                {
+                    t < bt || (t == bt && s < bs)
+                }
+                None => costsize::fuzzily_cheaper((s, t), (bs, bt)),
             };
             if better {
                 best = (pick, (s, t));
             }
         };
-        if let Some(b) = &bitmap {
-            consider(
-                Pick::Bitmap,
-                disable(
-                    costsize::bitmap_heap(&rel, b, &quals),
-                    !off("enable_bitmapscan"),
-                ),
-            );
-        }
+        // `create_index_paths` adds each plain index path, then the one
+        // bitmap heap path.
         for (i, (_, ix)) in serving.iter().enumerate() {
             match scan_cost(ix) {
                 Some(c) => consider(Pick::Index(i), disable(c, !off("enable_indexscan"))),
@@ -6470,6 +6513,15 @@ impl PgHandler {
                 }
                 None => {}
             }
+        }
+        if let Some(b) = &bitmap {
+            consider(
+                Pick::Bitmap,
+                disable(
+                    costsize::bitmap_heap(&rel, b, &quals),
+                    !off("enable_bitmapscan"),
+                ),
+            );
         }
         let (pick, (startup, total)) = best;
         let ordered: Vec<((f64, f64), ScanIndex)> = presorted
@@ -6537,7 +6589,7 @@ impl PgHandler {
                 }
             }
         };
-        let width = output_width(&pt.def, Some(stats), fields)?;
+        let width = output_width(&pt.def, pt.analyzed.as_ref(), fields)?;
         Some(UserPath {
             chosen: Some(((startup, total, rows, width), Some(index))),
             ordered,
@@ -6754,7 +6806,7 @@ impl PgHandler {
         &self,
         agg: &secantus_pgplan::Aggregate,
         tree: &mut explain::PlanNode,
-        param_quals: &[(String, secantus_pgplan::colstats::Op)],
+        param_quals: &[secantus_pgplan::InitPlan],
         init_cost: f64,
     ) {
         let Some(sub) = agg.sub.as_ref() else { return };
@@ -6804,13 +6856,36 @@ impl PgHandler {
         let Some(clause) = agg_clause_costs_of(&agg.items) else {
             return;
         };
-        let Some(scan) =
-            self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &clause.reads)
-        else {
+        let Some(reads) = stored_fields(sel, &clause.reads) else {
+            return;
+        };
+        // `preprocess_minmax_aggregates`: where an index gives each one's
+        // first row, every `min` and `max` an InitPlan of its own.
+        if agg.items.iter().all(|it| {
+            matches!(
+                it.func,
+                secantus_pgplan::AggFunc::Min | secantus_pgplan::AggFunc::Max
+            ) && it
+                .field
+                .as_ref()
+                .and_then(|f| stored_field(sel, f))
+                .is_some_and(|f| self.index_leads_with(&sel.table, &f))
+        }) {
+            return;
+        }
+        let Some(((scan, index, _), _)) = self.init_plan_scan_path(
+            &sel.table,
+            &sel.filter,
+            param_quals,
+            &reads,
+            &[],
+            &PathWant::default(),
+        ) else {
             return;
         };
         let (startup, total, rows, w) = plain_agg_estimate_of(scan, &clause);
         let mut scan_node = tree.children[0].children.remove(0);
+        explain::scan_path_node(&mut scan_node, index, &sel.table);
         scan_node.estimate = Some(scan);
         tree.children[0] = scan_node;
         tree.estimate = Some((startup + init_cost, total + init_cost, rows, w));
@@ -6828,16 +6903,18 @@ impl PgHandler {
     /// returns its value rather than the columns it reads, the output
     /// target prices it again once a group, and `estimate_num_groups`
     /// counts the groups of the columns it reads.
-    /// The same limits as the grouped count without an InitPlan: no index
-    /// on the table, each key projected once, and few enough groups that
-    /// the hash table fits `hash_mem`. The keys are qualified, as the
+    /// The scan is the path PostgreSQL keeps ([`Self::init_plan_scan_path`]),
+    /// and an index scan in the keys' order competes as a GroupAggregate's
+    /// input. Each key must be projected once, and the groups few enough
+    /// that the hash table fits `hash_mem`; a GroupAggregate is not drawn.
+    /// The keys are qualified, as the
     /// InitPlan lengthens the range table.
     fn init_plan_grouped_aggs(
         &self,
         agg: &secantus_pgplan::Aggregate,
         sel: &secantus_pgplan::Select,
         tree: &mut explain::PlanNode,
-        param_quals: &[(String, secantus_pgplan::colstats::Op)],
+        param_quals: &[secantus_pgplan::InitPlan],
         init_cost: f64,
     ) {
         use secantus_pgplan::OutputCol;
@@ -6862,6 +6939,30 @@ impl PgHandler {
             .iter()
             .any(|ix| ix.table.name == sel.table);
         let keys = &agg.group_by;
+        // Each bare key's stored field.
+        let stored = |k: &secantus_pgplan::GroupKey| stored_field(sel, &k.field);
+        // Over an indexed table, a key the WHERE may fix by an equality
+        // (no pathkey, `pathkey_is_redundant`), or an expression among the
+        // keys beside an index that leads with the first (an Incremental
+        // Sort), is not modelled.
+        let declined = indexed && {
+            let mut named = Vec::new();
+            filter_fields(&sel.filter, &mut named).is_none()
+                || keys.iter().any(|k| {
+                    k.expr.is_none()
+                        && stored(k).is_none_or(|f| {
+                            named.contains(&f)
+                                || param_quals.iter().any(|q| {
+                                    q.field == f && q.op == secantus_pgplan::colstats::Op::Eq
+                                })
+                        })
+                })
+                || (keys.iter().any(|k| k.expr.is_some())
+                    && keys
+                        .first()
+                        .and_then(stored)
+                        .is_some_and(|f| self.index_leads_with(&sel.table, &f)))
+        };
         let same =
             |a: &secantus_pgplan::GroupKey, b: &secantus_pgplan::GroupKey| match (&a.expr, &b.expr)
             {
@@ -6870,7 +6971,7 @@ impl PgHandler {
                 _ => false,
             };
         if !(shaped
-            && !indexed
+            && !declined
             && !keys.is_empty()
             && (1..keys.len()).all(|i| !keys[..i].iter().any(|k| same(k, &keys[i])))
             && (0..keys.len()).all(projected)
@@ -6900,10 +7001,11 @@ impl PgHandler {
         for k in keys {
             match &k.expr {
                 None => {
-                    plain.push(k.field.clone());
-                    if !vars.contains(&k.field) {
-                        vars.push(k.field.clone());
+                    let Some(field) = stored(k) else { return };
+                    if !vars.contains(&field) {
+                        vars.push(field.clone());
                     }
+                    plain.push(field);
                     printed.push(format!("{alias}.{}", k.field));
                 }
                 Some(e @ secantus_pgplan::ColumnExpr::Row { fields, .. }) => {
@@ -6918,8 +7020,11 @@ impl PgHandler {
                     key_cost += cost;
                     key_width += width;
                     for (_, f, _) in fields {
-                        if !vars.contains(f) {
-                            vars.push(f.clone());
+                        let Some(f) = stored_field(sel, f) else {
+                            return;
+                        };
+                        if !vars.contains(&f) {
+                            vars.push(f);
                         }
                     }
                     printed.push(text);
@@ -6928,17 +7033,36 @@ impl PgHandler {
             }
         }
         let mut fields = plain.clone();
-        for f in &clause.reads {
-            if !fields.contains(f) {
-                fields.push(f.clone());
+        let Some(reads) = stored_fields(sel, &clause.reads) else {
+            return;
+        };
+        for f in reads {
+            if !fields.contains(&f) {
+                fields.push(f);
             }
         }
-        let (Some(mut scan), Some(keyed)) = (
-            self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &fields),
+        // The index scans already in the keys' order, each a GroupAggregate
+        // straight over it.
+        let want = PathWant {
+            limit: None,
+            order: if plain.len() == keys.len() {
+                plain.clone()
+            } else {
+                Vec::new()
+            },
+            floor: false,
+        };
+        // One that wins, a floor or not, is a GroupAggregate.
+        let (Some(((mut scan, index, ordered), _)), Some(keyed)) = (
+            self.init_plan_scan_path(&sel.table, &sel.filter, param_quals, &fields, &vars, &want),
             self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &plain),
         ) else {
             return;
         };
+        let presorted: Vec<(f64, f64, f64)> = ordered
+            .iter()
+            .map(|((s, t), _)| (*s, t + key_cost * scan.2, scan.2))
+            .collect();
         scan.1 += key_cost * scan.2;
         scan.3 += key_width;
         let Some(groups) = self.distinct_groups_over(&sel.table, &sel.filter, &vars, Some(scan.2))
@@ -6949,13 +7073,14 @@ impl PgHandler {
         aggs.trans_per_tuple +=
             secantus_pgplan::costsize::CPU_OPERATOR_COST * f64::from(clause.arg_ops);
         if groups > 50_000.0
-            || secantus_pgplan::costsize::sorted_grouping_wins(
+            || secantus_pgplan::costsize::sorted_grouping_wins_over(
                 scan.1,
                 scan.2,
                 groups,
                 keys.len(),
                 Some(aggs),
                 false,
+                &presorted,
             )
         {
             return;
@@ -6972,6 +7097,7 @@ impl PgHandler {
         let total = total + key_cost * groups;
         let (rows, w) = (groups, keyed.3 + key_width + clause.width);
         let mut scan_node = tree.children[0].children.remove(0);
+        explain::scan_path_node(&mut scan_node, index, &sel.table);
         scan_node.estimate = Some(scan);
         tree.children[0] = scan_node;
         for d in tree.details.iter_mut().filter(|(k, _)| k == "Group Key") {
@@ -6987,7 +7113,7 @@ impl PgHandler {
         &self,
         table: &str,
         filter: &Document,
-        param_quals: &[(String, secantus_pgplan::colstats::Op)],
+        param_quals: &[secantus_pgplan::InitPlan],
         fields: &[String],
     ) -> Option<Estimate> {
         if !self
@@ -7001,34 +7127,68 @@ impl PgHandler {
         self.user_seq_scan_with(table, filter, fields, &[], &[], param_quals)
     }
 
-    /// `field`'s comparison with a value unknown at plan time
-    /// (`colstats::Column::non_const_sel`).
-    fn param_qual_selectivity(
+    /// The path PostgreSQL keeps for one user table's scan whose WHERE
+    /// compares columns with the outputs of `inits`, and with constants
+    /// (`filter`), as [`Self::upper_scan`] answers for `want`, before the
+    /// InitPlans' own cost (RP-440): a comparison of a bare column is an
+    /// index qual, its value fixed before the scan runs. `reads` are the
+    /// columns the scan reads but does not return. The last answer says
+    /// the index scans in `want`'s order are floors ([`PathWant::floor`]):
+    /// where one wins, the choice is not modelled. `None` where the scan's
+    /// own is not.
+    pub(crate) fn init_plan_scan_path(
         &self,
-        pt: &PlannerTable,
-        field: &str,
-        op: secantus_pgplan::colstats::Op,
-    ) -> Option<f64> {
-        let c = pt.def.columns.iter().find(|c| c.field() == field)?;
-        let measured = match pt.analyzed.as_ref().map(|a| a.get(field)) {
-            Some(Some(Some(a))) => Some((a.stats, a.slots.as_ref()?)),
-            Some(Some(None)) => return None,
-            _ => None,
+        table: &str,
+        filter: &Document,
+        inits: &[secantus_pgplan::InitPlan],
+        fields: &[String],
+        reads: &[String],
+        want: &PathWant,
+    ) -> Option<(UpperScan, bool)> {
+        let relations = self.index_relations();
+        let mut own = relations
+            .iter()
+            .filter(|ix| ix.table.name == table)
+            .peekable();
+        let seq = || self.init_plan_scan_estimate(table, filter, inits, fields);
+        if own.peek().is_none() {
+            return Some(((seq()?, None, Vec::new()), false));
+        }
+        // An index on an expression could take a coerced column's clause.
+        if own.any(|ix| ix.keys.contains(&0)) {
+            return None;
+        }
+        let paths = |want: &PathWant| self.user_paths(table, filter, inits, fields, reads, want);
+        let (path, floor) = match paths(want) {
+            Some(path) => (path, false),
+            None if want.order.is_empty() => return None,
+            None => {
+                let floor = PathWant {
+                    limit: want.limit,
+                    order: want.order.clone(),
+                    floor: true,
+                };
+                (paths(&floor)?, true)
+            }
         };
-        let base = c.pg_type.trim_start_matches("pg_catalog.");
-        let column = secantus_pgplan::colstats::Column {
-            stats: measured,
-            unique: pt.unique.iter().any(|u| u == field),
-            boolean: base == "bool",
-            numeric: false,
-            ordered: false,
-            string: false,
-            c_collation: false,
-            actual: None,
-            pad: 0,
-            tuples: pt.tuples,
+        let (estimate, index) = match path.chosen {
+            Some(chosen) => chosen,
+            None => (seq()?, None),
         };
-        Some(column.non_const_sel(op))
+        Some(((estimate, index, path.ordered), floor))
+    }
+
+    /// Whether an index of `table` leads with stored field `field`.
+    pub(crate) fn index_leads_with(&self, table: &str, field: &str) -> bool {
+        self.index_relations().iter().any(|ix| {
+            ix.table.name == table
+                && ix
+                    .keys
+                    .first()
+                    .and_then(|k| usize::try_from(*k).ok()?.checked_sub(1))
+                    .and_then(|i| ix.table.columns.get(i))
+                    .is_some_and(|c| c.field() == field)
+        })
     }
 
     /// A user table's sequential scan whose WHERE is only array operators
@@ -7126,7 +7286,7 @@ impl PgHandler {
         fields: &[String],
         array_quals: &[secantus_pgplan::ArrayQual],
         expr_quals: &[secantus_pgplan::ExprQual],
-        param_quals: &[(String, secantus_pgplan::colstats::Op)],
+        param_quals: &[secantus_pgplan::InitPlan],
     ) -> Option<Estimate> {
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
         let count = || {
@@ -7137,7 +7297,24 @@ impl PgHandler {
             })
         };
         let pt = self.planner_table_lazy(table, &count)?;
-        let (sel, quals) = self.where_selectivity(table, &pt, filter, &count)?;
+        let (sel, quals) = if param_quals.is_empty() {
+            self.where_selectivity(table, &pt, filter, &count)?
+        } else {
+            let never = HashMap::new();
+            let stats = pt.analyzed.as_ref().unwrap_or(&never);
+            let indexes = self.cost_indexes(table, &pt.def, count()? as u64);
+            let w = self.analyzed_where_with(
+                table,
+                &pt.def,
+                &pt.unique,
+                stats,
+                pt.tuples,
+                filter,
+                param_quals,
+                &indexes,
+            )?;
+            (w.selectivity, w.quals)
+        };
         let mut quals = with_in_lengths(quals);
         let mut sel = sel;
         for q in array_quals {
@@ -7155,11 +7332,6 @@ impl PgHandler {
                     costsize::Qual::Filter(f64::from(q.operators)),
                 ));
             }
-        }
-        for (field, op) in param_quals {
-            sel *= self.param_qual_selectivity(&pt, field, *op)?;
-            // The comparison; the parameter it reads costs nothing.
-            quals.push((field.clone(), costsize::Qual::Filter(1.0)));
         }
         let width = output_width(&pt.def, pt.analyzed.as_ref(), fields)?;
         let rel = costsize::Rel {
@@ -9091,6 +9263,20 @@ pub(crate) fn column_expr_cost(e: &secantus_pgplan::ColumnExpr) -> Option<(u32, 
     }
     let (ops, _) = row_expr_ops(expr, params.len())?;
     Some((ops, read))
+}
+
+/// The stored field behind the output column `name` of a FROM subquery
+/// `sel`: a primary key `a` is stored as `_id` (RP-440).
+fn stored_field(sel: &secantus_pgplan::Select, name: &str) -> Option<String> {
+    sel.columns
+        .iter()
+        .find(|(out, _)| out == name)
+        .map(|(_, field)| field.clone())
+}
+
+/// [`stored_field`] of each of `names`.
+fn stored_fields(sel: &secantus_pgplan::Select, names: &[String]) -> Option<Vec<String>> {
+    names.iter().map(|n| stored_field(sel, n)).collect()
 }
 
 /// A select list's cost and width beside its plain columns (RP-333):

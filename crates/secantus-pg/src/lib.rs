@@ -1299,6 +1299,13 @@ enum WhereClause {
     Pattern(String, String, bool, bool, bool),
     /// An `OR` of conjunctions.
     Or(Vec<Vec<WhereClause>>),
+    /// A column compared with an InitPlan's output, a value unknown at
+    /// plan time (RP-440), and which operand is coerced.
+    Param(
+        String,
+        secantus_pgplan::colstats::Op,
+        secantus_pgplan::Coercion,
+    ),
 }
 
 /// The conjunction a lowered WHERE holds (`lower_where`): `$and` arrays
@@ -1385,6 +1392,19 @@ fn has_sql_predicate(ix: &Document) -> bool {
             .is_ok_and(|o| o.contains_key("sqlPredicate"))
 }
 
+/// What a comparison with an InitPlan's output costs a row
+/// (`cost_qual_eval`): the operator, and the coercion's call; the
+/// parameter it reads costs nothing. `None` where the coercion is not
+/// modelled.
+fn param_operators(coercion: secantus_pgplan::Coercion) -> Option<f64> {
+    use secantus_pgplan::Coercion;
+    match coercion {
+        Coercion::None => Some(1.0),
+        Coercion::Column | Coercion::Param => Some(2.0),
+        Coercion::Unknown => None,
+    }
+}
+
 /// How many operators a conjunction costs a row (`cost_qual_eval`), each
 /// arm of an `OR` in it counted: `None` for a hashed list (nine or more
 /// values), whose startup is not modelled here.
@@ -1393,6 +1413,7 @@ fn clause_operators(items: &[WhereClause]) -> Option<f64> {
         .iter()
         .map(|c| match c {
             WhereClause::Cmp(..) => Some(1.0),
+            WhereClause::Param(_, _, coercion) => param_operators(*coercion),
             WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
             WhereClause::In(_, v) | WhereClause::NotIn(_, v) => Some(v.len() as f64 * 0.5),
             WhereClause::Null(..) => Some(0.0),
@@ -10271,9 +10292,33 @@ impl PgHandler {
         filter: &Document,
         indexes: &[secantus_pgplan::costsize::Index],
     ) -> Option<MeasuredWhere> {
+        self.analyzed_where_with(table, def, unique, stats, tuples, filter, &[], indexes)
+    }
+
+    /// [`Self::analyzed_where`] of a WHERE that also compares columns with
+    /// the outputs of `inits` (RP-440): each a clause of its own, an index
+    /// qual where its column is bare.
+    #[allow(clippy::too_many_arguments)]
+    fn analyzed_where_with(
+        &self,
+        table: &str,
+        def: &secantus_pgcatalog::TableDef,
+        unique: &[String],
+        stats: &HashMap<String, Option<AnalyzedColumn>>,
+        tuples: f64,
+        filter: &Document,
+        inits: &[secantus_pgplan::InitPlan],
+        indexes: &[secantus_pgplan::costsize::Index],
+    ) -> Option<MeasuredWhere> {
         use secantus_pgplan::colstats::{self, Op};
         use secantus_pgplan::costsize::Qual;
-        let clauses = where_clauses(filter)?;
+        use secantus_pgplan::Coercion;
+        let mut clauses = where_clauses(filter)?;
+        clauses.extend(
+            inits
+                .iter()
+                .map(|ip| WhereClause::Param(ip.field.clone(), ip.op, ip.coercion)),
+        );
         // Every column a clause names, at any depth.
         fn fields_of<'a>(items: &'a [WhereClause], out: &mut Vec<&'a str>) {
             for item in items {
@@ -10282,6 +10327,7 @@ impl PgHandler {
                     | WhereClause::In(f, _)
                     | WhereClause::NotIn(f, _)
                     | WhereClause::Null(f, _)
+                    | WhereClause::Param(f, ..)
                     | WhereClause::Pattern(f, ..) => {
                         if !out.contains(&f.as_str()) {
                             out.push(f);
@@ -10301,6 +10347,18 @@ impl PgHandler {
         } else {
             self.table_docs(table).ok()?
         };
+        // A parameter coerced by a call costs an index scan its evaluation
+        // (`genericcostestimate`'s `qual_arg_cost`), which is not modelled;
+        // two of a coerced column's clauses could pair as a range.
+        let coerced = |k: Coercion| {
+            clauses.iter().filter_map(move |c| match c {
+                WhereClause::Param(f, _, with) if *with == k => Some(f.as_str()),
+                _ => None,
+            })
+        };
+        if coerced(Coercion::Param).any(indexed) || coerced(Coercion::Column).count() > 1 {
+            return None;
+        }
         let mut columns = Vec::with_capacity(fields.len());
         let mut bases = Vec::with_capacity(fields.len());
         for f in &fields {
@@ -10388,6 +10446,14 @@ impl PgHandler {
                     Qual::In(v.len(), v.iter().filter(|x| **x != Bson::Null).count()),
                 )),
                 WhereClause::Null(f, is_null) => Some((f, Qual::IsNull(*is_null))),
+                WhereClause::Param(f, op, Coercion::None) if *op != Op::Ne => Some((
+                    f,
+                    match op {
+                        Op::Gt | Op::Ge => Qual::Range(true),
+                        Op::Lt | Op::Le => Qual::Range(false),
+                        _ => Qual::Eq,
+                    },
+                )),
                 _ => None,
             }
         }
@@ -10400,7 +10466,7 @@ impl PgHandler {
             key: &dyn Fn(usize, &Bson) -> Option<Vec<u8>>,
             only: Option<usize>,
         ) -> Option<f64> {
-            let mut cmps: Vec<(&colstats::Column, Op, Vec<u8>)> = Vec::new();
+            let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
             let mut others: Vec<f64> = Vec::new();
             for item in items {
                 if let Some(o) = only {
@@ -10412,7 +10478,23 @@ impl PgHandler {
                 match item {
                     WhereClause::Cmp(f, op, v) => {
                         let i = at(f)?;
-                        cmps.push((&columns[i], *op, key(i, v)?));
+                        let sel = columns[i].clause_sel(*op, &key(i, v)?)?;
+                        cmps.push((&columns[i], *op, sel));
+                    }
+                    // An expression over the column has no statistics.
+                    WhereClause::Param(f, op, Coercion::Column) => {
+                        let expr = colstats::Column {
+                            stats: None,
+                            unique: false,
+                            boolean: false,
+                            ..columns[at(f)?].clone()
+                        };
+                        others.push(expr.non_const_sel(*op));
+                    }
+                    WhereClause::Param(_, _, Coercion::Unknown) => return None,
+                    WhereClause::Param(f, op, _) => {
+                        let i = at(f)?;
+                        cmps.push((&columns[i], *op, columns[i].non_const_sel(*op)));
                     }
                     WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
                         let i = at(f)?;
@@ -10450,7 +10532,7 @@ impl PgHandler {
             if cmps.is_empty() && others.is_empty() {
                 return Some(1.0);
             }
-            colstats::clauselist_with(&cmps, &others)
+            Some(colstats::clauselist_of(&cmps, &others))
         }
         let selectivity = conjunction(&clauses, &columns, &at, &key, None)?;
         let mut index_selectivity = HashMap::new();
@@ -10552,7 +10634,11 @@ impl PgHandler {
             .iter()
             .map(|c| {
                 Some(match c {
-                    WhereClause::Cmp(f, Op::Ne, _) => (f.clone(), Qual::Ne),
+                    WhereClause::Cmp(f, Op::Ne, _)
+                    | WhereClause::Param(f, Op::Ne, Coercion::None) => (f.clone(), Qual::Ne),
+                    WhereClause::Param(_, _, k) if *k != Coercion::None => {
+                        (String::new(), Qual::Filter(param_operators(*k)?))
+                    }
                     WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
                     WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
                     WhereClause::Or(arms) => (
@@ -48817,38 +48903,168 @@ impl PgHandler {
                                 let mut seen = std::collections::HashSet::new();
                                 sel.columns.iter().all(|(_, f)| seen.insert(f))
                             }
-                            && !self
+                            // Over an indexed table, a column the WHERE
+                            // may fix by an equality sorts by fewer keys
+                            // (`pathkey_is_redundant`): not modelled.
+                            && (!self
                                 .index_relations()
                                 .iter()
-                                .any(|ix| ix.table.name == sel.table);
-                        if (sorted
-                            || limited
-                            || sorted_limited
-                            || distinct
-                            || tree.children.is_empty() && tree.name.starts_with("Seq Scan on "))
+                                .any(|ix| ix.table.name == sel.table)
+                                || sel.columns.iter().all(|(_, f)| {
+                                    let mut named = Vec::new();
+                                    filter_fields(&sel.filter, &mut named).is_some()
+                                        && !named.contains(f)
+                                        && !options.init_plans.iter().any(|ip| {
+                                            ip.field == *f
+                                                && ip.op == secantus_pgplan::colstats::Op::Eq
+                                        })
+                                }));
+                        // The order an ORDER BY asks an index for, where it
+                        // is one a B-tree gives, forwards or backwards.
+                        let one_way = sel.order.iter().all(|k| {
+                            use secantus_pgplan::Nulls;
+                            k.ascending == sel.order[0].ascending
+                                && k.nulls
+                                    == if k.ascending {
+                                        Nulls::Last
+                                    } else {
+                                        Nulls::First
+                                    }
+                        });
+                        // Another order shares only an index's first key:
+                        // an Incremental Sort, not modelled.
+                        let order_known = !(sorted || sorted_limited)
+                            || one_way
+                            || sel
+                                .order
+                                .first()
+                                .is_none_or(|k| !self.index_leads_with(&sel.table, &k.field));
+                        if order_known
+                            && (sorted
+                                || limited
+                                || sorted_limited
+                                || distinct
+                                || tree.children.is_empty()
+                                    && tree.name.starts_with("Seq Scan on "))
                             && sel.sub.is_none()
                             && sel.series.is_none()
                             && sel.join.is_none()
                             && sel.windows.is_empty()
                         {
-                            let quals: Vec<(String, secantus_pgplan::colstats::Op)> = options
-                                .init_plans
-                                .iter()
-                                .map(|ip| (ip.field.clone(), ip.op))
-                                .collect();
-                            let scan = scan_estimate::target_cost(sel).and_then(
+                            let want = scan_estimate::PathWant {
+                                limit: limited.then(|| {
+                                    (sel.limit.map_or(0, |n| n.max(1)) + sel.offset.max(0)) as f64
+                                }),
+                                order: if distinct {
+                                    sel.columns.iter().map(|(_, f)| f.clone()).collect()
+                                } else if one_way && (sorted || sorted_limited) {
+                                    sel.order.iter().map(|k| k.field.clone()).collect()
+                                } else {
+                                    Vec::new()
+                                },
+                                floor: false,
+                            };
+                            // The scan's path, and each index scan already
+                            // in the order wanted, the select list computed
+                            // on every one.
+                            let path = scan_estimate::target_cost(sel).and_then(
                                 |(cost, width, fields)| {
-                                    let (startup, total, rows, w) = self.init_plan_scan_estimate(
-                                        &sel.table,
-                                        &sel.filter,
-                                        &quals,
-                                        &fields,
-                                    )?;
-                                    Some((startup, total + cost * rows, rows, w + width))
+                                    let (((startup, total, rows, w), index, ordered), floor) = self
+                                        .init_plan_scan_path(
+                                            &sel.table,
+                                            &sel.filter,
+                                            &options.init_plans,
+                                            &fields,
+                                            &scan_estimate::computed_reads(sel),
+                                            &want,
+                                        )?;
+                                    let ordered: Vec<(
+                                        scan_estimate::Estimate,
+                                        scan_estimate::ScanIndex,
+                                    )> = ordered
+                                        .into_iter()
+                                        .map(|((s, t), path)| {
+                                            ((s, t + cost * rows, rows, w + width), path)
+                                        })
+                                        .collect();
+                                    let scan = (startup, total + cost * rows, rows, w + width);
+                                    Some((scan, index, ordered, floor))
                                 },
                             );
-                            let top = if sorted {
-                                tree.children[0].estimate = scan;
+                            let scan = path.as_ref().map(|(e, ..)| *e);
+                            let (index, ordered, floor) = match path {
+                                Some((_, index, ordered, floor)) => (index, ordered, floor),
+                                None => (None, Vec::new(), false),
+                            };
+                            let work_mem = self.kb_setting("work_mem", 4096);
+                            let count = sel.limit.map_or(0, |n| n.max(1));
+                            // The index scan that replaces the Sort, its
+                            // order the ORDER BY's (`create_ordered_paths`;
+                            // under a Limit, each limited).
+                            let presorted =
+                                scan.filter(|_| sorted || sorted_limited).and_then(|e| {
+                                    let over = |e| {
+                                        if sorted_limited {
+                                            scan_estimate::limit_estimate(e, sel.offset, count)
+                                        } else {
+                                            e
+                                        }
+                                    };
+                                    let bound = match sel.limit {
+                                        Some(n) if sorted_limited && n >= 0 => {
+                                            (sel.offset + n.max(1)) as f64
+                                        }
+                                        _ => -1.0,
+                                    };
+                                    let sort = over(scan_estimate::bounded_sort_estimate(
+                                        e, work_mem, bound,
+                                    ));
+                                    ordered
+                                        .iter()
+                                        .filter(|(e, _)| {
+                                            let (s, t, _, _) = over(*e);
+                                            scan_estimate::presorted_wins((s, t), sort)
+                                        })
+                                        .min_by(|(a, _), (b, _)| {
+                                            let (a, b) = (over(*a), over(*b));
+                                            a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0))
+                                        })
+                                        .cloned()
+                                });
+                            // A floor that wins: its scan's true cost, and
+                            // so the plan, is not modelled.
+                            let scan = scan.filter(|_| !(floor && presorted.is_some()));
+                            let presorted = presorted.filter(|_| !floor);
+                            let draw = |node: &mut explain::PlanNode| {
+                                if scan.is_some() {
+                                    explain::scan_path_node(node, index.clone(), &sel.table);
+                                }
+                                node.estimate = scan;
+                            };
+                            let top = if let Some((e, path)) = presorted {
+                                let mut node = if sorted_limited {
+                                    tree.children[0].children.remove(0)
+                                } else {
+                                    tree.children.remove(0)
+                                };
+                                explain::scan_path_node(&mut node, Some(path), &sel.table);
+                                if !sel.order[0].ascending {
+                                    node.name = node.name.replacen(
+                                        " Scan using ",
+                                        " Scan Backward using ",
+                                        1,
+                                    );
+                                }
+                                if sorted_limited {
+                                    node.estimate = Some(e);
+                                    tree.children[0] = node;
+                                    Some(scan_estimate::limit_estimate(e, sel.offset, count))
+                                } else {
+                                    tree = node;
+                                    Some(e)
+                                }
+                            } else if sorted {
+                                draw(&mut tree.children[0]);
                                 scan.map(|e| {
                                     scan_estimate::sort_estimate(
                                         e,
@@ -48856,8 +49072,7 @@ impl PgHandler {
                                     )
                                 })
                             } else if sorted_limited {
-                                tree.children[0].children[0].estimate = scan;
-                                let count = sel.limit.map_or(0, |n| n.max(1));
+                                draw(&mut tree.children[0].children[0]);
                                 let bound = match sel.limit {
                                     Some(n) if n >= 0 => (sel.offset + n.max(1)) as f64,
                                     _ => -1.0,
@@ -48872,14 +49087,8 @@ impl PgHandler {
                                 tree.children[0].estimate = sort;
                                 sort.map(|e| scan_estimate::limit_estimate(e, sel.offset, count))
                             } else if limited {
-                                tree.children[0].estimate = scan;
-                                scan.map(|e| {
-                                    scan_estimate::limit_estimate(
-                                        e,
-                                        sel.offset,
-                                        sel.limit.map_or(0, |n| n.max(1)),
-                                    )
-                                })
+                                draw(&mut tree.children[0]);
+                                scan.map(|e| scan_estimate::limit_estimate(e, sel.offset, count))
                             } else if distinct {
                                 let fields: Vec<String> =
                                     sel.columns.iter().map(|(_, f)| f.clone()).collect();
@@ -48890,12 +49099,8 @@ impl PgHandler {
                                         &fields,
                                         Some(e.2),
                                     )?;
-                                    let work_mem = self.kb_setting("work_mem", 4096);
-                                    let unique = scan_estimate::unique_estimate(
-                                        scan_estimate::sort_estimate(e, work_mem),
-                                        fields.len(),
-                                        groups,
-                                    );
+                                    // A Unique over a Sort, or straight over
+                                    // an index scan in the columns' order.
                                     let hashed = scan_estimate::hashed_distinct_estimate(
                                         e,
                                         fields.len(),
@@ -48903,10 +49108,20 @@ impl PgHandler {
                                     );
                                     // `add_path`'s fuzz factor: within 1%
                                     // either may be kept, so neither is.
-                                    (hashed.1 * 1.01 < unique.1).then_some(hashed)
+                                    std::iter::once(scan_estimate::sort_estimate(e, work_mem))
+                                        .chain(ordered.iter().map(|(e, _)| *e))
+                                        .all(|input| {
+                                            let unique = scan_estimate::unique_estimate(
+                                                input,
+                                                fields.len(),
+                                                groups,
+                                            );
+                                            hashed.1 * 1.01 < unique.1
+                                        })
+                                        .then_some(hashed)
                                 });
                                 if hashed.is_some() {
-                                    tree.children[0].estimate = scan;
+                                    draw(&mut tree.children[0]);
                                     tree.name = "HashAggregate".into();
                                     // The InitPlan's range table entry
                                     // qualifies the keys (`useprefix`).
@@ -48923,6 +49138,7 @@ impl PgHandler {
                                 }
                                 hashed
                             } else {
+                                draw(&mut tree);
                                 scan
                             };
                             tree.estimate = top.map(|(startup, total, rows, w)| {
@@ -48938,12 +49154,7 @@ impl PgHandler {
                     if let (Statement::Aggregate(agg), Some(init_cost)) =
                         (inner.as_ref(), init_cost)
                     {
-                        let quals: Vec<(String, secantus_pgplan::colstats::Op)> = options
-                            .init_plans
-                            .iter()
-                            .map(|ip| (ip.field.clone(), ip.op))
-                            .collect();
-                        self.init_plan_count_agg(agg, &mut tree, &quals, init_cost);
+                        self.init_plan_count_agg(agg, &mut tree, &options.init_plans, init_cost);
                     }
                     // On the top plan node (`SS_attach_initplans`).
                     tree.init_plans = inits;
@@ -49905,6 +50116,7 @@ impl PgHandler {
                                 } else {
                                     sel.order.iter().map(|k| k.field.clone()).collect()
                                 },
+                                floor: false,
                             };
                             if let (
                                 Some((target_cost, target_width, _)),

@@ -6712,6 +6712,8 @@ fn is_scan_name(name: &str) -> bool {
         || name.starts_with("Bitmap Heap Scan on ")
         || name.starts_with("Index Scan using ")
         || name.starts_with("Index Only Scan using ")
+        || name.starts_with("Index Scan Backward using ")
+        || name.starts_with("Index Only Scan Backward using ")
 }
 
 #[cfg(test)]

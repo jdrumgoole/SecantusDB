@@ -5936,7 +5936,9 @@ pub fn explain_conjuncts(
         .map(|p| {
             let p: &Node = p;
             let text = expr_node_planned(p, def)?;
-            Some((text, qual_column(p)))
+            // A column compared through a call's coercion is no index key.
+            let column = qual_column(p).filter(|_| column_coercions(&text, &def_types(def)) == 0);
+            Some((text, column))
         })
         .collect::<Option<Vec<_>>>()
         .map(|printed| qual_order(&parts, printed, &def_types(def)))
@@ -6016,11 +6018,11 @@ fn qual_column(p: &Node) -> Option<String> {
                 Some(N::ColumnRef(c)) => names(&c.fields).pop(),
                 _ => None,
             };
-            let konst = |n: Option<&Node>| {
-                matches!(
-                    n.and_then(|n| n.node.as_ref()),
-                    Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_))
-                )
+            // An InitPlan's parameter is fixed before the scan (RP-440).
+            let konst = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+                Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
+                Some(N::SubLink(s)) => is_init_plan(s),
+                _ => false,
             };
             let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
             if konst(r) {
@@ -6067,6 +6069,8 @@ fn qual_permutation(
     use crate::costsize::CPU_OPERATOR_COST as OP;
     let literal = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(N::AConst(_)) => true,
+        // An InitPlan's parameter is pseudoconstant (RP-440).
+        Some(N::SubLink(s)) => is_init_plan(s),
         Some(N::TypeCast(t)) => matches!(
             t.arg.as_deref().and_then(|a| a.node.as_ref()),
             Some(N::AConst(_))
