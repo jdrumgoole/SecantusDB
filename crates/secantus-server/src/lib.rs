@@ -835,6 +835,20 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
             match listener.accept() {
                 Ok((stream, peer)) => {
                     idle = false;
+                    // mongod's pessimistic check, which only its Linux build
+                    // makes: a client that left while it queued gets no
+                    // thread, connection id or log line.
+                    #[cfg(target_os = "linux")]
+                    if shared
+                        .server_params
+                        .flag(secantus_commands::accepted::PARAMETER, false)
+                        && secantus_commands::accepted::client_left(std::os::fd::AsFd::as_fd(
+                            &stream,
+                        ))
+                    {
+                        shared.server_params.count_discarded_connection();
+                        continue;
+                    }
                     // Disable Nagle: reply paths write small frames back-to-back
                     // and with Nagle on the second write waits for the peer's
                     // delayed ACK — ~40ms per round trip on Linux CI, invisible

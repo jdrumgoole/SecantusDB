@@ -1306,15 +1306,27 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       (RM-417), and since 2026-11-30 its periodic metadata is mongod
       8.2.11's: whole at each file's first capture, then only what changed,
       every `diagnosticDataCollectionMetadataCaptureFrequency` samples.
-      Open: `diagnosticDataCollectionVerboseTCMalloc` adds
-      nothing here, as on macOS mongod, which has no `tcmalloc` section (the
-      Linux request form is unprobed). In `transportLayerStats` mongod also
-      lists its Unix domain socket (`/tmp/mongodb-<port>.sock`), which this
-      server does not listen on, and on Linux measures each TCP listener's
-      backlog depth and counts the connections it discards for a client
-      that left; macOS mongod reports 0 for both, as this server does
-      everywhere (not probed on Linux).
-      Verify: none -- the Linux-only parts are unprobed, and this server has no Unix domain socket listener
+      Since 2026-11-30 Linux also discards and counts the connections
+      whose client left before they were accepted, under
+      `pessimisticConnectivityCheckForAcceptedConnections`. Open, probed
+      2026-11-30 on Linux arm64 mongod 8.2.11 (the `mongo:8.2.11` image):
+      - Linux mongod's FTDC `serverStatus` has a `tcmalloc` section, its
+        own allocator's counters, and this server's has none, on any
+        platform. With `diagnosticDataCollectionVerboseTCMalloc` on it
+        gains a per-CPU `tcmalloc.cpuCache`, as `serverStatus` with
+        `tcmalloc: 2` gives (`3` adds `formattedString`). This server does
+        not link tcmalloc, so it has no such counters to report.
+      - In `transportLayerStats` mongod lists its Unix domain socket
+        (`/tmp/mongodb-<port>.sock`) first, on Linux and macOS; this server
+        does not listen on one. mongod opens it by default, so building it
+        changes what every server start, the embedded ones included, puts
+        in `/tmp`: a decision for Joe, not yet sized or asked.
+      - The backlog depth is 0 here. No probe made Linux mongod report
+        another value: it said 0 with connections queued behind an accept
+        hung by `asioTransportLayerHangDuringAcceptCallback` or
+        `asioTransportLayerHangBeforeAcceptCallback`, and after they
+        drained. When it measures the depth is not known.
+      Verify: none -- this server has no tcmalloc and no Unix domain socket listener (a decision for Joe), and no probe made mongod report a backlog depth other than 0
       Backlog-ID: RM-690
 - [ ] **`serverStatus` gives no `opLatencies` histograms.** mongod 8.2.11
       answers `opLatencies: {histograms: true}` (and FTDC's sample, with

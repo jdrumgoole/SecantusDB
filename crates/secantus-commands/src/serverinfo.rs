@@ -723,6 +723,9 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Boolean(false),
         ),
+        // The check of accepted connections (RM-690), off as on mongod
+        // 8.2.11.
+        (crate::accepted::PARAMETER, true, Bson::Boolean(false)),
         // How many FTDC samples apart the periodic metadata is captured.
         (
             "diagnosticDataCollectionMetadataCaptureFrequency",

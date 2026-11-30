@@ -169,6 +169,9 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::Bool,
     ),
     ("diagnosticDataCollectionVerboseTCMalloc", ParamKind::Bool),
+    // Discard an accepted connection whose client has left
+    // (`crate::accepted`, RM-690).
+    (crate::accepted::PARAMETER, ParamKind::Bool),
     // How many samples apart FTDC captures its periodic metadata (RM-690).
     (
         "diagnosticDataCollectionMetadataCaptureFrequency",
@@ -392,6 +395,9 @@ pub struct ServerParams {
     /// mongod's connection establishment rate limiter
     /// (`admit_connection`, RM-355).
     establishment: crate::admission::rate_limiter::SessionEstablishmentRateLimiter,
+    /// The accepted connections discarded because their client had left
+    /// (`crate::accepted`, RM-690).
+    conns_discarded: std::sync::atomic::AtomicI64,
     /// mongod's ingress admission control, which every command passes
     /// through (RM-355).
     ingress_admission: crate::admission::ingress::IngressAdmissionController,
@@ -540,6 +546,19 @@ impl ServerParams {
             .is_ok()
     }
 
+    /// Count an accepted connection discarded because its client had left.
+    pub fn count_discarded_connection(&self) {
+        self.conns_discarded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many accepted connections were discarded (FTDC's
+    /// `connsDiscardedDueToClientDisconnect`).
+    pub fn discarded_connections(&self) -> i64 {
+        self.conns_discarded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// mongod's connection establishment rate limiter (RM-355).
     pub fn establishment_limiter(
         &self,
@@ -682,6 +701,7 @@ const SBE_GROUP_BUDGET: &str =
 /// and whether each is a boolean (else a whole number): the logical session
 /// cache's, which mongod takes only at startup.
 const STARTUP: &[(&str, bool)] = &[
+    (crate::accepted::PARAMETER, true),
     ("TransactionRecordMinimumLifetimeMinutes", false),
     ("disableLogicalSessionCacheRefresh", true),
     ("localLogicalSessionTimeoutMinutes", false),
@@ -2018,6 +2038,11 @@ mod tests {
                  a valid boolean"
                     .to_string()
             )
+        );
+        let check = crate::accepted::PARAMETER;
+        assert_eq!(
+            parse_startup_parameter(&format!("{check}=1"), false, &[]),
+            Ok((check.to_string(), Bson::Boolean(true)))
         );
         // A parameter mongod has that this server takes only at runtime.
         assert!(parse_startup_parameter("notablescan=1", false, &[])
