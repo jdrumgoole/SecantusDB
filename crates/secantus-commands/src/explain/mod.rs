@@ -2677,11 +2677,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // Under a `$lookup` the query is fetched as a `find`'s is, its
             // paging with it (RM-827).
             let seek = if !front.lookups.is_empty() {
-                s.sort
-                    .as_ref()
-                    .is_none_or(Document::is_empty)
-                    .then(|| find_fetch_seek(&plan))
-                    .flatten()
+                // So is one an index sorts; a blocking sort is no `FETCH`.
+                find_fetch_seek(&plan)
             } else if s.skip == 0 && s.limit == 0 {
                 (tried.len() <= 1)
                     .then(|| count_seek(&plan))
@@ -3079,22 +3076,30 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     index_seek(ix, described, None, false)
 }
 
-/// A single-field index's eligibility for an `ixseek`: a forward scan of
-/// one interval of a plain index on a top-level field that is not
-/// multikey, sparse or partial and has no collation or index filter.
+/// A single-field index's eligibility for an `ixseek` that nothing is
+/// fetched by or a group reads: [`fetchable`], a forward scan, and an
+/// index that is not multikey.
 fn seekable(ix: &node::IxScan) -> bool {
+    fetchable(ix) && !ix.backward && !ix.index.is_multikey() && ix.index.fields().len() == 1
+}
+
+/// An index scan's eligibility for an `ixseek` under a `FETCH`: a scan by
+/// bounds of a plain index on top-level fields that is not sparse or
+/// partial and has no collation or index filter.
+fn fetchable(ix: &node::IxScan) -> bool {
     let index = &ix.index;
     !(ix.filter.is_some()
-        || ix.backward
         || ix.no_bounds
         || !index.plain
-        || index.is_multikey()
         || index.sparse
         || index.partial.is_some()
         || index.collation.is_some()
-        || index.fields().len() != 1
-        || index.fields()[0].0.contains('.'))
+        || index.fields().iter().any(|(f, _)| f.contains('.')))
 }
+
+/// The most intervals mongod 8.2.11 seeks one by one; past it, the scan
+/// is an `ixscan_generic` (measured: 1,000 points and 1,001).
+const MAX_SEEKS: usize = 1000;
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a group that
 /// reads no field when the fetch has a filter of its own (RM-695): an
@@ -3122,7 +3127,8 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
 /// `queryFramework: "sbe"` (RM-543), with or without a filter of its own:
-/// the `nlj` of [`fetch_seek`], over the indexes [`count_seek`] serves.
+/// the `nlj` of [`fetch_seek`]; also over a compound or multikey index,
+/// and read backward (RM-827).
 ///
 /// A skip with no filter over it is planned under the `FETCH`, over the
 /// `IXSCAN` (`skip_under`); a limit, and a skip under a filtered `FETCH`,
@@ -3139,7 +3145,7 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         },
         _ => return None,
     };
-    if !seekable(ix) {
+    if !fetchable(ix) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
@@ -3158,57 +3164,120 @@ fn index_seek(
     fetched: bool,
 ) -> Option<sbe::Seek> {
     let index = &ix.index;
-    let [(field, dir)] = index.fields()[..] else {
-        return None;
-    };
-    let [list] = &ix.bounds[..] else {
-        return None;
-    };
-    if list.is_empty() || (!fetched && list.len() != 1) {
+    let fields = index.fields();
+    if fields.len() != ix.bounds.len() || ix.bounds.iter().any(Vec::is_empty) {
         return None;
     }
-    // Several intervals are seeked one by one only when each is a point
-    // (`{$in: [1, 2]}`); one that is a range (`$ne`, `$nin`, an `$or` of
-    // `$gt` and an equality) makes mongod 8.2.11 build an
-    // `ixscan_generic` over the bounds instead, not built here (RM-831).
-    if list.len() > 1 && !list.iter().all(|i| i.lo_incl && i.hi_incl && i.lo == i.hi) {
+    // Several intervals are seeked one by one only when the bounds are
+    // points, then at most one range, then fields with no bounds
+    // (`{$in: [1, 2]}`, and `{a: 1, b: {$gt: 1}}`); any others (`$ne`,
+    // `$nin`, a range on two fields) make mongod 8.2.11 build an
+    // `ixscan_generic` over them, not built here (RM-831).
+    let points = ix
+        .bounds
+        .iter()
+        .take_while(|list| list.iter().all(bounds::Interval::is_point))
+        .count();
+    let range = match ix.bounds[points..].split_first() {
+        None => None,
+        Some((list, rest)) => {
+            let [one] = &list[..] else { return None };
+            if !rest.iter().all(|l| matches!(&l[..], [i] if i.is_all())) {
+                return None;
+            }
+            Some(one)
+        }
+    };
+    let seeks = ix.bounds[..points]
+        .iter()
+        .try_fold(1_usize, |n, list| n.checked_mul(list.len()))?;
+    if seeks > MAX_SEEKS || (!fetched && seeks != 1) {
         return None;
     }
-    let descending = dir < 0;
-    // A seek key is the bound's KeyString with a discriminator for its
-    // `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with that
-    // key, `kExclusiveAfter` (254) behind them.
-    let seek_key = |v: &Bson, before: bool| -> Option<Vec<u8>> {
-        let mut key = crate::key_string::encode_key(&[(v, descending)], None).ok()?;
+    // The bounds are ascending whatever the direction: a descending field
+    // reads them last first, each from its high end.
+    let mut prefixes: Vec<Vec<&Bson>> = vec![vec![]];
+    for (list, (_, dir)) in ix.bounds[..points].iter().zip(&fields) {
+        let mut values: Vec<&Bson> = list.iter().map(|i| &i.lo).collect();
+        if *dir < 0 {
+            values.reverse();
+        }
+        prefixes = prefixes
+            .iter()
+            .flat_map(|p| {
+                values.iter().map(move |v| {
+                    let mut next = p.clone();
+                    next.push(*v);
+                    next
+                })
+            })
+            .collect();
+    }
+    // A seek key is the KeyString of its values with a discriminator for
+    // its `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with
+    // that key, `kExclusiveAfter` (254) behind them. A field with no
+    // bounds takes its end on the same side (measured 8.2.11, RM-827:
+    // `(1, inf]` over `{a: 1, b: 1}` starts at 1 and MaxKey).
+    let seek_key = |values: &[&Bson], before: bool| -> Option<Vec<u8>> {
+        let mut parts: Vec<(&Bson, bool)> = Vec::with_capacity(fields.len());
+        for (at, (_, dir)) in fields.iter().enumerate() {
+            let descending = *dir < 0;
+            let value = match values.get(at) {
+                Some(v) => *v,
+                None if before != descending => &Bson::MinKey,
+                None => &Bson::MaxKey,
+            };
+            parts.push((value, descending));
+        }
+        let mut key = crate::key_string::encode_key(&parts, None).ok()?;
         key.pop();
         key.push(if before { 1 } else { 254 });
         Some(key)
     };
-    // The bounds are ascending whatever the direction: a descending
-    // index reads them last first, each from its high end.
-    let mut intervals = Vec::with_capacity(list.len());
-    let ordered: Vec<_> = if descending {
-        list.iter().rev().collect()
-    } else {
-        list.iter().collect()
-    };
-    for one in ordered {
-        let (lo, lo_incl, hi, hi_incl) = if descending {
-            (&one.hi, one.hi_incl, &one.lo, one.lo_incl)
-        } else {
-            (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
-        };
-        intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
+    let mut intervals = Vec::with_capacity(prefixes.len());
+    for prefix in &prefixes {
+        let (mut low, mut high) = (prefix.clone(), prefix.clone());
+        let (mut low_incl, mut high_incl) = (true, true);
+        if let Some(one) = range {
+            if fields[points].1 < 0 {
+                low.push(&one.hi);
+                high.push(&one.lo);
+                (low_incl, high_incl) = (one.hi_incl, one.lo_incl);
+            } else {
+                low.push(&one.lo);
+                high.push(&one.hi);
+                (low_incl, high_incl) = (one.lo_incl, one.hi_incl);
+            }
+        }
+        intervals.push((seek_key(&low, low_incl)?, seek_key(&high, !high_incl)?));
     }
+    // A backward scan reads the same intervals last first, each from its
+    // far end.
+    if ix.backward {
+        intervals.reverse();
+        for (low, high) in &mut intervals {
+            std::mem::swap(low, high);
+        }
+    }
+    let pattern: Vec<String> = fields
+        .iter()
+        .map(|(field, dir)| format!("\"{field}\" : {dir}"))
+        .collect();
     let (low, high) = intervals[0].clone();
     Some(sbe::Seek {
         low,
         high,
-        path: field.to_string(),
-        descending,
+        keys: sbe::IndexKeys {
+            fields: fields
+                .iter()
+                .map(|(field, dir)| (field.to_string(), *dir < 0))
+                .collect(),
+            backward: ix.backward,
+            multikey: index.is_multikey(),
+        },
         index: index.name.clone(),
         // The key pattern as the environment prints it.
-        key_pattern: format!("{{\"{field}\" : {dir}}}"),
+        key_pattern: format!("{{{}}}", pattern.join(", ")),
         described,
         fetch_filter,
         fetched,

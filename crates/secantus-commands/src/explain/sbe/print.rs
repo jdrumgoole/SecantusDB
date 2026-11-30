@@ -369,6 +369,7 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             index,
             uuid,
             fetch,
+            keys,
             ..
         } => {
             let opt = |s: Option<u32>| s.map_or("none".to_string(), |s| format!("s{s}"));
@@ -376,12 +377,13 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
                 lines,
                 level,
                 format!(
-                    "[{node}] ixseek {} {} {} s{record_id} {} {} [] @\"{uuid}\" @\"{index}\" true ",
+                    "[{node}] ixseek {} {} {} s{record_id} {} {} [] @\"{uuid}\" @\"{index}\" {} ",
                     key_string(low),
                     key_string(high),
                     opt(fetch.map(|f| f.0)),
                     opt(fetch.map(|f| f.1)),
                     opt(fetch.map(|f| f.2)),
+                    !keys.backward,
                 ),
             );
         }
@@ -395,12 +397,13 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             snapshot,
             index,
             uuid,
-            ..
+            local,
         } => push(
             lines,
             level,
             format!(
-                "[{node}] ixseek s{low} s{high} s{key} s{record_id} s{snapshot} s{ident} [] @\"{uuid}\" @\"{index}\" true "
+                "[{node}] ixseek s{low} s{high} s{key} s{record_id} s{snapshot} s{ident} [] @\"{uuid}\" @\"{index}\" {} ",
+                !local.as_ref().is_some_and(|l| l.keys.backward)
             ),
         ),
         Stage::UniqueRoaring { node, slot, input } => {
@@ -669,21 +672,32 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
     }
 }
 
-/// A seek key as `debugPrint` prints a KeyString: `KS(` and its bytes in
-/// upper-case hex.
 /// The environment's array of the seek intervals of an index scan
-/// (RM-831): `[{"l" : KS(..), "h" : KS(..)}, ...]`.
+/// (RM-831): `[{"l" : KS(..), "h" : KS(..)}, ...]`. The first eight are
+/// written out, the ninth is `{...}` and any more are one `...` (measured
+/// 8.2.11, 2 to 20 intervals and 1,000, RM-827).
 pub(super) fn seek_intervals(intervals: &[(Vec<u8>, Vec<u8>)]) -> String {
-    let parts: Vec<String> = intervals
+    let mut parts: Vec<String> = intervals
         .iter()
+        .take(8)
         .map(|(l, h)| format!("{{\"l\" : {}, \"h\" : {}}}", key_string(l), key_string(h)))
         .collect();
+    if intervals.len() > 8 {
+        parts.push("{...}".to_string());
+    }
+    if intervals.len() > 9 {
+        parts.push("...".to_string());
+    }
     format!("[{}]", parts.join(", "))
 }
 
+/// A seek key as `debugPrint` prints a KeyString: `KS(` and its bytes in
+/// upper-case hex, cut to 80 bytes and `...` (measured 8.2.11, in the plan
+/// text, its environment and `executionStats` alike, RM-827).
 fn key_string(bytes: &[u8]) -> String {
-    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
-    format!("KS({hex})")
+    let hex: String = bytes.iter().take(80).map(|b| format!("{b:02X}")).collect();
+    let more = if bytes.len() > 80 { "..." } else { "" };
+    format!("KS({hex}{more})")
 }
 
 /// A clustered collection's RecordId constant as the environment prints
@@ -832,7 +846,8 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
         Stage::UniqueRoaring { slot, .. } => {
             out.insert("dupsTested", super::number(counted.dups_tested));
             out.insert("dupsDropped", super::number(counted.dups_dropped));
-            out.insert("keySlot", super::number(*slot as i64));
+            // An int64, unlike the other stages' slots (mongod 8.2.11).
+            out.insert("keySlot", Bson::Int64(i64::from(*slot)));
         }
         Stage::Seek {
             seek_record_id,
