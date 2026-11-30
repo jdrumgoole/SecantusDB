@@ -424,7 +424,7 @@ mod tests {
         }
         let empty = bson::to_vec(&bson::Document::new()).unwrap();
         let merged = merge(&empty, &pack([1, 2, 3, 4]).unwrap());
-        let read: bson::Document = bson::from_slice(&merged).unwrap();
+        let read = secantus_core::bsondoc::from_bytes(&merged).unwrap();
         assert_eq!(read.get_i64("__sys_ctid"), Ok(4));
         assert_eq!(read.len(), 4);
     }
