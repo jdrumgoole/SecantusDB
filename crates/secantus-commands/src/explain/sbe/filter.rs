@@ -27,9 +27,12 @@
 //! its own parenthesised `&&`s / `||`s (measured 8.2.11, 2026-11-29). A
 //! `$nor` is the `!` of its children's `||`s, and a `$not` of any of the
 //! comparisons the `!` of its traversal (measured 8.2.11, 2026-11-30).
+//! A `$type` is a `typeMatch` against the mask of its types and a `$size` a
+//! comparison of `getArraySize`; a `$size`, and a `$type` that takes
+//! arrays, reads its last field whole, as `$exists` does (2026-11-30).
 //! Anything else returns `None` and the pipeline is explained classically.
 
-use super::expr::{BinOp, Expr, Slot};
+use super::expr::{code_mask, BinOp, Expr, Slot};
 use bson::{Bson, Document};
 use std::collections::BTreeSet;
 
@@ -49,8 +52,45 @@ enum Test {
     /// null case, `typeMatch` of undefined folding it to null).
     Null,
     /// `$exists: true`: `exists(s)` of the field's slot, no traversal; a
-    /// `$exists: false` is its `$not`. One-field path only.
+    /// `$exists: false` is its `$not`.
     Exists,
+    /// `$type`: `(typeMatch(v, mask) ?: false)`.
+    Type(u32),
+    /// `$size`: `((getArraySize(v) == n) ?: false)`.
+    Size(i32),
+}
+
+/// `getBSONTypeMask(Array)`.
+const ARRAY_MASK: u32 = 1 << 4;
+
+impl Test {
+    /// Whether the test reads the path's last field as it is, an array
+    /// whole (`LeafTraversalMode::kDoNotTraverseLeaf`): `$exists`, `$size`,
+    /// and a `$type` whose types include the array (measured 8.2.11,
+    /// 2026-11-30).
+    fn reads_leaf_whole(&self) -> bool {
+        match self {
+            Test::Exists | Test::Size(_) => true,
+            Test::Type(mask) => mask & ARRAY_MASK != 0,
+            Test::Compare(..) | Test::In(_) | Test::Null => false,
+        }
+    }
+}
+
+/// The mask of a `parsedQuery`'s `$type` list, `"number"` being the four
+/// numeric types.
+fn type_list_mask(codes: &[Bson]) -> Option<u32> {
+    let mut mask = 0;
+    for code in codes {
+        mask |= match code {
+            Bson::String(s) if s == "number" => {
+                [1, 16, 18, 19].into_iter().fold(0, |m, c| m | code_mask(c))
+            }
+            Bson::Int32(n) => code_mask(*n),
+            _ => return None,
+        };
+    }
+    (mask != 0).then_some(mask)
 }
 
 /// One comparison of the filter.
@@ -76,7 +116,8 @@ impl Leaf {
     }
 
     /// The frame ids generating the program takes before the lambdas take
-    /// theirs. An `exists` leaf has no lambda but takes one all the same; a
+    /// theirs. A leaf read whole (`exists`, `getArraySize`, a `typeMatch` of
+    /// arrays) has no lambda but takes one all the same; a
     /// dotted null test takes `2n - 1` for `n` components (measured
     /// 2026-11-28: `d.e` alone numbers its lambdas from `l4`, `d.e.f` from
     /// `l6`).
@@ -91,14 +132,14 @@ impl Leaf {
 
     /// The frame ids its program numbers: a lambda per component, and a
     /// dotted null test's `let` per level strictly inside the path; an
-    /// `exists` leaf has no lambda for its last component (measured
+    /// leaf read whole has no lambda for its last component (measured
     /// 8.2.11, RM-827: the `$lookup` over `{q: {$exists: true}}` numbers
     /// its local key from `l3`, over `{"q.x": ...}` from `l5`).
     fn used(&self) -> u32 {
         let n = self.path.len() as u32;
         if self.dotted_null() {
             2 * n - 2
-        } else if matches!(self.test, Test::Exists) {
+        } else if self.test.reads_leaf_whole() {
             n - 1
         } else {
             n
@@ -241,7 +282,7 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         };
         let (n, v) = inner.iter().next().filter(|_| inner.len() == 1)?;
         // and the `$not: {$in}` a `$nin` of two or more values becomes.
-        if op_of(n).is_none() && n != "$exists" && n != "$in" {
+        if op_of(n).is_none() && !matches!(n.as_str(), "$exists" | "$in" | "$type" | "$size") {
             return None;
         }
         (name, value, negated) = (n, v, true);
@@ -252,6 +293,20 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         return matches!(value, Bson::Boolean(true)).then_some(Leaf {
             path: parts,
             test: Test::Exists,
+            negated,
+        });
+    }
+    if name == "$type" {
+        return Some(Leaf {
+            path: parts,
+            test: Test::Type(type_list_mask(value.as_array()?)?),
+            negated,
+        });
+    }
+    if name == "$size" {
+        return Some(Leaf {
+            path: parts,
+            test: Test::Size(value.as_i32()?),
             negated,
         });
     }
@@ -415,7 +470,12 @@ impl Filter {
             } else {
                 Expr::Slot(slot_of(&l.path[0])?)
             };
-            if let Test::Exists = l.test {
+            if l.test.reads_leaf_whole() {
+                let leaf_test = |v: Expr| match &l.test {
+                    Test::Type(mask) => type_test(v, *mask),
+                    Test::Size(n) => size_test(v, *n),
+                    _ => Expr::func("exists", vec![v]),
+                };
                 // A frame id is taken for it all the same (measured
                 // 2026-11-28: beside one `$in`, the `$in`'s lambda is `l3.0`).
                 // A dotted path traverses every level but the last, whose
@@ -429,18 +489,15 @@ impl Filter {
                             negated: false,
                         };
                         let last = last.clone();
-                        let test = move |v: Expr| {
-                            Expr::func(
-                                "exists",
-                                vec![Expr::func(
-                                    "getField",
-                                    vec![v, Expr::Const(Some(Bson::String(last.clone())))],
-                                )],
-                            )
+                        let test = |v: Expr| {
+                            leaf_test(Expr::func(
+                                "getField",
+                                vec![v, Expr::Const(Some(Bson::String(last.clone())))],
+                            ))
                         };
                         traverse(top, &shorter, &test, 0, &mut frame)
                     }
-                    _ => Expr::func("exists", vec![top]),
+                    _ => leaf_test(top),
                 };
                 built.push(if l.negated { Expr::Not(Box::new(e)) } else { e });
                 continue;
@@ -475,7 +532,13 @@ impl Filter {
                         Expr::Const(Some(Bson::Boolean(false))),
                     )
                 }),
-                Test::Exists => unreachable!("an `exists` leaf is built above"),
+                Test::Type(mask) => {
+                    let mask = *mask;
+                    Box::new(move |v| type_test(v, mask))
+                }
+                Test::Exists | Test::Size(_) => {
+                    unreachable!("a leaf read whole is built above")
+                }
                 Test::Compare(op, value) => {
                     let (op, value) = (*op, value.clone());
                     Box::new(move |v| {
@@ -491,6 +554,26 @@ impl Filter {
         }
         assemble(&self.shape, self.logic, &mut built.into_iter())
     }
+}
+
+/// `(typeMatch(v, mask) ?: false)`.
+fn type_test(v: Expr, mask: u32) -> Expr {
+    Expr::fill_empty(
+        Expr::TypeMatch(Box::new(v), mask),
+        Expr::Const(Some(Bson::Boolean(false))),
+    )
+}
+
+/// `((getArraySize(v) == n) ?: false)`.
+fn size_test(v: Expr, n: i32) -> Expr {
+    Expr::fill_empty(
+        Expr::bin(
+            BinOp::Eq,
+            Expr::func("getArraySize", vec![v]),
+            Expr::Const(Some(Bson::Int32(n))),
+        ),
+        Expr::Const(Some(Bson::Boolean(false))),
+    )
 }
 
 /// `Test::Null`'s comparison of a lambda's local:
@@ -860,6 +943,38 @@ mod tests {
         let parsed = doc! { "a.x": { "$not": { "$in": [null, 1] } } };
         let raw = doc! { "a.x": { "$nin": [null, 1] } };
         assert!(Filter::parse_find(&parsed, &raw).is_none());
+    }
+
+    /// A `$type` tests its types' mask, its last field read whole when an
+    /// array is one of them, as a `$size`'s is; measured against mongod
+    /// 8.2.11 on 2026-11-30 (RM-071).
+    #[test]
+    fn type_and_size_are_built() {
+        assert_eq!(
+            text(doc! { "a": { "$type": ["number", 16] } }, &[("a", 3)]),
+            "traverseF(s3, lambda(l2.0) { (typeMatch(move(l2.0), 851970) ?: false) }, false)"
+        );
+        assert_eq!(
+            text(doc! { "a": { "$type": [-1, 4, 127] } }, &[("a", 3)]),
+            "(typeMatch(s3, -2147483631) ?: false)"
+        );
+        assert_eq!(
+            text(doc! { "d.e": { "$type": [4] } }, &[("d", 3)]),
+            "traverseF(s3, lambda(l3.0) { (typeMatch(getField(move(l3.0), \"e\"), 16) ?: false) }, \
+             false)"
+        );
+        assert_eq!(
+            text(doc! { "a": { "$not": { "$size": 1 } } }, &[("a", 3)]),
+            "!(((getArraySize(s3) == 1) ?: false))"
+        );
+        assert_eq!(
+            text(
+                doc! { "$and": [{ "a": { "$size": 1 } }, { "a": { "$type": [16] } }] },
+                &[("a", 3)]
+            ),
+            "(((getArraySize(s3) == 1) ?: false) && traverseF(s3, lambda(l3.0) { \
+             (typeMatch(move(l3.0), 65536) ?: false) }, false))"
+        );
     }
 
     /// What is not built here is left to the classic explain.

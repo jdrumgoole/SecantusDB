@@ -107,17 +107,15 @@ fn operator(mut d: Document, style: Style) -> Document {
                     })
                     .collect(),
             ),
-            // `$type`'s codes are whole numbers, however they were written.
-            ("$type", Bson::Array(items)) => Bson::Array(
-                items
-                    .into_iter()
-                    .map(|c| match c {
-                        Bson::Double(d) if d.fract() == 0.0 => Bson::Int32(d as i32),
-                        Bson::Int64(n) => i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32),
-                        other => other,
-                    })
-                    .collect(),
-            ),
+            // `$type`'s codes, under a `$not` as at the top.
+            ("$type", spec) => secantus_core::type_codes(&spec),
+            // `$size` is an int32, however it was written.
+            ("$size", Bson::Double(d))
+                if d.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&d) =>
+            {
+                Bson::Int32(d as i32)
+            }
+            ("$size", Bson::Int64(n)) => i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32),
             ("$in", Bson::Array(items)) => Bson::Array(items),
             // `$mod`'s divisor and remainder are 64-bit.
             ("$mod", Bson::Array(items)) => Bson::Array(

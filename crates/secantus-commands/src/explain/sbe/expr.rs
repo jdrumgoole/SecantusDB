@@ -193,8 +193,23 @@ fn is_number(v: &Bson) -> bool {
     )
 }
 
+/// `getBSONTypeMask` of a value's type.
 fn type_mask(v: &Bson) -> u32 {
-    1u32 << (v.element_type() as u8 as u32 & 31)
+    code_mask(match v {
+        Bson::MinKey => -1,
+        other => other.element_type() as i32,
+    })
+}
+
+/// `getBSONTypeMask` of a BSON type code: MinKey (-1) is the lowest bit and
+/// MaxKey (127) the highest (measured 8.2.11, 2026-11-30: 1 and
+/// -2147483648).
+pub(super) fn code_mask(code: i32) -> u32 {
+    match code {
+        -1 => 1,
+        127 => 1 << 31,
+        n => 1 << (n as u32 & 31),
+    }
 }
 
 fn truthy(v: &Value) -> Option<bool> {
@@ -546,6 +561,11 @@ impl Expr {
             }
             // `exists(v)`: whether `v` is not Nothing.
             "exists" => Some(Bson::Boolean(args[0].eval(env).is_some())),
+            // `getArraySize(v)`: Nothing for a value that is not an array.
+            "getArraySize" => match args[0].eval(env)? {
+                Bson::Array(items) => i32::try_from(items.len()).ok().map(Bson::Int32),
+                _ => None,
+            },
             // `isMember(v, inList)`: `v` equals one of the list's values
             // under BSON comparison; Nothing is a member of nothing.
             "isMember" => {
