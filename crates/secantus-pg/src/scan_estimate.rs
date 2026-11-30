@@ -5009,8 +5009,44 @@ impl PgHandler {
             extra: secantus_pgplan::joincost::ExtraKeys::default(),
             null_frac: h.stats.1,
             mcv_freq: h.stats.2.first().map_or(0.0, |m| f64::from(m.1)),
+            markable: true,
         };
         Some(AnalysedSide { side, hash: h })
+    }
+
+    /// The index the ordered path of a side of the three-table join search
+    /// reads over a table never analysed ([`PgHandler::join_side`]), and
+    /// whether that scan is index-only, as [`AnalysedSide::ordered_index`]
+    /// is over an analysed one: the one index leading with `key`, where it
+    /// holds `read`, the table's fields the query and its joins read, and
+    /// its WHERE's (`check_index_only`). `None` for no such index, or more
+    /// than one.
+    pub(crate) fn unanalysed_ordered_index(
+        &self,
+        table: &str,
+        key: &str,
+        filter: &Document,
+        read: &[String],
+    ) -> Option<(String, bool)> {
+        let def = self.lookup(table)?;
+        let field = def.field_of(key)?;
+        let column = |k: &i32| -> Option<String> {
+            let i = usize::try_from(*k).ok()?.checked_sub(1)?;
+            Some(def.columns.get(i)?.field())
+        };
+        let indexes = self.index_relations();
+        let mut leading = indexes.iter().filter(|ix| {
+            ix.table.name == table && ix.keys.first().and_then(column).as_ref() == Some(&field)
+        });
+        let (Some(ix), None) = (leading.next(), leading.next()) else {
+            return None;
+        };
+        let held: Vec<String> = ix.keys.iter().filter_map(column).collect();
+        let mut quals = Vec::new();
+        crate::filter_fields(filter, &mut quals)?;
+        let only = !self.setting_is("enable_indexonlyscan", "off")
+            && read.iter().chain(&quals).all(|f| held.contains(f));
+        Some((ix.name.clone(), only))
     }
 
     fn hash_side(
@@ -10136,6 +10172,13 @@ impl AnalysedSide {
         )
     }
 
+    /// The index its cheapest scan reads, `None` for a sequential scan.
+    /// Never an index-only scan: a side whose WHERE an index covers with
+    /// its reads is not priced (`index_scan_estimate`).
+    pub(crate) fn scan_index(&self) -> Option<String> {
+        self.hash.index.clone()
+    }
+
     /// `mergejoinscansel` of a merge join of this key with `other`'s:
     /// `None` where it is not modelled (a key whose place in a histogram
     /// bin is not read, `merge_column`).
@@ -10630,6 +10673,7 @@ fn hash_semi_join_of(
         extra: joincost::ExtraKeys::default(),
         null_frac: 0.0,
         mcv_freq: 0.0,
+        markable: true,
     };
     let (outer, inner) = (side(&a), side(&b));
     let nselec = joincost::eqjoinsel_inner(&ka, &kb);
@@ -10758,6 +10802,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         extra: joincost::ExtraKeys::default(),
         null_frac: s.stats.1,
         mcv_freq: s.stats.2.first().map_or(0.0, |m| f64::from(m.1)),
+        markable: true,
     };
     // Each side's pathlist: its cheapest scan, and for a key a B-tree
     // leads with, that index read whole in the key's order. A FULL join
@@ -10934,6 +10979,7 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         extra: joincost::ExtraKeys::default(),
         null_frac: 0.0,
         mcv_freq: 0.0,
+        markable: true,
     };
     let (outer, inner) = (side(&a), side(&b));
     let clause_nselec = joincost::eqjoinsel_inner(&ka, &kb);
@@ -11252,6 +11298,7 @@ fn hash_join_of_with(
         extra,
         null_frac: 0.0,
         mcv_freq: 0.0,
+        markable: true,
     };
     // A side unique on its one key is `inner_unique` when hashed, and
     // PostgreSQL then weighs a merge join reading its index presorted and a
@@ -11770,6 +11817,7 @@ fn nested_search(
         extra: joincost::ExtraKeys::default(),
         null_frac: h.stats.1,
         mcv_freq: h.stats.2.first().map_or(0.0, |m| f64::from(m.1)),
+        markable: true,
     };
     // `mergejoinscansel`, and the clause's selectivity where the keys'
     // distinct counts and NULLs give it.
@@ -11875,6 +11923,7 @@ fn nested_search(
         startup_scan: (choices[cheapest.1].startup, choices[cheapest.1].total),
         unique: false,
         width: Some(pair_width),
+        markable: false,
         ..join_side(hk)
     };
     let key_bit = if key_first { 1 } else { 2 };

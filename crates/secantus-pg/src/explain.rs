@@ -1911,71 +1911,120 @@ pub(crate) fn price_merge_join(
     root.estimate = Some(join);
 }
 
-/// How a three-way chain's first join is drawn as the merge join the join
-/// order search picked (RP-1059): each input, outer first, the index its
-/// ordered path reads (and whether index-only) or `None` for a Sort, with
-/// its key's text, the Sort's key; and whether the inner is read through a
-/// Materialize.
+/// How a merge join of a three-way chain reads one of its inputs.
+pub(crate) enum MergeInput {
+    /// Through this index, in its key's order (and whether index-only).
+    Index(String, bool),
+    /// Through a Sort on this key.
+    Sort(String),
+    /// As it is: the first join, a merge join already in the key's order.
+    InOrder,
+}
+
+/// How a join of a three-way chain is drawn as the merge join the join
+/// order search picked (RP-1059): how it reads each input, and whether it
+/// reads its inner through a Materialize.
 pub(crate) struct ChainMerge {
-    pub(crate) outer: (Option<(String, bool)>, String),
-    pub(crate) inner: (Option<(String, bool)>, String),
+    pub(crate) outer: MergeInput,
+    pub(crate) inner: MergeInput,
     pub(crate) material: bool,
 }
 
-/// Make the first join of a three-way chain the search drew as a `Hash
-/// Join` (`reorder_three_table_chain`) the merge join `m` says: the top
-/// join's outer side, or the one under its `Hash`. Its outer first, each
-/// input its index's scan or a `Sort` on its key, the inner under a
-/// `Materialize` where the path reads it so (`create_mergejoin_plan`).
+/// The scan of `rel`, its alias or, without one, its name, under `n`.
+fn scan_for<'a>(n: &'a mut PlanNode, rel: &str) -> Option<&'a mut PlanNode> {
+    if is_scan_name(&n.name) {
+        let name = n
+            .props
+            .iter()
+            .find(|(k, _)| k == "Alias")
+            .or_else(|| n.props.iter().find(|(k, _)| k == "Relation Name"))
+            .map(|(_, v)| v.clone());
+        return (name.as_deref() == Some(rel)).then_some(n);
+    }
+    n.children.iter_mut().find_map(|c| scan_for(c, rel))
+}
+
+/// A three-way chain's merge joins -- its first join, and the top one;
+/// `None` for a hash join -- and the index each scan of a filtered table
+/// reads (`None` a Seq Scan), by its alias.
+pub(crate) struct ChainMerges {
+    pub(crate) first: Option<ChainMerge>,
+    pub(crate) top: Option<ChainMerge>,
+    pub(crate) scans: Vec<(String, Option<String>)>,
+}
+
+/// Make each join of a three-way chain the search drew as `Hash Join`s
+/// (`reorder_three_table_chain`) the merge join `m` says, if it says one:
+/// the first join is the top join's outer side, or the one under its
+/// `Hash`. A merge join's outer is first, each input its index's scan, a
+/// `Sort` on its key or the first join already in order, the inner under
+/// a `Materialize` where the path reads it so (`create_mergejoin_plan`).
 /// `false`, the tree untouched, when the tree is not that shape.
-pub(crate) fn merge_chain_pair(root: &mut PlanNode, m: &ChainMerge) -> bool {
+pub(crate) fn merge_chain_joins(root: &mut PlanNode, m: &ChainMerges) -> bool {
     fn is_hash_join(n: &PlanNode) -> bool {
         n.name.starts_with("Hash")
             && n.name.ends_with("Join")
             && n.children.len() == 2
             && n.children[1].name == "Hash"
             && n.children[1].children.len() == 1
+    }
+    fn is_pair(n: &PlanNode) -> bool {
+        is_hash_join(n)
             && n.children[0].children.is_empty()
             && n.children[1].children[0].children.is_empty()
     }
-    if root.children.len() != 2 {
+    fn input(mut n: PlanNode, how: &MergeInput) -> PlanNode {
+        match how {
+            MergeInput::Index(index, only) => {
+                name_scan_index(&mut n, &Some((index.clone(), *only)));
+                n
+            }
+            MergeInput::Sort(key) => {
+                let mut s = PlanNode::over("Sort", n);
+                s.details.push(("Sort Key".into(), key.clone()));
+                s
+            }
+            MergeInput::InOrder => n,
+        }
+    }
+    // `n` is a hash join here: its outer, then a Hash over its inner.
+    fn to_merge(n: &mut PlanNode, m: &ChainMerge) {
+        let mut hash = n.children.pop().expect("two children");
+        let inner = hash.children.pop().expect("one child");
+        let outer = n.children.pop().expect("two children");
+        let inner = input(inner, &m.inner);
+        n.children.push(input(outer, &m.outer));
+        n.children.push(if m.material {
+            PlanNode::over("Materialize", inner)
+        } else {
+            inner
+        });
+        n.name = n.name.replacen("Hash", "Merge", 1);
+    }
+    if !is_hash_join(root)
+        || !(is_pair(&root.children[0]) || is_pair(&root.children[1].children[0]))
+    {
         return false;
     }
-    let pair = if is_hash_join(&root.children[0]) {
+    // Before the merge joins, whose ordered inputs read their key's index.
+    for (rel, index) in &m.scans {
+        if let Some(scan) = scan_for(root, rel) {
+            name_scan_index(scan, &index.clone().map(|i| (i, false)));
+        }
+    }
+    let pair = if is_pair(&root.children[0]) {
         &mut root.children[0]
-    } else if root.children[1].name == "Hash"
-        && root.children[1].children.len() == 1
-        && is_hash_join(&root.children[1].children[0])
-    {
+    } else if is_pair(&root.children[1].children[0]) {
         &mut root.children[1].children[0]
     } else {
         return false;
     };
-    let Some(kind) = pair.name.strip_prefix("Hash").map(|k| format!("Merge{k}")) else {
-        return false;
-    };
-    let mut hash = pair.children.pop().expect("two children");
-    let inner = hash.children.pop().expect("one child");
-    let outer = pair.children.pop().expect("two children");
-    let input = |mut n: PlanNode, (index, key): &(Option<(String, bool)>, String)| {
-        if index.is_some() {
-            name_scan_index(&mut n, index);
-            return n;
-        }
-        let mut s = PlanNode::over("Sort", n);
-        s.details.push(("Sort Key".into(), key.clone()));
-        s
-    };
-    let outer = input(outer, &m.outer);
-    let inner = input(inner, &m.inner);
-    let inner = if m.material {
-        PlanNode::over("Materialize", inner)
-    } else {
-        inner
-    };
-    pair.children.push(outer);
-    pair.children.push(inner);
-    pair.name = kind;
+    if let Some(first) = &m.first {
+        to_merge(pair, first);
+    }
+    if let Some(top) = &m.top {
+        to_merge(root, top);
+    }
     true
 }
 
@@ -4017,18 +4066,6 @@ pub(crate) fn attach_join_where(
     }
     fn is_scan(n: &PlanNode) -> bool {
         is_scan_name(&n.name)
-    }
-    fn scan_for<'a>(n: &'a mut PlanNode, rel: &str) -> Option<&'a mut PlanNode> {
-        if is_scan(n) {
-            let name = n
-                .props
-                .iter()
-                .find(|(k, _)| k == "Alias")
-                .or_else(|| n.props.iter().find(|(k, _)| k == "Relation Name"))
-                .map(|(_, v)| v.clone());
-            return (name.as_deref() == Some(rel)).then_some(n);
-        }
-        n.children.iter_mut().find_map(|c| scan_for(c, rel))
     }
     fn top_join(n: &mut PlanNode) -> Option<&mut PlanNode> {
         if n.name.contains("Join") || n.name.starts_with("Nested Loop") {
@@ -6777,8 +6814,8 @@ mod placed_join_cond_tests {
 }
 
 #[cfg(test)]
-mod merge_chain_pair_tests {
-    use super::{merge_chain_pair, ChainMerge, PlanNode};
+mod merge_chain_joins_tests {
+    use super::{merge_chain_joins, ChainMerge, ChainMerges, MergeInput, PlanNode};
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
     /// the pair `k`, `s`, each join a Hash Join.
@@ -6791,6 +6828,19 @@ mod merge_chain_pair_tests {
         top.children.push(PlanNode::new("Seq Scan on e"));
         top.children.push(PlanNode::over("Hash", pair));
         top
+    }
+
+    /// The first join a merge join, the top one a hash join.
+    fn first(outer: MergeInput, inner: MergeInput, material: bool) -> ChainMerges {
+        ChainMerges {
+            first: Some(ChainMerge {
+                outer,
+                inner,
+                material,
+            }),
+            top: None,
+            scans: Vec::new(),
+        }
     }
 
     fn names(n: &PlanNode, depth: usize, out: &mut Vec<String>) {
@@ -6806,12 +6856,12 @@ mod merge_chain_pair_tests {
     #[test]
     fn the_pair_under_the_hash_is_the_merge_join() {
         let mut tree = chain();
-        let m = ChainMerge {
-            outer: (Some(("k_pkey".into(), true)), "k.a".into()),
-            inner: (None, "s.a".into()),
-            material: false,
-        };
-        assert!(merge_chain_pair(&mut tree, &m));
+        let m = first(
+            MergeInput::Index("k_pkey".into(), true),
+            MergeInput::Sort("s.a".into()),
+            false,
+        );
+        assert!(merge_chain_joins(&mut tree, &m));
         let mut got = Vec::new();
         names(&tree, 0, &mut got);
         assert_eq!(
@@ -6833,12 +6883,12 @@ mod merge_chain_pair_tests {
     fn a_materialized_inner_and_a_left_join() {
         let mut tree = chain();
         tree.children[1].children[0].name = "Hash Left Join".into();
-        let m = ChainMerge {
-            outer: (None, "k.a".into()),
-            inner: (Some(("s_a".into(), false)), "s.a".into()),
-            material: true,
-        };
-        assert!(merge_chain_pair(&mut tree, &m));
+        let m = first(
+            MergeInput::Sort("k.a".into()),
+            MergeInput::Index("s_a".into(), false),
+            true,
+        );
+        assert!(merge_chain_joins(&mut tree, &m));
         let mut got = Vec::new();
         names(&tree.children[1].children[0], 0, &mut got);
         assert_eq!(
@@ -6854,6 +6904,43 @@ mod merge_chain_pair_tests {
         );
     }
 
+    /// Both joins merges: the top one reads the first, already in its
+    /// key's order, as its inner, which it must materialise.
+    #[test]
+    fn a_merge_join_over_the_pair_in_order() {
+        let mut tree = chain();
+        let m = ChainMerges {
+            top: Some(ChainMerge {
+                outer: MergeInput::Sort("e.a".into()),
+                inner: MergeInput::InOrder,
+                material: true,
+            }),
+            ..first(
+                MergeInput::Index("k_pkey".into(), true),
+                MergeInput::Sort("s.a".into()),
+                false,
+            )
+        };
+        assert!(merge_chain_joins(&mut tree, &m));
+        let mut got = Vec::new();
+        names(&tree, 0, &mut got);
+        assert_eq!(
+            got,
+            [
+                "Merge Join",
+                "  Sort",
+                "    Sort Key: e.a",
+                "    Seq Scan on e",
+                "  Materialize",
+                "    Merge Join",
+                "      Index Only Scan using k_pkey on k",
+                "      Sort",
+                "        Sort Key: s.a",
+                "        Seq Scan on s",
+            ]
+        );
+    }
+
     #[test]
     fn another_shape_is_left_alone() {
         let mut tree = PlanNode::new("Hash Join");
@@ -6862,12 +6949,12 @@ mod merge_chain_pair_tests {
             .push(PlanNode::over("Hash", PlanNode::new("Seq Scan on k")));
         let mut before = Vec::new();
         names(&tree, 0, &mut before);
-        let m = ChainMerge {
-            outer: (None, "e.a".into()),
-            inner: (None, "k.a".into()),
-            material: false,
-        };
-        assert!(!merge_chain_pair(&mut tree, &m));
+        let m = first(
+            MergeInput::Sort("e.a".into()),
+            MergeInput::Sort("k.a".into()),
+            false,
+        );
+        assert!(!merge_chain_joins(&mut tree, &m));
         let mut after = Vec::new();
         names(&tree, 0, &mut after);
         assert_eq!(after, before);
