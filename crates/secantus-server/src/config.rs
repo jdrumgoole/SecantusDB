@@ -37,6 +37,9 @@ pub const LOG_LEVELS: [&str; 4] = ["DEBUG", "INFO", "WARNING", "ERROR"];
 pub struct ResolvedConfig {
     // ---- [server] ----------------------------------------------------
     pub host: String,
+    /// Whether the file or a flag gave `host`: mongod warns that it is bound
+    /// to localhost only when no bind option is given.
+    pub host_given: bool,
     pub port: u16,
     pub storage_path: String,
     pub log_level: String,
@@ -105,6 +108,7 @@ impl Default for ResolvedConfig {
     fn default() -> Self {
         ResolvedConfig {
             host: "127.0.0.1".to_string(),
+            host_given: false,
             port: 27017,
             storage_path: "./secantus-data".to_string(),
             log_level: "INFO".to_string(),
@@ -188,6 +192,7 @@ impl ConfigOverrides {
             };
         }
         set!(host);
+        base.host_given |= self.host.is_some();
         set_copy!(port);
         set!(storage_path);
         set!(log_level);

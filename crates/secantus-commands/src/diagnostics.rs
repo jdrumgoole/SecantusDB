@@ -314,6 +314,24 @@ pub fn access_control_off_line() -> crate::logbuf::LogEntry {
     .startup_warning()
 }
 
+/// `This server is bound to localhost. ...` (22140), the startup warning
+/// mongod 8.2.11 writes after 22120 (with or without it) when it is given
+/// no bind option, on the command line or in its configuration file
+/// (measured 2026-11-30).
+pub fn bound_to_localhost_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "W",
+        "CONTROL",
+        22140,
+        "initandlisten",
+        "This server is bound to localhost. Remote systems will be unable to connect to this \
+         server. Start the server with --bind_ip <address> to specify which IP addresses it \
+         should serve responses from, or with --bind_ip_all to bind to all interfaces. If this \
+         behavior is desired, start the server with --bind_ip 127.0.0.1 to disable this warning",
+    )
+    .startup_warning()
+}
+
 /// FCV's `current featureCompatibilityVersion value` (5853300), which mongod
 /// 8.2.11 writes on `initandlisten` between `Initializing all collections in
 /// durable catalog` and `Clearing temp directory`, under `REPL`, with the

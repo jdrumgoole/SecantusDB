@@ -1006,16 +1006,14 @@ These are explicit non-goals. Don't add them without a reason.
   startup complete` (8423403). Since 2026-11-30 it also writes the three lines of a
   new store's first FCV (20459, the `setFCV` 5853300 and 4915702), on
   `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
-  standalone, and the startup warning 22120 (no access control) after
-  9529903 when authorization is off. mongod writes 22140 only when it is
-  given no bind option, and its text tells the user to pass
-  `--bind_ip_all`, which this server does not have: add that option with
-  it. mongod writes about fifty more there that
-  this server does not: the network lines, the spill engine's shutdown
+  standalone, and the startup warnings 22120 (no access control) after
+  9529903 when authorization is off and 22140 (bound to localhost) when no
+  bind option is given. mongod writes about fifty more there that
+  this server does not: the network lines (`Listening on`, 23015, on
+  `listener`, first), the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
-  comes on `ReplCoord-0`) and, after 22120, the startup warning 22140 (bound to
-  localhost), and FTDC lines; nor the
+  comes on `ReplCoord-0`) and FTDC lines; nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated
   (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
@@ -1029,7 +1027,21 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_warns_that_the_server_is_bound_to_localhost
+  Verify: tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on
+- [ ] **A server bound to every address advertises 0.0.0.0.** With
+  `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
+  `hosts` and `primary` and the member in `local.system.replset` are
+  `0.0.0.0:<port>`, so a remote client that follows the set's member list
+  connects to itself. mongod 8.2.11 with `--replSet`, initiated without a
+  configuration, names the machine's host name (`Mac.lan:62487`). It names
+  `localhost` with no bind option and `127.0.0.1` with `--bind_ip
+  127.0.0.1`. The address comes from `bind`'s `listeners[0].local_addr()`:
+  `record_replset_config`, the connections' `server_address` and the
+  binary's `set_member_host` each use it. The fix changes what clients of
+  an existing wildcard-bound server (a container with a published port,
+  say) are told to connect to. Measured 2026-11-30, found with RM-305.
+  Backlog-ID: RM-940
+  Verify: tests/backlog/test_rm_001_028.py::test_a_wildcard_bind_advertises_the_host_name
 - [ ] **`getLog`'s lines do not end with a newline.** Every string in the
   `log` of mongod 8.2.11's `getLog` ends with `\n`, for `global` and
   `startupWarnings` alike; this server's (`serverinfo::get_log`) end at the

@@ -156,6 +156,10 @@ pub struct ServerConfig {
     /// The store's directory, as mongod's `MongoDB starting` line names it
     /// (`dbPath`); left out when the embedder does not say.
     pub db_path: Option<String>,
+    /// The address is the default, no bind option having been given: mongod
+    /// then warns that it is bound to localhost. Off for an embedder, which
+    /// has no bind option to give.
+    pub default_bind: bool,
     /// Server parameters given at startup (mongod's `--setParameter`),
     /// already checked by `secantus_commands::params::parse_startup_parameter`.
     pub startup_parameters: Vec<(String, bson::Bson)>,
@@ -168,6 +172,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             db_path: None,
+            default_bind: false,
             startup_parameters: Vec::new(),
             shutdown_hook: None,
             replica_set_name: None,
@@ -550,9 +555,13 @@ pub fn bind(
                 "code": 7,
                 "codeName": "HostNotFound",
                 "errmsg": format!(
-                    "Could not find address for [{}]:{}: SocketException: resolve :: \
+                    "Could not find address for {}:{}: SocketException: resolve :: \
                      caused by :: Host not found (authoritative)",
-                    host.trim_matches(['[', ']']),
+                    if host == "*" {
+                        host.clone()
+                    } else {
+                        format!("[{}]", host.trim_matches(['[', ']']))
+                    },
                     address.port()
                 ),
             }}),
@@ -591,6 +600,9 @@ pub fn bind(
     }
     if !config.require_auth {
         logs.log(secantus_commands::diagnostics::access_control_off_line());
+    }
+    if config.default_bind {
+        logs.log(secantus_commands::diagnostics::bound_to_localhost_line());
     }
     // FCV, as mongod has it at this point: a new set has none until it is
     // initiated, and a new standalone has just written its own.
@@ -766,20 +778,26 @@ fn ftdc_loop(shared: Arc<Shared>) {
 /// an IPv6 address in a list of more than one is passed over, and its
 /// "Found no addresses for peer" warning is returned to be logged
 /// (mongod 8.2.11 with `--bind_ip 127.0.0.1,::1`, measured 2026-11-20).
-/// A lone address is bound whatever its family, as before.
+/// A lone address is bound whatever its family, as before. `*` alone
+/// (`--bind_ip_all`) is every IPv4 address; in a list mongod looks it up as
+/// a name, finds none and passes it over (measured 8.2.11, 2026-11-30).
 fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     let Some((hosts, port)) = addr.rsplit_once(':').filter(|(h, _)| h.contains(',')) else {
-        let listener = TcpListener::bind(addr)?;
+        let listener = match addr.strip_prefix("*:") {
+            Some(port) => TcpListener::bind(format!("0.0.0.0:{port}"))?,
+            None => TcpListener::bind(addr)?,
+        };
         listener.set_nonblocking(true)?;
         return Ok((vec![listener], Vec::new()));
     };
     let mut listeners: Vec<TcpListener> = Vec::new();
     let mut skipped = Vec::new();
     for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
-        if host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
+        if host == "*"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok()
         {
             skipped.push(host.to_string());
             continue;
