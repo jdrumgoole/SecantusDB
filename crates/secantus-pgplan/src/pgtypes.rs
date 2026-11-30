@@ -376,6 +376,18 @@ pub fn shadowed_by_catalog(name: &str) -> bool {
     CATALOG_TYPE_NAMES.contains(&name)
 }
 
+/// Does `pg_catalog` hold a built-in type whose `typname` is `name`, a
+/// system relation's row type included? An array type's name never counts:
+/// a new type takes it and the array is renamed (`moveArrayTypeName`).
+pub fn catalog_holds_type(name: &str) -> bool {
+    shadowed_by_catalog(name)
+        || BUILTIN_TYPES.iter().any(|(t, _, _)| *t == name)
+        || CATALOG_COMPOSITES.get().is_some_and(|all| {
+            all.iter()
+                .any(|(_, s, n, _)| s == "pg_catalog" && n == name)
+        })
+}
+
 /// Does `name`, as a type lookup's key holds it, reach a `pg_catalog`
 /// type: a `pg_type` name (`oid`, `pg_node_tree`), its array (`text[]`,
 /// `_int4`) or a quoted one (`"char"`)? `pg_catalog` is searched first, so

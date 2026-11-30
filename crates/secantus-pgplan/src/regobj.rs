@@ -327,7 +327,7 @@ pub fn text(kind: &str, oid: i64) -> String {
                     .map(|(n, _, _)| {
                         let (schema, name) = crate::schemas::split_key(n);
                         // Qualified unless its schema is on the search path.
-                        if !crate::schemas::search_path().contains(&schema) {
+                        if !crate::schemas::routine_search_path().contains(&schema) {
                             format!(
                                 "{}.{}",
                                 crate::scalar::quote_identifier(&schema),
@@ -513,7 +513,7 @@ pub fn resolve(kind: &str, input: &str) -> Result<i64> {
                 Vec::new()
             } else if parts.len() == 1 {
                 // A bare name: the first schema on the search path holding it.
-                crate::schemas::search_path()
+                crate::schemas::routine_search_path()
                     .iter()
                     .map(|s| named(&crate::schemas::relation_key(s, &name)))
                     .find(|h| !h.is_empty())

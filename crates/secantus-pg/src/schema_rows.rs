@@ -43,11 +43,10 @@ impl PgHandler {
         let spaces: Vec<(String, i64)> = self
             .namespaces()
             .into_iter()
-            .filter(|(n, _)| {
-                !matches!(
-                    n.as_str(),
-                    "public" | "pg_catalog" | "information_schema" | "pg_toast"
-                )
+            .filter(|(n, _)| match n.as_str() {
+                "public" | "information_schema" | "pg_toast" => false,
+                "pg_catalog" => secantus_pgplan::schemas::has_catalog_user_types(),
+                _ => true,
             })
             .collect();
         if spaces.is_empty() {
@@ -186,7 +185,8 @@ impl PgHandler {
     /// already exists`, `constraint "t_pkey"`, `table "t" does not exist`
     /// from a DROP). A `relation ... does not exist` and a `type ... does
     /// not exist` keep the qualification: each echoes the name the statement
-    /// was written with.
+    /// was written with. So does `heap_create`'s refusal in `pg_catalog`,
+    /// which prints the schema itself.
     pub(crate) fn unqualify_error(
         &self,
         e: pgwire::error::PgWireError,
@@ -196,6 +196,7 @@ impl PgHandler {
         };
         if info.code == "42P01" && info.message.starts_with("relation ")
             || info.code == "42704" && info.message.starts_with("type ")
+            || info.code == "42501" && info.message.starts_with("permission denied to create \"")
         {
             return pgwire::error::PgWireError::UserError(info);
         }

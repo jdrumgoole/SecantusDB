@@ -3,7 +3,7 @@ created unqualified under a non-public `search_path` was created in
 `public`): RP-1218 (a non-public domain's RENAME is a silent no-op),
 RP-1219 (a bare type name in a DDL statement reached `public` when the
 path did not), RP-1220 (a type name was not unique across kinds in a
-non-public schema) and RP-1222 (a `pg_catalog` written first on the path is
+non-public schema) and RP-1222 (a `pg_catalog` written first on the path was
 not the creation namespace).
 
 An answer is the rows for a query, the command tag for a statement that
@@ -223,10 +223,11 @@ def test_type_name_unique_across_kinds_in_schema(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1222")
+@pytest.mark.backlog_fixed("RP-1222")
 def test_explicit_pg_catalog_is_creation_namespace(dsn: str) -> None:
-    """A `pg_catalog` written first on the path is where an unqualified
-    CREATE lands: a type is made there, a table is refused (42501)."""
+    """A `pg_catalog` written first on the path was not where an unqualified
+    CREATE landed (3F000, or the next schema): a type is made there, a table
+    is refused (42501)."""
     got = answers(
         dsn,
         [

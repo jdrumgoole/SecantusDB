@@ -41,6 +41,9 @@ impl PgHandler {
         name: &str,
     ) -> PgWireResult<Option<TypeNameHeld>> {
         let name = pgtypes::user_type_catalog_name(name);
+        if schema == "pg_catalog" && pgtypes::catalog_holds_type(name) {
+            return Ok(Some(TypeNameHeld::Defined));
+        }
         // A catalog row's `_id` is the type's key or, for a relation's row
         // type and a domain, the relation-style one.
         let mut keys = Vec::with_capacity(4);
@@ -84,6 +87,46 @@ impl PgHandler {
             s == schema && secantus_pgplan::range::multirange_name_for(range) == name
         });
         Ok(multirange.then_some(TypeNameHeld::Defined))
+    }
+
+    /// The names of the user types `pg_catalog` holds, each range's
+    /// multirange among them. Every type catalog is `_id`-sorted, so a
+    /// catalog with none there costs a search of each.
+    pub(crate) fn catalog_user_types(&self) -> PgWireResult<std::collections::HashSet<String>> {
+        const PREFIX: &str = "pg_catalog.";
+        let mut out = std::collections::HashSet::new();
+        for coll in Self::type_collections() {
+            let docs = self.type_catalog_docs(coll)?;
+            let id = |d: &bson::Document| d.get_str("_id").unwrap_or_default().to_string();
+            let from = docs.partition_point(|d| id(d).as_str() < PREFIX);
+            for d in &docs[from..] {
+                let key = id(d);
+                let Some(name) = key.strip_prefix(PREFIX) else {
+                    break;
+                };
+                if coll == Self::RANGE_COLLECTION {
+                    out.insert(secantus_pgplan::range::multirange_name_for(name));
+                }
+                out.insert(pgtypes::user_type_catalog_name(name).to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// `heap_create`: no relation is made in `pg_catalog`, whoever asks
+    /// (`allow_system_table_mods` is off). Checked after the name is known
+    /// to be free.
+    pub(crate) fn refuse_catalog_relation(schema: &str, name: &str) -> PgWireResult<()> {
+        if schema != "pg_catalog" {
+            return Ok(());
+        }
+        let mut info = ErrorInfo::new(
+            "ERROR".into(),
+            "42501".into(),
+            format!("permission denied to create \"{schema}.{name}\""),
+        );
+        info.detail = Some("System catalog modifications are currently disallowed.".into());
+        Err(PgWireError::UserError(Box::new(info)))
     }
 
     /// A new type's name is free, or a shell's (returned, for
@@ -132,8 +175,14 @@ impl PgHandler {
     pub(crate) fn check_new_relation_type_name(&self, key: &str) -> PgWireResult<Shell> {
         let (schema, name) = schemas::split_key(key);
         match self.type_name_held(&schema, &name)? {
-            None => Ok(None),
-            Some(TypeNameHeld::Shell { key, oid }) => Ok(Some((key, oid))),
+            None => {
+                Self::refuse_catalog_relation(&schema, &name)?;
+                Ok(None)
+            }
+            Some(TypeNameHeld::Shell { key, oid }) => {
+                Self::refuse_catalog_relation(&schema, &name)?;
+                Ok(Some((key, oid)))
+            }
             Some(TypeNameHeld::Defined) => {
                 let mut info = duplicate(format!("type \"{name}\" already exists"));
                 info.hint = Some(

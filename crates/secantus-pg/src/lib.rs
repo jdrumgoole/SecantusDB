@@ -6911,6 +6911,9 @@ impl PgHandler {
         }
         secantus_pgplan::set_shared_comments(self.read_in_block(|| self.shared_comments()));
         secantus_pgplan::domains::set_user_domains(self.domains().or_incomplete(&complete));
+        secantus_pgplan::schemas::set_catalog_user_types(
+            self.catalog_user_types().or_incomplete(&complete),
+        );
         secantus_pgplan::user_agg::set_user_aggregates(
             self.user_aggregates().or_incomplete(&complete),
         );
@@ -15473,7 +15476,7 @@ impl PgHandler {
         // `format_procedure` writes it.
         let name = if f.schema == "public"
             || f.schema.starts_with("pg_temp")
-            || secantus_pgplan::schemas::search_path().contains(&f.schema)
+            || secantus_pgplan::schemas::routine_search_path().contains(&f.schema)
         {
             f.name.clone()
         } else {
@@ -15569,7 +15572,7 @@ impl PgHandler {
                 .filter(|f| keep(f) && f.name == bare && f.schema.starts_with("pg_temp"))
                 .collect();
         }
-        let path = secantus_pgplan::schemas::search_path();
+        let path = secantus_pgplan::schemas::routine_search_path();
         let ranked: Vec<(usize, &UserFunction)> = functions
             .iter()
             .filter(|f| keep(f))
@@ -45442,6 +45445,13 @@ impl PgHandler {
                 // as a type IN ITS SCHEMA (42710 with the hint). A built-in
                 // type is in `pg_catalog`, so `create table int4 (...)` or
                 // `tid` is a new type in `public` and succeeds (15.19).
+                // `transformCreateStmt` makes a serial or identity column's
+                // sequence ahead of the table, so it is what is refused.
+                if let Some(seq) = def.columns.iter().find_map(|c| c.sequence.as_deref()) {
+                    let schema = secantus_pgplan::schemas::split_key(&def.name).0;
+                    let seq = secantus_pgplan::schemas::split_key(seq).1;
+                    Self::refuse_catalog_relation(&schema, &seq)?;
+                }
                 let shell = self.check_new_relation_type_name(&def.name)?;
                 // A column may not be typed as a SHELL: 42704 `is only a
                 // shell` (measured on 16), the same refusal a cast gets.
@@ -46528,6 +46538,7 @@ impl PgHandler {
                         format!("relation \"{relname}\" already exists"),
                     ));
                 }
+                Self::refuse_catalog_relation(&schema_name, relname)?;
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
                 let oid = self.complete_shell(shell, || self.mint_composite_oid())?;
@@ -60593,7 +60604,10 @@ impl PgHandler {
                 let mut info = ErrorInfo::new(
                     "ERROR".to_owned(),
                     "22P02".to_owned(),
-                    format!("invalid input value for enum {name}: \"{label}\""),
+                    format!(
+                        "invalid input value for enum {}: \"{label}\"",
+                        secantus_pgplan::schemas::type_visible_name(name)
+                    ),
                 );
                 info.where_context =
                     Some(format!("unnamed portal parameter ${} = '...'", index + 1));

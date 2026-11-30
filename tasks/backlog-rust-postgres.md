@@ -2479,7 +2479,13 @@ a regression test.
       `tests/test_rust_pgserver_slice.py::test_binary_result_columns[select
       1::int2-1]` failed the same way, 1 of 2,122. Alone, all 19 of its cases
       pass, and a start takes 2.75 s (median of 5) with and without
-      RP-1170's change. Found while working RP-1158.
+      RP-1170's change. Seen a third time while working RP-1222
+      (2026-11-30, the M1, 17 backlog files at `-n 3`, load average about
+      3): the module's server of `test_rp_found_rp1085.py`, 6 errors beside
+      655 passes, no crash report. With `test_rp_found_rp1222.py` at `-n 3`
+      it then passed 3 of 3, and a start takes 2.95 s without RP-1222's
+      change and 3.01 s with it (medians of 6, interleaved). Found while
+      working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
@@ -3320,23 +3326,6 @@ rolls back.
       `CREATE RULE` already reads the name back from the statement's text.
       Verify: tests/backlog/test_rp_found_rp1217.py::test_public_qualified_missing_relation_named_as_written
       Backlog-ID: RP-1363
-
-## Found while working RP-1085 (2026-11-27)
-
-Measured on a private PostgreSQL 15.20 cluster after `create schema s85x`.
-The gap tests are in `tests/backlog/test_rp_found_rp1085.py`.
-
-- [ ] **A `pg_catalog` written first on the path is not where an
-      unqualified CREATE lands.** After `set search_path = pg_catalog`,
-      `create type zz85x as enum ('a')` is made in `pg_catalog` on
-      PostgreSQL 15.20 (as superuser) and `create table zt85x (a int)` is
-      42501 `permission denied to create "pg_catalog.zt85x"`; here both are
-      3F000 `no schema has been selected to create in`, and with
-      `pg_catalog, public` the type goes to `public`. `creation_schema`
-      (`schemas.rs`) skips `pg_catalog` wherever it stands, where
-      `recomputeNamespacePath` skips only the implicitly added one.
-      Verify: tests/backlog/test_rp_found_rp1085.py::test_explicit_pg_catalog_is_creation_namespace
-      Backlog-ID: RP-1222
 
 ## Found while working RP-1219 (2026-11-29)
 
@@ -4802,3 +4791,74 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       BY under the LIMIT is RP-1099.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join on an expression key is a nested loop], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join on a column key is priced]
       Backlog-ID: RP-1375
+
+## Found while working RP-1222 (2026-11-30)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1222.py`.
+
+- [ ] **An `information_schema` written first on the path is not where an
+      unqualified CREATE lands.** After `set search_path =
+      information_schema`, `create type t as enum ('a')` (a domain, a table
+      too) is made there on PostgreSQL 15.20; here it is 3F000 `no schema
+      has been selected to create in`, or it goes to the path's next schema.
+      `creation_schema_on` (`schemas.rs`) skips it: a relation's key has no
+      place there yet (`split_key` reads `information_schema.t` as a
+      `public` name).
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_information_schema_is_creation_namespace
+      Backlog-ID: RP-1394
+- [ ] **A role that is not a superuser cannot read a system catalog by its
+      bare name.** After `set role r`, `select count(*) from pg_class`
+      (`pg_type`, `pg_namespace`, under any path) is 42501 `permission
+      denied for table pg_class`; PostgreSQL 15.20 grants PUBLIC SELECT on
+      it. `pg_catalog.pg_class` is read. `check_privilege_as` (`lib.rs`)
+      finds the virtual table and asks for a grant no catalog records.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_non_superuser_reads_bare_catalog
+      Backlog-ID: RP-1395
+- [ ] **A type on a non-public path is not found in an `ARRAY[...]` or a
+      DROP FUNCTION's signature.** With `e` an enum of `s` and `s` on the
+      path, `select array['a'::e]` is 42704 and `drop function f(e)` is
+      42883; both work on PostgreSQL 15.20. `resolve_type_names`
+      (`schemas.rs`) does not rewrite either name.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_path_type_in_array_and_signature
+      Backlog-ID: RP-1396
+- [ ] **A range type on a non-public path has no constructor by its bare
+      name.** With `r` a range of `s` (`pg_catalog` too) and `s` on the
+      path, `select r(1, 2)` is 42883; PostgreSQL 15.20 answers `[1,2)`.
+      The cast `'[1,2)'::r` works.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_range_constructor_on_the_path
+      Backlog-ID: RP-1397
+- [ ] **`pg_get_function_arguments` qualifies a type the path reaches.** With
+      `e` an enum of `s` and `s` on the path, it prints `s.e` for `f(e)`;
+      PostgreSQL 15.20 prints `e` (`format_type_be`).
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_function_arguments_print_visible_type_bare
+      Backlog-ID: RP-1398
+- [ ] **A comment on a type outside `public` is not read back.** After
+      `comment on type s.e is 'hi'`, `obj_description('s.e'::regtype,
+      'pg_type')` is NULL; PostgreSQL 15.20 answers `hi`.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_comment_on_a_schema_type_is_read_back
+      Backlog-ID: RP-1399
+- [ ] **A shell type on a non-public path is missing to `regtype`.** With
+      `sh` a shell of `s` and `s` on the path, `'sh'::regtype` is 42704
+      `type "sh" does not exist`; PostgreSQL 15.20 says `type "sh" is
+      only a shell`.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_shell_regtype_on_the_path
+      Backlog-ID: RP-1400
+- [ ] **`regprocedure` does not find a function of a non-public schema on
+      the path.** With `f(int)` in `s` (`pg_catalog` too) and `s` on the
+      path, `'f(int)'::regprocedure` is 42883; PostgreSQL 15.20 answers
+      `f(integer)`. `regproc` finds it.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_regprocedure_on_the_path
+      Backlog-ID: RP-1401
+- [ ] **CREATE TABLE's schema refusal carries no position.** A role without
+      CREATE on `s` gets 42501 `permission denied for schema s` for
+      `create table s.t (a int)`, at position 14 on PostgreSQL 15.20 and
+      unpositioned here. (A type's or function's has none on either.)
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_schema_create_refusal_is_positioned
+      Backlog-ID: RP-1402
+- [ ] **A call qualified with `pg_catalog` reaches a function of `public`.** `select pg_catalog.f()` over `public.f` answers it; PostgreSQL 15.20
+      is 42883 `function pg_catalog.f() does not exist`.
+      `schemas::routine_name` drops a `pg_catalog` qualifier, so the call
+      is looked up as a bare one.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_pg_catalog_call_does_not_reach_public
+      Backlog-ID: RP-1403

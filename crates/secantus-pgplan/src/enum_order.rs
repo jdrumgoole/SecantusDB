@@ -1389,7 +1389,11 @@ impl Rewriter<'_> {
                 let Some(i) = labels.iter().position(|l| *l == sv.sval) else {
                     return Err(Error::Sqlstate(
                         "22P02",
-                        format!("invalid input value for enum {ty}: \"{}\"", sv.sval),
+                        format!(
+                            "invalid input value for enum {}: \"{}\"",
+                            crate::schemas::type_visible_name(ty),
+                            sv.sval
+                        ),
                     ));
                 };
                 return Ok(int_const((i + 1) as i64));
