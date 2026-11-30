@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, Document, Timestamp};
 use md5::{Digest, Md5};
 
+use crate::ops::{BuildOpGuard, OpRegistry, RunningOp};
 use crate::params::ServerParams;
 use crate::storage::{IndexFrom, RecordId, Storage};
 use crate::util::command_error;
@@ -34,6 +35,8 @@ const DEFAULT_DOCS_PER_BATCH: i64 = 5000;
 const DEFAULT_BATCH_MILLIS: i64 = 1000;
 /// How many documents are read at a time within a batch.
 const CHUNK: usize = 64;
+/// What a killed check of documents says in the health log.
+const UNEXPECTED: &str = "dbCheck failed with unexpected result";
 const EXTRA_KEYS: &str = "extraIndexKeysCheck";
 const VALIDATE_MODES: &[&str] = &[
     "dataConsistency",
@@ -75,12 +78,20 @@ impl DbCheckRuns {
         lock(&self.state).stopping
     }
 
-    /// Wait `time`, or until the server stops: whether it goes on.
-    fn pause(&self, time: Duration) -> bool {
+    /// Wake the runs that wait, to see that one was killed. The lock is
+    /// taken so that none is between its check and its wait.
+    fn wake(&self) {
+        drop(lock(&self.state));
+        self.changed.notify_all();
+    }
+
+    /// Wait `time`, or until the server stops or the run is killed: whether
+    /// it goes on.
+    fn pause(&self, time: Duration, op: &RunningOp) -> bool {
         let until = Instant::now() + time;
         let mut state = lock(&self.state);
         loop {
-            if state.stopping {
+            if state.stopping || op.killed() {
                 return false;
             }
             let Some(left) = until.checked_duration_since(Instant::now()) else {
@@ -148,11 +159,11 @@ impl DbCheckRuns {
     }
 
     /// Wait for run `id` to reach the front: whether it did before the
-    /// server stopped.
-    fn wait_turn(&self, id: u64) -> bool {
+    /// server stopped or the run was killed.
+    fn wait_turn(&self, id: u64, op: &RunningOp) -> bool {
         let mut state = lock(&self.state);
         loop {
-            if state.stopping {
+            if state.stopping || op.killed() {
                 return false;
             }
             if state.queue.front().is_some_and(|(front, _)| *front == id) {
@@ -178,6 +189,8 @@ impl Drop for Place<'_> {
 struct Throttle {
     started: Instant,
     bytes: u64,
+    /// The MB and the seconds of the windows that ended.
+    total: (f32, f32),
 }
 
 impl Throttle {
@@ -185,28 +198,35 @@ impl Throttle {
         Throttle {
             started: Instant::now(),
             bytes: 0,
+            total: (0.0, 0.0),
         }
     }
 
     /// Count `size` bytes, waiting once the second's share is used; whether
-    /// the server goes on.
-    fn wait(&mut self, size: usize, params: &ServerParams, runs: &DbCheckRuns) -> bool {
+    /// the run goes on.
+    fn wait(&mut self, size: usize, run: &Run, runs: &DbCheckRuns) -> bool {
+        let (params, op) = (&run.server, &run.op);
         let limit = params.number("maxDbCheckMBperSec", 1).max(0) as u64 * 1024 * 1024;
         if limit == 0 {
-            return !runs.stopping();
+            return !run.interrupted(runs);
         }
-        if self.started.elapsed() >= Duration::from_secs(1) {
+        let elapsed = self.started.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let (mb, secs) = (self.bytes as f32 / 1_048_576.0, elapsed.as_secs_f32());
+            self.total.0 += mb;
+            self.total.1 += secs;
+            op.check_throughput(mb / secs, self.total.0 / self.total.1);
             self.started = Instant::now();
             self.bytes = 0;
         }
         self.bytes += size as u64;
         if self.bytes < limit {
-            return !runs.stopping();
+            return !run.interrupted(runs);
         }
         // One large document is paid for in full, not only to the next
         // second.
         let share = Duration::from_secs_f64((self.bytes as f64 / limit as f64).max(1.0));
-        runs.pause(share.saturating_sub(self.started.elapsed()))
+        runs.pause(share.saturating_sub(self.started.elapsed()), op)
     }
 }
 
@@ -328,7 +348,14 @@ fn parse(doc: &Document) -> Result<Options, CommandError> {
             "maxSize" => o.max_size = number()?,
             "maxDocsPerBatch" => o.docs_per_batch = between(1, 10_000)?,
             "maxBatchTimeMillis" => o.batch_millis = between(10, 20_000)?,
-            "batchWriteConcern" => o.write_concern = object()?,
+            "batchWriteConcern" => {
+                let mut given = object()?;
+                let w = given.remove("w").unwrap_or(Bson::Int32(1));
+                let wtimeout = given.remove("wtimeout").unwrap_or(Bson::Int32(0));
+                o.write_concern = doc! {"w": w};
+                o.write_concern.extend(given);
+                o.write_concern.insert("wtimeout", wtimeout);
+            }
             "validateMode" => mode = one_of(VALIDATE_MODES)?,
             "bsonValidateMode" => bson_mode = one_of(BSON_VALIDATE_MODES)?,
             "secondaryIndex" => index = string()?,
@@ -517,9 +544,22 @@ pub fn db_check(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         Work::Collection(id, ..) => Some(*id),
         Work::Database(_) => None,
     };
+    let registry = ctx
+        .ops
+        .clone()
+        .unwrap_or_else(|| Arc::new(OpRegistry::new()));
+    // Weak: the runs hold the thread that holds the operation.
+    let waker = Arc::downgrade(&runs);
+    let (op, listed) = registry.begin_db_check(Box::new(move || {
+        if let Some(runs) = waker.upgrade() {
+            runs.wake();
+        }
+    }));
     let started = runs.start(Run {
         storage,
         server,
+        op,
+        _listed: listed,
         work: target,
     });
     if let (Err(_), Some(id)) = (&started, queued) {
@@ -572,17 +612,19 @@ impl Target {
                 == self.uuid)
     }
 
-    /// What mongod reports of the run in its queue.
+    /// What mongod reports of the run in its queue and in `currentOp`; a
+    /// whole database's has no `secondaryIndexCheckParameters`.
     fn info(&self, o: &Options) -> Document {
         // An `extraIndexKeysCheck`'s own bounds are under its index's NAME.
         let field = match o.param("secondaryIndex") {
             "" => "_id",
             index => index,
         };
-        doc! {
-            "dbcheck": self.ns.clone(),
-            "uuid": self.uuid(),
-            "secondaryIndexCheckParameters": o.params.clone().unwrap_or_default(),
+        let mut info = doc! {"dbcheck": self.ns.clone(), "uuid": self.uuid()};
+        if let Some(params) = &o.params {
+            info.insert("secondaryIndexCheckParameters", params.clone());
+        }
+        info.extend(doc! {
             "start": o.start.clone().unwrap_or_else(|| doc! {field: Bson::MinKey}),
             "end": o.end.clone().unwrap_or_else(|| doc! {field: Bson::MaxKey}),
             "maxDocsPerBatch": o.docs_per_batch,
@@ -590,7 +632,8 @@ impl Target {
             "maxCount": o.max_count,
             "maxSize": o.max_size,
             "writeConcern": o.write_concern.clone(),
-        }
+        });
+        info
     }
 }
 
@@ -603,18 +646,38 @@ enum Work {
 struct Run {
     storage: Arc<dyn Storage>,
     server: Arc<ServerParams>,
+    /// What `currentOp` lists and `killOp` kills, while `_listed` lives.
+    op: Arc<RunningOp>,
+    _listed: BuildOpGuard,
     work: Work,
 }
 
 impl Run {
+    fn interrupted(&self, runs: &DbCheckRuns) -> bool {
+        self.op.killed() || runs.stopping()
+    }
+
     fn go(&self, runs: &DbCheckRuns) -> Result<(), CommandError> {
         let storage = self.storage.as_ref();
         match &self.work {
             Work::Collection(id, target, options) => {
                 let _place = Place(runs, *id);
-                if !runs.wait_turn(*id) {
-                    return Ok(());
+                let checker = Checker {
+                    run: self,
+                    runs,
+                    target,
+                    options,
+                };
+                if !runs.wait_turn(*id, &self.op) {
+                    if runs.stopping() {
+                        return Ok(());
+                    }
+                    // Killed in the queue. mongod 8.2.11 leaves it there,
+                    // and no later run gets its turn; here its place is
+                    // given up.
+                    return checker.killed("cluster", "dbCheck failed");
                 }
+                self.op.check_collection(&target.ns, target.info(options));
                 let marker = |kind: &str| {
                     doc! {
                         "dbCheck": target.ns.clone(),
@@ -625,13 +688,8 @@ impl Run {
                 };
                 healthlog(storage, "dbCheckStart", Some((target, options)))?;
                 append(storage, "admin.$cmd", marker("start"))?;
-                let checker = Checker {
-                    run: self,
-                    runs,
-                    target,
-                    options,
-                };
-                let checked = if options.param("validateMode") == EXTRA_KEYS {
+                let extra_keys = options.param("validateMode") == EXTRA_KEYS;
+                let checked = if extra_keys {
                     checker.extra_index_keys()
                 } else {
                     checker.documents()
@@ -642,7 +700,16 @@ impl Run {
                     Ok::<_, CommandError>(true)
                 });
                 if !checked? {
-                    return Ok(());
+                    if runs.stopping() {
+                        return Ok(());
+                    }
+                    // A killed run writes no stop entry to the oplog.
+                    if extra_keys {
+                        checker.killed("cluster", "dbCheck failed with an uncaught exception")?;
+                    } else {
+                        checker.killed("collection", UNEXPECTED)?;
+                    }
+                    return healthlog(storage, "dbCheckStop", Some((target, options)));
                 }
                 append(storage, "admin.$cmd", marker("stop"))?;
                 healthlog(storage, "dbCheckStop", Some((target, options)))
@@ -652,6 +719,7 @@ impl Run {
                 let marker = |kind: &str| doc! {"dbCheck": "admin.$cmd", "type": kind};
                 healthlog(storage, "dbCheckStart", None)?;
                 append(storage, "admin.$cmd", marker("start"))?;
+                let mut killed = false;
                 for target in targets {
                     let checker = Checker {
                         run: self,
@@ -659,11 +727,21 @@ impl Run {
                         target,
                         options: &options,
                     };
+                    if !self.op.killed() {
+                        self.op.check_collection(&target.ns, target.info(&options));
+                    }
                     if !checker.documents()? {
-                        return Ok(());
+                        if runs.stopping() {
+                            return Ok(());
+                        }
+                        // Each collection left is recorded as killed too.
+                        checker.killed("collection", UNEXPECTED)?;
+                        killed = true;
                     }
                 }
-                append(storage, "admin.$cmd", marker("stop"))?;
+                if !killed {
+                    append(storage, "admin.$cmd", marker("stop"))?;
+                }
                 healthlog(storage, "dbCheckStop", None)
             }
         }
@@ -817,6 +895,12 @@ impl Checker<'_> {
         )
     }
 
+    /// The record of a check `killOp` ended.
+    fn killed(&self, scope: &str, msg: &str) -> Result<(), CommandError> {
+        let err = "Interrupted: operation was interrupted".to_string();
+        self.abandon("error", scope, msg, err)
+    }
+
     /// [`Self::abandon`] a collection that was dropped.
     fn gone(&self, msg: &str) -> Result<(), CommandError> {
         self.abandon(
@@ -913,8 +997,12 @@ impl Checker<'_> {
         )
     }
 
-    /// Check the collection's documents; whether the server goes on.
+    /// Check the collection's documents; `false` when the server is
+    /// stopping or the run was killed.
     fn documents(&self) -> Result<bool, CommandError> {
+        if self.run.interrupted(self.runs) {
+            return Ok(false);
+        }
         let storage = self.storage();
         let Target { db, coll, .. } = self.target;
         let gone = || self.gone("abandoning dbCheck batch because collection no longer exists");
@@ -960,6 +1048,12 @@ impl Checker<'_> {
                     .unwrap_or(&doc! {"_id": Bson::MinKey}),
             )?,
         };
+        // mongod's total is the whole collection's, whatever the bounds.
+        let total = storage
+            .collection_sizes(db, coll)
+            .map_err(command_error)?
+            .records;
+        self.run.op.check_progress(0, total);
         let mut throttle = Throttle::new();
         let mut start = scan
             .start
@@ -1003,6 +1097,7 @@ impl Checker<'_> {
             )?;
             count += batch.count;
             bytes += batch.bytes;
+            self.run.op.check_progress(count, total);
             if batch.reached_end
                 || count >= self.options.max_count
                 || bytes >= self.options.max_size
@@ -1016,7 +1111,7 @@ impl Checker<'_> {
     }
 
     /// Hash documents from `at` on until the batch is full; `None` when the
-    /// server is stopping.
+    /// server is stopping or the run was killed.
     fn read_batch(
         &self,
         scan: &Scan,
@@ -1068,7 +1163,7 @@ impl Checker<'_> {
                 batch.bytes += size;
                 batch.last = Some(shown(&id, scan.collation.as_ref()));
                 batch.at = position;
-                if !throttle.wait(raw.len(), &self.run.server, self.runs) {
+                if !throttle.wait(raw.len(), self.run, self.runs) {
                     return Ok(None);
                 }
             }
@@ -1319,7 +1414,7 @@ impl Checker<'_> {
     /// to its MaxKey), in batches of at least `maxDocsPerBatch` keys that
     /// end only where the key changes, each an oplog `batch` entry carrying
     /// the MD5 of its keys' KeyString bytes. The keys are all read on one
-    /// snapshot. Whether the server goes on.
+    /// snapshot. `false` when the server is stopping or the run was killed.
     fn extra_index_keys(&self) -> Result<bool, CommandError> {
         let storage = self.storage();
         let Target { db, coll, ns, .. } = self.target;
@@ -1429,7 +1524,7 @@ impl Checker<'_> {
         let (mut at, mut checked, mut size) = (0_usize, 0_i64, 0_i64);
         let mut batch_start = start_doc;
         for number in 1.. {
-            if self.runs.stopping() {
+            if self.run.interrupted(self.runs) {
                 return Ok(false);
             }
             if !self.target.exists(storage)? {
@@ -1503,7 +1598,7 @@ impl Checker<'_> {
         let mut keys = Vec::new();
         let mut after = None;
         loop {
-            if self.runs.stopping() {
+            if self.run.interrupted(self.runs) {
                 return Ok(keys);
             }
             let rows = self
