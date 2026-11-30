@@ -213,6 +213,10 @@ pub struct JoinRows {
     /// Those that are an equality of two tables' columns, as joined-key
     /// pairs: each a join clause between its two tables.
     pub where_equalities: Vec<(String, String)>,
+    /// The joined-row keys of the integer columns a WHERE conjunct equates
+    /// to an integer constant: each in an equivalence class with that
+    /// constant (`process_equivalence`), as [`const_key`] reads one.
+    pub where_const_keys: Vec<String>,
     /// Every WHERE conjunct is evaluated at or below the join: pushed into
     /// the scan of the one table it reads, folded into an equivalence
     /// class, or reading two or more tables (whose join filters and
@@ -1192,6 +1196,68 @@ fn build_tree(
     Ok((tree, scope))
 }
 
+/// The joined-row key of the integer column the WHERE conjunct `c`, its
+/// columns rewritten to keys, equates to an integer constant: the
+/// `column = constant` PostgreSQL makes an equivalence class of. `None` for
+/// any other.
+///
+/// The operator decides, not the rows it keeps: `IN (2)` of one member is a
+/// plain `=` (`transformAExprIn`) and `NOT (b <> 2)` is its negator
+/// (`negate_clause`), while `IS NOT DISTINCT FROM 2` and `= ANY ('{2}')`
+/// are no equality operator's, though all lower to the same filters. A
+/// numeric or float constant compares the column's cast, another
+/// expression's class.
+fn const_key(c: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<String> {
+    use pg_query::protobuf::{AExprKind, BoolExprType, Node};
+    fn is_const(n: &Node) -> bool {
+        match n.node.as_ref() {
+            Some(N::ParamRef(_)) => true,
+            Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(is_const),
+            _ => folds_to_constant(n),
+        }
+    }
+    let int = |t: &str| matches!(t, "int2" | "int4" | "int8");
+    let fixed = |column: &Node, value: &Node| -> Option<String> {
+        let Some(N::ColumnRef(r)) = column.node.as_ref() else {
+            return None;
+        };
+        let key = column_ref_name(r).filter(|_| r.fields.len() == 1)?;
+        if !int(&scope.cols.iter().find(|c| c.key == key)?.pg_type) || !is_const(value) {
+            return None;
+        }
+        let v = const_value(value, params).ok()?;
+        let typed = unknown_operand(Some(value)) || int(&static_type(value, &v));
+        (v != Bson::Null && typed).then_some(key)
+    };
+    let pair = |e: &pg_query::protobuf::AExpr| {
+        let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+        fixed(l, r).or_else(|| fixed(r, l))
+    };
+    let is = |e: &pg_query::protobuf::AExpr, kind: AExprKind, names: &[&str]| {
+        e.kind == kind as i32
+            && operator_name(e).is_ok_and(|op| names.contains(&op) && !user_ops::defines(op))
+    };
+    match c.node.as_ref()? {
+        N::AExpr(e) if is(e, AExprKind::AexprOp, &["="]) => pair(e),
+        N::AExpr(e) if is(e, AExprKind::AexprIn, &["="]) => {
+            match e.rexpr.as_deref()?.node.as_ref()? {
+                N::List(l) => match l.items.as_slice() {
+                    [one] => fixed(e.lexpr.as_deref()?, one),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        N::BoolExpr(b) if b.boolop == BoolExprType::NotExpr as i32 => {
+            match b.args.first()?.node.as_ref()? {
+                N::AExpr(e) if is(e, AExprKind::AexprOp, &["<>", "!="]) => pair(e),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn finish_join_source(
     s: &pg_query::protobuf::SelectStmt,
     tree: JoinNode,
@@ -1280,6 +1346,17 @@ fn finish_join_source(
                     let alias = |k: &str| k.split_once(SEP).map(|(a, _)| a.to_string());
                     (alias(&l)? != alias(&r)?).then_some((l, r))
                 })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let where_const_keys: Vec<String> = match out.where_clause.as_deref() {
+        Some(w) => {
+            let mut conjuncts = Vec::new();
+            split_and(w, &mut conjuncts);
+            conjuncts
+                .into_iter()
+                .filter_map(|c| const_key(c, &scope, params))
                 .collect()
         }
         None => Vec::new(),
@@ -1373,6 +1450,7 @@ fn finish_join_source(
                     where_span_aliases,
                     where_filters,
                     where_equalities,
+                    where_const_keys,
                     where_modelled,
                     needed,
                     project,
@@ -6871,6 +6949,68 @@ mod tests {
         assert!(
             pushed_to("select 1 from a right join b on b.a_id = a.id where a.v is null").is_empty()
         );
+    }
+
+    /// The keys the join `sql`'s WHERE fixes (`JoinRows::where_const_keys`).
+    fn const_keys(cond: &str) -> Vec<String> {
+        let sql = format!("select 1 from a join b on b.a_id = a.id where {cond}");
+        let parsed = pg_query::parse(&sql).unwrap();
+        let stmt = parsed.protobuf.stmts[0].stmt.as_ref().unwrap();
+        let Some(N::SelectStmt(s)) = stmt.node.as_ref() else {
+            panic!("not a SELECT: {sql}");
+        };
+        let lookup = |name: &str| -> Option<TableDef> {
+            let cols = match name {
+                "a" => vec![
+                    Column::new("id", "int4", true),
+                    Column::new("v", "int4", false),
+                ],
+                "b" => vec![
+                    Column::new("a_id", "int4", false),
+                    Column::new("w", "text", false),
+                ],
+                _ => return None,
+            };
+            Some(TableDef::new(name, cols))
+        };
+        let out = plan_join_source(s, &lookup, &[]).unwrap();
+        let Some(N::RangeVar(r)) = out.from_clause[0].node.as_ref() else {
+            panic!("no join source: {sql}");
+        };
+        let source = planned_join(&r.relname).unwrap();
+        let Statement::JoinRows(j) = source.plan.as_ref() else {
+            panic!("no join source: {sql}");
+        };
+        j.where_const_keys.clone()
+    }
+
+    #[test]
+    fn only_an_integer_equality_conjunct_fixes_a_key() {
+        // RP-028: PostgreSQL 15.20 leaves `v` out of the Sort Key of each.
+        for cond in [
+            "a.v = 2",
+            "2 = a.v",
+            "a.v = 2::bigint",
+            "a.v = '2'",
+            "a.v = 1 + 1",
+            "a.v in (2)",
+            "not (a.v <> 2)",
+            "b.w = 'x' and a.v = 2",
+        ] {
+            assert_eq!(const_keys(cond), vec![join_key("a", "v")], "{cond}");
+        }
+        // And keeps it in each of these.
+        for cond in [
+            "a.v = 2.0",
+            "a.v = 2::numeric",
+            "a.v in (2, 3)",
+            "a.v = any ('{2}')",
+            "a.v is not distinct from 2",
+            "a.v = 2 or a.v = 3",
+            "a.v >= 2 and a.v <= 2",
+        ] {
+            assert!(const_keys(cond).is_empty(), "{cond}");
+        }
     }
 
     /// The positions among the WHERE's conjuncts of those MOVED to a leaf.
