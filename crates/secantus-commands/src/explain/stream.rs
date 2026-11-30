@@ -2904,6 +2904,28 @@ impl Stream {
         Ok(())
     }
 
+    /// The plan's works so far, as [`Stream::tried_run`] counts from.
+    pub(crate) fn works(&self, plan: &Node) -> i64 {
+        self.report_with(plan, Yields::default())
+            .map_or(0, |r| r.works)
+    }
+
+    /// A write of one's read, now that it is done: `at` the plan's works
+    /// when its trial stopped, `handed` the trial's results the write took.
+    pub(crate) fn tried_run(&self, plan: &Node, at: i64, handed: i64) -> TriedRun {
+        TriedRun {
+            works: (self.works(plan) - at + handed).max(1),
+            cached: self.cached,
+        }
+    }
+
+    /// A write that inserts nothing when its plan is at its end is at its
+    /// end too, and never works the plan its trial ran out again; an upsert
+    /// does (measured 8.2.11).
+    pub(crate) fn ends_with_trial(&mut self) {
+        self.ran_out = false;
+    }
+
     /// The command ends with no batch read (`batchSize: 0`): the plan
     /// yields, and what the trial examined is the command's to count.
     pub(crate) fn save_trial(&mut self) -> (i64, i64) {
@@ -3490,6 +3512,19 @@ pub(crate) struct WriteRun {
     /// An `_id` point write's keys and documents examined.
     pub examined: i64,
     pub started_ms: i64,
+    /// A write of one whose plan was contested: what came after its trial.
+    pub tried: Option<TriedRun>,
+}
+
+/// A write of one's read past its plan's trial (RM-363): the write stage's
+/// works are its own, not the trial's, and the plan cache's plan runs
+/// under a CACHED_PLAN (measured 8.2.11).
+#[derive(Clone, Debug)]
+pub(crate) struct TriedRun {
+    /// The works the write stage did: a trial's result handed out, or the
+    /// plan's own past its trial, and one when there was neither.
+    works: i64,
+    cached: Option<CachedRun>,
 }
 
 /// What a write did, as its stage reports it.
@@ -3571,12 +3606,22 @@ impl WriteRun {
             },
         );
         let advanced = i64::from(wrote.returned);
+        let cached = self.tried.as_ref().and_then(|t| t.cached.as_ref());
+        let under = cached.map(|c| {
+            let y = Yields {
+                saved: writes,
+                restored: writes,
+            };
+            let mut doc = cached_plan_doc(c, read, y, exec_stats_doc(input, &child));
+            doc.remove("isCached");
+            doc
+        });
         let stats = Stats {
             n_returned: advanced,
             extra,
             children: vec![child],
             work: Some(work_counts(
-                read.works,
+                self.tried.as_ref().map_or(read.works, |t| t.works),
                 advanced,
                 true,
                 advanced == 0,
@@ -3586,7 +3631,11 @@ impl WriteRun {
             )),
             ..Default::default()
         };
-        Some(exec_stats_doc(&self.plan, &stats))
+        let mut out = exec_stats_doc(&self.plan, &stats);
+        if let Some(under) = under {
+            out.insert("inputStage", under);
+        }
+        Some(out)
     }
 }
 

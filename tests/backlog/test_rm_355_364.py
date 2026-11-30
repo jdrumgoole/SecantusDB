@@ -2605,12 +2605,12 @@ def test_a_contested_update_counts_what_it_examined(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 def test_a_contested_write_of_one_counts_its_trial(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's WRITE line for a contested `update_one` counts the
     trial's 100 keys and documents: its winner ran on to the end of the
     trial before the write took its first document (measured 2026-11-29).
-    This server's counts the 3 its winner read to the first match."""
+    This server's counted the 3 its winner read to the first match."""
     answers = _write_counts(
         rust_mongo,
         mongod_rs,
@@ -2619,3 +2619,127 @@ def test_a_contested_write_of_one_counts_its_trial(rust_mongo: Any, mongod_rs: A
     )
     assert answers["mongod"].get("keysExamined")
     assert answers["rust"] == answers["mongod"]
+
+
+_ONE = {
+    "range": {"a": 1, "b": {"$gt": 2}},
+    "intersection": {"a": 1, "b": 2},
+    "wide": {"a": {"$gte": 0}, "b": {"$gte": 0}},
+    "no-match": {"a": {"$gt": 0}, "b": {"$gt": 9}},
+    "or": {"$or": [{"a": 1, "b": {"$gt": 2}}, {"a": 2, "b": {"$gt": 3}}]},
+}
+
+_WRITES_OF_ONE = {
+    "update": lambda d, q: d.g.update_one(q, {"$set": {"q": 1}}),
+    "delete": lambda d, q: d.g.delete_one(q),
+    "findAndModify": lambda d, q: d.g.find_one_and_update(q, {"$set": {"q": 1}}),
+    "findAndModify-remove": lambda d, q: d.g.find_one_and_delete(q),
+}
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("query", list(_ONE))
+@pytest.mark.parametrize("write", list(_WRITES_OF_ONE))
+def test_a_contested_write_of_one_runs_as_its_trial(
+    rust_mongo: Any, mongod_rs: Any, write: str, query: str
+) -> None:
+    """mongod 8.2.11's profile entry for a contested write of one, run four
+    times (the last two through the plan cache, under a CACHED_PLAN): the
+    read's stages did the trial's works, the write's only what came after
+    it, and a rooted `$or` keeps nothing of its trials (measured
+    2026-11-30)."""
+    _same_runs(
+        rust_mongo,
+        mongod_rs,
+        lambda d: [_WRITES_OF_ONE[write](d, _ONE[query]) for _ in range(4)],
+        4,
+    )
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_contested_upsert_works_its_ended_plan_again(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 works the plan an upsert's trial ran out once more (the
+    FETCH works twice), where a write that inserts nothing does not."""
+    query = {"a": 1, "b": {"$gt": 9}}
+    _same_runs(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.g.update_one(query, {"$set": {"q": 1}}, upsert=True),
+        1,
+    )
+
+
+def _same_runs(rust_mongo: Any, mongod_rs: Any, op: Any, runs: int) -> None:
+    got = _both(rust_mongo, mongod_rs, op, _many_matches)
+    answers = {
+        s: [
+            (e.get("keysExamined"), e.get("docsExamined"), _timeless(e.get("execStats")))
+            for e in entries
+        ]
+        for s, (_, entries) in got.items()
+    }
+    assert len(answers["mongod"]) == runs
+    assert all(stats for _, _, stats in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_sorted_update_counts_what_it_examined(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's WRITE line for a contested update under a sort counts
+    what the winner examined (7 keys and documents, walking `_id` back to
+    the first match, measured 2026-11-30). This server's has no counts."""
+    update = {
+        "q": {"a": 1, "b": {"$gt": 2}},
+        "u": {"$set": {"q": 1}},
+        "sort": {"_id": -1},
+    }
+    answers = _write_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.command({"update": "g", "updates": [update]}),
+        "update",
+    )
+    assert answers["mongod"].get("keysExamined")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_contested_write_of_many_works_past_its_trial(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's UPDATE over a contested plan works once per result its
+    trial buffered (40, measured 2026-11-30). This server's counts the works
+    of the trial too (101)."""
+    got = _both(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.g.update_many({"a": 1, "b": {"$gt": 2}}, {"$set": {"q": 1}}),
+        _many_matches,
+    )
+    works = {
+        s: [(e.get("execStats") or {}).get("works") for e in entries]
+        for s, (_, entries) in got.items()
+    }
+    assert works["mongod"] and all(works["mongod"])
+    assert works["rust"] == works["mongod"]
+
+
+@pytest.mark.backlog("RM-901")
+def test_a_write_line_says_how_its_plan_was_chosen(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 puts `fromMultiPlanner` on a contested update's WRITE
+    line, not its COMMAND line, and on neither when the plan is a rooted
+    `$or`'s (measured 2026-11-30). This server puts it on the COMMAND line
+    for both."""
+    answers = {}
+    for name in ("range", "or"):
+        got = _both(
+            rust_mongo,
+            mongod_rs,
+            lambda d, q=_ONE[name]: d.g.update_one(q, {"$set": {"q": 1}}),
+            _many_matches,
+        )
+        answers[name] = {
+            s: [(c, attr.get("fromMultiPlanner")) for c, attr in lines]
+            for s, (lines, _) in got.items()
+        }
+    assert ("WRITE", True) in answers["range"]["mongod"]
+    for name, a in answers.items():
+        assert a["rust"] == a["mongod"], name

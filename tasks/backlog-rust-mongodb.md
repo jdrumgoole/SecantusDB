@@ -811,14 +811,19 @@ These are explicit non-goals. Don't add them without a reason.
       RM-359 its profile entry carries its stages (`execStats`); these do
       neither:
       - a read two or more plans could serve, which mongod chooses by
-        trial, other than a `find`'s or an `aggregate`'s: a write of one's
-        (an `update_one` over two contested indexes counts the 3 keys its
-        winner read to the first match, where mongod 8.2.11's WRITE line
-        counts the trial's 100 -- its winner ran on to the end of the
-        trial before the write took its first document; since 2026-11-29
-        a `distinct`'s, a `count`'s and a write of many's, an index
-        intersection among its candidates included, run their trial
-        through the plan cache and count what the winner examined). mongod counts what the winner examined in its trial, and
+        trial, other than a `find`'s or an `aggregate`'s: an update's under
+        a sort, and a `findAndModify`'s (a contested `update` sorted by
+        `{_id: -1}` counts none, where mongod 8.2.11's WRITE line counts
+        the 7 keys its winner walked: `order::trial_can_run_filters`
+        declines a sort; since 2026-11-29 a `distinct`'s, a `count`'s and a
+        write of many's, an index intersection among its candidates
+        included, run their trial through the plan cache and count what
+        the winner examined, and since 2026-11-30 an unsorted write of
+        one's, its `execStats` included). A contested write of many's
+        `execStats` still counts its trial's works in the UPDATE or DELETE
+        (101 where mongod's does 40, one per result its trial buffered) and
+        shows no CACHED_PLAN: its pending read is not given the trial's
+        buffer (`Stream::buffer_trial`), as a write of one's is. mongod counts what the winner examined in its trial, and
         since RM-349 a `find` and an `aggregate` (one that streams, sorts
         or, since 2026-11-17, groups what its `$match` reads, and since
         2026-11-29 what a `$match` and a `$skip` / `$limit` read, the read
@@ -844,9 +849,22 @@ These are explicit non-goals. Don't add them without a reason.
       what `explain`'s run of its plan examines, and a `find`'s `$near` also
       its density estimator's last scan, as mongod's do. A `$text` read is
       out of scope with text search, §4.)
-      Measured 2026-10-27, 2026-11-07, 2026-11-10, 2026-11-13, 2026-11-28 and 2026-11-29.
+      Measured 2026-10-27, 2026-11-07, 2026-11-10, 2026-11-13, 2026-11-28, 2026-11-29 and 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_write_of_one_counts_its_trial
+      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_sorted_update_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_contested_write_of_many_works_past_its_trial
+- [ ] **A write's `Slow query` lines say how its plan was chosen in the
+      wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
+      `fromPlanCache` on the WRITE line of a contested update or delete and
+      not on its COMMAND line, and gives neither for a rooted `$or`, whose
+      branches are planned one by one. This server puts them on the COMMAND
+      line, and says `fromMultiPlanner` for an `$or` too (a
+      `findAndModify`'s included, on its one line):
+      `order::tried_by_cache` notes it on the command
+      (`opdebug::note_planned`) whatever the plan. Reproduce: `update_one({a: 1, b: {$gt: 2}})`
+      over single-field indexes on `a` and `b`, every operation logged.
+      Measured 2026-11-30.
+      Backlog-ID: RM-901
+      Verify: tests/backlog/test_rm_355_364.py::test_a_write_line_says_how_its_plan_was_chosen
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
