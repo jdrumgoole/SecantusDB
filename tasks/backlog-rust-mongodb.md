@@ -755,7 +755,7 @@ These are explicit non-goals. Don't add them without a reason.
       plan with a limit filling one buffer to it) `$limit`, and the `getMore`s of its cursor,
       `listIndexes`, `listCollections`, `collStats`, `ping`, `buildInfo`,
       and an `insert`, `update` or `delete` on a member of a replica set
-      prints mongod's count (99 shapes in
+      prints mongod's count (178 shapes in
       `tests/mongod_live/test_interrupt_checks.py`). Every other line
       prints none, where mongod prints one:
       - a read with more than one candidate plan, a plan from the plan
@@ -773,7 +773,8 @@ These are explicit non-goals. Don't add them without a reason.
         stages, followed by nothing, by such stages or by a `$sort`, and
         since 2026-11-29 by `$skip`s and `$limit`s too, side by side
         included, a `$match` after one of them, and a `$limit` a `$sort`
-        before it takes in): a
+        before it takes in, and since 2026-11-30 by `$unwind`s and
+        `$redact`s, not before a `$sort`): a
         `$group` or `$count` with other stages after it, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
@@ -3231,3 +3232,22 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
       Backlog-ID: RM-897
+- [ ] **A top-k `$sort` of a classic `$group`'s groups counts a few bytes
+      short.** Over 300 groups `{_id, a, n}`, `[{$addFields}, {$group},
+      {$sort: {n: 1, _id: 1}}, {$limit: 50}]` adds 20,650 to mongod
+      8.2.11's `metrics.query.sort.totalBytesSorted` (413 for each group
+      kept) and 20,618 to this server's; without the `$limit` both add
+      247,800. The cause is not known. Found 2026-11-30 working RM-360.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_top_k_sort_of_groups_counts_mongods_bytes
+      Backlog-ID: RM-902
+- [ ] **A `$sort` does not take in a `$limit` after an `$unwind` that keeps
+      every document.** mongod 8.2.11 copies a `$limit` ahead of an
+      `$unwind` with `preserveNullAndEmptyArrays: true`, and a `$sort`
+      before it takes the copy in (`explain`: `[{$sort}, {$unwind},
+      {$limit: 50}]` after a `$group` lists the `$sort` with `limit: 50`).
+      `limit_for_pushdown` (`secantus-core/src/aggregate.rs`) stops at the
+      `$unwind`, so the sort is a whole one: 123,900 bytes sorted to
+      mongod's 20,650. The interrupt checks already count the copy
+      (`fold_skips_and_limits`). Found 2026-11-30 working RM-360.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_takes_a_limit_through_an_unwind_that_keeps_all
+      Backlog-ID: RM-903

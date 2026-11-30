@@ -50,7 +50,11 @@ a `$skip` pulling those it drops and a `$limit` answering the end without
 asking once it has passed its count; two `$skip`s side by side run as one
 of their sum and two `$limit`s as the smaller, as mongod's optimizer folds
 them, while a `$skip` and a `$limit` stay as written; a `$match` after a
-`$skip` or `$limit` pulls until a group passes, as one after the read does.
+`$skip` or `$limit` pulls until a group passes, as one after the read does,
+and so does a `$redact`, while an `$unwind` pulls again once it has passed
+on the array it holds. A `$limit` right after an `$unwind` that keeps empty
+arrays is copied ahead of it, and a `$sort` that takes in a `$limit` passes
+on no more than it kept.
 
 What this server does not count yet prints no field, and is RM-360's
 remainder: plans with several candidates, the pipelines it does not model,
@@ -66,7 +70,7 @@ from typing import Any
 import pytest
 from pymongo import WriteConcern
 
-from tests.backlog.opdebug import logged, no_timed_yields, seed
+from tests.backlog.opdebug import fresh, logged, no_timed_yields, seed
 
 
 def _seed_many(db: Any) -> None:
@@ -106,6 +110,12 @@ def _pipeline(pipeline: list, **kwargs: Any) -> Callable[[Any], Any]:
 _ADD = {"$addFields": {"q": 1}}
 
 _MOD = {"$addFields": {"q": {"$mod": ["$x", 3]}}}
+
+_GROUP_A = {"$group": {"_id": "$x", "a": {"$first": "$a"}, "n": {"$sum": "$q"}}}
+
+_KEEPING = {"$unwind": {"path": "$a", "preserveNullAndEmptyArrays": True}}
+
+_REDACT = {"$redact": {"$cond": [{"$eq": ["$n", 1]}, "$$PRUNE", "$$KEEP"]}}
 
 _GROUP_SORT = [{"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}]
 
@@ -813,6 +823,100 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
         ),
         _PIPELINE,
     ),
+    "aggregate grouping after an $addFields, then an $unwind": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind, none first": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}], batchSize=0),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind of a missing field": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$zz"}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind and a $project": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, {"$project": {"a": 1}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind, a $skip and a $match": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, {"$skip": 5}, {"$match": {"n": {"$ne": 2}}}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind and a $limit, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, {"$limit": 150}], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then an $unwind that keeps all and a $limit": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _KEEPING, {"$limit": 150}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $project, keeping $unwind, $limit": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$project": {"a": 1}}, _KEEPING, {"$limit": 50}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort, an $unwind and a $limit": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$sort": {"_id": 1}}, {"$unwind": "$a"}, {"$limit": 50}]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $sort, keeping $unwind, $limit, batches of 20": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, {"$sort": {"_id": 1}}, _KEEPING, {"$limit": 50}], batchSize=20),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $redact": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _REDACT]),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $redact, batches of 40": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _REDACT], batchSize=40),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort, a $redact, an $unwind and a $skip": (
+        _documents(300),
+        _pipeline(
+            [_MOD, _GROUP_A, {"$sort": {"_id": 1}}, _REDACT, {"$unwind": "$a"}, {"$skip": 9}]
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then a $sort, a $limit and a $match": (
+        _documents(300),
+        _pipeline(
+            [_MOD, _GROUP_A, {"$sort": {"_id": 1}}, {"$limit": 50}, {"$match": {"n": {"$ne": 2}}}]
+        ),
+        _PIPELINE,
+    ),
+    "aggregate grouping after an $addFields, then $sort, $skip, $limit, $match, batches of 20": (
+        _documents(300),
+        _pipeline(
+            [
+                _MOD,
+                _GROUP_A,
+                {"$sort": {"_id": 1}},
+                {"$skip": 9},
+                {"$limit": 50},
+                {"$match": {"n": {"$ne": 2}}},
+            ],
+            batchSize=20,
+        ),
+        _PIPELINE,
+    ),
 }
 
 
@@ -920,6 +1024,15 @@ WRITES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str, .
     "delete matching nothing": (seed, lambda d: d.c.delete_one({"_id": 99}), ("delete",)),
     "delete of many": (seed, lambda d: d.c.delete_many({"z": 1}), ("delete",)),
     "delete of many, w: 1": (seed, lambda d: _w1(d).delete_many({"z": 1}), ("delete",)),
+}
+
+
+#: The stages after the `$sort` in `test_a_sort_after_a_group_is_counted_once`.
+_SORTED: dict[str, list] = {
+    "alone": [],
+    "then a $skip": [{"$skip": 9}],
+    "then a $skip and a $match": [{"$skip": 9}, {"$match": {"n": {"$ne": 2}}}],
+    "then an $unwind": [{"$unwind": "$a"}],
 }
 
 
@@ -1033,6 +1146,32 @@ def test_a_write_line_counts_mongods_interrupt_checks(
     while ours != seen[-1] and len(seen) < MONGOD_RUNS:
         seen.append(_counts(mongod_rs, True, scenario))
     assert ours in seen, f"{label}: ours {ours}, mongod's runs {seen}"
+
+
+@pytest.mark.parametrize("stages", list(_SORTED), ids=lambda s: s)
+def test_a_sort_after_a_group_is_counted_once(rust_mongo: Any, mongod_rs: Any, stages: str) -> None:
+    """`metrics.query.sort` for a `$sort` after a classic `$group`, whose
+    later stages' ticks are counted: counting them split the pipeline after
+    the `$group`, which sized its groups as documents read (134,100 bytes
+    to mongod 8.2.11's 247,800), and ran the `$sort` again for each
+    `$match` (1,800 keys to 600; measured 2026-11-30)."""
+
+    def sorted_by(client: Any) -> dict:
+        db = client[fresh("sortonce")]
+        _documents(300)(db)
+
+        def metrics() -> dict:
+            return client.admin.command("serverStatus")["metrics"]["query"]["sort"]
+
+        before = metrics()
+        list(db.c.aggregate([_MOD, _GROUP_A, {"$sort": {"n": 1, "_id": 1}}, *_SORTED[stages]]))
+        after = metrics()
+        client.drop_database(db.name)
+        return {k: after[k] - before[k] for k in ("totalBytesSorted", "totalKeysSorted")}
+
+    theirs = sorted_by(mongod_rs)
+    assert theirs["totalKeysSorted"] > 0
+    assert sorted_by(rust_mongo) == theirs
 
 
 def test_the_yield_period_is_a_parameter(rust_mongo: Any) -> None:

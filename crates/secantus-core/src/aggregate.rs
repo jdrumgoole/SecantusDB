@@ -54,6 +54,8 @@ pub fn apply_pipeline(
     let _behind = BehindStages(behind);
     // A leading `$sort` the caller's query layer runs (RM-315).
     let leading = LEADING_SORT.with(|l| l.take());
+    // What the caller asked to be told its stages pass on (RM-360).
+    let mut keeper = crate::passed::Keeper::start();
     // What mongod's scan keeps of each document: the fields the whole
     // pipeline reads.
     let scanned = {
@@ -89,6 +91,7 @@ pub fn apply_pipeline(
     let mut i = 0;
     while i < pipeline.len() {
         note_read(&mut cursor_read, i, &docs);
+        keeper.reach(i, docs.len());
         let Bson::Document(s) = &pipeline[i] else {
             return Err(Fallback::Defer);
         };
@@ -509,7 +512,13 @@ pub fn apply_pipeline(
         }
         if let Some(st) = stores.take() {
             let tracks = memlimit::tracks_reads(i) && matches!(name.as_str(), "$match" | "$unwind");
-            let (out, kept) = stored_stage(name, spec, docs, st, vars, coll, tracks.then_some(i))?;
+            let (out, kept, each) = stored_stage(name, spec, docs, st, vars, coll)?;
+            if tracks {
+                memlimit::note_stage_reads(i, reads_of(&each));
+            }
+            if keeper.wants(i) {
+                keeper.note(i, &each);
+            }
             docs = out;
             stores = Some(kept);
             i += 1;
@@ -517,18 +526,23 @@ pub fn apply_pipeline(
         }
         let _shape = InputShape::set(shape_behind(behind, input_shape_at(&pipeline[..i])));
         docs = if matches!(name.as_str(), "$match" | "$unwind" | "$redact")
-            && memlimit::tracks_reads(i)
+            && (memlimit::tracks_reads(i) || keeper.wants(i))
         {
             // mongod pulls a document at a time through these: keep which
-            // input each output came from (RM-326).
+            // input each output came from (RM-326, RM-360).
             let mut out = Vec::with_capacity(docs.len());
-            let mut reads = Vec::with_capacity(docs.len());
-            for (k, d) in docs.into_iter().enumerate() {
+            let mut each = Vec::with_capacity(docs.len());
+            for d in docs {
                 let one = apply_stage(name, spec, vec![d], vars, coll)?;
-                reads.extend(std::iter::repeat_n(k + 1, one.len()));
+                each.push(one.len());
                 out.extend(one);
             }
-            memlimit::note_stage_reads(i, reads);
+            if memlimit::tracks_reads(i) {
+                memlimit::note_stage_reads(i, reads_of(&each));
+            }
+            if keeper.wants(i) {
+                keeper.note(i, &each);
+            }
             out
         } else {
             apply_stage(name, spec, docs, vars, coll)?
@@ -540,6 +554,8 @@ pub fn apply_pipeline(
         i += 1;
     }
     note_read(&mut cursor_read, pipeline.len(), &docs);
+    keeper.reach(pipeline.len(), docs.len());
+    keeper.finish();
     deadline::check_now()?;
     Ok(docs)
 }
@@ -1012,8 +1028,7 @@ fn stored_stage(
     mut stores: Vec<docstore::Stored>,
     vars: &Vars,
     coll: Option<&Collation>,
-    tracks: Option<usize>,
-) -> R<(Vec<Document>, Vec<docstore::Stored>)> {
+) -> R<(Vec<Document>, Vec<docstore::Stored>, Vec<usize>)> {
     if matches!(name, "$limit" | "$skip")
         || name == crate::sbe::ENGINE_STAGE
         || name == INHIBIT_OPTIMIZATION
@@ -1025,7 +1040,7 @@ fn stored_stage(
         } else {
             stores.truncate(out.len());
         }
-        return Ok((out, stores));
+        return Ok((out, stores, Vec::new()));
     }
     let inclusion = match name {
         "$project" => spec.as_document().and_then(docstore::Inclusion::parse),
@@ -1037,10 +1052,10 @@ fn stored_stage(
     };
     let mut out = Vec::with_capacity(docs.len());
     let mut kept = Vec::with_capacity(docs.len());
-    let mut reads = Vec::new();
-    for (k, (d, s)) in docs.into_iter().zip(stores).enumerate() {
+    let mut each = Vec::with_capacity(docs.len());
+    for (d, s) in docs.into_iter().zip(stores) {
         let one = apply_stage(name, spec, vec![d.clone()], vars, coll)?;
-        reads.extend(std::iter::repeat_n(k + 1, one.len()));
+        each.push(one.len());
         match name {
             "$unwind" => kept.extend(unwound_storage(spec, &d, s, &one)?),
             "$addFields" | "$set" => {
@@ -1067,10 +1082,16 @@ fn stored_stage(
         }
         out.extend(one);
     }
-    if let Some(at) = tracks {
-        memlimit::note_stage_reads(at, reads);
-    }
-    Ok((out, kept))
+    Ok((out, kept, each))
+}
+
+/// How many documents a stage had read when it gave each of its outputs,
+/// from how many it gave for each it read.
+fn reads_of(each: &[usize]) -> Vec<usize> {
+    each.iter()
+        .enumerate()
+        .flat_map(|(k, &n)| std::iter::repeat_n(k + 1, n))
+        .collect()
 }
 
 /// What a top-level field of `doc` holds beyond its `Value`; a missing one
