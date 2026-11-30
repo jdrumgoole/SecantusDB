@@ -2,8 +2,9 @@
 `$currentOp` (RM-324, 2026-11-07), measured against mongod 8.2.1: a write
 tests its filter against each document twice.
 
-The reference is mongod, asked live (`mongod_rs`, a one-member replica set);
-the Rust server is `secantusd-mdb` (`rust_mongo`).
+The reference is mongod, asked live (`mongod_rs_no_yield`, a one-member
+replica set with time-based yields off); the Rust server is `secantusd-mdb`
+(`rust_mongo`).
 
 The count is made by the filter itself, never a clock (RM-814: a write's
 `cpuNanos` over a `find`'s moved from 0.91 to 2.0 between rounds on CI, on
@@ -17,6 +18,8 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+
+from tests.backlog.opdebug import no_timed_yields
 
 #: Documents (or statements) per write, and the filter each tests: true
 #: when a fresh `$rand` draw is under one half.
@@ -70,7 +73,7 @@ def _matched(client: Any) -> dict[str, int]:
 
 
 @pytest.mark.backlog_fixed("RM-391")
-def test_a_write_tests_each_document_once(rust_mongo: Any, mongod_rs: Any) -> None:
+def test_a_write_tests_each_document_once(rust_mongo: Any, mongod_rs_no_yield: Any) -> None:
     """mongod tests a write's filter against each document once, so a write
     over a coin-flip filter matches half of what it reads. This server tested
     it once in the read that picks the candidates and again in the storage
@@ -78,8 +81,14 @@ def test_a_write_tests_each_document_once(rust_mongo: Any, mongod_rs: Any) -> No
     now takes the rows the read matched, with the bytes it matched them as,
     and tests only a row that changed since. Counted, not timed (RM-814).
     A single `update` or `delete` that matches nothing tests again, which
-    RM-855 holds."""
-    theirs = _matched(mongod_rs)
+    RM-855 holds.
+
+    Time-based yields, which load decides, are off on both servers: a
+    deleteMany tests a document again after a yield (RM-501 has that test).
+    Made to yield at every iteration, mongod 8.2.11 deleted 263 and 287 of
+    the thousand, under the band (RM-768, 2026-11-30)."""
+    theirs = _matched(mongod_rs_no_yield)
     assert all(_LOW <= v <= _HIGH for v in theirs.values()), theirs
-    ours = _matched(rust_mongo)
+    with no_timed_yields(rust_mongo):
+        ours = _matched(rust_mongo)
     assert all(_LOW <= v <= _HIGH for v in ours.values()), (ours, theirs)
