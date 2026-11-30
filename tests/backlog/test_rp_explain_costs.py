@@ -260,7 +260,28 @@ _ANALYSED_CHAIN = [
     "analyze k1000",
 ]
 
-# Those, never analysed.
+# Analysed tables of 20 to 3,000 rows, for a chain's nested loops over a
+# scan parameterized by the outer row (RP-1059 (2)).
+_ANALYSED_PROBED = [
+    "create table p20 (a int primary key, b int, c text)",
+    "insert into p20 select g, g % 5, 'c' || (g % 7) from generate_series(1, 20) g",
+    "analyze p20",
+    "create table s30 (a int, b int, c text)",
+    "insert into s30 select g, g % 10, 'c' || (g % 7) from generate_series(1, 30) g",
+    "analyze s30",
+    "create table k1000 (a int primary key, b int, c text)",
+    "insert into k1000 select g, g % 40, 'c' || (g % 7) from generate_series(1, 1000) g",
+    "analyze k1000",
+    "create table h3000 (a int, b int, c text)",
+    "insert into h3000 select g, g % 100, 'c' || (g % 13) from generate_series(1, 3000) g",
+    "analyze h3000",
+    "create table i3000 (a int primary key, b int, c text)",
+    "create index i3000_b on i3000 (b)",
+    "insert into i3000 select g, g % 50, 'c' || (g % 17) from generate_series(1, 3000) g",
+    "analyze i3000",
+]
+
+# Those of `_ANALYSED_CHAIN`, never analysed.
 _UNANALYSED_CHAIN = [
     f"{s} with (autovacuum_enabled = false)" if s.startswith("create table") else s
     for s in _ANALYSED_CHAIN
@@ -4106,8 +4127,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.19 (found while working RP-966): the
     # range-filtered `e` is hashed under `e2`, and `k` joined last through
     # its index.
+    # The search weighs that nested loop since 2026-11-30 (RP-1059 (2)).
     "a range-filtered relation of a three-way join is joined first": (
-        "RP-1059",
+        "RP-1059:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, e2.b from e join k on e.a = k.a "
         "join e e2 on e2.a = k.a where e.a < 5",
@@ -4122,6 +4144,138 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Filter: (a < 5)",
             "  ->  Index Only Scan using k_pkey on k",
             "        Index Cond: (a = e2.a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-30, RP-1059
+    # (2)): nested loops over a scan parameterized by the outer row, under
+    # a Memoize or not, and over a whole table. The search weighed none.
+    "a three-way join reads a memoized scan": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.b, z.b, z.c from k1000 x "
+        "join h3000 y on y.a = x.b join i3000 z on z.a = x.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (x.b = y.a)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on k1000 x",
+            "        ->  Memoize",
+            "              Cache Key: x.b",
+            "              Cache Mode: logical",
+            "              ->  Index Scan using i3000_pkey on i3000 z",
+            "                    Index Cond: (a = x.b)",
+            "  ->  Hash",
+            "        ->  Seq Scan on h3000 y",
+        ],
+    ),
+    "a three-way join probes an index only scan last": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select y.a, z.a from p20 x "
+        "join h3000 y on y.a = x.b join k1000 z on z.a = y.b",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (y.a = x.b)",
+            "        ->  Seq Scan on h3000 y",
+            "        ->  Hash",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Index Only Scan using k1000_pkey on k1000 z",
+            "        Index Cond: (a = y.b)",
+        ],
+    ),
+    "a three-way join probes a bitmap heap scan": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.c, z.b from s30 x right "
+        "join i3000 y on y.b = x.a join s30 z on z.a = x.b where x.a < 2",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (z.a = x.b)",
+            "        ->  Seq Scan on s30 z",
+            "        ->  Hash",
+            "              ->  Seq Scan on s30 x",
+            "                    Filter: (a < 2)",
+            "  ->  Bitmap Heap Scan on i3000 y",
+            "        Recheck Cond: (b = x.a)",
+            "        ->  Bitmap Index Scan on i3000_b",
+            "              Index Cond: (b = x.a)",
+        ],
+    ),
+    "a three-way join left joins a probed index": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select y.b, y.a, z.a from h3000 x "
+        "join s30 y on y.b = x.a left join k1000 z on z.a = x.b where y.a < 2",
+        [
+            "Nested Loop Left Join",
+            "  ->  Hash Join",
+            "        Hash Cond: (x.a = y.b)",
+            "        ->  Seq Scan on h3000 x",
+            "        ->  Hash",
+            "              ->  Seq Scan on s30 y",
+            "                    Filter: (a < 2)",
+            "  ->  Index Only Scan using k1000_pkey on k1000 z",
+            "        Index Cond: (a = x.b)",
+        ],
+    ),
+    "a three-way join rereads a whole table under a probed pair": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.b, y.b, y.c from k1000 x "
+        "join s30 y on y.b = x.b join h3000 z on z.a = x.a where z.a < 2",
+        [
+            "Nested Loop",
+            "  Join Filter: (x.b = y.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on h3000 z",
+            "              Filter: (a < 2)",
+            "        ->  Index Scan using k1000_pkey on k1000 x",
+            "              Index Cond: (a = z.a)",
+            "  ->  Seq Scan on s30 y",
+        ],
+    ),
+    "a three-way join probes a key another class member fixes": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.a, y.c, z.c from p20 x "
+        "join i3000 y on y.b = x.a join k1000 z on z.a = y.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (x.a = y.b)",
+            "  ->  Merge Join",
+            "        Merge Cond: (z.a = x.a)",
+            "        ->  Index Scan using k1000_pkey on k1000 z",
+            "        ->  Sort",
+            "              Sort Key: x.a",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Index Scan using i3000_b on i3000 y",
+            "        Index Cond: (b = z.a)",
+        ],
+    ),
+    # Measured as above, still open: the pair's nested loop keeps the order
+    # of its outer side's index on the top join's key, so the merge join
+    # reads it unsorted. The search weighs no nested loop over an ordered
+    # outer.
+    "a three-way join merges a nested loop in its outer order": (
+        "RP-1059",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.a, y.a from i3000 x "
+        "join p20 y on y.a = x.b join s30 z on z.b = x.a",
+        [
+            "Merge Join",
+            "  Merge Cond: (x.a = z.b)",
+            "  ->  Nested Loop",
+            "        ->  Index Scan using i3000_pkey on i3000 x",
+            "        ->  Memoize",
+            "              Cache Key: x.b",
+            "              Cache Mode: logical",
+            "              ->  Index Only Scan using p20_pkey on p20 y",
+            "                    Index Cond: (a = x.b)",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on s30 z",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
@@ -18431,13 +18585,13 @@ _CHAIN_VACUUMED = [
 ]
 
 
-@pytest.mark.backlog("RP-1059")
+@pytest.mark.backlog_fixed("RP-1059")
 def test_a_chain_over_never_analysed_tables_draws_its_filtered_scan(rust_pg: Any) -> None:
-    """A three-table chain over tables never analysed prints the index scan
+    """A three-table chain over tables never analysed printed the index scan
     the storage engine picks for `y`'s WHERE, not the sequential scan the
-    join order search prices. The plan is a private PostgreSQL 15.20
+    join order search priced. The plan is a private PostgreSQL 15.20
     cluster's (2026-11-30, RP-1059 (3)). In autocommit: with the tables
-    created in the same transaction, the sequential scan is printed."""
+    created in the same transaction, the sequential scan was printed."""
     steps = _UNANALYSED_CHAIN + [
         "explain (costs off) select x.b from p20 x join i3000 y on y.a = x.a "
         "join i3000 z on x.b = z.b where y.b > 20"
@@ -18454,6 +18608,37 @@ def test_a_chain_over_never_analysed_tables_draws_its_filtered_scan(rust_pg: Any
         "                    ->  Seq Scan on i3000 y",
         "                          Filter: (b > 20)",
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1059")
+@pytest.mark.parametrize(
+    ("query", "count", "digest"),
+    [
+        (
+            "select concat_ws(',', x.b, z.b, z.c) from k1000 x "
+            "join h3000 y on y.a = x.b join i3000 z on z.a = x.b",
+            975,
+            "38dd29b7c1a0354af4923f6f937aa54bc211cc9e8aecf903f587aac7bca86131",
+        ),
+        (
+            "select concat_ws(',', x.a, y.c, z.c) from p20 x "
+            "join i3000 y on y.b = x.a join k1000 z on z.a = y.b",
+            1200,
+            "f5fdbbcd0ab6deedbec1d5878693156410c9e01c8fb10f1739689092da720102",
+        ),
+    ],
+    ids=["memoize", "join filter"],
+)
+def test_a_chains_probed_nested_loop_returns_its_rows_in_order(
+    rust_pg: Any, query: str, count: int, digest: str
+) -> None:
+    """A three-table chain PostgreSQL runs as a nested loop over a scan
+    parameterized by the outer row ran as a hash or merge join here, its
+    rows in another order. The digests of every row in order are a private
+    PostgreSQL 15.20 cluster's (2026-11-30, RP-1059 (2))."""
+    rows = run(fresh_db(_dsn(rust_pg)), _ANALYSED_PROBED, query)
+    assert len(rows) == count
+    assert hashlib.sha256("\n".join(rows).encode()).hexdigest() == digest
 
 
 @pytest.mark.backlog_fixed("RP-1059")

@@ -1921,6 +1921,23 @@ pub(crate) struct ChainMerge {
     pub(crate) material: bool,
 }
 
+/// How a join of a three-way chain is drawn as the nested loop the join
+/// order search picked (RP-1059): how it reads its inner side.
+pub(crate) enum ChainNest {
+    /// Whole for each outer row, under a Materialize or not.
+    Whole { material: bool },
+    /// A table's scan of `index`, its `Index Cond` the outer row's key:
+    /// index-only, or with `recheck` a bitmap heap scan (its `Recheck
+    /// Cond`); under a Memoize on `cache_key`.
+    Probe {
+        index: String,
+        only: bool,
+        recheck: Option<String>,
+        cond: String,
+        cache_key: Option<String>,
+    },
+}
+
 /// The scan of `rel`, its alias or, without one, its name, under `n`.
 fn scan_for<'a>(n: &'a mut PlanNode, rel: &str) -> Option<&'a mut PlanNode> {
     if is_scan_name(&n.name) {
@@ -1935,17 +1952,21 @@ fn scan_for<'a>(n: &'a mut PlanNode, rel: &str) -> Option<&'a mut PlanNode> {
     n.children.iter_mut().find_map(|c| scan_for(c, rel))
 }
 
-/// A three-way chain's merge joins -- its first join, and the top one;
-/// `None` for a hash join -- and the index each scan of a filtered table
+/// A three-way chain's merge joins and nested loops -- its first join, and
+/// the top one; `None` in both for a hash join -- and the index each scan of a filtered table
 /// reads (`None` a Seq Scan), by its alias.
 pub(crate) struct ChainMerges {
     pub(crate) first: Option<ChainMerge>,
     pub(crate) top: Option<ChainMerge>,
+    /// Each join likewise as a nested loop.
+    pub(crate) first_nest: Option<ChainNest>,
+    pub(crate) top_nest: Option<ChainNest>,
     pub(crate) scans: Vec<(String, Option<String>)>,
 }
 
 /// Make each join of a three-way chain the search drew as `Hash Join`s
-/// (`reorder_three_table_chain`) the merge join `m` says, if it says one:
+/// (`reorder_three_table_chain`) the merge join or the nested loop (its
+/// inner side out of the Hash, `ChainNest`) `m` says, if it says one:
 /// the first join is the top join's outer side, or the one under its
 /// `Hash`. A merge join's outer is first, each input its index's scan, a
 /// `Sort` on its key or the first join already in order, the inner under
@@ -1992,6 +2013,60 @@ pub(crate) fn merge_chain_joins(root: &mut PlanNode, m: &ChainMerges) -> bool {
         });
         n.name = n.name.replacen("Hash", "Merge", 1);
     }
+    // The same join as a nested loop, its inner side out of the Hash.
+    fn to_nest(n: &mut PlanNode, how: &ChainNest) {
+        let mut hash = n.children.pop().expect("two children");
+        let mut inner = hash.children.pop().expect("one child");
+        match how {
+            ChainNest::Whole { material } => {
+                if *material {
+                    inner = PlanNode::over("Materialize", inner);
+                }
+            }
+            ChainNest::Probe {
+                index,
+                only,
+                recheck,
+                cond,
+                cache_key,
+            } => {
+                let index_cond = ("Index Cond".to_string(), cond.clone());
+                match recheck {
+                    Some(recheck) => {
+                        if let Some(table) = scanned_table(&inner.name) {
+                            let ix = crate::scan_estimate::ScanIndex {
+                                bitmap: Some((0.0, 0.0, 0.0, 0)),
+                                ..crate::scan_estimate::ScanIndex::plain(index.clone())
+                            };
+                            index_path_node(&mut inner, ix, &table);
+                        }
+                        let recheck = ("Recheck Cond".to_string(), recheck.clone());
+                        inner.details.insert(0, recheck);
+                        if let Some(scan) = inner.children.first_mut() {
+                            scan.details.insert(0, index_cond);
+                        }
+                    }
+                    None => {
+                        name_scan_index(&mut inner, &Some((index.clone(), *only)));
+                        inner.details.insert(0, index_cond);
+                    }
+                }
+                if let Some(key) = cache_key {
+                    let mut memo = PlanNode::over("Memoize", inner);
+                    memo.details = vec![
+                        ("Cache Key".into(), key.clone()),
+                        ("Cache Mode".into(), "logical".into()),
+                    ];
+                    inner = memo;
+                }
+            }
+        }
+        n.children.push(inner);
+        n.name = match n.name.as_str() {
+            "Hash Join" => "Nested Loop".into(),
+            other => other.replacen("Hash", "Nested Loop", 1),
+        };
+    }
     if !is_hash_join(root)
         || !(is_pair(&root.children[0]) || is_pair(&root.children[1].children[0]))
     {
@@ -2013,8 +2088,14 @@ pub(crate) fn merge_chain_joins(root: &mut PlanNode, m: &ChainMerges) -> bool {
     if let Some(first) = &m.first {
         to_merge(pair, first);
     }
+    if let Some(first) = &m.first_nest {
+        to_nest(pair, first);
+    }
     if let Some(top) = &m.top {
         to_merge(root, top);
+    }
+    if let Some(top) = &m.top_nest {
+        to_nest(root, top);
     }
     true
 }
@@ -7116,7 +7197,7 @@ mod placed_join_cond_tests {
 
 #[cfg(test)]
 mod merge_chain_joins_tests {
-    use super::{merge_chain_joins, ChainMerge, ChainMerges, MergeInput, PlanNode};
+    use super::{merge_chain_joins, ChainMerge, ChainMerges, ChainNest, MergeInput, PlanNode};
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
     /// the pair `k`, `s`, each join a Hash Join.
@@ -7140,6 +7221,8 @@ mod merge_chain_joins_tests {
                 material,
             }),
             top: None,
+            first_nest: None,
+            top_nest: None,
             scans: Vec::new(),
         }
     }
@@ -7176,6 +7259,76 @@ mod merge_chain_joins_tests {
                 "      Sort",
                 "        Sort Key: s.a",
                 "        Seq Scan on s",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pair_is_a_nested_loop_over_a_memoized_probe() {
+        let mut tree = chain();
+        let m = ChainMerges {
+            first: None,
+            top: None,
+            first_nest: Some(ChainNest::Probe {
+                index: "s_a".into(),
+                only: true,
+                recheck: None,
+                cond: "(a = k.a)".into(),
+                cache_key: Some("k.a".into()),
+            }),
+            top_nest: Some(ChainNest::Whole { material: true }),
+            scans: Vec::new(),
+        };
+        assert!(merge_chain_joins(&mut tree, &m));
+        let mut got = Vec::new();
+        names(&tree, 0, &mut got);
+        assert_eq!(
+            got,
+            [
+                "Nested Loop",
+                "  Seq Scan on e",
+                "  Materialize",
+                "    Nested Loop",
+                "      Seq Scan on k",
+                "      Memoize",
+                "        Cache Key: k.a",
+                "        Cache Mode: logical",
+                "        Index Only Scan using s_a on s",
+                "          Index Cond: (a = k.a)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_left_join_probes_a_bitmap_heap_scan() {
+        let mut tree = chain();
+        tree.children[1].children[0].name = "Hash Left Join".into();
+        let m = ChainMerges {
+            first: None,
+            top: None,
+            first_nest: Some(ChainNest::Probe {
+                index: "s_a".into(),
+                only: false,
+                recheck: Some("(k.a = a)".into()),
+                cond: "(a = k.a)".into(),
+                cache_key: None,
+            }),
+            top_nest: None,
+            scans: Vec::new(),
+        };
+        assert!(merge_chain_joins(&mut tree, &m));
+        let mut got = Vec::new();
+        names(&tree, 0, &mut got);
+        assert_eq!(
+            got[2..],
+            [
+                "  Hash",
+                "    Nested Loop Left Join",
+                "      Seq Scan on k",
+                "      Bitmap Heap Scan on s",
+                "        Recheck Cond: (k.a = a)",
+                "        Bitmap Index Scan on s_a",
+                "          Index Cond: (a = k.a)",
             ]
         );
     }
