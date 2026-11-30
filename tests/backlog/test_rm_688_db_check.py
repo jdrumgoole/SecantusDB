@@ -319,7 +319,7 @@ def _listed(client: Any) -> list:
     return [
         (r["op"], r["ns"], _stable(r["command"]))
         for r in rows
-        if r.get("desc") == "dbCheck" and r["ns"]
+        if r.get("desc") == "dbCheck" and r.get("ns")
     ]
 
 
@@ -338,6 +338,20 @@ def test_a_running_db_check_is_listed_by_current_op(
 def _rows(client: Any, **options: Any) -> list:
     rows = client.admin.aggregate([{"$currentOp": options}])
     return [r for r in rows if r.get("desc") == "dbCheck"]
+
+
+def _quiet(client: Any) -> None:
+    """Wait until no run is listed, so a test's rows are its own run's.
+    Each test ends its runs, but this module's tests share one mongod: on a
+    CI runner (2026-11-30, PR #3326) `_killed` found mongod already listing
+    a queued run (no `ns`) and, in the next test, two runs. A queued row has
+    no `ns` field, so the waits read it with `get`."""
+    everything = {"allUsers": True, "idleConnections": True}
+    try:
+        _wait("busy", lambda: not _rows(client, **everything))
+    except AssertionError:
+        left = [(r.get("ns"), r.get("opid"), r.get("active")) for r in _rows(client, **everything)]
+        raise AssertionError(f"an earlier test's dbCheck is still listed: {left}") from None
 
 
 # What a row has beside what is compared: RM-216's fields, which no row of
@@ -361,9 +375,10 @@ def _big(client: Any) -> None:
 def _progress(client: Any, cmd: dict) -> list:
     """A run's row in its first batch and in its second, and who lists it."""
     _big(client)
+    _quiet(client)
     client[DB].command(cmd)
     everything = {"allUsers": True, "idleConnections": True}
-    _wait("not listed", lambda: any(r["ns"] for r in _rows(client, **everything)))
+    _wait("not listed", lambda: any(r.get("ns") for r in _rows(client, **everything)))
     time.sleep(0.4)
     out: list = [_row(r) for r in _rows(client, **everything)]
     out.append([len(_rows(client, **o)) for o in ({}, {"allUsers": True}, {"idleCursors": True})])
@@ -410,12 +425,13 @@ def _killed(client: Any, cmd: dict) -> Any:
         for name in client[DB].list_collection_names():
             if name != "big":
                 client[DB].drop_collection(name)
+    _quiet(client)
     oplog, health = client.local["oplog.rs"], client.local["system.healthlog"]
     skip = health.count_documents({})
     since = {"ts": {"$gt": oplog.find_one(sort=[("$natural", -1)])["ts"]}}
     client[DB].command(cmd)
     everything = {"allUsers": True, "idleConnections": True}
-    _wait("not listed", lambda: any(r["ns"] for r in _rows(client, **everything)))
+    _wait("not listed", lambda: any(r.get("ns") for r in _rows(client, **everything)))
     time.sleep(0.3)
     (row,) = _rows(client, **everything)
     command = _stable(row["command"])
