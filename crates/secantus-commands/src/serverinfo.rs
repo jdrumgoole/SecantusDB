@@ -863,6 +863,14 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int32(104_857_600),
         ),
+        // What ends a batch of a batched delete (RM-896).
+        ("batchedDeletesTargetBatchDocs", true, Bson::Int64(10)),
+        ("batchedDeletesTargetBatchTimeMS", true, Bson::Int64(5)),
+        (
+            "batchedDeletesTargetStagedDocBytes",
+            true,
+            Bson::Int64(2 * 1024 * 1024),
+        ),
         // mongod's yield period, which this server's plan executors keep
         // (RM-360).
         ("internalQueryExecYieldPeriodMS", true, Bson::Int32(10)),

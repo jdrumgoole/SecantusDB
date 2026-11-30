@@ -2710,6 +2710,16 @@ impl Stream {
         self.root.sorts()
     }
 
+    /// What a document counts for in a byte budget beyond its BSON: a
+    /// batched delete's is the working set member it is staged in.
+    fn held_bytes(&self) -> usize {
+        if self.boundaries {
+            crate::storage::STAGED_DOC_OVERHEAD_BYTES
+        } else {
+            0
+        }
+    }
+
     /// Up to `want` results that pass the filter (`want` 0: no count
     /// limit), and none past the one that brings them to `budget` bytes,
     /// read on from where the last batch stopped.
@@ -2719,6 +2729,7 @@ impl Stream {
         want: usize,
         budget: Option<usize>,
     ) -> Result<Vec<Found>, StorageError> {
+        let held = self.held_bytes();
         let mut cx = Cx {
             storage,
             db: &self.db,
@@ -2754,7 +2765,7 @@ impl Stream {
                     None if self.keys_only => Vec::new(),
                     None => continue,
                 };
-                bytes += doc.len();
+                bytes += doc.len() + held;
                 out.push(Found {
                     doc,
                     rid: m.rid,
@@ -3112,7 +3123,7 @@ impl Stream {
                     self.stashed = fresh;
                     break 'fill;
                 }
-                bytes += found.doc.len();
+                bytes += found.doc.len() + self.held_bytes();
                 out.push(found);
                 if let Some(l) = &mut self.limit {
                     *l -= 1;
@@ -3561,6 +3572,8 @@ pub(crate) struct WriteRun {
     /// An `_id` point write's keys and documents examined.
     pub examined: i64,
     pub started_ms: i64,
+    /// `batchedDeletesTargetBatchDocs` as the write ran, 0 for no limit.
+    pub delete_batch_docs: i64,
     /// A write whose plan was contested: what came after its trial.
     pub tried: Option<TriedRun>,
 }
@@ -3586,11 +3599,6 @@ pub(crate) struct Wrote {
     /// A `findAndModify` handed a document back.
     pub returned: bool,
 }
-
-/// mongod's `batchedDeletesTargetBatchDocs`: a BATCHED_DELETE commits, and
-/// its input yields, once per this many documents (its 5 ms time target is
-/// not kept here).
-const DELETE_BATCH_DOCS: i64 = 10;
 
 impl WriteRun {
     /// The write's `execStats`: its UPDATE or DELETE over the read, whose
@@ -3632,8 +3640,13 @@ impl WriteRun {
             Node::Delete { batched, input } => {
                 let mut extra = Document::new();
                 extra.insert("nWouldDelete", num(wrote.deleted));
+                // A BATCHED_DELETE commits, and its input yields, once per
+                // batch, counted here by its document target alone.
                 let yields = if *batched {
-                    (wrote.deleted + DELETE_BATCH_DOCS - 1) / DELETE_BATCH_DOCS
+                    match self.delete_batch_docs {
+                        0 => wrote.deleted.min(1),
+                        n => wrote.deleted / n + i64::from(wrote.deleted % n != 0),
+                    }
                 } else {
                     wrote.deleted
                 };

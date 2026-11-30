@@ -110,6 +110,9 @@ pub enum ParamKind {
     /// A 64-bit whole number of at least the given value
     /// (`internalLookupStageIntermediateDocumentMaxSizeBytes`, 16793600).
     Int64AtLeast(i64),
+    /// A 64-bit whole number between the two, both included
+    /// (`batchedDeletesTargetStagedDocBytes`, 0 to 2147483647).
+    Int64Between(i64, i64),
     /// `maxIndexBuildMemoryUsageMegabytes`: any number, stored as a double,
     /// greater than zero and at least 50 (mongod 8.2.11, 2026-10-26: 0 and
     /// -1 are "must be a positive value", 1 and 49 "Must be above minimum
@@ -336,6 +339,14 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         "internalQuerySlotBasedExecutionHashAggApproxMemoryUseInBytesBeforeSpill",
         ParamKind::IntAbove(0, false),
     ),
+    // What ends a batch of a batched delete, 0 for no limit, read by each
+    // delete as it starts (RM-896; bounds measured on 8.2.11, 2026-11-30).
+    (BATCH_TIME_MS, ParamKind::Int64AtLeast(0)),
+    (BATCH_DOCS, ParamKind::Int64AtLeast(0)),
+    (
+        STAGED_DOC_BYTES,
+        ParamKind::Int64Between(0, i32::MAX as i64),
+    ),
     // How long a plan executor runs between yields, each its interrupt
     // check (`secantus_core::deadline::check`, RM-360).
     ("internalQueryExecYieldPeriodMS", ParamKind::Int32AtLeast(0)),
@@ -350,6 +361,11 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::IntAbove(0, false),
     ),
 ];
+
+/// The batched delete's targets (`storage::BatchedDeleteTargets`).
+const BATCH_TIME_MS: &str = "batchedDeletesTargetBatchTimeMS";
+const BATCH_DOCS: &str = "batchedDeletesTargetBatchDocs";
+const STAGED_DOC_BYTES: &str = "batchedDeletesTargetStagedDocBytes";
 
 /// mongod's highest log level; `setParameter` clamps rather than refusing.
 const MAX_LOG_LEVEL: i32 = 5;
@@ -515,6 +531,17 @@ impl ServerParams {
             Some(Bson::Int64(n)) => n,
             Some(Bson::Double(d)) => d as i64,
             _ => default,
+        }
+    }
+
+    /// The batched delete's targets, each as it was started or set with,
+    /// else mongod's default.
+    pub fn batched_delete_targets(&self) -> crate::storage::BatchedDeleteTargets {
+        let default = crate::storage::BatchedDeleteTargets::default();
+        crate::storage::BatchedDeleteTargets {
+            batch_time_ms: self.number(BATCH_TIME_MS, default.batch_time_ms),
+            batch_docs: self.number(BATCH_DOCS, default.batch_docs),
+            staged_doc_bytes: self.number(STAGED_DOC_BYTES, default.staged_doc_bytes),
         }
     }
 
@@ -796,6 +823,21 @@ pub fn parse_startup_parameter(
         }
         return Ok((name.to_string(), Bson::Int32(n)));
     }
+    if let BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES = name {
+        // A long within its runtime bounds (mongod 8.2.11, 2026-11-30).
+        if value.is_empty() {
+            return Err(bad("No digits"));
+        }
+        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("Did not consume whole string."));
+        }
+        let n: i64 = value.parse().map_err(|_| bad("Overflow"))?;
+        let kind = kind_of(name).expect("each is in SETTABLE");
+        return coerce(kind, &Bson::Int64(n))
+            .map(|v| (name.to_string(), v))
+            .ok_or_else(|| bad(&refusal(kind, name, &Bson::Int64(n))));
+    }
     let Some((_, boolean)) = STARTUP.iter().find(|(n, _)| *n == name) else {
         if crate::serverinfo::known_params(false).contains_key(name) {
             return Err(format!(
@@ -883,6 +925,10 @@ fn coerce(kind: ParamKind, value: &Bson) -> Option<Bson> {
         },
         ParamKind::Int64AtLeast(min) => match integral(value, false) {
             Ok(n) if n >= min => Some(Bson::Int64(n)),
+            _ => None,
+        },
+        ParamKind::Int64Between(min, max) => match integral(value, false) {
+            Ok(n) if (min..=max).contains(&n) => Some(Bson::Int64(n)),
             _ => None,
         },
         ParamKind::PositiveInt => match whole(value) {
@@ -980,10 +1026,15 @@ fn refusal(kind: ParamKind, name: &str, value: &Bson) -> String {
             Ok(n) => format!("Invalid value for parameter {name}: {n} is not {relation} {min}"),
         };
     }
-    if let ParamKind::Int32Between(min, max) = kind {
-        return match integral(value, true) {
+    let between = match kind {
+        ParamKind::Int32Between(min, max) => Some((i64::from(min), i64::from(max), true)),
+        ParamKind::Int64Between(min, max) => Some((min, max, false)),
+        _ => None,
+    };
+    if let Some((min, max, int32)) = between {
+        return match integral(value, int32) {
             Err(why) => format!("Failed validating {name}: {why}"),
-            Ok(n) if n < i64::from(min) => format!(
+            Ok(n) if n < min => format!(
                 "Invalid value for parameter {name}: {n} is not greater than or equal to {min}"
             ),
             Ok(n) => format!(
@@ -1281,6 +1332,11 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             }
             if let Some(s) = store.as_ref() {
                 s.set(name, coerced.clone());
+                if let (BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES, Ok(storage)) =
+                    (name.as_str(), ctx.storage())
+                {
+                    storage.set_batched_delete_targets(s.batched_delete_targets());
+                }
                 s.apply_execution(name, &coerced)?;
                 ftdc_sizes_agree(s, name)?;
             }
@@ -2048,6 +2104,53 @@ mod tests {
         assert!(parse_startup_parameter("notablescan=1", false, &[])
             .unwrap_err()
             .contains("does not take"));
+    }
+
+    #[test]
+    fn the_batched_delete_targets_parse_at_startup_as_mongod_does() {
+        // RM-896, measured on mongod 8.2.11 (2026-11-30).
+        let parse = |arg: &str| parse_startup_parameter(arg, false, &[]);
+        assert_eq!(
+            parse("batchedDeletesTargetBatchTimeMS=3000000000"),
+            Ok((BATCH_TIME_MS.to_string(), Bson::Int64(3_000_000_000)))
+        );
+        for (name, value, why) in [
+            (BATCH_TIME_MS, "", "No digits".to_string()),
+            (
+                BATCH_TIME_MS,
+                "1.5",
+                "Did not consume whole string.".to_string(),
+            ),
+            (
+                BATCH_DOCS,
+                "-1",
+                format!(
+                    "Invalid value for parameter {BATCH_DOCS}: -1 is not greater than or equal to 0"
+                ),
+            ),
+            (
+                STAGED_DOC_BYTES,
+                "3000000000",
+                format!(
+                    "Invalid value for parameter {STAGED_DOC_BYTES}: 3000000000 is not less \
+                     than or equal to 2147483647"
+                ),
+            ),
+            (
+                STAGED_DOC_BYTES,
+                "99999999999999999999",
+                "Overflow".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!("{name}={value}")),
+                Err(format!("Bad value for parameter \"{name}\": {why}"))
+            );
+        }
+        let params = ServerParams::new();
+        params.set_startup(BATCH_DOCS, Bson::Int64(3));
+        let targets = params.batched_delete_targets();
+        assert_eq!((targets.batch_docs, targets.batch_time_ms), (3, 5));
     }
 
     #[test]

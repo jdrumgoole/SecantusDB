@@ -3102,24 +3102,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Found 2026-11-28 (RM-803).
       Verify: tests/backlog/test_rm_844_startup_yield_parameter.py::test_the_yield_period_is_a_startup_parameter
       Backlog-ID: RM-844
-- [ ] **A batched delete's batch size and time are not server parameters,
-      and a batch its time target cuts is not its own oplog entry.**
-      mongod 8.2.11 sizes a deleteMany's batches by
-      `batchedDeletesTargetBatchDocs` (10) and
-      `batchedDeletesTargetBatchTimeMS` (5), both taken by `getParameter`
-      and `setParameter`, and writes each batch it commits as one oplog
-      entry: an `applyOps` of its deletes, a batch of one as a plain `d`.
-      With the target at 3 documents, a deleteMany of `_id` 6 to 9 writes
-      `applyOps` of 8, 7, 6 and then `d` of 9. This server answers
-      `getParameter` of either with InvalidOptions, and its batch size is
-      fixed (`secantus-storage`'s `batch_docs`). It also gives a whole
-      staged batch one oplog group, so a batch the time target splits in
-      `delete_chunk_txn` reads back as one `applyOps` (a lone tail as an
-      `applyOps` of one), where mongod writes one entry per commit. Found
-      2026-11-28 diagnosing PR #3139's mongod_live failure, where mongod
-      cut ids 129 to 120 after 121 and logged 120 as a plain `d`.
-      Verify: tests/backlog/test_rm_found_2026_11_28_batched_delete_params.py::test_a_batched_delete_commits_batches_of_its_target_size
-      Backlog-ID: RM-848
 
 - [ ] **`count`, `distinct`, `update` and `delete` over an `_id` range of a
       clustered collection still plan through the `_id_` index.** A `find` is
@@ -3232,20 +3214,13 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_a_time_series_ttl_index_expiry
       Backlog-ID: RM-906
 
-- [ ] **`batchedDeletesTargetBatchTimeMS` is a constant 5 ms that
-      `setParameter` cannot change.** mongod 8.2.11 answers `getParameter`
-      with it (5) and sets it (0 means no limit); this server refuses both
-      (72, "attempted to set unrecognized parameter"), while its batched
-      delete (`delete_chunk_txn`) stops a batch at the same constant 5 ms. So
-      on a loaded runner ten deletes outrun the budget and split 9 + 1, and
-      `tests/backlog/test_rm_219_apply_ops.py::test_oplog_batched_delete_is_apply_ops`
-      (RM-224, measured unloaded) went red on CI on 2026-11-29 with no
-      change to deletes; it cannot pin the budget as it would on mongod.
-      The fix reads the budget (and `batchedDeletesTargetBatchDocs` /
-      `batchedDeletesTargetStagedDocBytes`) from server parameters, and that
-      test then sets it to 0 on both servers.
-      Verify: tests/backlog/test_rm_found_rm740.py::test_the_batched_delete_time_budget_is_a_server_parameter
-      Backlog-ID: RM-896
+- [ ] **`batchUserMultiDeletes` is not a server parameter.** mongod 8.2.11
+      answers `getParameter` with it (true) and sets it at run time; false
+      makes a deleteMany delete and log each document on its own, a plain
+      `d` entry each. This server refuses the name (72) and always batches.
+      Found working RM-896 (2026-11-30).
+      Verify: tests/backlog/test_rm_found_rm740.py::test_batching_user_multi_deletes_can_be_turned_off
+      Backlog-ID: RM-914
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 
