@@ -9331,7 +9331,7 @@ impl PgHandler {
                     // Over a measured table each index's quals are what the
                     // statistics give them, and its scan's cost reads the
                     // leading column's correlation.
-                    let correlations = Self::stats_correlations(&def, stats);
+                    let correlations = self.stats_correlations(&def, stats);
                     let index_sel = |f: &str| {
                         measured_where
                             .as_ref()
@@ -9731,6 +9731,20 @@ impl PgHandler {
                 .ok()
                 .flatten()
                 .is_some_and(|info| is_c(&info.collate)),
+        }
+    }
+
+    /// The collation a column's values compare under, `None` for a type
+    /// that has none: its own, `C` for `name` (its `typcollation`), else
+    /// the database's, which is `default`.
+    pub(crate) fn column_collation(c: &secantus_pgcatalog::Column) -> Option<String> {
+        let own = c.extra.get_str("collation").ok();
+        match c.pg_type.trim_start_matches("pg_catalog.") {
+            "text" | "varchar" | "character varying" | "bpchar" | "character" => {
+                Some(own.unwrap_or("default").trim_matches('"').to_string())
+            }
+            "name" => Some(own.unwrap_or("C").trim_matches('"').to_string()),
+            _ => None,
         }
     }
 
@@ -10667,24 +10681,30 @@ impl PgHandler {
 
     /// Each measured column's ANALYZE correlation (`btcostestimate` reads
     /// the leading column's), by stored field: 0 where none was stored (one
-    /// value), `None` where it was measured in an order not modelled (text,
-    /// in the reference's locale; a column whose statistics are not).
+    /// value), `None` where it was measured in an order that is not the
+    /// column's (a string in a collation that does not compare by bytes;
+    /// a column whose statistics are not modelled), or where the index
+    /// scan's conditions are not printed (an array).
     fn stats_correlations(
+        &self,
         def: &secantus_pgcatalog::TableDef,
         stats: &HashMap<String, Option<AnalyzedColumn>>,
     ) -> HashMap<String, Option<f64>> {
         stats
             .iter()
             .map(|(f, a)| {
-                let ordered = def.columns.iter().any(|c| {
-                    &c.field() == f
-                        && matches!(
-                            c.pg_type.trim_start_matches("pg_catalog."),
-                            "int2" | "int4" | "int8" | "bool"
-                        )
-                });
+                let in_order = def
+                    .columns
+                    .iter()
+                    .find(|c| &c.field() == f)
+                    .is_some_and(|c| {
+                        let base = c.pg_type.trim_start_matches("pg_catalog.");
+                        let (numeric, ordered) = self.column_key_order(c);
+                        statistic::array_element(base).is_none()
+                            && (numeric || ordered || base == "bool")
+                    });
                 let c = match a.as_ref().map(|a| a.slots.as_ref().map(|s| s.correlation)) {
-                    Some(Some(Some(c))) if ordered => Some(f64::from(c)),
+                    Some(Some(Some(c))) if in_order => Some(f64::from(c)),
                     Some(Some(None)) => Some(0.0),
                     _ => None,
                 };

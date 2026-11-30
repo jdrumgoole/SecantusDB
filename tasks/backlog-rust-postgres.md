@@ -3070,33 +3070,32 @@ of whose branches are of the domain (`domain_scope.rs`).
 Measured on PostgreSQL 15.19 (port 5415) over a scratch table. The gap
 test is in `tests/backlog/test_rp_found_rp693.py`.
 
-- [ ] **OPEN -- EXPLAIN shows a Seq Scan for an indexed `=` ANDed with a
-      filter, for two kinds of index.** A text key's unique `=` is
-      fixed (2026-11-26: `cost_index` needs no correlation when one row
-      is fetched), and a `char(n)` key's (2026-11-29: a bpchar constant
-      is keyed for the statistics, trimmed). What remains, each measured
-      on a fresh 15.20 cluster in C.UTF-8 against the gap test's 2,000
-      analysed rows:
-      - **A non-unique text index** (`t = 'x1' and b < 0`, 20 rows per
-        value): 15.20 is a `Bitmap Heap Scan` (`Recheck Cond`, `Filter:
-        (b < 0)`, the Bitmap Index Scan's `Index Cond`); here a Seq Scan.
-        The plain index scan's cost turns on the column's correlation,
-        which `stats_correlations` drops for text (and `bpchar`) as
-        "measured in an order not modelled" -- yet the correlations ANALYZE stores here
-        equal 15.20's in C.UTF-8 (`-0.38968256`, `0.050268013`), the
-        server's own collation. The distrust dates from the en_US.UTF-8
-        shared reference on 5415; trusting text correlations moves every
-        text index's cost, so pinned plans and corpora need re-checking.
-        The same correlation keeps a text or `char(n)` KEY's range or
-        `IN` list ANDed with a filter a Seq Scan (`c > 'x5' and b < 0`:
-        15.20 a Bitmap Heap Scan, `Recheck Cond`, `Filter: (b < 0)`).
-      - **An expression index** on `lower(t)`: the `=` alone prints
-        `Filter: (lower(t) = 'x1'::text)` under the Index Scan where
-        15.20 prints `Index Cond:`, and ANDed with `b < 0` it is a Seq
-        Scan, as ANALYZE keeps no statistics for an index expression
-        (PostgreSQL's `compute_index_stats`).
-      Only the plan text differs: the rows are right.
-      Verify: tests/backlog/test_rp_found_rp693.py::test_explain_non_unique_text_index_with_a_filter, tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
+- [ ] **OPEN -- EXPLAIN prints an expression index's condition as a
+      `Filter`, and a Seq Scan when it is ANDed with another clause.** A
+      text, `varchar` and `char(n)` key is fixed (2026-11-30: ANALYZE's
+      correlation is read wherever the keys order as the column does,
+      `column_key_order`). What remains, on `e1(a int, b int, t text)`
+      with `e1_l` on `lower(t)`, 2,000 analysed rows `'x'||i`:
+      `lower(t) = 'x1'` is `Index Scan using e1_l` with `Index Cond:` at
+      `cost=0.28..8.29 rows=1` on 15.20, and here `Filter:` at
+      `cost=0.00..0.00 rows=0`; ANDed with `b < 0` it is an Index Scan
+      (`0.28..8.30`) there and an unpriced Seq Scan here; `lower(t) >
+      'x99' and b < 0` and an `IN` list are Bitmap Heap Scans there.
+      ANALYZE keeps no statistics for an index's expression
+      (`compute_index_stats`): 15.20 has a `pg_statistic` row whose
+      `starelid` is the index, shown in `pg_stats` as tablename `e1_l`,
+      attname `lower`, width 8, n_distinct -1, correlation -0.38968256;
+      here there is none. The fix: evaluate each index expression over
+      ANALYZE's sample (`extstats.rs` does so for CREATE STATISTICS,
+      `stats_entry` with `computed`), keep the rows and show them in both
+      catalogs, dropped with the index; carry the constant in `ExprQual`
+      (which keeps only the operator), match its expression to an
+      index's, and price its index, bitmap and sequential paths
+      (`user_paths` takes a stored field per key); print the clause as
+      the scan's `Index Cond` / `Recheck Cond`.
+      Only the plan text and the catalog rows differ: the rows a query
+      returns are right.
+      Verify: tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
       Backlog-ID: RP-1070
 
 ## Found while working RP-693 step 5 (2026-11-29)
@@ -3161,6 +3160,63 @@ in `tests/backlog/test_rp_found_rp1070.py`.
       are right.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_range_estimate_reads_the_constant_as_written
       Backlog-ID: RP-1313
+
+## Found while working RP-1070 (2026-11-30)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
+EXPLAIN with costs, over analysed tables. The gap tests are in
+`tests/backlog/test_rp_found_rp1070.py`.
+
+- [ ] **OPEN -- EXPLAIN does not price a `name` column's comparison.**
+      Over `n name` with a B-tree index, 2,000 analysed rows `'n'||(i%200)`,
+      `n = 'n1' and b < 0` is a Bitmap Heap Scan (`cost=4.35..24.30`) on
+      15.20, and here a Seq Scan at `cost=0.00..0.00 rows=0 width=0`.
+      `pg_class.relpages` of the index is 5 there and 7 here. Not
+      diagnosed. Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_indexed_name_column
+      Backlog-ID: RP-1499
+- [ ] **OPEN -- EXPLAIN does not price a comparison of a column under an
+      ICU collation.** Over `t text collate "en-x-icu"`, indexed, 2,000
+      analysed rows `'x'||(i%100)`, `t = 'x1' and b < 0` is a Bitmap Heap
+      Scan (`cost=4.43..13.73`) on 15.20, and here an unpriced Seq Scan.
+      `column_key_order` trusts only a collation that compares by bytes,
+      as ANALYZE orders string keys by bytes: the fix orders its sample
+      by the column's collation (its sort key). Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_icu_collated_column
+      Backlog-ID: RP-1500
+- [ ] **OPEN -- EXPLAIN shows a Seq Scan for an indexed `=` on an array
+      ANDed with a filter.** Over `t int[]` with a B-tree index, 2,000
+      analysed rows `array[i%100, 1]`, `t = array[1, 1] and b < 0` is a
+      Bitmap Heap Scan on 15.20 (`Recheck Cond: (t =
+      '{1,1}'::integer[])`). `stats_correlations` leaves arrays out: with
+      them in, the plan and costs were 15.20's (`4.43..22.62`), but the
+      scan's whole WHERE was printed as its `Filter: ((t = ARRAY[1, 1])
+      AND (b < 0))`, with no `Index Cond` or `Recheck Cond`. The fix
+      prints them and folds the array constant, then takes that exclusion
+      out. Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_array_key_with_a_filter
+      Backlog-ID: RP-1501
+- [ ] **OPEN -- EXPLAIN does not price a join of keys of two collations
+      where one is indexed.** `p3.a = p7.t`, a default-collation text
+      PRIMARY KEY and a `collate "C"` key, is a Hash Join at
+      `cost=90.51..129.02` on 15.20; here the Hash Join is unpriced.
+      `hash_key_types_match` declines it, as an index may be read only
+      under the clause's collation (`IndexCollMatchesExprColl`): here
+      `"C"`, so `p7`'s may be and `p3_pkey` may not. The fix derives the
+      clause's collation and drops the other side's index. A join filter
+      (`param_index_inner`) on a string key is declined for the same
+      reason. 15.20 also prints `(p3.a)::text = p7.t`. Only the plan
+      differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_join_of_two_collations
+      Backlog-ID: RP-1502
+- [ ] **OPEN -- EXPLAIN does not price a GROUP BY of an indexed text
+      column.** Over `p1(t text, b int)` with an index on `t`, 2,000
+      analysed rows `'x'||(i%100)`, `select t, count(*) ... group by t`
+      is a HashAggregate at `cost=39.00..40.00 rows=100 width=11` on
+      15.20; here the plan is the same, unpriced. Not diagnosed. Only the
+      costs differ.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_group_by_of_indexed_text
+      Backlog-ID: RP-1503
 
 ## Found while working RP-665 (2026-11-10)
 
