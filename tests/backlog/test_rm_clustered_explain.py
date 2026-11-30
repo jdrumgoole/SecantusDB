@@ -64,9 +64,13 @@ def _leaf(stage: dict) -> dict:
 # of the range UPDATE <- CLUSTERED_IXSCAN, a `delete` BATCHED_DELETE <-
 # CLUSTERED_IXSCAN and a `distinct` over it a CLUSTERED_IXSCAN; `{_id: 2}`
 # counts as COUNT <- CLUSTERED_IXSCAN too.
+#
+# This server planned them through an `_id_` index the collection does not
+# have. Once RM-819 streamed a clustered collection that plan RAN: it read no
+# entries, so a count was 0 and a delete removed nothing, until RM-816.
 
 
-@pytest.mark.backlog("RM-816")
+@pytest.mark.backlog_fixed("RM-816")
 def test_a_count_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> None:
     db = _collection(rust_mongo)
     plan = db.command(
@@ -76,7 +80,7 @@ def test_a_count_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> N
     assert _leaf(plan)["stage"] == "CLUSTERED_IXSCAN"
 
 
-@pytest.mark.backlog("RM-816")
+@pytest.mark.backlog_fixed("RM-816")
 def test_a_distinct_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> None:
     db = _collection(rust_mongo)
     plan = db.command(
@@ -88,7 +92,7 @@ def test_a_distinct_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -
     assert _leaf(plan)["stage"] == "CLUSTERED_IXSCAN"
 
 
-@pytest.mark.backlog("RM-816")
+@pytest.mark.backlog_fixed("RM-816")
 def test_an_update_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> None:
     db = _collection(rust_mongo)
     update = {"q": {"_id": {"$gt": 1}}, "u": {"$set": {"x": 0}}, "multi": True}
@@ -99,7 +103,7 @@ def test_an_update_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) ->
     assert _leaf(plan)["stage"] == "CLUSTERED_IXSCAN"
 
 
-@pytest.mark.backlog("RM-816")
+@pytest.mark.backlog_fixed("RM-816")
 def test_a_delete_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> None:
     db = _collection(rust_mongo)
     delete = {"q": {"_id": {"$gt": 1}}, "limit": 0}
@@ -107,6 +111,25 @@ def test_a_delete_over_an_id_range_reads_the_clustered_scan(rust_mongo: Any) -> 
         {"explain": {"delete": "c", "deletes": [delete]}, "verbosity": "queryPlanner"}
     )["queryPlanner"]["winningPlan"]
     assert _leaf(plan)["stage"] == "CLUSTERED_IXSCAN"
+
+
+@pytest.mark.backlog_fixed("RM-816")
+def test_the_commands_answer_over_the_ids_of_a_clustered_collection(rust_mongo: Any) -> None:
+    """mongod 8.2.11's answers; they were 0, [], None and errors."""
+    db = _collection(rust_mongo)
+    above = {"_id": {"$gt": 1}}
+
+    def n(query: dict) -> Any:
+        return mongo_answer(lambda: db.command({"count": "c", "query": query})["n"])
+
+    assert [n({"_id": 3}), n(above), n({"_id": {"$in": [2, 4]}})] == [
+        mongo_answer(lambda k=k: k) for k in (1, 4, 2)
+    ]
+    assert mongo_answer(lambda: db.c.distinct("_id")) == mongo_answer(lambda: [1, 2, 3, 4, 5])
+    assert mongo_answer(lambda: db.c.distinct("x", {"_id": 3})) == mongo_answer(lambda: [3])
+    assert db.c.find_one_and_update(above, {"$set": {"z": 1}}) == {"_id": 2, "x": 2}
+    assert db.c.delete_many({"_id": {"$gt": 3}}).deleted_count == 2
+    assert [d["_id"] for d in db.c.find()] == [1, 2, 3]
 
 
 # `$or` of two `_id` ranges (mongod 8.2.11, 2026-11-26): SUBPLAN <- OR <-

@@ -2457,11 +2457,7 @@ fn candidates(
     // bounded by an `_id` the query names, or where it returns the sort
     // (`collscanIsBounded`; measured 8.2.11, 2026-11-26).
     if let Some(c) = cluster.filter(|_| {
-        q.hint == Hint::None
-            && !q.min_max
-            && !q.keys_only
-            && q.wanted.is_none()
-            && !parts.iter().any(|p| p.contains_key("$or"))
+        q.hint == Hint::None && !q.min_max && !parts.iter().any(|p| p.contains_key("$or"))
     }) {
         if let Some(scan) = clustered_scan(parts, q, c, None) {
             if bounded(&scan) || (scan.sorted && !out.is_empty()) {
@@ -3113,7 +3109,13 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     if never(q) {
         return Node::Count(Box::new(Node::Eof("predicateEvalsToFalse")));
     }
-    if let (Hint::None, Some(("_id", value))) = (&q.hint, point_lookup(q.canonical)) {
+    // A clustered collection's `_id` is its table's key, not an index: one
+    // `_id` is counted by its bounded scan, not an IDHACK (measured 8.2.11,
+    // 2026-11-30, RM-816).
+    let (cluster, indexes) = split_cluster(catalog);
+    let catalog: &[Arc<IndexInfo>] = &indexes;
+    if let (None, Hint::None, Some(("_id", value))) = (&cluster, &q.hint, point_lookup(q.canonical))
+    {
         return Node::Count(Box::new(Node::IdHack(value.clone())));
     }
     let bare = Query {
@@ -3124,7 +3126,7 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         keys_only: true,
         ..q.clone()
     };
-    let node = match unfetched(wrap(access(&bare, catalog, None), &bare)) {
+    let node = match unfetched(wrap(access(&bare, catalog, cluster.as_ref()), &bare)) {
         Node::IxScan(ix) if ix.filter.is_none() && ix.single_range().is_some() => {
             Node::CountScan(ix)
         }
@@ -3168,6 +3170,10 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     if matches!(express, Node::Express { .. }) || matches!(q.hint, Hint::Natural(_)) {
         return express;
     }
+    // A clustered collection's key serves no DISTINCT_SCAN (RM-816).
+    let (cluster, indexes) = split_cluster(catalog);
+    let cluster = cluster.as_ref();
+    let catalog: &[Arc<IndexInfo>] = &indexes;
     let scan_of_key = |ix: IxScan, width: usize| {
         if ix.index.collation.is_some() {
             return Node::DistinctScan(ix, width, true);
@@ -3188,7 +3194,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     };
     let parts = clauses(q.canonical);
     if parts.is_empty() && asked {
-        return wrap(access(&bare, catalog, None), &bare);
+        return wrap(access(&bare, catalog, cluster), &bare);
     }
     if parts.is_empty() {
         let hinted = |ix: &&Arc<IndexInfo>| match &q.hint {
@@ -3203,7 +3209,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
         });
         return match led {
             Some(ix) => scan_of_key(IxScan::full(ix.clone()), 1),
-            None => wrap(access(&bare, catalog, None), &bare),
+            None => wrap(access(&bare, catalog, cluster), &bare),
         };
     }
     let distinct_of = |found: Access| {
@@ -3224,17 +3230,23 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     if let (Hint::None, Some(trial)) = (&q.hint, q.trial) {
         let leaves = leaves_of(&parts);
         let uses = candidate_uses(&leaves, &parts, &bare, catalog);
-        if uses.len() > 1 {
+        // The clustered collection's own scan is tried beside them.
+        let scan = cluster
+            .filter(|_| !parts.iter().any(|p| p.contains_key("$or")))
+            .and_then(|c| clustered_scan(&parts, &bare, c, None))
+            .filter(bounded);
+        if uses.len() + usize::from(scan.is_some()) > 1 {
             let mut plans: Vec<Node> = uses
                 .into_iter()
                 .map(|u| distinct_of(access_of(u, &parts, &bare)))
+                .chain(scan.map(|s| wrap(s, &bare)))
                 .collect();
             if let Some((at, _)) = pick(plans.clone(), &bare, trial) {
                 return plans.swap_remove(at);
             }
         }
     }
-    distinct_of(access(&bare, catalog, None))
+    distinct_of(access(&bare, catalog, cluster))
 }
 
 /// The plan for an update or a delete. `returns`: findAndModify, which hands
@@ -3269,7 +3281,11 @@ fn write_plan(
         let id_index = catalog
             .iter()
             .find(|ix| ix.name == "_id_" && !collation_differs(ix, q.collation));
+        // A clustered `_id` is no IDHACK: an upsert, or a findAndModify with
+        // a projection, scans the one `_id` (measured 8.2.11, RM-816).
+        let projects = returns && q.projection.is_some_and(|p| !p.is_empty());
         match id_index {
+            Some(index) if index.clustered.is_some() && (upsert || projects) => {}
             Some(_) if upsert => {
                 return Node::Update(Box::new(Node::IdHack(value.clone())));
             }
@@ -3297,7 +3313,10 @@ fn write_plan(
     let input = if never(q) {
         Node::Eof("predicateEvalsToFalse")
     } else {
-        sorts_for_write(wrap(access(&read, catalog, None), &read))
+        // The point writes above look a clustered `_id` up by its key; any
+        // other write scans the table between two `_id`s (RM-816).
+        let (cluster, indexes) = split_cluster(catalog);
+        sorts_for_write(wrap(access(&read, &indexes, cluster.as_ref()), &read))
     };
     let node = if delete {
         Node::Delete {
