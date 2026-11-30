@@ -19,6 +19,7 @@ mod agg_support;
 pub mod deferred;
 mod dml_pullup;
 mod domain_scope;
+mod in_single;
 mod initplan;
 mod join_alias;
 mod join_removal;
@@ -13047,6 +13048,9 @@ fn plan_explain(
     options.timing = options.analyze && timing.unwrap_or(true);
     options.summary = summary.unwrap_or(options.analyze);
     let mut query = analysed.ok_or_else(|| Error::Parse("EXPLAIN without a statement".into()))?;
+    // A one-member IN list is its comparison from parse analysis on
+    // (`transformAExprIn`, RP-1242).
+    in_single::compare_single_members(&mut query)?;
     // A one-row constant FROM / USING subquery is pulled up (RP-435).
     dml_pullup::pull_up_constant_subqueries(&mut query)?;
     // So is one in a SELECT's FROM beside another item, which leaves the

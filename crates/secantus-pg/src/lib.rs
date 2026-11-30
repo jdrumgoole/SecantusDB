@@ -1375,6 +1375,32 @@ fn where_or(arms: Vec<Vec<WhereClause>>) -> Option<Vec<WhereClause>> {
     Some(winners)
 }
 
+/// Is the stored index `ix` partial: made by a `CREATE INDEX ... WHERE`?
+fn has_sql_predicate(ix: &Document) -> bool {
+    ix.contains_key("sqlPredicate")
+        || ix
+            .get_document("options")
+            .is_ok_and(|o| o.contains_key("sqlPredicate"))
+}
+
+/// How many operators a conjunction costs a row (`cost_qual_eval`), each
+/// arm of an `OR` in it counted: `None` for a hashed list (nine or more
+/// values), whose startup is not modelled here.
+fn clause_operators(items: &[WhereClause]) -> Option<f64> {
+    items
+        .iter()
+        .map(|c| match c {
+            WhereClause::Cmp(..) => Some(1.0),
+            WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
+            WhereClause::In(_, v) | WhereClause::NotIn(_, v) => Some(v.len() as f64 * 0.5),
+            WhereClause::Null(..) => Some(0.0),
+            // `textlike`, `textregexeq` and their kin, `procost` 1.
+            WhereClause::Pattern(..) => Some(1.0),
+            WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
+        })
+        .sum()
+}
+
 /// `where_clauses` before the `OR`s are canonicalized.
 fn lowered_clauses(filter: &Document) -> Option<Vec<WhereClause>> {
     use secantus_pgplan::colstats::Op;
@@ -10406,22 +10432,7 @@ impl PgHandler {
             bitmap_ors.push((pos, per_arm));
         }
         // The quals as the cost model sees them: an `OR` is a filter no index
-        // serves here, costing its comparisons (a hashed list inside one is
-        // declined: its startup is not modelled there).
-        fn ops(items: &[WhereClause]) -> Option<f64> {
-            items
-                .iter()
-                .map(|c| match c {
-                    WhereClause::Cmp(..) => Some(1.0),
-                    WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
-                    WhereClause::In(_, v) | WhereClause::NotIn(_, v) => Some(v.len() as f64 * 0.5),
-                    WhereClause::Null(..) => Some(0.0),
-                    // `textlike`, `textregexeq` and their kin, `procost` 1.
-                    WhereClause::Pattern(..) => Some(1.0),
-                    WhereClause::Or(arms) => arms.iter().map(|a| ops(a)).sum(),
-                })
-                .sum()
-        }
+        // serves here, costing its comparisons ([`clause_operators`]).
         let quals: Vec<(String, Qual)> = clauses
             .iter()
             .map(|c| {
@@ -10431,7 +10442,11 @@ impl PgHandler {
                     WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
                     WhereClause::Or(arms) => (
                         String::new(),
-                        Qual::Filter(arms.iter().map(|a| ops(a)).sum::<Option<f64>>()?),
+                        Qual::Filter(
+                            arms.iter()
+                                .map(|a| clause_operators(a))
+                                .sum::<Option<f64>>()?,
+                        ),
                     ),
                     c => {
                         let (f, q) = index_qual(c)?;
@@ -11054,10 +11069,7 @@ impl PgHandler {
                 .and_then(|o| o.get_bool("unique").ok())
                 .or_else(|| ix.get_bool("unique").ok())
                 .unwrap_or(false);
-            let sql_predicate = ix.contains_key("sqlPredicate")
-                || ix
-                    .get_document("options")
-                    .is_ok_and(|o| o.contains_key("sqlPredicate"));
+            let sql_predicate = has_sql_predicate(&ix);
             // Without `partial` (SSI's scan choice), only full B-trees: the
             // other kinds are costed as what they are by the caller.
             let method = ix.get_str("sqlMethod").ok().or_else(|| {
