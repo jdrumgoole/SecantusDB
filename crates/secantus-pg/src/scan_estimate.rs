@@ -118,6 +118,16 @@ pub(crate) struct UserPath {
 }
 
 impl ScanIndex {
+    /// A plain Index Scan of `name`.
+    pub(crate) fn plain(name: String) -> Self {
+        Self {
+            name,
+            only: false,
+            bitmap: None,
+            or_arms: Vec::new(),
+        }
+    }
+
     /// The plan node's name, as `ExplainNode` prints it.
     pub(crate) fn node_name(&self, table: &str) -> String {
         if self.bitmap.is_some() {
@@ -2579,14 +2589,26 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         over: Option<&JoinedRel>,
     ) -> Option<JoinEstimate> {
-        let (a, b, more, filter, left_join, target_width, full_join) =
+        let (mut a, mut b, more, filter, left_join, target_width, full_join) =
             self.joined_sides_of(sel, over.is_none())?;
+        let anti = left_join && Self::left_anti_key(sel).is_some();
+        // A LEFT join whose WHERE fixes its outer key: the nullable side
+        // is filtered by the constant too, and the ON is a redundant join
+        // clause (`reconsider_outer_join_clauses`, RP-1149).
+        let redundant = left_join
+            && !anti
+            && over.is_none()
+            && more.is_empty()
+            && self.carry_outer_constant(&mut a, &mut b)?.is_some();
         // A WHERE conjunct pushed into a side's scan (RP-365) is priced as
         // that scan's filter, through an index where that is the cheaper
         // path (RP-369, in `hash_side`). Not where it names the join key: a
         // constant there joins the key's equivalence class, which leaves no
         // join clause (RP-363; joined rows, [`Self::joined_implied_estimate`]).
         let priced = |p: &JoinedSide| {
+            if redundant {
+                return self.fixed_side(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above);
+            }
             if !p.filter.is_empty()
                 && filter_names(&p.filter, &p.field)
                 && !keeps_join_clause(&p.filter, &p.field)
@@ -2639,7 +2661,7 @@ impl PgHandler {
             est.2 .3 += target_width;
             return Some(est);
         }
-        if left_join && Self::left_anti_key(sel).is_some() {
+        if anti {
             // A join filter beside the hash clause is one more of the
             // anti join's quals (RP-1237), priced where its JOIN_ANTI
             // selectivity is.
@@ -2650,9 +2672,75 @@ impl PgHandler {
             est.2 .3 += target_width;
             return Some(est);
         }
-        let mut est = hash_join_of(priced(&a)?, priced(&b)?, &more, left_join, false, filter)?;
+        let mut est = hash_join_of(
+            priced(&a)?,
+            priced(&b)?,
+            &more,
+            left_join,
+            redundant,
+            filter,
+        )?;
         est.2 .3 += target_width;
         Some(est)
+    }
+
+    /// `reconsider_outer_join_clauses` for a LEFT join of `a`, its
+    /// preserved side, to `b`, planned as joined rows (RP-1149): where the
+    /// WHERE sets the outer key equal to a constant, the nullable side's
+    /// key is equal to it too, added to `b`'s filter unless its ON already
+    /// holds it. Returns the filters that adds, `(alias, column)` each,
+    /// and the outer key, as [`Self::join_select_left_implied`] does for
+    /// the narrow path; `Some(None)` where nothing fixes the key, and
+    /// `None` where something may but it is not modelled: a key that is an
+    /// expression or keys of two types (the generated equality crosses
+    /// them), several constants, or a nullable side its ON sets equal to
+    /// another one.
+    fn carry_outer_constant(
+        &self,
+        a: &mut JoinedSide,
+        b: &mut JoinedSide,
+    ) -> Option<Option<LeftImplied>> {
+        let Some(value) = key_constant(&a.filter, &a.field) else {
+            return Some(None);
+        };
+        let value = value?;
+        if a.key_expr.is_some() || b.key_expr.is_some() {
+            return None;
+        }
+        let column = |p: &JoinedSide| {
+            let def = self.lookup(&p.table)?;
+            def.columns.iter().find(|c| c.field() == p.field).cloned()
+        };
+        let (ca, cb) = (column(a)?, column(b)?);
+        // `a = 5.0` over an integer is `(a)::numeric = 5.0`: no member of
+        // the key's class, a restriction that leaves the join clause.
+        if ca.pg_type != cb.pg_type || !constant_in_class(&ca.pg_type, &value) {
+            return None;
+        }
+        let mut added = Vec::new();
+        match key_constant(&b.filter, &b.field) {
+            Some(own) => {
+                if secantus_pgplan::compare_values(&own?, &value) != Some(std::cmp::Ordering::Equal)
+                {
+                    return None;
+                }
+            }
+            None => {
+                added.push((b.alias.clone(), cb.name.clone()));
+                add_key_constant(b, value);
+            }
+        }
+        Some(Some((added, (a.alias.clone(), ca.name.clone()))))
+    }
+
+    /// [`Self::join_select_left_implied`] for a LEFT join planned as
+    /// joined rows (RP-1149).
+    pub(crate) fn joined_left_implied(&self, sel: &secantus_pgplan::Select) -> Option<LeftImplied> {
+        let (mut a, mut b, more, _, left_join, _) = self.joined_sides(sel)?;
+        if !left_join || !more.is_empty() || Self::left_anti_key(sel).is_some() {
+            return None;
+        }
+        self.carry_outer_constant(&mut a, &mut b)?
     }
 
     /// The plan of `s LEFT JOIN (x JOIN y)` whose ON reads the pair's key
@@ -3800,6 +3888,10 @@ impl PgHandler {
                 };
             }
             let (_, index) = self.cheapest_filtered_scan(&s.table, &s.filter, &s.read)?;
+            // The chain's drawing prints no bitmap scan.
+            if index.as_ref().is_some_and(|ix| ix.bitmap.is_some()) {
+                return None;
+            }
             indexes.push((s.alias.clone(), index.map(|ix| (ix.name, ix.only))));
         }
         Some(ChainConstant {
@@ -3925,14 +4017,7 @@ impl PgHandler {
             if has {
                 continue;
             }
-            let mut eq = Document::new();
-            eq.insert(p.field.clone(), value.clone());
-            let own = std::rc::Rc::unwrap_or_clone(std::mem::take(&mut p.filter));
-            p.filter = std::rc::Rc::new(if own.is_empty() {
-                eq
-            } else {
-                bson::doc! { "$and": [bson::Bson::Document(own), eq] }
-            });
+            add_key_constant(p, value.clone());
         }
         // A side its WHERE also filters by expression comparisons (RP-423)
         // is its sequential scan running them per row, priced where no
@@ -4015,8 +4100,9 @@ impl PgHandler {
     /// A filtered scan of user table `table` reading `read`: the path
     /// `set_cheapest` keeps ([`Self::user_scan_path_reading`]), an Index
     /// Only Scan where the index holds every column the scan reads
-    /// (`check_index_only`, RP-1065), declined where that is a bitmap
-    /// scan, which a join's drawing does not print. Where that model
+    /// (`check_index_only`, RP-1065), a Bitmap Heap Scan where that is
+    /// cheaper (RP-1149) -- declined over a BitmapOr, whose quals a join's
+    /// drawing does not place. Where that model
     /// declines, through an index where `index_scan_estimate` prices it
     /// (RP-376), else its sequential scan -- only where no index leads
     /// with a filtered column, as a path the model does not price may win
@@ -4030,10 +4116,7 @@ impl PgHandler {
     ) -> Option<(Estimate, Option<ScanIndex>)> {
         if !filter.is_empty() {
             if let Some((est, index)) = self.user_scan_path_reading(table, filter, read, &[]) {
-                if index
-                    .as_ref()
-                    .is_some_and(|ix| ix.bitmap.is_some() || !ix.or_arms.is_empty())
-                {
+                if index.as_ref().is_some_and(|ix| !ix.or_arms.is_empty()) {
                     return None;
                 }
                 return Some((est, index));
@@ -4052,15 +4135,7 @@ impl PgHandler {
                     })
                     .collect::<Option<_>>()?;
                 if let Some(est) = self.index_scan_estimate(table, filter, read, &key) {
-                    return Some((
-                        est,
-                        Some(ScanIndex {
-                            name: ix.name.clone(),
-                            only: false,
-                            bitmap: None,
-                            or_arms: Vec::new(),
-                        }),
-                    ));
+                    return Some((est, Some(ScanIndex::plain(ix.name.clone()))));
                 }
                 if key.first().is_some_and(|lead| filter_names(filter, lead)) {
                     return None;
@@ -4598,6 +4673,9 @@ impl PgHandler {
             {
                 return None;
             }
+            if redundant {
+                return self.fixed_side(table, &filter, &[], &field, &read, &above);
+            }
             let mut h = self.hash_side(table, &filter, &field, &read, &above)?;
             self.mark_key_only(&mut h, read.iter().all(|f| *f == field));
             Some(h)
@@ -4971,7 +5049,7 @@ impl PgHandler {
         // ordered path, index-only where the index holds every column the
         // side reads, its WHERE's included (`check_index_only`), its heap
         // fetches cut by the visibility map's all-visible fraction.
-        let by_key = h.index.is_some() && h.index == h.key_index_name;
+        let by_key = h.reads_key_index();
         if !by_key {
             let quals = costsize::conjuncts(filter);
             let covered = h.key_index.as_ref().is_some_and(|k| {
@@ -5136,7 +5214,7 @@ impl PgHandler {
                     })
                     .collect();
                 if let Some(est) = self.index_scan_estimate(table, filter, read, &key?) {
-                    found = Some((est, Some(ix.name.clone())));
+                    found = Some((est, Some(ScanIndex::plain(ix.name.clone()))));
                     break;
                 }
             }
@@ -5156,6 +5234,46 @@ impl PgHandler {
             };
             (scan, None)
         };
+        self.hash_side_over((scan, index), table, filter, exprs, field, above)
+    }
+
+    /// [`Self::hash_side_with`] of a side the join key's constant filters,
+    /// its key's equality in `filter` (RP-1149): no path of it is ordered
+    /// or parameterized by the join clause, so its scan is its cheapest
+    /// one, of whatever kind ([`Self::cheapest_filtered_scan`]). Beside
+    /// `exprs` that is the sequential scan, only over a table with no
+    /// index, as [`Self::joined_implied_estimate`] has it.
+    fn fixed_side(
+        &self,
+        table: &str,
+        filter: &Document,
+        exprs: &[secantus_pgplan::ExprQual],
+        field: &str,
+        read: &[String],
+        above: &[String],
+    ) -> Option<HashSide> {
+        let scan = if exprs.is_empty() {
+            self.cheapest_filtered_scan(table, filter, read)?
+        } else {
+            (
+                self.residual_scan_beside(table, filter, exprs, read, &[], None)?,
+                None,
+            )
+        };
+        self.hash_side_over(scan, table, filter, exprs, field, above)
+    }
+
+    /// A join side over its chosen scan, `(scan, index)`.
+    fn hash_side_over(
+        &self,
+        (scan, index): (Estimate, Option<ScanIndex>),
+        table: &str,
+        filter: &Document,
+        exprs: &[secantus_pgplan::ExprQual],
+        field: &str,
+        above: &[String],
+    ) -> Option<HashSide> {
+        let indexes = self.index_relations();
         let (width, None) = self.scan_estimate(table, &Document::new(), above)? else {
             return None;
         };
@@ -5227,7 +5345,7 @@ impl PgHandler {
         // other side's key carries the WHERE's quals beside the join's
         // (`Index Cond: ((a = e.a) AND (a < 10))`, RP-978).
         let reads_key_index =
-            matches!(leading.as_slice(), [ix] if index.as_deref() == Some(ix.name.as_str()));
+            matches!(leading.as_slice(), [ix] if index.as_ref().is_some_and(|r| r.name == ix.name));
         let mut key_index = if key_indexed && (index.is_none() || reads_key_index) {
             self.key_index_by(table, filter, nd, scan.2, true, |ix| {
                 (
@@ -9933,6 +10051,19 @@ fn constant_in_class(pg_type: &str, value: &bson::Bson) -> bool {
     }
 }
 
+/// Filter `p`'s scan by its join key's equality to `value`, the constant
+/// of the key's equivalence class.
+fn add_key_constant(p: &mut JoinedSide, value: bson::Bson) {
+    let mut eq = Document::new();
+    eq.insert(p.field.clone(), value);
+    let own = std::rc::Rc::unwrap_or_clone(std::mem::take(&mut p.filter));
+    p.filter = std::rc::Rc::new(if own.is_empty() {
+        eq
+    } else {
+        bson::doc! { "$and": [bson::Bson::Document(own), eq] }
+    });
+}
+
 /// The constant `filter` sets stored field `field` equal to, at its top
 /// level or in a top-level `$and`: `None` where it sets none, `Some(None)`
 /// where it sets several, NULL or one only a non-equality reaches.
@@ -9952,6 +10083,10 @@ fn key_constant(filter: &Document, field: &str) -> Option<Option<bson::Bson>> {
                     bson::Bson::Document(op) if op.len() == 1 && op.contains_key("$eq") => {
                         found.push(op.get("$eq").expect("checked"));
                     }
+                    // Another restriction of the key's scan beside its
+                    // equality (`a = 3 and a < 10`) joins no class.
+                    bson::Bson::Document(_)
+                        if keeps_join_clause(&bson::doc! { k: v.clone() }, field) => {}
                     bson::Bson::Document(_) | bson::Bson::RegularExpression(_) => *other = true,
                     v => found.push(v),
                 }
@@ -10186,7 +10321,7 @@ impl AnalysedSide {
     /// Never an index-only scan: a side whose WHERE an index covers with
     /// its reads is not priced (`index_scan_estimate`).
     pub(crate) fn scan_index(&self) -> Option<String> {
-        self.hash.index.clone()
+        self.hash.index.as_ref().map(|ix| ix.name.clone())
     }
 
     /// `mergejoinscansel` of a merge join of this key with `other`'s:
@@ -10205,8 +10340,10 @@ impl AnalysedSide {
 
 struct HashSide {
     scan: Estimate,
-    /// The index the scan reads, when it is an Index Scan (RP-369).
-    index: Option<String>,
+    /// The index path the scan is, when it is one (RP-369): a plain Index
+    /// Scan, or any kind where the side was built with
+    /// [`PgHandler::fixed_side`] (RP-1149).
+    index: Option<ScanIndex>,
     /// Its WHERE fixes a unique index's columns: at most one row, so a
     /// join with it inner is `inner_unique` (RP-369).
     one_row: bool,
@@ -10254,6 +10391,16 @@ struct HashSide {
     /// joined relation standing as this side ([`JoinedRel`]) still the
     /// base table's, as `examine_variable` finds the column there.
     rel_rows: f64,
+}
+
+impl HashSide {
+    /// Whether its scan is a plain Index Scan of the one index leading
+    /// with its key: the side is already in the key's order (RP-978).
+    fn reads_key_index(&self) -> bool {
+        self.index
+            .as_ref()
+            .is_some_and(|ix| ix.bitmap.is_none() && Some(&ix.name) == self.key_index_name.as_ref())
+    }
 }
 
 /// A join key's B-tree index over an analysed table (RP-377): the table
@@ -10620,7 +10767,7 @@ pub(crate) type SemiJoinEstimate = (
     Estimate,
     Estimate,
     Option<Estimate>,
-    Option<String>,
+    Option<ScanIndex>,
 );
 
 /// The most further equality clauses [`hash_join_of`] prices.
@@ -10821,7 +10968,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         let mut out = vec![InPath::scan(s.scan.0, s.scan.1, s.scan.2, None)];
         if s.key_indexed {
             let k = s.key_index.as_ref()?;
-            if s.index.is_some() && s.index == s.key_index_name {
+            if s.reads_key_index() {
                 out[0] = InPath::scan(s.scan.0, s.scan.1, s.scan.2, Some(CLASS));
             } else {
                 let (st, tt) = costsize::ordered_index_scan_with(
@@ -10909,7 +11056,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
     // A side read in the key's order through its index names it.
     let index = |s: &HashSide, presorted: bool| {
         if presorted {
-            s.key_index_name.clone()
+            s.key_index_name.clone().map(ScanIndex::plain)
         } else {
             s.index.clone()
         }
@@ -11152,7 +11299,7 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
                 b_outer: false,
                 index_only: b.key_only_read,
             },
-            [a.index, b.key_index_name],
+            [a.index, b.key_index_name.map(ScanIndex::plain)],
         )),
         // Beside a join filter, the `Join Filter` would list its conjuncts
         // out of PostgreSQL's order, which puts an outer join's clause last.
@@ -11251,7 +11398,9 @@ fn hash_join_of_with(
     nest_kept: Option<&mut (Vec<(f64, f64)>, f64)>,
 ) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
-    if (filter.count != 0 && redundant)
+    // Beside a redundant clause, a LEFT join's `IS NULL` tests of its
+    // nullable side scale its rows; an ON's own filter is not modelled.
+    if (filter.ops != 0.0 && redundant)
         || !hash_key_types_match(&a, &b)
         || more.len() > MORE_HASH_CLAUSES
         || more.iter().any(|(x, y)| x.pg_type != y.pg_type)
@@ -11324,11 +11473,11 @@ fn hash_join_of_with(
     // A LEFT join whose nullable side is filtered by the constant the
     // outer key's class gave it is weighed below (RP-1103), whether that
     // constant fixes a unique key or not and whatever index the side has
-    // (RP-1149); any other redundant clause over a unique key is not.
-    let left_fixed = left_join && redundant;
-    if unique_key && redundant && !left_fixed {
+    // (RP-1149); any other redundant clause is not modelled.
+    if redundant && !left_join {
         return None;
     }
+    let left_fixed = redundant;
     // A side its own WHERE cuts to one row is `inner_unique` as the inner
     // side of any path (RP-369): `unique` is read only on the inner one.
     let (outer, inner) = (
@@ -11567,14 +11716,14 @@ fn hash_join_of_with(
     // path and then a Material of it, the redundant ON each pair's join
     // filter -- before `hash_inner_and_outer` adds the hash paths, and
     // `add_path` lets a hash path replace it only where that is better
-    // (`compare_path_costs_fuzzily`, then the 1.0000000001 fuzz). The
-    // merge over the inner's presorted index and the nested loop into its
-    // index parameterized by the outer key are not weighed: the thrown-back
-    // ON has no selectivity (`norm_selec` 2.0 in
-    // `reconsider_outer_join_clauses`), so each reads the same inner rows,
-    // the merge after sorting the outer and the parameterized scan checking
-    // the ON as a second index qual where this one checks it as the join
-    // filter, and neither comes in under the plain nested loop.
+    // (`compare_path_costs_fuzzily`, then the 1.0000000001 fuzz). There is
+    // no merge path: `select_mergejoin_clauses` skips a clause with a
+    // constant in either key's class (`EC_MUST_BE_REDUNDANT`). The nested
+    // loop into the inner's index parameterized by the outer key is not
+    // weighed: the thrown-back ON has no selectivity (`norm_selec` 2.0 in
+    // `reconsider_outer_join_clauses`), so it reads the same inner rows,
+    // checking the ON as a second index qual where this one checks it as
+    // the join filter, and does not come in under the plain nested loop.
     if left_fixed {
         let plan = joincost::cheapest_nest_loop_left_semi(
             a.scan,
@@ -11599,11 +11748,6 @@ fn hash_join_of_with(
                 [a.index.clone(), b.index.clone()],
             ));
         }
-        // A hash path won, but the unique key's other paths are not
-        // weighed over a redundant clause.
-        if unique_key {
-            return None;
-        }
     }
     let nest = joincost::cheapest_nest_loop_semi(
         a.scan,
@@ -11612,7 +11756,7 @@ fn hash_join_of_with(
             * (1.0 + more.len() as f64 + filter.ops + a.key_ops + b.key_ops),
         [semi(&a, unique_a), semi(&b, unique_b)],
     );
-    if nest.total <= t0 * 1.01 {
+    if !left_fixed && nest.total <= t0 * 1.01 {
         // An inner join's nested loops are `match_unsorted_outer`'s, each
         // direction's added after its merge paths and before its hash
         // paths: the nest is kept where it beats every merge `add_path`
@@ -11651,7 +11795,7 @@ fn hash_join_of_with(
             [first.index.clone(), second.index.clone()],
         ));
     }
-    if unique_key {
+    if unique_key && !left_fixed {
         let (other, merge, nest_param) =
             unique_key_other_paths(&a, &b, &outer, &inner, rows, left_join, filter)?;
         // The parameterized nested loop, cheaper beyond the fuzz factor and
@@ -11668,7 +11812,10 @@ fn hash_join_of_with(
                     b_outer,
                     index_only,
                 },
-                [first.index.clone(), second.key_index_name.clone()],
+                [
+                    first.index.clone(),
+                    second.key_index_name.clone().map(ScanIndex::plain),
+                ],
             ));
         }
         if other <= t0 * 1.01 {
@@ -11681,9 +11828,9 @@ fn hash_join_of_with(
             // beyond the fuzz factor, is the plan (RP-401); anything closer,
             // or another method, is not priced.
             let (plan, b_outer) = merge.filter(|_| other * 1.01 < t0)?;
-            let index_of = |s: &HashSide, presorted: bool| -> Option<Option<String>> {
+            let index_of = |s: &HashSide, presorted: bool| -> Option<Option<ScanIndex>> {
                 if presorted {
-                    s.key_index_name.clone().map(Some)
+                    s.key_index_name.clone().map(|n| Some(ScanIndex::plain(n)))
                 } else {
                     Some(s.index.clone())
                 }
@@ -12018,7 +12165,7 @@ fn whole_paths(s: &HashSide, class: usize) -> Option<Vec<secantus_pgplan::joinco
     let k = s.key_index.as_ref()?;
     // A side read through its key's index already scans it in the key's
     // order: no whole-index scan beside it (RP-978).
-    if s.index.is_some() && s.index == s.key_index_name {
+    if s.reads_key_index() {
         out[0] = InPath::scan(s.scan.0, s.scan.1, s.scan.2, Some(class));
     } else {
         let (st, tt) = costsize::ordered_index_scan_with(
@@ -12270,7 +12417,13 @@ impl Default for JoinFilterCost {
     }
 }
 
-pub(crate) type JoinEstimate = (Estimate, Estimate, Estimate, JoinPick, [Option<String>; 2]);
+pub(crate) type JoinEstimate = (
+    Estimate,
+    Estimate,
+    Estimate,
+    JoinPick,
+    [Option<ScanIndex>; 2],
+);
 
 /// The path a priced two-table join takes (RP-330 to RP-366): a hash join,
 /// the left table hashed with `swap`; or a merge join of both sorted

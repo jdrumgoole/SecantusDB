@@ -2511,7 +2511,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # A private PostgreSQL 15.20 cluster: RP-1103's Nested Loop Left Join
     # under VERBOSE.
     "explain verbose of a left join whose where fixes its outer key": (
-        "RP-966",
+        "RP-966:fixed",
         _ANALYSED,
         "explain (costs off, verbose) select e.b, k.b from e left join k on e.a = k.a "
         "where e.a = 3",
@@ -4704,7 +4704,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a class constant left join sorted under a limit": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e left join k on e.a = k.a "
         "where e.a = 3 order by e.b limit 5",
@@ -5139,8 +5139,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster: the same Nested Loop
     # Left Join where the inner side is not unique, the select list is `*`,
     # the WHERE also tests the nullable side, or the inner side has no
-    # index on its key (the non-unique and the unindexed inner fixed,
-    # RP-1149).
+    # index on its key (RP-1149).
     "a left join's fixed outer key over a non-unique inner index": (
         "RP-1149:fixed",
         _ANALYSED
@@ -5161,7 +5160,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's fixed outer key under select star": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED,
         "explain select * from e left join k on e.a = k.a where e.a = 3",
         [
@@ -5174,7 +5173,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's fixed outer key beside a test of the nullable side": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 and k.b is null",
         [
@@ -5190,7 +5189,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Found while working RP-1147: an expression qual on the preserved
     # side leaves it a Hash Left Join too.
     "a left join's fixed outer key beside an expression qual": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 and length(e.b) > 1",
         [
@@ -5206,7 +5205,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # the key's constant, planned as joined rows (the narrow path takes no
     # `<>`).
     "a left join's fixed outer key beside a comparison of the preserved side": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a = 3 and e.b <> 'x'",
         [
@@ -5316,7 +5315,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured likewise: a nullable side the constant leaves ten rows of is
     # read by a Bitmap Heap Scan under the loop.
     "a left join's fixed outer key into a bitmap heap scan": (
-        "RP-1149",
+        "RP-1149:fixed",
         _ANALYSED
         + [
             "create table t (a int, b text)",
@@ -5334,6 +5333,449 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Recheck Cond: (a = 3)",
             "        ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
             "              Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1149): the bitmap scan hashed, as the preserved
+    # side (its constant written first, too) and under select star.
+    "a left join's fixed outer key hashes a bitmap heap scan": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+            "create table t (a int, b text)",
+            "insert into t select g % 1000, 'v' || g from generate_series(1, 10000) g",
+            "create index t_a on t (a)",
+            "analyze t",
+        ],
+        "explain select * from m left join t on m.a = t.a where m.a = 3",
+        [
+            "Hash Left Join  (cost=31.70..61.70 rows=1000 width=17)",
+            "  Hash Cond: (m.a = t.a)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=31.58..31.58 rows=10 width=9)",
+            "        ->  Bitmap Heap Scan on t  (cost=4.36..31.58 rows=10 width=9)",
+            "              Recheck Cond: (a = 3)",
+            "              ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key read by a bitmap heap scan": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table t (a int, b text)",
+            "insert into t select g % 1000, 'v' || g from generate_series(1, 10000) g",
+            "create index t_a on t (a)",
+            "analyze t",
+        ],
+        "explain select * from t left join e on e.a = t.a where t.a = 3",
+        [
+            "Nested Loop Left Join  (cost=4.36..49.23 rows=10 width=16)",
+            "  Join Filter: (e.a = t.a)",
+            "  ->  Bitmap Heap Scan on t  (cost=4.36..31.58 rows=10 width=9)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
+            "              Index Cond: (a = 3)",
+            "  ->  Materialize  (cost=0.00..17.50 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key written constant first over a bitmap heap scan": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table c (a int, b text, d int)",
+            "insert into c select g % 100, 'v' || (g % 10), g from generate_series(1, 5000) g",
+            "create index c_ab on c (a, b)",
+            "analyze c",
+        ],
+        "explain select * from c left join e on e.a = c.a where 3 = c.a",
+        [
+            "Nested Loop Left Join  (cost=4.67..52.01 rows=50 width=18)",
+            "  Join Filter: (e.a = c.a)",
+            "  ->  Bitmap Heap Scan on c  (cost=4.67..33.75 rows=50 width=11)",
+            "        Recheck Cond: (3 = a)",
+            "        ->  Bitmap Index Scan on c_ab  (cost=0.00..4.66 rows=50 width=0)",
+            "              Index Cond: (a = 3)",
+            "  ->  Materialize  (cost=0.00..17.50 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    # Measured likewise: the generated equality is in the index's column
+    # order, an inner side its index holds is read index-only, another
+    # restriction of the key is no constant, and a null test scales the
+    # rows of a hash join.
+    "a left join's fixed outer key leads a two-column index": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table c (a int, b text, d int)",
+            "insert into c select g % 100, 'v' || (g % 10), g from generate_series(1, 5000) g",
+            "create index c_ab on c (a, b)",
+            "analyze c",
+        ],
+        "explain select * from e left join c on e.a = c.a and c.b = 'v3' where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=4.33..35.63 rows=5 width=18)",
+            "  Join Filter: (e.a = c.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on c  (cost=4.33..18.07 rows=5 width=11)",
+            "        Recheck Cond: ((a = 3) AND (b = 'v3'::text))",
+            "        ->  Bitmap Index Scan on c_ab  (cost=0.00..4.33 rows=5 width=0)",
+            "              Index Cond: ((a = 3) AND (b = 'v3'::text))",
+        ],
+    ),
+    "a left join's fixed outer key into an index only scan": (
+        "RP-1149:fixed",
+        _ANALYSED,
+        "explain select e.b, k.a from e left join k on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=7)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a bound on it": (
+        "RP-1149:fixed",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.a = 3 and e.a < 10",
+        [
+            "Nested Loop Left Join  (cost=0.28..28.30 rows=1 width=14)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a < 10) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside an in list on it": (
+        "RP-1149:fixed",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.a = 3 and e.a in (3, 4)",
+        [
+            "Nested Loop Left Join  (cost=0.28..28.30 rows=1 width=14)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a = ANY ('{3,4}'::integer[])) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key hashed beside a test of the nullable side": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+            "create table x (a int, b text, c int)",
+            "insert into x select g % 50, 'v' || (g % 10),"
+            " case when g % 3 = 0 then null else g end from generate_series(1, 1000) g",
+            "analyze x",
+        ],
+        "explain select * from m left join x on m.a = x.a where m.a = 3 and x.c is null",
+        [
+            "Hash Left Join  (cost=18.75..60.00 rows=666 width=19)",
+            "  Hash Cond: (m.a = x.a)",
+            "  Filter: (x.c IS NULL)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=20 width=11)",
+            "        ->  Seq Scan on x  (cost=0.00..18.50 rows=20 width=11)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key under an order by limit": (
+        "RP-1149:fixed",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.a = 3 order by e.b limit 1",
+        [
+            "Limit  (cost=25.81..25.82 rows=1 width=14)",
+            "  ->  Sort  (cost=25.81..25.82 rows=1 width=14)",
+            "        Sort Key: e.b",
+            "        ->  Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=14)",
+            "              Join Filter: (e.a = k.a)",
+            "              ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "                    Filter: (a = 3)",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a plain aggregate over a left join's fixed outer key": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table t (a int, b text)",
+            "insert into t select g % 1000, 'v' || g from generate_series(1, 10000) g",
+            "create index t_a on t (a)",
+            "analyze t",
+        ],
+        "explain select count(t.b) from e left join t on e.a = t.a where e.a = 3",
+        [
+            "Aggregate  (cost=49.23..49.24 rows=1 width=8)",
+            "  ->  Nested Loop Left Join  (cost=4.36..49.20 rows=10 width=5)",
+            "        Join Filter: (e.a = t.a)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "              Filter: (a = 3)",
+            "        ->  Bitmap Heap Scan on t  (cost=4.36..31.58 rows=10 width=9)",
+            "              Recheck Cond: (a = 3)",
+            "              ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key filters a bitmap of another column": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table sd (a int, b text, d int)",
+            "insert into sd select g % 5, 'v' || (g % 10), g % 1000"
+            " from generate_series(1, 10000) g",
+            "create index sd_d on sd (d)",
+            "analyze sd",
+        ],
+        "explain select * from e left join sd on e.a = sd.a and sd.d = 7 where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=4.36..49.24 rows=2 width=18)",
+            "  Join Filter: (e.a = sd.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on sd  (cost=4.36..31.72 rows=2 width=11)",
+            "        Recheck Cond: (d = 7)",
+            "        Filter: (a = 3)",
+            "        ->  Bitmap Index Scan on sd_d  (cost=0.00..4.36 rows=10 width=0)",
+            "              Index Cond: (d = 7)",
+        ],
+    ),
+    # VERBOSE's lists and prefixed quals over the same plans.
+    "verbose of a left join's fixed outer key": (
+        "RP-1149:fixed",
+        _ANALYSED,
+        "explain (verbose) select * from e left join k on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=14)",
+            "  Output: e.a, e.b, k.a, k.b",
+            "  Inner Unique: true",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    "verbose of a left join's fixed outer key written constant first over a bitmap heap scan": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table c (a int, b text, d int)",
+            "insert into c select g % 100, 'v' || (g % 10), g from generate_series(1, 5000) g",
+            "create index c_ab on c (a, b)",
+            "analyze c",
+        ],
+        "explain (verbose) select * from c left join e on e.a = c.a where 3 = c.a",
+        [
+            "Nested Loop Left Join  (cost=4.67..52.01 rows=50 width=18)",
+            "  Output: c.a, c.b, c.d, e.a, e.b",
+            "  Join Filter: (e.a = c.a)",
+            "  ->  Bitmap Heap Scan on public.c  (cost=4.67..33.75 rows=50 width=11)",
+            "        Output: c.a, c.b, c.d",
+            "        Recheck Cond: (3 = c.a)",
+            "        ->  Bitmap Index Scan on c_ab  (cost=0.00..4.66 rows=50 width=0)",
+            "              Index Cond: (c.a = 3)",
+            "  ->  Materialize  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Output: e.a, e.b",
+            "              Filter: (e.a = 3)",
+        ],
+    ),
+    "verbose of a left join's fixed outer key hashed": (
+        "RP-1149:fixed",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain (verbose) select * from m left join m m2 on m.a = m2.a where m.a = 3",
+        [
+            "Hash Left Join  (cost=19.75..151.00 rows=10000 width=16)",
+            "  Output: m.a, m.b, m2.a, m2.b",
+            "  Hash Cond: (m.a = m2.a)",
+            "  ->  Seq Scan on public.m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Output: m.a, m.b",
+            "        Filter: (m.a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=8)",
+            "        Output: m2.a, m2.b",
+            "        ->  Seq Scan on public.m m2  (cost=0.00..18.50 rows=100 width=8)",
+            "              Output: m2.a, m2.b",
+            "              Filter: (m2.a = 3)",
+        ],
+    ),
+    # Found while working RP-1149: a varchar key's constant, printed
+    # `((a)::text = ...)`, filtered one scan and not the other.
+    "a left join's fixed varchar outer key filters both scans": (
+        "RP-1496:fixed",
+        _ANALYSED
+        + [
+            "create table ov (a varchar(10), b text)",
+            "insert into ov select 'v' || g, 'v' || g from generate_series(1, 1000) g",
+            "create table iv (a varchar(10), b text)",
+            "insert into iv select 'v' || g, 'v' || g from generate_series(1, 1000) g",
+            "analyze ov",
+            "analyze iv",
+        ],
+        "explain select ov.b, iv.b from ov left join iv on iv.a = ov.a where ov.a = 'v3'",
+        [
+            "Nested Loop Left Join  (cost=0.00..37.01 rows=1 width=8)",
+            "  Join Filter: ((iv.a)::text = (ov.a)::text)",
+            "  ->  Seq Scan on ov  (cost=0.00..18.50 rows=1 width=8)",
+            "        Filter: ((a)::text = 'v3'::text)",
+            "  ->  Seq Scan on iv  (cost=0.00..18.50 rows=1 width=8)",
+            "        Filter: ((a)::text = 'v3'::text)",
+        ],
+    ),
+    "a class constant on a varchar key filters both scans": (
+        "RP-1496:fixed",
+        _ANALYSED
+        + [
+            "create table ov (a varchar(10), b text)",
+            "insert into ov select 'v' || g, 'v' || g from generate_series(1, 1000) g",
+            "create table iv (a varchar(10), b text)",
+            "insert into iv select 'v' || g, 'v' || g from generate_series(1, 1000) g",
+            "analyze ov",
+            "analyze iv",
+        ],
+        "explain select * from ov join iv on iv.a = ov.a where ov.a = 'v3'",
+        [
+            "Nested Loop  (cost=0.00..37.01 rows=1 width=16)",
+            "  ->  Seq Scan on ov  (cost=0.00..18.50 rows=1 width=8)",
+            "        Filter: ((a)::text = 'v3'::text)",
+            "  ->  Seq Scan on iv  (cost=0.00..18.50 rows=1 width=8)",
+            "        Filter: ((a)::text = 'v3'::text)",
+        ],
+    ),
+    # Found while working RP-1149: an inner join's class constant read by a
+    # Bitmap Heap Scan.
+    "a class constant join into a bitmap heap scan": (
+        "RP-1497:fixed",
+        _ANALYSED
+        + [
+            "create table t (a int, b text)",
+            "insert into t select g % 1000, 'v' || g from generate_series(1, 10000) g",
+            "create index t_a on t (a)",
+            "analyze t",
+        ],
+        "explain select * from e join t on e.a = t.a where e.a = 3",
+        [
+            "Nested Loop  (cost=4.36..49.18 rows=10 width=16)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on t  (cost=4.36..31.58 rows=10 width=9)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "verbose of a class constant join into a bitmap heap scan": (
+        "RP-1497:fixed",
+        _ANALYSED
+        + [
+            "create table t (a int, b text)",
+            "insert into t select g % 1000, 'v' || g from generate_series(1, 10000) g",
+            "create index t_a on t (a)",
+            "analyze t",
+        ],
+        "explain (verbose) select * from e join t on e.a = t.a where e.a = 3",
+        [
+            "Nested Loop  (cost=4.36..49.18 rows=10 width=16)",
+            "  Output: e.a, e.b, t.a, t.b",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Bitmap Heap Scan on public.t  (cost=4.36..31.58 rows=10 width=9)",
+            "        Output: t.a, t.b",
+            "        Recheck Cond: (t.a = 3)",
+            "        ->  Bitmap Index Scan on t_a  (cost=0.00..4.36 rows=10 width=0)",
+            "              Index Cond: (t.a = 3)",
+        ],
+    ),
+    # Found while working RP-1149, measured likewise: what still leaves such
+    # a join unpriced.
+    "a left join's fixed outer key beside a second equality": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a join filter": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b < k.b where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.b < k.b) AND (e.a = k.a))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.a = 3 and k.a is null",
+        [
+            "Nested Loop Anti Join  (cost=0.28..25.80 rows=1 width=14)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key of another type": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table ib (a bigint primary key, b text)",
+            "insert into ib select g, 'v' || g from generate_series(1, 1000) g",
+            "analyze ib",
+        ],
+        "explain select * from e left join ib on ib.a = e.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=19)",
+            "  Join Filter: (ib.a = e.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using ib_pkey on ib  (cost=0.28..8.29 rows=1 width=12)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's outer key fixed to two constants": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.a = 3 and e.a = 4",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=14)",
+            "  One-Time Filter: false",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster: a WHERE equality

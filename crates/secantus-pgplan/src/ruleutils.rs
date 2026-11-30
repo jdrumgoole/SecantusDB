@@ -8483,7 +8483,9 @@ pub struct VerboseRel {
     pub pkey: Option<(String, String)>,
     /// Each equality an inner join's equivalence class gives this
     /// relation's ON key from a WHERE constant on the other relation's
-    /// key (`generate_base_implied_equalities_const`, RP-1065), as the
+    /// key (`generate_base_implied_equalities_const`, RP-1065), or an
+    /// outer join gives its nullable side's from its preserved side's
+    /// (`reconsider_outer_join_clauses`, RP-1149), as the
     /// plain plan prints it (`(a = 3)`) and as VERBOSE does (`(k.a = 3)`).
     pub class_quals: Vec<(String, String)>,
 }
@@ -8972,9 +8974,27 @@ pub fn explain_verbose_join(
             // `<ON key> = <constant>` joins the ON's equivalence class
             // over an inner join, which then gives the other side's key
             // the same equality (RP-1065).
-            if jt == pg_query::protobuf::JoinType::JoinInner {
-                if let Some((ki, kc)) = column_equals_constant(part).and_then(&resolve) {
-                    if let Some(rest) = plain.strip_prefix(&format!("({} = ", q(&kc))) {
+            // Over an outer join only the preserved side's key carries its
+            // constant, to the nullable side's
+            // (`reconsider_outer_join_clauses`, RP-1149); its own
+            // equality stays as written.
+            let carries = |i: usize| match jt {
+                pg_query::protobuf::JoinType::JoinInner => true,
+                pg_query::protobuf::JoinType::JoinLeft => i == 0,
+                _ => false,
+            };
+            let keyed = commuted_constant_equality(part);
+            let keyed: &Node = keyed.as_ref().unwrap_or(part);
+            if carries(i) {
+                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(&resolve) {
+                    let text = print(keyed, i, true)?;
+                    // The key bare, or a varchar's cast to text.
+                    let forms = [("", ""), ("(", ")::text")];
+                    let found = forms.iter().find_map(|(open, cast)| {
+                        let rest = text.strip_prefix(&format!("({open}{}{cast} = ", q(&kc)))?;
+                        Some((open, cast, rest))
+                    });
+                    if let Some((open, cast, rest)) = found {
                         for (x, y) in &on_equalities {
                             let other = if *x == (ki, kc.clone()) {
                                 y
@@ -8983,9 +9003,11 @@ pub fn explain_verbose_join(
                             } else {
                                 continue;
                             };
+                            let col = q(&other.1);
+                            let rel = q(&sides[other.0].0);
                             class_quals[other.0].push((
-                                format!("({} = {rest}", q(&other.1)),
-                                format!("({}.{} = {rest}", q(&sides[other.0].0), q(&other.1)),
+                                format!("({open}{col}{cast} = {rest}"),
+                                format!("({open}{rel}.{col}{cast} = {rest}"),
                             ));
                         }
                     }
@@ -9879,11 +9901,20 @@ mod verbose_class_constant_tests {
         assert_eq!(v.rels[0].quals, vec![pair("(a = 3)", "(e.a = 3)")]);
         assert!(v.rels[0].class_quals.is_empty());
         assert_eq!(v.rels[1].class_quals, vec![pair("(a = 3)", "(k.a = 3)")]);
-        // A LEFT JOIN's ON makes no class (`reconsider_outer_join_clauses`
-        // is another mechanism, RP-1103), nor does a constant compared
-        // with anything but `=`.
+        // A LEFT JOIN's outer key carries its constant to the nullable
+        // side's, on whichever side it is written
+        // (`reconsider_outer_join_clauses`, RP-1149); never the other way.
+        // Nor is a constant compared with anything but `=` carried.
         for sql in [
             "select e.b from e left join k on e.a = k.a where e.a = 3",
+            "select e.b from e left join k on e.a = k.a where 3 = e.a",
+        ] {
+            let v = explain_verbose_join(&select(sql), &lookup).unwrap();
+            assert!(v.rels[0].class_quals.is_empty(), "{sql}");
+            assert_eq!(v.rels[1].class_quals, vec![pair("(a = 3)", "(k.a = 3)")]);
+        }
+        for sql in [
+            "select k.b from k left join e on e.a = k.a where e.a = 3",
             "select e.b from e join k on e.a = k.a where e.a < 3",
             "select e.b from e join k on e.a = k.a where e.a = length(e.b)",
         ] {

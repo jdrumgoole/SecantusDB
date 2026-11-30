@@ -48984,9 +48984,10 @@ impl PgHandler {
                         };
                         let fixed = self.join_select_implied_estimate(&cleared).is_some()
                             || self.join_select_left_implied(&cleared).is_some()
-                            || joined
-                                .as_ref()
-                                .is_some_and(|s| self.joined_implied_estimate(s).is_some());
+                            || joined.as_ref().is_some_and(|s| {
+                                self.joined_implied_estimate(s).is_some()
+                                    || self.joined_left_implied(s).is_some()
+                            });
                         fixed.then(|| {
                             let saved = tree.clone();
                             let mut shell =
@@ -49090,10 +49091,7 @@ impl PgHandler {
                                 } else {
                                     [a_index, b_index]
                                 };
-                                explain::name_scan_indexes(
-                                    &mut tree,
-                                    &in_order.map(|ix| ix.map(|ix| (ix.name, ix.only))),
-                                );
+                                explain::name_scan_indexes(&mut tree, &in_order);
                             }
                         }
                     }
@@ -49124,10 +49122,7 @@ impl PgHandler {
                             } else {
                                 [a_index, b_index]
                             };
-                            explain::name_scan_indexes(
-                                &mut tree,
-                                &in_order.map(|ix| ix.map(|ix| (ix.name, ix.only))),
-                            );
+                            explain::name_scan_indexes(&mut tree, &in_order);
                         }
                     }
                 }
@@ -49157,10 +49152,7 @@ impl PgHandler {
                             } else {
                                 [a_index, b_index]
                             };
-                            explain::name_scan_indexes(
-                                loop_,
-                                &in_order.map(|ix| ix.map(|ix| (ix.name, ix.only))),
-                            );
+                            explain::name_scan_indexes(loop_, &in_order);
                             tree.estimate = scan_estimate::plain_agg_estimate(join, &agg.items);
                         }
                     }
@@ -49274,6 +49266,9 @@ impl PgHandler {
                                 hash_expr_key(join_node);
                             }
                             if hash_of_two_scans(join_node) {
+                                if let Some((implied, from)) = self.joined_left_implied(&sel) {
+                                    explain::mark_implied_filters(join_node, &implied, &from);
+                                }
                                 explain::apply_join_pick(
                                     join_node,
                                     &sel,
@@ -49344,8 +49339,12 @@ impl PgHandler {
                         {
                             // A LEFT join whose WHERE fixes its outer key:
                             // the nullable side's scan is filtered by the
-                            // constant too (RP-364).
-                            if let Some((implied, from)) = self.join_select_left_implied(sel) {
+                            // constant too (RP-364; planned as joined rows,
+                            // RP-1149).
+                            if let Some((implied, from)) = self
+                                .join_select_left_implied(sel)
+                                .or_else(|| self.joined_left_implied(sel))
+                            {
                                 explain::mark_implied_filters(&mut tree, &implied, &from);
                             }
                             explain::apply_join_pick(

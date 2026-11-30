@@ -358,7 +358,7 @@ impl PgHandler {
             // The preserved table's scan read through its index (RP-369).
             if let Some(index) = scan_index {
                 if let Some(scan) = find_scan(&mut priced, preserved_alias) {
-                    explain::name_scan_index(scan, &Some((index.clone(), false)));
+                    explain::name_scan_index(scan, &Some((index.name.clone(), index.only)));
                 }
             }
         } else {
