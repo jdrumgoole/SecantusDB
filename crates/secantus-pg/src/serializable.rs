@@ -511,7 +511,7 @@ impl PgHandler {
                     .ok()
             })
         };
-        let pt = self.planner_table_lazy(table, &count)?;
+        let pt = self.scan_planner_table(table, &count)?;
         let flat: Document =
             flat_conditions(filter)?
                 .into_iter()

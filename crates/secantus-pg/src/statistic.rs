@@ -8,7 +8,8 @@
 //! Only the columns whose type's equality ANALYZE models here have a row
 //! (`analyze_sample`): integers, booleans, floats, `text` / `varchar`,
 //! `char(n)`, `name`, `"char"`, `int2vector`, `oidvector` and the `reg*` types; a table larger than ANALYZE's sample has relation statistics
-//! only.
+//! only. The other types a GIN index is modelled over have element
+//! statistics in their arrays (`element_key`), but no row here.
 //!
 //! The built-in catalogs' rows are the ones PostgreSQL 15.19's `initdb`
 //! leaves (RP-311): its ANALYZE of the catalogs, copied into every database
@@ -110,6 +111,99 @@ pub(crate) fn element_column(c: &secantus_pgcatalog::Column) -> Option<secantus_
         array_element(&c.pg_type)?,
         false,
     ))
+}
+
+/// An array element type with a B-tree order whose own columns' statistics
+/// are not modelled (`analyze_sample`), but whose arrays' are, for
+/// `arraycontsel` (RP-1514): the keys are `element_key`'s. `pg_stats` shows
+/// no row of such an array, as `value_of` cannot read every key back.
+pub(crate) fn element_keyed(elem: &str) -> bool {
+    matches!(
+        elem,
+        "bytea"
+            | "bit"
+            | "varbit"
+            | "bit varying"
+            | "uuid"
+            | "macaddr"
+            | "macaddr8"
+            | "money"
+            | "inet"
+            | "cidr"
+            | "date"
+            | "timestamp"
+            | "timestamp without time zone"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "time"
+            | "time without time zone"
+            | "timetz"
+            | "time with time zone"
+            | "interval"
+            | "numeric"
+            | "decimal"
+    )
+}
+
+/// Does ANALYZE keep an array's element statistics for this element type?
+/// `array_typanalyze` leaves one without a `=`, a B-tree comparison and a
+/// hash function to the standard statistics: `bit`, `varbit` and `money`
+/// have no hash opclass, so `arraycontsel` finds no MCELEM slot for them.
+pub(crate) fn element_analyzed(elem: &str) -> bool {
+    operators(elem).is_some()
+        || (element_keyed(elem) && !matches!(elem, "bit" | "varbit" | "bit varying" | "money"))
+}
+
+/// The key of a non-NULL element of an [`element_keyed`] type: equal where
+/// the type's `=` holds, its bytes ordered as the type's B-tree comparison
+/// orders its values. `None` for a value not held as its type's.
+pub(crate) fn element_key(elem: &str, v: &Bson) -> Option<Vec<u8>> {
+    use secantus_pgplan::{colstats::int_key, hashfn, money, net, numeric};
+    Some(match (elem, v) {
+        // `byteacmp`.
+        ("bytea", Bson::Binary(b)) => b.bytes.clone(),
+        // A bit string's digits order as `bit_cmp` (a prefix first), and
+        // these types' lower-case hex as their bytes.
+        ("bit" | "varbit" | "bit varying" | "uuid" | "macaddr" | "macaddr8", Bson::String(s)) => {
+            s.as_bytes().to_vec()
+        }
+        ("money", v) => int_key(money::cents_of(v)?),
+        // `network_cmp`; what follows the bar is the value as written.
+        ("inet" | "cidr", Bson::String(s)) => {
+            let key = net::sort_key(s)?;
+            key.split('|').next()?.as_bytes().to_vec()
+        }
+        ("date", Bson::String(s)) => int_key(i64::from(secantus_pgplan::extstats::date_days(s)?)),
+        (
+            "timestamp"
+            | "timestamp without time zone"
+            | "timestamptz"
+            | "timestamp with time zone",
+            v,
+        ) => int_key(
+            secantus_pgplan::timestamp_bson_to_pg_micros(v).or_else(|| match v {
+                Bson::String(s) => secantus_pgplan::timestamp_text_to_pg_micros(s),
+                _ => None,
+            })?,
+        ),
+        ("time" | "time without time zone", v) => int_key(hashfn::time_micros(v).ok()?),
+        // `timetz_cmp_internal`: the time in UTC, then the zone.
+        ("timetz" | "time with time zone", v) => {
+            let (micros, zone) = hashfn::timetz_parts(v).ok()?;
+            let mut key = int_key(micros + i64::from(zone) * 1_000_000);
+            key.extend(int_key(i64::from(zone)));
+            key
+        }
+        // `interval_cmp_internal`: 128 bits, the sign bit flipped.
+        ("interval", v) => {
+            let n = secantus_pgplan::Interval::from_bson(v)?.comparable_micros();
+            ((n as u128) ^ (1 << 127)).to_be_bytes().to_vec()
+        }
+        ("numeric" | "decimal", v) => {
+            numeric::numeric_sort_key(&numeric::numeric_operand_text(v)?).into_bytes()
+        }
+        _ => return None,
+    })
 }
 
 /// An array's key, ordered as `array_cmp` orders arrays: element by
@@ -1019,6 +1113,96 @@ mod array_tests {
     }
 
     /// `array_cmp`: element by element, a prefix first, NULL after values.
+    /// Each list ascends under its type's B-tree comparison (PostgreSQL
+    /// 15.20's `ORDER BY`), and so must its keys.
+    #[test]
+    fn element_keys_order_as_their_types_do() {
+        let cases: &[(&str, &[&str])] = &[
+            ("bit", &["0", "00", "01", "010", "1", "11"]),
+            ("money", &["-$2.00", "-$1.50", "$0.00", "$9.00", "$10.00"]),
+            (
+                "inet",
+                &[
+                    "9.0.0.1",
+                    "10.0.0.0/8",
+                    "10.0.0.5/8",
+                    "10.0.0.0/16",
+                    "10.0.0.1",
+                    "::1",
+                ],
+            ),
+            (
+                "date",
+                &[
+                    "-infinity",
+                    "0044-03-15 BC",
+                    "1999-12-31",
+                    "2000-01-02",
+                    "infinity",
+                ],
+            ),
+            (
+                "timestamp",
+                &[
+                    "-infinity",
+                    "0044-03-15 00:00:00 BC",
+                    "1999-12-31 23:59:59.5",
+                    "2000-01-01 00:00:00",
+                    "infinity",
+                ],
+            ),
+            ("time", &["00:00:00", "09:00:00.25001", "09:00:00.5"]),
+            (
+                "timetz",
+                &["01:00:00+02", "00:00:00+00", "12:00:00+01", "12:00:00+00"],
+            ),
+            (
+                "numeric",
+                &[
+                    "-Infinity",
+                    "-100.5",
+                    "-100",
+                    "-0.01",
+                    "0",
+                    "0.001",
+                    "9.9",
+                    "10",
+                    "1000",
+                    "Infinity",
+                    "NaN",
+                ],
+            ),
+        ];
+        let key = |ty: &str, t: &str| {
+            let tz = secantus_pgplan::TimeZoneSetting::default();
+            let v = secantus_pgplan::cast_text_to(t, ty, &tz).expect("a value");
+            element_key(ty, &v).unwrap_or_else(|| panic!("{ty} {t}: {v:?}"))
+        };
+        for (ty, values) in cases {
+            let keys: Vec<Vec<u8>> = values.iter().map(|t| key(ty, t)).collect();
+            for (i, w) in keys.windows(2).enumerate() {
+                assert!(w[0] < w[1], "{ty}: {} < {}", values[i], values[i + 1]);
+            }
+        }
+        // Equal values that are written differently.
+        assert_eq!(key("numeric", "1.50"), key("numeric", "1.5"));
+        assert_eq!(key("interval", "1 mon"), key("interval", "30 days"));
+        assert!(key("interval", "-1 day") < key("interval", "1 hour"));
+        assert!(key("interval", "1 hour") < key("interval", "1 day"));
+        assert_ne!(key("timetz", "12:00:00+00"), key("timetz", "13:00:00+01"));
+    }
+
+    /// `array_typanalyze` needs the element's hash function.
+    #[test]
+    fn an_element_type_with_no_hash_has_no_element_statistics() {
+        for ty in ["bit", "varbit", "money", "json"] {
+            assert!(!element_analyzed(ty), "{ty}");
+        }
+        for ty in ["int4", "text", "numeric", "uuid", "timetz", "cidr"] {
+            assert!(element_analyzed(ty), "{ty}");
+        }
+    }
+
     #[test]
     fn array_keys_order_as_array_cmp() {
         let ordered = [

@@ -1511,13 +1511,14 @@ impl Gin {
     /// pending list moved into the tree (its pages not yet in the free
     /// space map), the dead TIDs taken from the entry tuples and posting
     /// trees, the deleted pages recorded free, and the statistics
-    /// counted afresh (`ginUpdateStats`).
+    /// counted afresh (`ginUpdateStats`). Answers what moving the pending
+    /// list did to the tree's pages.
     pub(crate) fn vacuum(
         &mut self,
         ops: &dyn KeyOps,
         dead: &dyn Fn(Tid) -> bool,
         work_mem_kb: usize,
-    ) {
+    ) -> Vec<Event> {
         let mut ev = Vec::new();
         let pending_pages: Vec<u32> = self.list_pages();
         self.insert_cleanup(ops, true, false, work_mem_kb, &mut ev);
@@ -1578,6 +1579,7 @@ impl Gin {
             }
         }
         self.stats = s;
+        ev
     }
 
     fn list_pages(&self) -> Vec<u32> {
@@ -2079,5 +2081,24 @@ mod tests {
         assert_eq!(g.key_tids(&Int4, &Key::norm(Bson::Int32(5))).len(), 4);
         // The next new page reuses it.
         assert_eq!(g.new_buffer(), 10);
+    }
+
+    /// VACUUM's cleanup says which pages moving the pending list split, for
+    /// their predicate locks to be copied on, and counts the statistics.
+    #[test]
+    fn vacuum_answers_the_splits_of_the_pending_list() {
+        let mut g = Gin::build(&Int4, &spec_rows(), 65536);
+        let mut ev = Vec::new();
+        for i in 0..600u64 {
+            let key = Key::norm(Bson::Int32(1000 + i as i32));
+            g.fast_insert(&Int4, tid(70 + i / 100, i % 100 + 1), &[key], &mut ev);
+        }
+        let before = g.stats();
+        let events = g.vacuum(&Int4, &|_| false, 65536);
+        assert!(events.iter().any(|e| matches!(e, Event::Split(..))));
+        assert_eq!(g.stats().n_pending_pages, 0);
+        assert_eq!(g.stats().n_entries, before.n_entries + 600);
+        // With nothing left to move, nothing splits.
+        assert_eq!(g.vacuum(&Int4, &|_| false, 65536), vec![]);
     }
 }

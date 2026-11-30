@@ -943,6 +943,7 @@ impl PgHandler {
         dead: &std::collections::HashSet<i64>,
     ) -> PgWireResult<Vec<(String, u32, u64)>> {
         let mut out = Vec::new();
+        self.am_bulk_delete(table, dead);
         if dead.is_empty() {
             return Ok(out);
         }
@@ -952,7 +953,6 @@ impl PgHandler {
         for (name, pages, tuples) in self.hash_sizes(table) {
             out.push((name, pages, tuples as u64));
         }
-        self.am_bulk_delete(table, dead);
         for shape in self.btree_shapes(table) {
             let (pages, tuples) = self.with_btree(table, &shape, |t| {
                 t.bulk_delete(&*shape, &|c| dead.contains(&c));
@@ -963,10 +963,12 @@ impl PgHandler {
         Ok(out)
     }
 
-    /// A VACUUM that ran no index pass: each B-tree's cleanup, which scans
-    /// it -- and records it -- only when it has enough deleted pages to
-    /// recycle.
+    /// A VACUUM that ran no index pass: each GIN index's cleanup
+    /// (`ginvacuumcleanup`, which always runs), and each B-tree's, which
+    /// scans it -- and records it -- only when it has enough deleted pages
+    /// to recycle.
     pub(crate) fn btree_cleanup(&self, table: &str) -> PgWireResult<Vec<(String, u32, u64)>> {
+        self.am_bulk_delete(table, &std::collections::HashSet::new());
         let mut out = Vec::new();
         for shape in self.btree_shapes(table) {
             let key = (self.store_id(), self.db().to_string(), shape.oid);
