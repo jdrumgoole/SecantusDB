@@ -604,6 +604,10 @@ pub fn bind(
             .and_then(|d| d.get_str("version").ok().map(str::to_string))
             .unwrap_or_else(|| "unset".to_string())
     };
+    // Only a stored FCV moves the wire specification.
+    if fcv != "unset" {
+        logs.log(secantus_commands::diagnostics::wire_specification_line());
+    }
     logs.log(secantus_commands::diagnostics::fcv_startup_line(&fcv));
     // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
     // after loading its catalog and before dropping the spill idents.

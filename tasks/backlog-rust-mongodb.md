@@ -902,17 +902,20 @@ These are explicit non-goals. Don't add them without a reason.
   list` (10735900, since 2026-11-28), FTDC's `Initializing full-time
   diagnostic data capture` (20625, since 2026-11-29), FCV's `current
   featureCompatibilityVersion value` (5853300, `"unset"` on a new store,
-  the stored version on a restart, since 2026-11-29), `Clearing temp
+  the stored version on a restart, since 2026-11-29), before it on a
+  restart `Updated wire specification` (4915702, since 2026-11-30: mongod
+  writes it there only when the store holds an FCV), `Clearing temp
   directory` (5071100, emptying `<dbpath>/_tmp` but its `spilldb`, since
   2026-11-29) and, last, `mongod
   startup complete` (8423403). mongod writes about fifty more there that
   this server does not: the network lines, the spill engine's shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
-  the oplog visibility thread's 12035900, the startup warning 22120 (no
-  access control) and `Updated wire specification` (4915702), and FTDC
-  lines; nor the `setFCV` 5853300 mongod writes on `ReplCoord-0` as a new
-  set is initiated (measured 2026-10-24,
-  2026-11-07, 2026-11-10, 2026-11-13 and 2026-11-16). Two limits on the
+  the oplog visibility thread's 12035900 (on a restart; on a new set it
+  comes on `ReplCoord-0`) and the startup warnings 22120 (no access
+  control) and 22140 (bound to localhost), and FTDC lines; nor the
+  `setFCV` 5853300 and then the 4915702 mongod writes on `ReplCoord-0` as
+  a new set is initiated (measured 2026-10-24,
+  2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
   after the open (a checkpoint's or compaction's progress, the shutdown's
@@ -923,7 +926,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_reports_the_wire_specification
+  Verify: tests/backlog/test_rm_001_028.py::test_a_new_set_reports_its_fcv_and_wire_specification
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

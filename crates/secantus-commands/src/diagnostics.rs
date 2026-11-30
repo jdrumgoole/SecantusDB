@@ -314,6 +314,32 @@ pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
     .attr(doc! {"featureCompatibilityVersion": version, "context": "startup"})
 }
 
+/// `Updated wire specification` (4915702), which mongod 8.2.11 writes on
+/// `initandlisten` just before [`fcv_startup_line`] when the store already
+/// holds an FCV: at its own version, mongod stops speaking older wire
+/// versions to other members. A new `--replSet` store has no FCV, so nothing
+/// is updated and no line is written there (measured 2026-11-30, a new set,
+/// an initiated one restarted cleanly and killed, and a standalone).
+pub fn wire_specification_line() -> crate::logbuf::LogEntry {
+    let latest = crate::WIRE_VERSION;
+    let spec = |internal_min: i32, outgoing_min: i32| {
+        doc! {
+            "incomingExternalClient": {"minWireVersion": 0, "maxWireVersion": latest},
+            "incomingInternalClient": {"minWireVersion": internal_min, "maxWireVersion": latest},
+            "outgoing": {"minWireVersion": outgoing_min, "maxWireVersion": latest},
+            "isInternalClient": true,
+        }
+    };
+    crate::logbuf::LogEntry::new(
+        "I",
+        "NETWORK",
+        4915702,
+        "initandlisten",
+        "Updated wire specification",
+    )
+    .attr(doc! {"oldSpec": spec(0, 6), "newSpec": spec(latest, latest)})
+}
+
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
 /// `initandlisten` just before `Dropping spill idents`, with no attributes,
 /// as it empties `<dbpath>/_tmp` (measured 2026-11-29, standalone and
