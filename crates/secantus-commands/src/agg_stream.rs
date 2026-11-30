@@ -520,6 +520,30 @@ fn groups_on_meta(stage: &Bson, meta: Option<&str>) -> bool {
     keyed && !accs.is_empty() && accs.iter().all(|(_, v)| counts(v))
 }
 
+/// A `$group` of no accumulators whose key reads the meta field: mongod
+/// 8.2.11 answers one on the field itself from a DISTINCT_SCAN of the
+/// default index (measured 2026-11-30: five keys and no document over five
+/// series), which the buckets' cursor does not run.
+fn distinct_on_meta(stage: &Bson, meta: Option<&str>) -> bool {
+    fn reads(v: &Bson, meta: &str) -> bool {
+        match v {
+            Bson::String(s) => s
+                .strip_prefix('$')
+                .is_some_and(|p| s.starts_with("$$") || root(p) == meta),
+            Bson::Document(d) => d.values().any(|v| reads(v, meta)),
+            Bson::Array(a) => a.iter().any(|v| reads(v, meta)),
+            _ => false,
+        }
+    }
+    let Some(Bson::Document(spec)) = stage.as_document().and_then(|d| d.get("$group")) else {
+        return false;
+    };
+    spec.len() == 1
+        && meta
+            .zip(spec.get("_id"))
+            .is_some_and(|(meta, id)| reads(id, meta))
+}
+
 /// A `$count` stage, which mongod 8.2.11 runs over a time-series
 /// collection's buckets as a `$group` on a constant and a `$project`
 /// (measured 2026-11-18: five of five buckets examined, RM-363).
@@ -627,10 +651,10 @@ fn time_series(
         .get(lead)
         .is_some_and(|s| groups_on_meta(s, meta.as_deref()) || counts_stage(s))
         && ask.pipeline[lead + 1..].iter().all(fits);
-    // A `$group` after a `$match`, which mongod 8.2.11 runs in its
-    // slot-based engine over the buckets it read: those it scanned for a
-    // `$match` on measurement fields (measured 2026-11-27: five of five
-    // examined), and those its default index over the buckets gave it for
+    // A `$group` over the measurements, which mongod 8.2.11 runs in its
+    // slot-based engine over the buckets it read: those it scanned with no
+    // `$match` (measured 2026-11-30: five of five examined) or for one on
+    // measurement fields (2026-11-27, the same), and those its default index over the buckets gave it for
     // one on the meta field (RM-363). A filter that names fields some other
     // way is read whole.
     let unsure = |m: &Document| {
@@ -642,7 +666,15 @@ fn time_series(
         .iter()
         .take_while(|s| stage_name(s) == "$match")
         .count();
-    let measurement_group = matches > 0
+    let scanned_whole = ask.pipeline[..matches].iter().all(|s| {
+        matches!(s.as_document().and_then(|d| d.get("$match")), Some(Bson::Document(m)) if m.is_empty())
+    });
+    let distinct_meta = scanned_whole
+        && ask
+            .pipeline
+            .get(matches)
+            .is_some_and(|s| distinct_on_meta(s, meta.as_deref()));
+    let measurement_group = !distinct_meta
         && ask.pipeline[..matches].iter().all(|s| {
             matches!(s.as_document().and_then(|d| d.get("$match")), Some(Bson::Document(m)) if !unsure(m))
         })
@@ -660,9 +692,9 @@ fn time_series(
     // mongod rewrites a `$group` on the meta field that only counts to a
     // group over the buckets themselves, in the classic engine.
     let hoisted = crate::explain::hoist::hoist_runnable(ask.pipeline);
-    if !meta_group
-        && crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, None, None).is_some()
-    {
+    let sbe =
+        crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, None, None).is_some();
+    if !meta_group && sbe {
         return Ok(None);
     }
     let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
@@ -780,14 +812,16 @@ fn time_series(
     if ask.collation.is_some() && has_string(&Bson::Document(filter.clone())) {
         return Ok(None);
     }
-    let Some(scan) = crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &filter)?
+    let Some(mut scan) =
+        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &filter)?
     else {
         return Ok(None);
     };
+    scan.run_in_sbe(sbe);
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
-    // (a hint to the index reads it all the same: RM-701).
-    if ask.collation.is_some() && hinted.is_none() && scan.filters_meta() {
+    // (a hint, `{$natural: 1}` among them, settles the access: RM-363)
+    if ask.collation.is_some() && ask.hint.is_none() && scan.filters_meta() {
         return Ok(None);
     }
     let through = |name: &str,
@@ -802,7 +836,14 @@ fn time_series(
     // its own.
     let planned_default =
         ask.hint.is_none() && default_index.is_some() && scan.filters_meta() && !planned_own;
-    let scan = if planned_own || planned_default {
+    // A hint to an index is the planner's scan of it, within the bounds the
+    // filter gives (measured 8.2.11, 2026-11-30: one of five buckets for
+    // `m: 1` under `m_1_t_1`), and `{$natural: 1}` reads every bucket and
+    // no key, whatever index the filter could use (RM-363).
+    let natural_hint = ask.hint.is_some() && hinted.is_none();
+    let scan = if natural_hint {
+        scan
+    } else if planned_own || planned_default || hinted.is_some() {
         // With indexes of its own the buckets' access is mongod's planner's:
         // the index it takes, or a scan of the buckets (RM-701).
         let mut readable: Vec<String> = own
@@ -839,17 +880,10 @@ fn time_series(
             crate::explain::BucketAccess::Unsure => return Ok(None),
         }
     } else {
-        // A filter on the meta field is the default index's scan, when the
-        // collection still has it; with it dropped, mongod reads the
-        // buckets in order (measured 8.2.11: 2,303 after the delete).
-        let by_meta = scan.filters_meta().then_some(default_index).flatten();
-        match hinted.or(by_meta) {
-            Some(name) => match through(&name, None, scan)? {
-                Some(scan) => scan,
-                None => return Ok(None),
-            },
-            None => scan,
-        }
+        // No index answers the filter (the default one dropped, or no meta
+        // field in it): mongod reads the buckets in order (measured 8.2.11:
+        // 2,303 after the delete).
+        scan
     };
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),

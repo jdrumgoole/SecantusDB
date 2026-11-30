@@ -528,11 +528,29 @@ fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets
     Some(UnionScan {
         index: index.name.clone(),
         bounds,
-        filters: [ix.filter.clone(), own, top]
-            .into_iter()
-            .flatten()
-            .collect(),
+        contiguous: exec::contiguous(&ix.bounds),
+        seeks: seeked_apart(&ix.bounds),
+        key_filter: ix.filter.clone(),
+        filters: [own, top].into_iter().flatten().collect(),
     })
+}
+
+/// Whether mongod's slot-based engine seeks each interval of `bounds` on
+/// its own, examining no key between them: points, then at most one range,
+/// then fields with no bounds, at most [`MAX_SEEKS`] in all.
+fn seeked_apart(bounds: &[Vec<bounds::Interval>]) -> bool {
+    let points = bounds
+        .iter()
+        .take_while(|list| list.iter().all(bounds::Interval::is_point))
+        .count();
+    let ranged = bounds[points..].split_first().is_none_or(|(one, rest)| {
+        one.len() == 1 && rest.iter().all(|l| matches!(&l[..], [i] if i.is_all()))
+    });
+    ranged
+        && bounds[..points]
+            .iter()
+            .try_fold(1_usize, |n, list| n.checked_mul(list.len()))
+            .is_some_and(|n| n <= MAX_SEEKS)
 }
 
 /// How a bucket read goes through the plan `node`.

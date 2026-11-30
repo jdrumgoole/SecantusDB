@@ -834,18 +834,30 @@ These are explicit non-goals. Don't add them without a reason.
         so do unsorted ones without an `$expr`, their `execStats` included,
         in the shapes `test_a_contested_*` compares. Contested geo and
         hinted writes are still declined, and not compared);
-      - a time-series read under a hint: mongod reads one of five buckets
-        through a hinted `m_1_t_1` and all five, with no key, under
-        `$natural`; this server counts five keys and five documents for
-        both;
-      - a time-series `$group` over the measurements with no `$match`
-        (`{_id: "$m", s: {$sum: "$v"}}`): mongod counts the five buckets,
-        this server none. (A `$group` mongod runs over the buckets, one on
-        a constant, and one after a `$match` count as mongod's do.)
+      - a time-series `$group` with another stage beside it: one after a
+        `$sort`, `$set`, `$project` or `$limit`, or before a second
+        `$group` (mongod counts the five buckets, this server none); and a
+        `$group` of no accumulator on the meta field, which mongod answers
+        from a DISTINCT_SCAN of the default index (five keys and no
+        document; three keys after `m >= 2`, where this server counts three
+        documents too). The second needs the buckets' cursor to run a
+        DISTINCT_SCAN (`agg_stream::distinct_on_meta` declines it). (A
+        `$group` alone or after `$match`es, and hinted reads, count as
+        mongod's do.)
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_expr_write_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_hinted_time_series_read_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_time_series_group_of_measurements_counts_what_it_examined
+      Verify: tests/backlog/test_rm_355_364.py::test_a_contested_expr_write_counts_what_it_examined, tests/backlog/test_rm_355_364.py::test_a_time_series_group_beside_other_stages_counts_what_it_examined
+- [ ] **A time-series read ignores the direction of a `$natural` hint.**
+      mongod 8.2.11 reads the buckets backward under `{$natural: -1}`
+      (`v: 4, 9, 14, ...` first over five series of `v = i`, `m = i % 5`)
+      and refuses `{$natural: 2}` (`$natural hint cannot be set to a value
+      other than -1 or 1.`). This server reads them forward for both, whole,
+      so its line counts nothing either: `agg_stream::time_series` streams
+      only `{$natural: 1}`. An `aggregate` with no filter is the same.
+      Measured 2026-11-30.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_natural_hint_on_a_time_series_collection_gives_its_direction
+      Backlog-ID: RM-918
 - [ ] **A SORT_MERGE of an `$or`'s branches counts no duplicates tested.**
       mongod 8.2.11's tests every result it merges for an `$or`, over plain
       indexes too (`dupsTested: 35, dupsDropped: 5`); this server says 0 and

@@ -2827,35 +2827,133 @@ def test_a_contested_expr_write_counts_what_it_examined(
     _same_line_counts(rust_mongo, mongod_rs, lambda d: op(d, query), _many_matches)
 
 
-@pytest.mark.backlog("RM-363")
+_SERIES_FILTERS: dict[str, dict] = {
+    "point": {"m": 1},
+    "range": {"m": {"$gte": 2}},
+    "points": {"m": {"$in": [1, 3]}},
+    "or": {"$or": [{"m": 1}, {"m": 3}]},
+    "ne": {"m": {"$ne": 2}},
+    "key filter": {"m": {"$mod": [2, 0]}},
+    "time": {"m": 1, "t": {"$lt": datetime.datetime(2024, 1, 1, 0, 2)}},
+    "none": {"m": 9},
+}
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("query", list(_SERIES_FILTERS))
 @pytest.mark.parametrize("hint", ["m_1_t_1", {"$natural": 1}], ids=["index", "natural"])
 def test_a_hinted_time_series_read_counts_what_it_examined(
-    rust_mongo: Any, mongod_rs: Any, hint: Any
+    rust_mongo: Any, mongod_rs: Any, hint: Any, query: str
 ) -> None:
     """mongod 8.2.11 reads one of five buckets through the hinted index (one
     key, one document), and all five under `$natural` with no key (measured
-    2026-11-30). This server counts five of each for both."""
+    2026-11-30). This server counted five of each for both, until the
+    planner bounded the hinted scan, its own filter was checked before a
+    bucket was fetched, and no key past one run of keys was counted."""
     _same_line_counts(
         rust_mongo,
         mongod_rs,
-        lambda d: d.command({"find": "ts", "filter": {"m": 1}, "hint": hint}),
+        lambda d: d.command({"find": "ts", "filter": _SERIES_FILTERS[query], "hint": hint}),
+        _series,
+    )
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize("query", list(_SERIES_FILTERS))
+def test_a_hinted_time_series_group_counts_what_sbe_examined(
+    rust_mongo: Any, mongod_rs: Any, query: str
+) -> None:
+    """mongod 8.2.11's slot-based engine seeks each point of a hinted scan
+    on its own: two keys for `m` in `[1, 3]`, where the classic engine
+    examines four (measured 2026-11-30). This server counted all five."""
+    pipeline = [
+        {"$match": _SERIES_FILTERS[query]},
+        {"$group": {"_id": "$m", "s": {"$sum": "$v"}}},
+    ]
+    _same_line_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: list(d.ts.aggregate(pipeline, hint="m_1_t_1")),
+        _series,
+    )
+
+
+@pytest.mark.backlog_fixed("RM-363")
+def test_a_natural_hint_under_a_collation_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 counts all five buckets and no key (measured
+    2026-11-30). This server read the collection whole and counted none."""
+    _same_line_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: d.command(
+            {
+                "find": "ts",
+                "filter": {"m": 1},
+                "hint": {"$natural": 1},
+                "collation": {"locale": "en"},
+            }
+        ),
+        _series,
+    )
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "group",
+    [
+        {"_id": "$m", "s": {"$sum": "$v"}},
+        {"_id": "$v", "s": {"$sum": "$v"}},
+        {"_id": None, "a": {"$min": "$v"}},
+        {"_id": "$m", "a": {"$push": "$v"}},
+        {"_id": {"a": "$m", "b": "$v"}, "s": {"$sum": "$v"}},
+        {"_id": "$v"},
+    ],
+    ids=["meta", "measurement", "constant", "push", "compound", "no accumulator"],
+)
+def test_a_time_series_group_of_measurements_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, group: dict
+) -> None:
+    """mongod 8.2.11 counts the five buckets a `$group` over the measurements
+    read (measured 2026-11-30). This server read the collection whole, and
+    counted none, until that `$group` read the buckets through its cursor."""
+    _same_line_counts(
+        rust_mongo,
+        mongod_rs,
+        lambda d: list(d.ts.aggregate([{"$group": group}])),
         _series,
     )
 
 
 @pytest.mark.backlog("RM-363")
-@pytest.mark.parametrize("key", ["$m", "$v"])
-def test_a_time_series_group_of_measurements_counts_what_it_examined(
-    rust_mongo: Any, mongod_rs: Any, key: str
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$group": {"_id": "$m"}}],
+        [{"$match": {"m": {"$gte": 2}}}, {"$group": {"_id": "$m"}}],
+        [{"$sort": {"m": 1, "t": -1}}, {"$group": {"_id": "$m", "a": {"$first": "$v"}}}],
+        [{"$set": {"w": 1}}, {"$group": {"_id": "$w", "s": {"$sum": "$v"}}}],
+        [{"$project": {"v": 1}}, {"$group": {"_id": "$v", "s": {"$sum": "$v"}}}],
+        [{"$limit": 7}, {"$group": {"_id": None, "s": {"$sum": "$v"}}}],
+        [
+            {"$group": {"_id": "$m", "s": {"$sum": "$v"}}},
+            {"$group": {"_id": None, "n": {"$sum": "$s"}}},
+        ],
+    ],
+    ids=["distinct", "bounded distinct", "sort", "set", "project", "limit", "group"],
+)
+def test_a_time_series_group_beside_other_stages_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
-    """mongod 8.2.11 counts the five buckets a `$group` over the measurements
-    read (measured 2026-11-30). This server counts none."""
-    _same_line_counts(
-        rust_mongo,
-        mongod_rs,
-        lambda d: list(d.ts.aggregate([{"$group": {"_id": key, "s": {"$sum": "$v"}}}])),
-        _series,
-    )
+    """mongod 8.2.11 counts five buckets, or for a `$group` of no
+    accumulator on the meta field the keys of its DISTINCT_SCAN and no
+    document (five, and three for `m >= 2`; measured 2026-11-30). This
+    server counts none, and three documents for the bounded one."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert "docsExamined" in answers["mongod"][0]
+    assert answers["rust"] == answers["mongod"]
 
 
 @pytest.mark.backlog("RM-913")
