@@ -3307,14 +3307,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       RM-501 compares `serverStatus.batchedDeletes` instead, for want of it.
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
-- [ ] **`secantusd-mdb` refuses `--setParameter internalQueryExecYieldPeriodMS`
-      at startup.** mongod 8.2.11 takes it on the command line (the
-      `mongod_rs_no_yield` fixture starts one with it); this server answers
-      "secantusd-mdb does not take --setParameter 'internalQueryExecYieldPeriodMS'
-      at startup" and exits, though `setParameter` takes it at run time.
-      Found 2026-11-28 (RM-803).
-      Verify: tests/backlog/test_rm_844_startup_yield_parameter.py::test_the_yield_period_is_a_startup_parameter
-      Backlog-ID: RM-844
 
 - [ ] **A string `_id` under a collation is a `COLLSCAN` of a clustered
       collection, where mongod bounds it to the strings.** mongod 8.2.11
