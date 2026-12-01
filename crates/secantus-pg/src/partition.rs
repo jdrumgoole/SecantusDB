@@ -162,19 +162,95 @@ fn cmp_end(a: &End, b: &End) -> Ordering {
     }
 }
 
-/// Tuple order, as PostgreSQL compares range bounds: the first column that
-/// differs decides, and a MINVALUE / MAXVALUE ends the comparison.
-fn cmp_tuple(a: &[End], b: &[End]) -> Ordering {
+/// `partition_rbound_cmp`: two range bounds compared column by column, a
+/// lower bound above an upper one over the same datums. The magnitude is
+/// the 1-based column that decided, which is the datum an error points at.
+fn rbound_cmp(a: &[End], a_lower: bool, b: &[End], b_lower: bool) -> i32 {
+    let (mut column, mut order) = (0i32, Ordering::Equal);
     for (x, y) in a.iter().zip(b) {
-        let o = cmp_end(x, y);
-        if o != Ordering::Equal {
-            return o;
-        }
-        if !matches!(x, End::Value(_)) {
+        column += 1;
+        order = cmp_end(x, y);
+        // Both MINVALUE or both MAXVALUE: equal, whatever follows.
+        if order != Ordering::Equal || !matches!(x, End::Value(_)) {
             break;
         }
     }
-    Ordering::Equal
+    if order == Ordering::Equal && a_lower != b_lower {
+        order = if a_lower {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    match order {
+        Ordering::Equal => 0,
+        Ordering::Less => -column,
+        Ordering::Greater => column,
+    }
+}
+
+/// A range-partitioned table's bounds as `create_range_bounds` keeps them:
+/// every partition's two bounds in order, one entry for bounds that are
+/// equal, and beside each the partition holding the values just below it
+/// (`indexes`: none below a lower bound, and none past the last bound).
+struct RangeBounds {
+    datums: Vec<Vec<End>>,
+    indexes: Vec<Option<usize>>,
+}
+
+impl RangeBounds {
+    fn new(partitions: Vec<(Vec<End>, Vec<End>)>) -> Self {
+        let mut all: Vec<(Vec<End>, bool, usize)> = Vec::new();
+        for (i, (lo, hi)) in partitions.into_iter().enumerate() {
+            all.push((lo, true, i));
+            all.push((hi, false, i));
+        }
+        all.sort_by(|a, b| rbound_cmp(&a.0, a.1, &b.0, b.1).cmp(&0));
+        let (mut datums, mut indexes) = (Vec::new(), Vec::new());
+        for i in 0..all.len() {
+            if i > 0 && rbound_cmp(&all[i].0, true, &all[i - 1].0, true) == 0 {
+                continue;
+            }
+            datums.push(all[i].0.clone());
+            indexes.push((!all[i].1).then_some(all[i].2));
+        }
+        indexes.push(None);
+        RangeBounds { datums, indexes }
+    }
+
+    /// `partition_range_bsearch`: the greatest bound at or below `probe`
+    /// (none: -1), and the result of the last comparison made.
+    fn search(&self, probe: &[End], probe_lower: bool) -> (isize, i32) {
+        let (mut lo, mut hi) = (-1isize, self.datums.len() as isize - 1);
+        let mut cmpval = 0;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let at = mid as usize;
+            cmpval = rbound_cmp(
+                &self.datums[at],
+                self.indexes[at].is_none(),
+                probe,
+                probe_lower,
+            );
+            if cmpval <= 0 {
+                lo = mid;
+                if cmpval == 0 {
+                    break;
+                }
+            } else {
+                hi = mid - 1;
+            }
+        }
+        (lo, cmpval)
+    }
+}
+
+/// An error at parse location `at` of the statement (`parser_errposition`).
+fn located(e: PgWireError, at: Option<i32>) -> PgWireError {
+    if let Some(at) = at {
+        secantus_pgplan::set_error_location(at);
+    }
+    e
 }
 
 impl PgHandler {
@@ -424,6 +500,16 @@ impl PgHandler {
         }
         let key = ordered_key(&parent);
         let compared = key_of(&parent);
+        // Where the clause and its datums were written, for the errors
+        // below; it is not part of the bound the catalog keeps.
+        let written = match bound.remove(partitions::BOUND_LOCATIONS) {
+            Some(Bson::Document(d)) => d,
+            _ => Document::new(),
+        };
+        let spec_at = written.get_i32("spec").ok();
+        let datum_at = |field: &str, i: usize| -> Option<i32> {
+            written.get_array(field).ok()?.get(i)?.as_i32()
+        };
         let kind = bound.get_str("kind").unwrap_or_default().to_string();
         let strat = strategy(&parent);
         if kind == "default" && strat == "hash" {
@@ -433,9 +519,12 @@ impl PgHandler {
             ));
         }
         if kind != "default" && kind != strat {
-            return Err(user_err(
-                "42P16",
-                format!("invalid bound specification for a {strat} partition"),
+            return Err(located(
+                user_err(
+                    "42P16",
+                    format!("invalid bound specification for a {strat} partition"),
+                ),
+                spec_at,
             ));
         }
         let canonical = |field: &str, bound: &mut Document| -> PgWireResult<()> {
@@ -448,7 +537,7 @@ impl PgHandler {
                     }
                     Some(v) if v.eq_ignore_ascii_case("NULL") => {
                         if kind == "range" {
-                            return Err(user_err("42P16", "cannot specify NULL in range bound"));
+                            return Err(user_err("42P17", "cannot specify NULL in range bound"));
                         }
                         Bson::Null
                     }
@@ -515,19 +604,25 @@ impl PgHandler {
                     .iter()
                     .find(|s| bound_of(s).get_str("kind") == Ok("default"))
                 {
-                    return Err(user_err(
-                        "42P17",
-                        format!(
-                            "partition \"{name}\" conflicts with existing default partition \"{}\"",
-                            d.name
+                    return Err(located(
+                        user_err(
+                            "42P17",
+                            format!(
+                                "partition \"{name}\" conflicts with existing default partition \"{}\"",
+                                d.name
+                            ),
                         ),
+                        spec_at,
                     ));
                 }
             }
             "range" => {
                 let lo = self.range_ends(&texts(bound, "from"), &compared)?;
                 let hi = self.range_ends(&texts(bound, "to"), &compared)?;
-                if cmp_tuple(&lo, &hi) != Ordering::Less {
+                // `check_new_partition_bound`, in its order and pointing
+                // where it points: the datum that decided each comparison.
+                let empty = rbound_cmp(&lo, true, &hi, false);
+                if empty > 0 {
                     let render = |field: &str| {
                         texts(bound, field)
                             .iter()
@@ -548,26 +643,56 @@ impl PgHandler {
                         render("from"),
                         render("to")
                     ));
-                    return Err(PgWireError::UserError(Box::new(info)));
+                    return Err(located(
+                        PgWireError::UserError(Box::new(info)),
+                        datum_at("from", empty as usize - 1),
+                    ));
                 }
+                let mut ranged = Vec::new();
+                let mut ends = Vec::new();
                 for s in &siblings {
                     let b = bound_of(s);
                     if b.get_str("kind") != Ok("range") {
                         continue;
                     }
-                    let lo2 = self.range_ends(&texts(&b, "from"), &compared)?;
-                    let hi2 = self.range_ends(&texts(&b, "to"), &compared)?;
-                    if cmp_tuple(&lo, &hi2) == Ordering::Less
-                        && cmp_tuple(&lo2, &hi) == Ordering::Less
-                    {
-                        return Err(user_err(
+                    ends.push((
+                        self.range_ends(&texts(&b, "from"), &compared)?,
+                        self.range_ends(&texts(&b, "to"), &compared)?,
+                    ));
+                    ranged.push(s);
+                }
+                let existing = RangeBounds::new(ends);
+                // The new lower bound is inside a partition, or in a gap
+                // the new upper bound must not reach out of.
+                let (offset, cmpval) = existing.search(&lo, true);
+                let next = (offset + 1) as usize;
+                // The datum the deciding comparison stopped at; the first
+                // when it found the bounds equal.
+                let column = |cmpval: i32| (cmpval.unsigned_abs() as usize).saturating_sub(1);
+                let overlap = match existing.indexes[next] {
+                    Some(with) => Some((with, datum_at("from", column(cmpval)))),
+                    None if next < existing.datums.len() => {
+                        let cmpval = rbound_cmp(&existing.datums[next], true, &hi, false);
+                        match existing.indexes[next + 1] {
+                            Some(with) if cmpval < 0 => {
+                                Some((with, datum_at("to", column(cmpval))))
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                if let Some((with, at)) = overlap {
+                    return Err(located(
+                        user_err(
                             "42P17",
                             format!(
                                 "partition \"{name}\" would overlap partition \"{}\"",
-                                s.name
+                                ranged[with].name
                             ),
-                        ));
-                    }
+                        ),
+                        at,
+                    ));
                 }
             }
             // Every modulus a factor of the next larger, and no two
@@ -593,20 +718,23 @@ impl PgHandler {
                                 .into(),
                         );
                         info.detail = Some(format!(
-                            "The new modulus {m} is not {} of modulus {m2}, the modulus of existing partition \"{}\".",
-                            if m < m2 { "a factor" } else { "divisible by" },
+                            "The new modulus {m} is not {} {m2}, the modulus of existing partition \"{}\".",
+                            if m < m2 { "a factor of" } else { "divisible by" },
                             s.name
                         ));
                         return Err(PgWireError::UserError(Box::new(info)));
                     }
                     let (rs, rb) = if m <= m2 { (r, r2) } else { (r2, r) };
                     if rb % small == rs {
-                        return Err(user_err(
-                            "42P17",
-                            format!(
-                                "partition \"{name}\" would overlap partition \"{}\"",
-                                s.name
+                        return Err(located(
+                            user_err(
+                                "42P17",
+                                format!(
+                                    "partition \"{name}\" would overlap partition \"{}\"",
+                                    s.name
+                                ),
                             ),
+                            spec_at,
                         ));
                     }
                 }
@@ -620,30 +748,43 @@ impl PgHandler {
                         None => Ok(Bson::Null),
                     })
                     .collect::<PgWireResult<_>>()?;
+                // Each sibling's values, then the new values in the order
+                // written: the first one a sibling holds is the error, at
+                // that value.
+                let mut held: Vec<(&TableDef, Vec<Bson>)> = Vec::new();
                 for s in &siblings {
                     let b = bound_of(s);
                     if b.get_str("kind") != Ok("list") {
                         continue;
                     }
-                    for t in texts(&b, "values") {
-                        let v = match t {
-                            Some(v) => self.bound_datum(&v, col)?,
-                            None => Bson::Null,
-                        };
-                        let clash = mine.iter().any(|m| match (m, &v) {
+                    let values = texts(&b, "values")
+                        .iter()
+                        .map(|t| match t {
+                            Some(v) => self.bound_datum(v, col),
+                            None => Ok(Bson::Null),
+                        })
+                        .collect::<PgWireResult<Vec<Bson>>>()?;
+                    held.push((s, values));
+                }
+                for (i, m) in mine.iter().enumerate() {
+                    let holder = held.iter().find(|(_, values)| {
+                        values.iter().any(|v| match (m, v) {
                             (Bson::Null, Bson::Null) => true,
                             (Bson::Null, _) | (_, Bson::Null) => false,
-                            _ => secantus_pgplan::compare_values(m, &v) == Some(Ordering::Equal),
-                        });
-                        if clash {
-                            return Err(user_err(
+                            _ => secantus_pgplan::compare_values(m, v) == Some(Ordering::Equal),
+                        })
+                    });
+                    if let Some((s, _)) = holder {
+                        return Err(located(
+                            user_err(
                                 "42P17",
                                 format!(
                                     "partition \"{name}\" would overlap partition \"{}\"",
                                     s.name
                                 ),
-                            ));
-                        }
+                            ),
+                            datum_at("values", i),
+                        ));
                     }
                 }
             }
@@ -1372,5 +1513,42 @@ impl PgHandler {
             })
             .collect();
         Some((strat, attrs))
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    fn ends(values: &[i32]) -> Vec<End> {
+        values.iter().map(|v| End::Value(Bson::Int32(*v))).collect()
+    }
+
+    /// `partition_rbound_cmp`: the sign orders, the magnitude is the column
+    /// that decided, and over equal datums an upper bound is the smaller.
+    #[test]
+    fn rbound_cmp_reports_the_deciding_column() {
+        assert_eq!(rbound_cmp(&ends(&[1, 5]), true, &ends(&[1, 9]), true), -2);
+        assert_eq!(rbound_cmp(&ends(&[2, 5]), true, &ends(&[1, 9]), true), 1);
+        assert_eq!(rbound_cmp(&ends(&[1, 5]), true, &ends(&[1, 5]), true), 0);
+        assert_eq!(rbound_cmp(&ends(&[1, 5]), true, &ends(&[1, 5]), false), 2);
+        assert_eq!(rbound_cmp(&ends(&[1, 5]), false, &ends(&[1, 5]), true), -2);
+        // MINVALUE ends the comparison at its column.
+        let min = vec![End::Min, End::Min];
+        assert_eq!(rbound_cmp(&min, true, &ends(&[1, 5]), true), -1);
+        assert_eq!(rbound_cmp(&min, true, &min, true), 0);
+    }
+
+    /// `create_range_bounds` and `partition_range_bsearch` over [1, 5) and
+    /// [5, 9): three distinct bounds, the shared one an upper bound.
+    #[test]
+    fn range_bounds_search_finds_the_bound_at_or_below() {
+        let bounds = RangeBounds::new(vec![(ends(&[5]), ends(&[9])), (ends(&[1]), ends(&[5]))]);
+        assert_eq!(bounds.datums.len(), 3);
+        assert_eq!(bounds.indexes, vec![None, Some(1), Some(0), None]);
+        assert_eq!(bounds.search(&ends(&[0]), true).0, -1);
+        assert_eq!(bounds.search(&ends(&[1]), true), (0, 0));
+        assert_eq!(bounds.search(&ends(&[7]), true).0, 1);
+        assert_eq!(bounds.search(&ends(&[9]), true).0, 2);
     }
 }

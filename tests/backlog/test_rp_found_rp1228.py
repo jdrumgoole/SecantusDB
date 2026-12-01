@@ -361,9 +361,10 @@ def test_a_partition_keys_table_depends_on_its_collation(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1435")
+@pytest.mark.backlog_fixed("RP-1435")
 def test_a_bound_error_points_at_its_datum(dsn: str) -> None:
-    """`check_new_partition_bound` points at the datum; no position here."""
+    """`check_new_partition_bound` points at the datum; there was no
+    position."""
     answer = _run(
         dsn,
         [
@@ -387,9 +388,9 @@ def test_a_bound_error_points_at_its_datum(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1435")
+@pytest.mark.backlog_fixed("RP-1435")
 def test_a_checks_collation_conflict_points_at_the_clause(dsn: str) -> None:
-    """42P21 points at the second COLLATE; no position here."""
+    """42P21 points at the second COLLATE; there was no position."""
     q = 'create table p1228 (a text, check (a collate "C" < a collate "und-x-icu"))'
     assert _run(dsn, [q], full=True) == [
         (

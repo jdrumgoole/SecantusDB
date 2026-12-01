@@ -638,6 +638,31 @@ pub(crate) fn rewrite_expression(
     Ok(r.changed)
 }
 
+thread_local! {
+    /// Where, in a stored expression's own text, the COLLATE clause of the
+    /// last 42P21 [`rewrite_expression`] raised sits.
+    static STORED_COLLATE_LOCATION: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The location [`rewrite_expression`]'s last collation conflict recorded,
+/// consumed: an offset into the text it was given (`SELECT <expression>`).
+pub(crate) fn take_stored_collate_location() -> Option<i32> {
+    STORED_COLLATE_LOCATION.with(std::cell::Cell::take)
+}
+
+/// Every `COLLATE` clause's location under `node`, in the tree's order:
+/// the same order in an expression and in its deparsed text parsed again.
+pub(crate) fn collate_clause_locations(node: &pg_query::protobuf::Node) -> Vec<i32> {
+    let found = std::cell::RefCell::new(Vec::new());
+    crate::expr_any(node, &|n| {
+        if let Some(N::CollateClause(cc)) = n.node.as_ref() {
+            found.borrow_mut().push(cc.location);
+        }
+        false
+    });
+    found.into_inner()
+}
+
 fn column_enum(c: &Column) -> Option<(String, Vec<String>)> {
     let ty = c.extra.get_str("enum_type").unwrap_or(&c.pg_type);
     enum_labels(ty).map(|labels| (ty.to_string(), labels))
@@ -1030,16 +1055,20 @@ impl Rewriter<'_> {
             if let Some(other) = explicit.iter().find(|n| *n != first) {
                 // PostgreSQL's cursor is at the conflicting clause. A stored
                 // expression's locations are in its own text, not the
-                // statement's (RP-1435).
+                // statement's: the statement that wrote it maps this one
+                // back ([`take_stored_collate_location`]).
                 if let Some((_, loc)) = self
                     .collate_locations
                     .borrow()
                     .iter()
                     .rev()
                     .find(|(n, _)| n == *other)
-                    .filter(|_| !self.stored_expression)
                 {
-                    set_error_location(*loc);
+                    if self.stored_expression {
+                        STORED_COLLATE_LOCATION.with(|l| l.set(Some(*loc)));
+                    } else {
+                        set_error_location(*loc);
+                    }
                 }
                 return Err(Error::Sqlstate(
                     "42P21",

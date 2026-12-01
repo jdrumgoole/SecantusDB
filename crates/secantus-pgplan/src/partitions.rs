@@ -43,7 +43,34 @@ fn datum_sql(n: &pg_query::protobuf::Node) -> Result<String> {
     }
 }
 
-/// A `FOR VALUES` / `DEFAULT` clause as a catalog document.
+/// The key under which [`bound_document`] records where the clause and its
+/// datums were written. It is for the statement's own errors and never
+/// reaches the catalog: `prepare_partition` takes it out.
+pub const BOUND_LOCATIONS: &str = "locations";
+
+/// Where one bound datum was written: a `PartitionRangeDatum`'s own
+/// location, an expression's `exprLocation` otherwise; -1 when unknown.
+fn datum_location(n: &pg_query::protobuf::Node) -> i32 {
+    match n.node.as_ref() {
+        Some(N::PartitionRangeDatum(d)) => d.location,
+        // `exprLocation` of a cast is its leftmost part, the type's name
+        // included: `date '2024-01-10'` is reported at `date`.
+        Some(N::TypeCast(tc)) => [
+            tc.arg.as_deref().map_or(-1, datum_location),
+            tc.type_name.as_ref().map_or(-1, |t| t.location),
+            tc.location,
+        ]
+        .into_iter()
+        .filter(|l| *l >= 0)
+        .min()
+        .unwrap_or(-1),
+        _ => crate::expr_location(n).unwrap_or(-1),
+    }
+}
+
+/// A `FOR VALUES` / `DEFAULT` clause as a catalog document, with the parse
+/// locations `check_new_partition_bound` points its errors at under
+/// [`BOUND_LOCATIONS`]: the clause's (`spec`) and each datum's, by field.
 pub fn bound_document(b: &pg_query::protobuf::PartitionBoundSpec) -> Result<Document> {
     let list = |nodes: &[pg_query::protobuf::Node]| -> Result<Vec<Bson>> {
         nodes
@@ -51,17 +78,40 @@ pub fn bound_document(b: &pg_query::protobuf::PartitionBoundSpec) -> Result<Docu
             .map(|n| datum_sql(n).map(Bson::String))
             .collect()
     };
+    let at = |nodes: &[pg_query::protobuf::Node]| -> Vec<Bson> {
+        nodes
+            .iter()
+            .map(|n| Bson::Int32(datum_location(n)))
+            .collect()
+    };
     if b.is_default {
-        return Ok(bson::doc! {"kind": "default"});
+        return Ok(bson::doc! {
+            "kind": "default",
+            BOUND_LOCATIONS: {"spec": b.location},
+        });
     }
     match b.strategy.as_str() {
         "r" => Ok(bson::doc! {
             "kind": "range",
             "from": list(&b.lowerdatums)?,
             "to": list(&b.upperdatums)?,
+            BOUND_LOCATIONS: {
+                "spec": b.location,
+                "from": at(&b.lowerdatums),
+                "to": at(&b.upperdatums),
+            },
         }),
-        "l" => Ok(bson::doc! {"kind": "list", "values": list(&b.listdatums)?}),
-        "h" => Ok(bson::doc! {"kind": "hash", "modulus": b.modulus, "remainder": b.remainder}),
+        "l" => Ok(bson::doc! {
+            "kind": "list",
+            "values": list(&b.listdatums)?,
+            BOUND_LOCATIONS: {"spec": b.location, "values": at(&b.listdatums)},
+        }),
+        "h" => Ok(bson::doc! {
+            "kind": "hash",
+            "modulus": b.modulus,
+            "remainder": b.remainder,
+            BOUND_LOCATIONS: {"spec": b.location},
+        }),
         _ => Err(Error::Unsupported("this partition bound".into())),
     }
 }
