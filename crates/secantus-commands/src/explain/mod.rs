@@ -341,6 +341,7 @@ pub(crate) fn plans_table_scan(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -429,6 +430,7 @@ pub(crate) fn bucket_access(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -1102,7 +1104,8 @@ impl plan::Whole for Held<'_> {
 }
 
 /// The plan for one command over one collection; `sbe`: the query is a
-/// pipeline's front mongod runs in SBE ([`front_runs_in_sbe`]).
+/// pipeline's front mongod runs in SBE ([`front_runs_in_sbe`]);
+/// `no_fields`: and its group reads no field ([`shape_counts_keys`]).
 fn plan_for(
     s: &Shape,
     canonical: &Document,
@@ -1110,6 +1113,7 @@ fn plan_for(
     t: &Target,
     ctx: &CommandContext,
     sbe: bool,
+    no_fields: bool,
 ) -> Result<(Node, Vec<plan::Ranked>), CommandError> {
     let ns = format!("{}.{}", ctx.db_name, s.coll);
     if !t.exists {
@@ -1248,6 +1252,7 @@ fn plan_for(
         show_record_id: s.show_record_id,
         batch_size: s.batch_size.is_some(),
         keys_only: false,
+        no_fields,
         wanted: None,
         sbe,
         implies: &implies,
@@ -1583,7 +1588,7 @@ fn distinct_group(
         cached_ran: Default::default(),
     };
     let grouped = distinct_group_with(s, collation, &t.catalog, Some(&trial), |asked| {
-        plan_for(asked, canonical, collation, t, ctx, false)
+        plan_for(asked, canonical, collation, t, ctx, false, false)
     })?;
     whole.check()?;
     Ok(grouped)
@@ -1643,6 +1648,7 @@ pub(crate) fn distinct_group_read(
             show_record_id: false,
             batch_size: false,
             keys_only: false,
+            no_fields: false,
             wanted: None,
             sbe: false,
             implies: &implied,
@@ -2774,9 +2780,10 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         }
         None => {
             let sbe = front_runs_in_sbe(storage, &db, s, collation.as_ref(), &r.pipeline);
+            let no_fields = shape_counts_keys(storage, &db, s, collation.as_ref(), &r.pipeline);
             (
                 s,
-                plan_for(s, &canonical, collation.as_ref(), &t, ctx, sbe)?,
+                plan_for(s, &canonical, collation.as_ref(), &t, ctx, sbe, no_fields)?,
             )
         }
     };
@@ -2859,7 +2866,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 find_fetch_seek(&plan)
             } else if s.skip == 0 && s.limit == 0 {
                 (tried.len() <= 1)
-                    .then(|| count_seek(&plan))
+                    .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
                     .flatten()
                     .or_else(|| fetch_seek(&plan))
             } else {
@@ -3297,8 +3304,12 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     // `{a: null}` over `a_1` is a `COUNT_SCAN` of `[null, null]`).
     let null_only = filter.as_ref().is_none_or(|f| {
         f.len() == 1
-            && f.get_document(field)
-                .is_ok_and(|e| e.len() == 1 && matches!(e.get("$eq"), Some(Bson::Null)))
+            && f.get_document(field).is_ok_and(|e| {
+                e.len() == 1
+                    && ["$eq", "$gte", "$lte"]
+                        .iter()
+                        .any(|op| matches!(e.get(op), Some(Bson::Null)))
+            })
     });
     if !null_only {
         return None;
@@ -3308,7 +3319,30 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::CountScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, None, false)
+    index_seek(ix, described, None, false).filter(|s| s.intervals.len() == 1)
+}
+
+/// The bare `IXSCAN` mongod 8.2.11 plans for a group that reads no field
+/// over an index scan of several points that decides the whole query
+/// (RM-862): no `FETCH`, and no `COUNT_SCAN`, which reads one interval.
+/// Built for the indexes [`count_seek`] serves.
+fn points_seek(plan: &Node) -> Option<sbe::Seek> {
+    let Node::Fetch {
+        filter: None,
+        input,
+    } = plan
+    else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !seekable(ix) {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    index_seek(ix, described, None, false).filter(|s| s.intervals.len() > 1)
 }
 
 /// A single-field index's eligibility for an `ixseek` that nothing is
@@ -3460,7 +3494,7 @@ fn index_seek(
     let seeks = ix.bounds[..points]
         .iter()
         .try_fold(1_usize, |n, list| n.checked_mul(list.len()))?;
-    if seeks > MAX_SEEKS || (!fetched && seeks != 1) {
+    if seeks > MAX_SEEKS {
         return None;
     }
     // The bounds are ascending whatever the direction: a descending field

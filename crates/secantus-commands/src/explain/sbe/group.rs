@@ -235,14 +235,16 @@ pub(crate) struct Seek {
     pub index: String,
     /// The index's key pattern, as the plan's environment prints it.
     pub key_pattern: String,
-    /// The `COUNT_SCAN` (or, under a fetch, `IXSCAN`) node of `queryPlan`,
+    /// The `COUNT_SCAN` (or, under a fetch or of several points, `IXSCAN`)
+    /// node of `queryPlan`,
     /// less its stage and node id.
     pub described: Document,
     /// The filter of the `FETCH` over the index scan, when the documents
     /// are fetched (RM-695): `None` for a `COUNT_SCAN`.
     pub fetch_filter: Option<Document>,
     /// The documents are fetched (a `FETCH` over the `IXSCAN`, with or
-    /// without a filter of its own): `false` for a `COUNT_SCAN`.
+    /// without a filter of its own): `false` for a `COUNT_SCAN` and for a
+    /// bare `IXSCAN` of several points.
     pub fetched: bool,
     /// For a `find` (RM-543), whether its skip is planned under the
     /// `FETCH`, over the `IXSCAN` (a `FETCH` with no filter); `None` for
@@ -250,7 +252,7 @@ pub(crate) struct Seek {
     /// `find`'s, which fetches nothing, is always under its projection.
     pub skip_under: Option<bool>,
     /// Every interval's low and high seek keys, in the index's order:
-    /// `low` / `high` alone, or more than one under a fetch (RM-831).
+    /// `low` / `high` alone, or several points (RM-831, RM-862).
     pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -297,25 +299,25 @@ pub(super) fn scan(
         if front.filter.is_some() || skip > 0 || limit > 0 || !fields.is_empty() {
             return None;
         }
+        let several = interval_slots(seek, slots);
         let record_id = slots.next();
-        let mut query_plan = doc! { "stage": "COUNT_SCAN", "planNodeId": 1 };
+        // A `COUNT_SCAN` reads one interval; several points stay an
+        // `IXSCAN` (RM-862).
+        let stage = if several.is_some() {
+            "IXSCAN"
+        } else {
+            "COUNT_SCAN"
+        };
+        let mut query_plan = doc! { "stage": stage, "planNodeId": 1 };
         query_plan.extend(seek.described.clone());
+        let mut env = Vec::new();
+        let root = index_seeks(seek, uuid, several, record_id, None, vec![], &mut env);
         return Some(Scanned {
-            root: Stage::IxSeek {
-                node: 1,
-                record_id,
-                low: seek.low.clone(),
-                high: seek.high.clone(),
-                keys: seek.keys.clone(),
-                index: seek.index.clone(),
-                uuid: uuid.to_string(),
-                fetch: None,
-                columns: vec![],
-            },
+            root,
             // No record is read: nothing may ask for `$$ROOT`.
             record: 0,
             fields: vec![],
-            env: vec![],
+            env,
             query_plan,
         });
     }

@@ -24,12 +24,12 @@ def test_count_on_a_view_over_range_intervals_runs_ixscan_generic(
         )
 
 
-@pytest.mark.backlog("RM-862")
+@pytest.mark.backlog_fixed("RM-862")
 def test_count_drops_a_null_in_from_the_fetch_filter(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 plans `count` with `IS_COUNT`: `{b: {$in: [1, null]}}`
     over `b_-1` (not multikey) is answered by the index, so the `FETCH`
-    filters on the view's `a` alone; this server keeps the `$in` in the
-    fetch's filter too."""
+    filters on the view's `a` alone; this server kept the `$in` in the
+    fetch's filter too. Fixed 2026-12-01."""
     q = {"b": {"$in": [1, None]}}
     assert _view_count_over_an_index(rust_mongo, q) == _view_count_over_an_index(mongod, q)
 

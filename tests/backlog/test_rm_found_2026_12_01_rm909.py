@@ -166,13 +166,13 @@ def test_a_sparse_dotted_multikey_index_holds_mongods_keys(rust_mongo: Any, mong
     assert _explain(rust_mongo, command)[1:] == _explain(mongod, command)[1:]
 
 
-@pytest.mark.backlog("RM-994")
+@pytest.mark.backlog_fixed("RM-994")
 @pytest.mark.parametrize("q", [{"a": None}, {"a": {"$in": [None, 3]}}])
 def test_a_count_of_null_over_a_multikey_index_fetches_nothing(
     rust_mongo: Any, mongod: Any, q: dict
 ) -> None:
     """mongod 8.2.11 counts null from a multikey index's keys alone; this
-    server fetches each document and rechecks it."""
+    server fetched each document and rechecked it. Fixed 2026-12-01."""
     for client in (rust_mongo, mongod):
         _fill(client, ARRAYS, [("a", 1)])
     assert _count(rust_mongo, q) == _count(mongod, q)

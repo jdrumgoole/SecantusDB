@@ -199,6 +199,10 @@ pub(crate) struct Query<'a> {
     pub batch_size: bool,
     /// The command reads index keys only (`count`).
     pub keys_only: bool,
+    /// The query is a pipeline's front whose group reads no field of its
+    /// documents: its bounds are as tight as a `count`'s, though it is
+    /// planned and tried as a `find` (measured 8.2.11, RM-862).
+    pub no_fields: bool,
     /// A field the command wants from the index itself (`distinct`'s key).
     pub wanted: Option<&'a str>,
     /// Whether the query implies an index's partial filter.
@@ -770,7 +774,8 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             sparse: index.sparse || wildcard_path.is_some(),
             collated,
             plain_strings: index.collation.is_none(),
-            keys_only: q.keys_only,
+            keys_only: (q.keys_only || q.no_fields)
+                && super::bounds::keys_decide_null(field, multikey),
         };
         let mut list: Option<Vec<Interval>> = None;
         for leaf in leaves.iter().filter(|l| l.path == field) {
@@ -2090,7 +2095,11 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                     sparse: ix.sparse,
                     collated,
                     plain_strings: ix.collation.is_none(),
-                    keys_only: q.keys_only,
+                    keys_only: q.keys_only
+                        && super::bounds::keys_decide_null(
+                            field,
+                            !ix.multikey_paths[pos].is_empty(),
+                        ),
                 };
                 let mut bounded = false;
                 for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
