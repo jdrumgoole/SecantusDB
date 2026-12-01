@@ -551,7 +551,8 @@ fn value_type(v: &Bson) -> &'static str {
 /// How many command ids a statement other than a row write consumes in
 /// PostgreSQL 15.19, measured inside a transaction block: the catalog
 /// changes a DDL statement makes advance the command counter as many times
-/// as its steps do. A statement this table does not list counts one.
+/// as its steps do. A statement this table does not list counts one, and
+/// one that counts its own steps (`counts_its_steps`) none here.
 fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
     use secantus_pgplan::Statement as S;
     match stmt {
@@ -562,7 +563,6 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
         | S::SetOp(_)
         | S::JoinRows(_)
         | S::CteScan(_)
-        | S::Truncate { .. }
         | S::Set { .. }
         | S::SetLocal { .. }
         | S::SetDefault { .. }
@@ -587,16 +587,30 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
         // What these run counts for itself.
         S::Explain { .. } | S::SqlExecute { .. } | S::Call { .. } | S::Do { .. } => 0,
         S::Maintenance { command, .. } if command == "CHECKPOINT" => 0,
-        S::CreateTable(def, _) => {
-            let serials = def.columns.iter().filter(|c| c.sequence.is_some()).count() as u32;
-            let pk = def.columns.iter().any(|c| c.pk);
-            1 + if pk { 2 } else { 0 } + 4 * serials
-        }
-        S::CreateIndex(_) => 2,
         S::CreateView { .. } => 2,
-        S::DropTable(_) => 3,
+        _ if counts_its_steps(stmt) => 0,
         _ => 1,
     }
+}
+
+/// The statements whose catalog changes move the command counter where
+/// they are made (`command_counter.rs`), and so need no count here: only
+/// the increment that ends them.
+pub(crate) fn counts_its_steps(stmt: &secantus_pgplan::Statement) -> bool {
+    use secantus_pgplan::Statement as S;
+    matches!(
+        stmt,
+        S::CreateTable(..)
+            | S::CreateTableAs { .. }
+            | S::CreateSequence { .. }
+            | S::CreateIndex(_)
+            | S::Truncate { .. }
+            | S::DropTable(_)
+            | S::DropView { .. }
+            | S::DropMatView { .. }
+            | S::DropSequence { .. }
+            | S::DropIndex { .. }
+    )
 }
 
 /// A row a DELETE removed, as the store's delete path reported it: its
@@ -1645,7 +1659,8 @@ impl PgHandler {
 /// The command ids a statement consumes: a row write (INSERT, UPDATE,
 /// DELETE, MERGE) one, whether or not it wrote a row
 /// (`ExecInitModifyTable` takes it), and so a SELECT that locks rows
-/// (`standard_ExecutorStart`); DDL its measured count. A COPY FROM
+/// (`standard_ExecutorStart`); DDL its measured count, or none here when
+/// it counts its steps as it makes them (`counts_its_steps`). A COPY FROM
 /// takes its one at CopyDone (`on_copy_done`): the statement returns at
 /// CopyInResponse, before any row loads, and advancing then stamped the
 /// rows with the NEXT statement's command id (RP-1069).

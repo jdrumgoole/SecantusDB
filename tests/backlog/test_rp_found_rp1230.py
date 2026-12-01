@@ -397,12 +397,12 @@ def test_a_transaction_takes_its_xid_at_its_first_change(wire: Wire) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1419")
+@pytest.mark.backlog_fixed("RP-1419")
 def test_ddl_takes_the_command_ids_its_steps_do(wire: Wire) -> None:
     """The `cmin` of a row written after each statement in its block, on
     PostgreSQL 15.19: one for each `CommandCounterIncrement` the statement
-    made. Here most DDL counts one, whatever it makes, and a MERGE and
-    CREATE TABLE AS count a write of their own twice."""
+    made. Most DDL counted one, whatever it made, and a MERGE and CREATE
+    TABLE AS counted a write of their own twice."""
     merge = (
         "merge into e1230 using (select 1 as x) s on s.x = a "
         "when not matched then insert values (1)"
@@ -419,6 +419,179 @@ def test_ddl_takes_the_command_ids_its_steps_do(wire: Wire) -> None:
         merge: "1",
     }
     wire.run("create table if not exists e1230 (a int)")
+    got = {}
+    for sql in expected:
+        wire.run("begin", sql)
+        got[sql] = wire.value("insert into t1230 values (1) returning cmin")
+        wire.run("rollback")
+    assert got == expected
+
+
+_SETUP_1419 = [
+    "create table c1419_e (a int)",
+    "create table c1419_p (a int primary key)",
+    "create table c1419_fk (a int references c1419_p)",
+    "create table c1419_q (a int primary key)",
+    "create table c1419_x (a int, b text)",
+    "create table c1419_kx (a text primary key)",
+    "create table c1419_w (a int)",
+    "insert into c1419_w values (1)",
+    "create index c1419_wi on c1419_w (a)",
+    "create table c1419_ck (a int check (a > 0), b int default 5)",
+    "create table c1419_sr (a serial)",
+    "create table c1419_id (a int generated always as identity)",
+    "create table c1419_pp (a int) partition by range (a)",
+    "create table c1419_ppc partition of c1419_pp for values from (10) to (20)",
+    "create table c1419_pi (a int) partition by range (a)",
+    "create index on c1419_pi (a)",
+    "create view c1419_v as select a from c1419_e",
+    "create view c1419_v2 as select a from c1419_v",
+    "create sequence c1419_s",
+    "create materialized view c1419_m as select 'x'::text as a",
+    "create function c1419_f() returns trigger language plpgsql as 'begin return new; end'",
+    "create table c1419_tg (a int)",
+    "create trigger c1419_t before insert on c1419_tg for each row execute function c1419_f()",
+]
+
+_MERGE_1419 = "merge into c1419_e using (select g as x from generate_series(1, 3) g) s on s.x = a "
+
+# Statement (or statements, `; ` between) -> the `cmin` of the row written
+# next in its block, on PostgreSQL 15.20.
+_COMMAND_IDS_1419: dict[str, int] = {
+    # DefineRelation's steps.
+    "create table d1419 (a int)": 1,
+    "create table d1419 (a int not null, b varchar(10))": 1,
+    "create table d1419 (a int, b text)": 5,
+    "create table d1419 (a int primary key)": 3,
+    "create table d1419 (a int unique, b int unique)": 5,
+    "create table d1419 (a text primary key)": 7,
+    "create table d1419 (a int check (a > 0))": 2,
+    "create table d1419 (a int default 3)": 2,
+    "create table d1419 (a int default 3, b int default 4, check (a > 0), check (b > 0))": 3,
+    "create table d1419 (a int, b int generated always as (a + 1) stored)": 2,
+    "create table d1419 (a serial)": 5,
+    "create table d1419 (a serial, b serial)": 8,
+    "create table d1419 (a serial primary key, b text default 'x')": 11,
+    "create table d1419 (a int generated always as identity)": 4,
+    "create table d1419 (a int, exclude using btree (a with =))": 3,
+    "create table d1419 (like c1419_x)": 5,
+    "create table if not exists c1419_e (a int)": 0,
+    # Inheritance and partitioning.
+    "create table d1419 () inherits (c1419_e)": 2,
+    "create table d1419 () inherits (c1419_x)": 6,
+    "create table d1419 () inherits (c1419_ck)": 3,
+    "create table d1419 (c int default 1, check (c > 0)) inherits (c1419_ck)": 4,
+    "create table d1419 (a int) partition by range (a)": 2,
+    "create table d1419 (a int primary key) partition by range (a)": 4,
+    "create table d1419 partition of c1419_pp for values from (1) to (2)": 3,
+    "create table d1419 partition of c1419_pi for values from (1) to (2)": 4,
+    "create table d1419 partition of c1419_pi (a default 3) for values from (1) to (2)": 5,
+    # A FOREIGN KEY: to a table with triggers, to one without, to itself.
+    "create table d1419 (a int references c1419_p)": 6,
+    "create table d1419 (a int references c1419_p, b int references c1419_p)": 10,
+    "create table d1419 (a int references c1419_q)": 7,
+    "create table d1419 (a int references c1419_q, b text)": 11,
+    "create table d1419 (a int primary key, b int references d1419, c int references d1419)": 12,
+    "create table d1419 (a int references c1419_p check (a > 0) default 3)": 8,
+    # The session's first temp relation makes its namespace.
+    "create temp table d1419 (a int)": 3,
+    "create temp table d1419 (a int); create temp table e1419 (a int)": 4,
+    "create temp sequence d1419": 4,
+    # CREATE TABLE AS and materialized views.
+    "create table d1419 as select 1 as a": 2,
+    "create table d1419 as select 1 as a where false": 2,
+    "create table d1419 as select 'x'::text as a": 6,
+    "create table d1419 as select 1 as a with no data": 1,
+    "create table if not exists c1419_e as select 1 as a": 0,
+    "select 1 as a into d1419": 2,
+    "create materialized view d1419 as select 1 as a": 4,
+    "create materialized view d1419 as select 1 as a where false": 4,
+    "create materialized view d1419 as select 'x'::text as a": 8,
+    "create materialized view d1419 as select 1 as a with no data": 2,
+    # Sequences and indexes.
+    "create sequence d1419": 2,
+    "create sequence d1419 owned by c1419_e.a": 2,
+    "create sequence if not exists c1419_s": 0,
+    "create index on c1419_w (a)": 2,
+    "create index if not exists c1419_wi on c1419_w (a)": 0,
+    # TRUNCATE: a new relfilenode, or in place.
+    "truncate c1419_e": 1,
+    "truncate c1419_w": 3,
+    "truncate c1419_x": 4,
+    "truncate c1419_kx": 6,
+    "truncate c1419_e, c1419_w": 4,
+    "truncate c1419_sr restart identity": 2,
+    "truncate c1419_pp": 1,
+    "truncate c1419_ppc": 1,
+    "truncate c1419_p cascade": 4,
+    "truncate c1419_e; truncate c1419_e": 1,
+    "truncate c1419_x; truncate c1419_x": 5,
+    "create table n1419 (a text primary key); truncate n1419": 9,
+    "create table n1419 (a int primary key); savepoint s; truncate n1419": 6,
+    # MERGE is one command.
+    _MERGE_1419 + "when not matched then insert values (s.x)": 1,
+    _MERGE_1419 + "when matched then delete": 1,
+    "merge into c1419_w using (select 1 as x) s on s.x = a when matched then update set a = 2": 1,
+    # DROP: one for each object that goes.
+    "drop table c1419_e cascade": 11,
+    "drop table c1419_q": 5,
+    "drop table c1419_x": 5,
+    "drop table c1419_kx": 7,
+    "drop table c1419_w": 4,
+    "drop table c1419_ck": 5,
+    "drop table c1419_sr": 5,
+    "drop table c1419_id": 4,
+    "drop table c1419_fk": 8,
+    "drop table c1419_p cascade": 10,
+    "drop table c1419_pp": 6,
+    "drop table c1419_ppc": 3,
+    "drop table c1419_tg": 4,
+    "drop table c1419_q, c1419_x": 10,
+    "drop table if exists nosuch1419": 0,
+    "drop table if exists nosuch1419, c1419_q": 5,
+    "drop view c1419_v2": 4,
+    "drop view c1419_v cascade": 8,
+    "drop view if exists nosuch1419": 0,
+    "drop materialized view c1419_m": 6,
+    "drop sequence c1419_s": 1,
+    "drop index c1419_wi": 1,
+}
+
+
+@pytest.mark.backlog_fixed("RP-1419")
+def test_each_ddl_step_moves_the_command_counter(wire: Wire) -> None:
+    """The command ids DDL consumes, over the steps tablecmds.c, heap.c and
+    dependency.c make: every catalog change uses the current id, and an
+    increment after an unused one moves nothing. Measured on a private
+    PostgreSQL 15.20 cluster holding the same objects."""
+    for sql in _SETUP_1419:
+        assert wire.run(sql) == [], sql
+    got = {}
+    for sql in _COMMAND_IDS_1419:
+        wire.run("begin", *sql.split("; "))
+        got[sql] = wire.value("insert into t1230 values (1) returning cmin")
+        wire.run("rollback")
+    assert got == {sql: str(n) for sql, n in _COMMAND_IDS_1419.items()}
+
+
+@pytest.mark.backlog("RP-1734")
+def test_alter_and_refresh_take_the_command_ids_their_steps_do(wire: Wire) -> None:
+    """The `cmin` of a row written after each statement in its block, on
+    PostgreSQL 15.20. Here ALTER TABLE counts one whatever it makes, and
+    REFRESH MATERIALIZED VIEW and CREATE OR REPLACE VIEW two."""
+    expected = {
+        "alter table r1734 add column b text": "5",
+        "alter table r1734 add column b int default 1": "3",
+        "alter table r1734 add primary key (a)": "3",
+        "alter table r1734 alter column a type bigint": "6",
+        "refresh materialized view rm1734": "6",
+        "create or replace view rv1734 as select 1 as a, 2 as b": "3",
+    }
+    wire.run(
+        "create table r1734 (a int)",
+        "create materialized view rm1734 as select 1 as a",
+        "create view rv1734 as select 1 as a",
+    )
     got = {}
     for sql in expected:
         wire.run("begin", sql)
