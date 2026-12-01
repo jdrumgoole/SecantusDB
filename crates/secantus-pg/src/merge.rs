@@ -79,7 +79,11 @@ impl PgHandler {
         let not_matched = self.run_sql_rows(&m.not_matched_sql, &m.params)?;
         let host = PlHost { h: self };
         let run = |sql: &str, params: &[Bson]| -> PgWireResult<u64> {
-            crate::plpgsql_fn::Host::execute(&host, sql, params, &[]).map_err(|e| {
+            // Every row a MERGE writes is of its one command (RP-1419).
+            crate::command_counter::held(|| {
+                crate::plpgsql_fn::Host::execute(&host, sql, params, &[])
+            })
+            .map_err(|e| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
                 PgWireError::UserError(Box::new(info))

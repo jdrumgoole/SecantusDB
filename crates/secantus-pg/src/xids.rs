@@ -713,6 +713,32 @@ pub fn advance_command(storage: &Arc<Storage>, pid: i32, n: u32) {
     }
 }
 
+/// A catalog change of `pid`'s transaction is stamped with its current
+/// command id, which is then used (`GetCurrentCommandId(true)`).
+pub fn use_command(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = all.get_mut(&key(storage)) {
+        c.commands.entry(pid).or_insert((0, false)).1 = true;
+    }
+}
+
+/// `CommandCounterIncrement`: `pid`'s transaction moves to its next
+/// command id if something used the current one, and stays otherwise.
+/// Whether it moved.
+pub fn increment_command(storage: &Arc<Storage>, pid: i32) -> bool {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = all.get_mut(&key(storage)) else {
+        return false;
+    };
+    let entry = c.commands.entry(pid).or_insert((0, false));
+    if !entry.1 {
+        return false;
+    }
+    entry.0 += 1;
+    entry.1 = false;
+    true
+}
+
 /// `pid`'s snapshot as `GetSnapshotData` would take it now: `(xmin, xmax,
 /// xip)`, the session's own xid not among them.
 pub fn snapshot_of(storage: &Arc<Storage>, pid: i32) -> (u64, u64, Vec<u64>) {

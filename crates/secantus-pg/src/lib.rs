@@ -55,6 +55,7 @@ mod catalog_reads;
 mod catcache;
 mod client_messages;
 mod collations;
+mod command_counter;
 mod composite_alter;
 mod config_views;
 mod conversions;
@@ -8006,6 +8007,19 @@ impl PgHandler {
                 .len();
             self.marks.note_fresh_table(table, depth);
         }
+    }
+
+    /// Did this subtransaction create or truncate `table`?
+    fn fresh_in_block(&self, table: &str) -> bool {
+        self.in_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self.marks.is_fresh_table(
+                table,
+                self.savepoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+            )
     }
 
     /// COPY FREEZE's precondition (`CopyFrom`): the table was created or
@@ -19526,6 +19540,9 @@ impl PgHandler {
     }
 
     fn delete_view(&self, name: &str) -> PgWireResult<()> {
+        // `deleteOneObject` for each of the view, its rule, its row type
+        // and that type's array (RP-1419).
+        self.catalog_steps(4);
         // Its INSTEAD OF (and statement) triggers go with it.
         self.drop_table_triggers(name)?;
         self.storage
@@ -20425,6 +20442,9 @@ impl PgHandler {
                 format!("relation \"{name}\" already exists"),
             ))));
         }
+        // `index_create`, then `index_build`: an IF NOT EXISTS that found
+        // the index takes neither (RP-1419).
+        self.catalog_steps(2);
         self.check_index_classes(&name, &ci.opclasses, ci.unique)?;
         if !ci.expressions.is_empty() {
             return self.create_expression_index(&def, &name, &ci);
@@ -31324,6 +31344,9 @@ impl PgHandler {
     /// A materialized view's definition and the relation holding its rows.
     fn drop_matview_relation(&self, name: &str, max_rows: usize) -> PgWireResult<()> {
         self.delete_type_doc(Self::MATVIEW_COLLECTION, name)?;
+        // Its rule is an object of its own; the DROP TABLE below counts
+        // the rest (RP-1419).
+        self.catalog_steps(1);
         // The DROP TABLE below walks what reads the relation again: the
         // readers this statement has just dropped must be gone from the
         // catalog it reads, not still in the cached copy.
@@ -46017,7 +46040,12 @@ impl PgHandler {
             } => Some(table.clone()),
             _ => None,
         };
-        let command_ids = heap::command_ids(&stmt);
+        let command_ids = if command_counter::take_held() {
+            0
+        } else {
+            heap::command_ids(&stmt)
+        };
+        let counts_its_steps = heap::counts_its_steps(&stmt);
         let closes = Self::row_write(&stmt);
         let explains = matches!(stmt, Statement::Explain { .. });
         // The heap a row write reads and leaves (RP-069, RP-193): the pages
@@ -46061,6 +46089,11 @@ impl PgHandler {
         }
         // The command ids it consumed (`cmin` / `cmax`, RP-069).
         if out.is_ok() {
+            // What ends a statement that counted its own steps increments
+            // the counter once more, if a step used the last id (RP-1419).
+            if counts_its_steps {
+                self.cci();
+            }
             xids::advance_command(
                 &self.storage,
                 self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
@@ -46335,6 +46368,7 @@ impl PgHandler {
                     return Err(Self::system_column_collision(&c.name));
                 }
                 self.note_fresh_in_block(&def.name);
+                let makes_temp_namespace = def.temp && !self.temp_namespace_made();
                 // An identity column's sequence options: taken out of the
                 // column so they are not stored with the table.
                 let identity_options: HashMap<String, Document> = def
@@ -46573,6 +46607,12 @@ impl PgHandler {
                 }
                 // Its constraints' indexes, built over no rows (RP-196).
                 self.btree_built(&name, &[])?;
+                if makes_temp_namespace {
+                    self.temp_namespace_steps();
+                }
+                if let Some(def) = self.lookup(&name) {
+                    self.create_table_steps(&def)?;
+                }
                 Ok(vec![Response::Execution(Tag::new("CREATE TABLE"))])
             }
 
@@ -46718,6 +46758,11 @@ impl PgHandler {
                     Vec::new()
                 };
                 self.execute(Statement::CreateTable(def, false), max_rows)?;
+                // A materialized view's rule (`StoreViewQuery`), and then
+                // `SetMatViewPopulatedState` when it is filled.
+                if matview_sql.is_some() {
+                    self.catalog_steps(if with_data { 2 } else { 1 });
+                }
                 if !with_data {
                     if let Some(sql) = &matview_sql {
                         let trees = self.new_matview_trees(&table);
@@ -46764,6 +46809,10 @@ impl PgHandler {
                     );
                     self.bulk_insert(&table, None);
                     filled?;
+                } else {
+                    // `intorel_startup` takes the command id its rows would
+                    // be written with, whether or not any comes.
+                    self.catalog_steps(1);
                 }
                 // Recorded after the fill: the rows go in through the INSERT
                 // path, which refuses a materialized view.
@@ -49021,7 +49070,9 @@ impl PgHandler {
                 }
                 // A sequence makes no type, but its name is checked as one.
                 self.check_new_relation_type_name(&name)?;
-                let _ = temp;
+                if temp && !self.temp_namespace_made() {
+                    self.temp_namespace_steps();
+                }
                 let mut doc = Self::new_sequence_doc(&name, &options)?;
                 doc.insert("oid", self.mint_global_oids(1)?);
                 doc.insert("owner", self.current_role_name());
@@ -49031,6 +49082,10 @@ impl PgHandler {
                 // (`'s'::regclass`, `pg_table_is_visible`).
                 self.note_uncommitted_type(SEQUENCE_COLLECTION, &name, Some(doc));
                 self.note_txn_sequence(&name);
+                // `DefineRelation`, then the `pg_sequence` row (and the
+                // OWNED BY dependency, in the same command).
+                self.catalog_steps(1);
+                self.catalog_write();
                 Ok(vec![Response::Execution(Tag::new("CREATE SEQUENCE"))])
             }
 
@@ -49110,6 +49165,7 @@ impl PgHandler {
                         ))));
                     }
                     self.drop_sequence_storage(name, "could not drop the sequence")?;
+                    self.catalog_steps(1);
                     self.note_uncommitted_type(SEQUENCE_COLLECTION, name, None);
                     self.note_txn_sequence(name);
                     self.drop_object_acl("sequence", name)?;
@@ -51807,6 +51863,7 @@ impl PgHandler {
                         .drop_index(self.db(), &def.name, name)
                         .map_err(|e| Self::storage_err("could not drop the index", e))?;
                     self.index_catalog_written();
+                    self.catalog_steps(1);
                     if expression {
                         self.clear_expr_field(&def.name, &Self::expression_index_field(name))?;
                     }
@@ -51938,6 +51995,8 @@ impl PgHandler {
                                     self.lookup(&child.name).unwrap_or_else(|| child.clone());
                                 def.foreign_keys.retain(|f| f.name != fk.name);
                                 self.rewrite_catalog(&child.name, &def)?;
+                                // The constraint and its four RI triggers.
+                                self.catalog_steps(5);
                             }
                             for d in views.iter().rev() {
                                 self.drop_rule_dependent(d, max_rows)?;
@@ -51974,6 +52033,7 @@ impl PgHandler {
                             format!("table \"{table}\" does not exist"),
                         ))));
                     };
+                    self.drop_table_steps(&def)?;
                     // Its triggers go with it, and its statistics objects and
                     // publication memberships.
                     self.drop_table_triggers(table)?;
@@ -54615,6 +54675,9 @@ impl PgHandler {
                 cascade,
             } => {
                 let tables = self.truncate_set(&tables, cascade)?;
+                // Which of them this subtransaction made or truncated
+                // already: those are emptied in place.
+                let in_place: Vec<bool> = tables.iter().map(|t| self.fresh_in_block(t)).collect();
                 for table in &tables {
                     self.fire_statement_triggers(table, "BEFORE", "TRUNCATE")?;
                     self.note_fresh_in_block(table);
@@ -54645,6 +54708,25 @@ impl PgHandler {
                         )
                     })
                     .map_err(|e| Self::storage_err("could not truncate", e))?;
+                }
+                for (table, in_place) in tables.iter().zip(&in_place) {
+                    let Some(def) = self.lookup(table) else {
+                        continue;
+                    };
+                    if !partition::is_partitioned(&def) {
+                        self.truncate_steps(&def, *in_place);
+                        continue;
+                    }
+                    // A partitioned table has no storage: its partitions
+                    // are what is truncated.
+                    for leaf in self.leaf_partitions(table)? {
+                        if tables.contains(&leaf) {
+                            continue;
+                        }
+                        if let Some(leaf_def) = self.lookup(&leaf) {
+                            self.truncate_steps(&leaf_def, self.fresh_in_block(&leaf));
+                        }
+                    }
                 }
                 if restart_identity {
                     self.restart_owned_sequences(&tables)?;
@@ -54736,6 +54818,8 @@ impl PgHandler {
                 let start = doc.get("start").and_then(bson_i64).unwrap_or(1);
                 self.note_txn_sequence(seq);
                 self.write_sequence_state(&doc, start, false, "could not restart the sequence")?;
+                // `ResetSequence` gives it a new relfilenode.
+                self.catalog_steps(1);
             }
         }
         Ok(())

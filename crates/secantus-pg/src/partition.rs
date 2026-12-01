@@ -1064,10 +1064,13 @@ impl PgHandler {
     pub(crate) fn delete_partition_rows(&self, part: &TableDef) -> PgWireResult<()> {
         let root = self.partition_root(part);
         let cond = self.partition_path_condition(part)?;
-        self.internal_sql(&format!(
-            "DELETE FROM {} WHERE {cond}",
-            secantus_pgplan::schemas::key_sql(&root.name)
-        ))
+        // A step of the DROP or TRUNCATE, not a command of its own.
+        crate::command_counter::held(|| {
+            self.internal_sql(&format!(
+                "DELETE FROM {} WHERE {cond}",
+                secantus_pgplan::schemas::key_sql(&root.name)
+            ))
+        })
     }
 
     /// `docs` (stored under `from`'s fields) as rows of `to`: the values
