@@ -3928,14 +3928,13 @@ fn apply_storage_stage(
 /// does.
 pub(crate) const COLLECTIONLESS_COLL: &str = "$cmd.aggregate";
 
-/// `$lookup` — join a foreign collection in. Mirrors `aggregate._stage_lookup`:
-/// simple `localField`/`foreignField` equality join (array-aware), or the
-/// `let` + `pipeline` form (each outer doc binds `let` vars, then runs the
-/// sub-pipeline over the candidate foreign docs). The simple form drives a
-/// per-outer-doc index probe (`Storage::find`) when the foreign collection has a
-/// leading-field index on `foreignField` — matching the Python server's result
-/// *and order* — and otherwise materialises the foreign collection and hash-joins
-/// (also the pipeline-form path).
+/// `$lookup` — join a foreign collection in: the `localField` /
+/// `foreignField` form, whose query for each outer document is
+/// [`lookup_filter`], or the `let` + `pipeline` form (each outer doc binds
+/// `let` vars, then runs the sub-pipeline over the candidate foreign docs).
+/// With an index that leads with `foreignField`, the first form runs its
+/// query on the foreign collection for each outer document, so `as` is in
+/// index order. Otherwise the collection is read once and matched in memory.
 fn apply_lookup(
     spec: Option<&Bson>,
     docs: Vec<Document>,
@@ -4064,8 +4063,7 @@ fn apply_lookup(
             };
             let mut made = run(Vec::new(), source)?;
             if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
-                let lv = lookup_local_value(&doc, lf);
-                made.retain(|fd| lookup_match(lv.as_ref(), secantus_core::get_path(fd, ff)));
+                made = lookup_joined(&made, &lookup_filter(&doc, lf, ff), collation)?;
             }
             let joined = run(made, rest)?;
             lookup_budget(&joined, COLLECTIONLESS_COLL)?;
@@ -4096,20 +4094,16 @@ fn apply_lookup(
         }
     }
 
-    // Index-driven simple form: when there's no sub-pipeline, both fields are
-    // present, and the foreign collection has a leading-field index on
-    // `foreignField`, probe that index per outer doc via `Storage::find` (the
-    // picker lands it as an IXSCAN) instead of materialising the whole foreign
-    // collection and hash-joining. This mirrors the Python `_stage_lookup` path —
-    // and, crucially, makes the `as` array order match the Python server's (index
-    // order, not foreign-scan order), fixing a two-server divergence.
+    // Index-driven simple form: with no sub-pipeline and an index that leads
+    // with `foreignField`, each outer document's query runs on the foreign
+    // collection, and `as` is in the order it returns (index order).
     if sub_pipeline.is_none() {
         if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
             if foreign_field_has_leading_index(storage, db, from, ff)? {
                 let mut out = Vec::with_capacity(docs.len());
                 for doc in docs {
-                    let lv = lookup_local_value(&doc, lf);
-                    let joined = index_join_lookup(storage, db, from, ff, lv.as_ref())?;
+                    let filter = lookup_filter(&doc, lf, ff);
+                    let joined = collection_documents(storage, db, from, &filter, collation)?;
                     lookup_budget(&joined, from)?;
                     let mut new = doc;
                     set_field_path(
@@ -4161,12 +4155,7 @@ fn apply_lookup(
             let sub_vars = bind(&doc)?;
             let candidates: Vec<Document> = match (local_field, foreign_field) {
                 (Some(lf), Some(ff)) => {
-                    let lv = lookup_local_value(&doc, lf);
-                    foreign
-                        .iter()
-                        .filter(|fd| lookup_match(lv.as_ref(), secantus_core::get_path(fd, ff)))
-                        .cloned()
-                        .collect()
+                    lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
                 }
                 _ => foreign.clone(),
             };
@@ -4188,12 +4177,7 @@ fn apply_lookup(
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
             let ff = foreign_field
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
-            let lv = lookup_local_value(&doc, lf);
-            foreign
-                .iter()
-                .filter(|fd| lookup_match(lv.as_ref(), secantus_core::get_path(fd, ff)))
-                .cloned()
-                .collect()
+            lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
         };
         lookup_budget(&joined, from)?;
         let mut new = doc;
@@ -4228,25 +4212,6 @@ fn foreign_field_has_leading_index(
         }
     }
     Ok(false)
-}
-
-/// The foreign docs whose `foreign_field` matches `local_value`, via
-/// `Storage::find` (so the index picker decides IXSCAN vs COLLSCAN and returns
-/// them in index order — matching the Python `_index_join_lookup`). An array
-/// local value uses `$in` (empty array → no matches, short-circuited).
-fn index_join_lookup(
-    storage: &dyn crate::storage::Storage,
-    db: &str,
-    coll: &str,
-    foreign_field: &str,
-    local_value: Option<&Bson>,
-) -> Result<Vec<Document>, CommandError> {
-    let filter = match local_value {
-        // `lookup_local_value` has already read an empty array as null.
-        Some(Bson::Array(a)) => doc! { foreign_field: { "$in": a.clone() } },
-        other => doc! { foreign_field: other.cloned().unwrap_or(Bson::Null) },
-    };
-    collection_documents(storage, db, coll, &filter, None)
 }
 
 /// `$graphLookup` — recursive graph traversal of a foreign collection. Mirrors
@@ -4621,47 +4586,57 @@ pub(crate) fn set_field_path(doc: &mut Document, path: &str, value: Bson) {
     }
 }
 
-/// The value of `localField` a `$lookup` joins on. mongod builds its match
-/// from the values at the path, and when there are none -- the field is
-/// missing, or it is an empty array -- it matches null instead, so `[]` joins
-/// the foreign documents whose `foreignField` is missing, null or `[null]`
-/// (measured on 8.2.11, RM-529).
-pub(crate) fn lookup_local_value(doc: &Document, local_field: &str) -> Option<Bson> {
-    match secantus_core::get_path(doc, local_field) {
-        Some(Bson::Array(a)) if a.is_empty() => Some(Bson::Null),
-        other => other.cloned(),
-    }
-}
-
-/// `$lookup` equality with mongod's array-aware semantics: array↔array → any
-/// element equal; one side array → membership; else equality. A missing field
-/// is `Null`.
-fn lookup_match(local: Option<&Bson>, foreign: Option<&Bson>) -> bool {
-    let local = local.unwrap_or(&Bson::Null);
-    let foreign = foreign.unwrap_or(&Bson::Null);
-    match (local, foreign) {
-        (Bson::Array(la), Bson::Array(fa)) => {
-            la.iter().any(|le| fa.iter().any(|fe| lookup_eq(le, fe)))
-        }
-        (Bson::Array(la), f) => la.iter().any(|le| lookup_eq(le, f)),
-        (l, Bson::Array(fa)) => fa.iter().any(|fe| lookup_eq(l, fe)),
-        (l, f) => lookup_eq(l, f),
-    }
-}
-
-/// One pair under mongod's BSON equality. The derived `Bson ==` is
-/// structural, so `Int32(2)` and `Double(2.0)` differed, and so did
-/// `Decimal128("1.5")` and `Decimal128("1.500")`: a `localField` /
-/// `foreignField` join with no index on the foreign field matched none of
-/// them, where mongod 8.2.11 joins all three (measured 2026-09-19). The
-/// canonical order compares numerics by value and ranks NaN equal to NaN.
-fn lookup_eq(a: &Bson, b: &Bson) -> bool {
-    use secantus_core::order;
-    if order::is_comparable(a) && order::is_comparable(b) {
-        order::cmp(a, b) == std::cmp::Ordering::Equal
+/// The query a `$lookup` runs on its foreign collection for `doc`: mongod's
+/// `makeMatchStageFromInput`. `foreignField` is matched as any query matches
+/// a path, so it goes through arrays too. With no value at `localField` the
+/// join is on null, so an empty array joins what null joins (RM-529).
+///
+/// A regex joins an equal regex and a document with a `$`-prefixed key an
+/// equal document. `$in` would read the first as a pattern and refuse the
+/// second, so each value is then an `$eq` of its own (measured 8.2.11,
+/// RM-904).
+pub(crate) fn lookup_filter(doc: &Document, local_field: &str, foreign_field: &str) -> Document {
+    let mut values: Vec<Bson> = secantus_core::all_values_at_path(doc, local_field)
+        .into_iter()
+        .cloned()
+        .collect();
+    let literal = |v: &Bson| match v {
+        Bson::RegularExpression(_) => true,
+        Bson::Document(d) => d.keys().next().is_some_and(|k| k.starts_with('$')),
+        _ => false,
+    };
+    if values.len() <= 1 {
+        doc! { foreign_field: { "$eq": values.pop().unwrap_or(Bson::Null) } }
+    } else if values.iter().any(literal) {
+        let each: Vec<Bson> = values
+            .into_iter()
+            .map(|v| Bson::Document(doc! { foreign_field: { "$eq": v } }))
+            .collect();
+        doc! { "$or": each }
     } else {
-        a == b
+        doc! { foreign_field: { "$in": values } }
     }
+}
+
+/// The documents of `foreign` that `filter` (a [`lookup_filter`]) matches.
+fn lookup_joined(
+    foreign: &[Document],
+    filter: &Document,
+    collation: Option<&Collation>,
+) -> Result<Vec<Document>, CommandError> {
+    use secantus_core::query;
+    let in_sets = query::InSets::prepare(filter);
+    let _in_sets = query::InSetsGuard::install(&in_sets);
+    let vars = Vars::new();
+    let mut joined = Vec::new();
+    for doc in foreign {
+        let matched =
+            query::matches(doc, filter, &vars, collation).map_err(crate::ts_store::match_error)?;
+        if matched {
+            joined.push(doc.clone());
+        }
+    }
+    Ok(joined)
 }
 
 /// `$sample` — `{size: N}`. Random N-doc subset (whole set when N ≥ len).
@@ -4821,8 +4796,10 @@ pub(crate) fn collection_documents(
         );
     }
     if !crate::views::is_view(storage, db, coll) {
+        // A collation decides only what a filter matches.
+        let comparing = collation.filter(|_| !filter.is_empty());
         let found = storage
-            .find(db, coll, filter, None, None)
+            .find_collated(db, coll, filter, None, None, comparing, &Vars::new())
             .map_err(command_error)?;
         return decode_docs(crate::explain::order::in_clustered_order(
             storage, db, coll, collation, found,
@@ -7499,23 +7476,42 @@ mod malformed_pipeline_tests {
         .expect("a valid pipeline must not be rejected");
     }
 
+    fn joins(local: Document, path: &str, foreign: Document) -> bool {
+        let filter = lookup_filter(&local, path, "b");
+        !lookup_joined(&[foreign], &filter, None).unwrap().is_empty()
+    }
+
     /// An empty `localField` array joins what null joins -- a missing, null or
     /// `[null]` foreign field, never `[]` or a value -- as on mongod 8.2.11
     /// (RM-529).
     #[test]
     fn an_empty_local_array_joins_what_null_joins() {
-        let lv = lookup_local_value(&doc! {"arr": []}, "arr");
-        assert_eq!(lv, Some(Bson::Null));
-        let joins = |f: Option<Bson>| lookup_match(lv.as_ref(), f.as_ref());
-        assert!(joins(None));
-        assert!(joins(Some(Bson::Null)));
-        assert!(joins(Some(Bson::Array(vec![Bson::Null]))));
-        assert!(!joins(Some(Bson::Array(vec![]))));
-        assert!(!joins(Some(Bson::Int32(1))));
+        let empty = || doc! {"arr": []};
+        assert!(joins(empty(), "arr", doc! {}));
+        assert!(joins(empty(), "arr", doc! {"b": Bson::Null}));
+        assert!(joins(empty(), "arr", doc! {"b": [Bson::Null]}));
+        assert!(!joins(empty(), "arr", doc! {"b": []}));
+        assert!(!joins(empty(), "arr", doc! {"b": 1}));
         // A non-empty array still joins element by element.
-        let lv = lookup_local_value(&doc! {"arr": [1]}, "arr");
-        assert!(lookup_match(lv.as_ref(), Some(&Bson::Int32(1))));
-        assert!(!lookup_match(lv.as_ref(), Some(&Bson::Null)));
+        assert!(joins(doc! {"arr": [1]}, "arr", doc! {"b": 1}));
+        assert!(!joins(doc! {"arr": [1]}, "arr", doc! {"b": Bson::Null}));
+    }
+
+    /// A value `$in` would read as a pattern or an operator joins its equal,
+    /// alone or among others, as on mongod 8.2.11 (RM-904).
+    #[test]
+    fn a_regex_or_dollar_document_joins_its_equal() {
+        let regex = Bson::RegularExpression(bson::Regex {
+            pattern: "^a".into(),
+            options: String::new(),
+        });
+        for value in [regex, bson::bson!({"$x": 1})] {
+            for local in [value.clone(), Bson::Array(vec![value.clone(), 1.into()])] {
+                let local = doc! {"a": local};
+                assert!(joins(local.clone(), "a", doc! {"b": value.clone()}));
+                assert!(!joins(local, "a", doc! {"b": "abc"}));
+            }
+        }
     }
 
     /// `$lookup` is read before its fields are checked, in mongod 8.2.11's

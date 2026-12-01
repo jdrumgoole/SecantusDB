@@ -385,6 +385,51 @@ pub fn get_path_values<'a>(doc: &'a Document, path: &str) -> (Vec<&'a Bson>, boo
     (current, descended)
 }
 
+/// mongod's `document_path_support::visitAllValuesAtPath`, the values a
+/// `$lookup` joins its `localField` on: the documents in an array are
+/// walked (an array in an array is not), a value that is an array gives its
+/// elements, and a missing one gives nothing.
+///
+/// Unlike [`get_path_values`], a canonical index after the first component
+/// is ONLY a position over an array, never also an element's field name; and
+/// a run of them goes through nested arrays. `00` is a field name.
+pub fn all_values_at_path<'a>(doc: &'a Document, path: &str) -> Vec<&'a Bson> {
+    fn walk<'a>(doc: &'a Document, parts: &[&str], out: &mut Vec<&'a Bson>) {
+        let Some((field, mut rest)) = parts.split_first() else {
+            return;
+        };
+        let Some(mut value) = doc.get(field) else {
+            return;
+        };
+        while let (Bson::Array(items), Some(index)) =
+            (value, rest.first().and_then(|p| index_component(p)))
+        {
+            let Some(item) = items.get(index) else {
+                return;
+            };
+            value = item;
+            rest = &rest[1..];
+        }
+        match value {
+            Bson::Array(items) if rest.is_empty() => out.extend(items),
+            _ if rest.is_empty() => out.push(value),
+            Bson::Array(items) => {
+                for item in items {
+                    if let Bson::Document(d) = item {
+                        walk(d, rest, out);
+                    }
+                }
+            }
+            Bson::Document(d) => walk(d, rest, out),
+            _ => {}
+        }
+    }
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut out = Vec::new();
+    walk(doc, &parts, &mut out);
+    out
+}
+
 /// What stops `path` from being created against `doc`, or `None` if it can be:
 /// `(container_key, container_value, field)`, where `field` is the component
 /// that cannot be created. mongod refuses these with `PathNotViable` (28).
@@ -528,6 +573,40 @@ fn unset_in_bson(cur: &mut Bson, parts: &[&str]) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod all_values_at_path_tests {
+    use super::all_values_at_path;
+    use bson::{bson, doc, Bson};
+
+    /// Each answer is what a `$lookup` joined on on mongod 8.2.11 (RM-904).
+    #[test]
+    fn reads_the_values_a_lookup_joins_on() {
+        let cases = [
+            (
+                bson!([{"y": 1}, {}, 5, {"y": [2, [3]]}]),
+                "w.y",
+                bson!([1, 2, [3]]),
+            ),
+            (bson!([[{"y": 1}]]), "w.y", bson!([])),
+            (bson!([[{"y": 1}]]), "w.0.y", bson!([1])),
+            (bson!([[[1]]]), "w.0", bson!([[1]])),
+            (bson!([{"y": [1, 2]}]), "w.y.0", bson!([1])),
+            (bson!([{"00": 2}, 5]), "w.00", bson!([2])),
+            (bson!([{"1": 2}]), "w.1", bson!([])),
+            (bson!({"0": 1}), "w.0", bson!([1])),
+            (bson!([]), "w", bson!([])),
+        ];
+        for (value, path, expected) in cases {
+            let doc = doc! {"w": value};
+            let found: Vec<Bson> = all_values_at_path(&doc, path)
+                .into_iter()
+                .cloned()
+                .collect();
+            assert_eq!(Bson::Array(found), expected, "{path} of {doc}");
+        }
     }
 }
 
