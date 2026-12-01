@@ -2416,17 +2416,6 @@ What is left, all on the RUST MongoDB server:
       Found 2026-12-01 working RM-862.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_several_points_reads_no_document
       Backlog-ID: RM-1019
-- [ ] **An `executionStats` explain of `count` on a view writes the plan
-      cache.** mongod 8.2.11 leaves `$planCacheStats` empty after it (a
-      real `count` caches its plan on both servers); this server stores
-      the plan its trial chose, active, so a later explain of the same
-      shape reports a rejected plan as `isCached: true`. An `aggregate`
-      explain of `{$match: {b: {$in: [0, "x", 2]}, a: {$gt: 30}}}, {$count:
-      "n"}` run twice shows it too. Found 2026-11-29 working RM-831 (why
-      `tests/mongod_live/test_sbe_fetch_explain.py` has no mixed-type
-      `$in` case).
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_explain_of_count_on_a_view_writes_no_plan_cache_entry
-      Backlog-ID: RM-863
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its

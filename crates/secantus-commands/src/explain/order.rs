@@ -855,6 +855,12 @@ fn cacheable(q: &Query) -> bool {
 
 impl plan::CacheHook for ReadCache<'_> {
     fn lookup(&self, q: &Query) -> Option<plan::Lookup> {
+        // An explained query is not one mongod caches (`shouldCacheQuery`):
+        // what `explain` runs neither follows an active plan nor leaves an
+        // entry. Its trial still runs, for the plan and for its errors.
+        if is_uncounted() {
+            return None;
+        }
         let top = *q.canonical == self.canonical;
         // A rooted `$or`'s branch, which the subplanner plans and caches
         // as a query of its own.
@@ -2116,7 +2122,8 @@ thread_local! {
     static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` without counting the indexes its plans read.
+/// Run `f` without counting the indexes its plans read, and without
+/// consulting or writing the plan cache.
 pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

@@ -1868,6 +1868,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // read took the skip and limit itself.
     let mut examined: Option<(i64, i64)> = None;
     let mut paged = false;
+    let mut planned = false;
     // Its stages (`execStats`, RM-359), and whether it read the record count.
     let mut stages: Option<Document> = None;
     // The plan a stream ran, which a trial may have chosen (RM-939).
@@ -2014,6 +2015,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 },
                 skip,
                 limit.abs(),
+                &mut planned,
             )
             .map_err(|e| {
                 crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
@@ -2059,30 +2061,33 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     };
     if view_on.is_none() {
-        // mongod plans the count's query, through its plan cache.
-        crate::explain::order::through_cache(
-            ctx.storage()?,
-            &crate::explain::order::Ask {
-                db: &ctx.db_name,
-                coll: &coll,
-                filter: &filter,
-                sort: None,
-                hint: argtypes::given_hint(doc),
-                collation: collation.as_ref(),
-                vars: &Vars::new(),
-                limit: 0,
-                asked: crate::near::Asked {
-                    skip,
-                    limit: limit.abs(),
-                    cached: true,
-                    ..Default::default()
+        // mongod plans the count's query once, through its plan cache: a
+        // second time would make the first's entry active.
+        if !planned {
+            crate::explain::order::through_cache(
+                ctx.storage()?,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: &coll,
+                    filter: &filter,
+                    sort: None,
+                    hint: argtypes::given_hint(doc),
+                    collation: collation.as_ref(),
+                    vars: &Vars::new(),
+                    limit: 0,
+                    asked: crate::near::Asked {
+                        skip,
+                        limit: limit.abs(),
+                        cached: true,
+                        ..Default::default()
+                    },
                 },
-            },
-            true,
-        )
-        .map_err(|e| {
-            crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
-        })?;
+                true,
+            )
+            .map_err(|e| {
+                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+            })?;
+        }
         crate::explain::order::count_index_use(
             ctx.storage()?,
             &crate::explain::order::Ask {
@@ -2127,18 +2132,21 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// A `count` run as mongod's plan for it runs, when a stream can run it
 /// (RM-023): how many documents it counts after `skip`, up to `limit`, the
 /// keys and documents it examined, its stages (`execStats`, RM-359) and the
-/// plan's summary. `None`: count as before.
+/// plan's summary. `None`: count as before. `planned` is set once the query
+/// is planned, through the plan cache when its plans are contested.
 #[allow(clippy::type_complexity)]
 fn count_read(
     storage: &dyn crate::Storage,
     ask: &crate::explain::order::Ask,
     skip: i64,
     limit: i64,
+    planned: &mut bool,
 ) -> Result<Option<(i64, i64, i64, Option<Document>, Option<String>)>, StorageError> {
-    let planned = crate::explain::order::Planned::Count { skip, limit };
-    let Some(plan) = crate::explain::order::counted_plan(storage, ask, planned)? else {
+    let asked = crate::explain::order::Planned::Count { skip, limit };
+    let Some(plan) = crate::explain::order::counted_plan(storage, ask, asked)? else {
         return Ok(None);
     };
+    *planned = true;
     let input = match &plan {
         crate::explain::Node::Count(input) => input.as_ref(),
         _ => return Ok(None),
