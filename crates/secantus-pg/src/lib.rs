@@ -66,6 +66,7 @@ mod database_ddl;
 mod db_settings;
 mod default_acl;
 mod depend;
+mod dependency;
 mod distinct_set;
 mod do_block;
 mod drop_kind;
@@ -8138,10 +8139,12 @@ impl PgHandler {
             {
                 let e = PgWireError::UserError(info);
                 let map = self.string_map(sql);
-                Err(Self::restore_position(
+                let e = Self::restore_position(
                     self.column_hinted(Self::syntax_positioned(e, sql), sql),
                     map.as_ref(),
-                ))
+                );
+                self.debug_parser_relation_missing(&e, sql);
+                Err(e)
             }
             // A cancel (or a terminate) is the statement's answer, at once:
             // swallowed here, it was taken and lost, and the statement ran to
@@ -35014,12 +35017,14 @@ impl PgHandler {
                 }
             }
             A::DropColumn { name, if_exists } => {
-                if def.column(name).is_none() {
+                let Some(at) = def.columns.iter().position(|c| c.name == *name) else {
                     if *if_exists {
                         return Ok(None);
                     }
                     return Err(missing_column(name));
-                }
+                };
+                let column = i64::from(def.attnum(at));
+                self.report_auto_cascades(|| self.column_addresses(table, column))?;
             }
             A::SetDefault { column, .. }
             | A::SetNotNull { column, .. }
@@ -35059,6 +35064,7 @@ impl PgHandler {
                         format!("constraint \"{name}\" of relation \"{table}\" does not exist"),
                     ))));
                 }
+                self.report_auto_cascades(|| self.constraint_addresses(table, name))?;
                 // A foreign key over the key depends on its index
                 // (`reportDependentObjects`, 15.19).
                 let dependents = self.key_dependents(table, def, name)?;
@@ -38272,10 +38278,12 @@ impl PgHandler {
                     .collect()
             })
             .map_err(|e| {
-                Self::restore_position(
+                let e = Self::restore_position(
                     self.column_hinted(Self::positioned(e, query), query),
                     map.as_ref(),
-                )
+                );
+                self.debug_parser_relation_missing(&e, query);
+                e
             })
     }
 
@@ -46324,6 +46332,7 @@ impl PgHandler {
     }
 
     fn execute_inner(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
+        let _deletion = dependency::Deletion::enter(&stmt);
         self.execute_inner_keys(stmt, max_rows)
             .map_err(|e| self.unqualify_error(e))
     }
@@ -47276,6 +47285,7 @@ impl PgHandler {
                         ))));
                     }
                 }
+                self.report_auto_cascades(|| self.schema_addresses(&present))?;
                 // What each schema holds. The schemas are one deletion, as
                 // in PostgreSQL: one notice, or one refusal, naming the
                 // members of the last schema named first (measured on
@@ -48535,6 +48545,7 @@ impl PgHandler {
                 // over another is not a dependent of it (RP-607).
                 let domains = self.domains()?;
                 let targets: Vec<String> = found.iter().map(|t| t.key.clone()).collect();
+                self.report_auto_cascades(|| self.type_addresses(&targets))?;
                 if targets.len() > 1 {
                     self.drop_type_value_dependents(&targets, &targets, cascade)?;
                 }

@@ -162,7 +162,13 @@ impl PgHandler {
                 present.push(name.clone());
                 continue;
             }
-            match self.relation_kind(name)? {
+            let kind = self.relation_kind(name)?;
+            // The lookup is `RangeVarGetRelidExtended`'s with `missing_ok`,
+            // which reports the name it did not find.
+            if kind.is_none() {
+                self.debug_relation_missing(name, None);
+            }
+            match kind {
                 None if if_exists => self.notice(
                     "00000",
                     format!(
@@ -177,6 +183,8 @@ impl PgHandler {
                 Some(wrong) => return Err(drop_wrong_type(name, wrong, right)),
             }
         }
+        // `performMultipleDeletions`, once every name is found.
+        self.report_auto_cascades(|| self.relation_addresses(&present))?;
         Ok(present)
     }
 }

@@ -600,11 +600,11 @@ def test_alter_and_refresh_take_the_command_ids_their_steps_do(wire: Wire) -> No
     assert got == expected
 
 
-@pytest.mark.backlog("RP-1420")
+@pytest.mark.backlog_fixed("RP-1420")
 def test_the_backends_other_debug_messages(wire: Wire) -> None:
     """PostgreSQL 15.19 sends DROP TABLE's implicit drops at DEBUG2
     (`reportDependentObjects`), and, from an extended-protocol Parse, a
-    missing relation at DEBUG1 ahead of its error. Here neither."""
+    missing relation at DEBUG1 ahead of its error. Neither was sent."""
     wire.run("create table g1230 (a int)")
     wire.run("set client_min_messages = debug2")
     dropped = wire.run("drop table g1230")
@@ -619,6 +619,122 @@ def test_the_backends_other_debug_messages(wire: Wire) -> None:
             ("DEBUG", 'relation "nosuch1230" does not exist'),
             ("42P01", 'relation "nosuch1230" does not exist'),
         ],
+    )
+
+
+def _auto(*objects: str) -> list[object]:
+    return [("DEBUG", f"drop auto-cascades to {o}") for o in objects]
+
+
+# What each DROP sends at DEBUG2, on a private PostgreSQL 15.20 cluster
+# holding `_SETUP_1420`'s objects: the objects that go with the ones named,
+# in `reportDependentObjects`' order (the last one named first, each
+# object ahead of what depends on it, by oid).
+_SETUP_1420 = (
+    "create view v1420 as select 1 as a",
+    "create materialized view m1420 as select 1 as a",
+    "create table a1420 (a int)",
+    "create table b1420 (a int)",
+    "create type e1420 as enum ('a')",
+    "create domain d1420 as int check (value > 0)",
+    "create schema s1420",
+    "create table s1420.t (a int)",
+    "create table k1420 (a int primary key)",
+    "create table i1420 (a int generated always as identity)",
+    "create table p1420 (a int)",
+    "create table c1420 () inherits (p1420)",
+    "create sequence q1420",
+)
+_DROPS_1420: dict[str, list[object]] = {
+    "drop view v1420": _auto("type v1420", "type v1420[]", "rule _RETURN on view v1420"),
+    "drop materialized view m1420": _auto(
+        "type m1420", "type m1420[]", "rule _RETURN on materialized view m1420"
+    ),
+    "drop table a1420, b1420": _auto("type b1420", "type b1420[]", "type a1420", "type a1420[]"),
+    "drop type e1420": _auto("type e1420[]"),
+    "drop domain d1420": _auto("type d1420[]", "constraint d1420_check"),
+    "drop schema s1420 cascade": [
+        *_auto("type s1420.t", "type s1420.t[]"),
+        ("NOTICE", "drop cascades to table s1420.t"),
+    ],
+    "alter table k1420 drop constraint k1420_pkey": _auto("index k1420_pkey"),
+    "drop table i1420": _auto("sequence i1420_a_seq", "type i1420", "type i1420[]"),
+    # The report comes before the refusal.
+    "drop table p1420": [
+        *_auto("type p1420", "type p1420[]", "type c1420", "type c1420[]"),
+        ("2BP01", "cannot drop table p1420 because other objects depend on it"),
+    ],
+    "drop sequence q1420": [],
+}
+
+
+@pytest.mark.backlog_fixed("RP-1420")
+def test_a_drop_reports_what_goes_with_it(wire: Wire) -> None:
+    """`drop auto-cascades to X` for each object a DROP takes by an
+    automatic or internal dependency: `findDependentObjects`' walk of
+    `pg_depend`, reported once for the statement."""
+    assert wire.run(*_SETUP_1420) == []
+    wire.run("set client_min_messages = debug2")
+    assert {sql: list(wire.run(sql)) for sql in _DROPS_1420} == _DROPS_1420
+
+
+@pytest.mark.backlog_fixed("RP-1420")
+def test_a_lookup_that_may_miss_reports_the_relation(wire: Wire) -> None:
+    """`RangeVarGetRelidExtended` reports a relation it was asked for with
+    `missing_ok` at DEBUG1: a query's (`parserOpenTable` then raises the
+    error) and a DROP's (which raises its own, or skips). A `regclass`
+    literal and ALTER TABLE look theirs up without it. PostgreSQL 15.20."""
+    missing = ("DEBUG", 'relation "nosuch1420" does not exist')
+    error = ("42P01", 'relation "nosuch1420" does not exist')
+    expected: dict[str, list[object]] = {
+        "select * from nosuch1420": [missing, error],
+        "insert into nosuch1420 values (1)": [missing, error],
+        "drop table if exists nosuch1420": [
+            missing,
+            ("NOTICE", 'table "nosuch1420" does not exist, skipping'),
+        ],
+        "drop view nosuch1420": [missing, ("42P01", 'view "nosuch1420" does not exist')],
+        "select 'nosuch1420'::regclass": [error],
+        "alter table nosuch1420 add column b int": [error],
+    }
+    wire.run("set client_min_messages = debug1")
+    assert {sql: list(wire.run(sql)) for sql in expected} == expected
+
+
+@pytest.mark.backlog("RP-1420")
+def test_the_debug_messages_still_missing(wire: Wire) -> None:
+    """On PostgreSQL 15.20: an index build's three DEBUG1 lines;
+    `to_regclass`' report of the relation it did not find; the same report
+    for a statement a PL/pgSQL block runs; and a default ahead of the
+    constraint made after it among a DROP's objects. Here the first three
+    are not sent, and the default, whose oid is derived from its name,
+    comes last."""
+    wire.run("create table o1420 (a int default 1 check (a > 0))")
+    wire.run("set client_min_messages = debug1")
+    created = wire.run("create table h1420 (a int primary key)")
+    regclass = wire.run("select to_regclass('nosuch1420')")
+    nested = wire.run("do $$ begin perform * from nosuch1420; end $$")
+    wire.run("set client_min_messages = debug2")
+    ordered = wire.run("drop table o1420")
+    missing = ("DEBUG", 'relation "nosuch1420" does not exist')
+    assert (created, regclass, nested, ordered) == (
+        [
+            (
+                "DEBUG",
+                'CREATE TABLE / PRIMARY KEY will create implicit index "h1420_pkey" '
+                'for table "h1420"',
+            ),
+            ("DEBUG", 'building index "h1420_pkey" on table "h1420" serially'),
+            ("DEBUG", 'index "h1420_pkey" can safely use deduplication'),
+        ],
+        [missing],
+        [missing, ("42P01", 'relation "nosuch1420" does not exist')],
+        _auto(
+            "type o1420",
+            "type o1420[]",
+            "default value for column a of table o1420",
+            "constraint o1420_a_check on table o1420",
+        ),
     )
 
 

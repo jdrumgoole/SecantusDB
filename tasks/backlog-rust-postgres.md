@@ -4581,13 +4581,33 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_alter_and_refresh_take_the_command_ids_their_steps_do
       Backlog-ID: RP-1734
 
-- [ ] **The backend's own DEBUG messages are mostly missing.** The
-      transaction trace (DEBUG5) and the Parse and Bind messages (DEBUG2)
-      are sent; PostgreSQL 15.19 also sends, among others, DROP's implicit
-      drops at DEBUG2 (`drop auto-cascades to type t`, and one for `t[]`)
-      and a missing relation's `relation "x" does not exist` at DEBUG1
-      ahead of an extended-protocol Parse's 42P01.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_the_backends_other_debug_messages
+- [ ] **Some of the backend's own DEBUG messages are missing.** Sent: the
+      transaction trace (DEBUG5), the Parse and Bind messages (DEBUG2),
+      `RangeVarGetRelidExtended`'s `relation "x" does not exist` (DEBUG1)
+      for a query's relation and a DROP's, and `reportDependentObjects`'
+      `drop auto-cascades to X` (DEBUG2), from `findDependentObjects`'
+      walk of `pg_depend` (`dependency.rs`). Still different from
+      PostgreSQL 15.20:
+      - an index build's lines at DEBUG1 (`CREATE TABLE / PRIMARY KEY will
+        create implicit index "t_pkey" for table "t"`, `building index
+        "t_pkey" on table "t" serially`, `index "t_pkey" can safely use
+        deduplication`), a serial column's `CREATE TABLE will create
+        implicit sequence "t_a_seq" for serial column "t.a"`, and ALTER
+        TABLE's `verifying table "t"` are not sent;
+      - `to_regclass('nosuch')` and `ALTER TABLE IF EXISTS nosuch` report
+        the relation at DEBUG1 there and not here, and so does a statement
+        a PL/pgSQL block or function runs, with that statement as the
+        report's internal query and the block's CONTEXT;
+      - a DROP's objects are reported in oid order, and this server
+        derives the oids of defaults (`attrdef_oid`), of some constraints
+        and of the RI triggers from names, so those lines come out of
+        place (`drop table t` of `(a int default 1 check (a > 0))`: the
+        default after the constraint); a table's toast table and its
+        index are not reported, having no catalog rows (RP-1140);
+      - a DROP of a function, trigger, rule, policy, extension or any
+        other kind than a relation, type, domain or schema, or a column
+        or constraint of a table, does not run the walk.
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_the_debug_messages_still_missing
       Backlog-ID: RP-1420
 
 - [ ] **The DEBUG5 trace misses some moves of the transaction state.** On
@@ -6723,3 +6743,31 @@ C.UTF-8).
       does not exist`, as `s` has no columns.
       Verify: tests/backlog/test_rp_found_rp798.py::test_a_lateral_pg_stat_get_replication_slot
       Backlog-ID: RP-1712
+
+## Found while working RP-1420 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1420.py`.
+
+- [ ] **ALTER TABLE DROP COLUMN drops a column a view reads.** `create
+      view v as select a from t; alter table t drop column a` is 2BP01
+      `cannot drop column a of table t because other objects depend on
+      it` on PostgreSQL 15.20, DETAIL `view v depends on column a of
+      table t`, and the view still answers. Here the column goes and
+      `select * from v` is 42703 from then on; with CASCADE PostgreSQL
+      drops the view (`drop cascades to view v`). `dependency.rs`' walk
+      (RP-1420) already finds the view from the column: the targets it
+      reaches by a normal dependency are the ones to refuse or cascade
+      to, as `reportDependentObjects` does.
+      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_column_a_view_reads_is_not_dropped_without_cascade
+      Backlog-ID: RP-1739
+
+- [ ] **A dropped column's UNIQUE index stays in `pg_index`.** `create
+      table t (a int, c int unique); alter table t drop column c`: on
+      PostgreSQL 15.20 the constraint and its index go with the column
+      and `pg_index` has no row for the table. Here `pg_constraint` and
+      `pg_class` lose theirs and `pg_index` still lists `t_c_key`, so
+      `pg_depend` has the index depending on the table and a later DROP
+      TABLE reports `drop auto-cascades to index t_c_key`.
+      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_dropped_columns_index_leaves_pg_index
+      Backlog-ID: RP-1740

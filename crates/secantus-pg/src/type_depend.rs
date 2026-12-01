@@ -529,6 +529,7 @@ impl PgHandler {
             .into_iter()
             .map(|t| t.key)
             .collect();
+        self.report_auto_cascades(|| self.type_addresses(&found))?;
         for name in &found {
             self.drop_type_signature_dependents(name, cascade)?;
         }
