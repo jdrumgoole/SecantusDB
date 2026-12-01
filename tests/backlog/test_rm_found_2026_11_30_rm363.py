@@ -139,13 +139,13 @@ def test_a_time_series_group_names_its_plan_and_engine(
     assert answers[0] == answers[1]
 
 
-@pytest.mark.backlog("RM-939")
+@pytest.mark.backlog_fixed("RM-939")
 def test_a_contested_or_with_an_expr_names_each_branch_it_tried(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11's entry for an aggregate of an `$or` with an `$expr`
     says `IXSCAN { a: 1 }, IXSCAN { b: 1 }` (measured 2026-11-30). This
-    server says `IXSCAN { a: 1 }, IXSCAN { a: 1 }`."""
+    server said `IXSCAN { a: 1 }, IXSCAN { a: 1 }`."""
     answers = []
     for client in (rust_mongo, mongod):
         db = client[fresh("expr_or")]

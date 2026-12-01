@@ -357,7 +357,7 @@ fn build(
     // What the trial's winner returned in it is buffered when the command
     // runs, and the read goes on from there; the first buffer counts what
     // the trial examined.
-    let tried = trial.is_some();
+    let tried = trial.is_some() || crate::explain::order::subplanned(&plan);
     if let Some(trial) = trial {
         let _active = secantus_core::collation::activate(ask.collation);
         source
@@ -405,7 +405,8 @@ fn build(
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
-    // line and plan cache entry both name the trial's winner).
+    // line and plan cache entry both name the trial's winner), a rooted
+    // `$or`'s by its branches' winners, whose trials buffer nothing (RM-939).
     if tried {
         cursor.summary = crate::explain::summary::summary_of_plan(&plan, storage, ask.db, ask.coll);
     }

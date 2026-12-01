@@ -1621,6 +1621,10 @@ fn or_access_as(
         projection: None,
         hint: Hint::None,
         sbe: false,
+        // It plans a rooted `$or`'s branches as a `find`'s, a `distinct`'s
+        // included: each has its own trial, and the key asked for is no
+        // part of it (measured 8.2.11, 2026-12-01, RM-939).
+        wanted: q.wanted.filter(|_| !outer.is_empty()),
         ..q.clone()
     };
     // Per index, in catalog order: the single-predicate branches reading it,

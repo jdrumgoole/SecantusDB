@@ -361,6 +361,8 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     // Command `let` (visible to `$expr` in `query`) + `collation` apply to the
     // match. The subsequent update/delete is keyed by the matched doc's `_id`.
     let let_vars = crate::util::command_let_vars(doc.get("let"), ctx);
+    // mongod substitutes them before it plans a write's query too.
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
     // A time-series collection's one `findAndModify`, a `remove`: the first
