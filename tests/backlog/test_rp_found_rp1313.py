@@ -134,7 +134,7 @@ def test_a_symmetric_or_any_range_is_priced(dsn: str, where: str, top: str) -> N
     assert plan[0] == f"Seq Scan on a  {top}"
 
 
-@pytest.mark.backlog("RP-1592")
+@pytest.mark.backlog_fixed("RP-1592")
 def test_a_materialized_ctes_scan_prints_its_filter(dsn: str) -> None:
     plan = _explain(
         dsn,

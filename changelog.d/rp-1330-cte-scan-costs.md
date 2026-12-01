@@ -22,6 +22,9 @@ table.
   of a select that is its scan, and of a join over it, and draws the join
   PostgreSQL picks.
   Fixes RP-1330 (tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_two_cte_scans_is_a_merge_join, tests/backlog/test_rp_cte_scan.py::test_a_join_over_a_cte_scan_is_priced)
+- EXPLAIN of a materialized CTE prints the Filter of the scan inside it,
+  `Filter: (b >= 1900)` below the CTE's `Seq Scan`, as PostgreSQL does.
+  Fixes RP-1592 (tests/backlog/test_rp_found_rp1313.py::test_a_materialized_ctes_scan_prints_its_filter)
 
 #### Known gaps
 

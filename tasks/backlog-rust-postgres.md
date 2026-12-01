@@ -6424,13 +6424,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       Verify: tests/backlog/test_rp_found_rp1313.py::test_a_symmetric_or_any_range_is_priced
       Backlog-ID: RP-1591
 
-- [ ] **EXPLAIN leaves out the Filter of a materialized CTE's scan.** `with q as
-      materialized (select b from a where b >= 1900) select * from q`
-      prints the CTE's `Seq Scan on a` with nothing below it; 15.20 prints
-      `Filter: (b >= 1900)` there. Its costs are RP-1330's.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_materialized_ctes_scan_prints_its_filter
-      Backlog-ID: RP-1592
-
 - [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
       with a Bind value, `explain select b from t where c >= $1` prints
       the `Seq Scan` alone, priced; 15.20 prints the value below it,
