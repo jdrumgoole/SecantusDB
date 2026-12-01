@@ -60,6 +60,7 @@ pub(crate) use plan::{
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
 use secantus_core::query::bson_type_name;
+pub(crate) use shape::tailable_hint;
 use shape::{Kind, Shape};
 use std::sync::Arc;
 
@@ -257,6 +258,8 @@ pub(crate) enum TableScan {
     Unindexed,
     /// A `{$natural: ±1}` hint forces the scan.
     Natural,
+    /// The read is tailable, so it can be nothing else.
+    Tailable,
 }
 
 /// Whether `plan` reads the collection rather than an index.
@@ -2012,6 +2015,29 @@ fn query_fields(filter: &Document) -> Vec<String> {
     out
 }
 
+/// A tailable scan is never at its end, as a document may yet follow the
+/// last (`CollectionScan::isEOF`), nor is a stage above it but a LIMIT that
+/// returned all it may. A plan of no scan (EOF) ends as any other does.
+fn never_at_end(node: &Node, st: &mut Stats) {
+    if !scans_collection(node) {
+        return;
+    }
+    if let Some(w) = st.work.as_mut() {
+        w.eof = matches!(node, Node::Limit(n, _) if st.n_returned >= *n);
+    }
+    if let (
+        Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::Projection { input, .. }
+        | Node::ReturnKey(input)
+        | Node::SortKeyGenerator(input),
+        Some(child),
+    ) = (node, st.children.first_mut())
+    {
+        never_at_end(input, child);
+    }
+}
+
 /// A rejected plan's stages, saved once more as the trial ends.
 fn set_aside(st: &mut Stats) {
     if let Some(w) = st.work.as_mut() {
@@ -2757,7 +2783,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     if crate::notablescan::enabled(ctx) {
         let why = resolve_hint(s.hint.as_ref(), &t.catalog)
             .ok()
-            .and_then(|hint| table_scan(&plan, &hint));
+            .and_then(|hint| table_scan(&plan, &hint))
+            .map(|why| if s.tailable { TableScan::Tailable } else { why });
         let read = crate::notablescan::Read {
             coll: &s.coll,
             filter: &s.filter,
@@ -3115,6 +3142,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         }
         if !s.rest.is_empty() || union::nested() {
             cursor_yields(&mut run, cursor_pulled, &plan, &env, tried_works);
+        }
+        if s.tailable {
+            never_at_end(&plan, &mut run);
         }
         run
     });
@@ -4353,7 +4383,12 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         "find" => {
             let coll = collection(&inner, "find", &db)?;
             validate(crate::find::find, &dry(&inner, "find"), ctx)?;
-            let s = shape::find(&coll, &inner)?;
+            // `dry` left these out, and no plan need look at them.
+            crate::find::require_same_bounds(&inner)?;
+            crate::argtypes::require_natural_hint(crate::argtypes::given_hint(&inner))?;
+            let mut s = shape::find(&coll, &inner)?;
+            s.plan_tailable(ctx.storage()?, &db)
+                .map_err(command_error)?;
             note_views(ctx);
             s
         }

@@ -93,7 +93,7 @@ def test_a_tailable_near_is_refused(rust_mongo: Any, mongod: Any) -> None:
     assert _answers(rust_mongo, finds, plain_too=True) == want
 
 
-@pytest.mark.backlog("RM-950")
+@pytest.mark.backlog_fixed("RM-950")
 @pytest.mark.parametrize(
     "asked",
     [
@@ -108,7 +108,7 @@ def test_a_tailable_read_of_a_capped_collection_scans_it(
     rust_mongo: Any, mongod: Any, asked: dict
 ) -> None:
     """mongod reads it with a forward COLLSCAN whatever the query, ignoring
-    a hint, `min` and `max`; this server plans it as any other find."""
+    a hint, `min` and `max`; this server planned it as any other find."""
     find = {"find": "capped", "tailable": True, **asked}
     want = _answers(mongod, [find], plain_too=True)
     assert want[1] == mongo_answer(lambda: ["COLLSCAN", "forward"]), want

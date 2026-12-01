@@ -3548,16 +3548,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
 
 ## Found working RM-823, explain of a tailable find (2026-12-01)
 
-- [ ] **A tailable find of a capped collection is planned as any other
-      find.** mongod 8.2.11 reads it with a forward COLLSCAN whatever the
-      query: an `_id` point or range is a COLLSCAN, and a hint naming no
-      index, and `min` / `max` (with or without a hint), are ignored. This
-      server explains `EXPRESS_IXSCAN` or FETCH <- IXSCAN, and refuses the
-      hint (2) and the `min` without one (291) in the `find` as in its
-      explain (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm823.py::test_a_tailable_read_of_a_capped_collection_scans_it
-      Backlog-ID: RM-950
-
 - [ ] **Explain of a `$text` find names the dry run's collection.** On a
       collection with no text index, mongod 8.2.11 answers 27 "text index
       required for $text query", and for one that does not exist adds
@@ -3567,6 +3557,27 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       naming it, and this server's 168 (measured 2026-12-01).
       Verify: tests/backlog/test_rm_found_rm823.py::test_explain_of_a_text_find_names_its_own_collection
       Backlog-ID: RM-951
+
+## Found working RM-950, a tailable find's plan (2026-12-01)
+
+- [ ] **A tailable find ignores `returnKey` and `showRecordId`.** Of a
+      capped collection, mongod 8.2.11 answers `{returnKey: true}` with an
+      empty document for each match (its plan is a COLLSCAN, which has no
+      key) and `{showRecordId: true}` with each document's `$recordId`;
+      this server returns the documents alone. Its tailable reply is built
+      before either option is read (`find_body`), and the cursor's
+      producer (`TailableFindProducer`), which answers each `getMore`, has
+      neither (measured 2026-12-01 in the first batch).
+      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_heeds_return_key_and_show_record_id
+      Backlog-ID: RM-1008
+
+- [ ] **A tailable find's profile entry has no `keysExamined` or
+      `docsExamined`.** mongod 8.2.11 writes 0 and 5 for one that scans
+      five documents; this server leaves both out, as its count of what a
+      find examined is skipped for a tailable one (measured 2026-12-01).
+      Not established: what each `getMore` should count.
+      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_is_profiled_with_what_it_examined
+      Backlog-ID: RM-1009
 
 ## Found working RM-917, the works of a command's stages (2026-12-01)
 

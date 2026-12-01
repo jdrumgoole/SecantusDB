@@ -566,6 +566,7 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<(), CommandError> {
     ] {
         argtypes::require_bool_value(doc, field)?;
     }
+    require_same_bounds(doc)?;
     let tailable_asked = bool_field(doc, "tailable", false);
     if bool_field(doc, "awaitData", false) && !tailable_asked {
         return Err(CommandError::new(
@@ -602,6 +603,20 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<(), CommandError> {
     }
     argtypes::require_object(doc, "readConcern", "FindCommandRequest.readConcern")?;
     argtypes::require_hint(doc, "hint")
+}
+
+/// `min` and `max` name the same fields in the same order, whatever index
+/// (if any) they bound (`validateFindCommandRequest`; measured 8.2.11).
+pub(crate) fn require_same_bounds(doc: &Document) -> Result<(), CommandError> {
+    let bound = |field: &str| doc.get_document(field).ok().filter(|d| !d.is_empty());
+    match (bound("min"), bound("max")) {
+        (Some(min), Some(max)) if !min.keys().eq(max.keys()) => Err(CommandError::new(
+            51176,
+            "Location51176",
+            "min and max must have the same field names",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
@@ -791,6 +806,10 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         });
     }
 
+    // A tailable read is a scan of the collection whatever its hint, `min`
+    // and `max` (of a capped one: any other is refused below).
+    let tailable_hint = tailable.then(|| crate::explain::tailable_hint(hint));
+    let hint = tailable_hint.as_ref().or(hint);
     let read = crate::notablescan::Read {
         coll: &coll,
         filter: &filter,
@@ -820,8 +839,12 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         )
         .into_reply());
     }
-    read.check_hint(storage, &ctx.db_name)?;
-    crate::notablescan::check(ctx, &read)?;
+    if tailable {
+        crate::notablescan::check_tailable(ctx, &read)?;
+    } else {
+        read.check_hint(storage, &ctx.db_name)?;
+        crate::notablescan::check(ctx, &read)?;
+    }
 
     // A read that streams: its cursor reads on as `getMore` asks, from where
     // the last batch stopped (RM-080). The rest read whole, as before.
@@ -830,11 +853,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let min_doc = doc
         .get("min")
         .and_then(Bson::as_document)
-        .filter(|d| !d.is_empty());
+        .filter(|d| !d.is_empty() && !tailable);
     let max_doc = doc
         .get("max")
         .and_then(Bson::as_document)
-        .filter(|d| !d.is_empty());
+        .filter(|d| !d.is_empty() && !tailable);
     let min_max_key = if min_doc.is_some() || max_doc.is_some() {
         Some(check_min_max(
             min_doc,
@@ -907,7 +930,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // direction: that read keeps the order the store gives it. So does a
     // sort by a value that is not 1 or -1 (`-1.5`): mongod sorts by it and
     // does not read it from an index, and by here it has been made -1.
-    let bounded = doc.contains_key("min") || doc.contains_key("max");
+    let bounded = !tailable && (doc.contains_key("min") || doc.contains_key("max"));
     let inexact = matches!(doc.get("sort"), Some(Bson::Document(given))
         if !given.is_empty() && !crate::explain::order::plain_sort(given));
     let mut docs = if bounded || inexact {
