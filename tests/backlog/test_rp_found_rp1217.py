@@ -3,10 +3,10 @@ on a missing relation reported a position; fixed): the rule's relation lost
 its `public.` schema in the 42P01, and a missing schema was a 42P01 rather
 than 3F000 (RP-1359, fixed); an ON SELECT rule's `_RETURN` name was checked
 before its relation was found and its action's shape checked (RP-1360,
-fixed); a rule action's missing relation or column is not refused (RP-1361);
-a rule on a system catalog is accepted (RP-1362); and a `public.`-qualified
-missing relation loses its schema in every other statement's 42P01
-(RP-1363).
+fixed); a rule action's missing relation or column was not refused (RP-1361,
+fixed); a rule on a system catalog is accepted (RP-1362); and a
+`public.`-qualified missing relation loses its schema in every other
+statement's 42P01 (RP-1363).
 
 An answer is `(sqlstate, message, position)` for an error, or the command
 tag. Each statement runs in a transaction that is rolled back, after the
@@ -135,11 +135,12 @@ ACTION_NAMES = {
 }
 
 
-@pytest.mark.backlog("RP-1361")
+@pytest.mark.backlog_fixed("RP-1361")
 @pytest.mark.parametrize("query", list(ACTION_NAMES))
 def test_rule_action_missing_name_refused(dsn: str, query: str) -> None:
-    """An action naming a relation or column that does not exist is
-    refused when the rule is created, at the name."""
+    """An action naming a relation or column that does not exist was
+    accepted, or met the `_RETURN` name check first; it is refused when the
+    rule is created, at the name."""
     assert answer(dsn, query, *TABLES) == ACTION_NAMES[query]
 
 

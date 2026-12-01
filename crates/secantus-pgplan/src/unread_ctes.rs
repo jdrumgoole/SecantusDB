@@ -155,7 +155,7 @@ pub(crate) fn analyse_with(
                 return Err(Error::Sqlstate(
                     "42P01",
                     format!(
-                        "relation \"{t}\" does not exist\nHint: Use WITH RECURSIVE, or re-order the WITH items to remove forward references."
+                        "relation \"{t}\" does not exist\nDetail: There is a WITH item named \"{t}\", but it cannot be referenced from this part of the query.\nHint: Use WITH RECURSIVE, or re-order the WITH items to remove forward references."
                     ),
                 ));
             }

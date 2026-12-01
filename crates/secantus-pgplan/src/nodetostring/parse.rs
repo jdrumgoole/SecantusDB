@@ -93,6 +93,8 @@ pub(crate) struct ParseState {
     pub has_modifying_cte: bool,
     /// The INSERT/UPDATE/DELETE target's rtindex.
     pub target_rtindex: Option<i32>,
+    /// `p_future_ctes`: a non-recursive WITH's items not yet analysed.
+    pub future_ctes: Vec<String>,
     pub is_insert: bool,
     pub parent_cte_recursive: bool,
     /// `p_parent_cte`: the CTE whose query this level is, by its position
@@ -124,6 +126,7 @@ impl ParseState {
             has_sub_links: false,
             has_modifying_cte: false,
             target_rtindex: None,
+            future_ctes: Vec::new(),
             is_insert: false,
             parent_cte_recursive: false,
             parent_cte: None,
@@ -138,6 +141,9 @@ pub struct AnalysisContext<'a> {
     /// The namespaces of `search_path`, as written (pg_catalog is searched
     /// first when absent, as PostgreSQL's `recomputeNamespacePath` does).
     pub search_path: Vec<Oid>,
+    /// The session's temporary namespace (`myTempNamespace`), once it has
+    /// one: searched first unless the path names it.
+    pub temp_namespace: Option<Oid>,
     /// `allowSystemTableMods`, as initdb runs: a view may have an
     /// `anyarray` column (CHKATYPE_ANYARRAY).
     pub allow_system_table_mods: bool,
@@ -147,12 +153,23 @@ pub(crate) struct Analyzer<'a> {
     pub cat: &'a Catalog,
     /// `activeSearchPath`.
     pub path: Vec<Oid>,
+    /// `myTempNamespace`.
+    pub temp_namespace: Option<Oid>,
+    /// Whether a relation in it was opened (`isQueryUsingTempRelation`).
+    pub uses_temp: bool,
     pub levels: Vec<ParseState>,
 }
 
 impl<'a> Analyzer<'a> {
     pub fn new(ctx: &AnalysisContext<'a>) -> Self {
         let mut path = Vec::new();
+        // `recomputeNamespacePath`: the temporary namespace, then
+        // pg_catalog, each where the path does not place it.
+        if let Some(t) = ctx.temp_namespace {
+            if !ctx.search_path.contains(&t) {
+                path.push(t);
+            }
+        }
         if !ctx.search_path.contains(&PG_CATALOG_NAMESPACE) {
             path.push(PG_CATALOG_NAMESPACE);
         }
@@ -164,6 +181,8 @@ impl<'a> Analyzer<'a> {
         Analyzer {
             cat: ctx.catalog,
             path,
+            temp_namespace: ctx.temp_namespace,
+            uses_temp: false,
             levels: Vec::new(),
         }
     }
@@ -886,10 +905,12 @@ impl<'a> Analyzer<'a> {
                 self.analyze_cte(ctes[*i], base + pos)?;
             }
         } else {
+            self.ps().future_ctes = ctes.iter().map(|c| c.ctename.clone()).collect();
             for c in ctes {
                 // Not visible to its own query: it joins the list once
                 // analysed.
                 self.analyze_cte_detached(c, blank(c))?;
+                self.ps().future_ctes.remove(0);
             }
         }
         Ok(())
@@ -1580,6 +1601,13 @@ pub fn analyze_create_matview(
         return pg_error(
             "0A000",
             "materialized views must not use data-modifying statements in WITH",
+        );
+    }
+    // `isQueryUsingTempRelation`: every relation opened is in the query.
+    if a.uses_temp {
+        return pg_error(
+            "0A000",
+            "materialized views must not use temporary tables or views",
         );
     }
     let mut aliases = c

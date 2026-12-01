@@ -261,7 +261,11 @@ impl<'a> Analyzer<'a> {
                 );
             }
             if !found {
-                return unsupported("SELECT * with no tables specified is not valid");
+                return Err(AnalysisError::pg(
+                    "42601",
+                    "SELECT * with no tables specified is not valid",
+                )
+                .at(cref.location));
             }
             return Ok(out);
         }
@@ -270,14 +274,15 @@ impl<'a> Analyzer<'a> {
             [nsp, rel] => (Some(nsp.clone()), rel.clone()),
             [cat, nsp, rel] => {
                 if *cat != self.cat.data.database {
-                    return unsupported("cross-database references are not implemented");
+                    return Err(super::expr::cross_database(&cref.fields, cref.location));
                 }
                 (Some(nsp.clone()), rel.clone())
             }
-            _ => return unsupported("improper qualified name (too many dotted names)"),
+            _ => return Err(super::expr::too_many_names(&cref.fields, cref.location)),
         };
-        let Some((up, idx)) = self.refname_namespace_item(nsp.as_deref(), &rel)? else {
-            return unsupported(format!("missing FROM-clause entry for table \"{rel}\""));
+        let Some((up, idx)) = self.refname_namespace_item(nsp.as_deref(), &rel, cref.location)?
+        else {
+            return Err(self.error_missing_rte(nsp.as_deref(), &rel, cref.location));
         };
         self.expand_single_table(up, idx, cref.location, make_target_entry)
     }
@@ -925,7 +930,7 @@ impl<'a> Analyzer<'a> {
         also_source: bool,
         perms: u32,
     ) -> R<i32> {
-        let relid = self.range_var_get_relid(rv)?;
+        let relid = self.parser_open_table(rv)?;
         let alias = rv.alias.as_ref().map(super::relation::convert_alias);
         let ns = self.add_rte_for_relation_oid(relid, alias, 3, inh, false)?;
         let rtindex = ns.rtindex;
@@ -1011,19 +1016,31 @@ impl<'a> Analyzer<'a> {
             let attno = td
                 .iter()
                 .position(|a| !a.dropped && a.name == r.name)
-                .ok_or_else(|| {
-                    AnalysisError::new(format!("column \"{}\" of relation does not exist", r.name))
-                })?;
+                .ok_or_else(|| self.no_target_column(relid, r))?;
             if nums.contains(&(attno as i32 + 1)) {
-                return pg_error(
+                return Err(AnalysisError::pg(
                     "42701",
                     format!("column \"{}\" specified more than once", r.name),
-                );
+                )
+                .at(r.location));
             }
             names.push(r.name.clone());
             nums.push(attno as i32 + 1);
         }
         Ok((names, nums))
+    }
+
+    /// The target relation has no column of the name `r` assigns to.
+    fn no_target_column(&self, relid: Oid, r: &pb::ResTarget) -> AnalysisError {
+        let relname = self.cat.rel(relid).map_or("", |rel| rel.name.as_str());
+        AnalysisError::pg(
+            "42703",
+            format!(
+                "column \"{}\" of relation \"{relname}\" does not exist",
+                r.name
+            ),
+        )
+        .at(r.location)
     }
 
     /// `transformInsertRow`.
@@ -1076,6 +1093,7 @@ impl<'a> Analyzer<'a> {
             e => e,
         };
         let t = expr_type(self.cat, &expr);
+        let location = expr_location(&expr);
         let r = self.coerce_to_target_type(
             expr,
             t,
@@ -1096,6 +1114,7 @@ impl<'a> Analyzer<'a> {
                 ),
             )
             .with_hint("You will need to rewrite or cast the expression.")
+            .at(location)
         })
     }
 
@@ -1134,9 +1153,7 @@ impl<'a> Analyzer<'a> {
             let attno = td
                 .iter()
                 .position(|a| !a.dropped && a.name == r.name)
-                .ok_or_else(|| {
-                    AnalysisError::new(format!("column \"{}\" does not exist", r.name))
-                })? as i32
+                .ok_or_else(|| self.no_target_column(relid, r))? as i32
                 + 1;
             let e = t.expr.clone();
             t.expr = self.transform_assigned_expr(e, ExprKind::UpdateTarget, &r.name, attno)?;
@@ -1362,7 +1379,7 @@ impl<'a> Analyzer<'a> {
         };
         let found = match schema {
             Some(sc) => {
-                let nsp = self.cat.namespace_oid(sc).ok_or_else(|| {
+                let nsp = self.namespace_oid(sc).ok_or_else(|| {
                     AnalysisError::pg("3F000", format!("schema \"{sc}\" does not exist"))
                 })?;
                 self.cat
@@ -1371,12 +1388,12 @@ impl<'a> Analyzer<'a> {
                     .iter()
                     .find(|o| o.method == am && o.nsp == nsp && o.name == name)
             }
-            None => self.path.iter().find_map(|nsp| {
+            None => self.object_path().find_map(|nsp| {
                 self.cat
                     .data
                     .opclasses
                     .iter()
-                    .find(|o| o.method == am && o.nsp == *nsp && o.name == name)
+                    .find(|o| o.method == am && o.nsp == nsp && o.name == name)
             }),
         };
         found.map(|o| o.oid).ok_or_else(|| {
