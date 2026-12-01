@@ -2564,20 +2564,39 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
       Backlog-ID: RP-1617
 
-- [ ] **A comma chain whose class a WHERE constant fixes stays Hash
-      Joins beside an `=` over two tables that is not a column pair.**
-      `explain (costs off) select e.b from e, k, k k2 where e.a = k.a and
-      k2.a = e.a and e.a = 3 and e.b = lower(k.b)` (`e`, `k` analysed,
-      1000 rows) prints Hash Joins over Seq Scans here; PostgreSQL 15.20
-      (the reference on port 5415) prints RP-1105's Nested Loops, `Join
-      Filter: (e.b = lower(k.b))` on the lower join and `Index Cond: (a =
-      3)` on `k` and `k2`. The `=` makes an equivalence class of its own
-      (`process_equivalence`), a join clause the join search can hash or
-      merge on, so `chain_class_constant` takes a conjunct over two tables
-      only when it is no `=` (RP-1153): the plan this one gets is a
-      costed choice between the Nested Loop and a join on the clause.
+- [ ] **A chain whose class a WHERE constant fixes stays Hash Joins beside
+      a further equality a hash join wins, or one its class shares.** Beside
+      an equality of another class (`process_equivalence`) the plan is a
+      costed choice. Where each filtered scan returns one row it is
+      PostgreSQL's Nested Loops since 2026-12-01: no hash or merge join is
+      cheaper and every loop order costs the same, so the first one tried,
+      the written one, is kept (`chain_class_constant`,
+      `ChainConstant::join_where`). Left, all on a private PostgreSQL 15.20
+      cluster (`e`, `k` analysed, 1000 rows; `d` 500 rows a key, `d5` 10):
+      (1) over more rows the join on the clause can win: `select d.b from
+      d5 d, d5 d2, k where d.a = d2.a and k.a = d.a and d.a = 1 and d.b =
+      lower(d2.b)` is a Hash Join on `(d.b = lower(d2.b))` under the Nested
+      Loop to `k`; `from d, k, k k2 ... d.b = lower(k.b)` hashes too, but
+      under a loop whose outer is `k2`; over `d, d d2, k` a Merge Join
+      sorts both sides. This needs a search of the chain's join orders that
+      prices hash and merge joins on the clause (RP-1059 (5)), and a
+      drawing of the order it picks.
+      (2) two equalities of one member are one class, which restricts a
+      scan (`lower(e.b) = k.b and upper(e.b) = k.b`: `e`'s `Filter` gains
+      `(lower(b) = upper(b))`) and picks its best pair of members for each
+      join.
+      (3) a constant in the other class, or in an expression of the fixed
+      one (`e.a = k.a + 0`), restricts each member's scan and leaves no
+      join clause (`e.b = lower(k.b) and e.b = 'v3'`).
+      (4) the same equality in an ON (`join k on e.a = k.a and e.b =
+      lower(k.b)`).
+      Declined too, with no gap test: an operand an index could hold, whose
+      parameterized scan is not weighed; `=` over two types other than the
+      integers or the floats, or of a type not listed in
+      `mergejoinable_pair`; a volatile operand (a clause as written, no
+      class); and `= true` (`simplify_boolean_equality`).
       Found while working RP-1153.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join's class constant beside an expression equality]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose expression equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain hashed below its first table], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equality's member is fixed], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain with an expression equality in its on]
       Backlog-ID: RP-1316
 
 - [ ] **A three-table FROM with a comma item is drawn in the order the
