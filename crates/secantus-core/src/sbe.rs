@@ -241,7 +241,7 @@ fn projection_compatible(spec: &Document) -> bool {
 
 /// A projection value that is an inclusion or exclusion flag, or a
 /// sub-projection of flags.
-fn is_flag(v: &Bson) -> bool {
+pub fn is_flag(v: &Bson) -> bool {
     match v {
         Bson::Boolean(_)
         | Bson::Int32(_)
@@ -255,7 +255,8 @@ fn is_flag(v: &Bson) -> bool {
     }
 }
 
-fn falsy(v: &Bson) -> bool {
+/// Whether a projection value turns its field off.
+pub fn falsy(v: &Bson) -> bool {
     match v {
         Bson::Boolean(b) => !b,
         Bson::Int32(n) => *n == 0,

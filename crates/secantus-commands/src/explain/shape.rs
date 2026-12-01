@@ -358,9 +358,13 @@ fn keeps_count(stage: &Document) -> bool {
 /// Whether the query can take every stage in `ahead`, so a `$skip` or
 /// `$limit` pulled up behind them reaches it: its own paging, the
 /// `$match` / `$sort` it takes before any paging, and the stages that keep
-/// the count. A `$match` after a `$limit`, or an `$unwind`, ends it.
+/// the count. A `$match` after a `$limit`, or an `$unwind`, ends it, and so
+/// does a `$match` or `$sort` that stays behind a stage that keeps the
+/// count (measured 8.2.11, 2026-12-01: `[{$project: {b: 0}}, {$match: {b:
+/// null}}, {$project: {d: 0}}, {$limit: 2}]` lists the `$limit` last).
 fn query_ahead(ahead: &[Bson]) -> bool {
     let mut paged = false;
+    let mut reshaped = false;
     ahead.iter().all(|s| {
         let Some(d) = s.as_document() else {
             return false;
@@ -373,8 +377,9 @@ fn query_ahead(ahead: &[Bson]) -> bool {
             || d.contains_key("$sort")
             || d.contains_key(WINDOW_SORT)
         {
-            !paged
+            !paged && !reshaped
         } else {
+            reshaped = true;
             keeps_count(d)
         }
     })
@@ -1025,15 +1030,15 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
                     .collect(),
                 _ => return one(stage.clone()),
             };
-            let mut out = Document::new();
-            for n in names {
-                out.insert(n, false);
+            // The exclusion it is parsed into.
+            let spec: Document = names
+                .into_iter()
+                .map(|n| (n, Bson::Boolean(false)))
+                .collect();
+            match listed_projection(&spec) {
+                Some(p) => one(doc! { "$project": p }),
+                None => one(stage.clone()),
             }
-            let mut out = nested_fields(&out, &Bson::clone);
-            if !out.contains_key("_id") {
-                out.insert("_id", true);
-            }
-            one(doc! { "$project": out })
         }
         // A collection-less source, as the stages mongod turns it into.
         ("$documents", docs) => vec![
@@ -1209,6 +1214,19 @@ fn nested_fields(fields: &Document, value: &dyn Fn(&Bson) -> Bson) -> Document {
     out
 }
 
+/// An exclusion's fields as mongod prints them at each level: those it
+/// drops, then those it reaches into (measured 8.2.11, 2026-12-01).
+fn fields_before_paths(spec: Document) -> Document {
+    let (paths, fields): (Vec<_>, Vec<_>) = spec
+        .into_iter()
+        .partition(|(_, v)| matches!(v, Bson::Document(_)));
+    let paths = paths.into_iter().map(|(k, v)| match v {
+        Bson::Document(d) => (k, Bson::Document(fields_before_paths(d))),
+        other => (k, other),
+    });
+    fields.into_iter().chain(paths).collect()
+}
+
 /// A `$project` as mongod prints it back: an inclusion leads with `_id:
 /// true` (or ends with `_id: false`), plain fields before nested ones and
 /// expressions; an exclusion lists its fields, then `_id: true` (or leads
@@ -1222,7 +1240,6 @@ fn listed_projection(spec: &Document) -> Option<Document> {
     };
     let id = spec.get("_id");
     let id_on = id.map(on);
-    let rest: Vec<(&String, &Bson)> = spec.iter().filter(|(k, _)| *k != "_id").collect();
     // A nested exclusion (`{d: {e: 0}}`) is one of its path's.
     fn dropped(v: &Bson) -> Option<Bson> {
         match v {
@@ -1237,6 +1254,12 @@ fn listed_projection(spec: &Document) -> Option<Document> {
             _ => None,
         }
     }
+    // `{_id: {x: 0}}` drops a path as `{"_id.x": 0}` does.
+    let id_path = id.is_some_and(|v| v.as_document().is_some() && dropped(v).is_some());
+    let rest: Vec<(&String, &Bson)> = spec
+        .iter()
+        .filter(|(k, _)| *k != "_id" || id_path)
+        .collect();
     let exclusion = !rest.is_empty() && rest.iter().all(|(_, v)| dropped(v).is_some());
     let nested = |plain: &[(&String, &Bson)], value: &dyn Fn(&Bson) -> Bson| {
         let d: Document = plain
@@ -1250,10 +1273,10 @@ fn listed_projection(spec: &Document) -> Option<Document> {
         if id_on == Some(Some(false)) {
             out.insert("_id", false);
         }
-        out.extend(nested(&rest, &|v| {
+        out.extend(fields_before_paths(nested(&rest, &|v| {
             dropped(v).unwrap_or(Bson::Boolean(false))
-        }));
-        if id_on != Some(Some(false)) {
+        })));
+        if !out.contains_key("_id") {
             out.insert("_id", true);
         }
         return Some(out);

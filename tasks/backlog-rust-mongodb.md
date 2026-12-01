@@ -1391,15 +1391,29 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **Two exclusions in a row are not merged.** mongod 8.2.11 makes one
-      stage of `[{$project: {b: 0}}, {$project: {d: 0}}]` (or an `$unset`):
-      the query's `{b: false, d: false}` before an `$unwind` or a
-      `$lookup` (then in SBE), one `$project` before a `$group`. This
-      server takes the first and leaves the second to the pipeline, so a
-      `$lookup` behind them runs and is explained as classic. Found
-      2026-11-30 working RM-827.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_adjacent_exclusions_are_merged
-      Backlog-ID: RM-941
+- [ ] **A `$facet`'s own pipelines are not reordered in `explain`.**
+      mongod 8.2.11 moves a `$match` or a `$skip` ahead of a `$project` in
+      a `$facet`'s pipeline too (and then merges the exclusions on each
+      side of it); this server's `optimized_sub_pipeline`
+      (`explain/hoist.rs`) leaves them where they were written. Found
+      2026-12-01 working RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_facets_stages_are_reordered
+      Backlog-ID: RM-1005
+- [ ] **The fields read through a `$lookup` with a `pipeline` are not
+      worked out.** For `[{$lookup: {from, as, pipeline}}, {$group: {_id:
+      "$a"}}]` mongod 8.2.11's query projects `{a: 1, _id: 0}`; this
+      server's reads the whole document, as `explain/deps.rs` models only
+      a `$lookup` on join fields. Found 2026-12-01 working RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_group_behind_a_pipeline_lookup_projects_its_fields
+      Backlog-ID: RM-1006
+- [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
+      mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
+      1}}]` with the `$set` ahead of the `$unionWith` and again at the end
+      of its pipeline; this server lists it behind the `$unionWith`. Other
+      stages that may move were not measured. Found 2026-12-01 working
+      RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_set_moves_into_both_sides_of_a_union
+      Backlog-ID: RM-1007
 - [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
       the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
       constant or an `$add`, the `$skip` or `$limit` before or after it)
