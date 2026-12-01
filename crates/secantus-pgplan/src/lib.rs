@@ -2177,6 +2177,7 @@ pub struct LockTarget {
     pub table: String,
     pub lock: RowLock,
     /// `(key in the select's source rows, the table's stored field)`: the
+    /// stored row id where the rows carry it ([`LOCK_ROW_ID`]). Otherwise the
     /// primary key when the table has one and the select carries it, else
     /// every column it carries (a row equal in all of them is locked too).
     pub ident: Vec<(String, String)>,
@@ -2192,12 +2193,13 @@ pub fn lock_targets(sel: &Select, lookup: &dyn Fn(&str) -> Option<TableDef>) -> 
 }
 
 /// The key a FROM-subquery's materialised rows carry the stored row id of
-/// a table WITHOUT a primary key under, while a locking select reads them
+/// their base table's row under, while a locking select reads them
 /// (`with_lock_row_ids` in the server): it is in no column list, so no
 /// projection reads it, and it lets the lock find exactly the base row
-/// behind each returned one. Without it such a row could only be matched
-/// by the columns the subquery carries, which locked every row equal in
-/// those columns.
+/// behind each returned one, as the ctid in PostgreSQL's row marks does.
+/// Without it a row could only be matched by the columns the subquery
+/// carries: every row equal in them was locked, or, for a composite key
+/// not all of which was carried, none (RP-1618).
 pub const LOCK_ROW_ID: &str = "\u{1f}lockrow";
 
 /// `lock_targets`, where `carry` says the subquery rows on this chain carry
@@ -2318,9 +2320,9 @@ fn output_lock_targets(
             .filter(|c| c.pk)
             .map(|c| c.field())
             .collect();
-        let fields = if pk.is_empty() && carry {
+        let fields = if carry {
             // Identified by its stored row id, carried out of the subquery
-            // under `LOCK_ROW_ID`.
+            // under `LOCK_ROW_ID`, whatever key the table has (RP-1618).
             vec!["_id".to_string()]
         } else if pk.is_empty() {
             def.columns.iter().map(|c| c.field()).collect()

@@ -1753,6 +1753,32 @@ fn stored_row_id(d: &Document) -> Option<Bson> {
     }
 }
 
+/// A filter matching exactly the rows whose stored `_id` is one of `ids`.
+///
+/// A composite key is a document keyed by its column names, and one whose
+/// first column is named `"$x"` cannot go in `$in`: the matcher refuses a
+/// `$`-prefixed document there (`cannot nest $ under $in`), as mongod does.
+/// `$eq` takes any value as a value, so each such id has an arm of its own
+/// (RP-1612). Every lookup by row id goes through here or through `$eq`,
+/// never `{_id: id}`, which reads such a key as operators.
+fn ids_filter(ids: Vec<Bson>) -> Document {
+    let (named, plain): (Vec<Bson>, Vec<Bson>) = ids.into_iter().partition(
+        |id| matches!(id, Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$'))),
+    );
+    let plain_ids = bson::doc! { "_id": { "$in": &plain } };
+    if named.is_empty() {
+        return plain_ids;
+    }
+    let mut arms: Vec<Document> = named
+        .into_iter()
+        .map(|id| bson::doc! { "_id": { "$eq": id } })
+        .collect();
+    if !plain.is_empty() {
+        arms.push(plain_ids);
+    }
+    bson::doc! { "$or": arms }
+}
+
 /// Add `field = value` to a filter built from stored field names. A column
 /// named `"$x"` or `"dot.s"` is one top-level key that a filter cannot name
 /// (MQL reads `$x` as an operator and `dot.s` as a path), so it is matched
@@ -12295,7 +12321,7 @@ impl PgHandler {
                 ids.push(row_id(&d));
             }
         }
-        let by_id = bson::doc! { "_id": { "$in": ids } };
+        let by_id = ids_filter(ids);
         Ok(if filter.is_empty() {
             by_id
         } else {
@@ -43698,7 +43724,7 @@ impl PgHandler {
         if lock.strength <= RowLockStrength::Share {
             return self.share_selected_rows(table, docs, lock);
         }
-        let filter = bson::doc! { "_id": { "$in": ids } };
+        let filter = ids_filter(ids);
         let take = || self.storage.lock_matching(self.db(), table, &filter);
         let out = if lock.strength == RowLockStrength::Update {
             secantus_storage::share_locks::with_key_write(take)
@@ -54162,11 +54188,7 @@ impl PgHandler {
                         let ids: Vec<Bson> = new_rows.iter().map(row_id).collect();
                         let stored: Vec<Document> = self
                             .storage
-                            .find_matching(
-                                self.db(),
-                                &upd.table,
-                                &bson::doc! { "_id": { "$in": ids } },
-                            )
+                            .find_matching(self.db(), &upd.table, &ids_filter(ids))
                             .map_err(|e| Self::storage_err("could not read", e))?
                             .iter()
                             .filter_map(|b| decode_doc(b).ok())
@@ -54547,7 +54569,7 @@ impl PgHandler {
             self.restamp_updated(table, def, &before)?;
         }
         if has_expr {
-            self.refresh_expr_fields(table, &bson::doc! { "_id": { "$in": ids } })?;
+            self.refresh_expr_fields(table, &ids_filter(ids))?;
         }
         Ok(matched)
     }
@@ -54563,7 +54585,7 @@ impl PgHandler {
         let ids: Vec<Bson> = before.iter().map(|(id, _)| id.clone()).collect();
         let rows: Vec<Document> = self
             .storage
-            .find_matching(self.db(), table, &bson::doc! { "_id": { "$in": ids } })
+            .find_matching(self.db(), table, &ids_filter(ids))
             .map_err(|e| Self::storage_err("could not read", e))?
             .iter()
             .filter_map(|raw| decode_doc(raw).ok())

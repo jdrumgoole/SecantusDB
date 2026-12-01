@@ -1336,7 +1336,7 @@ impl PgHandler {
             Default::default()
         } else {
             self.storage
-                .find_matching(self.db(), table, &bson::doc! { "_id": { "$in": ids } })
+                .find_matching(self.db(), table, &crate::ids_filter(ids))
                 .map_err(|e| Self::storage_err("could not read", e))?
                 .iter()
                 .filter_map(|raw| {
@@ -1393,7 +1393,7 @@ impl PgHandler {
             Default::default()
         } else {
             self.storage
-                .find_matching(self.db(), table, &bson::doc! { "_id": { "$in": ids } })
+                .find_matching(self.db(), table, &crate::ids_filter(ids))
                 .map_err(|e| Self::storage_err("could not read", e))?
                 .iter()
                 .filter_map(|raw| {
@@ -1458,7 +1458,7 @@ impl PgHandler {
             Default::default()
         } else {
             self.storage
-                .find_matching(self.db(), table, &bson::doc! { "_id": { "$in": ids } })
+                .find_matching(self.db(), table, &crate::ids_filter(ids))
                 .map_err(|e| Self::storage_err("could not read", e))?
                 .iter()
                 .filter_map(|raw| {

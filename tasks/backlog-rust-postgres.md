@@ -1262,28 +1262,25 @@ one beside it.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
-## Found by a CI run (2026-12-01)
+## Found while working RP-1612 (2026-12-01)
 
-- [ ] **An UPDATE of a table whose composite key has a `$`-named column
-      fails with `XX000 could not read: cannot nest $ under $in`
-      (regression from RP-1341, e7e5d9ef4).** `create table k ("$binary"
-      text, "$type" text, n int, primary key ("$binary", "$type"))`,
-      one row, then `update k set n = n + 1`: PostgreSQL 15 updates it;
-      this server refuses (also `"$regex"/"$options"`, `"$date"`).
-      RP-1341 made `row_id` return a flattened composite key's stored
-      `_id` (`{"$binary": ..., "$type": ...}`) where the UPDATE path had
-      read nothing and passed the row over, and the internal lookups by id
-      build `{_id: {$in: ids}}` (`restamp_updated`, `refresh_expr_fields`,
-      the row-lock paths, `heap.rs`, `btree.rs`). `secantus-core`'s matcher
-      refuses a `$`-prefixed document inside `$in`, as mongod does (RM-420),
-      so a key whose first column is named `$...` cannot be looked up that
-      way. Look rows up by id in a form that matches such a key exactly
-      (`$eq` per id, or `row_of_id`), at every site that builds the `$in`
-      from row ids, not only UPDATE's. Failed `pg-oracle (differential)` on
-      snapshot PR #3369 (run 46580672689); reproduced on arm64 macOS with a
-      debug build of `pg-batch` at e1e7d078a (3 of 5 failing, every run).
-      Verify: tests/test_rust_pg_dollar_names.py::test_a_composite_key_named_like_extended_json[k_binary], tests/test_rust_pg_dollar_names.py::test_a_composite_key_named_like_extended_json[k_date], tests/test_rust_pg_dollar_names.py::test_a_composite_key_named_like_extended_json[k_regex]
-      Backlog-ID: RP-1612
+- [ ] **FOR UPDATE / FOR SHARE over a view or FROM-subquery whose body is a
+      join locks no row, and an outer join there is not refused.** `create
+      view vi as select s.n, r.m from s join r on s.a = r.x`, then `select *
+      from vi where n = 0 for update` (or the same join as a FROM-subquery):
+      PostgreSQL 15.20 locks the rows of both tables, this server returns the
+      row and locks nothing, whatever key the tables have. Over a LEFT JOIN
+      body PostgreSQL raises `0A000 FOR UPDATE cannot be applied to the
+      nullable side of an outer join`; this server raises it only for a join
+      in the locking select itself. `output_lock_targets`
+      (`secantus-pgplan`) returns no target for a body that is not a plain
+      one-table SELECT, and `materialise_with_row_ids` carries one row id per
+      row where a joined body needs one per table. PostgreSQL puts the
+      clause on the body's own tables (`transformLockingClause` recurses into
+      a subquery, the rewriter's `markQueryForLocking` into a view), and the
+      planner then refuses one on a nullable side (`make_outerjoininfo`).
+      Verify: tests/backlog/test_rp_found_rp1612.py::test_for_update_over_a_join_body_locks_its_rows, tests/backlog/test_rp_found_rp1612.py::test_for_update_over_an_outer_join_body_is_refused
+      Backlog-ID: RP-1619
 
 ## Found by a CI run (2026-11-28)
 
