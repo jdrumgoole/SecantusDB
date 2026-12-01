@@ -2360,18 +2360,50 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range over a never analysed table is a bitmap scan], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join over never analysed tables]
       Backlog-ID: RP-1553
 
-- [ ] **EXPLAIN ANALYZE of a class-constant join counts no rows below
-      it.** `explain (analyze, costs off, timing off, summary off) select
-      e.b, k.b from e join k on e.a = k.a where e.a = 3` prints `Nested
-      Loop (actual rows=1 loops=1)` over two bare scans; a private
-      PostgreSQL 15.20 cluster prints each scan's `(actual rows=1
-      loops=1)` and `Rows Removed by Filter: 999` on `e`. The loop is
-      redrawn from the Hash Join the executor ran (`implied_nest_loop`,
-      RP-363 / RP-1065), and nothing counts its scans. Found while working
-      RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join]
-      Backlog-ID: RP-1303
+- [ ] **A class-constant join is not drawn under ANALYZE below a LIMIT or
+      in a chain of three tables.** `explain (analyze, costs off, timing
+      off, summary off) select e.b, k.b from e join k on e.a = k.a where
+      e.a = 3 limit 1` (`e`, `k` analysed, 1000 rows, `k.a` the primary
+      key) prints `Limit` over a bare `Hash Join`; a private PostgreSQL
+      15.20 cluster prints the Nested Loop plain EXPLAIN draws here too,
+      `(actual rows=1 loops=1)`, over `Seq Scan on e` (`Rows Removed by
+      Filter: 2`, as the Limit stops the scan) and `Index Scan using
+      k_pkey on k`. `... join k k2 on k2.a = k.a where e.a = 3` prints
+      Hash Joins; 15.20 prints two Nested Loops, each scan counted. Both
+      drawings (`limit_lifted`, `class_constant_chain`) are skipped under
+      ANALYZE, and `count_class_loop` (join_analyze.rs) counts one loop
+      run to its end. Found while working RP-1303.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a three-table class constant chain]
+      Backlog-ID: RP-1571
 
+- [ ] **EXPLAIN ANALYZE of a class-constant join counts nothing over an
+      index-only or bitmap scan of a heap with dead versions.** With `k`'s
+      row 3 moved to another key and a new row 3 inserted, `explain
+      (analyze, costs off, timing off, summary off) select e.b from e join
+      k on e.a = k.a where e.a = 3` prints bare scans; a private PostgreSQL
+      15.20 cluster counts both, the Index Only Scan's `Heap Fetches: 2`.
+      How many dead entries such a scan still reads depends on those
+      earlier scans marked (`_bt_killitems`). PostgreSQL's join marks the
+      ones its index scan meets; here the executor joins without reading
+      the index, so nothing is marked (after a committed update, a join
+      through an Index Scan and then this one, 15.20 fetches 1 and the
+      index model gives 2). `count_class_leaf` (join_analyze.rs) declines
+      such a heap until the join's scans mark them, plain SELECTs' too.
+      Found while working RP-1303.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join over a dead version]
+      Backlog-ID: RP-1572
+
+- [ ] **A class-constant join beside an inequality of both tables stays a
+      Hash Join.** `explain (costs off) select e.b, k.b from e join k on
+      e.a = k.a where e.a = 3 and e.b < k.b` (`e`, `k` analysed, 1000 rows,
+      `k.a` the primary key), or with `e.b < k.b` in the ON, prints a `Hash
+      Join` on `(e.a = k.a)`; a private PostgreSQL 15.20 cluster prints a
+      `Nested Loop` (`Join Filter: (e.b < k.b)`) over `Seq Scan on e`
+      (`Filter: (a = 3)`) and `Index Scan using k_pkey on k` (`Index Cond:
+      (a = 3)`). `joined_class_sides` (scan_estimate.rs) declines a join
+      filter (`filter.count != 0`). Found while working RP-1303.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an inequality], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an inequality in its on]
+      Backlog-ID: RP-1573
 
 - [ ] **A LEFT JOIN whose WHERE fixes its outer key is still unpriced
       beside a further ON clause, as an anti join, over keys of two types

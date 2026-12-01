@@ -49590,6 +49590,7 @@ impl PgHandler {
                                 tree.details.insert(0, ("Join Filter".into(), text));
                             }
                             explain::price_nest_loop(&mut tree, &plan, a, b, join);
+                            tree.inner_unique = self.class_join_unique(sel, plan.b_outer);
                             // Outer then inner, as the scans now sit.
                             let [a_index, b_index] = indexes;
                             let in_order = if plan.b_outer {
@@ -49621,6 +49622,8 @@ impl PgHandler {
                                 loop_.details.insert(0, ("Join Filter".into(), text));
                             }
                             explain::price_nest_loop(loop_, &plan, a, b, join);
+                            loop_.inner_unique = PgHandler::aggregate_join_select(agg)
+                                .is_some_and(|sel| self.class_join_unique(&sel, plan.b_outer));
                             let [a_index, b_index] = indexes;
                             let in_order = if plan.b_outer {
                                 [b_index, a_index]
@@ -51128,6 +51131,10 @@ impl PgHandler {
                         }
                         _ => (None, None, None, None),
                     };
+                let class_counts = options
+                    .analyze
+                    .then(|| self.count_class_loop(&tree, inner.as_ref()))
+                    .flatten();
                 // ANALYZE runs the statement, as PostgreSQL's does -- a write
                 // is written -- and reports the rows it produced.
                 let actual = if options.analyze {
@@ -51230,6 +51237,12 @@ impl PgHandler {
                             rows,
                         );
                     }
+                }
+                // A class-constant join's, under its Aggregate too, whose
+                // row is not the join's (RP-1303).
+                if let Some(counts) = &class_counts {
+                    let joined = actual.filter(|_| tree.name != "Aggregate");
+                    join_analyze::apply_class_loop(&mut tree, counts, joined);
                 }
                 // An UPDATE ... FROM / DELETE ... USING explained as its
                 // join: the ModifyTable over it, costing what the join

@@ -3927,39 +3927,10 @@ impl PgHandler {
         })
     }
 
-    /// The Nested Loop of an inner join planned as joined rows whose WHERE
-    /// fixes a join key to a constant (RP-376; RP-363 on the narrow path):
-    /// the constant joins the keys' equivalence class, so each side is
-    /// filtered by it (`generate_base_implied_equalities_const`) and no
-    /// join clause is left. Each side is read through an index where
-    /// `set_cheapest` keeps that path, else by its sequential scan; the
-    /// plan is `cheapest_nest_loop`'s. Returns the plan, the left and right
-    /// scans' and the join's estimates, the filters the class adds
-    /// (`(alias, column)`), the outer key the WHERE fixed and the index
-    /// each side reads (left, right).
-    ///
-    /// An ON with further equalities beside the fixed one keeps them as
-    /// join clauses (RP-1138): their classes hold no constant, so a hash
-    /// or merge join could use them, and the Nested Loop -- each pair
-    /// paying them as its join filter -- is the plan only where it is
-    /// cheaper beyond the fuzz factor than every hash and merge path
-    /// `add_path` keeps over the same two filtered scans. Then each further
-    /// equality's operands (`alias.column`, left then right) are returned
-    /// too, in ON order, for the loop's `Join Filter`; none without one.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn joined_implied_estimate(
-        &self,
-        sel: &secantus_pgplan::Select,
-    ) -> Option<(
-        secantus_pgplan::joincost::NestLoopPlan,
-        Estimate,
-        Estimate,
-        Estimate,
-        Vec<(String, String)>,
-        (String, String),
-        [Option<ScanIndex>; 2],
-        Vec<(String, String)>,
-    )> {
+    /// The two sides of [`Self::joined_implied_estimate`]'s join, each
+    /// filtered by its class's constant: what it prices, and what EXPLAIN
+    /// ANALYZE counts the scans under (RP-1303). `None` for any other join.
+    fn joined_class_sides(&self, sel: &secantus_pgplan::Select) -> Option<ClassSides> {
         let (mut a, mut b, mut more, filter, left_join, target_width) = self.joined_sides(sel)?;
         // An equality the ON repeats is one more source of its class
         // (`process_equivalence`), never a second clause: kept once.
@@ -4043,6 +4014,131 @@ impl PgHandler {
             }
             add_key_constant(p, value.clone());
         }
+        Some(ClassSides {
+            a,
+            b,
+            more,
+            filter,
+            target_width,
+            added,
+            from,
+        })
+    }
+
+    /// For EXPLAIN ANALYZE (RP-1303): the scans of a join whose key a WHERE
+    /// constant's class fixes, on the narrow path or over joined rows, each
+    /// with the class's constant in its filter. `None` for any other join.
+    pub(crate) fn class_join_scans(&self, sel: &secantus_pgplan::Select) -> Option<[ClassScan; 2]> {
+        if let Some(j) = &sel.join {
+            if j.left_join || j.left_sub.is_some() || j.right_sub.is_some() {
+                return None;
+            }
+            let (implied, by) = self.narrow_with_implied(j)?;
+            if !matches!(by, crate::NarrowImplied::NoJoinClause) {
+                return None;
+            }
+            let side = |(table, alias): &(String, String)| {
+                Some(ClassScan {
+                    alias: alias.clone(),
+                    filter: self.narrow_side_filter(&implied.filter, table, alias, true)?,
+                    table: table.clone(),
+                    exprs: false,
+                    joined_on: Vec::new(),
+                })
+            };
+            return Some([side(&j.left)?, side(&j.right)?]);
+        }
+        let sides = self.joined_class_sides(sel)?;
+        let scan = |p: &JoinedSide, joined_on: Vec<String>| ClassScan {
+            alias: p.alias.clone(),
+            table: p.table.clone(),
+            filter: (*p.filter).clone(),
+            exprs: !p.exprs.is_empty(),
+            joined_on,
+        };
+        let (l, r) = sides
+            .more
+            .iter()
+            .map(|(l, r)| (l.field.clone(), r.field.clone()))
+            .unzip();
+        Some([scan(&sides.a, l), scan(&sides.b, r)])
+    }
+
+    /// Whether the class-constant join of `sel`, its right side outer where
+    /// `b_outer`, is `inner_unique` ([`Self::class_inner_unique`]).
+    pub(crate) fn class_join_unique(&self, sel: &secantus_pgplan::Select, b_outer: bool) -> bool {
+        self.class_join_scans(sel)
+            .is_some_and(|[a, b]| self.class_inner_unique(if b_outer { &a } else { &b }))
+    }
+
+    /// Whether a class-constant join with `scan` inner is `inner_unique`:
+    /// one of its unique indexes has every key fixed by a further equality
+    /// of the join's or by a constant of the scan's own
+    /// (`relation_has_unique_index_for`, which adds the relation's
+    /// `baserestrictinfo` equalities). Never with no join clause left
+    /// (`innerrel_is_unique`).
+    fn class_inner_unique(&self, scan: &ClassScan) -> bool {
+        if scan.joined_on.is_empty() {
+            return false;
+        }
+        let Some(def) = self.lookup(&scan.table) else {
+            return false;
+        };
+        let fixed: Vec<String> = def
+            .columns
+            .iter()
+            .filter(|c| {
+                let field = c.field();
+                scan.joined_on.contains(&field)
+                    || matches!(key_constant(&scan.filter, &field), Some(Some(_)))
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        self.unique_index_fixed(&scan.table, &fixed)
+    }
+
+    /// The Nested Loop of an inner join planned as joined rows whose WHERE
+    /// fixes a join key to a constant (RP-376; RP-363 on the narrow path):
+    /// the constant joins the keys' equivalence class, so each side is
+    /// filtered by it (`generate_base_implied_equalities_const`) and no
+    /// join clause is left. Each side is read through an index where
+    /// `set_cheapest` keeps that path, else by its sequential scan; the
+    /// plan is `cheapest_nest_loop`'s. Returns the plan, the left and right
+    /// scans' and the join's estimates, the filters the class adds
+    /// (`(alias, column)`), the outer key the WHERE fixed and the index
+    /// each side reads (left, right).
+    ///
+    /// An ON with further equalities beside the fixed one keeps them as
+    /// join clauses (RP-1138): their classes hold no constant, so a hash
+    /// or merge join could use them, and the Nested Loop -- each pair
+    /// paying them as its join filter -- is the plan only where it is
+    /// cheaper beyond the fuzz factor than every hash and merge path
+    /// `add_path` keeps over the same two filtered scans. Then each further
+    /// equality's operands (`alias.column`, left then right) are returned
+    /// too, in ON order, for the loop's `Join Filter`; none without one.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn joined_implied_estimate(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<(
+        secantus_pgplan::joincost::NestLoopPlan,
+        Estimate,
+        Estimate,
+        Estimate,
+        Vec<(String, String)>,
+        (String, String),
+        [Option<ScanIndex>; 2],
+        Vec<(String, String)>,
+    )> {
+        let ClassSides {
+            a,
+            b,
+            more,
+            filter,
+            target_width,
+            added,
+            from,
+        } = self.joined_class_sides(sel)?;
         // A side its WHERE also filters by expression comparisons (RP-423)
         // runs them on each row its scan fetches, whichever path that is
         // (RP-1147, RP-1301).
@@ -10358,6 +10454,34 @@ struct JoinedSide {
     /// Its side of the join clause is an expression over `field` (RP-981):
     /// the operators it evaluates and its result type.
     key_expr: Option<(u32, String)>,
+}
+
+/// The sides of a join whose key a WHERE constant's class fixes
+/// ([`PgHandler::joined_class_sides`]).
+struct ClassSides {
+    a: JoinedSide,
+    b: JoinedSide,
+    /// The ON's further equalities, whose classes hold no constant.
+    more: Vec<(JoinedSide, JoinedSide)>,
+    filter: JoinFilterCost,
+    target_width: i64,
+    /// The filters the class adds, `(alias, column)`, and the key the
+    /// WHERE fixed.
+    added: Vec<(String, String)>,
+    from: (String, String),
+}
+
+/// One scan of a class-constant join, as EXPLAIN ANALYZE counts it
+/// (RP-1303).
+pub(crate) struct ClassScan {
+    pub(crate) alias: String,
+    pub(crate) table: String,
+    /// Its filter over stored fields, the class's constant included.
+    pub(crate) filter: Document,
+    /// It also runs expression comparisons, which `filter` does not hold.
+    pub(crate) exprs: bool,
+    /// Its columns the join's further equalities compare.
+    pub(crate) joined_on: Vec<String>,
 }
 
 /// A merge join's side, as EXPLAIN ANALYZE recounts the join (RP-1033):

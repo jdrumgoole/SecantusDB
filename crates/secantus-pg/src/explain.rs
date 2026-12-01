@@ -2538,7 +2538,9 @@ pub(crate) fn render_text(
         }
         if let Some(rows) = actual {
             let loops = n.actual_loops.unwrap_or(1);
-            if options.timing {
+            if loops == 0 {
+                header.push_str(" (never executed)");
+            } else if options.timing {
                 header.push_str(&format!(
                     " (actual time=0.000..0.000 rows={rows} loops={loops})"
                 ));
