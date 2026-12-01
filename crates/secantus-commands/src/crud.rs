@@ -1079,6 +1079,7 @@ pub fn insert(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::lock_manager::read_round(&db, &coll)?;
         }
     }
+    let _access = crate::topstats::access(&db, &coll, crate::topstats::INSERT);
     // Raw-BSON write fast path: documents arrived as an un-decoded kind-1 sequence.
     let from_sequence: Option<Vec<Bson>> = match raw_docs {
         Some(raw_docs) if ts_fields.is_none() => {
@@ -1330,6 +1331,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::lock_manager::next_statement()?;
         }
         crate::lastop::starting_op(storage, index);
+        let _access = crate::topstats::access(&ctx.db_name, &coll, crate::topstats::REMOVE);
         let Bson::Document(spec) = spec else { continue };
         let mut refused: Option<(i32, String)> = let_problem.clone();
         if refused.is_none() {
@@ -2372,6 +2374,7 @@ pub(crate) fn update_in(
             crate::lock_manager::next_statement()?;
         }
         crate::lastop::starting_op(storage, index);
+        let _access = crate::topstats::access(db_name, &coll, crate::topstats::UPDATE);
         let Bson::Document(spec) = spec else { continue };
 
         if let Some((code, errmsg)) = &let_problem {

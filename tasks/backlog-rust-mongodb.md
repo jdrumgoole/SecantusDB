@@ -1770,11 +1770,24 @@ Still different:
       the error. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_sizes_are_the_tables_bytes_on_disk
       Backlog-ID: RM-922
-- [ ] **`latencyStats` is zeros.** `$collStats`' `latencyStats` counts
-      nothing, has no `transactions` section, and its sections have no
-      `queryableEncryptionLatencyMicros`. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_operations
-      Backlog-ID: RM-924
+- [ ] **`latencyStats` and `top` do not count a `$graphLookup`'s searches.**
+      mongod counts an access of the stage's collection for each search it
+      makes, which its cache of what earlier searches found decides (10 for
+      10 documents, 2026-12-01). Here the stage reads its collection once
+      and nothing is counted: it needs mongod's searches and cache.
+      (Found with RM-924.)
+      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_a_graph_lookups_searches
+      Backlog-ID: RM-961
+- [ ] **`top` lists the collections there are, not the ones it has counted.**
+      mongod lists each namespace it has a record of: one read that never
+      existed, `<db>.$cmd.aggregate`, a time-series collection's buckets
+      (counted as they are created, which is not counted here) and what the
+      server itself read; not a collection unused since its record ended
+      (`convertToCapped`). Listing only this server's records would drop the
+      internal collections mongod lists, whose own accesses are not counted
+      here yet. (Found with RM-924.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_namespaces_it_has_counted
+      Backlog-ID: RM-962
 - [ ] **`connectionStatus` lists no privileges for a user who has some.** With
       `showPrivileges: true`, `authenticatedUserPrivileges` is always empty;
       mongod lists each resource and its actions. (Split from RM-040.)

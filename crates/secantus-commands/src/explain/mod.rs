@@ -4008,6 +4008,30 @@ fn dry(inner: &Document, name: &str) -> Document {
 /// (`queryPlanner`, `executionStats` or `stages`), where mongod 8.2.1 puts
 /// it (RM-358).
 pub fn explain(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    // What an explained read takes, for `top` and `latencyStats`: an
+    // aggregate's namespaces, and a view's as an aggregate of it. (An
+    // aggregate's own `explain: true` has counted its already.)
+    let _accesses = ctx
+        .storage()
+        .ok()
+        .filter(|_| !doc.contains_key("$inline"))
+        .zip(doc.get_document("explain").ok())
+        .and_then(|(storage, inner)| {
+            let (name, coll) = inner.iter().next()?;
+            let coll = coll.as_str()?;
+            let pipeline = match name.as_str() {
+                "aggregate" => inner.get_array("pipeline").ok()?.as_slice(),
+                "find" | "count" | "distinct"
+                    if crate::views::is_view(storage, &ctx.db_name, coll) =>
+                {
+                    &[]
+                }
+                _ => return None,
+            };
+            Some(crate::topstats::reads(|| {
+                crate::opdebug::read_namespaces(storage, &ctx.db_name, Some(coll), pipeline)
+            }))
+        });
     let reply = explain_reply(doc, ctx)?;
     let Some(shape) = doc
         .get_document("explain")
