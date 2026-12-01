@@ -430,6 +430,8 @@ pub struct ServerParams {
     /// The TCP listener's backlog depth when its last accept started
     /// (`crate::accepted::backlog_depth`, RM-690).
     backlog_depth: std::sync::atomic::AtomicI32,
+    /// The Unix socket's path, while the server listens on one.
+    unix_socket: std::sync::OnceLock<String>,
     /// mongod's ingress admission control, which every command passes
     /// through (RM-355).
     ingress_admission: crate::admission::ingress::IngressAdmissionController,
@@ -610,6 +612,19 @@ impl ServerParams {
     pub fn set_backlog_depth(&self, depth: i32) {
         self.backlog_depth
             .store(depth, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Name the Unix socket the server listens on, once, as it starts.
+    pub fn set_unix_socket(&self, path: String) {
+        // One server has one socket: a second name would be a bug, and
+        // the first, the one listened on, stays.
+        let first = self.unix_socket.set(path).is_ok();
+        debug_assert!(first, "the Unix socket is named once");
+    }
+
+    /// The Unix socket's path (FTDC lists it before the TCP listener).
+    pub fn unix_socket(&self) -> Option<&str> {
+        self.unix_socket.get().map(String::as_str)
     }
 
     /// The depth last measured (FTDC's `listenerSocketBacklogQueueDepths`).

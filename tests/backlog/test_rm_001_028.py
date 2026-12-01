@@ -1327,12 +1327,12 @@ def test_a_star_in_a_bind_ip_list_is_passed_over(tmp_path: Any) -> None:
         )
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_startup_says_what_it_listens_on(rust_mongo: Any) -> None:
     """mongod 8.2.11 writes `Listening on` (23015, `I`, `NETWORK`, `{address:
     "127.0.0.1:<port>"}`) on `listener` for each address, before `Waiting
-    for connections` (23016) (measured 2026-11-30). This server writes only
-    23016."""
+    for connections` (23016) (measured 2026-11-30). This server wrote only
+    23016 until 2026-12-01."""
     lines = [json.loads(e) for e in rust_mongo.admin.command("getLog", "global")["log"]]
     listener = [e for e in lines if e["ctx"] == "listener"]
     ids = [e["id"] for e in listener]
@@ -1340,6 +1340,27 @@ def test_startup_says_what_it_listens_on(rust_mongo: Any) -> None:
     host, port = rust_mongo.address
     addresses = [e["attr"]["address"] for e in listener if e["id"] == 23015]
     assert f"{host}:{port}" in addresses, addresses
+
+
+@pytest.mark.backlog("RM-305")
+def test_a_restart_says_the_oplog_visibility_thread_starts(tmp_path: Any) -> None:
+    """mongod 8.2.11, restarted as a set's member, writes `Oplog visibility
+    thread is starting` (12035900, `I`, `STORAGE`, no attributes) on
+    `initandlisten`, between `Initializing all collections in durable
+    catalog` (9529903) and `Dropping spill idents` (10682200) (measured
+    2026-12-01, Ubuntu 24.04 x86_64). This server does not write it."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    store = tmp_path / "store"
+    with rust_mongo_server(store) as client:
+        client.admin.command("ping")
+    with rust_mongo_server(store) as client:
+        lines = [json.loads(e) for e in client.admin.command("getLog", "global")["log"]]
+    entries = [e for e in lines if e["ctx"] == "initandlisten"]
+    ids = [e["id"] for e in entries]
+    between = entries[ids.index(9529903) + 1 : ids.index(10682200)]
+    found = [(e["s"], e["c"], e["msg"], e.get("attr")) for e in between if e["id"] == 12035900]
+    assert found == [("I", "STORAGE", "Oplog visibility thread is starting", None)]
 
 
 @pytest.mark.backlog("RM-940")

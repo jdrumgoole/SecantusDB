@@ -37,16 +37,41 @@ def _typed(doc: dict, skip: tuple = ()) -> list:
     return [(k, type(v).__name__, v) for k, v in doc.items() if k not in skip]
 
 
+#: A `/proc/self/mountinfo` line's fields.
+MOUNT = {
+    "mountId",
+    "parentId",
+    "major",
+    "minor",
+    "root",
+    "mountPoint",
+    "options",
+    "fields",
+    "type",
+    "source",
+    "superOpt",
+}
+
+
 def _mounts(extra: dict) -> list:
     """Each entry in order, its disk counters as their types. mongod adds one
-    entry for a line its pattern rejects, whose numbers it never set (a
+    mount for a line its pattern rejects, whose numbers it never set (a
     `mountId` that changes with every start) and whose strings are empty; it
-    is left out here by decision (Joe, 2026-11-30)."""
-    return [
-        [(k, type(v).__name__, None if k in COUNTERS else v) for k, v in entry.items()]
-        for entry in extra["mountInfo"]
-        if entry.get("mountPoint") != ""
-    ]
+    is left out here by decision (Joe, 2026-11-30).
+
+    Only the mount: its unset device is N:0, N the number of digits in
+    `/proc/diskstats`' last field, so it can be a disk's. At seven digits it
+    is 7:0, and mongod's entry holds `loop0`'s counters too (measured
+    2026-12-01, 8.2.11, 1 to 8 digits). Those are kept and compared."""
+    entries = []
+    for entry in extra["mountInfo"]:
+        if entry.get("mountPoint") == "":
+            entry = {k: v for k, v in entry.items() if k not in MOUNT}
+        if entry:
+            entries.append(
+                [(k, type(v).__name__, None if k in COUNTERS else v) for k, v in entry.items()]
+            )
+    return entries
 
 
 @pytest.mark.backlog_fixed("RM-926")
