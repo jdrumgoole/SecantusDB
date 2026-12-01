@@ -433,7 +433,11 @@ pub(crate) fn barrier_join_of(
         join.rarg = Some(Box::new(subquery));
     }
     s.where_clause = (!restrictions.is_empty()).then(|| Box::new(and_of(restrictions)));
-    let pulled = pull_up_one_side(&s, lookup)?;
+    let mut filtered = Vec::new();
+    let pulled = pull_up_one_side(&s, &mut filtered, lookup)?;
+    if !filtered.is_empty() {
+        return None;
+    }
     let [item] = pulled.from_clause.as_slice() else {
         return None;
     };

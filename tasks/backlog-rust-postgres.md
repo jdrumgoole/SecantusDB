@@ -2740,12 +2740,11 @@ a regression test.
       expression in the select list, or VERBOSE's lists; (4) a WHERE
       constant on the join column, or a qual of the view's own column,
       each pushed into the subquery where its operator is leakproof
-      (`subquery_push_qual`); (5) the view read under its table's own
-      name (`kvs k`), where the table's scan is `k k_1`. A `=` on the key
+      (`subquery_push_qual`). A `=` on the key
       in the view's own WHERE, a WHERE on the nullable side and ANALYZE
       (which runs the statement as written) are left too. Found while
       working RP-1326.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a sort over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a join using to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an on qual of a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read under its table's name], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a join to a security barrier view]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a sort over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a join using to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an on qual of a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a join to a security barrier view]
       Backlog-ID: RP-1703
 
 - [ ] **A security barrier view read alone is an unpriced Subquery
@@ -2802,18 +2801,18 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join reads its nullable constant in order]
       Backlog-ID: RP-1714
 
-- [ ] **A FULL join to a filtered subquery prints no Filter.** `explain
-      (costs off) select e.b, k.x from e full join (select a as x from k
-      where b = 'v1') k on k.x = e.a` prints `Hash Cond: (e.a = k.x)`
-      over `Seq Scan on k` with no Filter; a private PostgreSQL 15.20
-      cluster pulls the subquery up (`pull_up_simple_subquery`, its
-      columns wrapped in PlaceHolderVars) and prints `Hash Cond: (e.a =
-      k.a)` over `Seq Scan on k` with `Filter: (b = 'v1'::text)`. A
-      FULL join's side cannot take its WHERE into the ON, so RP-1157's
-      rewrite leaves it as written. The rows are right. Found while
-      working RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a filtered subquery filters its table]
-      Backlog-ID: RP-1328
+- [ ] **EXPLAIN scans a join side that a constant FALSE WHERE empties.**
+      `explain (costs off) select e.b, s.b from e left join (select * from
+      k where false) s on s.a = e.a` prints `Join Filter: false` over a
+      `Seq Scan on k`, and a FULL join to one `Index Scan using k_pkey on
+      k s`; a private PostgreSQL 15.20 cluster makes the side a dummy
+      relation (`set_dummy_rel_pathlist`) and prints `Hash Cond: (e.a =
+      a)` over a Hash of a `Result` with `One-Time Filter: false` for
+      both. RP-1328's `quals_below` leaves a qual that reads no relation
+      where it was written. The rows are right. Found while working
+      RP-1328.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a subquery of no rows], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery of no rows]
+      Backlog-ID: RP-1730
 
 - [ ] **A CTE Scan is unpriced, and the join over two is chosen without
       its estimate.** `explain with c as materialized (select a from k)
@@ -4907,8 +4906,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       (`joined_sides_of`). Over tables never analysed the same plans
       print a Hash Full Join where PostgreSQL merges (`g1 full join g2 on
       g1.a = g2.a`, 300 rows a side: `Merge Full Join
-      (cost=176.34..303.67 rows=8064 width=72)`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on a column key over analysed tables is priced]
+      (cost=176.34..303.67 rows=8064 width=72)`). Unpriced, the join
+      hashes its right side as written and scans each table sequentially:
+      one filtered by `a < 10` (`e full join (select a as x from k where a
+      < 10) s on s.x = e.a`) is an Index Only Scan there.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on a column key over analysed tables is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery bounded on its key]
       Backlog-ID: RP-1356
 
 

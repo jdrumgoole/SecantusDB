@@ -3928,6 +3928,214 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (b = 'v1'::text)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): a side's
+    # WHERE below a FULL join filters its own relation (RP-1328), and what
+    # was found beside it.
+    "a full join to a filtered view filters its table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, kw.x from e full join kw on kw.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a full join to a filtered view over a view": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select z as x from kv2 "
+        "where z > 100) s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (a > 100)",
+        ],
+    ),
+    "a full join to a filtered cte filters its table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) with c as (select a as x from k where b = 'v1') select "
+        "e.b, c.x from e full join c on c.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a full join to a filtered subquery of its own table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from e "
+        "where b = 'v1') s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on e e_1",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a full join the where reduces filters its subquery": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from k "
+        "where b = 'v1') s on s.x = e.a where e.a > 3",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a > 3)",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "two full joins to filtered subqueries of one table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x, t.x from e full join (select a as x from "
+        "k where b = 'v1') s on s.x = e.a full join (select a as x from k where b = "
+        "'v2') t on t.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k_1.a)",
+            "  ->  Hash Full Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "                    Filter: (b = 'v1'::text)",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k_1",
+            "              Filter: (b = 'v2'::text)",
+        ],
+    ),
+    "a full join to a filtered subquery with a removed join": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select k.a as x from k "
+        "left join u on u.a = k.a where k.b = 'v1') s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a removed join below a left join over a filtered subquery": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e left join ((select a as x from k "
+        "where b = 'v1') s left join u on u.a = s.x) on s.x = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "two subqueries of one table are numbered in from order": (
+        "RP-1731",
+        _PULLED,
+        "explain (costs off) select s.b, t.b from e left join (select * from k) s on "
+        "s.a = e.a left join (select * from k) t on t.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k_1.a)",
+            "  ->  Hash Left Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k_1",
+        ],
+    ),
+    "a joined subquery under its table's name": (
+        "RP-1732",
+        _PULLED,
+        "explain (costs off) select e.b, k.x from e left join (select a as x from k "
+        "where b = 'v1') k on k.x = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a star over a join to a filtered subquery": (
+        "RP-1733",
+        _PULLED,
+        "explain (costs off) select * from e left join (select * from k where b = 'v1') "
+        "k on k.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join to a subquery of no rows": (
+        "RP-1730",
+        _PULLED,
+        "explain (costs off) select e.b, s.b from e left join (select * from k where "
+        "false) s on s.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a full join to a subquery of no rows": (
+        "RP-1730",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from k "
+        "where false) s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a full join to a subquery bounded on its key": (
+        "RP-1356",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from k "
+        "where a < 10) s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a < 10)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): a join
     # to a security barrier view is priced as one to its subquery, with
     # none of its table's statistics, indexes or unique keys, and the
@@ -4222,7 +4430,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a security barrier view read under its table's name": (
-        "RP-1703",
+        "RP-1703:fixed",
         _BARRIER,
         "explain (costs off) select e.b, k.b from e join kvs k on e.b = k.b",
         [
@@ -22457,6 +22665,10 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1328",
+        "RP-1731",
+        "RP-1732",
+        "RP-1733",
         "RP-1327",
         "RP-1106",
         "RP-1326",
