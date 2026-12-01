@@ -178,7 +178,7 @@ fn complement(list: &[Interval]) -> Vec<Interval> {
     out
 }
 
-fn has_string(v: &Bson) -> bool {
+pub(super) fn has_string(v: &Bson) -> bool {
     match v {
         Bson::String(_) | Bson::Symbol(_) => true,
         _ if crate::bsondoc::as_invalid_utf8(v).is_some() => true,
