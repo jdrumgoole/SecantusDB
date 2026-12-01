@@ -181,6 +181,33 @@ pub(crate) fn find(coll: &str, inner: &Document) -> Result<Shape, CommandError> 
     Ok(s)
 }
 
+/// The hint mongod's planner in effect runs a tailable read of a capped
+/// collection under, given its own `hint`: "the only solution is a collscan"
+/// (`QueryPlanner::plan`), made before a hint, `min` or `max` is looked at.
+/// Only a `$natural` hint is heeded, for the scan's direction (measured
+/// 8.2.11, RM-950).
+pub(crate) fn tailable_hint(hint: Option<&Bson>) -> Bson {
+    let backward = matches!(hint, Some(Bson::Document(h))
+        if h.get("$natural").and_then(as_i64) == Some(-1));
+    Bson::Document(doc! { "$natural": if backward { -1 } else { 1 } })
+}
+
+impl Shape {
+    /// Plan a tailable read of a capped collection as mongod does
+    /// ([`tailable_hint`]); any other read is left as it is.
+    pub(crate) fn plan_tailable(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+        db: &str,
+    ) -> Result<(), crate::storage::StorageError> {
+        if self.tailable && storage.collection_is_capped(db, &self.coll)? {
+            self.hint = Some(tailable_hint(self.hint.as_ref()));
+            self.min_max = None;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn count(coll: &str, inner: &Document) -> Result<Shape, CommandError> {
     let mut s = Shape::new(coll, Kind::Count, inner);
     s.filter = doc_arg(inner, "query", "count.query")?;

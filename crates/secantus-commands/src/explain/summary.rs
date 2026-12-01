@@ -288,6 +288,9 @@ fn plan_info_with(
             read.sort = None;
         }
     }
+    if read.plan_tailable(storage, db).is_err() {
+        return out;
+    }
     let Some(mut node) = planned(storage, db, &read) else {
         return out;
     };
