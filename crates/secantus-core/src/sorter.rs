@@ -663,7 +663,8 @@ fn merge_spills(
 ///
 /// It adds each document while it holds fewer than `k`, counting its bytes
 /// as sorted, and once it holds `k` keeps them as a heap, a better document
-/// replacing the worst (its bytes then count in memory, not as sorted). At
+/// replacing the worst, whose bytes its own then stand for, in memory and
+/// as sorted alike (RM-902: RM-399's documents were all one size). At
 /// each spill it moves a cutoff from what the runs so far hold -- the worst
 /// key it has kept once `k` were kept at or above it, or the median of a
 /// spill once `k` were kept at or below that -- and turns away any document
@@ -689,8 +690,8 @@ struct TopK<'a> {
     worst_count: usize,
     last_median: Option<Vec<Bson>>,
     median_count: usize,
-    /// Bytes counted as sorted: those of each document added while it held
-    /// fewer than `k`.
+    /// Bytes counted as sorted: those of each document it held at a spill
+    /// or at the end, not of one a better document replaced.
     sorted: usize,
     /// What it held at each spill while taking its input (SBE's count).
     spilled: usize,
@@ -772,7 +773,9 @@ impl<'a> TopK<'a> {
             if !self.less(&item.0, &self.data[0].0 .0) {
                 return Ok(());
             }
-            self.used = self.used + size - self.data[0].1;
+            let worst = self.data[0].1;
+            self.used = self.used + size - worst;
+            self.sorted = self.sorted + size - worst;
             self.data[0] = (item, size);
             self.sift_down(0);
         }
@@ -1913,6 +1916,36 @@ mod tests {
     }
 
     #[test]
+    fn a_top_k_sort_counts_the_documents_it_keeps() {
+        // mongod 8.2.11, `find().sort({k: -1}).limit(n)` over 300 documents
+        // of {_id: i, k: i, s: 20 + 5i x's}, each better than the last: the
+        // bytes of the `n` kept, not of the `n` read first (RM-902).
+        let sizing = Sizing {
+            beside: None,
+            sizes: None,
+            source: SortSource::QueryLayer,
+            fields: None,
+            added: None,
+            budget: memlimit::MAX_BYTES,
+        };
+        let sorted = |k: usize| {
+            let docs = (0..300)
+                .map(|i| {
+                    let d = doc! { "_id": i, "k": i, "s": "x".repeat(20 + 5 * i as usize) };
+                    (vec![Bson::Int32(i)], d)
+                })
+                .collect();
+            let by = |a: &[Bson], b: &[Bson]| cmp(b, a);
+            let (out, report) = memlimit::captured(|| blocking_sort(docs, &by, &sizing, Some(k)));
+            out.unwrap();
+            report.sort_total_data_size
+        };
+        assert_eq!(sorted(2), 3_147);
+        assert_eq!(sorted(50), 72_675);
+        assert_eq!(sorted(250), 238_375);
+    }
+
+    #[test]
     fn a_sort_with_a_limit_spills_as_mongods_top_k_sorter_does() {
         // mongod 8.2.11, `[{$sort: {n: way}}, {$limit: k}, {$addFields: ...}]`
         // over 300 documents of {_id, k, s: 1000 x's, n} under a 50000-byte
@@ -1971,8 +2004,8 @@ mod tests {
         assert_eq!(counted(true, -1, 50), (11, 460, 232_824));
         assert_eq!(counted(true, -1, 100), (13, 711, 278_748));
         assert_eq!(counted(true, 1, 200), (13, 897, 319_332));
-        // Held in memory it counts the k it added first, the documents that
-        // replaced them in the heap not (mongod: 32040 for a limit of 30).
+        // Held in memory it counts the k it keeps (mongod: 32040 for a
+        // limit of 30).
         assert_eq!(counted(false, -1, 30), (0, 0, 32_040));
         // Past the budget without disk use it is refused.
         let _off = memlimit::allow_disk_use(false);

@@ -1391,15 +1391,29 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **Two exclusions in a row are not merged.** mongod 8.2.11 makes one
-      stage of `[{$project: {b: 0}}, {$project: {d: 0}}]` (or an `$unset`):
-      the query's `{b: false, d: false}` before an `$unwind` or a
-      `$lookup` (then in SBE), one `$project` before a `$group`. This
-      server takes the first and leaves the second to the pipeline, so a
-      `$lookup` behind them runs and is explained as classic. Found
-      2026-11-30 working RM-827.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_adjacent_exclusions_are_merged
-      Backlog-ID: RM-941
+- [ ] **A `$facet`'s own pipelines are not reordered in `explain`.**
+      mongod 8.2.11 moves a `$match` or a `$skip` ahead of a `$project` in
+      a `$facet`'s pipeline too (and then merges the exclusions on each
+      side of it); this server's `optimized_sub_pipeline`
+      (`explain/hoist.rs`) leaves them where they were written. Found
+      2026-12-01 working RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_facets_stages_are_reordered
+      Backlog-ID: RM-1005
+- [ ] **The fields read through a `$lookup` with a `pipeline` are not
+      worked out.** For `[{$lookup: {from, as, pipeline}}, {$group: {_id:
+      "$a"}}]` mongod 8.2.11's query projects `{a: 1, _id: 0}`; this
+      server's reads the whole document, as `explain/deps.rs` models only
+      a `$lookup` on join fields. Found 2026-12-01 working RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_group_behind_a_pipeline_lookup_projects_its_fields
+      Backlog-ID: RM-1006
+- [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
+      mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
+      1}}]` with the `$set` ahead of the `$unionWith` and again at the end
+      of its pipeline; this server lists it behind the `$unionWith`. Other
+      stages that may move were not measured. Found 2026-12-01 working
+      RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_set_moves_into_both_sides_of_a_union
+      Backlog-ID: RM-1007
 - [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
       the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
       constant or an `$add`, the `$skip` or `$limit` before or after it)
@@ -3479,14 +3493,20 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
       Backlog-ID: RM-897
-- [ ] **A top-k `$sort` of a classic `$group`'s groups counts a few bytes
-      short.** Over 300 groups `{_id, a, n}`, `[{$addFields}, {$group},
-      {$sort: {n: 1, _id: 1}}, {$limit: 50}]` adds 20,650 to mongod
-      8.2.11's `metrics.query.sort.totalBytesSorted` (413 for each group
-      kept) and 20,618 to this server's; without the `$limit` both add
-      247,800. The cause is not known. Found 2026-11-30 working RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_top_k_sort_of_groups_counts_mongods_bytes
-      Backlog-ID: RM-902
+- [ ] **A `$sort` behind a `$groupByDistinctScan` counts its groups too
+      small.** mongod 8.2.11 adds 245 bytes a group to
+      `metrics.query.sort.totalBytesSorted` for `[{$group: {_id: "$_id", k:
+      {$first: "$k"}}}, {$sort: {_id: 1}}]`, 213 without the `k`; this
+      server 133 and 126, the group's BSON and 96, as if it were a document
+      read from the collection. With a 40-byte string `s` as the one
+      `$first` it is 309 to 174, and with `k` and `s` 341 to 181. A `$limit`
+      makes no difference, but under a small budget the sort also spills
+      at other points. Only a `$group` mongod runs as a distinct scan does
+      it: one SBE runs agrees (`docstore::sbe_built`, RM-435). `mongod`'s
+      storage for these groups has to be modelled. Found 2026-12-01 fixing
+      RM-902.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_of_distinct_scan_groups_counts_mongods_bytes
+      Backlog-ID: RM-1002
 - [ ] **A `$sort` does not take in a `$limit` after an `$unwind` that keeps
       every document.** mongod 8.2.11 copies a `$limit` ahead of an
       `$unwind` with `preserveNullAndEmptyArrays: true`, and a `$sort`

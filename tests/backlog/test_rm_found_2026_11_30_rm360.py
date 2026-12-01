@@ -33,13 +33,76 @@ def _bytes_sorted(client: Any, stages: list) -> int:
     return after - before
 
 
-@pytest.mark.backlog("RM-902")
+@pytest.mark.backlog_fixed("RM-902")
 def test_a_top_k_sort_of_groups_counts_mongods_bytes(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 counts 20,650 bytes for the 50 groups a `$sort` with a
-    `$limit` keeps, 413 each; this server 20,618 (2026-11-30). Without the
-    `$limit` the two agree."""
+    `$limit` keeps; this server counted 20,618, the bytes of the 50 groups
+    it read first (2026-11-30). Without the `$limit` the two agreed."""
     stages = [{"$limit": 50}]
     assert _bytes_sorted(rust_mongo, stages) == _bytes_sorted(mongod, stages)
+
+
+@pytest.mark.backlog_fixed("RM-902")
+@pytest.mark.parametrize("budget", [104_857_600, 50_000])
+@pytest.mark.parametrize("way", [1, -1])
+def test_a_top_k_sort_counts_the_documents_it_keeps(
+    rust_mongo: Any, mongod: Any, way: int, budget: int
+) -> None:
+    """mongod 8.2.11 counts a document that replaces another in its top-k
+    sorter in that one's place, in memory or spilling; this server left the
+    replaced one counted, which shows once their sizes differ (2026-12-01:
+    167 bytes to 3,147 for a `find` in memory, descending, limit 2)."""
+    knob = "internalQueryMaxBlockingSortMemoryUsageBytes"
+
+    def counted(client: Any) -> list[int]:
+        db = client[fresh("topkfind")]
+        db.c.insert_many([{"_id": i, "k": i, "s": "x" * (20 + 5 * i)} for i in range(300)])
+        was = client.admin.command({"getParameter": 1, knob: 1})[knob]
+        client.admin.command({"setParameter": 1, knob: budget})
+
+        def total() -> int:
+            return int(
+                client.admin.command("serverStatus")["metrics"]["query"]["sort"]["totalBytesSorted"]
+            )
+
+        out = []
+        try:
+            for limit in (2, 50, 150):
+                before = total()
+                list(db.c.find({}, batch_size=1000).sort("k", way).limit(limit))
+                out.append(total() - before)
+        finally:
+            client.admin.command({"setParameter": 1, knob: was})
+            client.drop_database(db.name)
+        return out
+
+    assert counted(rust_mongo) == counted(mongod)
+
+
+@pytest.mark.backlog("RM-1002")
+def test_a_sort_of_distinct_scan_groups_counts_mongods_bytes(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 counts 245 bytes for each `{_id, k}` group a
+    `$groupByDistinctScan` hands a `$sort`, 213 for `{_id}` alone; this
+    server 133 and 126 (2026-12-01)."""
+
+    def counted(client: Any) -> list[int]:
+        db = client[fresh("distinctsort")]
+        db.c.insert_many([{"_id": n, "k": n} for n in range(50)])
+
+        def total() -> int:
+            return int(
+                client.admin.command("serverStatus")["metrics"]["query"]["sort"]["totalBytesSorted"]
+            )
+
+        out = []
+        for fields in ({}, {"k": {"$first": "$k"}}):
+            before = total()
+            list(db.c.aggregate([{"$group": {"_id": "$_id", **fields}}, {"$sort": {"_id": 1}}]))
+            out.append(total() - before)
+        client.drop_database(db.name)
+        return out
+
+    assert counted(rust_mongo) == counted(mongod)
 
 
 @pytest.mark.backlog("RM-903")

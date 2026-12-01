@@ -904,8 +904,9 @@ pub(crate) fn hoist_matches(pipeline: &[Bson]) -> Vec<Bson> {
 }
 
 /// A `$facet` sub-pipeline as mongod's optimizer leaves it, for `explain`
-/// to list: without a `$replaceRoot` of the document itself, and with each
-/// `$limit` its `$sort` takes behind it (RM-538).
+/// to list: without a `$replaceRoot` of the document itself, with each
+/// `$limit` its `$sort` takes behind it (RM-538), and with exclusions in a
+/// row as one (RM-941).
 pub(crate) fn optimized_sub_pipeline(stages: &[Bson]) -> Vec<Bson> {
     let mut out: Vec<Bson> = stages
         .iter()
@@ -913,7 +914,67 @@ pub(crate) fn optimized_sub_pipeline(stages: &[Bson]) -> Vec<Bson> {
         .cloned()
         .collect();
     sorts_take_limits(&mut out);
+    merge_exclusions(&mut out);
     out
+}
+
+/// The fields a stage drops, when it is an exclusion (`$project` or
+/// `$unset`) of top-level fields only. `None` for any other stage, one a
+/// path or a nested document is in, and one mongod refuses.
+fn plain_exclusion(stage: &Bson) -> Option<Vec<&str>> {
+    let d = stage.as_document().filter(|d| d.len() == 1)?;
+    let names: Vec<&str> = match d.iter().next()? {
+        (name, Bson::String(field)) if name == "$unset" => vec![field],
+        (name, Bson::Array(fields)) if name == "$unset" => {
+            fields.iter().map(Bson::as_str).collect::<Option<_>>()?
+        }
+        (name, Bson::Document(spec))
+            if name == "$project" && secantus_core::sbe::is_exclusion(spec) =>
+        {
+            let mut names = Vec::new();
+            for (k, v) in spec {
+                if secantus_core::sbe::falsy(v) {
+                    names.push(k.as_str());
+                } else if k != "_id" || !secantus_core::sbe::is_flag(v) || v.as_document().is_some()
+                {
+                    return None;
+                }
+            }
+            names
+        }
+        _ => return None,
+    };
+    let plain = |(i, n): (usize, &&str)| {
+        !n.is_empty() && !n.starts_with('$') && !n.contains('.') && !names[..i].contains(n)
+    };
+    (!names.is_empty() && names.iter().enumerate().all(plain)).then_some(names)
+}
+
+/// Makes one `$project` of exclusions in a row, as mongod's optimizer does
+/// once the stages between them have moved: the fields of the first as
+/// written, then those each one after it adds, in byte order. Only exclusions of top-level fields merge; one
+/// with a path in it stays apart from its neighbours, even where none of
+/// their fields meet (measured 8.2.11, 2026-12-01, RM-941).
+fn merge_exclusions(stages: &mut Vec<Bson>) {
+    let mut at = 1;
+    while at < stages.len() {
+        let merged = plain_exclusion(&stages[at - 1])
+            .zip(plain_exclusion(&stages[at]))
+            .map(|(first, mut second)| {
+                second.sort_unstable();
+                first
+                    .into_iter()
+                    .chain(second)
+                    .map(|name| (name.to_string(), Bson::Boolean(false)))
+                    .collect::<Document>()
+            });
+        if let Some(spec) = merged {
+            stages[at - 1] = Bson::Document(doc! { "$project": spec });
+            stages.remove(at);
+        } else {
+            at += 1;
+        }
+    }
 }
 
 /// [`hoist_matches`], for a caller that runs the stages rather than lists
@@ -1544,6 +1605,34 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     join_matches(&mut out);
     list_matches_ahead_of_redacts(&mut out);
     sorts_take_limits(&mut out);
+    // A `$limit` between exclusions the query takes moves into it, and they
+    // merge (a `$skip` moved above). Only exclusions may stand behind what
+    // the query takes: a `$match` left there keeps the `$limit` (measured
+    // 8.2.11, RM-941: `[{$project: {b: 0}}, {$limit: 2}, {$project: {d:
+    // 0}}, $lookup]` runs in SBE). Those behind the `$limit` merge with
+    // each other before it moves, which the fields' order shows.
+    merge_exclusions(&mut out);
+    let mut at = 1;
+    while at < out.len() {
+        let first = out[..at].iter().position(|s| plain_exclusion(s).is_some());
+        let moves = paging(&out[at])
+            && out[at..]
+                .iter()
+                .find(|s| !paging(s))
+                .is_some_and(|s| plain_exclusion(s).is_some())
+            && first.is_some_and(|first| {
+                front(&out[..first])
+                    && !out[..first].iter().any(limit_passes)
+                    && out[first..at].iter().all(|s| plain_exclusion(s).is_some())
+            });
+        if moves {
+            out.swap(at - 1, at);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
+    merge_exclusions(&mut out);
     out
 }
 
@@ -1621,6 +1710,44 @@ mod tests {
 
     /// A `$sort` behind a `$lookup` moves ahead of it unless a key is the
     /// `as` or a path above or below it (measured 8.2.11, RM-827).
+    #[test]
+    fn exclusions_of_top_level_fields_merge() {
+        let p = |spec: bson::Document| Bson::Document(doc! { "$project": spec });
+        let unset = |v: Bson| Bson::Document(doc! { "$unset": v });
+        let limit = Bson::Document(doc! { "$limit": 2 });
+        let gone = |names: &[&str]| {
+            p(names
+                .iter()
+                .map(|n| (n.to_string(), Bson::Boolean(false)))
+                .collect())
+        };
+        assert_eq!(
+            hoist_matches(&[
+                p(doc! { "b": 0, "_id": 1 }),
+                unset("d".into()),
+                p(doc! { "_id": false, "b": 0.0 }),
+            ]),
+            vec![gone(&["b", "d", "_id"])],
+        );
+        // A path keeps an exclusion apart, as does a stage mongod refuses.
+        for pair in [
+            [p(doc! { "b": 0 }), unset("x.y".into())],
+            [p(doc! { "x": { "y": 0 } }), p(doc! { "b": 0 })],
+            [p(doc! { "b": 0 }), p(doc! { "a": 1 })],
+            [p(doc! { "b": 0, "a": 1 }), p(doc! { "d": 0 })],
+            [p(doc! { "b": 0 }), unset(Bson::Array(vec![]))],
+        ] {
+            assert_eq!(hoist_matches(&pair), pair);
+            assert_eq!(optimized_sub_pipeline(&pair), pair);
+        }
+        // A `$limit` the query takes moves out from between them.
+        let pair = [gone(&["b"]), limit.clone(), gone(&["d"])];
+        assert_eq!(hoist_matches(&pair), vec![limit.clone(), gone(&["b", "d"])]);
+        let mut behind = vec![Bson::Document(doc! { "$unwind": "$a" })];
+        behind.extend(pair);
+        assert_eq!(hoist_matches(&behind), behind);
+    }
+
     #[test]
     fn a_sort_moves_ahead_of_a_lookup_not_on_its_as() {
         let join =
