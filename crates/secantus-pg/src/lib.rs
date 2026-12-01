@@ -24403,14 +24403,6 @@ impl PgHandler {
                 tail.push((oid, 0, c.to_string()));
             }
         }
-        // A composite type's attributes, under its relation's oid (RP-1370).
-        for d in comps.iter() {
-            if let Some(relid) = Self::composite_relid(d) {
-                tail.extend(
-                    composite_alter::attribute_comments(d).map(|(attnum, c)| (relid, attnum, c)),
-                );
-            }
-        }
         tail.extend(
             self.ts_config_comments()
                 .into_iter()
@@ -24499,8 +24491,21 @@ impl PgHandler {
             })
             .collect();
         Ok(Box::new(move || {
-            let oids = Self::relation_oids_of(comps, views);
             let mut out = head;
+            // A composite type's attributes, under its relation's oid
+            // (RP-1370). Listed here, not with the reads above: every table
+            // leaves its row type in this catalog, so a walk over it for
+            // each catalog version grew the first statement after any DDL
+            // with the schema (RP-1100).
+            for d in comps.iter() {
+                if let Some(relid) = Self::composite_relid(d) {
+                    out.extend(
+                        composite_alter::attribute_comments(d)
+                            .map(|(attnum, c)| (relid, attnum, c)),
+                    );
+                }
+            }
+            let oids = Self::relation_oids_of(comps, views);
             for def in defs.iter() {
                 fn column_comment(c: &Column) -> Option<&str> {
                     c.extra.get_str("comment").ok()

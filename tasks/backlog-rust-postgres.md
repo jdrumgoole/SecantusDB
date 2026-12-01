@@ -1252,18 +1252,28 @@ one beside it.
       `query::matches` over every row of a table it built (+292, under
       `virtual_rows`); `publish_user_types` (+501), in which
       `set_relation_keys` drops the previous version's sorted names and
-      definitions (+183: `TableIds`' `Arc::make_mut` copies all of
-      `sorted`'s strings each version, because `RelationKeys` shares it)
-      and `object_comments_builder` collects every comment (+109).
+      definitions (+183) and `object_comments_builder` collects every
+      comment (+109). `TableIds`' `Arc::make_mut` copies all of `sorted`'s
+      strings each version, because `RelationKeys` shares it, but sharing
+      each name as an `Arc<str>` gained nothing (arm64 macOS, 2026-12-01,
+      60 interleaved rounds at 3,200 tables: -0.02 ms, quartiles -0.17 to
+      0.10), so it was not kept; measure the others before building one.
       PostgreSQL reads each through an index and invalidates only the
       entries a commit names. RP-715's first-against-warm failure (83 ms
       against 3 x 21 ms + 20 ms, PR #2992 at `47b7dbed4`) is a different
       comparison and was not looked at again.
-      Failed again on CI on 2026-12-01 (PR #3398 at `eba474be7`, run
-      46677405534): a ratio median of 1.14, 26.0 ms against 30.4 ms,
-      rounds 1.07 to 1.53, on a runner slower than the diagnostic one.
-      This was its first failure on `pg-batch-ci` since the 2026-11-27
-      fixes.
+      It failed again on CI on 2026-12-01 (PR #3398, ratio medians of 1.14
+      and 1.16), and that was a regression, now fixed: `eba474be7`
+      (RP-1370) listed the composites' attribute comments in
+      `object_comments_builder`'s own reads, a walk over every table's row
+      type for each catalog version. An A/B of CI's backlog-long shard,
+      two attempts each, passed at its parent `d1bd1c093` both times and
+      failed at `eba474be7` both times, on this test alone, at 1.19. The
+      listing now runs in the deferred derivation. On arm64 macOS the pair
+      went from 1.09 to 1.12 (three runs) to 1.04 to 1.06, and the first
+      query at 3,200 tables took 0.89 ms less (60 interleaved rounds).
+      About 0.4 to 0.7 ms of 13 ms still grows there; what CI's runner
+      measures with the fix is not known yet.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
@@ -5372,6 +5382,14 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       collection. Of its 741 samples, 472 were in the table's create (164
       in `ftruncate`, 112 in `fcntl`, 92 in `open`, 73 in `pwrite`), so
       again moving, slowly. Alone the test passed in 4.0 s.
+      Perhaps again while working RP-1100 (2026-12-01, 19 backlog files at
+      `-n 3` beside another lane, load average 3-4): two servers of
+      `test_rp_catalog_reads.py`, pids 73879 and 73889, printed nothing in
+      30 s, 2 failures beside 377 passes. `sample` itself timed out after
+      60 s on both, so where they were stuck was not seen. The two tests
+      passed alone 3 of 3, their file passed at `-n 3` (69 of 69), and a
+      start took 2.79 s without RP-1100's change and 2.77 s with it
+      (medians of 12, interleaved).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
