@@ -478,11 +478,39 @@ def test_record_image_over_arrays_of_jsonb_and_inet(
     assert answer(dsn, query) == [(want,)]
 
 
-# Measured on PostgreSQL 15.20: an anonymous record field's image carries
-# the typmod the session blessed its row type with (`assign_record_type_typmod`).
-RECORD_IMAGE_STILL_REFUSED = {
+# Measured on a private PostgreSQL 15.20 cluster, each statement in a fresh
+# session. An anonymous record field's image carries the typmod the session
+# blessed its row type with (`assign_record_type_typmod`), shared by the
+# records whose field names, types, typmods and collations are equal.
+RECORD_IMAGE_ANONYMOUS = {
     "select (select row((1,2))) *= (select row((1,2)))": [(True,)],
     "select (select row((1,2))) *< (select row((1,3)))": [(True,)],
+    "select (select row((1,null::int))) *< (select row((null::int,1)))": [(True,)],
+    "select (select row(('a',1))) *< (select row(('b',1)))": [(True,)],
+    "select (select row(((1,2),3))) *= (select row(((1,2),3)))": [(True,)],
+    "select (select row(array[(1,2)])) *= (select row(array[(1,2)]))": [(True,)],
+    # Different row types: never the same image.
+    "select (select row((1,2))) *= (select row((1,true)))": [(False,)],
+    "select (select row((1,2))) *<> (select row((1,true)))": [(True,)],
+    "select (select row((null,1))) *= (select row((null::int,1)))": [(False,)],
+    # One record deeper the shorter tuple's length byte decides, whichever
+    # row type the session blessed first.
+    "select (select row(row(row(1,2)))) *< (select row(row(row(1,true))))": [(False,)],
+    "select (select row(row(row(1,true)))) *< (select row(row(row(1,2))))": [(True,)],
+    # The names count: a ROW's are f1 and f2, a subquery row's its columns'.
+    "select (select row(s) from (select 1 as a, 2 as b) s) *= (select row((1,2)))": [(False,)],
+    "select (select row(s) from (select 1 as f1, 2 as f2) s) *= (select row((1,2)))": [(True,)],
+}
+
+# Measured the same way: the first two order by which row type the session
+# blessed first; the others' row types differ, or not, in a typmod or may
+# in a collation.
+RECORD_IMAGE_STILL_REFUSED = {
+    "select (select row((1,2))) *< (select row((1,true)))": [(True,)],
+    "select (select row((1,true))) *< (select row((1,2)))": [(True,)],
+    "select (select row((1,'a'::text))) *= (select row((1,'a'::text)))": [(True,)],
+    "select (select row(('a'::varchar(5),1))) *= (select row(('a'::varchar(5),1)))": [(True,)],
+    "select (select row(('a'::varchar(5),1))) *= (select row(('a'::varchar(6),1)))": [(False,)],
 }
 
 # Measured on PostgreSQL 15.20: `cx` had `b` dropped, so each value's
@@ -835,6 +863,28 @@ def test_record_image_over_multiranges(
     each range's bounds at the element's alignment)."""
     a, b = f"(select row('{left}'::{ty}))", f"(select row('{right}'::{ty}))"
     assert answer(dsn, f"select {a} *< {b}, {a} *= {b}, {b} *< {a}") == [want]
+
+
+@pytest.mark.backlog_fixed("RP-976")
+@pytest.mark.parametrize("query", list(RECORD_IMAGE_ANONYMOUS))
+def test_record_image_over_anonymous_record_fields(query: str, dsn: str) -> None:
+    """A field that is an anonymous record was 0A000."""
+    assert answer(dsn, query) == RECORD_IMAGE_ANONYMOUS[query]
+
+
+@pytest.mark.backlog("RP-976")
+def test_record_image_orders_row_types_as_the_session_blessed_them(dsn: str) -> None:
+    """An EXPLAIN blesses the row types it plans, so `(int, bool)` is
+    numbered before `(int, int)` here (PostgreSQL 15.20)."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("explain select (1, true)").fetchall()
+        try:
+            got: Any = conn.execute(
+                "select (select row((1,2))) *< (select row((1,true)))"
+            ).fetchall()
+        except psycopg.Error as e:
+            got = e.sqlstate
+    assert got == [(False,)]
 
 
 @pytest.mark.backlog("RP-976")
