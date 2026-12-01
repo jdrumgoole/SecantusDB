@@ -12,7 +12,7 @@ impl<'a> Analyzer<'a> {
     fn opername_get_oprid(&self, names: &[String], left: Oid, right: Oid) -> R<Oid> {
         let (schema, name) = deconstruct_qualified_name(names)?;
         if let Some(s) = schema {
-            let Some(nsp) = self.cat.namespace_oid(s) else {
+            let Some(nsp) = self.namespace_oid(s) else {
                 return Ok(0);
             };
             return Ok(self
@@ -21,11 +21,11 @@ impl<'a> Analyzer<'a> {
                 .find(|o| o.nsp == nsp && o.left == left && o.right == right)
                 .map_or(0, |o| o.oid));
         }
-        for nsp in &self.path {
+        for nsp in self.object_path() {
             if let Some(o) = self
                 .cat
                 .opers_named(name)
-                .find(|o| o.nsp == *nsp && o.left == left && o.right == right)
+                .find(|o| o.nsp == nsp && o.left == left && o.right == right)
             {
                 return Ok(o.oid);
             }
@@ -38,8 +38,7 @@ impl<'a> Analyzer<'a> {
         let (schema, name) = deconstruct_qualified_name(names)?;
         let nsp = match schema {
             Some(s) => Some(
-                self.cat
-                    .namespace_oid(s)
+                self.namespace_oid(s)
                     .ok_or_else(|| AnalysisError::new(format!("schema \"{s}\" does not exist")))?,
             ),
             None => None,
@@ -57,7 +56,7 @@ impl<'a> Analyzer<'a> {
                     0
                 }
                 None => {
-                    let Some(pos) = self.path.iter().position(|n| *n == o.nsp) else {
+                    let Some(pos) = self.object_path().position(|n| n == o.nsp) else {
                         continue;
                     };
                     if let Some(prev) = result
@@ -145,7 +144,7 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `left_oper`.
-    fn left_oper(&self, names: &[String], arg: Oid) -> R<Oid> {
+    pub fn left_oper(&self, names: &[String], arg: Oid) -> R<Oid> {
         let exact = self.opername_get_oprid(names, 0, arg)?;
         if exact != 0 {
             return Ok(exact);

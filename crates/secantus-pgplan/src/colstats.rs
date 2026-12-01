@@ -478,6 +478,14 @@ impl Column<'_> {
     /// with no statistics. `None` for a column whose values are not
     /// `numeric`.
     pub fn ineq_sel(&self, key: &[u8], isgt: bool, iseq: bool) -> Option<f64> {
+        self.ineq_sel_written(key, key, isgt, iseq)
+    }
+
+    /// [`Self::ineq_sel`] of a constant whose datum, `written`, is not its
+    /// `key`: a `char(n)`'s keeps the trailing blanks its key drops. The
+    /// key is what the operator compares; the datum places the constant
+    /// in its histogram bin (`convert_string_datum`).
+    fn ineq_sel_written(&self, key: &[u8], written: &[u8], isgt: bool, iseq: bool) -> Option<f64> {
         let Some((stats, slots)) = self.stats else {
             return Some(DEFAULT_INEQ_SEL);
         };
@@ -497,7 +505,7 @@ impl Column<'_> {
             }
             sumcommon += f64::from(*f);
         }
-        let hist_selec = self.histogram_selectivity(slots, key, isgt, iseq, &holds)?;
+        let hist_selec = self.histogram_selectivity(slots, (key, written), isgt, iseq, &holds)?;
         let mut selec = 1.0 - f64::from(stats.null_frac) - sumcommon;
         selec *= if hist_selec >= 0.0 { hist_selec } else { 0.5 };
         selec += mcv_selec;
@@ -507,7 +515,7 @@ impl Column<'_> {
     fn histogram_selectivity(
         &self,
         slots: &Slots,
-        key: &[u8],
+        (key, written): (&[u8], &[u8]),
         isgt: bool,
         iseq: bool,
         holds: &dyn Fn(&[u8]) -> bool,
@@ -567,7 +575,7 @@ impl Column<'_> {
                 // `convert_string_datum`: a bytewise collation's
                 // `strxfrm` is the string itself, a bound's padded to a
                 // `char(n)`'s length.
-                convert_string_to_scalar(key, &self.padded(&hv[i - 1]), &self.padded(&hv[i]))
+                convert_string_to_scalar(written, &self.padded(&hv[i - 1]), &self.padded(&hv[i]))
             } else {
                 return None;
             };
@@ -654,13 +662,19 @@ impl Column<'_> {
 
     /// One clause's selectivity (`clause_selectivity`).
     pub fn clause_sel(&self, op: Op, key: &[u8]) -> Option<f64> {
+        self.clause_sel_written(op, key, key)
+    }
+
+    /// [`Self::clause_sel`] of a constant whose datum is `written`, where
+    /// that is not its `key` (a `char(n)`'s trailing blanks).
+    pub fn clause_sel_written(&self, op: Op, key: &[u8], written: &[u8]) -> Option<f64> {
         match op {
             Op::Eq => self.eq_sel(key, false),
             Op::Ne => self.eq_sel(key, true),
-            Op::Lt => self.ineq_sel(key, false, false),
-            Op::Le => self.ineq_sel(key, false, true),
-            Op::Gt => self.ineq_sel(key, true, false),
-            Op::Ge => self.ineq_sel(key, true, true),
+            Op::Lt => self.ineq_sel_written(key, written, false, false),
+            Op::Le => self.ineq_sel_written(key, written, false, true),
+            Op::Gt => self.ineq_sel_written(key, written, true, false),
+            Op::Ge => self.ineq_sel_written(key, written, true, true),
         }
     }
 
@@ -812,13 +826,14 @@ impl Column<'_> {
             return Some(DEFAULT_MATCH_SEL);
         };
         let ge = |v: &[u8]| holds(v, prefix, true, true);
-        let mut prefixsel = self.histogram_selectivity(slots, prefix, true, true, &ge)?;
+        let mut prefixsel = self.histogram_selectivity(slots, (prefix, prefix), true, true, &ge)?;
         if prefixsel < 0.0 {
             return Some(DEFAULT_MATCH_SEL);
         }
         if let Some(greater) = make_greater_string(prefix, self.c_collation) {
             let lt = |v: &[u8]| holds(v, &greater, false, false);
-            let topsel = self.histogram_selectivity(slots, &greater, false, false, &lt)?;
+            let topsel =
+                self.histogram_selectivity(slots, (&greater, &greater), false, false, &lt)?;
             prefixsel = topsel + prefixsel - 1.0;
         }
         Some(prefixsel.max(self.eq_sel(prefix, false)?))

@@ -205,7 +205,7 @@ impl<'a> Analyzer<'a> {
                     fields[0].ok_or_else(|| AnalysisError::new("a column name".into()))?;
                 match self.col_name_to_var(colname, false, loc)? {
                     Some(v) => Some(v),
-                    None => match self.refname_namespace_item(None, colname)? {
+                    None => match self.refname_namespace_item(None, colname, loc)? {
                         Some((up, idx)) => Some(self.transform_whole_row_ref(up, idx, loc)?),
                         None => None,
                     },
@@ -217,14 +217,14 @@ impl<'a> Analyzer<'a> {
                     3 => (fields[0], fields[1], 2),
                     _ => {
                         if fields[0] != Some(self.cat.data.database.as_str()) {
-                            return unsupported("cross-database references are not implemented");
+                            return Err(cross_database(&cref.fields, loc));
                         }
                         (fields[1], fields[2], 3)
                     }
                 };
                 let rel = rel.ok_or_else(|| AnalysisError::new("a relation name".into()))?;
-                let Some((up, idx)) = self.refname_namespace_item(nsp, rel)? else {
-                    return unsupported(format!("missing FROM-clause entry for table \"{rel}\""));
+                let Some((up, idx)) = self.refname_namespace_item(nsp, rel, loc)? else {
+                    return Err(self.error_missing_rte(nsp, rel, loc));
                 };
                 if star(last) {
                     Some(self.transform_whole_row_ref(up, idx, loc)?)
@@ -245,18 +245,13 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
-            _ => return unsupported("improper qualified name (too many dotted names)"),
+            _ => return Err(too_many_names(&cref.fields, loc)),
         };
+        // `errorMissingColumn` names the relation as written, without its
+        // schema.
         node.ok_or_else(|| {
-            AnalysisError::new(format!(
-                "column \"{}\" does not exist",
-                fields
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(".")
-            ))
+            let name = |back: usize| fields.len().checked_sub(back).and_then(|at| fields[at]);
+            self.error_missing_column(name(2), name(1).unwrap_or_default(), loc)
         })
     }
 
@@ -303,6 +298,13 @@ impl<'a> Analyzer<'a> {
         };
         let v = match &rte.kind {
             RteKind::Relation { relid, .. } => {
+                // `makeWholeRowVar`: a sequence has no row type.
+                if let Some(r) = self.cat.rel(*relid).filter(|r| r.kind == 'S') {
+                    return Err(AnalysisError::pg(
+                        "42809",
+                        format!("relation \"{}\" does not have a composite type", r.name),
+                    ));
+                }
                 let reltype = self.cat.rel(*relid).map_or(RECORDOID, |r| {
                     if r.reltype != 0 {
                         r.reltype
@@ -419,6 +421,7 @@ impl<'a> Analyzer<'a> {
                         )?;
                     }
                     let name = s.sval.clone();
+                    let relref = result.clone();
                     result = self
                         .parse_func_or_column(
                             std::slice::from_ref(&name),
@@ -426,9 +429,7 @@ impl<'a> Analyzer<'a> {
                             None,
                             location,
                         )?
-                        .ok_or_else(|| {
-                            AnalysisError::new(format!("column \"{name}\" not found"))
-                        })?;
+                        .ok_or_else(|| self.unknown_attribute(&relref, &name, location))?;
                 }
                 _ => return unsupported("this indirection"),
             }
@@ -1316,7 +1317,6 @@ impl<'a> Analyzer<'a> {
         let matches = |c: &CollRow| c.name == name && (c.encoding == enc || c.encoding == -1);
         if let Some(s) = nsp {
             let nspoid = self
-                .cat
                 .namespace_oid(&s)
                 .ok_or_else(|| AnalysisError::new(format!("schema \"{s}\" does not exist")))?;
             return self
@@ -1329,13 +1329,13 @@ impl<'a> Analyzer<'a> {
                 .map(|c| c.oid)
                 .ok_or_else(|| AnalysisError::new(format!("collation \"{name}\" does not exist")));
         }
-        for n in &self.path {
+        for n in self.object_path() {
             if let Some(c) = self
                 .cat
                 .data
                 .collations
                 .iter()
-                .filter(|c| c.nsp == *n && matches(c))
+                .filter(|c| c.nsp == n && matches(c))
                 .min_by_key(|c| if c.encoding == enc { 0 } else { 1 })
             {
                 return Ok(c.oid);
@@ -1430,6 +1430,30 @@ impl<'a> Analyzer<'a> {
             rargs: r,
         })))
     }
+}
+
+/// `transformColumnRef`'s `CRERR_WRONG_DB`.
+pub(crate) fn cross_database(fields: &[pb::Node], location: i32) -> AnalysisError {
+    AnalysisError::pg(
+        "0A000",
+        format!(
+            "cross-database references are not implemented: {}",
+            super::missing::name_list_to_string(fields)
+        ),
+    )
+    .at(location)
+}
+
+/// `transformColumnRef`'s `CRERR_TOO_MANY`.
+pub(crate) fn too_many_names(fields: &[pb::Node], location: i32) -> AnalysisError {
+    AnalysisError::pg(
+        "42601",
+        format!(
+            "improper qualified name (too many dotted names): {}",
+            super::missing::name_list_to_string(fields)
+        ),
+    )
+    .at(location)
 }
 
 pub(crate) fn bool_const(v: bool) -> Node {

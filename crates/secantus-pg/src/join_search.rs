@@ -6,8 +6,11 @@
 //! joins allow, and the order it picks decides the order its rows come
 //! out in. This is that search for three stored tables joined by two
 //! column equalities, inner or LEFT, or an inner pair under a RIGHT join
-//! (whose nullable side is the whole pair, so it joins first): the joins
-//! of two tables a clause
+//! (whose nullable side is the whole pair, so it joins first). Inner joins
+//! of any shape -- a FROM list's, a CROSS JOIN, one nested in another --
+//! are one list of tables and of clauses, the ONs' and the WHERE's
+//! equalities (`deconstruct_jointree`, `listed_tables`). It weighs the
+//! joins of two tables a clause
 //! connects (`join_search_one_level`'s level 2), each priced as two
 //! tables are and kept by its cheapest path, then the three-table
 //! relation built from each of them with the third table
@@ -20,9 +23,10 @@
 //! The rows are then built in that plan: each join's inputs put in its
 //! method's order (`reorder_join_inputs`, `hash_table_order`) and joined
 //! by `join_rows_core`, the side the plan reads first outer. Anything else
-//! -- a WHERE over more than one table, a constant on a join key, a key
-//! two clauses share, a lock -- is declined, and the join runs as
-//! written. A LIMIT is `join_order`'s search to plan.
+//! -- a WHERE equality beside an outer join, two clauses between the same
+//! tables (but in one class), a constant on a join key, a lock -- is
+//! declined, and the join runs as written. A LIMIT is `join_order`'s
+//! search to plan.
 
 use super::*;
 use secantus_pgplan::joincost::{JoinChoice, JoinMethod, JoinRel, JoinSide};
@@ -47,6 +51,10 @@ thread_local! {
     /// Those conjuncts as join filters (`JoinRows::where_filters`).
     static WHERE_FILTERS: std::cell::RefCell<Vec<secantus_pgplan::joins::JoinFilter>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The aliases of the join source being read in FROM order, its range
+    /// table's (`JoinRows::def`, whose columns are the FROM's): the tree
+    /// joins a FROM list's items in an order of its own.
+    static FROM_ORDER: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The joined-row keys the query reads above the join source being
     /// read (`JoinRows::needed`); `None` outside one.
     static NEEDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -162,6 +170,18 @@ pub(crate) fn filter_selectivity(
     })
 }
 
+/// The aliases of `join`'s tables in FROM order.
+fn from_order(join: &secantus_pgplan::joins::JoinRows) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in &join.def.columns {
+        let alias = alias_of(&c.name);
+        if !out.iter().any(|a| a == alias) {
+            out.push(alias.to_string());
+        }
+    }
+    out
+}
+
 /// Run `f` with the join source `join`'s WHERE recorded for the search.
 pub(crate) fn with_join_where<T>(
     join: &secantus_pgplan::joins::JoinRows,
@@ -172,6 +192,7 @@ pub(crate) fn with_join_where<T>(
     let outer_filters = WHERE_FILTERS.with(|c| c.replace(join.where_filters.clone()));
     let outer_equalities = WHERE_EQUALITIES.with(|c| c.replace(join.where_equalities.clone()));
     let outer_consts = WHERE_CONST_KEYS.with(|c| c.replace(join.where_const_keys.clone()));
+    let outer_order = FROM_ORDER.with(|c| c.replace(from_order(join)));
     let outer_needed = NEEDED.with(|n| n.replace(Some(join.needed.clone())));
     let out = with_projection(join.project.clone(), f);
     WHERE_SPANS_EQUALITY.with(|c| c.set(outer_eq));
@@ -179,6 +200,7 @@ pub(crate) fn with_join_where<T>(
     WHERE_FILTERS.with(|c| *c.borrow_mut() = outer_filters);
     WHERE_EQUALITIES.with(|c| *c.borrow_mut() = outer_equalities);
     WHERE_CONST_KEYS.with(|c| *c.borrow_mut() = outer_consts);
+    FROM_ORDER.with(|c| *c.borrow_mut() = outer_order);
     NEEDED.with(|n| *n.borrow_mut() = outer_needed);
     out
 }
@@ -192,6 +214,7 @@ pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
     let filters = WHERE_FILTERS.with(std::cell::RefCell::take);
     let equalities = WHERE_EQUALITIES.with(std::cell::RefCell::take);
     let consts = WHERE_CONST_KEYS.with(std::cell::RefCell::take);
+    let order = FROM_ORDER.with(std::cell::RefCell::take);
     let needed = NEEDED.with(std::cell::RefCell::take);
     let out = with_projection(None, f);
     WHERE_SPANS_EQUALITY.with(|c| c.set(spans_equality));
@@ -199,8 +222,24 @@ pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
     WHERE_FILTERS.with(|c| *c.borrow_mut() = filters);
     WHERE_EQUALITIES.with(|c| *c.borrow_mut() = equalities);
     WHERE_CONST_KEYS.with(|c| *c.borrow_mut() = consts);
+    FROM_ORDER.with(|c| *c.borrow_mut() = order);
     NEEDED.with(|n| *n.borrow_mut() = needed);
     out
+}
+
+/// A chain of three tables as EXPLAIN draws it
+/// ([`PgHandler::reorder_three_table_chain`]).
+pub(crate) struct DrawnChain {
+    /// The query over the plan's joins.
+    pub(crate) select: secantus_pgplan::Select,
+    /// Each join's condition, post-order.
+    pub(crate) conds: Vec<String>,
+    /// How to draw its merge joins and nested loops.
+    pub(crate) merges: Option<explain::ChainMerges>,
+    /// The alias of the first of the two tables joined first, whose
+    /// `joininfo` the top join's filters are read from before the other's
+    /// (`build_joinrel_restrictlist`).
+    pub(crate) pair_first: String,
 }
 
 /// One table of the three.
@@ -210,24 +249,51 @@ pub(crate) struct Base {
     filter: Document,
 }
 
-/// An ON's column equalities, `(left key, right key)` each, and whether
-/// each was written right key first (`JoinNode::Join::equi_reversed`).
-type OnEqualities<'a> = (&'a [(String, String)], &'a [bool]);
+/// A join clause of the three tables, an equality of a column of table
+/// `u` and one of table `v` (`u` before `v` in the range table): an ON's
+/// (its join's number, 1 the lower), or a WHERE conjunct's (`None`).
+struct Edge {
+    u: usize,
+    u_key: String,
+    v: usize,
+    v_key: String,
+    on: Option<usize>,
+    /// It is written `v_key = u_key`.
+    rev: bool,
+}
 
-/// The members of the equivalence class two ONs' column equalities make,
-/// in the order `process_equivalence` adds them: each ON's two columns as
-/// written (`JoinNode::Join::equi_reversed`), one already there not added
-/// again. `None` unless each ON holds one equality.
-fn class_members(ons: [OnEqualities<'_>; 2]) -> Option<Vec<String>> {
+/// Three stored tables under two joins, as the search reads them
+/// ([`three_tables`]).
+struct Three<'a> {
+    /// The tables, in range table order.
+    nodes: [&'a JoinNode; 3],
+    aliases: [String; 3],
+    /// The lower join's kind, and the top one's.
+    kinds: [JoinKind; 2],
+    /// Their ONs: `None` for a FROM list's join, whose clauses are the
+    /// WHERE's.
+    ons: [Option<&'a secantus_pgplan::ColumnExpr>; 2],
+    /// Whether each ON holds a conjunct that is no equality.
+    on_other: [bool; 2],
+    /// The join clauses, in the order `deconstruct_jointree` distributes
+    /// them: the ONs' bottom-up, then the WHERE's as written
+    /// (`deconstruct_recurse` distributes a FROM list's quals after its
+    /// items').
+    edges: Vec<Edge>,
+    /// The WHERE's equalities are among `edges`.
+    listed: bool,
+}
+
+/// The members of the equivalence class `edges` make, in the order
+/// `process_equivalence` adds them: each clause's two columns as written,
+/// one already there not added again.
+fn class_members(edges: &[Edge]) -> Vec<String> {
     let mut members: Vec<String> = Vec::new();
-    for (equi, reversed) in ons {
-        let [(l, r)] = equi else {
-            return None;
-        };
-        let pair = if reversed.first().copied().unwrap_or(false) {
-            [r, l]
+    for e in edges {
+        let pair = if e.rev {
+            [&e.v_key, &e.u_key]
         } else {
-            [l, r]
+            [&e.u_key, &e.v_key]
         };
         for k in pair {
             if !members.contains(k) {
@@ -235,7 +301,263 @@ fn class_members(ons: [OnEqualities<'_>; 2]) -> Option<Vec<String>> {
             }
         }
     }
-    Some(members)
+    members
+}
+
+/// Each of the three tables' key when `edges` read one per table, and so
+/// make one class of the three.
+fn class_keys(edges: &[Edge]) -> Option<[&String; 3]> {
+    let mut keys: [Option<&String>; 3] = [None; 3];
+    for e in edges {
+        for (t, key) in [(e.u, &e.u_key), (e.v, &e.v_key)] {
+            if *keys[t].get_or_insert(key) != key {
+                return None;
+            }
+        }
+    }
+    Some([keys[0]?, keys[1]?, keys[2]?])
+}
+
+impl Three<'_> {
+    /// The table `key` is a column of.
+    fn table_of(&self, key: &str) -> Option<usize> {
+        self.aliases.iter().position(|a| a == alias_of(key))
+    }
+}
+
+/// `node` as three tables under two joins: inner joins of any shape whose
+/// clauses are their ONs' and the WHERE's ([`listed_tables`], RP-1322); or,
+/// with no WHERE equality of two tables, a chain `(x JOIN y) JOIN z`, each
+/// join on one column equality of its ON. `None` for any other join.
+fn three_tables(node: &JoinNode) -> Option<Three<'_>> {
+    if let Some(three) = listed_tables(node) {
+        return Some(three);
+    }
+    if WHERE_SPANS_EQUALITY.with(|c| c.get()) {
+        return None;
+    }
+    let JoinNode::Join {
+        kind: k2,
+        left: lower,
+        right: z_node,
+        on: on2,
+        equi: e2,
+        equi_reversed: r2,
+        merged: m2,
+        expr_keys: x2,
+        ec: None,
+        on_aliases: a2,
+        on_other: other2,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let JoinNode::Join {
+        kind: k1,
+        left: x_node,
+        right: y_node,
+        on: on1,
+        equi: e1,
+        equi_reversed: r1,
+        merged: m1,
+        expr_keys: x1,
+        ec: None,
+        on_aliases: a1,
+        on_other: other1,
+        ..
+    } = lower.as_ref()
+    else {
+        return None;
+    };
+    if !m1.is_empty() || !m2.is_empty() || !x1.is_empty() || !x2.is_empty() {
+        return None;
+    }
+    let ([(xk, yk)], [(wk, zk)]) = (e1.as_slice(), e2.as_slice()) else {
+        return None;
+    };
+    let nodes = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
+    let [x, y, z] = leaf_aliases(nodes)?;
+    // The two clauses: x-y, and w-z with w one of x and y; each ON reads
+    // only its two tables.
+    if alias_of(xk) != x || alias_of(yk) != y || alias_of(zk) != z {
+        return None;
+    }
+    let w = [&x, &y].iter().position(|a| **a == alias_of(wk))?;
+    let w_alias = [&x, &y][w];
+    if a1.iter().any(|a| *a != x && *a != y) || a2.iter().any(|a| a != w_alias && *a != z) {
+        return None;
+    }
+    let edge = |u, u_key: &String, v, v_key: &String, on, reversed: &[bool]| Edge {
+        u,
+        u_key: u_key.clone(),
+        v,
+        v_key: v_key.clone(),
+        on: Some(on),
+        rev: reversed.first().copied().unwrap_or(false),
+    };
+    let edges = vec![edge(0, xk, 1, yk, 1, r1), edge(w, wk, 2, zk, 2, r2)];
+    Some(Three {
+        nodes,
+        aliases: [x, y, z],
+        kinds: [*k1, *k2],
+        ons: [on1.as_ref(), on2.as_ref()],
+        on_other: [*other1, *other2],
+        edges,
+        listed: false,
+    })
+}
+
+/// The alias of each of three stored tables.
+fn leaf_aliases(nodes: [&JoinNode; 3]) -> Option<[String; 3]> {
+    let alias = |n: &JoinNode| match n {
+        JoinNode::Leaf { columns, .. } => columns.first().map(|(k, _)| alias_of(k).to_string()),
+        _ => None,
+    };
+    Some([alias(nodes[0])?, alias(nodes[1])?, alias(nodes[2])?])
+}
+
+/// `node` as three tables under two inner joins, the WHERE's equalities
+/// among its clauses as PostgreSQL's one list of a FROM's quals holds them
+/// (RP-1322): a FROM list's join, or an explicit one on one column
+/// equality. Its rows are matched on a WHERE clause's keys with no ON to
+/// decide them (the WHERE above does), so each is of one type whose equal
+/// values hash alike. `None` where a join is another kind, a comma join
+/// holds a clause the WHERE's equalities do not, or a WHERE conjunct over
+/// several tables is neither an equality nor an estimated filter.
+fn listed_tables(node: &JoinNode) -> Option<Three<'_>> {
+    fn walk<'a>(
+        n: &'a JoinNode,
+        leaves: &mut Vec<&'a JoinNode>,
+        joins: &mut Vec<&'a JoinNode>,
+    ) -> Option<()> {
+        match n {
+            JoinNode::Leaf { .. } if leaves.len() < 3 => leaves.push(n),
+            JoinNode::Join { left, right, .. } => {
+                walk(left, leaves, joins)?;
+                walk(right, leaves, joins)?;
+                joins.push(n);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let (wheres, filters) = where_clauses_and_filters()?;
+    if WHERE_FILTERS.with(|c| c.borrow().len()) != wheres.len() + filters.len() {
+        return None;
+    }
+    let (mut leaves, mut joins) = (Vec::new(), Vec::new());
+    walk(node, &mut leaves, &mut joins)?;
+    let order = FROM_ORDER.with(|c| c.borrow().clone());
+    let place = |n: &&JoinNode| {
+        let JoinNode::Leaf { columns, .. } = n else {
+            return None;
+        };
+        let alias = alias_of(&columns.first()?.0);
+        order.iter().position(|a| a == alias)
+    };
+    if leaves.iter().any(|n| place(n).is_none()) {
+        return None;
+    }
+    leaves.sort_by_key(place);
+    let (nodes, joins) = (
+        <[&JoinNode; 3]>::try_from(leaves).ok()?,
+        <[&JoinNode; 2]>::try_from(joins).ok()?,
+    );
+    let mut three = Three {
+        nodes,
+        aliases: leaf_aliases(nodes)?,
+        kinds: [JoinKind::Inner; 2],
+        ons: [None; 2],
+        on_other: [false; 2],
+        edges: Vec::new(),
+        listed: true,
+    };
+    // A clause as written, `first = second`; one already there adds none.
+    let add = |three: &mut Three<'_>, first: &String, second: &String, on| -> Option<()> {
+        let (t1, t2) = (three.table_of(first)?, three.table_of(second)?);
+        let rev = t2 < t1;
+        let ((u, u_key), (v, v_key)) = if rev {
+            ((t2, second), (t1, first))
+        } else {
+            ((t1, first), (t2, second))
+        };
+        let known = |e: &Edge| e.u_key == *u_key && e.v_key == *v_key;
+        if u == v {
+            return None;
+        }
+        if !three.edges.iter().any(known) {
+            three.edges.push(Edge {
+                u,
+                u_key: u_key.clone(),
+                v,
+                v_key: v_key.clone(),
+                on,
+                rev,
+            });
+        }
+        Some(())
+    };
+    for (i, join) in joins.into_iter().enumerate() {
+        let JoinNode::Join {
+            kind: JoinKind::Inner,
+            on,
+            on_aliases,
+            on_other: false,
+            equi,
+            equi_reversed,
+            merged,
+            expr_keys,
+            ec: None,
+            ..
+        } = join
+        else {
+            return None;
+        };
+        if !merged.is_empty() || !expr_keys.is_empty() {
+            return None;
+        }
+        three.ons[i] = on.as_ref();
+        if on.is_none() {
+            let in_where = |(l, r): &(String, String)| {
+                wheres
+                    .iter()
+                    .any(|(a, b)| (a, b) == (l, r) || (b, a) == (l, r))
+            };
+            if !equi.iter().all(in_where) {
+                return None;
+            }
+            continue;
+        }
+        let [(l, r)] = equi.as_slice() else {
+            return None;
+        };
+        if on_aliases
+            .iter()
+            .any(|a| a != alias_of(l) && a != alias_of(r))
+        {
+            return None;
+        }
+        if equi_reversed.first().copied().unwrap_or(false) {
+            add(&mut three, r, l, Some(i + 1))?;
+        } else {
+            add(&mut three, l, r, Some(i + 1))?;
+        }
+    }
+    for (l, r) in &wheres {
+        let ty = |k: &str| nodes.iter().find_map(|n| leaf_key_type(n, k));
+        let (lt, rt) = (ty(l)?, ty(r)?);
+        if lt != rt
+            || !matches!(
+                lt.as_str(),
+                "int2" | "int4" | "int8" | "oid" | "text" | "name" | "varchar"
+            )
+        {
+            return None;
+        }
+        add(&mut three, l, r, None)?;
+    }
+    Some(three)
 }
 
 /// `z LEFT JOIN (x JOIN y)` -- a RIGHT join atop a chain of two tables
@@ -535,100 +857,49 @@ impl PgHandler {
         // join filter of the top join, where it is first evaluable, and its
         // rows' estimate and cost are the same for every order the search
         // compares; the WHERE runs over the joined rows above, in their
-        // order. An equality would join a class and change the clauses.
-        if WHERE_SPANS_EQUALITY.with(|c| c.get()) || LOCK_ROW_IDS.with(|c| c.get()) {
+        // order. An equality is one of the clauses (`listed_tables`).
+        if LOCK_ROW_IDS.with(|c| c.get()) {
             return None;
         }
-        let JoinNode::Join {
-            kind: k2,
-            left: lower,
-            right: z_node,
-            equi: e2,
-            equi_reversed: rr2,
-            merged: m2,
-            expr_keys: x2,
-            ec: ec2,
-            on_aliases: on2,
-            on_other: other2,
-            ..
-        } = node
-        else {
-            return None;
-        };
-        let JoinNode::Join {
-            kind: k1,
-            left: x_node,
-            right: y_node,
-            equi: e1,
-            equi_reversed: rr1,
-            merged: m1,
-            expr_keys: x1,
-            ec: ec1,
-            on_aliases: on1,
-            on_other: other1,
-            ..
-        } = lower.as_ref()
-        else {
-            return None;
-        };
+        let three = three_tables(node)?;
+        let ([k1, k2], [other1, other2]) = (three.kinds, three.on_other);
+        let edges = &three.edges;
         // A FULL join with a join filter is a hash full join only, which
         // the search does not weigh alone.
-        if (*k1 == JoinKind::Full && *other1) || (*k2 == JoinKind::Full && *other2) {
+        if (k1 == JoinKind::Full && other1) || (k2 == JoinKind::Full && other2) {
             return None;
         }
-        let modelled =
-            |k: &JoinKind| matches!(k, JoinKind::Inner | JoinKind::Left | JoinKind::Full);
+        let modelled = |k: JoinKind| matches!(k, JoinKind::Inner | JoinKind::Left | JoinKind::Full);
         // A RIGHT join atop an inner pair is the LEFT join of its right
         // table to the pair (`deconstruct_recurse` swaps a JOIN_RIGHT's
         // sides), whose minimum nullable side is the whole pair
         // (`make_outerjoininfo` adds the inner joins below it), so the
         // pair is joined first (RP-1063).
-        let right2 = *k2 == JoinKind::Right && *k1 == JoinKind::Inner;
-        if !modelled(k1)
-            || !(modelled(k2) || right2)
-            || !m1.is_empty()
-            || !m2.is_empty()
-            || !x1.is_empty()
-            || !x2.is_empty()
-            || ec1.is_some()
-            || ec2.is_some()
-        {
+        let right2 = k2 == JoinKind::Right && k1 == JoinKind::Inner;
+        if !modelled(k1) || !(modelled(k2) || right2) {
             return None;
         }
-        let ([(xk, yk)], [(wk, zk)]) = (e1.as_slice(), e2.as_slice()) else {
+        // The clauses make one class of the three tables, or join two
+        // pairs of them, one clause each.
+        let class_keys = class_keys(edges);
+        let two_pairs = matches!(edges.as_slice(),
+            [e, f] if (e.u, e.v) != (f.u, f.v));
+        if class_keys.is_none() && !two_pairs {
             return None;
-        };
-        let base = |n: &'_ JoinNode| -> Option<(String, String, Document)> {
-            let (table, filter) = plain_leaf_table(n)?;
-            let JoinNode::Leaf { columns, .. } = n else {
-                return None;
-            };
-            let alias = alias_of(&columns.first()?.0).to_string();
-            Some((alias, table, filter))
-        };
+        }
         let mut bases = Vec::new();
-        for n in [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()] {
-            let (alias, table, filter) = base(n)?;
+        for (n, alias) in three.nodes.iter().zip(&three.aliases) {
+            let (table, filter) = plain_leaf_table(n)?;
             bases.push(Base {
-                alias,
+                alias: alias.clone(),
                 table,
                 filter,
             });
         }
-        let [x, y, z] = [&bases[0], &bases[1], &bases[2]];
-        // The two clauses: x-y, and w-z with w one of x and y; each ON
-        // reads only its two tables.
-        if alias_of(xk) != x.alias || alias_of(yk) != y.alias || alias_of(zk) != z.alias {
-            return None;
-        }
-        let w = if alias_of(wk) == x.alias {
-            0
-        } else if alias_of(wk) == y.alias {
-            1
-        } else {
-            return None;
-        };
-        let w_alias = &bases[w].alias;
+        // Every clause's keys.
+        let clause_keys: Vec<&String> = edges.iter().flat_map(|e| [&e.u_key, &e.v_key]).collect();
+        // The table of the first two the second clause reads (a chain's).
+        let w = edges[1].u;
         // A spanning conjunct is a join filter of the first join holding
         // its tables: one over a pair the search may join first (x-y, or
         // w-z) filters that pair, with its selectivity in the pair's rows
@@ -643,21 +914,27 @@ impl PgHandler {
             return None;
         }
         let filters = WHERE_FILTERS.with(|c| c.borrow().clone());
-        let spans = WHERE_SPAN_ALIASES.with(|c| c.borrow().len());
-        if filters.len() != spans {
+        if filters.len() != WHERE_SPAN_ALIASES.with(|c| c.borrow().len()) {
             return None;
         }
+        // Those that are no clause: `listed_tables` takes a WHERE whose
+        // every other conjunct is an equality, `FilterKind::Other`.
+        let join_filters: Vec<(usize, &secantus_pgplan::joins::JoinFilter)> = filters
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !three.listed || f.kind != secantus_pgplan::joins::FilterKind::Other)
+            .collect();
         // A WHERE conjunct over two tables is not placed against a RIGHT
         // join: one strict on the pair would reduce it
         // (`reduce_outer_joins`), which the search does not model.
-        if right2 && spans != 0 {
+        if right2 && !join_filters.is_empty() {
             return None;
         }
         // An analysed table is priced from its statistics (RP-1059 (1),
         // `PgHandler::analysed_join_side`), each scan reading the columns
-        // the query needs of it and its join keys. A WHERE over two tables
-        // or a join filter is then declined: their selectivities here are
-        // the defaults of tables never analysed.
+        // the query needs of it and its join keys and filters. A join filter
+        // of an ON is then declined, and a WHERE's beside an outer join:
+        // their selectivities are not read there.
         let mut analysed = Vec::new();
         for b in &bases {
             let count = self
@@ -667,8 +944,15 @@ impl PgHandler {
             analysed.push(self.planner_table(&b.table, count)?.analyzed.is_some());
         }
         let any_analysed = analysed.iter().any(|a| *a);
-        if any_analysed && (spans != 0 || *other1 || *other2) {
+        let all_inner = k1 == JoinKind::Inner && k2 == JoinKind::Inner;
+        if any_analysed && (other1 || other2 || !(join_filters.is_empty() || all_inner)) {
             return None;
+        }
+        let mut filter_keys = std::collections::HashSet::new();
+        for (_, f) in &join_filters {
+            if !secantus_pgplan::joins::expr_reads(&f.expr, &mut filter_keys) && any_analysed {
+                return None;
+            }
         }
         // Over tables never analysed the reads only tell EXPLAIN an
         // index-only scan: the search runs without them.
@@ -677,7 +961,8 @@ impl PgHandler {
             let mut reads: Vec<Vec<String>> = vec![Vec::new(); 3];
             for (i, b) in bases.iter().enumerate() {
                 let def = self.lookup(&b.table)?;
-                for k in needed.iter().chain([xk, yk, wk, zk]) {
+                let read = needed.iter().chain(clause_keys.iter().copied());
+                for k in read.chain(&filter_keys) {
                     if alias_of(k) != b.alias {
                         continue;
                     }
@@ -694,39 +979,13 @@ impl PgHandler {
         if any_analysed && reads.is_none() {
             return None;
         }
-        let within = |f: &secantus_pgplan::joins::JoinFilter, a: &str, b: &str| {
-            f.aliases.iter().all(|t| t == a || t == b)
-        };
-        let nd_of = |key: &str| -> Option<f64> {
-            let b = bases.iter().find(|b| b.alias == alias_of(key))?;
-            self.join_side(&b.table, JoinKey::Column(column_of(key)?), &b.filter, 0)
-                .map(|s| s.ndistinct)
-        };
-        // `(filter, selectivity)` of each of the two pairs' filters.
-        let mut pair_filters: [Vec<(usize, f64)>; 2] = [Vec::new(), Vec::new()];
-        for (i, f) in filters.iter().enumerate() {
-            let place = if within(f, &x.alias, &y.alias) {
-                Some(0)
-            } else if within(f, w_alias, &z.alias) {
-                Some(1)
-            } else {
-                None
-            };
-            let Some(place) = place else { continue };
-            pair_filters[place].push((i, filter_selectivity(&f.kind, &nd_of)?));
-        }
-        if on1.iter().any(|a| *a != x.alias && *a != y.alias)
-            || on2.iter().any(|a| a != w_alias && *a != z.alias)
-        {
-            return None;
-        }
         for b in &bases {
             if !self.join_small_enough(&b.table) {
                 return None;
             }
             // A constant on a join key joins an equivalence class.
             let def = self.lookup(&b.table)?;
-            for key in [xk, yk, wk, zk] {
+            for key in &clause_keys {
                 if alias_of(key) == b.alias {
                     let field = def.field_of(column_of(key)?)?;
                     if filter_fixes(&b.filter, &field) {
@@ -737,16 +996,14 @@ impl PgHandler {
         }
         // `reduce_outer_joins`: an inner join whose clause reads the
         // nullable side of the LEFT join below it makes that join inner.
-        let k2 = *k2;
-        let k1 = if k2 == JoinKind::Inner && *k1 == JoinKind::Left && w == 1 {
+        let k1 = if k2 == JoinKind::Inner && k1 == JoinKind::Left && w == 1 {
             JoinKind::Inner
         } else {
-            *k1
+            k1
         };
         let left1 = k1 == JoinKind::Left;
         let left2 = k2 == JoinKind::Left;
         let (full1, full2) = (k1 == JoinKind::Full, k2 == JoinKind::Full);
-        let shared = wk == xk || wk == yk;
         // A key's side: over an analysed table the two-table join's side,
         // its statistics measured (RP-1059); over one never analysed the
         // planner's defaults (`join_side`, which declines an analysed one).
@@ -827,21 +1084,17 @@ impl PgHandler {
                 (false, None) => join_rows(a, b, left),
             }
         };
-        let leaves = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
-        // An inner chain whose clauses share a key: one equivalence class
+        let leaves = three.nodes;
+        // Inner joins whose clauses share a key: one equivalence class
         // over three tables, which joins any two of them on its derived
         // clause (`generate_join_implied_equalities`: its first member on
         // each side, in the order the clauses gave them). Its derived
         // clauses are matched by their keys' hash alone, so only for
         // integer keys, where that is equality; the ONs still decide every
-        // row at the top.
-        let ec = shared && !left1 && !left2 && !full1 && !full2 && !right2;
-        // The class's pairs are not the chain's: a filter on one of them is
-        // not placed.
-        if ec && pair_filters.iter().any(|p| !p.is_empty()) {
-            return None;
-        }
-        let (pairs, combos) = if ec {
+        // row at the top, and the WHERE above.
+        let class_keys = class_keys.filter(|_| !left1 && !left2 && !full1 && !full2 && !right2);
+        let ec = class_keys.is_some();
+        let (pairs, combos) = if let Some([xk, yk, zk]) = class_keys {
             let types: Vec<Option<String>> = [(0, xk), (1, yk), (2, zk)]
                 .iter()
                 .map(|(i, k)| leaf_key_type(leaves[*i], k))
@@ -851,14 +1104,8 @@ impl PgHandler {
                 return None;
             }
             let on_of = |a: usize, b: usize| {
-                let pair = [&bases[a].alias, &bases[b].alias];
-                if on1.iter().all(|x| pair.contains(&x)) {
-                    Some(1)
-                } else if on2.iter().all(|x| pair.contains(&x)) {
-                    Some(2)
-                } else {
-                    None
-                }
+                let clause = edges.iter().find(|e| (e.u, e.v) == (a, b));
+                clause.and_then(|e| e.on)
             };
             let pair = |a: usize, b: usize, ak: &String, bk: &String| Pair {
                 a,
@@ -873,7 +1120,7 @@ impl PgHandler {
             // A pair joins the third table on the class's first member in
             // it (`generate_join_implied_equalities_normal`), whose
             // statistics size the join and its hash buckets.
-            let members = class_members([(e1, rr1), (e2, rr2)])?;
+            let members = class_members(&three.edges);
             let first_in = |a: usize, b: usize| {
                 members
                     .iter()
@@ -905,8 +1152,8 @@ impl PgHandler {
             let pairs = vec![Pair {
                 a: 0,
                 b: 1,
-                a_key: xk.clone(),
-                b_key: yk.clone(),
+                a_key: edges[0].u_key.clone(),
+                b_key: edges[0].v_key.clone(),
                 left: false,
                 full: false,
                 on: Some(1),
@@ -914,61 +1161,54 @@ impl PgHandler {
             let combos = vec![Combo {
                 pair: 0,
                 base: 2,
-                pair_key: wk.clone(),
-                base_key: zk.clone(),
+                pair_key: edges[1].u_key.clone(),
+                base_key: edges[1].v_key.clone(),
                 left: true,
                 full: false,
                 pair_first: false,
             }];
             (pairs, combos)
         } else {
-            // The chain: x-y, then w-z; each ON its own join's.
-            let pairs = vec![
-                Pair {
-                    a: 0,
-                    b: 1,
-                    a_key: xk.clone(),
-                    b_key: yk.clone(),
-                    left: left1,
-                    full: full1,
-                    on: Some(1),
-                },
-                Pair {
-                    a: w,
-                    b: 2,
-                    a_key: wk.clone(),
-                    b_key: zk.clone(),
-                    left: left2,
-                    full: full2,
-                    on: Some(2),
-                },
-            ];
-            // Level 3: x-y with z, then w-z with the other table v. A LEFT
-            // join's preserved side is `a` (`make_join_rel` swaps it first):
-            // with x-y LEFT, x is, so v = x is `a`, else the w-z rel (holding
-            // x) is.
-            let v = 1 - w;
-            let (v_key, wz_key) = if v == 0 { (xk, yk) } else { (yk, xk) };
-            let mut combos = vec![
-                Combo {
-                    pair: 0,
-                    base: 2,
-                    pair_key: wk.clone(),
-                    base_key: zk.clone(),
-                    left: left2,
-                    full: full2,
-                    pair_first: true,
-                },
-                Combo {
-                    pair: 1,
-                    base: v,
-                    pair_key: wz_key.clone(),
-                    base_key: v_key.clone(),
-                    left: left1,
-                    full: full1,
-                    pair_first: !(left1 && v == 0),
-                },
-            ];
+            // Each clause's pair, in the order `join_search_one_level`
+            // comes to it: a chain's x-y, then its w-z.
+            let mut clauses = [(&edges[0], left1, full1), (&edges[1], left2, full2)];
+            clauses.sort_by_key(|(e, ..)| (e.u, e.v));
+            let pairs: Vec<Pair> = clauses
+                .iter()
+                .map(|(e, left, full)| Pair {
+                    a: e.u,
+                    b: e.v,
+                    a_key: e.u_key.clone(),
+                    b_key: e.v_key.clone(),
+                    left: *left,
+                    full: *full,
+                    on: e.on,
+                })
+                .collect();
+            // Level 3: each pair with the third table, on the other
+            // clause. A LEFT join's preserved side is `a` (`make_join_rel`
+            // swaps it first): the third table where it is the other
+            // clause's, else the pair.
+            let mut combos: Vec<Combo> = (0..2)
+                .map(|pair| {
+                    let (p, (e, left, full)) = (&pairs[pair], &clauses[1 - pair]);
+                    let base_is_u = e.u != p.a && e.u != p.b;
+                    let (base, base_key, pair_key) = if base_is_u {
+                        (e.u, &e.u_key, &e.v_key)
+                    } else {
+                        (e.v, &e.v_key, &e.u_key)
+                    };
+                    Combo {
+                        pair,
+                        base,
+                        pair_key: pair_key.clone(),
+                        base_key: base_key.clone(),
+                        left: *left,
+                        full: *full,
+                        pair_first: !(*left && base_is_u),
+                    }
+                })
+                .collect();
             // A FULL join's minimum sides are its whole syntactic ones
             // (`make_outerjoininfo`), so with one in the chain x-y is
             // joined first, then z (`join_is_legal`).
@@ -977,6 +1217,39 @@ impl PgHandler {
             }
             (pairs, combos)
         };
+        // A spanning conjunct's selectivity: an analysed key's `<>` is
+        // `neqjoinsel` over the two's statistics.
+        let nd_of = |key: &str| -> Option<f64> {
+            let b = &bases[three.table_of(key)?];
+            self.join_side(&b.table, JoinKey::Column(column_of(key)?), &b.filter, 0)
+                .map(|s| s.ndistinct)
+        };
+        let filter_sel = |kind: &secantus_pgplan::joins::FilterKind| -> Option<f64> {
+            use secantus_pgplan::joins::FilterKind;
+            match kind {
+                FilterKind::NotEqual(l, r) if any_analysed => {
+                    let (sel, _) = clause_sel(three.table_of(l)?, l, three.table_of(r)?, r)?;
+                    match sel {
+                        Some(sel) => Some(1.0 - sel),
+                        None => filter_selectivity(kind, &nd_of),
+                    }
+                }
+                FilterKind::EqualsConst(_) | FilterKind::Or(_) if any_analysed => None,
+                _ => filter_selectivity(kind, &nd_of),
+            }
+        };
+        // `(filter, selectivity)` of each pair's filters.
+        let mut pair_filters: Vec<Vec<(usize, f64)>> = vec![Vec::new(); pairs.len()];
+        for (i, f) in &join_filters {
+            let held = |p: &Pair| {
+                f.aliases
+                    .iter()
+                    .all(|t| *t == bases[p.a].alias || *t == bases[p.b].alias)
+            };
+            if let Some(place) = pairs.iter().position(held) {
+                pair_filters[place].push((*i, filter_sel(&f.kind)?));
+            }
+        }
         // Whether a pair's merge join is in the order of the key `c` joins
         // it on: either of its keys for an inner join, the preserved
         // side's for a LEFT one.
@@ -1052,7 +1325,7 @@ impl PgHandler {
         for (pi, p) in pairs.iter().enumerate() {
             let (a, b) = (side(p.a, &p.a_key)?, side(p.b, &p.b_key)?);
             let mut rel = JoinRel::new(false);
-            let own: &[(usize, f64)] = if ec { &[] } else { &pair_filters[pi] };
+            let own: &[(usize, f64)] = &pair_filters[pi];
             let (sel, scansel) = clause_sel(p.a, &p.a_key, p.b, &p.b_key)?;
             rel.set_selectivity(sel);
             rel.set_merge_scansel(scansel);
@@ -1115,8 +1388,10 @@ impl PgHandler {
             } else {
                 (base_side, pair_side)
             };
-            // The other pair's filters are this combo's top join's.
-            let at_top: &[(usize, f64)] = if ec { &[] } else { &pair_filters[1 - c.pair] };
+            // The other pairs' filters are this combo's top join's.
+            let others = (0..pairs.len()).filter(|pi| *pi != c.pair);
+            let at_top: Vec<(usize, f64)> =
+                others.flat_map(|pi| pair_filters[pi].clone()).collect();
             let (sel, scansel) = if c.pair_first {
                 clause_sel(key_rel, &c.pair_key, c.base, &c.base_key)?
             } else {
@@ -1126,7 +1401,7 @@ impl PgHandler {
             top.set_merge_scansel(scansel);
             sels.push((sel, scansel));
             let pre = rows_of(&a, &b, c.left, c.full, sel);
-            top.set_extra_cost(CPU_OPERATOR_COST * filters_ops(at_top) * pre);
+            top.set_extra_cost(CPU_OPERATOR_COST * filters_ops(&at_top) * pre);
             // The three-table relation's order is of no use: no join is
             // above it, and the search weighs no ORDER BY
             // (`truncate_useless_pathkeys`), so a merge join's path there
@@ -1154,7 +1429,7 @@ impl PgHandler {
                 );
             }
             rows3.get_or_insert(secantus_pgplan::costsize::clamp_row_est(
-                pre * filters_sel(at_top),
+                pre * filters_sel(&at_top),
             ));
             sides.push((a, b));
         }
@@ -1239,9 +1514,7 @@ impl PgHandler {
         };
         let mut scans = Vec::new();
         for (i, b) in bases.iter().enumerate() {
-            let key = [xk, yk, wk, zk]
-                .into_iter()
-                .find(|k| alias_of(k) == b.alias);
+            let key = clause_keys.iter().find(|k| alias_of(k) == b.alias);
             if let (false, Some(key)) = (b.filter.is_empty(), key) {
                 match key_side(i, key)? {
                     (_, Some(a)) => scans.push((b.alias.clone(), a.scan_index())),
@@ -1294,10 +1567,9 @@ impl PgHandler {
                 [base_probed, None]
             },
         );
-        let applied: Vec<usize> = p.on.into_iter().collect();
         let mut rest: Vec<usize> = [1, 2]
             .into_iter()
-            .filter(|o| !applied.contains(o))
+            .filter(|o| three.ons[o - 1].is_some() && p.on != Some(*o))
             .collect();
         let top_on = (!rest.is_empty()).then(|| rest.remove(0));
         let (a_key, b_key) = if c.pair_first {
@@ -1305,26 +1577,19 @@ impl PgHandler {
         } else {
             (c.base_key.clone(), c.pair_key.clone())
         };
-        let first_filters: Vec<usize> = if ec {
-            Vec::new()
-        } else {
-            pair_filters[c.pair].iter().map(|(i, _)| *i).collect()
-        };
+        let first_filters: Vec<usize> = pair_filters[c.pair].iter().map(|(i, _)| *i).collect();
         // The tuples a hash join stores: the hashed relation's target list
         // (`build_joinrel_tlist`), its tables in range-table order (x, y,
         // z, a RIGHT join's preserved table only ever hashed alone), each
         // table's columns in its target list's order -- those the query
         // reads, in the order its text reads them (`build_base_rel_tlists`),
-        // then each ON's keys, the lower ON first (`deconstruct_recurse`
-        // distributes a join's quals after its inputs'), a key kept where a
+        // then each clause's keys (`Three::edges`' order), a key kept where a
         // table outside the relation needs it: the other side of its
         // clause, or, over one class, every member
         // (`generate_base_implied_equalities_normal`). A join filter's
         // columns are not modelled: no layout.
-        let leaves = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
-        let ons = [(xk, yk), (wk, zk)];
         let target_list = |set: &[usize]| -> Option<Vec<(usize, String)>> {
-            if *other1 || *other2 || spans != 0 {
+            if other1 || other2 || !join_filters.is_empty() {
                 return None;
             }
             let needed = needed_keys()?;
@@ -1340,7 +1605,8 @@ impl PgHandler {
                     .map(String::as_str)
                     .filter(|k| mine(k))
                     .collect();
-                for (l, r) in ons {
+                for e in edges {
+                    let (l, r) = (&e.u_key, &e.v_key);
                     for (k, other) in [(l, r), (r, l)] {
                         if mine(k) && (ec || !inside(other)) {
                             keys.push(k);
@@ -1366,8 +1632,8 @@ impl PgHandler {
         };
         // The pair's columns in its key's class: every one over one class,
         // both keys of an inner join on it, the key alone otherwise.
-        let pair_class: Vec<&str> = if ec {
-            vec![xk, yk, zk]
+        let pair_class: Vec<&str> = if let Some(keys) = class_keys {
+            keys.map(String::as_str).to_vec()
         } else if !p.left && !p.full && (c.pair_key == p.a_key || c.pair_key == p.b_key) {
             vec![&p.a_key, &p.b_key]
         } else {
@@ -1476,19 +1742,17 @@ impl PgHandler {
     /// its preserved side outer or a `Hash Right Join` hashing it (RP-1064:
     /// the FULL JOIN an inner join above reduces to a LEFT one too). Each
     /// join a hash or a merge join or a nested loop (RP-1059: how to draw
-    /// the last two the third value, `explain::merge_chain_joins`), with no join
-    /// filter, under no LIMIT, ORDER BY or DISTINCT (whose paths the
-    /// search does not weigh); `None` for any other chain, which is drawn
-    /// as written.
+    /// the last two is `DrawnChain::merges`, `explain::merge_chain_joins`),
+    /// under no LIMIT, ORDER BY or DISTINCT (whose paths the search does
+    /// not weigh). The WHERE's equalities are its clauses (RP-1322), and
+    /// its other conjuncts over several tables the Join Filters of hash and
+    /// merge joins, over inner joins alone; `None` for any other chain,
+    /// which is drawn as written.
     pub(crate) fn reorder_three_table_chain(
         &self,
         sel: &secantus_pgplan::Select,
         written: &[String],
-    ) -> Option<(
-        secantus_pgplan::Select,
-        Vec<String>,
-        Option<explain::ChainMerges>,
-    )> {
+    ) -> Option<DrawnChain> {
         use secantus_pgplan::Statement;
         let sub = sel.sub.as_ref()?;
         let Statement::JoinRows(j) = sub.plan.as_ref() else {
@@ -1505,51 +1769,35 @@ impl PgHandler {
             || !sel.lock_clauses.is_empty()
             || sel.casts.iter().any(Option::is_some)
             || ((!sel.filter.is_empty() || sel.residual.is_some()) && !j.where_modelled)
-            || !j.where_filters.is_empty()
-            || !j.where_span_aliases.is_empty()
-            || written.len() != 2
         {
             return None;
         }
         let chain = right_chain(&j.tree);
         let tree = chain.as_ref().unwrap_or(&j.tree);
-        let JoinNode::Join {
-            kind: top_kind @ (JoinKind::Inner | JoinKind::Left | JoinKind::Right),
-            left: lower,
-            right: z_node,
-            equi: e2,
-            equi_reversed: r2,
-            on_filters: f2,
-            on: on2,
-            ..
-        } = tree
-        else {
-            return None;
-        };
+        let (three, plan) = with_join_where(j, || {
+            Some((three_tables(tree)?, self.three_table_plan(tree)?))
+        })?;
         // A RIGHT join atop the pair (RP-1063): the third table preserved.
-        let right = *top_kind == JoinKind::Right;
         // A FULL join keeps both sides, which a `Step` does not record: it
         // is drawn as written.
-        let JoinNode::Join {
-            kind: JoinKind::Inner | JoinKind::Left,
-            left: x_node,
-            right: y_node,
-            equi: e1,
-            equi_reversed: r1,
-            on_filters: f1,
-            on: on1,
-            ..
-        } = lower.as_ref()
-        else {
-            return None;
-        };
-        if !f1.is_empty() || !f2.is_empty() {
+        let [lower_kind, top_kind] = three.kinds;
+        let right = top_kind == JoinKind::Right;
+        if !matches!(lower_kind, JoinKind::Inner | JoinKind::Left)
+            || !matches!(top_kind, JoinKind::Inner | JoinKind::Left | JoinKind::Right)
+            || three.on_other != [false; 2]
+            || !(written.len() == 2 || written.len() == three.ons.iter().flatten().count())
+        {
             return None;
         }
-        let plan = with_join_where(j, || self.three_table_plan(tree))?;
+        // The WHERE's equalities are its clauses; its other conjuncts over
+        // several tables are not drawn where an outer join is beside them.
+        let filtered = j.where_filters.len() > j.where_equalities.len();
+        if !j.where_filters.is_empty() && !three.listed {
+            return None;
+        }
         if !(plan.first_hash || plan.first_merge.is_some() || plan.first_nest.is_some())
             || !(plan.second_hash || plan.second_merge.is_some() || plan.second_nest.is_some())
-            || !plan.first_filters.is_empty()
+            || (filtered && (plan.first_nest.is_some() || plan.second_nest.is_some()))
         {
             return None;
         }
@@ -1567,12 +1815,16 @@ impl PgHandler {
             | JoinMethod::MergeRightB { .. } => Some(false),
             _ => None,
         };
-        let leaves = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
-        let aliases: Vec<String> = leaves
-            .iter()
-            .map(|n| node_keys(n).first().map(|k| alias_of(k).to_string()))
-            .collect::<Option<_>>()?;
-        let members = class_members([(e1, r1), (e2, r2)])?;
+        let (leaves, aliases) = (three.nodes, &three.aliases);
+        let members = class_members(&three.edges);
+        // An ON's text: `written` holds each explicit JOIN's, a CROSS
+        // JOIN's empty, and none of a FROM list's joins.
+        let written_on = |on: usize| {
+            if written.len() == 2 {
+                return written.get(on - 1);
+            }
+            written.get(three.ons[..on - 1].iter().flatten().count())
+        };
         let text = |key: &str| -> Option<String> {
             Some(format!(
                 "{}.{}",
@@ -1581,12 +1833,15 @@ impl PgHandler {
             ))
         };
         // A join's condition: its ON as written, or the class's clause
-        // between the members on each side.
-        let cond = |on: Option<usize>, outer: &[&str], inner: &[&str]| -> Option<String> {
-            if !plan.ec {
-                return written.get(on? - 1).cloned();
+        // between the members on each side -- a WHERE equality's class is
+        // its two columns, over no other clause's.
+        let cond = |step: &Step, outer: &[&str], inner: &[&str]| -> Option<String> {
+            if let (false, Some(on)) = (plan.ec, step.on) {
+                return written_on(on).cloned();
             }
-            let first = |side: &[&str]| members.iter().find(|m| side.contains(&alias_of(m)));
+            let pair = [step.a_key.clone(), step.b_key.clone()];
+            let class: &[String] = if plan.ec { &members } else { &pair };
+            let first = |side: &[&str]| class.iter().find(|m| side.contains(&alias_of(m)));
             Some(format!(
                 "({} = {})",
                 text(first(outer)?)?,
@@ -1600,7 +1855,7 @@ impl PgHandler {
         let nest_cond = |nest: &StepNest, step: &Step| -> Option<String> {
             match nest {
                 StepNest::Probe(p) if p.enforces => Some(String::new()),
-                _ if step.left => written.get(step.on? - 1).cloned(),
+                _ if step.left => written_on(step.on?).cloned(),
                 _ => Some(format!("({} = {})", text(&step.a_key)?, text(&step.b_key)?)),
             }
         };
@@ -1626,7 +1881,7 @@ impl PgHandler {
                     "{}.",
                     secantus_pgplan::scalar::quote_identifier(alias_of(&p.key))
                 );
-                written.get(step.on? - 1)?.replace(&own, "")
+                written_on(step.on?)?.replace(&own, "")
             } else {
                 cond.clone()
             };
@@ -1644,8 +1899,7 @@ impl PgHandler {
         };
         let first_nest = nest_drawn(&plan.first_nest, &plan.first_step)?;
         let top_nest = nest_drawn(&plan.second_nest, &plan.second_step)?;
-        let ons = [on1.clone(), on2.clone()];
-        let on_expr = |on: Option<usize>| on.and_then(|i| ons[i - 1].clone());
+        let on_expr = |on: Option<usize>| on.and_then(|i| three.ons[i - 1].cloned());
         // A join's kind and its sides, outer first: an inner join's, or a
         // LEFT join's (`a` preserved) as a hash left join with `a` outer or
         // a hash right join hashing it.
@@ -1689,11 +1943,7 @@ impl PgHandler {
         };
         let first_cond = match &plan.first_nest {
             Some(nest) => nest_cond(nest, step)?,
-            None => cond(
-                step.on,
-                &[aliases[outer].as_str()],
-                &[aliases[inner].as_str()],
-            )?,
+            None => cond(step, &[aliases[outer].as_str()], &[aliases[inner].as_str()])?,
         };
         // A merge join's inputs (RP-1059), `a` first: a table read through
         // the index leading with its key or sorted on it, the pair in its
@@ -1785,7 +2035,7 @@ impl PgHandler {
         };
         let kind = sides(step, second_b);
         let (top, top_cond) = if second_b {
-            let c = cond(step.on, a_aliases, b_aliases)?;
+            let c = cond(step, a_aliases, b_aliases)?;
             (
                 join(
                     kind,
@@ -1797,7 +2047,7 @@ impl PgHandler {
                 c,
             )
         } else {
-            let c = cond(step.on, b_aliases, a_aliases)?;
+            let c = cond(step, b_aliases, a_aliases)?;
             (
                 join(
                     kind,
@@ -1832,7 +2082,12 @@ impl PgHandler {
             || merges.top_nest.is_some()
             || !merges.scans.is_empty())
         .then_some(merges);
-        Some((out, vec![first_cond, top_cond], merges))
+        Some(DrawnChain {
+            select: out,
+            conds: vec![first_cond, top_cond],
+            merges,
+            pair_first: aliases[fa].clone(),
+        })
     }
 
     /// Each join's condition, post-order (`ExplainOptions::join_conds`),
@@ -2078,25 +2333,9 @@ impl PgHandler {
         };
         let chain = right_chain(node);
         let node = chain.as_ref().unwrap_or(node);
-        let JoinNode::Join {
-            left: lower,
-            right: z_node,
-            on: on2,
-            ..
-        } = node
-        else {
+        let Some(Three { nodes, ons, .. }) = three_tables(node) else {
             return Ok(false);
         };
-        let JoinNode::Join {
-            left: x_node,
-            right: y_node,
-            on: on1,
-            ..
-        } = lower.as_ref()
-        else {
-            return Ok(false);
-        };
-        let nodes = [x_node.as_ref(), y_node.as_ref(), z_node.as_ref()];
         let mut inputs: Vec<Option<Input>> = Vec::new();
         for n in nodes {
             inputs.push(Some(Input {
@@ -2104,11 +2343,7 @@ impl PgHandler {
                 keys: secantus_pgplan::joins::node_keys(n),
             }));
         }
-        let on = |i: Option<usize>| match i {
-            Some(1) => on1.as_ref(),
-            Some(_) => on2.as_ref(),
-            None => None,
-        };
+        let on = |i: Option<usize>| i.and_then(|i| ons[i - 1]);
         let (fa, fb) = plan.first;
         let a = inputs[fa].take().expect("each table read once");
         let b = inputs[fb].take().expect("each table read once");
@@ -2157,7 +2392,7 @@ impl PgHandler {
             (third, joined)
         };
         // The ONs a derived clause stood in for decide every row.
-        let ons: Vec<&secantus_pgplan::ColumnExpr> = plan
+        let checked: Vec<&secantus_pgplan::ColumnExpr> = plan
             .second_step
             .filters
             .iter()
@@ -2171,7 +2406,7 @@ impl PgHandler {
             b_type,
             on(plan.second_step.on),
             &mut |mut rows| {
-                for expr in &ons {
+                for expr in &checked {
                     let mut kept = Vec::with_capacity(rows.len());
                     for d in rows {
                         let keep = matches!(
@@ -2657,7 +2892,7 @@ fn merge_right_fill(
 
 #[cfg(test)]
 mod tests {
-    use super::{class_members, merge_right_fill, SEP};
+    use super::{class_keys, class_members, merge_right_fill, Edge, SEP};
     use bson::{doc, Bson, Document};
 
     #[test]
@@ -2685,21 +2920,50 @@ mod tests {
         assert_eq!(tuple_data_size(&row, &cols), None);
     }
 
+    /// The clause `first = second` of tables `t1` and `t2`, as written.
+    fn edge(t1: usize, first: &str, t2: usize, second: &str, on: Option<usize>) -> Edge {
+        let rev = t2 < t1;
+        let (u, u_key, v, v_key) = if rev {
+            (t2, second, t1, first)
+        } else {
+            (t1, first, t2, second)
+        };
+        Edge {
+            u,
+            u_key: u_key.to_string(),
+            v,
+            v_key: v_key.to_string(),
+            on,
+            rev,
+        }
+    }
+
     #[test]
-    fn a_class_takes_each_on_s_columns_as_written() {
+    fn a_class_takes_each_clause_s_columns_as_written() {
         // `e join k on k.a = e.a join e e2 on k.a = e2.a`: the first ON is
-        // stored `(e.a, k.a)`, written right key first, so `k.a` leads
-        // (`process_equivalence`), and `e2.a` comes last.
+        // written right key first, so `k.a` leads (`process_equivalence`),
+        // and `e2.a` comes last.
         let key = |t: &str| format!("{t}{SEP}a");
-        let on1 = [(key("e"), key("k"))];
-        let on2 = [(key("k"), key("e2"))];
-        let members = class_members([(&on1, &[true]), (&on2, &[false])]).unwrap();
-        assert_eq!(members, vec![key("k"), key("e"), key("e2")]);
-        let members = class_members([(&on1, &[false]), (&on2, &[true])]).unwrap();
-        assert_eq!(members, vec![key("e"), key("k"), key("e2")]);
-        // Two equalities in one ON are not one class's.
-        let two = [(key("e"), key("k")), (key("e"), key("k"))];
-        assert!(class_members([(&two, &[false, false]), (&on2, &[false])]).is_none());
+        let (e, k, e2) = (key("e"), key("k"), key("e2"));
+        let ons = [edge(1, &k, 0, &e, Some(1)), edge(1, &k, 2, &e2, Some(2))];
+        assert_eq!(class_members(&ons), vec![k.clone(), e.clone(), e2.clone()]);
+        let ons = [edge(0, &e, 1, &k, Some(1)), edge(2, &e2, 1, &k, Some(2))];
+        assert_eq!(class_members(&ons), vec![e.clone(), k.clone(), e2.clone()]);
+        // `k k2, e join k on e.a = k.a where k2.a = e.a` (RP-1322): the ON's
+        // columns, then the WHERE's, though `k2` is first in the FROM.
+        let k2 = key("k2");
+        let listed = [edge(1, &e, 2, &k, Some(1)), edge(0, &k2, 1, &e, None)];
+        assert_eq!(
+            class_members(&listed),
+            vec![e.clone(), k.clone(), k2.clone()]
+        );
+        assert_eq!(class_keys(&listed), Some([&k2, &e, &k]));
+        // Two columns of one table are not one class's.
+        let eb = format!("e{SEP}b");
+        let two = [edge(1, &e, 2, &k, Some(1)), edge(0, &k2, 1, &eb, None)];
+        assert_eq!(class_keys(&two), None);
+        // Nor is a class of two tables one of the three.
+        assert_eq!(class_keys(&listed[..1]), None);
     }
 
     fn rows(keys: &[(Option<i32>, i32, &str)]) -> Vec<Document> {

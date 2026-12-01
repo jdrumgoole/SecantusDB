@@ -255,10 +255,10 @@ def test_a_written_bpchar_key_violation_names_its_column(dsn: str) -> None:
             c.execute(f"drop table {table}")
 
 
-@pytest.mark.backlog("RP-1340")
+@pytest.mark.backlog_fixed("RP-1340")
 def test_a_unique_violation_shows_the_new_value_as_written(dsn: str) -> None:
     """Over an unsized `bpchar` holding `'k'`, inserting `'k  '` is refused,
-    and 15.20's DETAIL shows the new row's value as written. Here it shows
+    and 15.20's DETAIL shows the new row's value as written. Here it showed
     the storage index's key, trimmed: `Key (a)=(k) already exists.`"""
     table = f"uq_bp_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as c:
@@ -275,18 +275,19 @@ def test_a_unique_violation_shows_the_new_value_as_written(dsn: str) -> None:
             c.execute(f"drop table {table}")
 
 
-@pytest.mark.backlog("RP-1341")
+@pytest.mark.backlog_fixed("RP-1341")
 def test_a_composite_key_member_keeps_its_blanks(dsn: str) -> None:
     """A member of a composite PRIMARY KEY over an unsized `bpchar` keeps
     its value as written on 15.20 (`octet_length` 2 for `'a '`), while the
-    key ignores the blanks. Here the member is stored trimmed inside `_id`."""
+    key ignores the blanks. Here the member was stored trimmed inside `_id`."""
     table = f"ck_bp_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"create table {table} (a bpchar, b bpchar, primary key (a, b))")
         try:
             c.execute(f"insert into {table} values ('k', 'a ')")
-            with pytest.raises(psycopg.errors.UniqueViolation):
+            with pytest.raises(psycopg.errors.UniqueViolation) as e:
                 c.execute(f"insert into {table} values ('k  ', 'a')")
+            assert e.value.diag.message_detail == "Key (a, b)=(k  , a) already exists."
             got = c.execute(f"select octet_length(a), octet_length(b) from {table}").fetchall()
             assert got == [(1, 2)]
         finally:

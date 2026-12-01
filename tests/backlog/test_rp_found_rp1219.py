@@ -1,9 +1,9 @@
 """Gap tests of the divergences found while working RP-1219 (a bare type
 name in a DDL statement reached `public` when the path did not): RP-1368
 (a `public.`-qualified composite type was a second type `DROP TYPE` could
-not reach), RP-1369 (a composite `public` holds is still reached as a
+not reach), RP-1369 (a composite `public` holds was still reached as a
 relation with `public` off the path), RP-1370 (`COMMENT ON COLUMN` of a
-composite type's attribute is 42P01) and RP-1371 (a notice the planner
+composite type's attribute was 42P01) and RP-1371 (a notice the planner
 raises is sent after the executor's).
 
 An answer is the rows for a query, the command tag for a statement that
@@ -85,10 +85,11 @@ def test_public_qualified_composite_is_public_type(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1369")
+@pytest.mark.backlog_fixed("RP-1369")
 def test_hidden_composite_attribute_ddl(dsn: str) -> None:
     """With `public` off the path, `ALTER TYPE c ... ATTRIBUTE` finds no
-    relation `c`, and `public.c` keeps its attribute."""
+    relation `c`, and `public.c` keeps its attribute (RENAME renamed it,
+    and the other forms were 42809)."""
     missing = ("42P01", 'relation "c1219" does not exist', None)
     got = answers(
         dsn,
@@ -116,10 +117,10 @@ def test_hidden_composite_attribute_ddl(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1370")
+@pytest.mark.backlog_fixed("RP-1370")
 def test_comment_on_composite_column(dsn: str) -> None:
     """A composite type's attribute takes a comment, as a table's column
-    does."""
+    does (it was 42P01 `relation "c" does not exist`)."""
     got = answers(
         dsn,
         [

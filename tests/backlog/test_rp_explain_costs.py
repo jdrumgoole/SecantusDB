@@ -42,6 +42,117 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and two smaller tables, one of them repeating its keys, for a
+# comma join's search (RP-1322).
+_COMMA = _ANALYSED + [
+    "create table f (a int, b text, c int)",
+    "insert into f select (g * 7) % 500, 'w' || (g % 50), g % 100 from generate_series(1, 500) g",
+    "create table s (a int, c int)",
+    "insert into s select g * 3, g % 10 from generate_series(1, 60) g",
+    "analyze f",
+    "analyze s",
+]
+
+# Those, and two tables of 500 and of 10 rows a key, where a join on a
+# further equality hashes (RP-1316).
+_REPEATED_KEYS = _ANALYSED + [
+    "create table d (a int, b text)",
+    "insert into d select g % 2, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table d5 (a int, b text)",
+    "insert into d5 select g % 100, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze d",
+    "analyze d5",
+]
+
+# Those, and tables whose join on two or three equalities has one a WHERE
+# constant fixes (RP-1320), and one whose primary key holds two of them.
+_CLASS_JOINS = _ANALYSED + [
+    "create table d1 (a int, b int)",
+    "insert into d1 select g % 2, g from generate_series(1, 1000) g",
+    "create table d2 (a int, b int)",
+    "insert into d2 select g % 2, g from generate_series(1, 1000) g",
+    "create table e5 (a int, b text, c int)",
+    "insert into e5 select g % 100, 'v' || (g % 10), g % 7 from generate_series(1, 1000) g",
+    "create table k5 (a int, b text, c int)",
+    "insert into k5 select g % 100, 'v' || (g % 10), g % 7 from generate_series(1, 1000) g",
+    "analyze d1",
+    "analyze d2",
+    "analyze e5",
+    "analyze k5",
+]
+_CLASS_INDEXED = [
+    "create table pk (a int, b int, c int, primary key (a, b))",
+    "insert into pk select g / 100, g % 100, g % 7 from generate_series(0, 9999) g",
+    "analyze pk",
+]
+
+# Those, and a table with no index, for a join's repeated equalities
+# (RP-1314).
+_REPEATED = _ANALYSED + [
+    "create table f (a int, b text)",
+    "insert into f select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze f",
+]
+
+# Those, and one whose columns no other table has.
+_BARE = _ANALYSED + [
+    "create table g (x int, y text)",
+    "insert into g select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze g",
+]
+
+# Two tables of types whose `=` is not mergejoinable (RP-1631).
+_UNMERGEABLE = ["create table x1 (x xid, b box)", "create table x2 (x xid, b box)"]
+
+# Those, and a table of ten rows a key and one of four, for the counts of
+# a class-constant join's scans (RP-1303).
+_CLASS_COUNTS = _ANALYSED + [
+    "create table m (a int, b text)",
+    "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+    "create table w (a int, b text)",
+    "insert into w select g % 5, 'w' || g from generate_series(1, 20) g",
+    "create table ix (a int, b text)",
+    "insert into ix select g % 100, 'v' || g from generate_series(1, 1000) g",
+    "create index ix_a on ix (a)",
+    "analyze m",
+    "analyze w",
+    "analyze ix",
+]
+
+# Those, and a table with a boolean column (RP-1547, RP-1550), or a second
+# one with no index (RP-1300, RP-1548, RP-1549).
+_BOOLEAN = _ANALYSED + [
+    "create table d (a int, b text, t bool)",
+    "insert into d select g, 'v' || (g % 10), g % 2 = 0 from generate_series(1, 1000) g",
+    "analyze d",
+]
+_UNINDEXED_PAIR = _ANALYSED + [
+    "create table e2 (a int, b text)",
+    "insert into e2 select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze e2",
+]
+
+# Those, and two with a secondary index, one of two columns (RP-1301).
+_EXPR_INDEXED = _ANALYSED + [
+    "create table x (a int, b text, c int)",
+    "insert into x select g % 50, 'v' || (g % 10), g from generate_series(1, 5000) g",
+    "create index x_a on x (a)",
+    "analyze x",
+    "create table ac (a int, c int, b text)",
+    "insert into ac select g, g % 7, 'v' || (g % 10) from generate_series(1, 2000) g",
+    "create index ac_ac on ac (a, c)",
+    "analyze ac",
+]
+
+# A table with a primary key and one with no index, never analysed
+# (RP-1553).
+_NEVER_KEYED = [
+    "create table u (a int primary key, b text)",
+    "insert into u select g, 'v' from generate_series(1, 100) g",
+    "create table w (a int, b text)",
+    "insert into w select g, 'v' from generate_series(1, 100) g",
+]
+
 # Those, and a table with a partial index (RP-1412), one with an index on
 # its text column (RP-1413).
 _PARTIAL_INDEX = _ANALYSED + [
@@ -65,6 +176,32 @@ _INITPLAN_INDEXED = _ANALYSED + [
     "create index g_c on g (c)",
     "analyze g",
 ]
+
+# Those, and tables small enough for a plain nested loop to win, a keyed
+# one of 20,000 rows, one of ten keys and one with a repeated index
+# (RP-1317, RP-1613 to RP-1617).
+_LEFT_PROBES = (
+    _ANALYSED
+    + [
+        "create table t (a int, b text)",
+        "insert into t values (1, 'x'), (2, 'y'), (5000, 'z')",
+        "create table t2 (a int primary key, b text)",
+        "insert into t2 values (1, 'x'), (2, 'y'), (3, 'z')",
+        "create table u (a int, b text)",
+        "insert into u values (1, 'x'), (2, 'y'), (2, 'z')",
+        "create table n (a int, b text)",
+        "insert into n select case when g % 2 = 0 then g end, 'x' || g"
+        " from generate_series(1, 20) g",
+        "create table m (a int, b text)",
+        "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+        "create table big (a int primary key, b text)",
+        "insert into big select g, 'v' || (g % 10) from generate_series(1, 20000) g",
+        "create table ix (a int, b text)",
+        "insert into ix select g % 100, 'v' || g from generate_series(1, 1000) g",
+        "create index ix_a on ix (a)",
+    ]
+    + [f"analyze {t}" for t in ("t", "t2", "u", "n", "m", "big", "ix")]
+)
 
 # A table whose columns' comparisons lower to several arms (RP-1416).
 _SEVERAL_ARMS = [
@@ -103,6 +240,31 @@ _PULLED = _REMOVABLE + [
     "create view kv2 as select a as z from kv",
     "create view kvs as select * from k",
     "alter view kvs set (security_barrier)",
+]
+
+# Those, two small tables, one of a single row, and security barrier
+# views that rename, filter and bound what they show (RP-1326).
+_BARRIER = _PULLED + [
+    "create table s (a int, c int)",
+    "insert into s select g * 3, g % 10 from generate_series(1, 60) g",
+    "create table o (a int, c int)",
+    "insert into o select 5, 6",
+    "create view kw1 with (security_barrier) as select a as x, b from k where b = 'v1'",
+    "create view kr with (security_barrier) as select * from k where a < 10",
+    "create view sv with (security_barrier) as select a, c from s",
+    'create view "Q v" with (security_barrier) as select a, b as "X y" from k',
+    "analyze s",
+    "analyze o",
+]
+
+# Two tables large enough that PostgreSQL scans them in parallel.
+_LARGE = _ANALYSED + [
+    "create table w (a int, b text)",
+    "insert into w select g, repeat('x', 900) from generate_series(1, 20000) g",
+    "create table big (a int, b text)",
+    "insert into big select g, repeat('y', 600) from generate_series(1, 20000) g",
+    "analyze w",
+    "analyze big",
 ]
 
 # Those, and tables keyed on a bigint column, unique (`h`) and not (`g`),
@@ -367,6 +529,13 @@ _ANALYSED_ANTI = _ANALYSED + [
     "analyze k9",
     "analyze kx",
     "analyze sm",
+]
+
+# Those, and a table of one row (RP-1327).
+_ANALYSED_ANTI_ONE = _ANALYSED_ANTI + [
+    "create table o (a int, c int)",
+    "insert into o select 5, 6",
+    "analyze o",
 ]
 
 # Those, twenty and thirty analysed rows, the second's key its primary key,
@@ -3637,6 +3806,114 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = 3)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): an ON's
+    # constant on a LEFT or anti join's nullable key leaves its join clause
+    # (`ec_below_outer_join`) and restricts that side's cheapest scan
+    # (RP-1327); and a merge join over such a scan, still unpriced.
+    "a left join's constant on its nullable side is priced": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b, u.b from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=5)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=6)",
+            "        ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join to a view fixing its nullable key": (
+        "RP-1327",
+        _PULLED,
+        "explain select e.b, uv.b from e left join uv on uv.a = e.a",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=5)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=6)",
+            "        ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's nullable constant is read index-only": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b, u.a from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=7)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=4)",
+            "        ->  Index Only Scan using u_a on u  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's constant on a repeated nullable key is a bitmap": (
+        "RP-1327",
+        _ANALYSED_ANTI,
+        "explain select e.b, kx.b from e left join kx on kx.a = e.a and kx.a = 3",
+        [
+            "Hash Right Join  (cost=31.85..37.12 rows=1000 width=6)",
+            "  Hash Cond: (kx.a = e.a)",
+            "  ->  Bitmap Heap Scan on kx  (cost=4.35..9.48 rows=10 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on kx_a  (cost=0.00..4.35 rows=10 width=0)",
+            "              Index Cond: (a = 3)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a merge right join reads its nullable constant in order": (
+        "RP-1714",
+        _ANALYSED_ANTI,
+        "explain select sm.b, kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a < 2",
+        [
+            "Merge Right Join  (cost=1.54..6.36 rows=1 width=5)",
+            "  Merge Cond: (kx.a = sm.a)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..24.28 rows=10 width=7)",
+            "        Index Cond: (a = 3)",
+            "  ->  Sort  (cost=1.26..1.26 rows=1 width=6)",
+            "        Sort Key: sm.a",
+            "        ->  Seq Scan on sm  (cost=0.00..1.25 rows=1 width=6)",
+            "              Filter: (a < 2)",
+        ],
+    ),
+    "a left join probes its nullable index beside its constant": (
+        "RP-1327",
+        _ANALYSED_ANTI_ONE,
+        "explain select o.c, kx.b from o left join kx on kx.a = o.a and kx.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..9.31 rows=1 width=7)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: ((a = o.a) AND (a = 3))",
+        ],
+    ),
+    "a left join probes its nullable index-only beside its constant": (
+        "RP-1327",
+        _ANALYSED_ANTI_ONE,
+        "explain select o.c, kx.a from o left join kx on kx.a = o.a and kx.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..9.31 rows=1 width=8)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Index Only Scan using kx_a on kx  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: ((a = o.a) AND (a = 3))",
+        ],
+    ),
+    "an anti join's constant on its nullable side is an index condition": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b from e left join u on u.a = e.a and u.a = 3 where u.a is null",
+        [
+            "Hash Anti Join  (cost=8.30..35.92 rows=999 width=3)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=4)",
+            "        ->  Index Only Scan using u_a on u  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
     "a full join to a filtered subquery filters its table": (
         "RP-1328",
         _REMOVABLE,
@@ -3649,6 +3926,619 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash",
             "        ->  Seq Scan on k",
             "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): a side's
+    # WHERE below a FULL join filters its own relation (RP-1328), and what
+    # was found beside it.
+    "a full join to a filtered view filters its table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, kw.x from e full join kw on kw.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a full join to a filtered view over a view": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select z as x from kv2 "
+        "where z > 100) s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (a > 100)",
+        ],
+    ),
+    "a full join to a filtered cte filters its table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) with c as (select a as x from k where b = 'v1') select "
+        "e.b, c.x from e full join c on c.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a full join to a filtered subquery of its own table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from e "
+        "where b = 'v1') s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on e e_1",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a full join the where reduces filters its subquery": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from k "
+        "where b = 'v1') s on s.x = e.a where e.a > 3",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a > 3)",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "two full joins to filtered subqueries of one table": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x, t.x from e full join (select a as x from "
+        "k where b = 'v1') s on s.x = e.a full join (select a as x from k where b = "
+        "'v2') t on t.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k_1.a)",
+            "  ->  Hash Full Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "                    Filter: (b = 'v1'::text)",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k_1",
+            "              Filter: (b = 'v2'::text)",
+        ],
+    ),
+    "a full join to a filtered subquery with a removed join": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select k.a as x from k "
+        "left join u on u.a = k.a where k.b = 'v1') s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a removed join below a left join over a filtered subquery": (
+        "RP-1328",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e left join ((select a as x from k "
+        "where b = 'v1') s left join u on u.a = s.x) on s.x = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "two subqueries of one table are numbered in from order": (
+        "RP-1731",
+        _PULLED,
+        "explain (costs off) select s.b, t.b from e left join (select * from k) s on "
+        "s.a = e.a left join (select * from k) t on t.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k_1.a)",
+            "  ->  Hash Left Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on k k_1",
+        ],
+    ),
+    "a joined subquery under its table's name": (
+        "RP-1732",
+        _PULLED,
+        "explain (costs off) select e.b, k.x from e left join (select a as x from k "
+        "where b = 'v1') k on k.x = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a star over a join to a filtered subquery": (
+        "RP-1733",
+        _PULLED,
+        "explain (costs off) select * from e left join (select * from k where b = 'v1') "
+        "k on k.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join to a subquery of no rows": (
+        "RP-1730",
+        _PULLED,
+        "explain (costs off) select e.b, s.b from e left join (select * from k where "
+        "false) s on s.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a full join to a subquery of no rows": (
+        "RP-1730",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from k "
+        "where false) s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a full join to a subquery bounded on its key": (
+        "RP-1356",
+        _PULLED,
+        "explain (costs off) select e.b, s.x from e full join (select a as x from k "
+        "where a < 10) s on s.x = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a < 10)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): a join
+    # to a security barrier view is priced as one to its subquery, with
+    # none of its table's statistics, indexes or unique keys, and the
+    # Subquery Scan is drawn where it is not trivial (RP-1326); and what
+    # was found beside it.
+    "a left join to a security barrier view is priced as its subquery": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an inner join to a security barrier view": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from e join kvs on kvs.a = e.a",
+        [
+            "Hash Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a comma join to a security barrier view under a where": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from kvs, e where e.a = kvs.a and e.b = 'v1'",
+        [
+            "Hash Join  (cost=18.75..48.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a right join to a security barrier view": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from e right join kvs on kvs.a = e.a",
+        [
+            "Hash Left Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view's unread column is a null": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.a from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=7)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view proves no join removable": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=3)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a sorted security barrier view keeps its subquery scan": (
+        "RP-1326",
+        _BARRIER,
+        "explain select k.b, kvs.b from k join kvs on k.b = kvs.b",
+        [
+            "Merge Join  (cost=139.66..219.66 rows=5000 width=6)",
+            "  Merge Cond: (k.b = kvs.b)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: k.b",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=74.83..77.33 rows=1000 width=3)",
+            "        Sort Key: kvs.b",
+            "        ->  Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=3)",
+            "              ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a hashed security barrier view keeps its subquery scan": (
+        "RP-1326",
+        _BARRIER,
+        "explain select k.b, sv.c from k left join sv on k.a = sv.a",
+        [
+            "Hash Left Join  (cost=2.95..22.30 rows=1000 width=7)",
+            "  Hash Cond: (k.a = sv.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=2.20..2.20 rows=60 width=8)",
+            "        ->  Subquery Scan on sv  (cost=0.00..2.20 rows=60 width=8)",
+            "              ->  Seq Scan on s  (cost=0.00..1.60 rows=60 width=8)",
+        ],
+    ),
+    "a hashed security barrier view read whole in order is its table": (
+        "RP-1326",
+        _BARRIER,
+        "explain select k.b, sv.a, sv.c from k join sv on k.a = sv.a",
+        [
+            "Hash Join  (cost=2.95..22.30 rows=60 width=11)",
+            "  Hash Cond: (k.a = s.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=2.20..2.20 rows=60 width=8)",
+            "        ->  Seq Scan on s  (cost=0.00..1.60 rows=60 width=8)",
+        ],
+    ),
+    "a security barrier view's where filters its table": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kw1.b from kw1 left join e on e.a = kw1.x",
+        [
+            "Hash Right Join  (cost=19.75..39.50 rows=100 width=6)",
+            "  Hash Cond: (e.a = kw1.x)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=7)",
+            "        ->  Subquery Scan on kw1  (cost=0.00..18.50 rows=100 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a security barrier view's bound is its index's": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kr.b from e join kr on kr.a = e.a",
+        [
+            "Hash Join  (cost=8.63..27.48 rows=9 width=6)",
+            "  Hash Cond: (e.a = kr.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.52..8.52 rows=9 width=7)",
+            "        ->  Subquery Scan on kr  (cost=0.28..8.52 rows=9 width=7)",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=7)",
+            "                    Index Cond: (a < 10)",
+        ],
+    ),
+    "a security barrier view's name is quoted": (
+        "RP-1326",
+        _BARRIER,
+        'explain select e.b, "Q v"."X y" from e join "Q v" on "Q v"."X y" = e.b',
+        [
+            "Merge Join  (cost=139.66..219.66 rows=5000 width=6)",
+            '  Merge Cond: (e.b = "Q v"."X y")',
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=74.83..77.33 rows=1000 width=3)",
+            '        Sort Key: "Q v"."X y"',
+            '        ->  Subquery Scan on "Q v"  (cost=0.00..25.00 rows=1000 width=3)',
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an inner nested loop's join filter is in from order": (
+        "RP-1707",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.a = o.a",
+        [
+            "Nested Loop  (cost=0.00..2.03 rows=1 width=8)",
+            "  Join Filter: (o.a = o2.a)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "an inner nested loop's join filter is in from order with its second table outer": (
+        "RP-1707",
+        _NEVER_ANALYSED,
+        "explain select e.b, k.b from e join k on k.a = e.a order by k.a limit 3",
+        [
+            "Limit  (cost=0.15..57.52 rows=3 width=68)",
+            "  ->  Nested Loop  (cost=0.15..24286.58 rows=1270 width=68)",
+            "        Join Filter: (e.a = k.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.15..67.20 rows=1270 width=36)",
+            "        ->  Materialize  (cost=0.00..29.05 rows=1270 width=36)",
+            "              ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    "an inner nested loop's join filter follows a swapped from": (
+        "RP-1707",
+        _NEVER_ANALYSED,
+        "explain select e.b, k.b from k join e on e.a = k.a order by k.a limit 3",
+        [
+            "Limit  (cost=0.15..57.52 rows=3 width=68)",
+            "  ->  Nested Loop  (cost=0.15..24286.58 rows=1270 width=68)",
+            "        Join Filter: (k.a = e.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.15..67.20 rows=1270 width=36)",
+            "        ->  Materialize  (cost=0.00..29.05 rows=1270 width=36)",
+            "              ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    "a left nested loop's join filter is as written": (
+        "RP-1707",
+        _BARRIER,
+        "explain select o.c, o2.c from o left join o o2 on o2.a = o.a",
+        [
+            "Nested Loop Left Join  (cost=0.00..2.03 rows=1 width=8)",
+            "  Join Filter: (o2.a = o.a)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a full join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e full join kvs on kvs.a = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a sort over a join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a = e.a order by e.b",
+        [
+            "Sort",
+            "  Sort Key: e.b",
+            "  ->  Hash Right Join",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on e",
+        ],
+    ),
+    "an aggregate over a join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select count(*) from e left join kvs on kvs.b = e.b",
+        [
+            "Aggregate",
+            "  ->  Merge Left Join",
+            "        Merge Cond: (e.b = kvs.b)",
+            "        ->  Sort",
+            "              Sort Key: e.b",
+            "              ->  Seq Scan on e",
+            "        ->  Sort",
+            "              Sort Key: kvs.b",
+            "              ->  Subquery Scan on kvs",
+            "                    ->  Seq Scan on k",
+        ],
+    ),
+    "a join using to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e join kvs using (a)",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a constant on the key joined to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a = e.a where e.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (k.a = e.a)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "an on qual of a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b from e left join kvs on kvs.a = e.a and kvs.b = 'v1'",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = kvs.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Subquery Scan on kvs",
+            "              ->  Seq Scan on k",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a security barrier view read under its table's name": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain (costs off) select e.b, k.b from e join kvs k on e.b = k.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (e.b = k.b)",
+            "  ->  Sort",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e",
+            "  ->  Sort",
+            "        Sort Key: k.b",
+            "        ->  Subquery Scan on k",
+            "              ->  Seq Scan on k k_1",
+        ],
+    ),
+    "an expression over a joined security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.a + 1 from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a security barrier view beside a third table": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b, u.b from e left join kvs on kvs.a = e.a "
+        "join u on u.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Hash Right Join",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on u",
+        ],
+    ),
+    "verbose of a join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off, verbose) select e.b, kvs.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join",
+            "  Output: e.b, k.b",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on public.k",
+            "        Output: k.a, k.b",
+            "  ->  Hash",
+            "        Output: e.b, e.a",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.b, e.a",
+        ],
+    ),
+    "a security barrier view read alone is its table": (
+        "RP-1704",
+        _BARRIER,
+        "explain select * from kvs",
+        [
+            "Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view read alone in part": (
+        "RP-1704",
+        _BARRIER,
+        "explain select a from kvs",
+        [
+            "Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=4)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+        ],
+    ),
+    "a leakproof qual is pushed into a security barrier view": (
+        "RP-1704",
+        _BARRIER,
+        "explain select * from kvs where a = 3",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: (a = 3)",
+        ],
+    ),
+    "a nested loop of two one-row tables on two equalities": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.a = o.a and o2.c = o.c",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o.a = o2.a) AND (o.c = o2.c))",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a join of two large tables is parallel": (
+        "RP-1706",
+        _LARGE,
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=2931.71..7662.69 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=1931.71..4662.69 rows=11765 width=1508)",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w  (cost=0.00..2617.65 rows=11765 width=908)",
+            "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
+            "              ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
         ],
     ),
     "a materialized cte is a cte scan": (
@@ -3667,7 +4557,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-27): what
-    # RP-1106 leaves -- a subquery distinct on its ON's columns
+    # the first part of RP-1106 left -- a subquery distinct on its ON's columns
     # (`query_is_distinct_for`), a NATURAL join, and a one-row subquery
     # under ON TRUE whose column the query reads.
     "a left join to a distinct subquery nothing reads is removed": (
@@ -3687,6 +4577,218 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         _REMOVABLE,
         "explain (costs off) select e.b, s.a from e left join (select 1 as a) s on true",
         ["Seq Scan on e"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): the rest
+    # of RP-1106, and what it leaves.
+    "a left join to a subquery distinct on all its on's columns is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select distinct a, b from k) s on "
+        "s.a = e.a and s.b = e.b",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a distinct on subquery is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select distinct on (a) a, b from e) "
+        "s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a grouped subquery is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select b, count(*) as n from k group "
+        "by b) s on s.b = e.b",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to an aggregate is removed whatever its on": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select max(a) as n from k) s on s.n "
+        "> e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a union is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select a from k union select a from "
+        "h) s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a subquery over a distinct one is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select a from (select distinct a "
+        "from k) d where a > 5) s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to an inlined distinct cte is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) with d as (select distinct a from k) select e.b from e left join "
+        "d on d.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a removed distinct join is priced as its outer side": (
+        "RP-1106",
+        _PULLED,
+        "explain select e.b from e left join (select distinct a from e) s on s.a = e.a",
+        [
+            "Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a star over a natural left join lists its columns": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose, costs off) select * from e natural left join k",
+        [
+            "Seq Scan on public.e",
+            "  Output: e.a, e.b",
+        ],
+    ),
+    "a star over a using join to a distinct subquery lists the merged column first": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose, costs off) select * from e left join (select distinct b from k) s "
+        "using (b)",
+        [
+            "Seq Scan on public.e",
+            "  Output: e.b, e.a",
+        ],
+    ),
+    "a natural left join over a natural join is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e natural join k natural left join u",
+        [
+            "Hash Join",
+            "  Hash Cond: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a natural full join reduced to a left join is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e natural full join k where e.a = 3",
+        [
+            "Seq Scan on e",
+            "  Filter: (a = 3)",
+        ],
+    ),
+    "a one-row subquery's column is output at the scan": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose) select e.b, s.a from e left join (select 1 as a) s on true",
+        [
+            "Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  Output: e.b, 1",
+        ],
+    ),
+    "a one-row subquery's star is its columns": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select * from e left join (select 1 as a) s on true",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a one-row subquery is removed under an on its column makes true": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b, s.a from e left join (select 1 as a) s on s.a = 1",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "two one-row subqueries a query reads are both removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose) select e.b, s.a, t.a from e left join (select 1 as a) s on true "
+        "left join (select 2 as a) t on true",
+        [
+            "Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=11)",
+            "  Output: e.b, 1, 2",
+        ],
+    ),
+    "a one-row values list a query reads is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b, s.a from e left join (values (1)) s(a) on true",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a one-row subquery sorted on is removed": (
+        "RP-1688",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select 1 as a) s on true order by s.a",
+        [
+            "Sort",
+            "  Sort Key: (1)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a left join to a one-row subquery grouped on is removed": (
+        "RP-1688",
+        _PULLED,
+        "explain (costs off) select s.a, count(*) from e left join (select 1 as a) s on true "
+        "group by s.a",
+        [
+            "HashAggregate",
+            "  Group Key: 1",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a left join to a one-row subquery a where reads is removed": (
+        "RP-1688",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select 1 as a) s on true where s.a = e.a",
+        [
+            "Seq Scan on e",
+            "  Filter: (1 = a)",
+        ],
+    ),
+    "a left join to a distinct lateral subquery is removed": (
+        "RP-1689",
+        _PULLED,
+        "explain (costs off) select e.b from e left join lateral (select distinct k.a from k "
+        "where k.b = e.b) s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a distinct set-returning call is removed": (
+        "RP-1689",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select distinct generate_series(1, "
+        "2) as g from k) s on s.g = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a cte named as the table it reads is inlined": (
+        "RP-1690",
+        _PULLED,
+        "explain (costs off) with k as (select * from k) select k.a from k",
+        [
+            "Seq Scan on k",
+        ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1060).
@@ -5259,9 +6361,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured likewise on a private PostgreSQL 15.20 cluster: what RP-1138
     # left of a class-constant join -- a further equality that wins a hash
     # join, orders the join, or holds a constant of its own, an Aggregate
-    # over one, and a LEFT join's ORDER BY under a LIMIT.
+    # over one, and a LEFT join's ORDER BY under a LIMIT
+    # (fixed).
     "a class constant join whose further equality hashes": (
-        "RP-1320",
+        "RP-1320:fixed",
         [
             "create table d1 (a int, b int)",
             "insert into d1 select g % 2, g from generate_series(1, 1000) g",
@@ -5283,7 +6386,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a class constant join sorted by its further equality's key": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
         "and e.b = k.b where e.a = 3 order by e.b",
@@ -5299,7 +6402,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a class constant join whose further equality holds a constant": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
         "and e.b = k.b where e.a = 3 and k.b = 'v3'",
@@ -5313,7 +6416,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an aggregate over a class constant join with a further equality": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select count(*) from e join k on e.a = k.a "
         "and e.b = k.b where e.a = 3",
@@ -5342,6 +6445,408 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Filter: (a = 3)",
             "              ->  Index Scan using k_pkey on k",
             "                    Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise on a private PostgreSQL 15.20 cluster: RP-1320's
+    # class-constant joins, what is fixed and what is left open.
+    "a class constant join's hash join is priced and swapped": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b, d2.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b "
+        "where d1.a = 1 and d1.b < 100",
+        [
+            "Hash Join  (cost=20.62..40.25 rows=25 width=8)",
+            "  Hash Cond: (d2.b = d1.b)",
+            "  ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "        Filter: (a = 1)",
+            "  ->  Hash  (cost=20.00..20.00 rows=50 width=8)",
+            "        ->  Seq Scan on d1  (cost=0.00..20.00 rows=50 width=8)",
+            "              Filter: ((b < 100) AND (a = 1))",
+        ],
+    ),
+    "a class constant written second in the on hashes on the first": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d2.b = d1.b and d1.a = d2.a where d1.a = 1",
+        [
+            "Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "        Filter: (a = 1)",
+            "  ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "        ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join hashes on two further equalities": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.a = k5.a and e5.b = k5.b and "
+        "e5.c = k5.c where e5.a = 3",
+        [
+            "Hash Join  (cost=18.65..37.46 rows=1 width=4)",
+            "  Hash Cond: ((e5.b = k5.b) AND (e5.c = k5.c))",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=10 width=11)",
+            "        ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=11)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "two class constants on one side filter the other": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e.b, k.b from e join k on e.b = k.b and e.a = k.a where k.a "
+        "= 3 and k.b = 'v3'",
+        [
+            "Nested Loop  (cost=0.28..28.30 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((b = 'v3'::text) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "three class constants leave no join clause": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.a = k5.a and e5.b = k5.b and "
+        "e5.c = k5.c where e5.a = 3 and k5.b = 'v3' and e5.c = 4",
+        [
+            "Nested Loop  (cost=0.00..47.01 rows=1 width=4)",
+            "  ->  Seq Scan on e5  (cost=0.00..23.50 rows=1 width=11)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text) AND (c = 4))",
+            "  ->  Seq Scan on k5  (cost=0.00..23.50 rows=1 width=11)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text) AND (c = 4))",
+        ],
+    ),
+    "an aggregate over a class constant hash join is priced": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select count(*) from d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1",
+        [
+            "Aggregate  (cost=46.25..46.26 rows=1 width=8)",
+            "  ->  Hash Join  (cost=23.75..45.62 rows=250 width=0)",
+            "        Hash Cond: (d1.b = d2.b)",
+            "        ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+            "        ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "              ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "                    Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join sorts on its class's select list member": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select k.b, e.b from e join k on e.a = k.a and e.b = k.b where e.a "
+        "= 3 order by e.b",
+        [
+            "Sort  (cost=25.81..25.82 rows=1 width=6)",
+            "  Sort Key: k.b",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join's redundant sort keys are dropped": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a "
+        "= 3 order by e.b, e.a, k.b",
+        [
+            "Sort  (cost=25.81..25.82 rows=1 width=10)",
+            "  Sort Key: e.b",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=10)",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant merge join gives the order by": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.a = k5.a and e5.c = k5.c where "
+        "e5.a = 3 order by k5.c desc",
+        [
+            "Merge Join  (cost=37.33..37.59 rows=14 width=8)",
+            "  Merge Cond: (e5.c = k5.c)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Sort Key: e5.c DESC",
+            "        ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Filter: (a = 3)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Sort Key: k5.c DESC",
+            "        ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a class constant merge join wins under a small limit": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.b = k5.b and e5.c = k5.c where "
+        "e5.b = 'v3' order by e5.c limit 3",
+        [
+            "Limit  (cost=43.64..43.69 rows=3 width=4)",
+            "  ->  Merge Join  (cost=43.64..65.58 rows=1429 width=4)",
+            "        Merge Cond: (e5.c = k5.c)",
+            "        ->  Sort  (cost=21.82..22.07 rows=100 width=7)",
+            "              Sort Key: e5.c",
+            "              ->  Seq Scan on e5  (cost=0.00..18.50 rows=100 width=7)",
+            "                    Filter: (b = 'v3'::text)",
+            "        ->  Sort  (cost=21.82..22.07 rows=100 width=7)",
+            "              Sort Key: k5.c",
+            "              ->  Seq Scan on k5  (cost=0.00..18.50 rows=100 width=7)",
+            "                    Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a class constant hash join is sorted under a limit": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where "
+        "d1.a = 1 order by d1.b limit 5",
+        [
+            "Limit  (cost=49.78..49.79 rows=5 width=4)",
+            "  ->  Sort  (cost=49.78..50.40 rows=250 width=4)",
+            "        Sort Key: d1.b",
+            "        ->  Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "              Hash Cond: (d1.b = d2.b)",
+            "              ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "                    Filter: (a = 1)",
+            "              ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "                    ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "                          Filter: (a = 1)",
+        ],
+    ),
+    "verbose of a class constant join's join filter": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain verbose select e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Output: e.b, k.b",
+            "  Inner Unique: true",
+            "  Join Filter: (e.b = k.b)",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    "verbose of a class constant hash join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain verbose select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1",
+        [
+            "Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "  Output: d1.b",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on public.d1  (cost=0.00..17.50 rows=500 width=8)",
+            "        Output: d1.a, d1.b",
+            "        Filter: (d1.a = 1)",
+            "  ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "        Output: d2.a, d2.b",
+            "        ->  Seq Scan on public.d2  (cost=0.00..17.50 rows=500 width=8)",
+            "              Output: d2.a, d2.b",
+            "              Filter: (d2.a = 1)",
+        ],
+    ),
+    "verbose of a class constant merge join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain verbose select e5.c from e5 join k5 on e5.a = k5.a and e5.c = k5.c "
+        "where e5.a = 3 order by k5.c",
+        [
+            "Merge Join  (cost=37.33..37.59 rows=14 width=8)",
+            "  Output: e5.c, k5.c",
+            "  Merge Cond: (e5.c = k5.c)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Output: e5.c, e5.a",
+            "        Sort Key: e5.c",
+            "        ->  Seq Scan on public.e5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Output: e5.c, e5.a",
+            "              Filter: (e5.a = 3)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Output: k5.c, k5.a",
+            "        Sort Key: k5.c",
+            "        ->  Seq Scan on public.k5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Output: k5.c, k5.a",
+            "              Filter: (k5.a = 3)",
+        ],
+    ),
+    "analyze of a class constant hash join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select d1.b from d1 "
+        "join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1",
+        [
+            "Hash Join (actual rows=500 loops=1)",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on d1 (actual rows=500 loops=1)",
+            "        Filter: (a = 1)",
+            "        Rows Removed by Filter: 500",
+            "  ->  Hash (actual rows=500 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 28kB",
+            "        ->  Seq Scan on d2 (actual rows=500 loops=1)",
+            "              Filter: (a = 1)",
+            "              Rows Removed by Filter: 500",
+        ],
+    ),
+    "analyze of a class constant merge join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select e5.c from e5 "
+        "join k5 on e5.a = k5.a and e5.c = k5.c where e5.a = 3 order by k5.c",
+        [
+            "Merge Join (actual rows=16 loops=1)",
+            "  Merge Cond: (e5.c = k5.c)",
+            "  ->  Sort (actual rows=10 loops=1)",
+            "        Sort Key: e5.c",
+            "        Sort Method: quicksort  Memory: 25kB",
+            "        ->  Seq Scan on e5 (actual rows=10 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 990",
+            "  ->  Sort (actual rows=16 loops=1)",
+            "        Sort Key: k5.c",
+            "        Sort Method: quicksort  Memory: 25kB",
+            "        ->  Seq Scan on k5 (actual rows=10 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 990",
+        ],
+    ),
+    "a class constant join's filter keeps its order with the right side outer": (
+        "RP-1673",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join e on e.a = e5.a and e.b = e5.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.00..36.12 rows=1 width=4)",
+            "  Join Filter: (e5.b = e.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a join on two keys scans both beside a where": (
+        "RP-1674",
+        _CLASS_JOINS,
+        "explain select e5.c from e join e5 on e.a = e5.a and e.b = e5.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.00..36.12 rows=1 width=4)",
+            "  Join Filter: (e.b = e5.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a class constant hash join under a small limit": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1 limit 5",
+        [
+            "Limit  (cost=23.75..24.19 rows=5 width=4)",
+            "  ->  Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "        Hash Cond: (d1.b = d2.b)",
+            "        ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+            "        ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "              ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "                    Filter: (a = 1)",
+        ],
+    ),
+    "a class constant nested loop under a small limit": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a where d1.a = 1 limit 5",
+        [
+            "Limit  (cost=0.00..0.06 rows=5 width=4)",
+            "  ->  Nested Loop  (cost=0.00..3161.25 rows=250000 width=4)",
+            "        ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=500 width=4)",
+            "              ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=4)",
+            "                    Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join merges through an index on its further key": (
+        "RP-1320",
+        _CLASS_JOINS + _CLASS_INDEXED,
+        "explain select pk.c from pk join e5 on pk.a = e5.a and pk.b = e5.c where pk.a = 3",
+        [
+            "Merge Join  (cost=18.95..26.17 rows=10 width=4)",
+            "  Merge Cond: (pk.b = e5.c)",
+            "  ->  Index Scan using pk_pkey on pk  (cost=0.29..101.03 rows=100 width=12)",
+            "        Index Cond: (a = 3)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Sort Key: e5.c",
+            "        ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a class constant join hashes beside an index on its further key": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.b = 'v3'",
+        [
+            "Hash Join  (cost=18.75..36.51 rows=10 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = 'v3'::text)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a class constant join whose equalities share a member": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain (costs off) select e5.c from e5 join k5 on e5.a = k5.a and e5.c = "
+        "k5.c and e5.c = k5.a where e5.a = 3",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e5",
+            "        Filter: ((c = 3) AND (a = 3))",
+            "  ->  Seq Scan on k5",
+            "        Filter: ((c = 3) AND (a = 3))",
+        ],
+    ),
+    "a class constant join beside a third table": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain (costs off) select e.b from e join k on e.a = k.a and e.b = k.b, "
+        "d1 where e.a = 3 and d1.b = 5",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Seq Scan on d1",
+            "        Filter: (b = 5)",
+        ],
+    ),
+    "analyze of an aggregate over a hash join": (
+        "RP-1675",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select count(*) "
+        "from d1 join d2 on d1.b = d2.b",
+        [
+            "Aggregate (actual rows=1 loops=1)",
+            "  ->  Hash Join (actual rows=1000 loops=1)",
+            "        Hash Cond: (d1.b = d2.b)",
+            "        ->  Seq Scan on d1 (actual rows=1000 loops=1)",
+            "        ->  Hash (actual rows=1000 loops=1)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 44kB",
+            "              ->  Seq Scan on d2 (actual rows=1000 loops=1)",
         ],
     ),
     # Measured likewise (fixed, RP-1138): the plain LIMIT, an OFFSET, a
@@ -5561,7 +7066,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Found while working RP-1147, on a private PostgreSQL 15.20 cluster:
     # an IN list of three costs one and a half operators
     # (`cost_qual_eval`'s ScalarArrayOpExpr), more than the class's
-    # equality, which `order_qual_clauses` puts first.
+    # equality, which `order_qual_clauses` puts first. It went last.
     "a class equality goes before a costlier IN list": (
         "RP-1300",
         _ANALYSED,
@@ -5571,6 +7076,142 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "Nested Loop",
             "  ->  Seq Scan on e",
             "        Filter: ((a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # The rest measured likewise while working RP-1300. Two elements cost
+    # the equality's one operator, and the sort is stable: it stays last.
+    "a class equality stays after an IN list of two": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and e.b in ('v1', 'v3')",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b = ANY ('{v1,v3}'::text[])) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality goes before an OR": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and (e.b = 'v3' or e.b > 'v5')",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND ((b = 'v3'::text) OR (b > 'v5'::text)))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality goes between a cheap qual and a costlier one": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and e.b in ('v1', 'v3', 'v5') and e.b <> 'v9'",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b <> 'v9'::text) AND (a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's class equality goes before a costlier IN list": (
+        "RP-1300",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and e.b in ('v1', 'v3', 'v5') where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+        ],
+    ),
+    # A conjunct was split at any AND, so the equality printed inside the
+    # OR; beside a literal holding one, or a bare boolean, it was lost.
+    "a class equality beside an AND inside an OR": (
+        "RP-1547",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and (e.b = 'v3' or (e.b > 'v5' and e.b < 'v8'))",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND ((b = 'v3'::text) OR ((b > 'v5'::text)"
+            " AND (b < 'v8'::text))))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality beside an AND inside a literal": (
+        "RP-1547",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and e.b <> 'x) AND (y'",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b <> 'x) AND (y'::text) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality beside a boolean column": (
+        "RP-1547",
+        _BOOLEAN,
+        "explain (costs off) select d.b, k.b from d join k on d.a = k.a where k.a = 3 and d.t",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on d",
+            "        Filter: (t AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's class equality goes before its ON's constant": (
+        "RP-1548",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and e.b = 'v3' where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+        ],
+    ),
+    "a left join's fixed outer key beside an expression on its nullable side": (
+        "RP-1549",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and length(e.b) > 1 where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+        ],
+    ),
+    "a class constant join beside a NOT of a boolean column": (
+        "RP-1550",
+        _BOOLEAN,
+        "explain (costs off) select d.b, k.b from d join k on d.a = k.a where k.a = 3 and not d.t",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on d",
+            "        Filter: ((NOT t) AND (a = 3))",
             "  ->  Index Scan using k_pkey on k",
             "        Index Cond: (a = 3)",
         ],
@@ -5590,8 +7231,201 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (length(b) > 1)",
         ],
     ),
+    # Measured likewise (RP-1301): each path a side's quals reach filters the
+    # rows it fetches by the expression, whichever one wins.
+    "a class constant join beside an expression qual on both sides": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a"
+        " where e.a = 3 and length(k.b) > 1 and length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..30.81 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+        ],
+    ),
+    "a class constant join beside an expression qual an index holds": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a where e.a = 3 and k.a % 2 = 1",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+            "        Filter: ((a % 2) = 1)",
+        ],
+    ),
+    "a class constant join beside an expression qual on a bitmap scan": (
+        "RP-1301",
+        _EXPR_INDEXED,
+        "explain select e.b, x.b from e join x on e.a = x.a where e.a = 3 and length(x.b) > 1",
+        [
+            "Nested Loop  (cost=5.04..52.62 rows=33 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on x  (cost=5.04..34.79 rows=33 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+            "        ->  Bitmap Index Scan on x_a  (cost=0.00..5.03 rows=100 width=0)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed key beside an expression qual on the indexed side": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b, k.b from k left join e on e.a = k.a where k.a = 3 and length(k.b) > 1",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    # Alone in the FROM (RP-1545): a sequential scan where that is cheaper,
+    # an index-only scan, and a BitmapOr.
+    "a wide range beside an expression filter is a sequential scan": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 900 and length(c) > 1",
+        [
+            "Seq Scan on k1000  (cost=0.00..23.50 rows=300 width=4)",
+            "  Filter: ((a < 900) AND (length(c) > 1))",
+        ],
+    ),
+    "a range beside an expression filter the index holds is index only": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and a % 2 = 1",
+        [
+            "Index Only Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=1 width=4)",
+            "  Index Cond: (a < 20)",
+            "  Filter: ((a % 2) = 1)",
+        ],
+    ),
+    "an OR beside an expression filter is a BitmapOr": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select * from i3000 where (a = 7 or b = 9) and length(c) > 1",
+        [
+            "Bitmap Heap Scan on i3000  (cost=9.03..27.25 rows=20 width=11)",
+            "  Recheck Cond: ((a = 7) OR (b = 9))",
+            "  Filter: (length(c) > 1)",
+            "  ->  BitmapOr  (cost=9.03..9.03 rows=61 width=0)",
+            "        ->  Bitmap Index Scan on i3000_pkey  (cost=0.00..4.29 rows=1 width=0)",
+            "              Index Cond: (a = 7)",
+            "        ->  Bitmap Index Scan on i3000_b  (cost=0.00..4.73 rows=60 width=0)",
+            "              Index Cond: (b = 9)",
+        ],
+    ),
+    # Found while working RP-1301, on the same cluster (fixed): the scan an
+    # equality on the key reads printed zeros, and a total of 16.005
+    # printed as 16.00, its startup added before its run cost was summed.
+    "an equality beside an expression filter is priced": (
+        "RP-1554",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a = 5 and length(c) > 1",
+        [
+            "Index Scan using k1000_pkey on k1000  (cost=0.28..8.30 rows=1 width=4)",
+            "  Index Cond: (a = 5)",
+            "  Filter: (length(c) > 1)",
+        ],
+    ),
+    "a bitmap scan beside an expression filter rounds its total": (
+        "RP-1555",
+        _EXPR_INDEXED,
+        "explain select a from ac where a < 30 and length(b) > 1",
+        [
+            "Bitmap Heap Scan on ac  (cost=4.50..16.01 rows=10 width=4)",
+            "  Recheck Cond: (a < 30)",
+            "  Filter: (length(b) > 1)",
+            "  ->  Bitmap Index Scan on ac_ac  (cost=0.00..4.50 rows=29 width=0)",
+            "        Index Cond: (a < 30)",
+        ],
+    ),
+    # Found likewise, open.
+    "an expression filter beside an index range under a limit": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1 limit 2",
+        [
+            "Limit  (cost=0.28..3.08 rows=2 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=4)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under a sort": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1 order by b",
+        [
+            "Sort  (cost=8.78..8.80 rows=6 width=8)",
+            "  Sort Key: b",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=8)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under an aggregate": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select count(*) from k1000 where a < 20 and length(c) > 1",
+        [
+            "Aggregate  (cost=8.72..8.73 rows=1 width=8)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=0)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "a class constant join with a further equality beside an expression qual": (
+        "RP-1552",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b = k.b"
+        " where e.a = 3 and length(k.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=6)",
+            "  Join Filter: (e.b = k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+        ],
+    ),
+    "a range over a never analysed table is a bitmap scan": (
+        "RP-1553",
+        _NEVER_KEYED,
+        "explain select b from u where a < 20",
+        [
+            "Bitmap Heap Scan on u  (cost=7.43..22.72 rows=423 width=32)",
+            "  Recheck Cond: (a < 20)",
+            "  ->  Bitmap Index Scan on u_pkey  (cost=0.00..7.33 rows=423 width=0)",
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a class constant join over never analysed tables": (
+        "RP-1553",
+        _NEVER_KEYED,
+        "explain select w.b, u.b from w join u on w.a = u.a where w.a = 3",
+        [
+            "Nested Loop  (cost=0.15..34.11 rows=6 width=64)",
+            "  ->  Index Scan using u_pkey on u  (cost=0.15..8.17 rows=1 width=36)",
+            "        Index Cond: (a = 3)",
+            "  ->  Seq Scan on w  (cost=0.00..25.88 rows=6 width=36)",
+            "        Filter: (a = 3)",
+        ],
+    ),
     # Found likewise: under a plain Aggregate the join beside an
-    # expression qual is drawn under a Subquery Scan with no name.
+    # expression qual was drawn under a Subquery Scan with no name
+    # (RP-1302, fixed).
     "a plain aggregate over a class constant join beside an expression qual": (
         "RP-1302",
         _ANALYSED,
@@ -5603,6 +7437,246 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: ((a = 3) AND (length(b) > 1))",
             "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
             "              Index Cond: (a = 3)",
+        ],
+    ),
+    # The same wrapper over other joins: the select the planner filters a
+    # join's rows in is no node of the plan (measured on a private
+    # PostgreSQL 15.20 cluster).
+    "a plain aggregate over a hash join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where length(e.b) > 1",
+        [
+            "Aggregate  (cost=47.08..47.09 rows=1 width=8)",
+            "  ->  Hash Join  (cost=24.16..46.24 rows=333 width=0)",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+            "        ->  Hash  (cost=20.00..20.00 rows=333 width=4)",
+            "              ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=4)",
+            "                    Filter: (length(b) > 1)",
+        ],
+    ),
+    "a plain aggregate of both sides beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(k.b), max(e.b) from e join k on e.a = k.a"
+        " where e.a = 3 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=30.81..30.82 rows=1 width=40)",
+            "  ->  Nested Loop  (cost=0.28..30.80 rows=1 width=6)",
+            "        ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "              Filter: ((a = 3) AND (length(b) > 1))",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a plain aggregate beside an expression qual on the indexed side": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select sum(k.a) from e join k on e.a = k.a where e.a = 3 and length(k.b) > 1",
+        [
+            "Aggregate  (cost=25.81..25.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..25.81 rows=1 width=4)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a plain aggregate over a comma join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e, k where e.a = k.a and e.a = 3 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=30.80..30.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..30.80 rows=1 width=0)",
+            "        ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=4)",
+            "              Filter: ((a = 3) AND (length(b) > 1))",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a plain aggregate over a join filter of two expressions": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where length(e.b) > length(k.b)",
+        [
+            "Aggregate  (cost=45.96..45.97 rows=1 width=8)",
+            "  ->  Hash Join  (cost=27.50..45.12 rows=333 width=0)",
+            "        Hash Cond: (e.a = k.a)",
+            "        Join Filter: (length(e.b) > length(k.b))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a plain aggregate over a dummy join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a"
+        " where e.a = 3 and k.a = 4 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=0.00..0.01 rows=1 width=8)",
+            "  ->  Result  (cost=0.00..0.00 rows=0 width=0)",
+            "        One-Time Filter: false",
+        ],
+    ),
+    # Found while working RP-1302, each measured likewise.
+    "a cross join beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e cross join k where length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.00..4198.33 rows=333000 width=3)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=0)",
+            "  ->  Materialize  (cost=0.00..21.66 rows=333 width=3)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=3)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a not-equal join beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a <> k.a where length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.00..5030.83 rows=332667 width=3)",
+            "  Join Filter: (e.a <> k.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Materialize  (cost=0.00..21.66 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "an inequality join beside an expression qual reads the index": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a < k.a where length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..3201.02 rows=111000 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "        Filter: (length(b) > 1)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..6.22 rows=333 width=4)",
+            "        Index Cond: (a > e.a)",
+        ],
+    ),
+    "a join of an index range beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a where e.b || 'x' = 'v1x' and k.a < 50",
+        [
+            "Merge Join  (cost=20.33..29.35 rows=1 width=3)",
+            "  Merge Cond: (e.a = k.a)",
+            "  ->  Sort  (cost=20.06..20.07 rows=5 width=7)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: ((b || 'x'::text) = 'v1x'::text)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..9.13 rows=49 width=4)",
+            "        Index Cond: (a < 50)",
+        ],
+    ),
+    "a left join's is null filter beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e left join k on e.a = k.a where length(e.b) > 1 and k.b is null",
+        [
+            "Hash Right Join  (cost=24.16..46.24 rows=1 width=3)",
+            "  Hash Cond: (k.a = e.a)",
+            "  Filter: (k.b IS NULL)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a having prints its filter": (
+        "RP-1566",
+        _ANALYSED,
+        "explain (costs off) select count(*) from e having count(*) > 0",
+        [
+            "Aggregate",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a grouped having prints its filter": (
+        "RP-1566",
+        _ANALYSED,
+        "explain (costs off) select e.b, count(*) from e group by e.b having count(*) > 0",
+        [
+            "HashAggregate",
+            "  Group Key: b",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "an aggregate over a joined subquery prints the join": (
+        "RP-1567",
+        _ANALYSED,
+        "explain (costs off) select count(*) from (select e.b from e join k on e.a = k.a) s",
+        [
+            "Aggregate",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    "an aggregate over a three-table chain is searched": (
+        "RP-1568",
+        _EXPR_INDEXED,
+        "explain (costs off) select count(*) from e join k on e.a = k.a join x on x.a = k.a",
+        [
+            "Aggregate",
+            "  ->  Hash Join",
+            "        Hash Cond: (x.a = e.a)",
+            "        ->  Seq Scan on x",
+            "        ->  Hash",
+            "              ->  Hash Join",
+            "                    Hash Cond: (e.a = k.a)",
+            "                    ->  Seq Scan on e",
+            "                    ->  Hash",
+            "                          ->  Seq Scan on k",
+        ],
+    ),
+    "an aggregate of an expression over a join is priced": (
+        "RP-1569",
+        _ANALYSED,
+        "explain select sum(e.a + k.a) from e join k on e.a = k.a",
+        [
+            "Aggregate  (cost=50.14..50.15 rows=1 width=8)",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=8)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "an aggregate over a join of an index range is priced": (
+        "RP-1569",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.b = 'v1' and k.a < 50",
+        [
+            "Aggregate  (cost=27.52..27.53 rows=1 width=8)",
+            "  ->  Hash Join  (cost=9.75..27.51 rows=5 width=0)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=4)",
+            "              Filter: (b = 'v1'::text)",
+            "        ->  Hash  (cost=9.13..9.13 rows=49 width=4)",
+            "              ->  Index Only Scan using k_pkey on k"
+            "  (cost=0.28..9.13 rows=49 width=4)",
+            "                    Index Cond: (a < 50)",
+        ],
+    ),
+    "a lone expression filter under an aggregate": (
+        "RP-1570",
+        _ANALYSED,
+        "explain select count(*) from e where length(b) > 1",
+        [
+            "Aggregate  (cost=20.83..20.84 rows=1 width=8)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=0)",
+            "        Filter: (length(b) > 1)",
         ],
     ),
     # Found likewise: the Nested Loop a class's constant leaves counts its
@@ -5618,6 +7692,319 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a = 3)",
             "        Rows Removed by Filter: 999",
             "  ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Likewise (RP-1303): its scans counted over joined rows, rescanned,
+    # never run, through a bitmap or an index alone, and under an Aggregate.
+    "analyze of a class constant join over joined rows": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b as x, k.b as y"
+        " from e join k on e.a = k.a where e.a = 3 and k.b = 'zz'",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=0 loops=1)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'zz'::text)",
+            "        Rows Removed by Filter: 1",
+        ],
+    ),
+    "analyze of a class constant join never runs its inner side": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 5000",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=0 loops=1)",
+            "        Filter: (a = 5000)",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Index Scan using k_pkey on k (never executed)",
+            "        Index Cond: (a = 5000)",
+        ],
+    ),
+    "analyze of a class constant join never runs its inner side, json": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off, format json) select e.b"
+        " from e join k on e.a = k.a where e.a = 5000",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "Nested Loop",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Join Type": "Inner",\n'
+            '      "Actual Rows": 0,\n'
+            '      "Actual Loops": 1,\n'
+            '      "Inner Unique": false,\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Seq Scan",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Relation Name": "e",\n'
+            '          "Alias": "e",\n'
+            '          "Actual Rows": 0,\n'
+            '          "Actual Loops": 1,\n'
+            '          "Filter": "(a = 5000)",\n'
+            '          "Rows Removed by Filter": 1000\n'
+            "        },\n"
+            "        {\n"
+            '          "Node Type": "Index Only Scan",\n'
+            '          "Parent Relationship": "Inner",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Scan Direction": "Forward",\n'
+            '          "Index Name": "k_pkey",\n'
+            '          "Relation Name": "k",\n'
+            '          "Alias": "k",\n'
+            '          "Actual Rows": 0,\n'
+            '          "Actual Loops": 0,\n'
+            '          "Index Cond": "(a = 5000)",\n'
+            '          "Rows Removed by Index Recheck": 0,\n'
+            '          "Heap Fetches": 0\n'
+            "        }\n"
+            "      ]\n"
+            "    },\n"
+            '    "Triggers": [\n'
+            "    ]\n"
+            "  }\n"
+            "]",
+        ],
+    ),
+    "analyze of a class constant join through a materialize": (
+        "RP-1303",
+        _CLASS_COUNTS,
+        "explain (analyze, costs off, timing off, summary off) select m.b, w.b from m"
+        " join w on m.a = w.a where m.a = 3",
+        [
+            "Nested Loop (actual rows=400 loops=1)",
+            "  ->  Seq Scan on m (actual rows=100 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 900",
+            "  ->  Materialize (actual rows=4 loops=100)",
+            "        ->  Seq Scan on w (actual rows=4 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 16",
+        ],
+    ),
+    "analyze of a class constant join never runs its inner seq scan": (
+        "RP-1303",
+        _CLASS_COUNTS,
+        "explain (analyze, costs off, timing off, summary off) select m.b, w.b from m"
+        " join w on m.a = w.a where m.a = 3 and m.b < 'a'",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on m (actual rows=0 loops=1)",
+            "        Filter: ((b < 'a'::text) AND (a = 3))",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Seq Scan on w (never executed)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join over a bitmap scan's filter": (
+        "RP-1303",
+        _CLASS_COUNTS,
+        "explain (analyze, costs off, timing off, summary off) select ix.b, w.b from ix"
+        " join w on ix.a = w.a where ix.a = 3 and ix.b = 'v3'",
+        [
+            "Nested Loop (actual rows=4 loops=1)",
+            "  ->  Bitmap Heap Scan on ix (actual rows=1 loops=1)",
+            "        Recheck Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+            "        Rows Removed by Filter: 9",
+            "        Heap Blocks: exact=5",
+            "        ->  Bitmap Index Scan on ix_a (actual rows=10 loops=1)",
+            "              Index Cond: (a = 3)",
+            "  ->  Seq Scan on w (actual rows=4 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 16",
+        ],
+    ),
+    "analyze of a class constant join beside an expression filter": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 and length(k.b) > 5",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=0 loops=1)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 5)",
+            "        Rows Removed by Filter: 1",
+        ],
+    ),
+    "analyze of a class constant join under an aggregate": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select count(*) from e"
+        " join k on e.a = k.a where e.a = 3",
+        [
+            "Aggregate (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 999",
+            "        ->  Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+            "              Heap Fetches: 1",
+        ],
+    ),
+    "analyze of a class constant join, verbose": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, verbose, costs off, timing off, summary off) select e.b, k.b"
+        " from e join k on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  Output: e.b, k.b",
+            "  ->  Seq Scan on public.e (actual rows=1 loops=1)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on public.k (actual rows=1 loops=1)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    # Found with it: a further equality on a side the class's constant
+    # makes unique (`relation_has_unique_index_for` reads both).
+    "a class constant join's further equality is inner unique, json": (
+        "RP-1574",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off, format json) select e.b,"
+        " k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "Nested Loop",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Join Type": "Inner",\n'
+            '      "Actual Rows": 1,\n'
+            '      "Actual Loops": 1,\n'
+            '      "Inner Unique": true,\n'
+            '      "Join Filter": "(e.b = k.b)",\n'
+            '      "Rows Removed by Join Filter": 0,\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Seq Scan",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Relation Name": "e",\n'
+            '          "Alias": "e",\n'
+            '          "Actual Rows": 1,\n'
+            '          "Actual Loops": 1,\n'
+            '          "Filter": "(a = 3)",\n'
+            '          "Rows Removed by Filter": 999\n'
+            "        },\n"
+            "        {\n"
+            '          "Node Type": "Index Scan",\n'
+            '          "Parent Relationship": "Inner",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Scan Direction": "Forward",\n'
+            '          "Index Name": "k_pkey",\n'
+            '          "Relation Name": "k",\n'
+            '          "Alias": "k",\n'
+            '          "Actual Rows": 1,\n'
+            '          "Actual Loops": 1,\n'
+            '          "Index Cond": "(a = 3)",\n'
+            '          "Rows Removed by Index Recheck": 0\n'
+            "        }\n"
+            "      ]\n"
+            "    },\n"
+            '    "Triggers": [\n'
+            "    ]\n"
+            "  }\n"
+            "]",
+        ],
+    ),
+    # Found with it, still open.
+    "analyze of a class constant join under a limit": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 limit 1",
+        [
+            "Limit (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 2",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a three-table class constant chain": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b, k2.b"
+        " from e join k on e.a = k.a join k k2 on k2.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 999",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2 (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join over a dead version": (
+        "RP-1572",
+        _ANALYSED + ["update k set a = 2003 where a = 3", "insert into k values (3, 'x')"],
+        "explain (analyze, costs off, timing off, summary off) select e.b from e join k"
+        " on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+            "        Heap Fetches: 2",
+        ],
+    ),
+    "a class constant join beside an inequality": (
+        "RP-1573",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where e.a = 3"
+        " and e.b < k.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside an inequality in its on": (
+        "RP-1573",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a and e.b < k.b"
+        " where e.a = 3",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k",
             "        Index Cond: (a = 3)",
         ],
     ),
@@ -5845,7 +8232,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # two rows is the outer of a nested loop into the nullable side's
     # primary key, parameterised by the outer key.
     "a left join's preserved side cut to a few rows probes the nullable index": (
-        "RP-1317",
+        "RP-1317:fixed",
         _ANALYSED,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3",
         [
@@ -5854,6 +8241,334 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a < 3)",
             "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1317, and found
+    # while working it).
+    "a right join's preserved side cut to a few rows probes the nullable index": (
+        "RP-1317:fixed",
+        _LEFT_PROBES,
+        "explain select k.b, e.b from k right join e on e.a = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a left join's preserved index range probes the nullable index": (
+        "RP-1317:fixed",
+        _LEFT_PROBES,
+        "explain select k.b, big.b from k left join big on k.a = big.a where k.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.56..24.92 rows=2 width=6)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.31 rows=2 width=7)",
+            "        Index Cond: (a < 3)",
+            "  ->  Index Scan using big_pkey on big  (cost=0.29..8.30 rows=1 width=7)",
+            "        Index Cond: (a = k.a)",
+        ],
+    ),
+    "a left join's nullable restriction filters the probed index": (
+        "RP-1317:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a and k.b = 'v1' where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.25 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an aggregate over a left join probing the nullable index": (
+        "RP-1317:fixed",
+        _LEFT_PROBES,
+        "explain select count(k.b) from e left join k on e.a = k.a where e.a < 3",
+        [
+            "Aggregate  (cost=34.11..34.12 rows=1 width=8)",
+            "  ->  Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=3)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=4)",
+            "              Filter: (a < 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "a left join's preserved side of four rows is still hashed": (
+        "RP-1317:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 5",
+        [
+            "Hash Right Join  (cost=17.55..36.34 rows=4 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=4 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "              Filter: (a < 5)",
+        ],
+    ),
+    "a left join's plain nested loop over a tiny keyed side": (
+        "RP-1613:fixed",
+        _LEFT_PROBES,
+        "explain select t.b, t2.b from t left join t2 on t2.a = t.a where t.a < 2",
+        [
+            "Nested Loop Left Join  (cost=0.00..2.10 rows=1 width=4)",
+            "  Join Filter: (t2.a = t.a)",
+            "  ->  Seq Scan on t  (cost=0.00..1.04 rows=1 width=6)",
+            "        Filter: (a < 2)",
+            "  ->  Seq Scan on t2  (cost=0.00..1.03 rows=3 width=6)",
+        ],
+    ),
+    "a left join's plain nested loop over a tiny side with no index": (
+        "RP-1613:fixed",
+        _LEFT_PROBES,
+        "explain select t.b, u.b from t left join u on t.a = u.a where t.a < 2",
+        [
+            "Nested Loop Left Join  (cost=0.00..2.10 rows=1 width=4)",
+            "  Join Filter: (t.a = u.a)",
+            "  ->  Seq Scan on t  (cost=0.00..1.04 rows=1 width=6)",
+            "        Filter: (a < 2)",
+            "  ->  Seq Scan on u  (cost=0.00..1.03 rows=3 width=6)",
+        ],
+    ),
+    "a left join's materialized nested loop over a tiny keyed side": (
+        "RP-1613:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, t2.b from e left join t2 on e.a = t2.a where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..18.63 rows=2 width=5)",
+            "  Join Filter: (e.a = t2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Materialize  (cost=0.00..1.04 rows=3 width=6)",
+            "        ->  Seq Scan on t2  (cost=0.00..1.03 rows=3 width=6)",
+        ],
+    ),
+    "verbose of a left join's plain nested loop": (
+        "RP-1613:fixed",
+        _LEFT_PROBES,
+        "explain (verbose) select t.b, t2.b from t left join t2 on t2.a = t.a where t.a < 2",
+        [
+            "Nested Loop Left Join  (cost=0.00..2.10 rows=1 width=4)",
+            "  Output: t.b, t2.b",
+            "  Inner Unique: true",
+            "  Join Filter: (t2.a = t.a)",
+            "  ->  Seq Scan on public.t  (cost=0.00..1.04 rows=1 width=6)",
+            "        Output: t.a, t.b",
+            "        Filter: (t.a < 2)",
+            "  ->  Seq Scan on public.t2  (cost=0.00..1.03 rows=3 width=6)",
+            "        Output: t2.a, t2.b",
+        ],
+    ),
+    "verbose of a nested loop whose outer reads an index range": (
+        "RP-1614:fixed",
+        _LEFT_PROBES,
+        "explain (verbose) select k.b, big.b from k join big on k.a = big.a"
+        " where k.a < 3 and k.b = 'v1'",
+        [
+            "Nested Loop  (cost=0.56..16.62 rows=1 width=6)",
+            "  Output: k.b, big.b",
+            "  Inner Unique: true",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.32 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a < 3)",
+            "        Filter: (k.b = 'v1'::text)",
+            "  ->  Index Scan using big_pkey on public.big  (cost=0.29..8.30 rows=1 width=7)",
+            "        Output: big.a, big.b",
+            "        Index Cond: (big.a = k.a)",
+        ],
+    ),
+    "verbose of a left join whose outer reads an index range": (
+        "RP-1614:fixed",
+        _LEFT_PROBES,
+        "explain (verbose) select k.b, big.b from k left join big on k.a = big.a where k.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.56..24.92 rows=2 width=6)",
+            "  Output: k.b, big.b",
+            "  Inner Unique: true",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.31 rows=2 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a < 3)",
+            "  ->  Index Scan using big_pkey on public.big  (cost=0.29..8.30 rows=1 width=7)",
+            "        Output: big.a, big.b",
+            "        Index Cond: (big.a = k.a)",
+        ],
+    ),
+    "verbose of a right join probing the nullable index": (
+        "RP-1614:fixed",
+        _LEFT_PROBES,
+        "explain (verbose) select k.b, e.b from k right join e on e.a = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=6)",
+            "  Output: k.b, e.b",
+            "  Inner Unique: true",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a < 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = e.a)",
+        ],
+    ),
+    "a left join probing the nullable index beside a join filter": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a and k.b <> e.b where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.11 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b <> e.b)",
+        ],
+    ),
+    "a left join probing the nullable index beside a second equality": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a and e.b = k.b where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.11 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (e.b = b)",
+        ],
+    ),
+    "a left join probing the nullable index by an expression": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a + 1 = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.11 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = (e.a + 1))",
+        ],
+    ),
+    "a left join probing the nullable index under its is null filter": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3 and k.b is null",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.10 rows=1 width=6)",
+            "  Filter: (k.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a left join probing the nullable index under a sort": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3 order by e.a",
+        [
+            "Sort  (cost=34.11..34.12 rows=2 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=10)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "              Filter: (a < 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "a left join probing the nullable index under a limit": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3 limit 1",
+        [
+            "Limit  (cost=0.28..17.19 rows=1 width=6)",
+            "  ->  Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=6)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "              Filter: (a < 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "a left join probing the nullable index through a memoize": (
+        "RP-1615",
+        _LEFT_PROBES,
+        "explain select m.b, big.b from m left join big on m.a = big.a",
+        [
+            "Nested Loop Left Join  (cost=0.30..50.77 rows=1000 width=7)",
+            "  ->  Seq Scan on m  (cost=0.00..16.00 rows=1000 width=8)",
+            "  ->  Memoize  (cost=0.30..0.90 rows=1 width=7)",
+            "        Cache Key: m.a",
+            "        Cache Mode: logical",
+            "        ->  Index Scan using big_pkey on big  (cost=0.29..0.89 rows=1 width=7)",
+            "              Index Cond: (a = m.a)",
+        ],
+    ),
+    "a left join probing a repeated index by a bitmap": (
+        "RP-1616",
+        _LEFT_PROBES,
+        "explain select e.b, ix.b from e left join ix on e.a = ix.a where e.b is null",
+        [
+            "Nested Loop Left Join  (cost=4.35..25.58 rows=1 width=7)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "        Filter: (b IS NULL)",
+            "  ->  Bitmap Heap Scan on ix  (cost=4.35..10.48 rows=10 width=8)",
+            "        Recheck Cond: (e.a = a)",
+            "        ->  Bitmap Index Scan on ix_a  (cost=0.00..4.35 rows=10 width=0)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "rows of a merge right join put null keys last": (
+        "RP-1617",
+        _LEFT_PROBES,
+        "select n.b, k.b from n left join k on n.a = k.a",
+        [
+            "x2",
+            "x4",
+            "x6",
+            "x8",
+            "x10",
+            "x12",
+            "x14",
+            "x16",
+            "x18",
+            "x20",
+            "x11",
+            "x3",
+            "x5",
+            "x7",
+            "x9",
+            "x1",
+            "x13",
+            "x15",
+            "x17",
+            "x19",
+        ],
+    ),
+    "rows of a hash right join into a repeated index alternate": (
+        "RP-1617",
+        _LEFT_PROBES,
+        "select e.b, ix.b from e left join ix on e.a = ix.a where e.a < 3",
+        [
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
+            "v1",
+            "v2",
         ],
     ),
     "a left join's fixed outer key into an unindexed inner": (
@@ -6402,6 +9117,595 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  One-Time Filter: false",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster while working RP-1495.
+    "a left join's fixed outer key beside a second equality written first": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.b = k.b and e.a = k.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a second equality hashes many outer rows": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from m left join k on m.a = k.a and m.b = k.b where m.a = 3",
+        [
+            "Hash Left Join  (cost=8.31..27.33 rows=100 width=15)",
+            "  Hash Cond: ((m.a = k.a) AND (m.b = k.b))",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=7)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a second equality hashes the preserved side": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from e left join m on e.a = m.a and e.b = m.b where e.a = 3",
+        [
+            "Hash Right Join  (cost=17.52..36.78 rows=1 width=15)",
+            "  Hash Cond: ((m.a = e.a) AND (m.b = e.b))",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=17.50..17.50 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key leads the two equalities after it": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table t (a int, b int, c int)",
+            "create table u (a int, b int, c int)",
+            "insert into t select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "insert into u select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "analyze t",
+            "analyze u",
+        ],
+        "explain select * from t left join u on t.c = u.c and t.b = u.b and t.a = u.a"
+        " where t.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..37.02 rows=1 width=24)",
+            "  Join Filter: ((t.a = u.a) AND (t.c = u.c) AND (t.b = u.b))",
+            "  ->  Seq Scan on t  (cost=0.00..18.50 rows=1 width=12)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on u  (cost=0.00..18.50 rows=1 width=12)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key between a join filter and an equality": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b and e.b < k.b"
+        " where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.b < k.b) AND (e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key before a costlier join filter": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b < k.b || 'x' where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.a = k.a) AND (e.b < (k.b || 'x'::text)))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a join filter over many rows": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from m left join m m2 on m.a = m2.a and m.b < m2.b where m.a = 3",
+        [
+            "Hash Left Join  (cost=19.75..176.00 rows=3333 width=16)",
+            "  Hash Cond: (m.a = m2.a)",
+            "  Join Filter: (m.b < m2.b)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=8)",
+            "        ->  Seq Scan on m m2  (cost=0.00..18.50 rows=100 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a join filter hashes one inner row": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from m left join k on m.a = k.a and m.b < k.b where m.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..27.52 rows=100 width=15)",
+            "  Hash Cond: (m.a = k.a)",
+            "  Join Filter: (m.b < k.b)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=7)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a not-equal join filter": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from m left join m m2 on m.a = m2.a and m.b <> m2.b where m.a = 3",
+        [
+            "Hash Left Join  (cost=19.75..176.00 rows=9990 width=16)",
+            "  Hash Cond: (m.a = m2.a)",
+            "  Join Filter: (m.b <> m2.b)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=8)",
+            "        ->  Seq Scan on m m2  (cost=0.00..18.50 rows=100 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key into an index only scan": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select e.b from e left join k on e.a = k.a where e.a = 3 and k.a is null",
+        [
+            "Nested Loop Anti Join  (cost=0.28..25.80 rows=1 width=3)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key over many inner rows": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from e left join m on e.a = m.a where e.a = 3 and m.a is null",
+        [
+            "Nested Loop Anti Join  (cost=0.00..36.02 rows=1 width=15)",
+            "  Join Filter: (e.a = m.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key over many rows is hashed": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain select * from m left join m m2 on m.a = m2.a where m.a = 3 and m2.a is null",
+        [
+            "Hash Anti Join  (cost=19.75..38.75 rows=1 width=16)",
+            "  Hash Cond: (m.a = m2.a)",
+            "  ->  Seq Scan on m  (cost=0.00..18.50 rows=100 width=8)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=8)",
+            "        ->  Seq Scan on m m2  (cost=0.00..18.50 rows=100 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key beside a second equality": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where e.a = 3"
+        " and k.a is null",
+        [
+            "Nested Loop Anti Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key beside a join filter": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b < k.b where e.a = 3"
+        " and k.a is null",
+        [
+            "Nested Loop Anti Join  (cost=0.28..25.81 rows=1 width=14)",
+            "  Join Filter: ((e.b < k.b) AND (e.a = k.a))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed bigint outer key and an int inner one": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table ib (a bigint primary key, b text)",
+            "insert into ib select g, 'v' || g from generate_series(1, 1000) g",
+            "analyze ib",
+        ],
+        "explain select * from ib left join k on ib.a = k.a where ib.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.55..16.60 rows=1 width=19)",
+            "  Join Filter: (ib.a = k.a)",
+            "  ->  Index Scan using ib_pkey on ib  (cost=0.28..8.29 rows=1 width=12)",
+            "        Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key of another type in a short select list": (
+        "RP-1495",
+        _ANALYSED
+        + [
+            "create table ib (a bigint primary key, b text)",
+            "insert into ib select g, 'v' || g from generate_series(1, 1000) g",
+            "analyze ib",
+        ],
+        "explain select e.b, ib.b from e left join ib on e.a = ib.a where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.80 rows=1 width=7)",
+            "  Join Filter: (e.a = ib.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using ib_pkey on ib  (cost=0.28..8.29 rows=1 width=12)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "two constants on a right join's preserved side": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from k right join e on e.a = k.a where e.a = 3 and e.a = 4",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=14)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    "two constants across a left join's preserved pair": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from (e join e e2 on e.a = e2.a) left join k on e.a = k.a"
+        " where e.a = 3 and e2.a = 4",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=21)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    "two constants on a full join's proven side": (
+        "RP-1495",
+        _ANALYSED,
+        "explain select * from e full join k on e.a = k.a where e.b = 'x' and e.b = 'y'",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=14)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    "a contradictory join of a short select list has its width": (
+        "RP-1600",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 and e.a = 4",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=6)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    "a sort over a contradictory join is priced": (
+        "RP-1600",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a = 3 and e.a = 4 order by e.b",
+        [
+            "Sort  (cost=0.01..0.02 rows=0 width=14)",
+            "  Sort Key: e.b",
+            "  ->  Result  (cost=0.00..0.00 rows=0 width=14)",
+            "        One-Time Filter: false",
+        ],
+    ),
+    "a limit over a contradictory join is priced": (
+        "RP-1600",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where e.a = 3 and e.a = 4 limit 1",
+        [
+            "Limit  (cost=0.00..0.00 rows=1 width=14)",
+            "  ->  Result  (cost=0.00..0.00 rows=0 width=14)",
+            "        One-Time Filter: false",
+        ],
+    ),
+    "a bigint constant past an integer is quoted": (
+        "RP-1601",
+        ["create table ty (a bigint, n numeric, s int2)"],
+        "explain (costs off) select * from ty where a = 5000000000",
+        [
+            "Seq Scan on ty",
+            "  Filter: (a = '5000000000'::bigint)",
+        ],
+    ),
+    "typed constants written as strings are quoted": (
+        "RP-1601",
+        ["create table ty (a bigint, n numeric, s int2)"],
+        "explain (costs off) select * from ty where a = '3' and n = '4' and s = '5'",
+        [
+            "Seq Scan on ty",
+            "  Filter: ((a = '3'::bigint) AND (n = '4'::numeric) AND (s = '5'::smallint))",
+        ],
+    ),
+    "a left join's fixed outer key beside another fixed one": (
+        "RP-1595",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where e.a = 3"
+        " and e.b = 'v3'",
+        [
+            "Nested Loop Left Join  (cost=0.28..28.31 rows=1 width=14)",
+            "  Join Filter: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a left join's fixed outer key joined to two inner columns": (
+        "RP-1595",
+        _ANALYSED
+        + [
+            "create table t (a int, b int, c int)",
+            "create table u (a int, b int, c int)",
+            "insert into t select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "insert into u select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "analyze t",
+            "analyze u",
+        ],
+        "explain select * from t left join u on t.a = u.a and t.a = u.c where t.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..39.52 rows=1 width=24)",
+            "  Join Filter: ((t.a = u.a) AND (t.a = u.c))",
+            "  ->  Seq Scan on t  (cost=0.00..18.50 rows=1 width=12)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on u  (cost=0.00..21.00 rows=1 width=12)",
+            "        Filter: ((a = 3) AND (c = 3))",
+        ],
+    ),
+    "a left join's fixed outer key beside an indexed equality": (
+        "RP-1595",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where e.b = 'v3'",
+        [
+            "Hash Left Join  (cost=19.00..37.02 rows=100 width=14)",
+            "  Hash Cond: ((e.b = k.b) AND (e.a = k.a))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = 'v3'::text)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a left join's fixed outer key beside an equality over many indexed rows": (
+        "RP-1595",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "create index n_a on n (a)",
+            "insert into n select g % 50, 'v' || (g % 10) from generate_series(1, 5000) g",
+            "analyze n",
+        ],
+        "explain select * from e left join n on e.a = n.a and e.b = n.b where e.a = 3",
+        [
+            "Hash Right Join  (cost=22.57..47.67 rows=10 width=14)",
+            "  Hash Cond: ((n.a = e.a) AND (n.b = e.b))",
+            "  ->  Bitmap Heap Scan on n  (cost=5.06..29.31 rows=100 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on n_a  (cost=0.00..5.03 rows=100 width=0)",
+            "              Index Cond: (a = 3)",
+            "  ->  Hash  (cost=17.50..17.50 rows=1 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a left join's fixed outer key beside a join filter over many indexed rows": (
+        "RP-1595",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "create index n_a on n (a)",
+            "insert into n select g % 50, 'v' || (g % 10) from generate_series(1, 5000) g",
+            "analyze n",
+        ],
+        "explain select * from e left join n on e.a = n.a and e.b < n.b where e.a = 3",
+        [
+            "Nested Loop Left Join  (cost=5.06..48.31 rows=33 width=14)",
+            "  Join Filter: ((e.b < n.b) AND (e.a = n.a))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on n  (cost=5.06..29.31 rows=100 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on n_a  (cost=0.00..5.03 rows=100 width=0)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "an anti join's fixed outer key over many indexed rows": (
+        "RP-1595",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "create index n_a on n (a)",
+            "insert into n select g % 50, 'v' || (g % 10) from generate_series(1, 5000) g",
+            "analyze n",
+        ],
+        "explain select * from e left join n on e.a = n.a where e.a = 3 and n.a is null",
+        [
+            "Nested Loop Anti Join  (cost=5.06..46.83 rows=1 width=14)",
+            "  Join Filter: (e.a = n.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on n  (cost=5.06..29.31 rows=100 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on n_a  (cost=0.00..5.03 rows=100 width=0)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed varchar outer key and a text inner one": (
+        "RP-1595",
+        _ANALYSED
+        + [
+            "create table vc (a varchar, b text)",
+            "create table tx (a text, b text)",
+            "insert into vc select 'v' || g, 'x' from generate_series(1, 1000) g",
+            "insert into tx select 'v' || g, 'x' from generate_series(1, 1000) g",
+            "analyze vc",
+            "analyze tx",
+        ],
+        "explain select * from vc left join tx on vc.a = tx.a where vc.a = 'v3'",
+        [
+            "Nested Loop Left Join  (cost=0.00..35.01 rows=1 width=12)",
+            "  Join Filter: ((vc.a)::text = tx.a)",
+            "  ->  Seq Scan on vc  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: ((a)::text = 'v3'::text)",
+            "  ->  Seq Scan on tx  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: (a = 'v3'::text)",
+        ],
+    ),
+    "a left join's fixed outer key beside an equality under its order by": (
+        "RP-1595",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where e.a = 3 order by e.b",
+        [
+            "Sort  (cost=25.82..25.82 rows=1 width=14)",
+            "  Sort Key: e.b",
+            "  ->  Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=14)",
+            "        Join Filter: ((e.a = k.a) AND (e.b = k.b))",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's contradictory on gates its priced nullable side": (
+        "RP-1596:fixed",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and k.a = 3 and k.a = 4",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=7)",
+            "        ->  Result  (cost=0.28..8.29 rows=1 width=7)",
+            "              One-Time Filter: false",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's nested pair is gated by its contradictory on": (
+        "RP-1596",
+        _ANALYSED,
+        "explain (costs off) select * from e left join (k join k k2 on k.a = 3 and k.a"
+        " = 4) on e.a = k.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Nested Loop",
+            "        ->  Result",
+            "              One-Time Filter: false",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
+            "        ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a removed join's key is in a contradictory scan's width": (
+        "RP-1597",
+        _ANALYSED,
+        "explain select e.b from e left join k on e.a = k.a where e.a = 3 and e.a = 4",
+        [
+            "Result  (cost=0.00..17.50 rows=1 width=3)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "rows of a hash left join with a join filter come newest first": (
+        "RP-1598",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "select (array_agg(m2.b))[1:3] from m left join m m2 on m.a = m2.a and m.b <"
+        " m2.b where m.a = 3",
+        [
+            "['v993', 'v983', 'v973']",
+        ],
+    ),
+    "rows of a hash left join with a not-equal filter come newest first": (
+        "RP-1598",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "select (array_agg(m2.b))[1:3] from m left join m m2 on m.a = m2.a and m.b <>"
+        " m2.b where m.a = 3",
+        [
+            "['v993', 'v983', 'v973']",
+        ],
+    ),
+    "a bigint column default prints as its type": (
+        "RP-1599",
+        ["create table ty (a bigint)", "alter table ty alter a set default 5000000000"],
+        "select pg_get_expr(adbin, adrelid) from pg_attrdef",
+        [
+            "'5000000000'::bigint",
+        ],
+    ),
+    "a smallint column default prints as its type": (
+        "RP-1599",
+        ["create table ty (a int2)", "alter table ty alter a set default '7'"],
+        "select pg_get_expr(adbin, adrelid) from pg_attrdef",
+        [
+            "'7'::smallint",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster: a WHERE equality
     # written twice is one member of its class, one qual on the scan.
     "a class constant written twice is costed once": (
@@ -6486,9 +9790,338 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
-    # Fixed in part (RP-1138 folds the repeat beside a class constant).
+    # RP-1314, measured on a private PostgreSQL 15.20 cluster: the repeat
+    # commuted, beside another key, a join filter, a Sort, a third table,
+    # under ANALYZE, and below an outer join's nullable side.
+    "a join's on equality written twice, commuted": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and k.a = e.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice around another": (
+        "RP-1314",
+        _REPEATED,
+        "explain select e.b, f.b from e join f on e.a = f.a and e.b = f.b and e.a = f.a",
+        [
+            "Hash Join  (cost=30.00..53.50 rows=100 width=6)",
+            "  Hash Cond: ((e.a = f.a) AND (e.b = f.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice beside a join filter": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a and e.b < k.b",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=333 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice under a sort": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a order by e.b",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=6)",
+            "  Sort Key: e.b",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice under analyze": (
+        "RP-1314",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a and e.a = k.a",
+        [
+            "Hash Join (actual rows=1000 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=1000 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 48kB",
+            "        ->  Seq Scan on k (actual rows=1000 loops=1)",
+        ],
+    ),
+    "a chain's on equalities written twice": (
+        "RP-1314",
+        _REPEATED,
+        "explain (costs off) select e.b, k.b, f.b from e join k on e.a = k.a and e.a ="
+        " k.a join f on f.a = k.a and f.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = f.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on f",
+        ],
+    ),
+    "a nullable side's on equality written twice": (
+        "RP-1314",
+        _REPEATED,
+        "explain (costs off) select e.b, k.b, f.b from e left join (k join f on f.a ="
+        " k.a and f.a = k.a) on e.b = k.b",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.b = e.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (f.a = k.a)",
+            "        ->  Seq Scan on f",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a reduced left join's on equality written twice": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a and e.a = k.a where k.b = 'v1'",
+        [
+            "Hash Join  (cost=18.75..36.39 rows=100 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # An outer join's ON makes no equivalence class: both are kept.
+    "a left join's on equality written twice is two clauses": (
+        "RP-1314",
+        _REPEATED,
+        "explain (costs off) select e.b, f.b from e left join f on e.a = f.a and e.a = f.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: ((e.a = f.a) AND (e.a = f.a))",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on f",
+        ],
+    ),
+    # An ON's equality the WHERE or a later ON repeats (RP-1417).
+    "a where repeats its join's on equality": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where k.a = e.a and e.b = 'v1'",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a where repeats its left join's on equality": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a where repeats its on's equality to a constant": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = 3 where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a later on repeats an earlier one's equality": (
+        "RP-1417",
+        _REPEATED,
+        "explain (costs off) select e.b, k.b, f.b from e join k on e.a = k.a join f on"
+        " f.a = k.a and e.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = f.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on f",
+        ],
+    ),
+    # An expression's equality written twice (RP-1630).
+    "a join's expression equality written twice": (
+        "RP-1630",
+        _REPEATED,
+        "explain select e.b, f.b from e join f on e.a = f.a + 1 and e.a = f.a + 1",
+        [
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=6)",
+            "  Hash Cond: ((f.a + 1) = e.a)",
+            "  ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's expression equality repeated by its where": (
+        "RP-1630",
+        _REPEATED,
+        "explain select e.b, f.b from e join f on e.b = f.b || 'x' where f.b || 'x' = e.b",
+        [
+            "Merge Join  (cost=129.66..224.66 rows=5000 width=6)",
+            "  Merge Cond: (e.b = ((f.b || 'x'::text)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: ((f.b || 'x'::text))",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    # Found while working RP-1314, measured likewise.
+    "a join on an xid hashes": (
+        "RP-1631",
+        _UNMERGEABLE,
+        "explain (costs off) select 1 from x1 join x2 on x1.x = x2.x",
+        [
+            "Hash Join",
+            "  Hash Cond: (x1.x = x2.x)",
+            "  ->  Seq Scan on x1",
+            "  ->  Hash",
+            "        ->  Seq Scan on x2",
+        ],
+    ),
+    "a join on a box is a nested loop": (
+        "RP-1631",
+        _UNMERGEABLE,
+        "explain (costs off) select 1 from x1 join x2 on x1.b = x2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (x1.b = x2.b)",
+            "  ->  Seq Scan on x1",
+            "  ->  Materialize",
+            "        ->  Seq Scan on x2",
+        ],
+    ),
+    "a column equal to itself is not null": (
+        "RP-1632",
+        _ANALYSED,
+        "explain (costs off) select 1 from e where a = a",
+        [
+            "Seq Scan on e",
+            "  Filter: (a IS NOT NULL)",
+        ],
+    ),
+    "a left join on two hash clauses is priced": (
+        "RP-1633",
+        _REPEATED,
+        "explain select e.b, f.b from e left join f on e.a = f.a and e.b = f.b",
+        [
+            "Hash Left Join  (cost=30.00..53.50 rows=1000 width=6)",
+            "  Hash Cond: ((e.a = f.a) AND (e.b = f.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's on equality written twice is priced": (
+        "RP-1633",
+        _REPEATED,
+        "explain select e.b, f.b from e left join f on e.a = f.a and e.a = f.a",
+        [
+            "Hash Left Join  (cost=30.00..52.51 rows=1000 width=6)",
+            "  Hash Cond: ((e.a = f.a) AND (e.a = f.a))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an update's from join is searched with its target": (
+        "RP-1634",
+        _REPEATED,
+        "explain (costs off) update e set b = 'x' from k join f on k.a = f.a where e.a = k.a",
+        [
+            "Update on e",
+            "  ->  Hash Join",
+            "        Hash Cond: (k.a = f.a)",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+        ],
+    ),
+    "an exists over a join is pulled up": (
+        "RP-1635",
+        _REPEATED,
+        "explain (costs off) select e.b from e where exists (select 1 from k join f on"
+        " k.a = f.a where k.b = e.b)",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k.b)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  HashAggregate",
+            "              Group Key: k.b",
+            "              ->  Hash Join",
+            "                    Hash Cond: (f.a = k.a)",
+            "                    ->  Seq Scan on f",
+            "                    ->  Hash",
+            "                          ->  Seq Scan on k",
+        ],
+    ),
+    "an on equality repeated by its bare name": (
+        "RP-1638",
+        _BARE,
+        "explain select g.y, k.b from g join k on g.x = k.a and x = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (g.x = k.a)",
+            "  ->  Seq Scan on g  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an on's bare equality repeated by the where": (
+        "RP-1638",
+        _BARE,
+        "explain select g.y, k.b from g join k on x = k.a where g.x = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (g.x = k.a)",
+            "  ->  Seq Scan on g  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # RP-1138 folds the repeat beside a class constant.
     "a join's on equality written twice beside a class constant": (
-        "RP-1314:fixed",
+        "RP-1314",
         _ANALYSED,
         "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a where e.a = 3",
         [
@@ -6824,12 +10457,268 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.20 (found while working RP-1153): an `=`
     # over two tables that is not a column pair is an equivalence class of
     # its own, here the lower join's Join Filter over the same Nested
-    # Loops; Hash Joins over Seq Scans print here.
+    # Loops; Hash Joins over Seq Scans printed here.
     "a three-way comma join's class constant beside an expression equality": (
-        "RP-1316",
+        "RP-1316:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e, k, k k2 "
         "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # the class's clause names the outer member first, however it was written.
+    "a three-way comma join's class constant beside a reversed equality": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and lower(k.b) = e.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a member over both sides of the join goes before another.
+    "a class constant chain's equality of a member over both sides": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and e.b = k.b || k2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: ((k.b || k2.b) = e.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a constant is the clause's second operand.
+    "a class constant chain's equality with a constant": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and 6 = e.a + k.a",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: ((e.a + k.a) = 6)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # the WHERE of a chain of ONs alike.
+    "an explicit join chain's class constant beside an expression equality": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e join k on e.a = k.a join k k2 on k2.a = e.a where e.a = 3 and e.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # `order_qual_clauses` puts the cheaper conjunct first; they were in the WHERE's order.
+    "a class constant chain's join filter is ordered by cost": (
+        "RP-1650:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and lower(e.b) <> k.b and e.b <> k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: ((e.b <> k.b) AND (lower(e.b) <> k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a class's clause comes after the join's others, then the cost sorts them.
+    "a class constant chain's equality goes after its other clauses": (
+        "RP-1650:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and e.b = lower(k.b) and lower(e.b) <> k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: ((lower(e.b) <> k.b) AND (e.b = lower(k.b)))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a second pair of columns is a class of its own; it made the chain Hash Joins.
+    "a class constant chain beside another column equality": (
+        "RP-1651:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and k2.b = e.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b = k2.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # an equality of two members the class already holds adds nothing; it made the chain Hash Joins.
+    "a class constant chain whose class an equality repeats": (
+        "RP-1651:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and k.a = k2.a and e.a = 3",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # over ten rows a side the Hash Join on the clause wins.
+    "a class constant chain whose expression equality hashes": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select d.b "
+        "from d5 d, d5 d2, k where d.a = d2.a and k.a = d.a and d.a = 1 and d.b = lower(d2.b)",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (d.b = lower(d2.b))",
+            "        ->  Seq Scan on d5 d",
+            "              Filter: (a = 1)",
+            "        ->  Hash",
+            "              ->  Seq Scan on d5 d2",
+            "                    Filter: (a = 1)",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = 1)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # over 500 rows it wins in another join order.
+    "a class constant chain hashed below its first table": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select d.b "
+        "from d, k, k k2 where d.a = k.a and k2.a = d.a and d.a = 1 and d.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 1)",
+            "  ->  Hash Join",
+            "        Hash Cond: (d.b = lower(k.b))",
+            "        ->  Seq Scan on d",
+            "              Filter: (a = 1)",
+            "        ->  Hash",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 1)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # two equalities of one member are one class, which restricts `e`'s scan.
+    "a class constant chain whose equalities share a member": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and lower(e.b) = k.b and upper(e.b) = k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (lower(e.b) = k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: ((a = 3) AND (lower(b) = upper(b)))",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a constant in the other class restricts each member's scan.
+    "a class constant chain whose equality's member is fixed": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and e.b = lower(k.b) and e.b = 'v3'",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: ((a = 3) AND (b = 'v3'::text))",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "              Filter: (lower(b) = 'v3'::text)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # the ON's equality is the same clause.
+    "a class constant chain with an expression equality in its on": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select e.b "
+        "from e join k on e.a = k.a and e.b = lower(k.b) join k k2 on k2.a = e.a where e.a = 3",
         [
             "Nested Loop",
             "  ->  Nested Loop",
@@ -6965,7 +10854,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured likewise: a FROM with a comma item in PostgreSQL's join
-    # search order; drawn here in the FROM list's (RP-1322).
+    # search order; it was drawn in the FROM list's (RP-1322).
     "a join beside a filtered comma item is searched": (
         "RP-1322",
         _ANALYSED,
@@ -7016,6 +10905,249 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on k k2",
             "  ->  Hash",
             "        ->  Seq Scan on k",
+        ],
+    ),
+    "a join filter over a comma item is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a, k k2 "
+        "where k2.a = e.a and e.b <> k2.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k2.a)",
+            "        Join Filter: (e.b <> k2.b)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a comma item beside an on of another column is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.b = k.b, k k2 where k2.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k2.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a cross join's where equality is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a cross join k k2 "
+        "where k2.a = e.a and k2.b = 'v1'",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k2.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k k2",
+            "                          Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a comma item joined to a later one is searched in range table order": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select e.a, f.a, s.a from e, f, s where e.a = s.a and f.c = s.c",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.c = s.c)",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a comma class's filtered table is probed": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, k.a from f, e, k "
+        "where f.a = e.a and k.a = f.a and f.c = 5",
+        [
+            "Nested Loop",
+            "  Join Filter: (f.a = k.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "                    Filter: (c = 5)",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a three-way comma join lists its pair's filters first": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and f.c <> s.c and f.b <> e.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.b <> e.b) AND (f.c <> s.c))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a three-way on chain lists its pair's filters first": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f join e on f.a = e.a join s on e.a = s.a "
+        "where f.c <> s.c and f.b <> e.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.b <> e.b) AND (f.c <> s.c))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a chain's where filter is searched": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select e.a, k.a, f.a from e join k on e.b = k.b join f on f.a = e.a "
+        "where k.a <> f.c",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k.b)",
+            "  Join Filter: (k.a <> f.c)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    # Measured likewise: shapes of a comma join the search still declines.
+    "a comma item beside a left join is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.a, k.a, s.a from e left join k on e.a = k.a, s "
+        "where s.a = e.a",
+        [
+            "Nested Loop Left Join",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = s.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on s",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a comma item beside a join using is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.b, f.b from e join k using (a), f where f.b = e.b",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.b = f.b)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a comma item beside an on filter is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.a, k.a, f.a from e join k on e.a = k.a and e.b <> k.b, f "
+        "where f.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (e.b <> k.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a comma item joined on two columns is searched": (
+        "RP-1671",
+        _ANALYSED,
+        "explain (costs off) select e.a, k.a, k2.a from e join k on e.a = k.a, k k2 "
+        "where k2.a = e.a and k2.b = k.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: ((k.a = k2.a) AND (k.b = k2.b))",
+            "              ->  Seq Scan on k",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k k2",
+        ],
+    ),
+    "a comma item no clause joins is materialized": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.a, s.a, f.a from e, s, f "
+        "where e.a = s.a and f.a < 3 and s.c = 1",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = s.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on s",
+            "                    Filter: (c = 1)",
+            "  ->  Materialize",
+            "        ->  Seq Scan on f",
+            "              Filter: (a < 3)",
+        ],
+    ),
+    "a three-way comma join with an or filter is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and (f.c <> s.c or f.c = 3)",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.c <> s.c) OR (f.c = 3))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): with a
@@ -11345,7 +15477,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # working RP-1238): the preserved side's NULL test cut it to one row,
     # which probes the nullable side's primary key.
     "a left join's preserved side cut to one row by a null test probes the nullable index": (
-        "RP-1317",
+        "RP-1317:fixed",
         _ANALYSED,
         "explain select * from e left join k on e.a = k.a where e.b is null",
         [
@@ -18533,6 +22665,35 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1328",
+        "RP-1731",
+        "RP-1732",
+        "RP-1733",
+        "RP-1327",
+        "RP-1106",
+        "RP-1326",
+        "RP-1707",
+        "RP-1322",
+        "RP-1325",
+        "RP-1552",
+        "RP-1673",
+        "RP-1674",
+        "RP-1314",
+        "RP-1417",
+        "RP-1630",
+        "RP-1495",
+        "RP-1600",
+        "RP-1601",
+        "RP-1303",
+        "RP-1574",
+        "RP-1302",
+        "RP-1159",
+        "RP-1301",
+        "RP-1545",
+        "RP-1554",
+        "RP-1555",
+        "RP-1300",
+        "RP-1547",
         "RP-1486",
         "RP-1490",
         "RP-1295",
@@ -18714,6 +22875,21 @@ def fresh_db(dsn: str) -> str:
 def test_plan(name: str, rust_pg: Any) -> None:
     _, setup, query, expected = SCENARIOS[name]
     assert run(fresh_db(_dsn(rust_pg)), setup, query) == expected
+
+
+@pytest.mark.backlog("RP-1676")
+def test_hash_memory_of_a_join_sorted_on_its_hashed_side(rust_pg: Any) -> None:
+    """PostgreSQL 15.20 (a private cluster) prints 48kB for the Hash over
+    `k5`; this server prints 44kB (RP-1676). Only that line is compared: the
+    Sort's `Sort Method` is RP-1296's."""
+    query = (
+        "explain (analyze, costs off, timing off, summary off) "
+        "select e5.c from e5 join k5 on e5.c = k5.c order by k5.b"
+    )
+    plan = run(fresh_db(_dsn(rust_pg)), _CLASS_JOINS, query)
+    assert [line.strip() for line in plan if "Memory Usage" in line] == [
+        "Buckets: 1024  Batches: 1  Memory Usage: 48kB"
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1162")

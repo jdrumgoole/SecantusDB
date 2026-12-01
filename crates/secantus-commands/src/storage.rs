@@ -576,6 +576,11 @@ pub trait Storage: Send + Sync {
     /// (`killCursors` uses this to unblock a tailing getMore). Default: no-op.
     fn notify_oplog_waiters(&self) {}
 
+    /// Wait for the writes in flight, so that a scan of `local.oplog.rs`
+    /// that starts now reads every entry acknowledged before it. A scan
+    /// calls it once, as it starts. Default: no-op.
+    fn wait_for_oplog_visibility(&self) {}
+
     /// The current oplog tail seq (`next_seq - 1`) — a fresh watch starts here
     /// (it sees events strictly after it). Default: 0.
     fn oplog_tail_seq(&self) -> i64 {

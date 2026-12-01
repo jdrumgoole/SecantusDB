@@ -16,7 +16,7 @@ pub(crate) const DEBUG5: i32 = 10;
 const DEBUG4: i32 = 11;
 const DEBUG3: i32 = 12;
 pub(crate) const DEBUG2: i32 = 13;
-const DEBUG1: i32 = 14;
+pub(crate) const DEBUG1: i32 = 14;
 const LOG: i32 = 15;
 const INFO: i32 = 17;
 const NOTICE: i32 = 18;
@@ -89,6 +89,68 @@ impl PgHandler {
         if self.debug_reaches_client(level) {
             self.push_notice(ErrorInfo::new("DEBUG".into(), "00000".into(), message));
         }
+    }
+
+    /// `RangeVarGetRelidExtended`'s report of a relation it was asked for
+    /// with `missing_ok`: DEBUG1, under the error's own SQLSTATE. Whoever
+    /// asked then raises the error, skips the name, or answers NULL
+    /// (`to_regclass`). `name` is the name as written, its schema included.
+    pub(crate) fn debug_relation_missing(&self, name: &str, position: Option<String>) {
+        if !self.debug_reaches_client(DEBUG1) {
+            return;
+        }
+        let mut info = ErrorInfo::new(
+            "DEBUG".into(),
+            "42P01".into(),
+            format!("relation \"{name}\" does not exist"),
+        );
+        info.position = position;
+        self.push_notice(info);
+    }
+
+    /// The same report for a statement that failed on a relation its query
+    /// names: `parserOpenTable` opens each with `missing_ok` and raises the
+    /// error itself, at the name, so the report carries the error's
+    /// position. A `regclass` literal (`nextval('nosuch')`) is looked up
+    /// without `missing_ok` and reports nothing; its position is the
+    /// literal's quote.
+    ///
+    /// Not reported: a statement a PL/pgSQL block or function runs, whose
+    /// report carries the statement as its internal query, with the
+    /// CONTEXT of the block (RP-1420's remainder).
+    pub(crate) fn debug_parser_relation_missing(&self, e: &PgWireError, sql: &str) {
+        let PgWireError::UserError(info) = e else {
+            return;
+        };
+        if !self
+            .pl_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return;
+        }
+        if info.code != "42P01" || !self.debug_reaches_client(DEBUG1) {
+            return;
+        }
+        let Some(at) = info
+            .position
+            .as_deref()
+            .and_then(|p| p.parse::<usize>().ok())
+        else {
+            return;
+        };
+        let Some(name) = info
+            .message
+            .strip_prefix("relation \"")
+            .and_then(|m| m.strip_suffix("\" does not exist"))
+        else {
+            return;
+        };
+        if sql.chars().nth(at.saturating_sub(1)) == Some('\'') {
+            return;
+        }
+        self.debug_relation_missing(name, info.position.clone());
     }
 
     /// Would a DEBUG message raised at `level` reach the client now? Asked

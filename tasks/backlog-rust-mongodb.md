@@ -1102,9 +1102,10 @@ These are explicit non-goals. Don't add them without a reason.
   `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
   standalone, and the startup warnings 22120 (no access control) after
   9529903 when authorization is off and 22140 (bound to localhost) when no
-  bind option is given. mongod writes about fifty more there that
-  this server does not: the network lines (`Listening on`, 23015, on
-  `listener`, first), the spill engine's shutdown
+  bind option is given. Since 2026-12-01 it writes `Listening on` (23015)
+  on `listener` for each address, the Unix socket first. mongod writes
+  about fifty more there that this server does not: the spill engine's
+  shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
   comes on `ReplCoord-0`) and FTDC lines; nor the
@@ -1121,7 +1122,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on
+  Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
 - [ ] **A server bound to every address advertises 0.0.0.0.** With
   `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
   `hosts` and `primary` and the member in `local.system.replset` are
@@ -1507,77 +1508,21 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
       Backlog-ID: RM-688
-- [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
-      Since 2026-11-14 samples go to `diagnostic.data` in mongod's format
-      (RM-417), and since 2026-11-30 its periodic metadata is mongod
-      8.2.11's: whole at each file's first capture, then only what changed,
-      every `diagnosticDataCollectionMetadataCaptureFrequency` samples.
-      Since 2026-11-30 Linux also discards and counts the connections
-      whose client left before they were accepted, under
-      `pessimisticConnectivityCheckForAcceptedConnections`, and measures
-      the TCP listener's backlog depth as each accept starts. Open, probed
-      2026-11-30 on Linux arm64 mongod 8.2.11 (the `mongo:8.2.11` image):
-      - Linux mongod's FTDC `serverStatus` has a `tcmalloc` section, its
-        own allocator's counters, and this server's has none, on any
-        platform. With `diagnosticDataCollectionVerboseTCMalloc` on it
-        gains a per-CPU `tcmalloc.cpuCache`, as `serverStatus` with
-        `tcmalloc: 2` gives (`3` adds `formattedString`). This server does
-        not link tcmalloc, so it has no such counters to report.
-      - In `transportLayerStats` mongod lists its Unix domain socket
-        (`/tmp/mongodb-<port>.sock`) first, on Linux and macOS; this server
-        does not listen on one. mongod opens it by default, so building it
-        changes what every server start, the embedded ones included, puts
-        in `/tmp`: the decision below.
-      **Decision needed (2026-11-30):** both open parts, not yet
-      asked; ask them one at a time, the socket first. Nothing else of this item is left.
-      (1) *The Unix socket.* Measured on mongod 8.2.11: macOS and Linux
-      both make it mode 0700; on macOS it is logged before the TCP address
-      (`Listening on`, 23015), a clean stop removes it, a SIGKILL leaves
-      it and the next start on the port binds over the leftover. A client
-      over it is `anonymous unix socket:27017` to `whatsmyuri` (server on
-      29417). A prefix too long for a socket address stops startup (exit
-      100, 20558 "File name too long"). Each server killed on a fresh port
-      leaves a file: this Mac's `/tmp` held over 60 `mongodb-*.sock` files
-      (some may be live; their owners were not checked).
-      `--nounixsocket`, `--unixSocketPrefix` and `--filePermissions`
-      control it; none of their names appears in the MongoDB server's Rust
-      code. Size, from reading `crates/secantus-server/src/lib.rs`: the
-      request loop (`serve`) is already generic, but the listeners, the
-      accept loop, the kill registry, the disconnect check, and the peer
-      address and loopback checks use TCP types, so each needs a Unix
-      case, beside the options, the file's lifecycle and the FTDC entry.
-      Not prototyped; how mongod treats TLS, the localhost exception and
-      the connection limits on the socket is still to be probed. Options:
-      (a) listen by default as mongod does, with its three options, the
-      embedded servers included (the faithful one, recommended); (b) the
-      same for the binary, the embedded servers without one; (c) only when
-      asked for; (d) none, as a scope decision.
-      (2) *`tcmalloc`.* Linux arm64 mongod 8.2.11 says `allocator:
-      "tcmalloc-google"` and fills the section from that allocator; this
-      server's `buildInfo` says `mimalloc`. A probe of that image with
-      `serverStatus` `tcmalloc: 2` gave no `cpuCache`, unlike the bullet
-      above (`usingPerCPUCaches: true`, `maxPerCPUCacheSizeBytes: 0` in
-      its default reply); why is not established, so re-probe before
-      building it. Options: (a) link Google's tcmalloc on Linux and report
-      its counters (the faithful one; its build, speed and size cost is
-      unmeasured, so measure that before choosing it); (b) keep mimalloc
-      and leave the section out, as a scope decision (recommended until
-      (a) is measured: the section describes an allocator this server does
-      not run). Filling it from mimalloc's numbers would be a stand-in.
-      Verify: none -- both open parts, the Unix socket and tcmalloc, are decisions for Joe
-      Backlog-ID: RM-690
-- [ ] **`secantusd-mdb` does not build on Linux arm64 with GCC's default
-      flags.** On Ubuntu 24.04 arm64 (GCC 13), `cargo build --bin
-      secantusd-mdb` fails compiling the vendored snappy in
-      `secantus-compressors`: `arm_acle.h: inlining failed in call to
-      'always_inline' '__crc32cw': target specific option mismatch`. With
-      `CFLAGS` and `CXXFLAGS` set to `-march=armv8.2-a` it builds. Not
-      checked: which of `build_linux_aarch64`'s settings asks for the CRC
-      instructions, and the smallest flag that satisfies it. Neither
-      released platform (Linux x86_64, macOS arm64) is affected.
-      Found while working RM-690, 2026-11-30.
-      Verify: none -- a build failure on Linux arm64, which neither CI nor this Mac builds on
-      Backlog-ID: RM-921
+- **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
+  has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
+  the counters of the allocator mongod links (`allocator:
+  "tcmalloc-google"`, 8.2.11, Linux arm64). This server runs mimalloc, as
+  its `buildInfo` says, so it has none of them to report, and filling the
+  section from mimalloc's numbers would be a stand-in. Linking Google's
+  tcmalloc was measured first, at `d15d85668` with `tcmalloc-better`
+  0.1.19: 9 counted trials of each allocator, 100,000 documents, on a WSL2
+  laptop. The median of each trial's ratio to mimalloc in server CPU was
+  1.29 for an index build, 1.24 for `$group`, 1.23 for filtered scans, 1.22
+  for updates, 1.10 for plain scans and 1.09 for bulk inserts. Eight
+  clients' reads and writes showed no clear difference, and peak memory was
+  1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
+  tcmalloc version and settings, and tcmalloc's background memory release,
+  so its higher memory after the work (2.8 times) says nothing.
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
       mongod's settings, a read of their shape is refused (411) or planned
@@ -3780,3 +3725,13 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       2026-12-01 working RM-920.
       Verify: tests/backlog/test_rm_found_rm920.py::test_explain_refuses_text_score_without_text
       Backlog-ID: RM-1072
+
+## Found working RM-1048, oplog scans (2026-12-01)
+
+- [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
+      `find` with a limit and a rooted `$or` no index serves counts the
+      LIMIT's works one past mongod 8.2.11's: the SUBPLAN above it finds it
+      at its end without working it, and this server counts that work for
+      both stages (5 and 6 under a SUBPLAN of 6 works, `limit: 2` filled).
+      Verify: tests/backlog/test_rm_found_oplog_scan.py::test_a_limit_under_a_subplan_is_not_worked_at_its_end
+      Backlog-ID: RM-1064

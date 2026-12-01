@@ -364,12 +364,13 @@ def test_ddl_that_writes_a_placed_catalog_row_takes_an_xid(wire: Wire) -> None:
     assert list(got.values()) == ["t", "t", "t", "f", "f", "t", "t", "t"], got
 
 
-@pytest.mark.backlog("RP-1418")
+@pytest.mark.backlog_fixed("RP-1418")
 def test_a_transaction_takes_its_xid_at_its_first_change(wire: Wire) -> None:
     """PostgreSQL 15.19 gives a transaction its xid at its first change of
     any kind: DDL, `nextval`, a row lock and an ACCESS EXCLUSIVE lock all
-    take one, and a write that touches no row takes none. Here only row
-    writes do, as the statement starts, whether or not they touch a row."""
+    take one, and a write that touches no row takes none. Only row writes
+    did, as the statement started, whether or not they touched a row.
+    (Statement by statement: `test_rp_found_rp1418.py`.)"""
     wire.run("drop sequence if exists s1230", "create sequence s1230")
     wire.run("insert into t1230 values (1)")
     got = {}
@@ -396,12 +397,12 @@ def test_a_transaction_takes_its_xid_at_its_first_change(wire: Wire) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1419")
+@pytest.mark.backlog_fixed("RP-1419")
 def test_ddl_takes_the_command_ids_its_steps_do(wire: Wire) -> None:
     """The `cmin` of a row written after each statement in its block, on
     PostgreSQL 15.19: one for each `CommandCounterIncrement` the statement
-    made. Here most DDL counts one, whatever it makes, and a MERGE and
-    CREATE TABLE AS count a write of their own twice."""
+    made. Most DDL counted one, whatever it made, and a MERGE and CREATE
+    TABLE AS counted a write of their own twice."""
     merge = (
         "merge into e1230 using (select 1 as x) s on s.x = a "
         "when not matched then insert values (1)"
@@ -426,11 +427,184 @@ def test_ddl_takes_the_command_ids_its_steps_do(wire: Wire) -> None:
     assert got == expected
 
 
-@pytest.mark.backlog("RP-1420")
+_SETUP_1419 = [
+    "create table c1419_e (a int)",
+    "create table c1419_p (a int primary key)",
+    "create table c1419_fk (a int references c1419_p)",
+    "create table c1419_q (a int primary key)",
+    "create table c1419_x (a int, b text)",
+    "create table c1419_kx (a text primary key)",
+    "create table c1419_w (a int)",
+    "insert into c1419_w values (1)",
+    "create index c1419_wi on c1419_w (a)",
+    "create table c1419_ck (a int check (a > 0), b int default 5)",
+    "create table c1419_sr (a serial)",
+    "create table c1419_id (a int generated always as identity)",
+    "create table c1419_pp (a int) partition by range (a)",
+    "create table c1419_ppc partition of c1419_pp for values from (10) to (20)",
+    "create table c1419_pi (a int) partition by range (a)",
+    "create index on c1419_pi (a)",
+    "create view c1419_v as select a from c1419_e",
+    "create view c1419_v2 as select a from c1419_v",
+    "create sequence c1419_s",
+    "create materialized view c1419_m as select 'x'::text as a",
+    "create function c1419_f() returns trigger language plpgsql as 'begin return new; end'",
+    "create table c1419_tg (a int)",
+    "create trigger c1419_t before insert on c1419_tg for each row execute function c1419_f()",
+]
+
+_MERGE_1419 = "merge into c1419_e using (select g as x from generate_series(1, 3) g) s on s.x = a "
+
+# Statement (or statements, `; ` between) -> the `cmin` of the row written
+# next in its block, on PostgreSQL 15.20.
+_COMMAND_IDS_1419: dict[str, int] = {
+    # DefineRelation's steps.
+    "create table d1419 (a int)": 1,
+    "create table d1419 (a int not null, b varchar(10))": 1,
+    "create table d1419 (a int, b text)": 5,
+    "create table d1419 (a int primary key)": 3,
+    "create table d1419 (a int unique, b int unique)": 5,
+    "create table d1419 (a text primary key)": 7,
+    "create table d1419 (a int check (a > 0))": 2,
+    "create table d1419 (a int default 3)": 2,
+    "create table d1419 (a int default 3, b int default 4, check (a > 0), check (b > 0))": 3,
+    "create table d1419 (a int, b int generated always as (a + 1) stored)": 2,
+    "create table d1419 (a serial)": 5,
+    "create table d1419 (a serial, b serial)": 8,
+    "create table d1419 (a serial primary key, b text default 'x')": 11,
+    "create table d1419 (a int generated always as identity)": 4,
+    "create table d1419 (a int, exclude using btree (a with =))": 3,
+    "create table d1419 (like c1419_x)": 5,
+    "create table if not exists c1419_e (a int)": 0,
+    # Inheritance and partitioning.
+    "create table d1419 () inherits (c1419_e)": 2,
+    "create table d1419 () inherits (c1419_x)": 6,
+    "create table d1419 () inherits (c1419_ck)": 3,
+    "create table d1419 (c int default 1, check (c > 0)) inherits (c1419_ck)": 4,
+    "create table d1419 (a int) partition by range (a)": 2,
+    "create table d1419 (a int primary key) partition by range (a)": 4,
+    "create table d1419 partition of c1419_pp for values from (1) to (2)": 3,
+    "create table d1419 partition of c1419_pi for values from (1) to (2)": 4,
+    "create table d1419 partition of c1419_pi (a default 3) for values from (1) to (2)": 5,
+    # A FOREIGN KEY: to a table with triggers, to one without, to itself.
+    "create table d1419 (a int references c1419_p)": 6,
+    "create table d1419 (a int references c1419_p, b int references c1419_p)": 10,
+    "create table d1419 (a int references c1419_q)": 7,
+    "create table d1419 (a int references c1419_q, b text)": 11,
+    "create table d1419 (a int primary key, b int references d1419, c int references d1419)": 12,
+    "create table d1419 (a int references c1419_p check (a > 0) default 3)": 8,
+    # The session's first temp relation makes its namespace.
+    "create temp table d1419 (a int)": 3,
+    "create temp table d1419 (a int); create temp table e1419 (a int)": 4,
+    "create temp sequence d1419": 4,
+    # CREATE TABLE AS and materialized views.
+    "create table d1419 as select 1 as a": 2,
+    "create table d1419 as select 1 as a where false": 2,
+    "create table d1419 as select 'x'::text as a": 6,
+    "create table d1419 as select 1 as a with no data": 1,
+    "create table if not exists c1419_e as select 1 as a": 0,
+    "select 1 as a into d1419": 2,
+    "create materialized view d1419 as select 1 as a": 4,
+    "create materialized view d1419 as select 1 as a where false": 4,
+    "create materialized view d1419 as select 'x'::text as a": 8,
+    "create materialized view d1419 as select 1 as a with no data": 2,
+    # Sequences and indexes.
+    "create sequence d1419": 2,
+    "create sequence d1419 owned by c1419_e.a": 2,
+    "create sequence if not exists c1419_s": 0,
+    "create index on c1419_w (a)": 2,
+    "create index if not exists c1419_wi on c1419_w (a)": 0,
+    # TRUNCATE: a new relfilenode, or in place.
+    "truncate c1419_e": 1,
+    "truncate c1419_w": 3,
+    "truncate c1419_x": 4,
+    "truncate c1419_kx": 6,
+    "truncate c1419_e, c1419_w": 4,
+    "truncate c1419_sr restart identity": 2,
+    "truncate c1419_pp": 1,
+    "truncate c1419_ppc": 1,
+    "truncate c1419_p cascade": 4,
+    "truncate c1419_e; truncate c1419_e": 1,
+    "truncate c1419_x; truncate c1419_x": 5,
+    "create table n1419 (a text primary key); truncate n1419": 9,
+    "create table n1419 (a int primary key); savepoint s; truncate n1419": 6,
+    # MERGE is one command.
+    _MERGE_1419 + "when not matched then insert values (s.x)": 1,
+    _MERGE_1419 + "when matched then delete": 1,
+    "merge into c1419_w using (select 1 as x) s on s.x = a when matched then update set a = 2": 1,
+    # DROP: one for each object that goes.
+    "drop table c1419_e cascade": 11,
+    "drop table c1419_q": 5,
+    "drop table c1419_x": 5,
+    "drop table c1419_kx": 7,
+    "drop table c1419_w": 4,
+    "drop table c1419_ck": 5,
+    "drop table c1419_sr": 5,
+    "drop table c1419_id": 4,
+    "drop table c1419_fk": 8,
+    "drop table c1419_p cascade": 10,
+    "drop table c1419_pp": 6,
+    "drop table c1419_ppc": 3,
+    "drop table c1419_tg": 4,
+    "drop table c1419_q, c1419_x": 10,
+    "drop table if exists nosuch1419": 0,
+    "drop table if exists nosuch1419, c1419_q": 5,
+    "drop view c1419_v2": 4,
+    "drop view c1419_v cascade": 8,
+    "drop view if exists nosuch1419": 0,
+    "drop materialized view c1419_m": 6,
+    "drop sequence c1419_s": 1,
+    "drop index c1419_wi": 1,
+}
+
+
+@pytest.mark.backlog_fixed("RP-1419")
+def test_each_ddl_step_moves_the_command_counter(wire: Wire) -> None:
+    """The command ids DDL consumes, over the steps tablecmds.c, heap.c and
+    dependency.c make: every catalog change uses the current id, and an
+    increment after an unused one moves nothing. Measured on a private
+    PostgreSQL 15.20 cluster holding the same objects."""
+    for sql in _SETUP_1419:
+        assert wire.run(sql) == [], sql
+    got = {}
+    for sql in _COMMAND_IDS_1419:
+        wire.run("begin", *sql.split("; "))
+        got[sql] = wire.value("insert into t1230 values (1) returning cmin")
+        wire.run("rollback")
+    assert got == {sql: str(n) for sql, n in _COMMAND_IDS_1419.items()}
+
+
+@pytest.mark.backlog("RP-1734")
+def test_alter_and_refresh_take_the_command_ids_their_steps_do(wire: Wire) -> None:
+    """The `cmin` of a row written after each statement in its block, on
+    PostgreSQL 15.20. Here ALTER TABLE counts one whatever it makes, and
+    REFRESH MATERIALIZED VIEW and CREATE OR REPLACE VIEW two."""
+    expected = {
+        "alter table r1734 add column b text": "5",
+        "alter table r1734 add column b int default 1": "3",
+        "alter table r1734 add primary key (a)": "3",
+        "alter table r1734 alter column a type bigint": "6",
+        "refresh materialized view rm1734": "6",
+        "create or replace view rv1734 as select 1 as a, 2 as b": "3",
+    }
+    wire.run(
+        "create table r1734 (a int)",
+        "create materialized view rm1734 as select 1 as a",
+        "create view rv1734 as select 1 as a",
+    )
+    got = {}
+    for sql in expected:
+        wire.run("begin", sql)
+        got[sql] = wire.value("insert into t1230 values (1) returning cmin")
+        wire.run("rollback")
+    assert got == expected
+
+
+@pytest.mark.backlog_fixed("RP-1420")
 def test_the_backends_other_debug_messages(wire: Wire) -> None:
     """PostgreSQL 15.19 sends DROP TABLE's implicit drops at DEBUG2
     (`reportDependentObjects`), and, from an extended-protocol Parse, a
-    missing relation at DEBUG1 ahead of its error. Here neither."""
+    missing relation at DEBUG1 ahead of its error. Neither was sent."""
     wire.run("create table g1230 (a int)")
     wire.run("set client_min_messages = debug2")
     dropped = wire.run("drop table g1230")
@@ -445,6 +619,122 @@ def test_the_backends_other_debug_messages(wire: Wire) -> None:
             ("DEBUG", 'relation "nosuch1230" does not exist'),
             ("42P01", 'relation "nosuch1230" does not exist'),
         ],
+    )
+
+
+def _auto(*objects: str) -> list[object]:
+    return [("DEBUG", f"drop auto-cascades to {o}") for o in objects]
+
+
+# What each DROP sends at DEBUG2, on a private PostgreSQL 15.20 cluster
+# holding `_SETUP_1420`'s objects: the objects that go with the ones named,
+# in `reportDependentObjects`' order (the last one named first, each
+# object ahead of what depends on it, by oid).
+_SETUP_1420 = (
+    "create view v1420 as select 1 as a",
+    "create materialized view m1420 as select 1 as a",
+    "create table a1420 (a int)",
+    "create table b1420 (a int)",
+    "create type e1420 as enum ('a')",
+    "create domain d1420 as int check (value > 0)",
+    "create schema s1420",
+    "create table s1420.t (a int)",
+    "create table k1420 (a int primary key)",
+    "create table i1420 (a int generated always as identity)",
+    "create table p1420 (a int)",
+    "create table c1420 () inherits (p1420)",
+    "create sequence q1420",
+)
+_DROPS_1420: dict[str, list[object]] = {
+    "drop view v1420": _auto("type v1420", "type v1420[]", "rule _RETURN on view v1420"),
+    "drop materialized view m1420": _auto(
+        "type m1420", "type m1420[]", "rule _RETURN on materialized view m1420"
+    ),
+    "drop table a1420, b1420": _auto("type b1420", "type b1420[]", "type a1420", "type a1420[]"),
+    "drop type e1420": _auto("type e1420[]"),
+    "drop domain d1420": _auto("type d1420[]", "constraint d1420_check"),
+    "drop schema s1420 cascade": [
+        *_auto("type s1420.t", "type s1420.t[]"),
+        ("NOTICE", "drop cascades to table s1420.t"),
+    ],
+    "alter table k1420 drop constraint k1420_pkey": _auto("index k1420_pkey"),
+    "drop table i1420": _auto("sequence i1420_a_seq", "type i1420", "type i1420[]"),
+    # The report comes before the refusal.
+    "drop table p1420": [
+        *_auto("type p1420", "type p1420[]", "type c1420", "type c1420[]"),
+        ("2BP01", "cannot drop table p1420 because other objects depend on it"),
+    ],
+    "drop sequence q1420": [],
+}
+
+
+@pytest.mark.backlog_fixed("RP-1420")
+def test_a_drop_reports_what_goes_with_it(wire: Wire) -> None:
+    """`drop auto-cascades to X` for each object a DROP takes by an
+    automatic or internal dependency: `findDependentObjects`' walk of
+    `pg_depend`, reported once for the statement."""
+    assert wire.run(*_SETUP_1420) == []
+    wire.run("set client_min_messages = debug2")
+    assert {sql: list(wire.run(sql)) for sql in _DROPS_1420} == _DROPS_1420
+
+
+@pytest.mark.backlog_fixed("RP-1420")
+def test_a_lookup_that_may_miss_reports_the_relation(wire: Wire) -> None:
+    """`RangeVarGetRelidExtended` reports a relation it was asked for with
+    `missing_ok` at DEBUG1: a query's (`parserOpenTable` then raises the
+    error) and a DROP's (which raises its own, or skips). A `regclass`
+    literal and ALTER TABLE look theirs up without it. PostgreSQL 15.20."""
+    missing = ("DEBUG", 'relation "nosuch1420" does not exist')
+    error = ("42P01", 'relation "nosuch1420" does not exist')
+    expected: dict[str, list[object]] = {
+        "select * from nosuch1420": [missing, error],
+        "insert into nosuch1420 values (1)": [missing, error],
+        "drop table if exists nosuch1420": [
+            missing,
+            ("NOTICE", 'table "nosuch1420" does not exist, skipping'),
+        ],
+        "drop view nosuch1420": [missing, ("42P01", 'view "nosuch1420" does not exist')],
+        "select 'nosuch1420'::regclass": [error],
+        "alter table nosuch1420 add column b int": [error],
+    }
+    wire.run("set client_min_messages = debug1")
+    assert {sql: list(wire.run(sql)) for sql in expected} == expected
+
+
+@pytest.mark.backlog("RP-1420")
+def test_the_debug_messages_still_missing(wire: Wire) -> None:
+    """On PostgreSQL 15.20: an index build's three DEBUG1 lines;
+    `to_regclass`' report of the relation it did not find; the same report
+    for a statement a PL/pgSQL block runs; and a default ahead of the
+    constraint made after it among a DROP's objects. Here the first three
+    are not sent, and the default, whose oid is derived from its name,
+    comes last."""
+    wire.run("create table o1420 (a int default 1 check (a > 0))")
+    wire.run("set client_min_messages = debug1")
+    created = wire.run("create table h1420 (a int primary key)")
+    regclass = wire.run("select to_regclass('nosuch1420')")
+    nested = wire.run("do $$ begin perform * from nosuch1420; end $$")
+    wire.run("set client_min_messages = debug2")
+    ordered = wire.run("drop table o1420")
+    missing = ("DEBUG", 'relation "nosuch1420" does not exist')
+    assert (created, regclass, nested, ordered) == (
+        [
+            (
+                "DEBUG",
+                'CREATE TABLE / PRIMARY KEY will create implicit index "h1420_pkey" '
+                'for table "h1420"',
+            ),
+            ("DEBUG", 'building index "h1420_pkey" on table "h1420" serially'),
+            ("DEBUG", 'index "h1420_pkey" can safely use deduplication'),
+        ],
+        [missing],
+        [missing, ("42P01", 'relation "nosuch1420" does not exist')],
+        _auto(
+            "type o1420",
+            "type o1420[]",
+            "default value for column a of table o1420",
+            "constraint o1420_a_check on table o1420",
+        ),
     )
 
 

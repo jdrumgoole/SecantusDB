@@ -10,6 +10,7 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::{TableDef, SEQUENCE_COLLECTION};
 
+use crate::drop_kind::RelKind;
 use crate::{triggers::TRIGGER_COLLECTION, PgHandler};
 
 fn error(code: &str, message: String) -> PgWireError {
@@ -37,7 +38,7 @@ impl PgHandler {
     ) -> PgWireResult<Vec<Response>> {
         match kind {
             "index" => self.rename_index(target, to, missing_ok),
-            "constraint" => self.rename_constraint(target, sub, to),
+            "constraint" => self.rename_constraint(target, sub, to, missing_ok),
             "sequence" => self.rename_sequence(target, to, missing_ok),
             "trigger" => self.rename_trigger(target, sub, to),
             "rule" => self.rename_rule(target, sub, to),
@@ -54,6 +55,69 @@ impl PgHandler {
             || self.sequence_doc(to)?.is_some();
         if taken {
             return Err(error("42P07", format!("relation \"{to}\" already exists")));
+        }
+        Ok(())
+    }
+
+    /// RENAME COLUMN reaches `def`'s own constraints. PostgreSQL's hold
+    /// attnums (`conkey`, `confkey`, `indkey`), so each follows the rename;
+    /// the ones kept here are names. One left behind named no column, and a
+    /// FOREIGN KEY whose column is not found is not checked.
+    pub(crate) fn rename_column_in_constraints(def: &mut TableDef, old: &str, new: &str) {
+        let rename = |columns: &mut Vec<String>| {
+            for c in columns.iter_mut().filter(|c| *c == old) {
+                *c = new.to_string();
+            }
+        };
+        for u in &mut def.unique_constraints {
+            rename(&mut u.columns);
+        }
+        for fk in &mut def.foreign_keys {
+            rename(&mut fk.columns);
+        }
+        for key in ["pk_column_order", "pk_include"] {
+            if let Ok(columns) = def.extra.get_array_mut(key) {
+                for c in columns.iter_mut().filter(|c| c.as_str() == Some(old)) {
+                    *c = Bson::String(new.to_string());
+                }
+            }
+        }
+        let table = def.name.clone();
+        Self::rename_referenced_column(def, &table, old, new);
+    }
+
+    /// The FOREIGN KEYs of `def` that reference column `old` of `table`
+    /// reference it as `new`; whether any did.
+    fn rename_referenced_column(def: &mut TableDef, table: &str, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        for fk in def.foreign_keys.iter_mut().filter(|f| f.ref_table == table) {
+            for c in fk.ref_columns.iter_mut().filter(|c| *c == old) {
+                *c = new.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The other tables' FOREIGN KEYs that reference column `old` of
+    /// `table` follow its rename.
+    pub(crate) fn rename_column_in_references(
+        &self,
+        table: &str,
+        old: &str,
+        new: &str,
+    ) -> PgWireResult<()> {
+        let defs: Vec<TableDef> = self
+            .shared_table_defs()?
+            .iter()
+            .filter(|d| d.name != table)
+            .filter(|d| d.foreign_keys.iter().any(|f| f.ref_table == table))
+            .map(|d| TableDef::clone(d))
+            .collect();
+        for mut def in defs {
+            if Self::rename_referenced_column(&mut def, table, old, new) {
+                self.rewrite_catalog(&def.name.clone(), &def)?;
+            }
         }
         Ok(())
     }
@@ -186,7 +250,10 @@ impl PgHandler {
             if missing_ok {
                 self.notice(
                     "00000",
-                    format!("relation \"{index}\" does not exist, skipping"),
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(index)
+                    ),
                     None,
                 );
                 return done("ALTER INDEX");
@@ -252,6 +319,7 @@ impl PgHandler {
             self.storage
                 .drop_index(self.db(), &table, bare)
                 .map_err(|e| Self::storage_err("could not rename the index", e))?;
+            self.index_catalog_written();
         }
         if let Some(u) = def.unique_constraints.iter_mut().find(|u| u.name == bare) {
             u.name = to.to_string();
@@ -291,7 +359,7 @@ impl PgHandler {
             }
             return Err(error(
                 "42P01",
-                format!("relation \"{bare}\" does not exist"),
+                format!("relation \"{index}\" does not exist"),
             ));
         };
         let table = ix.table.name.clone();
@@ -385,13 +453,31 @@ impl PgHandler {
                 &bson::doc! { "sqlReloptions": list },
             )
             .map_err(|e| Self::storage_err("could not alter the index", e))?;
+        self.index_catalog_written();
         done("ALTER INDEX")
     }
 
     /// `ALTER TABLE t RENAME CONSTRAINT c TO d`: a CHECK, FOREIGN KEY, UNIQUE
     /// or PRIMARY KEY (whose index takes the new name as well).
-    fn rename_constraint(&self, table: &str, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
+    fn rename_constraint(
+        &self,
+        table: &str,
+        name: &str,
+        to: &str,
+        missing_ok: bool,
+    ) -> PgWireResult<Vec<Response>> {
         let Some(mut def) = self.lookup(table) else {
+            if missing_ok {
+                self.notice(
+                    "00000",
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(table)
+                    ),
+                    None,
+                );
+                return done("ALTER TABLE");
+            }
             return Err(error(
                 "42P01",
                 format!("relation \"{table}\" does not exist"),
@@ -443,7 +529,10 @@ impl PgHandler {
             if missing_ok {
                 self.notice(
                     "00000",
-                    format!("relation \"{name}\" does not exist, skipping"),
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(name)
+                    ),
                     None,
                 );
                 return done("ALTER SEQUENCE");
@@ -487,7 +576,12 @@ impl PgHandler {
 
     /// `ALTER TRIGGER t ON tab RENAME TO u`.
     fn rename_trigger(&self, table: &str, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
+        // `renametrig` finds the relation before the trigger.
+        if self.rule_relation_kind(table)?.is_none() {
+            return Err(Self::relation_missing(table));
+        }
         let (old, new) = (format!("{table}::{name}"), format!("{table}::{to}"));
+        let table = secantus_pgplan::schemas::relname_of(table);
         let docs = self.type_catalog_docs(TRIGGER_COLLECTION)?;
         if docs.iter().any(|d| d.get_str("_id") == Ok(new.as_str())) {
             return Err(error(
@@ -514,14 +608,16 @@ impl PgHandler {
 
     /// `ALTER RULE r ON tab RENAME TO s`.
     fn rename_rule(&self, table: &str, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
+        // `RangeVarCallbackForRenameRule`: the relation, before the rule.
+        let Some(kind) = self.rule_relation_kind(table)? else {
+            secantus_pgplan::set_error_unpositioned();
+            return Err(Self::relation_missing(table));
+        };
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        Self::require_rule_relkind(bare, kind, &[RelKind::Table, RelKind::View])?;
+        self.refuse_system_catalog(table)?;
         let (old, new) = (format!("{table}/{name}"), format!("{table}/{to}"));
         let docs = self.type_catalog_docs(crate::rules::RULE_COLLECTION)?;
-        if docs.iter().any(|d| d.get_str("_id") == Ok(new.as_str())) {
-            return Err(error(
-                "42710",
-                format!("rule \"{to}\" for relation \"{table}\" already exists"),
-            ));
-        }
         let Some(mut doc) = docs
             .iter()
             .find(|d| d.get_str("_id") == Ok(old.as_str()))
@@ -532,6 +628,12 @@ impl PgHandler {
                 format!("rule \"{name}\" for relation \"{table}\" does not exist"),
             ));
         };
+        if docs.iter().any(|d| d.get_str("_id") == Ok(new.as_str())) {
+            return Err(error(
+                "42710",
+                format!("rule \"{to}\" for relation \"{table}\" already exists"),
+            ));
+        }
         self.delete_type_doc(crate::rules::RULE_COLLECTION, &old)?;
         doc.insert("_id", new.as_str());
         doc.insert("name", to);
@@ -917,28 +1019,27 @@ impl PgHandler {
             info.hint = Some("Use ALTER TABLE instead.".into());
             return Err(PgWireError::UserError(Box::new(info)));
         }
+        // A composite type's attributes are its relation's columns, found
+        // as a relation is (`renameatt`), not as a type.
+        let missing = || {
+            error(
+                "42P01",
+                format!(
+                    "relation \"{}\" does not exist",
+                    secantus_pgplan::pgtypes::user_type_catalog_name(target)
+                ),
+            )
+        };
         let Some(mut doc) = self
             .type_catalog_docs(Self::COMPOSITE_COLLECTION)?
             .iter()
             .find(|d| d.get_str("_id") == Ok(target))
             .map(|d| Document::clone(d))
         else {
-            return Err(error(
-                "42704",
-                format!(
-                    "type \"{}\" does not exist",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(target)
-                ),
-            ));
+            return Err(missing());
         };
         let Some(Bson::Array(fields)) = doc.get_mut("fields") else {
-            return Err(error(
-                "42704",
-                format!(
-                    "type \"{}\" does not exist",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(target)
-                ),
-            ));
+            return Err(missing());
         };
         let name_of = |f: &Bson| match f {
             Bson::Array(f) => f.first().and_then(Bson::as_str).map(str::to_string),
@@ -1088,7 +1189,7 @@ fn bson_names_field(filter: &Bson, field: &str) -> bool {
 }
 
 /// A storage filter with its path `from` renamed to `to`.
-fn rename_field_in_bson(filter: Bson, from: &str, to: &str) -> Bson {
+pub(crate) fn rename_field_in_bson(filter: Bson, from: &str, to: &str) -> Bson {
     match filter {
         Bson::Document(d) => Bson::Document(
             d.into_iter()

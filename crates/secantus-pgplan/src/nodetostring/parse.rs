@@ -93,6 +93,8 @@ pub(crate) struct ParseState {
     pub has_modifying_cte: bool,
     /// The INSERT/UPDATE/DELETE target's rtindex.
     pub target_rtindex: Option<i32>,
+    /// `p_future_ctes`: a non-recursive WITH's items not yet analysed.
+    pub future_ctes: Vec<String>,
     pub is_insert: bool,
     pub parent_cte_recursive: bool,
     /// `p_parent_cte`: the CTE whose query this level is, by its position
@@ -124,6 +126,7 @@ impl ParseState {
             has_sub_links: false,
             has_modifying_cte: false,
             target_rtindex: None,
+            future_ctes: Vec::new(),
             is_insert: false,
             parent_cte_recursive: false,
             parent_cte: None,
@@ -138,6 +141,9 @@ pub struct AnalysisContext<'a> {
     /// The namespaces of `search_path`, as written (pg_catalog is searched
     /// first when absent, as PostgreSQL's `recomputeNamespacePath` does).
     pub search_path: Vec<Oid>,
+    /// The session's temporary namespace (`myTempNamespace`), once it has
+    /// one: searched first unless the path names it.
+    pub temp_namespace: Option<Oid>,
     /// `allowSystemTableMods`, as initdb runs: a view may have an
     /// `anyarray` column (CHKATYPE_ANYARRAY).
     pub allow_system_table_mods: bool,
@@ -147,12 +153,23 @@ pub(crate) struct Analyzer<'a> {
     pub cat: &'a Catalog,
     /// `activeSearchPath`.
     pub path: Vec<Oid>,
+    /// `myTempNamespace`.
+    pub temp_namespace: Option<Oid>,
+    /// Whether a relation in it was opened (`isQueryUsingTempRelation`).
+    pub uses_temp: bool,
     pub levels: Vec<ParseState>,
 }
 
 impl<'a> Analyzer<'a> {
     pub fn new(ctx: &AnalysisContext<'a>) -> Self {
         let mut path = Vec::new();
+        // `recomputeNamespacePath`: the temporary namespace, then
+        // pg_catalog, each where the path does not place it.
+        if let Some(t) = ctx.temp_namespace {
+            if !ctx.search_path.contains(&t) {
+                path.push(t);
+            }
+        }
         if !ctx.search_path.contains(&PG_CATALOG_NAMESPACE) {
             path.push(PG_CATALOG_NAMESPACE);
         }
@@ -164,6 +181,8 @@ impl<'a> Analyzer<'a> {
         Analyzer {
             cat: ctx.catalog,
             path,
+            temp_namespace: ctx.temp_namespace,
+            uses_temp: false,
             levels: Vec::new(),
         }
     }
@@ -886,10 +905,12 @@ impl<'a> Analyzer<'a> {
                 self.analyze_cte(ctes[*i], base + pos)?;
             }
         } else {
+            self.ps().future_ctes = ctes.iter().map(|c| c.ctename.clone()).collect();
             for c in ctes {
                 // Not visible to its own query: it joins the list once
                 // analysed.
                 self.analyze_cte_detached(c, blank(c))?;
+                self.ps().future_ctes.remove(0);
             }
         }
         Ok(())
@@ -1444,6 +1465,17 @@ pub fn analyze_create_view(
     stmt_index: usize,
     view_relid: Oid,
 ) -> R<RuleTrees> {
+    analyze_view_query(ctx, source, stmt_index, view_relid).map(select_rule_trees)
+}
+
+/// The query of a `CREATE VIEW` as `StoreViewQuery` stores it, with the OLD
+/// and NEW entries.
+pub fn analyze_view_query(
+    ctx: &AnalysisContext<'_>,
+    source: &str,
+    stmt_index: usize,
+    view_relid: Oid,
+) -> R<Query> {
     let parsed = parse_source(source)?;
     let raw = parsed
         .stmts
@@ -1540,7 +1572,7 @@ pub fn analyze_create_view(
         .filter(|t| !t.resjunk)
         .map(|t| t.resname.clone().unwrap_or_default())
         .collect();
-    Ok(store_view_query(q, colnames, view_relid, 'v'))
+    Ok(stored_view_query(q, colnames, view_relid, 'v'))
 }
 
 /// The stored trees of `CREATE MATERIALIZED VIEW`: `create_ctas_internal`
@@ -1582,6 +1614,13 @@ pub fn analyze_create_matview(
             "materialized views must not use data-modifying statements in WITH",
         );
     }
+    // `isQueryUsingTempRelation`: every relation opened is in the query.
+    if a.uses_temp {
+        return pg_error(
+            "0A000",
+            "materialized views must not use temporary tables or views",
+        );
+    }
     let mut aliases = c
         .into
         .as_ref()
@@ -1616,7 +1655,12 @@ pub fn analyze_create_matview(
         })
         .collect();
     check_new_relation_columns(ctx.catalog, &columns, ctx.allow_system_table_mods)?;
-    Ok(store_view_query(q, colnames, matview_relid, 'm'))
+    Ok(select_rule_trees(stored_view_query(
+        q,
+        colnames,
+        matview_relid,
+        'm',
+    )))
 }
 
 /// `MergeAttributes`' duplicate check and `CheckAttributeNamesTypes` /
@@ -1793,12 +1837,7 @@ pub(crate) fn view_query_is_auto_updatable(
 /// `StoreViewQuery`: `UpdateRangeTableOfViewParse` puts OLD and NEW
 /// entries for the relation in front of the range table (every Var moves
 /// up two), then the query is the `_RETURN` rule's one action.
-fn store_view_query(
-    mut q: Query,
-    colnames: Vec<String>,
-    view_relid: Oid,
-    relkind: char,
-) -> RuleTrees {
+fn stored_view_query(mut q: Query, colnames: Vec<String>, view_relid: Oid, relkind: char) -> Query {
     let rte = |name: &str| RangeTblEntry {
         alias: Some(Alias::new(name)),
         eref: Alias {
@@ -1822,6 +1861,11 @@ fn store_view_query(
     offset_var_nodes(&mut q, 2);
     q.rtable.insert(0, rte("new"));
     q.rtable.insert(0, rte("old"));
+    q
+}
+
+/// An unconditional SELECT rule's trees.
+fn select_rule_trees(q: Query) -> RuleTrees {
     RuleTrees {
         ev_qual: "<>".to_string(),
         ev_action: super::out::queries_to_string(&[q]),
@@ -1978,6 +2022,15 @@ pub fn analyze_create_rule(
     })
 }
 
+/// `IsSystemRelation`, for a relation that is not a TOAST table:
+/// `IsCatalogRelationOid`, an oid `initdb` pins (below
+/// `FirstUnpinnedObjectId`). A system view and `information_schema`'s
+/// tables are past it, so they are not system catalogs (RP-1362).
+pub fn is_system_relation(relid: Oid) -> bool {
+    const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+    relid < FIRST_UNPINNED_OBJECT_ID
+}
+
 /// `DefineQueryRewrite`'s checks of a rule before it is stored.
 #[allow(clippy::too_many_arguments)]
 fn define_query_rewrite_checks(
@@ -1996,6 +2049,12 @@ fn define_query_rewrite_checks(
     if !matches!(relkind, 'r' | 'm' | 'v' | 'p') {
         return pg_error("42809", format!("relation \"{relname}\" cannot have rules"))
             .map_err(|e| e.with_detail(relkind_detail(relkind)));
+    }
+    if !ctx.allow_system_table_mods && is_system_relation(relid) {
+        return pg_error(
+            "42501",
+            format!("permission denied: \"{relname}\" is a system catalog"),
+        );
     }
     // No rule actions that modify OLD or NEW.
     for q in actions {

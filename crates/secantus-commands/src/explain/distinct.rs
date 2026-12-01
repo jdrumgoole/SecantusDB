@@ -60,6 +60,7 @@ pub(crate) fn scan_values(
         wanted: None,
         sbe: false,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let node = plan::distinct(&query, &catalog, key, !ask.filter.is_empty());

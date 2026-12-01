@@ -280,6 +280,10 @@ impl PgHandler {
             .dependents(roots)
             .into_iter()
             .filter(|d| !excluded.contains(&d.node))
+            // A composite type's fields go with it.
+            .filter(|d| {
+                !matches!(&d.node, TypeNode::Field { composite, .. } if targets.contains(composite))
+            })
             .collect();
         if deps.is_empty() {
             return Ok(());
@@ -326,7 +330,7 @@ impl PgHandler {
         for t in &typed {
             self.internal_sql(&format!(
                 "DROP TABLE {} CASCADE",
-                secantus_pgplan::scalar::quote_identifier(t)
+                secantus_pgplan::schemas::key_sql(t)
             ))?;
         }
         // One ALTER per table, dropping all of its columns at once: two
@@ -392,51 +396,140 @@ impl PgHandler {
         Ok(())
     }
 
-    /// `DROP DOMAIN`: every name is looked up before anything is dropped,
-    /// as `RemoveObjects` does, and the domains go together through one
-    /// dependency walk (`performMultipleDeletions`).
-    pub(crate) fn drop_domains(
+    /// The types a `DROP TYPE` / `DROP DOMAIN` names, each once, as
+    /// `RemoveObjects` collects them: every name is looked up, in the
+    /// statement's order, before anything is dropped. What it reports is
+    /// `get_object_address_type`'s: the name as written
+    /// (`TypeNameToString`), with no position, since the lookup is given no
+    /// parse state (`positioned` leaves these errors alone).
+    pub(crate) fn find_drop_targets(
         &self,
-        names: &[String],
+        targets: &[secantus_pgplan::TypeTarget],
+        domain: bool,
         if_exists: bool,
-        cascade: bool,
-    ) -> PgWireResult<()> {
-        let existing = self.domains()?;
-        let mut found: Vec<String> = Vec::new();
-        for name in names {
-            if existing.iter().any(|d| d.name == *name) {
-                if !found.contains(name) {
-                    found.push(name.clone());
+    ) -> PgWireResult<Vec<secantus_pgplan::TypeTarget>> {
+        let domains = self.domains()?;
+        let mut found: Vec<secantus_pgplan::TypeTarget> = Vec::new();
+        for t in targets {
+            let mut t = t.clone();
+            // A written schema is found first (`LookupExplicitNamespace`).
+            // `pg_temp` is no schema until the session makes one, and a
+            // type is then missing from it rather than it being missing.
+            if let Some(schema) = t
+                .schema
+                .as_deref()
+                .filter(|s| !secantus_pgplan::is_pg_temp_schema(s))
+            {
+                if !secantus_pgplan::schemas::schema_exists(schema) {
+                    let missing = format!("schema \"{schema}\" does not exist");
+                    if !if_exists {
+                        return Err(Self::user_error("3F000", missing));
+                    }
+                    self.notice("00000", format!("{missing}, skipping"), None);
+                    continue;
                 }
+            }
+            // A temp type is named `pg_temp.t`, or bare `t` while the
+            // session's temp namespace (first in the path) holds it.
+            if let Some(key) = self.temp_type_key(&t.key) {
+                t.key = key;
+                t.builtin = None;
+            }
+            let is_domain = t.builtin.is_none() && domains.iter().any(|d| d.name == t.key);
+            if !is_domain && t.builtin.is_none() && !self.non_domain_type_exists(&t.key)? {
+                let missing = format!("type \"{}\" does not exist", t.written);
+                if !if_exists {
+                    return Err(Self::user_error("42704", missing));
+                }
+                self.notice("00000", format!("{missing}, skipping"), None);
                 continue;
             }
-            // `get_object_address_type`: a type of another kind is not a
-            // domain, IF EXISTS or not.
-            if self.enums()?.iter().any(|(n, _, _)| n == name)
-                || self.composites()?.iter().any(|(n, _, _)| n == name)
-                || self.ranges()?.iter().any(|(n, _, _)| n == name)
-            {
+            // An array type, a domain's included, is no domain.
+            if domain && (!is_domain || t.array) {
                 return Err(Self::user_error(
                     "42809",
+                    format!("\"{}\" is not a domain", t.written),
+                ));
+            }
+            if !found
+                .iter()
+                .any(|f| (&f.key, f.array, &f.builtin) == (&t.key, t.array, &t.builtin))
+            {
+                found.push(t);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Is `key` a user type other than a domain: an enum, a composite (a
+    /// table's row type included), a range, or a base or shell type?
+    fn non_domain_type_exists(&self, key: &str) -> PgWireResult<bool> {
+        // A `public` type named after a built-in is keyed by its qualified
+        // name or its bare one, by kind.
+        let bare = key.strip_prefix("public.").unwrap_or(key);
+        for c in [
+            Self::ENUM_COLLECTION,
+            Self::COMPOSITE_COLLECTION,
+            Self::RANGE_COLLECTION,
+        ] {
+            let held = self
+                .type_catalog_docs(c)?
+                .iter()
+                .any(|d| d.get_str("_id").is_ok_and(|id| id == key || id == bare));
+            if held {
+                return Ok(true);
+            }
+        }
+        Ok(self.base_type_named(key)?.is_some())
+    }
+
+    /// Refuse the targets `findDependentObjects` refuses as it reaches
+    /// them, whatever depends on any of them and CASCADE or not: a pinned
+    /// type, and an array type, which is its element type's to drop.
+    pub(crate) fn refuse_undroppable_types(
+        &self,
+        targets: &[secantus_pgplan::TypeTarget],
+    ) -> PgWireResult<()> {
+        for t in targets {
+            let array = if t.array { "[]" } else { "" };
+            if let Some(typname) = &t.builtin {
+                let shown = secantus_pgplan::pgtypes::oid_of_name(typname)
+                    .map_or_else(|| typname.clone(), secantus_pgplan::regtype_text);
+                return Err(Self::user_error(
+                    "2BP01", // dependent_objects_still_exist
                     format!(
-                        "\"{}\" is not a domain",
-                        secantus_pgplan::pgtypes::user_type_catalog_name(name)
+                        "cannot drop type {shown}{array} because it is required by the database system"
                     ),
                 ));
             }
-            if if_exists {
-                self.notice(
-                    "00000",
-                    format!(
-                        "type \"{}\" does not exist, skipping",
-                        secantus_pgplan::pgtypes::user_type_catalog_name(name)
-                    ),
-                    None,
+            if t.array {
+                let element = secantus_pgplan::schemas::type_visible_name(&t.key);
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "2BP01".into(), // dependent_objects_still_exist
+                    format!("cannot drop type {element}[] because type {element} requires it"),
                 );
-                continue;
+                info.hint = Some(format!("You can drop type {element} instead."));
+                return Err(PgWireError::UserError(Box::new(info)));
             }
-            return Err(Self::undefined_domain(name));
         }
+        Ok(())
+    }
+
+    /// `DROP DOMAIN`: the domains go together through one dependency walk
+    /// (`performMultipleDeletions`).
+    pub(crate) fn drop_domains(
+        &self,
+        targets: &[secantus_pgplan::TypeTarget],
+        if_exists: bool,
+        cascade: bool,
+    ) -> PgWireResult<()> {
+        let found: Vec<String> = self
+            .find_drop_targets(targets, true, if_exists)?
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        self.report_auto_cascades(|| self.type_addresses(&found))?;
         for name in &found {
             self.drop_type_signature_dependents(name, cascade)?;
         }

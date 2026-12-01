@@ -1049,6 +1049,11 @@ impl PgHandler {
         let (outer_table, outer_alias) = filtered_seq_scan(&tree.children[0])?;
         let (outer_key, inner_key, read, (_, _, plan_rows, plan_width)) = match top {
             Some(_) => {
+                // A class-constant join this server did not draw as one
+                // prints every ON equality (RP-1320).
+                if crate::explain::split_conjuncts(&tree.details[0].1).len() != 1 {
+                    return None;
+                }
                 let estimate = hash.children[0].estimate?;
                 let (o, i, r) = self.hash_join_reads(sel, &outer_alias, &inner_alias)?;
                 (o, i, r, estimate)
@@ -1742,7 +1747,10 @@ impl PgHandler {
         if scan.details.is_empty() {
             return Some((docs, read));
         }
-        let filter = self.join_leaf_scan_filter(sel, alias)?;
+        let filter = match self.class_scan_filter(sel, alias) {
+            Some(filter) => filter,
+            None => self.join_leaf_scan_filter(sel, alias)?,
+        };
         // A Filter the plan prints must be a filter this found.
         if filter.is_empty() {
             return None;
@@ -1979,6 +1987,440 @@ impl PgHandler {
             apply_nest_counts(tree, &counts);
         }
     }
+
+    /// The Nested Loop of a join whose key a WHERE constant's class fixes
+    /// (RP-1303), at the top of the plan or under its Sort or Aggregate,
+    /// run over its two scans: each Seq Scan's, index scan's or bitmap
+    /// scan's own counts under its filter, the class's constant in it.
+    /// Counted before the statement runs, as a lone scan's index tuples
+    /// are (RP-384). `None` for any other plan, and where any count
+    /// cannot be accounted for exactly.
+    pub(crate) fn count_class_loop(
+        &self,
+        tree: &PlanNode,
+        stmt: &secantus_pgplan::Statement,
+    ) -> Option<ClassLoopCounts> {
+        use secantus_pgplan::Statement;
+        let node = class_loop(tree)?;
+        let scans = match stmt {
+            Statement::Select(sel) => {
+                let cleared = if tree.name == "Sort" {
+                    self.joined_sort_select(sel)
+                        .or_else(|| self.class_join_order(sel, None).map(|o| o.select))
+                } else {
+                    self.joined_redundant_order_select(sel)
+                };
+                self.class_join_scans(cleared.as_ref().unwrap_or(sel))?
+            }
+            Statement::Aggregate(agg) => {
+                self.class_join_scans(&Self::aggregate_join_select(agg)?)?
+            }
+            _ => return None,
+        };
+        let cond = match node
+            .details
+            .iter()
+            .filter(|(k, _)| k != "Output")
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [] => None,
+            [(label, c)] if label == "Join Filter" => Some(c.as_str()),
+            _ => return None,
+        };
+        let [outer_node, inner_node] = node.children.as_slice() else {
+            return None;
+        };
+        let material = inner_node.name == "Materialize";
+        let inner_node = if material {
+            inner_node.children.first()?
+        } else {
+            inner_node
+        };
+        let scan_of = |n: &PlanNode| {
+            let (table, alias) = node_relation(n)?;
+            scans.iter().find(|s| s.alias == alias && s.table == table)
+        };
+        let (outer_scan, inner_scan) = (scan_of(outer_node)?, scan_of(inner_node)?);
+        let outer = self.count_class_leaf(outer_node, outer_scan)?;
+        let inner = self.count_class_leaf(inner_node, inner_scan)?;
+        let loops = outer.rows.len();
+        // `single_match` (`ExecNestLoop`): an inner-unique join leaves its
+        // inner side at the first match. The rows are in a Seq Scan's
+        // order, so an index's scan is followed only where it reads one.
+        let single = node.inner_unique;
+        if single && inner.candidates.is_some_and(|n| n > 1) {
+            return None;
+        }
+        let run = match cond {
+            None if single => return None,
+            None => run_class_loop(
+                loops,
+                &inner.removed_before,
+                inner.removed,
+                false,
+                |_, _| Some(true),
+            )?,
+            Some(c) => {
+                if loops.checked_mul(inner.rows.len())? > MAX_COUNTED_PAIRS {
+                    return None;
+                }
+                let defs = (
+                    self.defined_table(&outer_scan.table)?,
+                    self.defined_table(&inner_scan.table)?,
+                );
+                let prefixes = (rel_prefix(&outer_scan.alias), rel_prefix(&inner_scan.alias));
+                let qual = secantus_pgplan::plan_relations_expression(
+                    c,
+                    &[
+                        (outer_scan.alias.as_str(), prefixes.0.as_str(), &defs.0),
+                        (inner_scan.alias.as_str(), prefixes.1.as_str(), &defs.1),
+                    ],
+                )
+                .ok()?;
+                let outer_rows = prefixed(&outer.rows, &outer_scan.alias);
+                let inner_rows = prefixed(&inner.rows, &inner_scan.alias);
+                run_class_loop(
+                    loops,
+                    &inner.removed_before,
+                    inner.removed,
+                    single,
+                    |o, i| {
+                        let mut pair = outer_rows[o].clone();
+                        pair.extend(inner_rows[i].clone());
+                        let v = secantus_pgplan::apply_row_expr(&qual, &pair).ok()?;
+                        Some(matches!(v, Bson::Boolean(true)))
+                    },
+                )?
+            }
+        };
+        Some(ClassLoopCounts {
+            outer,
+            inner,
+            run,
+            loops,
+            filtered: cond.is_some(),
+        })
+    }
+
+    /// One run of a class-constant join's scan `n`.
+    fn count_class_leaf(
+        &self,
+        n: &PlanNode,
+        scan: &crate::scan_estimate::ClassScan,
+    ) -> Option<LeafCounts> {
+        let detail = |n: &PlanNode, label: &str| {
+            n.details
+                .iter()
+                .find(|(k, _)| k == label)
+                .map(|(_, v)| v.clone())
+        };
+        if n.details
+            .iter()
+            .any(|(k, _)| !["Output", "Index Cond", "Recheck Cond", "Filter"].contains(&k.as_str()))
+        {
+            return None;
+        }
+        let text = detail(n, "Filter");
+        // The conjuncts an index can serve, as one flat `$and`.
+        let mut conjuncts = Vec::new();
+        flat_conjuncts(&scan.filter, &mut conjuncts);
+        conjuncts.retain(|c| c.keys().all(|k| !k.starts_with('$')));
+        let mut flat = Document::new();
+        flat.insert(
+            "$and",
+            conjuncts
+                .into_iter()
+                .map(Bson::Document)
+                .collect::<Vec<_>>(),
+        );
+        // The index quals, which must be the ones the plan prints.
+        let quals_of = |index: &str, cond: &str| {
+            let quals = self.user_index_quals(index, &flat)?;
+            let ops: usize = quals
+                .iter()
+                .flat_map(|q| q.values())
+                .map(|v| match v {
+                    Bson::Document(d) if d.keys().all(|k| k.starts_with('$')) => d.len(),
+                    _ => 1,
+                })
+                .sum();
+            (crate::explain::split_conjuncts(cond).len() == ops).then_some(quals)
+        };
+        let index_name = |name: &str, prefix: &str| {
+            let (index, _) = name.strip_prefix(prefix)?.split_once(" on ")?;
+            Some(index.to_string())
+        };
+        // An index-only or bitmap scan counts the dead versions' entries
+        // not yet marked so. PostgreSQL's join marks those its own index
+        // scan meets (`_bt_killitems`); this executor's reads no index,
+        // so over a heap with any the count is not known.
+        let uncounted_dead = || {
+            self.with_heap_read(&scan.table, |h| h.has_dead_entries())
+                .unwrap_or(true)
+        };
+        // What the index gives is read before the rows are: that read
+        // prunes the table's pages.
+        let (mut heap_fetches, mut bitmap, mut candidates, mut fetched) = (None, None, None, None);
+        if n.name.starts_with("Seq Scan on ") && n.children.is_empty() {
+            text.as_ref()?;
+        } else if let Some(index) = index_name(&n.name, "Index Scan using ") {
+            let quals = quals_of(&index, &detail(n, "Index Cond")?)?;
+            if !self.has_heap(&scan.table) {
+                return None;
+            }
+            let live = self.user_index_live_ctids(&scan.table, &quals)?.len();
+            (fetched, candidates) = (Some(live), Some(live));
+        } else if let Some(index) = index_name(&n.name, "Index Only Scan using ") {
+            quals_of(&index, &detail(n, "Index Cond")?)?;
+            if text.is_some() || uncounted_dead() {
+                return None;
+            }
+            let (tids, not_visible) = self.user_index_ctids(&scan.table, &index, &flat)?;
+            (heap_fetches, candidates) = (Some(not_visible), Some(tids.len()));
+        } else if let ("Bitmap Heap Scan", [child]) =
+            (n.name.split(" on ").next()?, n.children.as_slice())
+        {
+            let index = child.name.strip_prefix("Bitmap Index Scan on ")?;
+            quals_of(index, &detail(child, "Index Cond")?)?;
+            if !self.has_heap(&scan.table) || uncounted_dead() {
+                return None;
+            }
+            let b = self.user_bitmap_heap(&scan.table, &[(index, &flat)], text.is_some())?;
+            let tuples = *b.tuples.first()?;
+            (fetched, candidates) = (b.rechecked, Some(tuples));
+            bitmap = Some((tuples, b.blocks));
+        } else {
+            return None;
+        }
+        // An expression comparison is in the Filter the plan prints, not
+        // in the stored filter.
+        let expr = if scan.exprs {
+            let def = self.defined_table(&scan.table)?;
+            Some(secantus_pgplan::plan_check_expression(text.as_ref()?, &def).ok()?)
+        } else {
+            None
+        };
+        let empty = secantus_core::vars::Vars::new();
+        let in_sets = secantus_core::query::InSets::prepare(&scan.filter);
+        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+        let (mut rows, mut removed_before, mut rejected) = (Vec::new(), Vec::new(), 0usize);
+        for d in self.table_docs(&scan.table).ok()? {
+            let mut kept = secantus_core::query::matches(&d, &scan.filter, &empty, None).ok()?;
+            if let (true, Some(e)) = (kept, &expr) {
+                let v = secantus_pgplan::apply_row_expr(e, &d).ok()?;
+                kept = matches!(v, Bson::Boolean(true));
+            }
+            if kept {
+                removed_before.push(rejected);
+                rows.push(d);
+            } else {
+                rejected += 1;
+            }
+        }
+        // An index's scan rejects only among the rows it fetched, all of
+        // them returned where it has no Filter.
+        let removed = match (candidates, fetched) {
+            (None, _) => rejected,
+            (Some(_), Some(f)) if text.is_some() => f.checked_sub(rows.len())?,
+            (Some(_), Some(f)) if f != rows.len() => return None,
+            _ => 0,
+        };
+        if candidates.is_some() {
+            removed_before = vec![removed; rows.len()];
+        }
+        Some(LeafCounts {
+            rows,
+            removed_before,
+            removed,
+            candidates,
+            heap_fetches,
+            bitmap,
+        })
+    }
+}
+
+/// The class-constant Nested Loop [`PgHandler::count_class_loop`] counts:
+/// `tree`, or the node under its Sort or Aggregate. `implied_nest_loop`
+/// marks it by `skip_cond`.
+fn class_loop(tree: &PlanNode) -> Option<&PlanNode> {
+    let node = match tree.children.as_slice() {
+        [only] if tree.name == "Sort" || tree.name == "Aggregate" => only,
+        _ => tree,
+    };
+    (node.name == "Nested Loop" && node.skip_cond).then_some(node)
+}
+
+/// A scan's table and alias, a bitmap heap scan's too.
+fn node_relation(n: &PlanNode) -> Option<(String, String)> {
+    let prop = |k: &str| n.props.iter().find(|(p, _)| p == k).map(|(_, v)| v.clone());
+    let table = prop("Relation Name")?;
+    let alias = prop("Alias").unwrap_or_else(|| table.clone());
+    Some((table, alias))
+}
+
+/// `filter`'s conjuncts, every nested `$and` opened, one field each.
+fn flat_conjuncts(filter: &Document, out: &mut Vec<Document>) {
+    for (k, v) in filter {
+        match v {
+            Bson::Array(arms) if k == "$and" => {
+                for arm in arms.iter().filter_map(Bson::as_document) {
+                    flat_conjuncts(arm, out);
+                }
+            }
+            _ => {
+                let mut d = Document::new();
+                d.insert(k.clone(), v.clone());
+                out.push(d);
+            }
+        }
+    }
+}
+
+/// What one run of a class-constant join's scan counted.
+struct LeafCounts {
+    /// The rows it returns, a Seq Scan's in the order it reads them.
+    rows: Vec<Document>,
+    /// How many rows its Filter had rejected by each of those.
+    removed_before: Vec<usize>,
+    removed: usize,
+    /// The index tuples or rows an index gives it; `None` for a Seq Scan.
+    candidates: Option<usize>,
+    /// An index-only scan's heap fetches.
+    heap_fetches: Option<usize>,
+    /// A bitmap scan's index tuples, and its heap pages.
+    bitmap: Option<(usize, crate::explain::HeapBlocks)>,
+}
+
+/// What running a class-constant join's loop counted, over every loop.
+#[derive(Debug, Default, PartialEq)]
+struct ClassRun {
+    joined: usize,
+    /// The pairs its Join Filter rejected.
+    rejected: usize,
+    /// The rows the inner side returned, and its Filter's rejections.
+    fetched: usize,
+    removed: usize,
+    /// How far a Materialize read its scan: rows and rejections.
+    deepest: (usize, usize),
+}
+
+/// What [`PgHandler::count_class_loop`] counted.
+pub(crate) struct ClassLoopCounts {
+    outer: LeafCounts,
+    inner: LeafCounts,
+    run: ClassRun,
+    loops: usize,
+    filtered: bool,
+}
+
+/// `ExecNestLoop` over `loops` outer rows: each reads the inner rows (its
+/// scan having rejected `removed_before[i]` by the `i`th, `removed` by
+/// its end) and leaves them at its first match under `single`. `None`
+/// where `holds` errors or a count overflows.
+fn run_class_loop(
+    loops: usize,
+    removed_before: &[usize],
+    removed: usize,
+    single: bool,
+    holds: impl Fn(usize, usize) -> Option<bool>,
+) -> Option<ClassRun> {
+    let n_inner = removed_before.len();
+    let mut run = ClassRun::default();
+    for o in 0..loops {
+        let mut read = (n_inner, removed);
+        for (i, before) in removed_before.iter().enumerate() {
+            if !holds(o, i)? {
+                run.rejected += 1;
+                continue;
+            }
+            run.joined += 1;
+            if single {
+                read = (i + 1, *before);
+                break;
+            }
+        }
+        run.fetched = run.fetched.checked_add(read.0)?;
+        run.removed = run.removed.checked_add(read.1)?;
+        run.deepest = run.deepest.max(read);
+    }
+    Some(run)
+}
+
+/// Print a class-constant join's counts onto the loop they were counted
+/// over. `actual` is the rows the join returned, where the statement's
+/// own rows are the join's: counts that disagree print nothing.
+pub(crate) fn apply_class_loop(
+    tree: &mut PlanNode,
+    counts: &ClassLoopCounts,
+    actual: Option<usize>,
+) {
+    let (run, loops) = (&counts.run, counts.loops);
+    if actual.is_some_and(|n| n != run.joined) || class_loop(tree).is_none() {
+        return;
+    }
+    let node = if tree.name == "Nested Loop" {
+        tree
+    } else {
+        let node = &mut tree.children[0];
+        node.actual_rows = Some(run.joined);
+        node
+    };
+    if counts.filtered {
+        node.join_filter_removed = Some(run.rejected);
+    }
+    let returned = (counts.outer.rows.len(), counts.outer.removed);
+    apply_class_leaf(&mut node.children[0], &counts.outer, returned, 1);
+    let inner = &mut node.children[1];
+    if inner.name == "Materialize" {
+        inner.actual_rows = Some(averaged(run.fetched, loops));
+        inner.actual_loops = Some(loops);
+        // It reads its input once, if at all.
+        apply_class_leaf(
+            &mut inner.children[0],
+            &counts.inner,
+            run.deepest,
+            loops.min(1),
+        );
+    } else {
+        apply_class_leaf(inner, &counts.inner, (run.fetched, run.removed), loops);
+    }
+}
+
+/// [`per_loop`], zero for a node never executed.
+fn averaged(total: usize, loops: usize) -> usize {
+    if loops == 0 {
+        0
+    } else {
+        per_loop(total, loops)
+    }
+}
+
+/// Print a scan's counts: the rows it returned and those its Filter
+/// removed over all its `loops`, printed per loop, as its recheck's are;
+/// its heap fetches and its heap pages, which `ExplainNode` prints whole.
+fn apply_class_leaf(
+    n: &mut PlanNode,
+    leaf: &LeafCounts,
+    (rows, removed): (usize, usize),
+    loops: usize,
+) {
+    n.actual_rows = Some(averaged(rows, loops));
+    n.actual_loops = Some(loops);
+    n.heap_fetches = leaf.heap_fetches.map(|f| f * loops);
+    if leaf.heap_fetches.is_none() {
+        n.removed_by_filter = Some(averaged(removed, loops));
+    }
+    if let Some((tuples, blocks)) = leaf.bitmap {
+        n.heap_blocks = Some(crate::explain::HeapBlocks {
+            exact: blocks.exact * loops,
+            lossy: blocks.lossy * loops,
+            recheck_removed: blocks.recheck_removed * loops.min(1),
+        });
+        let scan = &mut n.children[0];
+        scan.actual_rows = Some(tuples * loops.min(1));
+        scan.actual_loops = Some(loops);
+    }
 }
 
 /// The most pairs a nested loop's filter is evaluated over to count it.
@@ -2162,6 +2604,27 @@ mod tests {
     /// 1000 rows of `(int, 'vN')` (a 23-byte minimal tuple) in a fresh
     /// table: PostgreSQL 15.19 prints `Buckets: 1024  Batches: 1  Memory
     /// Usage: 47kB` (1000 x (16 + 23) + 1024 x 8 = 47192 bytes).
+    /// Three inner rows, the scan rejecting 2, 5 and 9 rows by each and
+    /// 11 in all.
+    #[test]
+    fn a_unique_inner_side_is_left_at_its_first_match() {
+        let before = [2, 5, 9];
+        let hit = |o: usize, i: usize| Some(o == i);
+        let run = run_class_loop(2, &before, 11, true, hit).unwrap();
+        assert_eq!((run.joined, run.rejected), (2, 1));
+        assert_eq!((run.fetched, run.removed), (1 + 2, 2 + 5));
+        assert_eq!(run.deepest, (2, 5));
+        // An outer row that matches nothing reads to the end.
+        let run = run_class_loop(4, &before, 11, true, hit).unwrap();
+        assert_eq!((run.joined, run.deepest), (3, (3, 11)));
+        // Any other join reads every row on every loop.
+        let run = run_class_loop(2, &before, 11, false, hit).unwrap();
+        assert_eq!((run.joined, run.rejected), (2, 4));
+        assert_eq!((run.fetched, run.removed), (6, 22));
+        let none = run_class_loop(0, &before, 11, false, hit).unwrap();
+        assert_eq!(none, ClassRun::default());
+    }
+
     #[test]
     fn a_thousand_narrow_rows_take_47kb() {
         let space = 4096 * 1024 * 2;

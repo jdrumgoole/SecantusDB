@@ -87,13 +87,33 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         items[:] = keep
 
 
+def _record(rec: dict) -> None:
+    """Add `rec` to the report `tools/backlog.py verify` reads, if it asked."""
+    if path := os.environ.get("SECANTUS_BACKLOG_REPORT"):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """What the run is to report on. Every xdist worker collects the same
+    tests, so one of them says so; the controller collects none."""
+    if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
+        _record({"collected": [item.nodeid for item in session.items]})
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: Any) -> None:
+    """An xdist worker died (`error` is unset when it only finished)."""
+    if error:
+        _record({"lost_worker": f"{node.gateway.id}: {error}"})
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> Iterator[None]:
     outcome = yield
     report = outcome.get_result()
-    path = os.environ.get("SECANTUS_BACKLOG_REPORT")
     marked = list(item.iter_markers("backlog")) or list(item.iter_markers("backlog_fixed"))
-    if not path or not marked:
+    if not marked:
         return
     # One record per test: the call phase, or a setup phase that failed.
     if report.when == "call" or (report.when == "setup" and not report.passed):
@@ -106,8 +126,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> Itera
             "ids": [a for m in item.iter_markers("backlog") for a in m.args],
             "fixed_ids": [a for m in item.iter_markers("backlog_fixed") for a in m.args],
         }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+        _record(rec)
 
 
 # -------------------------------------------------------------- platform --

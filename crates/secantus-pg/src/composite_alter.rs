@@ -26,19 +26,89 @@ enum Edit {
     Remove(usize),
 }
 
+/// Where a composite type's document keeps its attributes' comments: a
+/// document of each comment by its attribute's `attnum`, as
+/// `pg_description` keys one by `objsubid`, so a rename keeps it.
+const ATTRIBUTE_COMMENTS: &str = "attcomments";
+
+/// The attnums of a composite's `len` attributes, in order: 1 to `len`
+/// until an ALTER TYPE records them.
+fn attnums_of(doc: &Document, len: usize) -> Vec<Bson> {
+    doc.get_array("attnums")
+        .cloned()
+        .unwrap_or_else(|_| (1..=len as i32).map(Bson::Int32).collect())
+}
+
+/// Each `(attnum, comment)` a composite type's document holds.
+pub(crate) fn attribute_comments(doc: &Document) -> impl Iterator<Item = (i32, String)> + '_ {
+    doc.get_document(ATTRIBUTE_COMMENTS)
+        .into_iter()
+        .flatten()
+        .filter_map(|(n, c)| Some((n.parse().ok()?, c.as_str()?.to_string())))
+}
+
+/// Set, or with `None` remove, the comment on attribute `attnum`.
+fn set_attribute_comment(doc: &mut Document, attnum: i64, comment: Option<String>) {
+    let mut comments = doc
+        .get_document(ATTRIBUTE_COMMENTS)
+        .cloned()
+        .unwrap_or_default();
+    match comment {
+        Some(c) => {
+            comments.insert(attnum.to_string(), c);
+        }
+        None => {
+            comments.remove(attnum.to_string());
+        }
+    }
+    if comments.is_empty() {
+        doc.remove(ATTRIBUTE_COMMENTS);
+    } else {
+        doc.insert(ATTRIBUTE_COMMENTS, comments);
+    }
+}
+
 impl PgHandler {
+    /// The catalog document of the composite type keyed `name`, one
+    /// CREATE TYPE made: a table's row type is the table.
+    pub(crate) fn composite_type_doc(&self, name: &str) -> PgWireResult<Option<Document>> {
+        Ok(self
+            .type_catalog_docs(Self::COMPOSITE_COLLECTION)?
+            .iter()
+            .find(|d| d.get_str("_id") == Ok(name) && !d.get_bool("relation").unwrap_or(false))
+            .map(|d| Document::clone(d)))
+    }
+
+    /// `COMMENT ON COLUMN c.attr` of the composite type keyed `name`, whose
+    /// document is `doc` (RP-1370); `None` when it has no such attribute.
+    pub(crate) fn comment_on_attribute(
+        &self,
+        name: &str,
+        mut doc: Document,
+        attr: &str,
+        comment: Option<String>,
+    ) -> PgWireResult<Option<()>> {
+        let fields = Self::composite_fields(&doc);
+        let Some(attnum) = fields
+            .iter()
+            .position(|(n, _)| n == attr)
+            .and_then(|at| bson_i64(attnums_of(&doc, fields.len()).get(at)?))
+        else {
+            return Ok(None);
+        };
+        set_attribute_comment(&mut doc, attnum, comment);
+        self.delete_type_doc(Self::COMPOSITE_COLLECTION, name)?;
+        self.reinsert_type_doc(Self::COMPOSITE_COLLECTION, name, doc)?;
+        Ok(Some(()))
+    }
+
     pub(crate) fn alter_type_attributes(
         &self,
         name: &str,
         actions: Vec<AttributeAction>,
     ) -> PgWireResult<Vec<Response>> {
         let tag = || Ok(vec![Response::Execution(Tag::new("ALTER TYPE"))]);
-        let Some(mut doc) = self
-            .type_catalog_docs(Self::COMPOSITE_COLLECTION)?
-            .iter()
-            .find(|d| d.get_str("_id") == Ok(name) && !d.get_bool("relation").unwrap_or(false))
-            .map(|d| Document::clone(d))
-        else {
+        let Some(mut doc) = self.composite_type_doc(name)? else {
             // A table's row type is not altered here (PostgreSQL's
             // ATSimplePermissions); anything else is not a relation.
             if self.lookup(name).is_some() {
@@ -92,10 +162,7 @@ impl PgHandler {
             let mut ndims: Vec<Bson> = doc.get_array("ndims").cloned().unwrap_or_default();
             ndims.resize(fields.len(), Bson::Int32(0));
             // Each attribute's attnum, and the dropped slots between them.
-            let mut attnums: Vec<Bson> = doc
-                .get_array("attnums")
-                .cloned()
-                .unwrap_or_else(|_| (1..=fields.len() as i32).map(Bson::Int32).collect());
+            let mut attnums = attnums_of(&doc, fields.len());
             let mut dropped: Vec<Bson> = doc.get_array("dropped").cloned().unwrap_or_default();
             let missing = |attr: &str| {
                 Self::user_error(
@@ -164,7 +231,11 @@ impl PgHandler {
                         },
                     )?;
                     for t in &typed {
-                        cascade_sql(format!("ALTER TABLE {} ADD COLUMN {} {ty}", q(t), q(&attr)))?;
+                        cascade_sql(format!(
+                            "ALTER TABLE {} ADD COLUMN {} {ty}",
+                            secantus_pgplan::schemas::key_sql(t),
+                            q(&attr)
+                        ))?;
                     }
                 }
                 AttributeAction::Drop {
@@ -188,12 +259,17 @@ impl PgHandler {
                     fields.remove(at);
                     widths.remove(at);
                     ndims.remove(at);
-                    dropped.push(attnums.remove(at));
+                    let attnum = attnums.remove(at);
+                    // Its comment goes with it (`DeleteComments`).
+                    if let Some(n) = bson_i64(&attnum) {
+                        set_attribute_comment(&mut doc, n, None);
+                    }
+                    dropped.push(attnum);
                     self.rewrite_type_values(name, &Edit::Remove(at))?;
                     for t in &typed {
                         cascade_sql(format!(
                             "ALTER TABLE {} DROP COLUMN IF EXISTS {}",
-                            q(t),
+                            secantus_pgplan::schemas::key_sql(t),
                             q(&attr)
                         ))?;
                     }
@@ -240,7 +316,7 @@ impl PgHandler {
                     for t in &typed {
                         cascade_sql(format!(
                             "ALTER TABLE {} ALTER COLUMN {} TYPE {ty}",
-                            q(t),
+                            secantus_pgplan::schemas::key_sql(t),
                             q(&attr)
                         ))?;
                     }
@@ -292,7 +368,7 @@ impl PgHandler {
                 .swap(true, std::sync::atomic::Ordering::Relaxed);
             let renamed = self.internal_sql(&format!(
                 "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                q(t),
+                secantus_pgplan::schemas::key_sql(t),
                 q(attr),
                 q(to)
             ));

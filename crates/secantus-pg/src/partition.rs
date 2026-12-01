@@ -257,7 +257,7 @@ impl PgHandler {
                     d.name.clone(),
                     format!(
                         "SELECT * FROM {} WHERE {cond}",
-                        secantus_pgplan::scalar::quote_identifier(parent)
+                        secantus_pgplan::schemas::key_sql(parent)
                     ),
                 ))
             })
@@ -867,7 +867,7 @@ impl PgHandler {
                         columns
                             .iter()
                             .map(|c| {
-                                let field = def.column(c).map(|col| col.field())?;
+                                let field = def.column(c).map(|col| col.key_field())?;
                                 match d.get(&field) {
                                     None | Some(Bson::Null) => None,
                                     Some(v) => Some(v.clone()),
@@ -890,7 +890,10 @@ impl PgHandler {
                             };
                             let existing: Vec<Vec<Bson>> = stored
                                 .iter()
-                                .filter(|d| !d.get("_id").is_some_and(|id| replacing.contains(id)))
+                                .filter(|d| {
+                                    !crate::stored_row_id(d)
+                                        .is_some_and(|id| replacing.contains(&id))
+                                })
                                 .filter_map(key_of)
                                 .collect();
                             taken.push((p.name.clone(), name.clone(), existing));
@@ -898,8 +901,15 @@ impl PgHandler {
                         }
                     };
                     if taken[slot].2.contains(&key) {
-                        let text: Vec<String> =
-                            key.iter().map(secantus_pgplan::value_text).collect();
+                        // As written: a `bpchar` is compared trimmed.
+                        let text: Vec<String> = columns
+                            .iter()
+                            .zip(&key)
+                            .map(|(c, k)| {
+                                let v = def.column(c).and_then(|col| row.get(col.field()));
+                                secantus_pgplan::value_text(v.unwrap_or(k))
+                            })
+                            .collect();
                         return Err(Self::constraint_error(
                             "23505",
                             format!("duplicate key value violates unique constraint \"{name}\""),
@@ -1054,10 +1064,13 @@ impl PgHandler {
     pub(crate) fn delete_partition_rows(&self, part: &TableDef) -> PgWireResult<()> {
         let root = self.partition_root(part);
         let cond = self.partition_path_condition(part)?;
-        self.internal_sql(&format!(
-            "DELETE FROM {} WHERE {cond}",
-            secantus_pgplan::scalar::quote_identifier(&root.name)
-        ))
+        // A step of the DROP or TRUNCATE, not a command of its own.
+        crate::command_counter::held(|| {
+            self.internal_sql(&format!(
+                "DELETE FROM {} WHERE {cond}",
+                secantus_pgplan::schemas::key_sql(&root.name)
+            ))
+        })
     }
 
     /// `docs` (stored under `from`'s fields) as rows of `to`: the values
@@ -1093,7 +1106,7 @@ impl PgHandler {
         let tz = self.session_timezone();
         let sql = format!(
             "INSERT INTO {} DEFAULT VALUES",
-            secantus_pgplan::scalar::quote_identifier(table)
+            secantus_pgplan::schemas::key_sql(table)
         );
         let stmt = secantus_pgplan::plan_with_session_types_and_subqueries(
             &sql,
@@ -1225,7 +1238,7 @@ impl PgHandler {
         self.rewrite_catalog(name, &def)?;
         self.internal_sql(&format!(
             "DELETE FROM {} WHERE {cond}",
-            secantus_pgplan::scalar::quote_identifier(&root.name)
+            secantus_pgplan::schemas::key_sql(&root.name)
         ))?;
         // The planner must see the table as a table again before its rows
         // are written back to it.
@@ -1296,6 +1309,7 @@ impl PgHandler {
             child.columns = parent.columns.clone();
             if let Some((old, new)) = renamed {
                 Self::rename_partition_key_column(&mut child, old, new)?;
+                Self::rename_column_in_constraints(&mut child, old, new);
                 self.rename_column_in_indexes(&child.name, old, new, None)?;
             }
             self.rewrite_catalog(&child.name.clone(), &child)?;

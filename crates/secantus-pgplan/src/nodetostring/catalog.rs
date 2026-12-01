@@ -29,6 +29,8 @@ pub const TIMESTAMPTZOID: Oid = 1184;
 pub const UUIDOID: Oid = 2950;
 pub const INTERVALOID: Oid = 1186;
 pub const TIMETZOID: Oid = 1266;
+pub const BITOID: Oid = 1560;
+pub const VARBITOID: Oid = 1562;
 pub const NUMERICOID: Oid = 1700;
 pub const RECORDOID: Oid = 2249;
 pub const RECORDARRAYOID: Oid = 2287;
@@ -192,6 +194,8 @@ pub struct RelRow {
     pub kind: char,
     pub reltype: Oid,
     pub reloftype: Oid,
+    /// `relnatts`: how many user columns it has, dropped ones included.
+    pub natts: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -359,6 +363,33 @@ impl Catalog {
         c
     }
 
+    /// The types `format_type_extended` names by their own productions in
+    /// the grammar, by oid: a name alone does not tell `"char"` from
+    /// `character`. `typmod` is `None` where no modifier is asked about.
+    pub fn special_type_name(&self, t: Oid, typmod: Option<i32>) -> Option<String> {
+        let name = match t {
+            BITOID | BPCHAROID if typmod.is_some_and(|m| m < 0) => return None,
+            BITOID => "bit",
+            BOOLOID => "bool",
+            BPCHAROID => "bpchar",
+            FLOAT4OID => "float4",
+            FLOAT8OID => "float8",
+            INT2OID => "int2",
+            INT4OID => "int4",
+            INT8OID => "int8",
+            NUMERICOID => "numeric",
+            INTERVALOID => "interval",
+            TIMEOID => "time",
+            TIMETZOID => "timetz",
+            TIMESTAMPOID => "timestamp",
+            TIMESTAMPTZOID => "timestamptz",
+            VARBITOID => "varbit",
+            VARCHAROID => "varchar",
+            _ => return None,
+        };
+        Some(crate::scalar::format_type_text(name, typmod))
+    }
+
     /// `format_type_with_typemod`.
     pub fn format_type_with_typemod(&self, t: Oid, typmod: i32) -> String {
         let Some(row) = self.type_row(t) else {
@@ -367,7 +398,8 @@ impl Catalog {
         if row.elem != 0 && row.len == -1 && row.subscript == F_ARRAY_SUBSCRIPT_HANDLER {
             return format!("{}[]", self.format_type_with_typemod(row.elem, typmod));
         }
-        crate::scalar::format_type_text(&row.name, Some(typmod))
+        self.special_type_name(t, Some(typmod))
+            .unwrap_or_else(|| crate::scalar::quote_identifier(&row.name))
     }
 
     /// A collation's name, as error messages print it.
@@ -389,7 +421,9 @@ impl Catalog {
         if row.elem != 0 && row.len == -1 && row.subscript == F_ARRAY_SUBSCRIPT_HANDLER {
             return format!("{}[]", self.format_type_be(row.elem));
         }
-        let name = crate::scalar::format_type_text(&row.name, None);
+        let name = self
+            .special_type_name(t, None)
+            .unwrap_or_else(|| crate::scalar::quote_identifier(&row.name));
         if row.nsp == PG_CATALOG_NAMESPACE || self.namespace_name(row.nsp) == Some("public") {
             name
         } else {

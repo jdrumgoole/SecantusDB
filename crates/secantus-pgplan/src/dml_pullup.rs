@@ -292,6 +292,31 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
         if !substitute(&mut nodes, alias, cols).ok()? || keyed != before {
             return None;
         }
+        // A grouped query that reads it outside an aggregate is refused
+        // (42803), which its constant would hide: as written.
+        if !copy.group_clause.is_empty()
+            || copy.having_clause.is_some()
+            || distinct_query::has_aggregate(&copy)
+        {
+            let mut outside: Vec<Node> = copy.target_list.clone();
+            outside.extend(copy.having_clause.as_deref().cloned());
+            for n in &mut outside {
+                walk_expr(n, &mut |x| {
+                    if matches!(x.node.as_ref(), Some(N::FuncCall(f))
+                        if f.over.is_none() && is_aggregate_call(f))
+                    {
+                        x.node = None;
+                    }
+                    Ok(())
+                })
+                .ok()?;
+            }
+            let before = outside.clone();
+            let mut nodes: Vec<&mut Node> = outside.iter_mut().collect();
+            if !substitute(&mut nodes, alias, cols).ok()? || outside != before {
+                return None;
+            }
+        }
         let mut nodes: Vec<&mut Node> = copy.target_list.iter_mut().collect();
         if let Some(w) = copy.where_clause.as_deref_mut() {
             nodes.push(w);
@@ -443,6 +468,8 @@ mod tests {
             "select x.c from (select 1 c) x",
             "select e.b from e left join (select 1 c) x on true",
             "select e.b from e, (select 1 c) x, lateral (select x.c) y",
+            "select x.c, count(*) from e, (select 1 c) x group by e.b",
+            "select x.c, max(e.a) from e, (select 1 c) x",
         ] {
             assert_eq!(pulled(sql), None, "{sql}");
         }

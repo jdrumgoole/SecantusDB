@@ -183,9 +183,9 @@ impl PgHandler {
     /// An execution error with each quoted `"schema.name"` catalog key shown
     /// as PostgreSQL names the object -- by its bare name (`relation "t"
     /// already exists`, `constraint "t_pkey"`, `table "t" does not exist`
-    /// from a DROP). A `relation ... does not exist` and a `type ... does
-    /// not exist` keep the qualification: each echoes the name the statement
-    /// was written with. So does `heap_create`'s refusal in `pg_catalog`,
+    /// from a DROP). A `relation ... does not exist`, a `type ... does not
+    /// exist` and a `... is not a domain` keep the qualification: each echoes
+    /// the name the statement was written with. So does `heap_create`'s refusal in `pg_catalog`,
     /// which prints the schema itself.
     pub(crate) fn unqualify_error(
         &self,
@@ -196,6 +196,7 @@ impl PgHandler {
         };
         if info.code == "42P01" && info.message.starts_with("relation ")
             || info.code == "42704" && info.message.starts_with("type ")
+            || info.code == "42809" && info.message.ends_with(" is not a domain")
             || info.code == "42501" && info.message.starts_with("permission denied to create \"")
         {
             return pgwire::error::PgWireError::UserError(info);

@@ -193,6 +193,28 @@ fn resolves(levels: &Levels, parts: &[String], outputs: Option<&[String]>) -> Op
     }
 }
 
+/// [`hint_for`] over range tables already built: each level's entries,
+/// outermost level first, as `(eref->aliasname, eref->colnames)`.
+pub(crate) fn range_table_hint(
+    levels: Vec<Vec<(String, Vec<String>)>>,
+    alias: Option<&str>,
+    colname: &str,
+) -> Option<String> {
+    let levels: Levels = levels
+        .into_iter()
+        .map(|level| {
+            level
+                .into_iter()
+                .map(|(alias, cols)| Rte {
+                    alias,
+                    cols: Some(cols),
+                })
+                .collect()
+        })
+        .collect();
+    hint_for(&levels, alias, colname)
+}
+
 /// `errorMissingColumn`'s hint, from `searchRangeTableForCol`'s answer.
 fn hint_for(levels: &Levels, alias: Option<&str>, colname: &str) -> Option<String> {
     let state = search_range_tables(levels, alias, colname)?;

@@ -56,7 +56,7 @@ impl<'a> Analyzer<'a> {
     ) -> R<Vec<Candidate>> {
         let (schema, funcname) = deconstruct_qualified_name(names)?;
         let nsp = match schema {
-            Some(s) => match self.cat.namespace_oid(s) {
+            Some(s) => match self.namespace_oid(s) {
                 Some(o) => Some(o),
                 None => return unsupported(format!("schema \"{s}\" does not exist")),
             },
@@ -72,7 +72,7 @@ impl<'a> Analyzer<'a> {
                     }
                     0
                 }
-                None => match self.path.iter().position(|n| *n == p.nsp) {
+                None => match self.object_path().position(|n| n == p.nsp) {
                     Some(pos) => pos,
                     None => continue,
                 },
@@ -502,11 +502,16 @@ impl<'a> Analyzer<'a> {
         let ctx = super::parse::AnalysisContext {
             catalog: self.cat,
             search_path: self.path.clone(),
+            temp_namespace: self.temp_namespace,
             allow_system_table_mods: false,
         };
         let mut a = Analyzer::new(&ctx);
         a.levels.push(super::parse::ParseState::new());
-        let e = a.transform_expr(val, ExprKind::Other)?;
+        // The default was analysed when its function was made: a refusal
+        // here is this server's, and not one of the statement.
+        let e = a
+            .transform_expr(val, ExprKind::Other)
+            .map_err(|e| AnalysisError::new(format!("a default: {e}")))?;
         Ok(expr_type(self.cat, &e))
     }
 
@@ -1125,9 +1130,7 @@ impl<'a> Analyzer<'a> {
                 .windowdefs
                 .iter()
                 .position(|d| d.name == over.name)
-                .ok_or_else(|| {
-                    AnalysisError::new(format!("window \"{}\" does not exist", over.name))
-                })?;
+                .ok_or_else(|| super::clause::no_window(&over.name, over.location))?;
             w.winref = pos as u32 + 1;
         } else {
             let key = window_def_key(over);

@@ -142,6 +142,8 @@ pub(crate) fn save_store(
     crate::catcache::forget_store(key);
     // And where its databases' DDL put catalog rows (RP-291).
     crate::catalog_places::forget_store(key);
+    // Nor has any sequence been logged since the start's checkpoint.
+    crate::sequences::forget_store(key);
     if !storage
         .collection_exists(STATS_NAMESPACE, STATS_COLLECTION)
         .map_err(|e| e.to_string())?

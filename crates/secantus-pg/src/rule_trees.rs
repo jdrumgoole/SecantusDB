@@ -12,6 +12,15 @@ use std::sync::{Arc, OnceLock};
 /// ev_action)`, or nothing where the analysis refused.
 type SystemTrees = HashMap<(i64, String), (String, String)>;
 
+/// The system views' stored queries by relation oid, or why there is none.
+type SystemViewQueries = HashMap<
+    u32,
+    Result<
+        secantus_pgplan::nodetostring::nodes::Query,
+        secantus_pgplan::nodetostring::AnalysisError,
+    >,
+>;
+
 fn text_rows(h: &PgHandler, sql: &str) -> PgWireResult<Vec<Vec<Option<String>>>> {
     let (_, rows) = h.internal_query(sql)?;
     Ok(rows
@@ -133,7 +142,10 @@ impl PgHandler {
         let op = if system { "<" } else { ">=" };
         let keep = |o: u32| (o < 16384) == system;
         let mut d = CatalogData::default();
-        for r in text_rows(self, "select oid::text, nspname::text from pg_namespace")? {
+        for r in text_rows(
+            self,
+            "select oid::text, nspname::text from pg_catalog.pg_namespace",
+        )? {
             if !system || oid(&r[0]) < 16384 {
                 d.namespaces.push((oid(&r[0]), string(&r[1])));
             }
@@ -142,7 +154,7 @@ impl PgHandler {
             self,
             &format!(
                 "select oid::text, relname::text, relnamespace::text, relkind::text, \
-             reltype::text, reloftype::text from pg_class where oid {op} 16384"
+             reltype::text, reloftype::text, relnatts::text from pg_catalog.pg_class where oid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -153,13 +165,14 @@ impl PgHandler {
                     kind: chr(&r[3]),
                     reltype: oid(&r[4]),
                     reloftype: oid(&r[5]),
+                    natts: int(&r[6]),
                 });
             }
         }
         for r in text_rows(
             self,
             &format!("select attrelid::text, attnum::text, attname::text, atttypid::text, \
-             atttypmod::text, attcollation::text, attisdropped::text from pg_attribute where attrelid {op} 16384"),
+             atttypmod::text, attcollation::text, attisdropped::text from pg_catalog.pg_attribute where attrelid {op} 16384"),
         )? {
             if keep(oid(&r[0])) {
                 d.attributes.push(AttRow {
@@ -180,7 +193,7 @@ impl PgHandler {
              typbyval::text, typalign::text, typtype::text, typcategory::text, \
              typispreferred::text, typisdefined::text, typrelid::text, typelem::text, \
              typarray::text, typbasetype::text, typtypmod::text, typcollation::text, \
-             typsubscript::oid::text from pg_type where oid {op} 16384"
+             typsubscript::oid::text from pg_catalog.pg_type where oid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -210,7 +223,7 @@ impl PgHandler {
             &format!("select oid::text, proname::text, pronamespace::text, prokind::text, \
              proretset::text, prorettype::text, pronargs::text, pronargdefaults::text, \
              proargtypes::text, proallargtypes::text, proargmodes::text, \
-             proargnames::text, provariadic::text, proargdefaults::text from pg_proc where oid {op} 16384"),
+             proargnames::text, provariadic::text, proargdefaults::text from pg_catalog.pg_proc where oid {op} 16384"),
         )? {
             if keep(oid(&r[0])) {
                 let argtypes = r[8]
@@ -244,7 +257,7 @@ impl PgHandler {
             &format!(
                 "select oid::text, oprname::text, oprnamespace::text, oprkind::text, \
              oprleft::text, oprright::text, oprresult::text, oprcode::oid::text, \
-             oprcom::text, oprnegate::text from pg_operator where oid {op} 16384"
+             oprcom::text, oprnegate::text from pg_catalog.pg_operator where oid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -266,7 +279,7 @@ impl PgHandler {
             self,
             &format!(
                 "select oid::text, castsource::text, casttarget::text, castfunc::text, \
-             castcontext::text, castmethod::text from pg_cast where oid {op} 16384"
+             castcontext::text, castmethod::text from pg_catalog.pg_cast where oid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -283,7 +296,7 @@ impl PgHandler {
             self,
             &format!(
                 "select aggfnoid::oid::text, aggkind::text, aggnumdirectargs::text, \
-             aggtranstype::text from pg_aggregate where aggfnoid::oid {op} 16384"
+             aggtranstype::text from pg_catalog.pg_aggregate where aggfnoid::oid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -298,7 +311,7 @@ impl PgHandler {
         for r in text_rows(
             self,
             &format!("select oid::text, opcmethod::text, opcfamily::text, opcintype::text, \
-             opcdefault::text, opcname::text, opcnamespace::text from pg_opclass where oid {op} 16384"),
+             opcdefault::text, opcname::text, opcnamespace::text from pg_catalog.pg_opclass where oid {op} 16384"),
         )? {
             if keep(oid(&r[0])) {
                 d.opclasses.push(OpclassRow {
@@ -317,7 +330,7 @@ impl PgHandler {
             &format!(
                 "select amopfamily::text, amoplefttype::text, amoprighttype::text, \
              amopstrategy::text, amoppurpose::text, amopopr::text, amopmethod::text \
-             from pg_amop where amopfamily {op} 16384"
+             from pg_catalog.pg_amop where amopfamily {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -336,7 +349,7 @@ impl PgHandler {
             self,
             &format!(
                 "select amprocfamily::text, amproclefttype::text, amprocrighttype::text, \
-             amprocnum::text, amproc::oid::text from pg_amproc where amprocfamily {op} 16384"
+             amprocnum::text, amproc::oid::text from pg_catalog.pg_amproc where amprocfamily {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -354,7 +367,7 @@ impl PgHandler {
         for r in text_rows(
             self,
             &format!("select conrelid::text, oid::text, conkey::text, condeferrable::text, \
-             conname::text, contype::text from pg_constraint where conrelid <> 0 and conrelid {op} 16384"),
+             conname::text, contype::text from pg_catalog.pg_constraint where conrelid <> 0 and conrelid {op} 16384"),
         )? {
             if keep(oid(&r[0])) {
                 let cols = array_items(&r[2])
@@ -376,7 +389,7 @@ impl PgHandler {
             self,
             &format!(
                 "select oid::text, collname::text, collnamespace::text, collencoding::text \
-             from pg_collation where oid {op} 16384"
+             from pg_catalog.pg_collation where oid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -392,7 +405,7 @@ impl PgHandler {
             self,
             &format!(
                 "select rngtypid::text, rngsubtype::text, rngmultitypid::text, rngcollation::text \
-             from pg_range where rngtypid {op} 16384"
+             from pg_catalog.pg_range where rngtypid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -407,7 +420,7 @@ impl PgHandler {
         for r in text_rows(
             self,
             &format!(
-                "select inhrelid::text, inhparent::text from pg_inherits where inhrelid {op} 16384"
+                "select inhrelid::text, inhparent::text from pg_catalog.pg_inherits where inhrelid {op} 16384"
             ),
         )? {
             if keep(oid(&r[0])) {
@@ -449,8 +462,71 @@ impl PgHandler {
         Arc::clone(TREES.get_or_init(|| Arc::new(map)))
     }
 
+    /// The system views' stored queries, analysed once per process as
+    /// [`Self::system_rule_trees`] analyses them.
+    fn system_view_queries(&self) -> PgWireResult<&'static SystemViewQueries> {
+        static QUERIES: OnceLock<SystemViewQueries> = OnceLock::new();
+        if let Some(q) = QUERIES.get() {
+            return Ok(q);
+        }
+        let cat = Catalog::new(self.system_rule_catalog()?.clone());
+        let queries = secantus_pgplan::nodetostring::system::system_view_queries(&cat);
+        Ok(QUERIES.get_or_init(|| queries.into_iter().collect()))
+    }
+
+    /// `pg_get_viewdef` of the system view `oid` (RP-798), `None` when there
+    /// is no such view: its stored query, printed over the catalog as the
+    /// statement sees it, since what is qualified depends on the session's
+    /// `search_path` and on what the schemas in it hold. `printing` keeps
+    /// that catalog for the statement.
+    pub(crate) fn system_viewdef(
+        &self,
+        oid: i64,
+        style: secantus_pgplan::nodetostring::deparse::Style,
+        printing: &std::cell::OnceCell<Catalog>,
+    ) -> Result<Option<String>, PlanError> {
+        let queries = self.system_view_queries().map_err(Self::to_plan_error)?;
+        let Some((relid, query)) = u32::try_from(oid)
+            .ok()
+            .and_then(|o| queries.get_key_value(&o))
+        else {
+            return Ok(None);
+        };
+        let cat = match printing.get() {
+            Some(c) => c,
+            None => {
+                let data = self
+                    .within_block(|| self.rule_catalog())
+                    .map_err(Self::to_plan_error)?;
+                printing.get_or_init(|| Catalog::new(data))
+            }
+        };
+        let ctx = secantus_pgplan::nodetostring::AnalysisContext {
+            catalog: cat,
+            search_path: self.rule_search_path(cat),
+            temp_namespace: self.rule_temp_namespace(cat),
+            allow_system_table_mods: false,
+        };
+        query
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|q| secantus_pgplan::nodetostring::deparse::viewdef(&ctx, *relid, q, style))
+            .map(Some)
+            .map_err(|e| {
+                PlanError::Sqlstate(
+                    "0A000",
+                    format!("the definition of system view {relid} cannot be printed: {e}"),
+                )
+            })
+    }
+
+    /// The session's temporary namespace, once it has one.
+    fn rule_temp_namespace(&self, cat: &Catalog) -> Option<u32> {
+        cat.namespace_oid(&self.temp_schema_name())
+    }
+
     /// The active `search_path` as namespace oids (`"$user"` is the role's
-    /// own schema when there is one).
+    /// own schema when there is one, `pg_temp` the session's temporary one).
     fn rule_search_path(&self, cat: &Catalog) -> Vec<u32> {
         let path = self
             .settings
@@ -471,6 +547,9 @@ impl PgHandler {
                 } else {
                     p.to_ascii_lowercase()
                 };
+                if name == "pg_temp" {
+                    return self.rule_temp_namespace(cat);
+                }
                 cat.namespace_oid(&name)
             })
             .collect()
@@ -582,6 +661,10 @@ impl PgHandler {
         if !query.to_ascii_lowercase().contains("recursive") {
             return Ok(());
         }
+        // An aborted block analyses nothing: the statement is 25P02.
+        if self.txn_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         let Ok(parsed) = pg_query::parse(query) else {
             return Ok(());
         };
@@ -603,6 +686,7 @@ impl PgHandler {
         let ctx = secantus_pgplan::nodetostring::AnalysisContext {
             catalog: &cat,
             search_path: self.rule_search_path(&cat),
+            temp_namespace: self.rule_temp_namespace(&cat),
             allow_system_table_mods: false,
         };
         match secantus_pgplan::nodetostring::analyze_select(&ctx, query, 0) {
@@ -614,7 +698,17 @@ impl PgHandler {
                 );
                 info.detail = e.detail;
                 info.hint = e.hint;
-                Err(PgWireError::UserError(Box::new(info)))
+                // Raised before the statement runs, so nothing after this
+                // positions it.
+                info.position = e
+                    .location
+                    .and_then(|l| usize::try_from(l).ok())
+                    .and_then(|l| query.get(..l))
+                    .map(|before| (before.chars().count() + 1).to_string());
+                Err(Self::restore_position(
+                    PgWireError::UserError(Box::new(info)),
+                    self.string_map(query).as_ref(),
+                ))
             }
             _ => Ok(()),
         }
@@ -677,7 +771,8 @@ impl PgHandler {
         let ctx = secantus_pgplan::nodetostring::AnalysisContext {
             catalog: &cat,
             search_path: self.rule_search_path(&cat),
-            allow_system_table_mods: false,
+            temp_namespace: self.rule_temp_namespace(&cat),
+            allow_system_table_mods: self.allow_system_table_mods(),
         };
         let oid = u32::try_from(relid).map_err(|e| TreeError::NoTree(e.to_string()))?;
         let trees = match kind {

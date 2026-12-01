@@ -7,9 +7,14 @@ use super::nodes::*;
 use super::out::equal;
 use super::parse::{Analyzer, ExprKind, NsColumn, NsItem};
 use super::relation::convert_alias;
-use super::{unsupported, AnalysisError, R};
+use super::{pg_error, unsupported, AnalysisError, R};
 use pg_query::protobuf as pb;
 use pg_query::protobuf::node::Node as N;
+
+/// A window a WINDOW clause does not define.
+pub(crate) fn no_window(name: &str, location: i32) -> AnalysisError {
+    AnalysisError::pg("42704", format!("window \"{name}\" does not exist")).at(location)
+}
 
 /// A FROM function's expressions, names and column definition lists.
 type RangeFunctionParts = (Vec<Node>, Vec<String>, Vec<Vec<pb::Node>>);
@@ -48,10 +53,13 @@ impl<'a> Analyzer<'a> {
                         continue;
                     }
                 }
-                return unsupported(format!(
-                    "table name \"{}\" specified more than once",
-                    n1.names.aliasname
-                ));
+                return pg_error(
+                    "42712",
+                    format!(
+                        "table name \"{}\" specified more than once",
+                        n1.names.aliasname
+                    ),
+                );
             }
         }
         Ok(())
@@ -89,7 +97,7 @@ impl<'a> Analyzer<'a> {
 
     /// `scanNameSpaceForCTE`: the level (counted up from this one) and the
     /// position in its `p_ctenamespace` of the CTE named `name`.
-    fn cte_lookup(&self, name: &str) -> Option<(usize, usize)> {
+    pub(super) fn cte_lookup(&self, name: &str) -> Option<(usize, usize)> {
         (0..self.depth()).find_map(|up| {
             self.level_ref(up)
                 .ctenamespace
@@ -276,26 +284,33 @@ impl<'a> Analyzer<'a> {
             let mut r_usingvars = Vec::new();
             for u in &using {
                 if res_colnames.contains(u) {
-                    return unsupported(format!(
-                        "column name \"{u}\" appears more than once in USING clause"
-                    ));
+                    return pg_error(
+                        "42701",
+                        format!("column name \"{u}\" appears more than once in USING clause"),
+                    );
                 }
                 let find = |names: &[String], side: &str| -> R<usize> {
                     let mut idx = None;
                     for (i, n) in names.iter().enumerate() {
                         if n == u {
                             if idx.is_some() {
-                                return unsupported(format!(
-                                    "common column name \"{u}\" appears more than once in {side} table"
-                                ));
+                                return pg_error(
+                                    "42702",
+                                    format!(
+                                        "common column name \"{u}\" appears more than once in {side} table"
+                                    ),
+                                );
                             }
                             idx = Some(i);
                         }
                     }
                     idx.ok_or_else(|| {
-                        AnalysisError::new(format!(
-                            "column \"{u}\" specified in USING clause does not exist in {side} table"
-                        ))
+                        AnalysisError::pg(
+                            "42703",
+                            format!(
+                                "column \"{u}\" specified in USING clause does not exist in {side} table"
+                            ),
+                        )
                     })
                 };
                 let li = find(&l_colnames, "left")?;
@@ -950,9 +965,7 @@ impl<'a> Analyzer<'a> {
                         .iter()
                         .find(|c| c.name.as_deref() == Some(w.refname.as_str()))
                         .cloned()
-                        .ok_or_else(|| {
-                            AnalysisError::new(format!("window \"{}\" does not exist", w.refname))
-                        })?,
+                        .ok_or_else(|| no_window(&w.refname, w.location))?,
                 )
             } else {
                 None

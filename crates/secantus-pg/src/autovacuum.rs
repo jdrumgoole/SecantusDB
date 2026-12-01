@@ -352,7 +352,11 @@ impl PgHandler {
     /// Run one statement as this session, outside any block.
     fn run_internal_statement(&self, sql: &str) -> pgwire::error::PgWireResult<()> {
         let stmt = self.plan_internal(sql)?;
-        self.execute(stmt, 0).map(|_| ())
+        let out = self.execute(stmt, 0).map(|_| ());
+        // It was a transaction of its own, whose xid, if it took one, is
+        // complete: left running, it would hold back the removal horizon.
+        crate::xids::end(&self.storage, self.backend_pid.load(Ordering::Relaxed));
+        out
     }
 
     /// `relation_needs_vacanalyze`'s parameters for `def`: its

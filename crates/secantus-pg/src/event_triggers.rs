@@ -548,9 +548,9 @@ impl PgHandler {
                     }
                 }
             }
-            Statement::DropType { names, .. } => {
+            Statement::DropType { targets, .. } => {
                 let composites = self.composites().unwrap_or_default();
-                for t in names {
+                for t in targets.iter().filter(|t| !t.array).map(|t| &t.key) {
                     let Some(oid) = self.type_oid_by_name(t) else {
                         continue;
                     };

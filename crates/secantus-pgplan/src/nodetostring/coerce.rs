@@ -325,7 +325,10 @@ impl<'a> Analyzer<'a> {
                     Some(Datum::ByRef(bytes)) => {
                         let s = std::str::from_utf8(&bytes[..bytes.len().saturating_sub(1)])
                             .map_err(|_| AnalysisError::new("a literal's encoding".into()))?;
-                        Some(super::datum::type_input(self, base, s, inputmod)?)
+                        Some(
+                            super::datum::type_input(self, base, s, inputmod)
+                                .map_err(|e| e.at(con.location))?,
+                        )
                     }
                     Some(_) => return unsupported("an unknown literal's value"),
                 };

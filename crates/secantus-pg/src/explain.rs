@@ -69,10 +69,14 @@ pub(crate) struct PlanNode {
     /// A join whose clause an equivalence class with a constant replaced
     /// (RP-363): the ON's condition is not printed on it.
     pub skip_cond: bool,
-    /// A scan the class filters by the constant too (RP-363): `(own key
+    /// A scan a class filters by its constant too (RP-363): `(own key
     /// column, (alias, key column) whose WHERE fixed the other key)`. Its
-    /// `Filter` takes the other scan's constant, over this column.
-    pub implied_filter: Option<ImpliedFilter>,
+    /// `Filter` takes the other scan's constant, over this column. One for
+    /// each class that adds it one (RP-1320).
+    pub implied_filters: Vec<ImpliedFilter>,
+    /// A LEFT or anti join's clause whose outer key the WHERE fixes, which
+    /// orders the clauses the join prints (RP-1495).
+    pub fixed_clause: Option<FixedClause>,
     /// Under ANALYZE, an index-only scan's `Heap Fetches`
     /// (`ioss_HeapFetches`), printed after its quals (RP-360).
     pub heap_fetches: Option<usize>,
@@ -118,6 +122,9 @@ pub(crate) struct PlanNode {
     pub init_plans: Vec<PlanNode>,
     /// A sub-plan's label: `InitPlan 1 (returns $0)`.
     pub subplan_name: Option<String>,
+    /// A `CTE Scan`'s CTE (`CteScan::id`), whose plan's rows it is priced
+    /// from (RP-1330).
+    pub cte_id: Option<u64>,
 }
 
 /// A Bitmap Heap Scan under ANALYZE: its `exact_pages` and `lossy_pages`
@@ -266,11 +273,13 @@ impl PlanNode {
             sort_top_n: false,
             memo: None,
             skip_cond: false,
-            implied_filter: None,
+            implied_filters: Vec::new(),
+            fixed_clause: None,
             param_cond: None,
             param_above: false,
             init_plans: Vec::new(),
             subplan_name: None,
+            cte_id: None,
         }
     }
 
@@ -397,7 +406,13 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             node
         }
         Statement::Aggregate(agg) => {
-            let source = if let Some(sub) = &agg.sub {
+            // The select the planner filters a join's rows in is no node of
+            // PostgreSQL's plan: its join is the aggregate's input (RP-1302).
+            let source_sub = match agg.filtered_join() {
+                Some(sel) => &sel.sub,
+                None => &agg.sub,
+            };
+            let source = if let Some(sub) = source_sub {
                 match sub.plan.as_ref() {
                     Statement::JoinRows(j) => join_tree(&j.tree, scan),
                     Statement::CteScan(c) => cte_scan(c, &sub.alias, scan),
@@ -770,9 +785,72 @@ pub(crate) fn window_stack(sel: &secantus_pgplan::Select) -> Option<Vec<WindowSt
 
 thread_local! {
     /// The CTEs the plan being drawn scans, each drawn once as the InitPlan
-    /// `CTE <name>` (RP-1158), by `CteScan::id`.
-    static CTE_PLANS: std::cell::RefCell<Vec<(u64, PlanNode)>> =
+    /// `CTE <name>` (RP-1158), by `CteScan::id`, beside its body's SQL.
+    static CTE_PLANS: std::cell::RefCell<Vec<(u64, PlanNode, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Where the EXPLAIN running leaves its plan tree instead of printing
+    /// it, when another EXPLAIN asked for a CTE's plan (RP-1330).
+    static CAPTURED_TREE: std::cell::RefCell<Option<Option<PlanNode>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The CTEs drawn so far, set aside: `(id, plan, body SQL)` each.
+pub(crate) fn set_aside_cte_plans() -> Vec<(u64, PlanNode, String)> {
+    CTE_PLANS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
+/// Put back what [`set_aside_cte_plans`] took.
+pub(crate) fn restore_cte_plans(plans: Vec<(u64, PlanNode, String)>) {
+    CTE_PLANS.with(|p| *p.borrow_mut() = plans);
+}
+
+/// Whether `n` or a node under it is a `CTE Scan`.
+pub(crate) fn scans_cte(n: &PlanNode) -> bool {
+    n.cte_id.is_some() || n.children.iter().chain(&n.init_plans).any(scans_cte)
+}
+
+/// The estimate of the plan of the CTE `id`, once priced.
+pub(crate) fn cte_plan_estimate(id: u64) -> Option<crate::scan_estimate::Estimate> {
+    CTE_PLANS.with(|p| {
+        p.borrow()
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .and_then(|(_, n, _)| n.estimate)
+    })
+}
+
+/// What `SS_charge_for_initplans` adds to the top node for the CTEs
+/// drawn: the total cost of each one's plan. `None` when one is unpriced.
+pub(crate) fn cte_plans_cost() -> Option<f64> {
+    CTE_PLANS.with(|p| {
+        p.borrow()
+            .iter()
+            .map(|(_, n, _)| n.estimate.map(|e| e.1))
+            .sum()
+    })
+}
+
+/// Run `explain`, an EXPLAIN that leaves its tree with [`capture_tree`].
+pub(crate) fn capturing_tree(explain: impl FnOnce()) -> Option<PlanNode> {
+    let outer = CAPTURED_TREE.with(|c| c.borrow_mut().replace(None));
+    explain();
+    let tree = CAPTURED_TREE.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer));
+    tree.flatten()
+}
+
+/// Whether the EXPLAIN running was asked for its tree; it then keeps
+/// `tree` for [`capturing_tree`] and prints nothing.
+pub(crate) fn capture_tree(tree: &PlanNode) -> bool {
+    CAPTURED_TREE.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.as_mut() {
+            Some(slot) => {
+                *slot = Some(tree.clone());
+                true
+            }
+            None => false,
+        }
+    })
 }
 
 /// A reference to a CTE PostgreSQL does not inline: `CTE Scan on c`, or
@@ -785,6 +863,7 @@ fn cte_scan(c: &secantus_pgplan::CteScan, alias: &str, scan: &ScanChooser<'_>) -
     } else {
         PlanNode::new(format!("CTE Scan on {} {alias}", c.name))
     };
+    n.cte_id = Some(c.id);
     n.props.push(("CTE Name".into(), c.name.clone()));
     n.props.push((
         "Alias".into(),
@@ -794,10 +873,10 @@ fn cte_scan(c: &secantus_pgplan::CteScan, alias: &str, scan: &ScanChooser<'_>) -
             alias
         },
     ));
-    if !CTE_PLANS.with(|p| p.borrow().iter().any(|(id, _)| *id == c.id)) {
+    if !CTE_PLANS.with(|p| p.borrow().iter().any(|(id, _, _)| *id == c.id)) {
         let mut body = plan_tree(&c.plan, scan);
         body.subplan_name = Some(format!("CTE {}", c.name));
-        CTE_PLANS.with(|p| p.borrow_mut().push((c.id, body)));
+        CTE_PLANS.with(|p| p.borrow_mut().push((c.id, body, c.sql.clone())));
     }
     n
 }
@@ -810,7 +889,7 @@ pub(crate) fn take_cte_plans() -> Vec<PlanNode> {
     CTE_PLANS
         .with(|p| std::mem::take(&mut *p.borrow_mut()))
         .into_iter()
-        .map(|(_, n)| n)
+        .map(|(_, n, _)| n)
         .collect()
 }
 
@@ -1306,7 +1385,8 @@ pub(crate) fn param_index_inner(root: &mut PlanNode, p: &crate::scan_estimate::P
     let Some(inner) = root.children.get_mut(1) else {
         return;
     };
-    let Some(table) = inner.name.strip_prefix("Seq Scan on ") else {
+    // Drawn as an index scan where the side's own qual has one (RP-1327).
+    let Some(table) = scanned_table(&inner.name) else {
         return;
     };
     let kind = if p.index_only {
@@ -1345,17 +1425,18 @@ pub(crate) fn param_scan(inner: &PlanNode) -> &PlanNode {
 }
 
 /// `(l op r)`'s two operands, split at its comparison operator outside
-/// any parentheses or string literal.
-fn comparison_operands(c: &str) -> Option<(String, String)> {
+/// any parentheses, string literal or quoted identifier.
+pub(crate) fn comparison_operands(c: &str) -> Option<(String, String)> {
     let body = c.strip_prefix('(')?.strip_suffix(')')?;
     let bytes = body.as_bytes();
-    let (mut depth, mut quoted) = (0i32, false);
+    let (mut depth, mut quoted, mut ident) = (0i32, false, false);
     for i in 0..bytes.len() {
         match bytes[i] {
-            b'\'' => quoted = !quoted,
-            b'(' if !quoted => depth += 1,
-            b')' if !quoted => depth -= 1,
-            b' ' if !quoted && depth == 0 => {
+            b'\'' if !ident => quoted = !quoted,
+            b'"' if !quoted => ident = !ident,
+            b'(' if !quoted && !ident => depth += 1,
+            b')' if !quoted && !ident => depth -= 1,
+            b' ' if !quoted && !ident && depth == 0 => {
                 for op in ["<=", ">=", "<>", "<", ">", "="] {
                     let sep = format!(" {op} ");
                     if body[i..].starts_with(&sep) {
@@ -1613,44 +1694,126 @@ fn unqualify(text: &str, alias: &str) -> String {
     out
 }
 
-/// The `Join Filter` of a Nested Loop whose ON keeps equalities beside
-/// one an equivalence class with a constant replaced (RP-1138): each a
-/// class of its own, which `generate_join_implied_equalities` turns back
-/// into a clause with the outer relation's member first
-/// (`create_join_clause`), in the order the classes were made. `pairs`
-/// are `(left, right)` operands; `b_outer` puts the right ones first.
-pub(crate) fn class_join_filter(pairs: &[(String, String)], b_outer: bool) -> String {
+/// The condition of a join whose ON keeps equalities beside one an
+/// equivalence class with a constant replaced (RP-1138): each a class of
+/// its own, which `generate_join_implied_equalities` turns back into a
+/// clause, in the order the classes were made. `pairs` are `(left, right)`
+/// operands. The one restriction list of the pair of relations serves both
+/// join directions, so a nested loop's `Join Filter` has the left one
+/// first whichever is outer; a hash or merge join's clauses are commuted
+/// to put the outer one first (`get_switched_clauses`): `right_first`.
+fn class_join_cond(pairs: &[(String, String)], right_first: bool) -> String {
     let parts: Vec<String> = pairs
         .iter()
         .map(|(l, r)| {
-            if b_outer {
+            if right_first {
                 format!("({r} = {l})")
             } else {
                 format!("({l} = {r})")
             }
         })
         .collect();
-    match parts.as_slice() {
-        [one] => one.clone(),
-        many => format!("({})", many.join(" AND ")),
+    and_conjuncts(&parts)
+}
+
+/// Draw a `Hash Join` of two scans as the plan of a class-constant join
+/// (`ClassJoin`, RP-376, RP-1320): its Nested Loop, or its hash or merge
+/// join on the further equalities alone, each scan filtered by the
+/// classes' constants and named after the index it reads.
+pub(crate) fn draw_class_join(
+    root: &mut PlanNode,
+    class: &crate::scan_estimate::ClassJoin,
+    inner_unique: bool,
+) {
+    use crate::scan_estimate::{ClassPath, JoinPick};
+    let hash_of_two =
+        root.children.len() == 2 && root.children[1].name == "Hash" && root.name == "Hash Join";
+    if !hash_of_two {
+        return;
     }
+    let [left_index, right_index] = class.indexes.clone();
+    let b_outer = class.b_outer();
+    let indexes = if b_outer {
+        [right_index, left_index]
+    } else {
+        [left_index, right_index]
+    };
+    match &class.path {
+        ClassPath::Nest(plan) => {
+            let mut hash = root.children.pop().expect("two children");
+            root.children.extend(hash.children.pop());
+            root.name = "Nested Loop".into();
+            if !class.further.is_empty() {
+                let text = class_join_cond(&class.further, false);
+                root.details.insert(0, ("Join Filter".into(), text));
+            }
+            let (a, b) = class.scans;
+            price_nest_loop(root, plan, a, b, class.join);
+        }
+        ClassPath::Keyed(keyed) => {
+            let (outer, inner, join, pick, _) = keyed.as_ref();
+            let label = match pick {
+                JoinPick::Hash { swap } => {
+                    price_hash_join(root, *outer, *inner, *join, *swap);
+                    "Hash Cond"
+                }
+                JoinPick::Merge { plan, .. } => {
+                    let (l, r): (Vec<&str>, Vec<&str>) = class
+                        .further
+                        .iter()
+                        .map(|(l, r)| (l.as_str(), r.as_str()))
+                        .unzip();
+                    let keys = (l.join(", "), r.join(", "));
+                    price_merge_join(root, *outer, *inner, *join, plan, b_outer, &keys);
+                    "Merge Cond"
+                }
+                JoinPick::Nest { .. } | JoinPick::NestParam { .. } => return,
+            };
+            let text = class_join_cond(&class.further, b_outer);
+            root.details.insert(0, (label.into(), text));
+        }
+    }
+    root.skip_cond = true;
+    root.clear_unique();
+    root.inner_unique = inner_unique;
+    for c in &class.fixed {
+        mark_implied_filters(root, &c.added, &c.from);
+    }
+    name_scan_indexes(root, &indexes);
 }
 
 /// A `Join Filter`'s conjuncts: `((x) AND (y))` is `(x)` and `(y)`; one
 /// conjunct is itself.
 pub(crate) fn split_conjuncts(text: &str) -> Vec<String> {
-    let Some(body) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
-        return vec![text.to_string()];
-    };
+    text.strip_prefix('(')
+        .and_then(|t| t.strip_suffix(')'))
+        .and_then(split_top_level_and)
+        .filter(|parts| {
+            parts.len() > 1 && parts.iter().all(|p| p.starts_with('(') && p.ends_with(')'))
+        })
+        .unwrap_or_else(|| vec![text.to_string()])
+}
+
+/// `body` split at each ` AND ` outside its parentheses, its string
+/// literals and its quoted identifiers (a quote inside one is doubled);
+/// `None` where its parentheses do not balance.
+fn split_top_level_and(body: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let (mut depth, mut start) = (0i32, 0usize);
+    let mut quote: Option<u8> = None;
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b' ' if depth == 0 && body[i..].starts_with(" AND ") => {
+        match (quote, bytes[i]) {
+            (Some(q), b) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            (None, b @ (b'\'' | b'"')) => quote = Some(b),
+            (None, b'(') => depth += 1,
+            (None, b')') => depth -= 1,
+            (None, b' ') if depth == 0 && body[i..].starts_with(" AND ") => {
                 parts.push(body[start..i].to_string());
                 i += 5;
                 start = i;
@@ -1659,19 +1822,12 @@ pub(crate) fn split_conjuncts(text: &str) -> Vec<String> {
             _ => {}
         }
         if depth < 0 {
-            return vec![text.to_string()];
+            return None;
         }
         i += 1;
     }
     parts.push(body[start..].to_string());
-    if parts.len() == 1 {
-        return vec![text.to_string()];
-    }
-    if parts.iter().all(|p| p.starts_with('(') && p.ends_with(')')) {
-        parts
-    } else {
-        vec![text.to_string()]
-    }
+    (depth == 0).then_some(parts)
 }
 
 /// `(own op other)` or `(other op own)` as an index scan's `Index Cond`:
@@ -2318,9 +2474,11 @@ pub(crate) fn price_param_nest_loop(
     b_outer: bool,
     param: &crate::scan_estimate::ParamScan,
 ) {
-    // An anti join's outer side is always the preserved one (RP-1295).
+    // An anti join's outer side is always the preserved one (RP-1295), and
+    // a LEFT join's (RP-1317).
     let name = match root.name.as_str() {
         "Hash Join" => "Nested Loop",
+        "Hash Left Join" if !b_outer => "Nested Loop Left Join",
         "Hash Anti Join" if !b_outer => "Nested Loop Anti Join",
         _ => return,
     };
@@ -2522,7 +2680,9 @@ pub(crate) fn render_text(
         }
         if let Some(rows) = actual {
             let loops = n.actual_loops.unwrap_or(1);
-            if options.timing {
+            if loops == 0 {
+                header.push_str(" (never executed)");
+            } else if options.timing {
                 header.push_str(&format!(
                     " (actual time=0.000..0.000 rows={rows} loops={loops})"
                 ));
@@ -3106,6 +3266,114 @@ pub(crate) fn attach_function_scan(root: &mut PlanNode, scan: &Option<String>) {
         *n = PlanNode::new(name.clone());
         n.details = details;
         n.estimate = estimate;
+    }
+}
+
+/// Draw the scan that stands for a `security_barrier` view (RP-1326) as
+/// `set_plan_references` leaves its Subquery Scan, `scan` the estimate of
+/// the subquery's own plan. One given the physical target list
+/// (`use_physical_tlist`) passes every column through and is removed
+/// (`trivial_subqueryscan`), its plan in its place. Under a node that asks
+/// for a small one (`CP_SMALL_TLIST`) -- a Hash, a Sort, a Materialize, or
+/// a hash join of several batches -- it returns only what the join reads,
+/// and stays unless that is every column in order; the join's clause and
+/// sort keys then name the view's column.
+pub(crate) fn draw_barrier_scan(
+    root: &mut PlanNode,
+    side: &secantus_pgplan::BarrierSide,
+    scan: crate::scan_estimate::Estimate,
+) {
+    fn prop<'n>(n: &'n PlanNode, name: &str) -> Option<&'n str> {
+        n.props
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn reads(n: &PlanNode, alias: &str) -> bool {
+        prop(n, "Relation Name").is_some_and(|rel| {
+            let bare = || secantus_pgplan::schemas::split_key(rel).1;
+            prop(n, "Alias").map_or_else(|| bare() == alias, |a| a == alias)
+        })
+    }
+    /// Whether the scan is under `n`, and then whether it is kept.
+    fn place(
+        n: &mut PlanNode,
+        side: &secantus_pgplan::BarrierSide,
+        scan: crate::scan_estimate::Estimate,
+    ) -> Option<bool> {
+        let hash_join = n.name.starts_with("Hash ") && n.name.ends_with("Join");
+        let batches = match n.children.get(1).and_then(|hash| hash.estimate) {
+            Some((_, _, rows, width)) if hash_join => {
+                secantus_pgplan::joincost::hash_table_size(rows, width).1
+            }
+            _ => 1,
+        };
+        let small = matches!(n.name.as_str(), "Hash" | "Sort" | "Materialize") || batches > 1;
+        for i in 0..n.children.len() {
+            if !reads(&n.children[i], &side.alias) {
+                if let Some(kept) = place(&mut n.children[i], side, scan) {
+                    // Nothing proves a subquery's rows unique.
+                    if i == 1 {
+                        n.inner_unique = false;
+                    }
+                    return Some(kept);
+                }
+                continue;
+            }
+            if i == 1 {
+                n.inner_unique = false;
+            }
+            let kept = small && !side.all_in_order;
+            let child = &mut n.children[i];
+            let subquery = child.estimate.replace(scan);
+            if kept {
+                let mut table = std::mem::replace(child, PlanNode::new(""));
+                let rel = prop(&table, "Relation Name")
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(at) = table.props.iter().position(|(k, _)| k == "Alias") {
+                    let (_, alias) = table.props.remove(at);
+                    if let Some(name) = table.name.strip_suffix(&format!(" {alias}")) {
+                        table.name = name.to_string();
+                    }
+                }
+                if side.under != secantus_pgplan::schemas::split_key(&rel).1 {
+                    table.name = format!("{} {}", table.name, side.under);
+                    table.props.push(("Alias".into(), side.under.clone()));
+                }
+                let view = display_alias(&side.view);
+                let shown = secantus_pgplan::scalar::quote_identifier(&view);
+                let mut node = PlanNode::over(format!("Subquery Scan on {shown}"), table);
+                node.props.push(("Alias".into(), view));
+                node.estimate = subquery;
+                *child = node;
+            }
+            return Some(kept);
+        }
+        None
+    }
+    fn rename(n: &mut PlanNode, (view, table): &(String, String)) {
+        for (label, text) in &mut n.details {
+            match label.as_str() {
+                "Sort Key" if text == table => *text = view.clone(),
+                "Hash Cond" | "Merge Cond" | "Join Filter" => {
+                    if let Some((l, r)) = comparison_operands(text) {
+                        if l == *table {
+                            *text = format!("({view} = {r})");
+                        } else if r == *table {
+                            *text = format!("({l} = {view})");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &mut n.children {
+            rename(c, &(view.clone(), table.clone()));
+        }
+    }
+    if place(root, side, scan) == Some(true) {
+        rename(root, &side.key);
     }
 }
 
@@ -3702,6 +3970,40 @@ pub(crate) fn attach_scan_filters(
     }
 }
 
+/// The join clause of a LEFT or anti join whose outer key a WHERE
+/// constant fixes (RP-1495): its two keys, each `alias.column`, and
+/// whether the ON's other conjuncts cost more than an equality.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FixedClause {
+    pub keys: (String, String),
+    pub filters_last: bool,
+}
+
+/// An outer join's clauses in the order PostgreSQL holds them:
+/// `reconsider_outer_join_clauses` throws back the one a constant fixes
+/// before those nothing does, each kept in the ON's order.
+fn fixed_clause_first(cond: &str, fixed: &FixedClause) -> Vec<String> {
+    // A varchar key is compared as text.
+    let bare = |c: &str| c.replace(['(', ')'], "").replace("::text", "");
+    let (l, r) = &fixed.keys;
+    let (one, other) = (format!("{l} = {r}"), format!("{r} = {l}"));
+    let (mut first, rest): (Vec<String>, Vec<String>) =
+        split_conjuncts(cond).into_iter().partition(|c| {
+            let c = bare(c);
+            c == one || c == other
+        });
+    first.extend(rest);
+    first
+}
+
+/// One conjunct as it is, several as `((x) AND (y))`.
+fn and_conjuncts(parts: &[String]) -> String {
+    match parts {
+        [one] => one.clone(),
+        many => format!("({})", many.join(" AND ")),
+    }
+}
+
 /// Put each join's ON condition on its join node (post-order, as
 /// `join_conditions` lists them): `Hash Cond` on a hash join, `Join Filter`
 /// on a nested loop. A hash or merge join whose ON also holds conjuncts
@@ -3732,6 +4034,30 @@ pub(crate) fn attach_join_conds(
             return;
         };
         let split = splits.get(*next).and_then(Option::as_ref);
+        // An outer join whose outer key is fixed (RP-1495): its join
+        // clauses, the fixed one first, after the ON's other conjuncts in
+        // a Join Filter -- distributed before any outer-join clause is --
+        // unless those cost more (`order_qual_clauses`).
+        let ordered = n.fixed_clause.as_ref().and_then(|fixed| {
+            let keys = fixed_clause_first(split.map_or(conds.get(*next)?, |(k, _)| k), fixed);
+            Some(match (split, label) {
+                (Some((_, rest)), "Join Filter") => {
+                    let rest = split_conjuncts(rest);
+                    let all = if fixed.filters_last {
+                        [keys, rest].concat()
+                    } else {
+                        [rest, keys].concat()
+                    };
+                    (and_conjuncts(&all), None)
+                }
+                (Some((_, rest)), _) => (String::new(), Some((and_conjuncts(&keys), rest.clone()))),
+                (None, _) => (and_conjuncts(&keys), None),
+            })
+        });
+        let split = match &ordered {
+            Some((_, split)) => split.as_ref(),
+            None => split,
+        };
         if let (Some((hash, rest)), "Hash Cond" | "Merge Cond") = (split, label) {
             if !n.skip_cond {
                 let c = switched_clauses(n, hash);
@@ -3746,7 +4072,7 @@ pub(crate) fn attach_join_conds(
             *next += 1;
             return;
         }
-        if let Some(c) = conds.get(*next) {
+        if let Some(c) = ordered.as_ref().map(|(c, _)| c).or(conds.get(*next)) {
             if !c.is_empty() && !n.skip_cond {
                 let c = if label == "Join Filter" {
                     joininfo_order(n, c)
@@ -3778,10 +4104,11 @@ pub(crate) fn attach_join_conds(
 /// scan's own class equalities (`class_ranks`, the order
 /// `root->eq_classes` holds them, RP-1101), after its other quals, all in
 /// one `Filter`; with no `class_ranks` it comes last -- but before the
-/// last `costly(alias)` of them, the expression comparisons each costing
-/// more than the equality's one operator, which `order_qual_clauses`'
-/// sort by cost puts after it (RP-1147). A filter that is not a plain AND
-/// of parenthesised conjuncts is left as it is.
+/// first of them whose `cost(alias, text)` is more than the equality's one
+/// operator (an IN list of three, an OR), and before the last
+/// `costly(alias)`, the expression comparisons, whose cost may not be
+/// known: `order_qual_clauses`' sort by cost puts those after it (RP-1147,
+/// RP-1300). A filter whose parentheses do not balance is left as it is.
 /// `(own key column, (alias, key column) whose WHERE fixed the other
 /// key)`: a scan an equivalence class filters by a constant (RP-363).
 pub(crate) type ImpliedFilter = (String, (String, String));
@@ -3799,12 +4126,60 @@ type LeafFilters = (
 /// alias, its column and its text.
 type ClassCond = (String, String, String);
 
+///
+/// A scan may take several classes' constants (RP-1320), and fix one class
+/// while another adds it a filter: each class is placed in turn, by the key
+/// whose WHERE fixed it, over the filters the one before left.
 pub(crate) fn apply_implied_filters(
     root: &mut PlanNode,
     index_columns: &dyn Fn(&str) -> Vec<String>,
     class_ranks: &[Vec<(String, String)>],
     costly: &dyn Fn(&str) -> usize,
+    cost: &dyn Fn(&str, &str) -> Option<f64>,
 ) {
+    fn first_class(n: &PlanNode) -> Option<(String, String)> {
+        match n.implied_filters.first() {
+            Some((_, from)) => Some(from.clone()),
+            None => n.children.iter().find_map(first_class),
+        }
+    }
+    while let Some(from) = first_class(root) {
+        apply_class_filter(root, &from, index_columns, class_ranks, costly, cost);
+    }
+}
+
+/// [`apply_implied_filters`] of the class whose constant `class_from`'s
+/// WHERE wrote, taken off every node's `implied_filters`.
+fn apply_class_filter(
+    root: &mut PlanNode,
+    class_from: &(String, String),
+    index_columns: &dyn Fn(&str) -> Vec<String>,
+    class_ranks: &[Vec<(String, String)>],
+    costly: &dyn Fn(&str) -> usize,
+    cost: &dyn Fn(&str, &str) -> Option<f64>,
+) {
+    // The class's filters, taken off the nodes: a scan no class text is
+    // found for is left as it is, and never looked at again.
+    fn take(n: &mut PlanNode, from: &(String, String), out: &mut Vec<(String, ImpliedFilter)>) {
+        let alias = n
+            .props
+            .iter()
+            .find(|(k, _)| k == "Alias")
+            .or_else(|| n.props.iter().find(|(k, _)| k == "Relation Name"))
+            .map(|(_, v)| v.clone());
+        n.implied_filters.retain(|f| {
+            let own = f.1 == *from;
+            if let (true, Some(alias)) = (own, &alias) {
+                out.push((alias.clone(), f.clone()));
+            }
+            !own
+        });
+        for c in &mut n.children {
+            take(c, from, out);
+        }
+    }
+    let mut taken = Vec::new();
+    take(root, class_from, &mut taken);
     // `(col = constant)`'s constant, its closing parenthesis kept, and the
     // column as its class holds it: bare, or a varchar's `(col)::text`.
     // `col = ANY (...)` is no equality to a constant (an IN list is a
@@ -3891,15 +4266,15 @@ pub(crate) fn apply_implied_filters(
                 .starts_with(|c: char| c.is_ascii_digit());
         (literal && !lhs.contains(" = ")).then(|| format!("({col} = {lhs})"))
     }
-    // The conjuncts of a printed Filter, each parenthesised.
+    // The conjuncts of a printed Filter. An AND list is parenthesised as a
+    // whole; a conjunct of it need not be (a boolean column).
     fn conjuncts(text: &str) -> Option<Vec<String>> {
-        if let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-            if inner.starts_with('(') && inner.ends_with(')') && inner.contains(") AND (") {
-                return Some(inner.split(" AND ").map(str::to_string).collect());
-            }
-        }
-        (text.starts_with('(') && text.ends_with(')') && !text.contains(" AND "))
-            .then(|| vec![text.to_string()])
+        let list = text
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+            .and_then(split_top_level_and)
+            .filter(|parts| parts.len() > 1);
+        list.or_else(|| split_top_level_and(text).filter(|parts| parts.len() == 1))
     }
     fn render(parts: &[String]) -> String {
         if parts.len() == 1 {
@@ -3927,8 +4302,13 @@ pub(crate) fn apply_implied_filters(
         }
     }
     let mut found: Vec<LeafFilters> = Vec::new();
-    fn collect(n: &PlanNode, out: &mut Vec<LeafFilters>) {
+    fn collect(n: &PlanNode, taken: &[(String, ImpliedFilter)], out: &mut Vec<LeafFilters>) {
         if is_leaf(n) {
+            let alias = alias_of(n);
+            let implied = taken
+                .iter()
+                .find(|(a, _)| Some(a) == alias.as_ref())
+                .map(|(_, f)| f.clone());
             let filter = n
                 .details
                 .iter()
@@ -3937,14 +4317,14 @@ pub(crate) fn apply_implied_filters(
             let cond = index_node(n)
                 .and_then(|n| n.details.iter().find(|(k, _)| k == "Index Cond"))
                 .map(|(_, v)| v.clone());
-            out.push((alias_of(n), n.implied_filter.clone(), filter, cond));
+            out.push((alias, implied, filter, cond));
             return;
         }
         for c in &n.children {
-            collect(c, out);
+            collect(c, taken, out);
         }
     }
-    collect(root, &mut found);
+    collect(root, &taken, &mut found);
     // The new Filter text for each alias.
     let mut texts: Vec<(String, String)> = Vec::new();
     let mut conds: Vec<ClassCond> = Vec::new();
@@ -4026,8 +4406,13 @@ pub(crate) fn apply_implied_filters(
         }
         // The generated equality is appended after the scan's own quals,
         // then sorted by cost, stably: it precedes each that costs more
-        // than its one operator, the costliest at the end (RP-1147).
-        let cheap = own.len().saturating_sub(costly(alias));
+        // than its one operator, the costliest at the end (RP-1147,
+        // RP-1300).
+        let cheap = own
+            .iter()
+            .position(|q| cost(alias, q).is_some_and(|c| c > 1.0))
+            .unwrap_or(own.len())
+            .min(own.len().saturating_sub(costly(alias)));
         let at = place(&own, alias, own_col, None).map_or(cheap, |i| i.min(cheap));
         own.insert(at, generated);
         texts.push((alias.clone(), render(&own)));
@@ -4108,7 +4493,6 @@ pub(crate) fn apply_implied_filters(
                     }
                 }
             }
-            n.implied_filter = None;
             return;
         }
         for c in &mut n.children {
@@ -4211,7 +4595,7 @@ pub(crate) fn mark_implied_filters(
             .or_else(|| root.props.iter().find(|(k, _)| k == "Relation Name"))
             .map(|(_, v)| v.clone());
         if let Some((_, col)) = implied.iter().find(|(a, _)| Some(a) == alias.as_ref()) {
-            root.implied_filter = Some((col.clone(), from.clone()));
+            root.implied_filters.push((col.clone(), from.clone()));
         }
         return;
     }
@@ -4316,7 +4700,7 @@ pub(crate) fn attach_join_where(
     // Per home: its conjuncts' texts, and each with its column.
     type Home<'q> = (Place, Vec<&'q String>, Vec<(String, Option<String>)>);
     let mut homes: Vec<Home<'_>> = Vec::new();
-    for (text, home, column, rels) in quals {
+    for (text, home, column, rels, _) in quals {
         let place = match home {
             Some(rel) => Place::Scan(rel.clone()),
             None => {
@@ -4389,22 +4773,23 @@ pub(crate) fn attach_join_where(
 }
 
 #[cfg(test)]
-mod class_join_filter_tests {
-    use super::class_join_filter;
+mod class_join_cond_tests {
+    use super::class_join_cond;
 
-    /// A further ON equality is printed outer side first, several joined
-    /// by AND in ON order (RP-1138).
+    /// A further ON equality is printed left side first, or right side
+    /// first for a hash or merge join with that side outer, several joined
+    /// by AND in ON order (RP-1138, RP-1673).
     #[test]
-    fn the_outer_side_is_first() {
+    fn the_operands_follow_the_side_asked_for() {
         let one = [("e.b".to_string(), "k.b".to_string())];
-        assert_eq!(class_join_filter(&one, false), "(e.b = k.b)");
-        assert_eq!(class_join_filter(&one, true), "(k.b = e.b)");
+        assert_eq!(class_join_cond(&one, false), "(e.b = k.b)");
+        assert_eq!(class_join_cond(&one, true), "(k.b = e.b)");
         let two = [
             ("e.b".to_string(), "k.b".to_string()),
             ("e.c".to_string(), "k.c".to_string()),
         ];
         assert_eq!(
-            class_join_filter(&two, false),
+            class_join_cond(&two, false),
             "((e.b = k.b) AND (e.c = k.c))"
         );
     }
@@ -4594,7 +4979,10 @@ mod join_type_tests {
             if let Some(f) = filter {
                 n.details.push(("Filter".into(), f.into()));
             }
-            n.implied_filter = implied.map(|(c, f)| (c.into(), (f.into(), "b".into())));
+            n.implied_filters = implied
+                .map(|(c, f)| (c.into(), (f.into(), "b".into())))
+                .into_iter()
+                .collect();
             n
         };
         let mut root = PlanNode::new("Nested Loop");
@@ -4602,7 +4990,7 @@ mod join_type_tests {
             .push(scan("e", Some("(b = 'v2'::text)"), None));
         root.children
             .push(scan("k", Some("(a < 500)"), Some(("c", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0, &|_, _| None);
         assert_eq!(
             root.children[1].details,
             vec![(
@@ -4614,8 +5002,36 @@ mod join_type_tests {
         root.children
             .push(scan("e", Some("(b = 'v2'::text)"), None));
         root.children.push(scan("k", None, Some(("b", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0, &|_, _| None);
         assert_eq!(root.children[1].details[0].1, "(b = 'v2'::text)");
+    }
+
+    /// A scan that fixes one class and takes another's constant holds
+    /// both, in the classes' order, and so does the other scan (RP-1320).
+    #[test]
+    fn implied_filters_of_two_classes() {
+        let var = |a: &str, c: &str| (a.to_string(), c.to_string());
+        let scan = |alias: &str, filter: &str, implied: (&str, (String, String))| {
+            let mut n = PlanNode::new(format!("Seq Scan on {alias}"));
+            n.props.push(("Relation Name".into(), alias.into()));
+            n.details.push(("Filter".into(), filter.into()));
+            n.implied_filters = vec![(implied.0.into(), implied.1)];
+            n
+        };
+        let ranks = vec![
+            vec![var("e", "a"), var("k", "a")],
+            vec![var("e", "b"), var("k", "b")],
+        ];
+        let mut root = PlanNode::new("Nested Loop");
+        root.children
+            .push(scan("e", "(a = 3)", ("b", var("k", "b"))));
+        root.children
+            .push(scan("k", "(b = 'v3'::text)", ("a", var("e", "a"))));
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0, &|_, _| None);
+        for n in &root.children {
+            assert_eq!(n.details[0].1, "((a = 3) AND (b = 'v3'::text))");
+            assert!(n.implied_filters.is_empty());
+        }
     }
 
     /// The class's equality takes its class's place among each scan's
@@ -4630,7 +5046,10 @@ mod join_type_tests {
             if let Some(f) = filter {
                 n.details.push(("Filter".into(), f.into()));
             }
-            n.implied_filter = implied.map(|(c, f)| (c.into(), (f.into(), "a".into())));
+            n.implied_filters = implied
+                .map(|(c, f)| (c.into(), (f.into(), "a".into())))
+                .into_iter()
+                .collect();
             n
         };
         let var = |a: &str, c: &str| (a.to_string(), c.to_string());
@@ -4644,7 +5063,7 @@ mod join_type_tests {
         root.children
             .push(scan("e", Some("((b = 'v3'::text) AND (a = 3))"), None));
         root.children.push(scan("k", None, Some(("a", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0, &|_, _| None);
         assert_eq!(
             root.children[0].details[0].1,
             "((a = 3) AND (b = 'v3'::text))"
@@ -4658,7 +5077,7 @@ mod join_type_tests {
             Some("((b > 'a'::text) AND (b = 'v3'::text))"),
             Some(("a", "e")),
         ));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0, &|_, _| None);
         assert_eq!(
             root.children[1].details[0].1,
             "((b > 'a'::text) AND (a = 3) AND (b = 'v3'::text))"
@@ -4669,7 +5088,7 @@ mod join_type_tests {
         root.children
             .push(scan("e", Some("((a = 3) AND (b = 'v3'::text))"), None));
         root.children.push(scan("k", None, Some(("a", "e"))));
-        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &ranks, &|_| 0, &|_, _| None);
         assert_eq!(
             root.children[0].details[0].1,
             "((b = 'v3'::text) AND (a = 3))"
@@ -4686,7 +5105,7 @@ mod join_type_tests {
         let mut k = PlanNode::new("Index Scan using k_pkey on k");
         k.props.push(("Relation Name".into(), "k".into()));
         k.details.push(("Filter".into(), "(b <> 'x'::text)".into()));
-        k.implied_filter = Some(("a".into(), ("e".into(), "a".into())));
+        k.implied_filters = vec![("a".into(), ("e".into(), "a".into()))];
         let mut root = PlanNode::new("Nested Loop");
         root.children.push(e);
         root.children.push(k);
@@ -4701,6 +5120,7 @@ mod join_type_tests {
             },
             &[],
             &|_| 0,
+            &|_, _| None,
         );
         assert_eq!(
             root.children[1].details,
@@ -4736,11 +5156,11 @@ mod join_type_tests {
             let mut root = PlanNode::new("Nested Loop Left Join");
             root.children = vec![outer, inner];
             let columns = |_: &str| vec!["a".to_string(), "b".to_string()];
-            apply_implied_filters(&mut root, &columns, &[], &|_| 0);
+            apply_implied_filters(&mut root, &columns, &[], &|_| 0, &|_, _| None);
             root
         };
         let mut c = bitmap("(b = 'v3'::text)", "(b = 'v3'::text)");
-        c.implied_filter = Some(("a".into(), ("e".into(), "a".into())));
+        c.implied_filters = vec![("a".into(), ("e".into(), "a".into()))];
         let root = apply(seq(Some("(a = 3)")), c);
         let both = "((a = 3) AND (b = 'v3'::text))".to_string();
         let c = &root.children[1];
@@ -4750,7 +5170,7 @@ mod join_type_tests {
             vec![("Index Cond".to_string(), both)]
         );
         let mut e = seq(None);
-        e.implied_filter = Some(("a".into(), ("c".into(), "a".into())));
+        e.implied_filters = vec![("a".into(), ("c".into(), "a".into()))];
         let root = apply(bitmap("(3 = a)", "(a = 3)"), e);
         assert_eq!(
             root.children[1].details,
@@ -4774,10 +5194,10 @@ mod join_type_tests {
             ("((a = ANY ('{3,4}'::integer[])) AND (a = 3))", "(a = 3)"),
         ] {
             let mut k = scan("k", None);
-            k.implied_filter = Some(("a".into(), ("e".into(), "a".into())));
+            k.implied_filters = vec![("a".into(), ("e".into(), "a".into()))];
             let mut root = PlanNode::new("Nested Loop");
             root.children = vec![scan("e", Some(written)), k];
-            apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
+            apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0, &|_, _| None);
             let filter = |f: &str| vec![("Filter".to_string(), f.to_string())];
             assert_eq!(root.children[0].details, filter(written));
             assert_eq!(root.children[1].details, filter(implied));
@@ -4798,13 +5218,17 @@ mod join_type_tests {
             "Filter".into(),
             "((b ~~ 'v%'::text) AND (length(b) > 1))".into(),
         ));
-        e.implied_filter = Some(("a".into(), ("k".into(), "a".into())));
+        e.implied_filters = vec![("a".into(), ("k".into(), "a".into()))];
         let mut root = PlanNode::new("Nested Loop");
         root.children.push(e);
         root.children.push(k);
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|alias| {
-            usize::from(alias == "e")
-        });
+        apply_implied_filters(
+            &mut root,
+            &|_| Vec::new(),
+            &[],
+            &|alias| usize::from(alias == "e"),
+            &|_, _| None,
+        );
         assert_eq!(
             root.children[0].details,
             vec![(
@@ -4812,6 +5236,64 @@ mod join_type_tests {
                 "((b ~~ 'v%'::text) AND (a = 3) AND (length(b) > 1))".to_string()
             )]
         );
+    }
+
+    /// It goes before the first conjunct costing more than its one
+    /// operator (RP-1300), each conjunct taken whole: an AND inside an OR
+    /// or a literal does not end one.
+    #[test]
+    fn implied_constant_before_a_costlier_conjunct() {
+        let or = "((b = 'v3'::text) OR ((b > 'v5'::text) AND (c = 'w1'::text)))";
+        let list = "(b = ANY ('{\"x) AND (y\",v3,v5}'::text[]))";
+        for (filter, costs, expected) in [
+            (
+                format!("((b <> 'v9'::text) AND {list})"),
+                vec![("(b <> 'v9'::text)", 1.0), (list, 1.5)],
+                format!("((b <> 'v9'::text) AND (a = 3) AND {list})"),
+            ),
+            (
+                or.to_string(),
+                vec![(or, 3.0)],
+                format!("((a = 3) AND {or})"),
+            ),
+            // A boolean column is a conjunct with no parentheses.
+            (
+                "d".to_string(),
+                vec![("d", 0.0)],
+                "(d AND (a = 3))".to_string(),
+            ),
+            (
+                format!("(d AND {or})"),
+                vec![("d", 0.0), (or, 3.0)],
+                format!("(d AND (a = 3) AND {or})"),
+            ),
+            // Two elements cost the equality's one operator: a tie keeps
+            // the equality, added last, behind it.
+            (
+                list.to_string(),
+                vec![(list, 1.0)],
+                format!("({list} AND (a = 3))"),
+            ),
+        ] {
+            let mut k = PlanNode::new("Index Scan using k_pkey on k");
+            k.props.push(("Relation Name".into(), "k".into()));
+            k.details.push(("Index Cond".into(), "(a = 3)".into()));
+            let mut e = PlanNode::new("Seq Scan on e");
+            e.props.push(("Relation Name".into(), "e".into()));
+            e.details.push(("Filter".into(), filter));
+            e.implied_filters = vec![("a".into(), ("k".into(), "a".into()))];
+            let mut root = PlanNode::new("Nested Loop");
+            root.children.push(e);
+            root.children.push(k);
+            apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0, &|alias, text| {
+                assert_eq!(alias, "e");
+                costs.iter().find(|(t, _)| *t == text).map(|(_, c)| *c)
+            });
+            assert_eq!(
+                root.children[0].details,
+                vec![("Filter".to_string(), expected)]
+            );
+        }
     }
 
     /// The class's constant taken from the fixing side's `Index Cond`
@@ -4823,11 +5305,11 @@ mod join_type_tests {
         k.details.push(("Index Cond".into(), "(a = 3)".into()));
         let mut e = PlanNode::new("Seq Scan on e");
         e.props.push(("Relation Name".into(), "e".into()));
-        e.implied_filter = Some(("a".into(), ("k".into(), "a".into())));
+        e.implied_filters = vec![("a".into(), ("k".into(), "a".into()))];
         let mut root = PlanNode::new("Nested Loop");
         root.children.push(e);
         root.children.push(k);
-        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0);
+        apply_implied_filters(&mut root, &|_| Vec::new(), &[], &|_| 0, &|_, _| None);
         assert_eq!(
             root.children[0].details,
             vec![("Filter".to_string(), "(a = 3)".to_string())]
@@ -4885,6 +5367,7 @@ mod join_type_tests {
             },
             &[],
             &|_| 0,
+            &|_, _| None,
         );
         assert_eq!(top.name, "Nested Loop");
         assert!(top.skip_cond && top.children[0].skip_cond);
@@ -5151,6 +5634,57 @@ mod join_type_tests {
         assert_eq!(root.details[0].1, on);
     }
 
+    /// A LEFT join's clause whose outer key is fixed comes before its other
+    /// equalities, and in a nested loop's `Join Filter` after the ON's
+    /// other conjuncts, unless those cost more (RP-1495).
+    #[test]
+    fn a_fixed_clause_orders_an_outer_joins_conditions() {
+        let keys = "((e.b = k.b) AND (k.a = e.a))".to_string();
+        let filter = "(e.b < k.b)".to_string();
+        let on = "((e.b = k.b) AND (e.b < k.b) AND (k.a = e.a))".to_string();
+        let split = Some((keys.clone(), filter.clone()));
+        let details = |name: &str, split: &Option<(String, String)>, filters_last| {
+            let mut root = PlanNode::new(name);
+            root.fixed_clause = Some(FixedClause {
+                keys: ("e.a".into(), "k.a".into()),
+                filters_last,
+            });
+            let cond = if split.is_some() { &on } else { &keys };
+            attach_join_conds(
+                &mut root,
+                std::slice::from_ref(cond),
+                std::slice::from_ref(split),
+            );
+            root.details
+        };
+        let line = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            details("Nested Loop Left Join", &None, false),
+            [line("Join Filter", "((k.a = e.a) AND (e.b = k.b))")]
+        );
+        assert_eq!(
+            details("Nested Loop Anti Join", &split, false),
+            [line(
+                "Join Filter",
+                "((e.b < k.b) AND (k.a = e.a) AND (e.b = k.b))"
+            )]
+        );
+        assert_eq!(
+            details("Nested Loop Left Join", &split, true),
+            [line(
+                "Join Filter",
+                "((k.a = e.a) AND (e.b = k.b) AND (e.b < k.b))"
+            )]
+        );
+        assert_eq!(
+            details("Hash Left Join", &split, false),
+            [
+                line("Hash Cond", "((k.a = e.a) AND (e.b = k.b))"),
+                line("Join Filter", "(e.b < k.b)"),
+            ]
+        );
+    }
+
     /// An ON split into its join clauses and its join filter gives a merge
     /// join its clauses as any `Merge Cond` prints them, an expression
     /// operand the Sort's projected value (RP-1240); a hash join's
@@ -5349,7 +5883,7 @@ mod join_type_tests {
             root
         };
         let mut root = plan("(a = 3)");
-        assert!(attach_verbose_class_loop(&mut root, &v));
+        assert!(attach_verbose_class_join(&mut root, &v));
         assert_eq!(root.details, vec![pair("Output", "e.b")]);
         assert_eq!(root.children[0].name, "Seq Scan on public.e");
         assert_eq!(
@@ -5369,7 +5903,7 @@ mod join_type_tests {
         );
         let mut other = plan("(a = e.a)");
         let before = other.clone();
-        assert!(!attach_verbose_class_loop(&mut other, &v));
+        assert!(!attach_verbose_class_join(&mut other, &v));
         assert_eq!(other.name, before.name);
         assert_eq!(other.children[0].name, before.children[0].name);
     }
@@ -5395,6 +5929,51 @@ mod join_type_tests {
 /// `alias`, as a range table of more than one relation prints it
 /// (`show_sort_group_keys`'s `useprefix`; a join removed, RP-1060).
 pub(crate) fn qualify_group_keys(n: &mut PlanNode, alias: &str) {
+    qualify_node_keys(n, alias);
+    for c in &mut n.children {
+        qualify_group_keys(c, alias);
+    }
+}
+
+/// The name a scan's columns are prefixed by: its alias, else its
+/// relation's (`Seq Scan on k kk`, `Index Scan using k_pkey on k`, `CTE
+/// Scan on c x`). `None` for a node that is no scan of one relation.
+fn scan_refname(n: &PlanNode) -> Option<String> {
+    if !n.children.is_empty() && !n.name.starts_with("Subquery Scan on ") {
+        return None;
+    }
+    let (kind, target) = n.name.split_once(" on ")?;
+    if !kind.contains("Scan") {
+        return None;
+    }
+    target.split(' ').next_back().map(str::to_string)
+}
+
+/// Each `Sort Key` and `Group Key` of the tree that is bare columns,
+/// qualified by the one scan below its node, as a plan with a CTE that is
+/// not inlined prints them (RP-1331): the CTE's range table entry, and its
+/// body's, make the range table longer than one (`show_sort_group_keys`'s
+/// `useprefix`). A node over more than one scan is a join's, whose keys
+/// are qualified already.
+pub(crate) fn qualify_keys_by_scan(n: &mut PlanNode) {
+    fn scans(n: &PlanNode, out: &mut Vec<String>) {
+        match scan_refname(n) {
+            Some(name) => out.push(name),
+            None => n.children.iter().for_each(|c| scans(c, out)),
+        }
+    }
+    let mut below = Vec::new();
+    n.children.iter().for_each(|c| scans(c, &mut below));
+    if let [alias] = below.as_slice() {
+        qualify_node_keys(n, alias);
+    }
+    for c in n.children.iter_mut().chain(&mut n.init_plans) {
+        qualify_keys_by_scan(c);
+    }
+}
+
+/// [`qualify_group_keys`] for one node.
+fn qualify_node_keys(n: &mut PlanNode, alias: &str) {
     let bare = |k: &str| {
         !k.is_empty()
             && k.chars()
@@ -5421,9 +6000,6 @@ pub(crate) fn qualify_group_keys(n: &mut PlanNode, alias: &str) {
                     .join(", ");
             }
         }
-    }
-    for c in &mut n.children {
-        qualify_group_keys(c, alias);
     }
 }
 
@@ -5613,6 +6189,9 @@ pub(crate) fn attach_verbose_join(
     for _ in 0..above {
         join_node = &mut join_node.children[0];
     }
+    if v.right && !join_node.name.starts_with("Nested Loop") {
+        return;
+    }
     attach_verbose_join_node(join_node, v);
     if join_node.details.first().map(|(k, _)| k.as_str()) != Some("Output") {
         return;
@@ -5625,7 +6204,7 @@ pub(crate) fn attach_verbose_join(
 }
 
 fn attach_verbose_join_node(root: &mut PlanNode, v: &secantus_pgplan::ruleutils::VerboseJoin) {
-    if attach_verbose_left_fixed(root, v) {
+    if attach_verbose_class_join(root, v) {
         return;
     }
     if root.name.starts_with("Merge ") {
@@ -5943,7 +6522,7 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         attach_verbose_materialized_loop(root, v);
         return;
     }
-    if attach_verbose_class_loop(root, v) {
+    if attach_verbose_plain_loop(root, v) {
         return;
     }
     if !root.details.is_empty() || root.children.len() != 2 {
@@ -5964,14 +6543,22 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         return;
     }
     // A scan prints a `Filter` exactly when its relation has WHERE
-    // conjuncts, and nothing else but the inner scan's `Index Cond`.
+    // conjuncts, and nothing else but the inner scan's `Index Cond`, or
+    // the outer's own, whose quals are then all its relation's (RP-1317).
     let filter_ok = |n: &PlanNode, r: &secantus_pgplan::ruleutils::VerboseRel| {
         n.details.iter().filter(|(k, _)| k == "Filter").count() == usize::from(!r.quals.is_empty())
     };
     let outer = &root.children[0];
-    if !filter_ok(outer, &v.rels[o]) || outer.details.iter().any(|(k, _)| k != "Filter") {
+    let outer_quals = if outer.details.iter().any(|(k, _)| k == "Index Cond") {
+        match all_scan_quals(outer, &v.rels[o].quals) {
+            Some(texts) => Some(texts),
+            None => return,
+        }
+    } else if !filter_ok(outer, &v.rels[o]) || outer.details.iter().any(|(k, _)| k != "Filter") {
         return;
-    }
+    } else {
+        None
+    };
     // The inner scan's `Index Cond: (<its column> <op> <outer ref>)`, and
     // beside it, ANDed, each WHERE conjunct on the index's key
     // (`((a = e.a) AND (a < 2000))`, RP-978).
@@ -6091,13 +6678,21 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         }
     }
     root.children[1].details[at].1 = cond;
+    let indexed_outer = outer_quals.is_some();
+    for ((_, text), full) in root.children[0]
+        .details
+        .iter_mut()
+        .zip(outer_quals.into_iter().flatten())
+    {
+        *text = full;
+    }
     for ((n, idx), out) in [(0usize, o), (1, i)].into_iter().zip(outputs) {
         let r = &v.rels[idx];
         let node = &mut root.children[n];
         let cut = node.name.len() - r.plain.len();
         node.name = format!("{}{}", &node.name[..cut], r.relation);
         for (k, value) in &mut node.details {
-            if k == "Filter" {
+            if k == "Filter" && !(n == 0 && indexed_outer) {
                 let join = if n == 1 { r.join_quals.as_slice() } else { &[] };
                 for (bare, qualified) in r.quals.iter().chain(join) {
                     if value == bare {
@@ -6172,6 +6767,18 @@ fn class_scan_quals(
     Some((out, class))
 }
 
+/// A scan's details, prefixed, where they hold `quals`, its relation's
+/// WHERE conjuncts (plain, prefixed), each once and nothing else.
+fn all_scan_quals(n: &PlanNode, quals: &[(String, String)]) -> Option<Vec<String>> {
+    let printed: usize = n
+        .details
+        .iter()
+        .map(|(_, t)| printed_conjuncts(t).len())
+        .sum();
+    let (texts, _) = class_scan_quals(n, quals, &[])?;
+    (printed == quals.len()).then_some(texts)
+}
+
 /// A scan's physical target list (`use_physical_tlist`): its table's
 /// columns, or an Index Only Scan's index columns (a one-column primary
 /// key only, `pkey` its index and column).
@@ -6241,22 +6848,32 @@ fn verbose_class_scan(
     true
 }
 
-/// `EXPLAIN VERBOSE` of a two-relation LEFT join whose WHERE fixes its
-/// outer key (RP-1149), its nullable side's scan holding the constant the
-/// key's class gives it: a nested loop, its ON the `Join Filter`, or a hash
-/// join on it, either side hashed. A scan under a Materialize or a Hash
-/// returns only the columns the join needs (`CP_SMALL_TLIST`), any other
-/// its physical target list. `false`, the plan untouched, for any other.
-fn attach_verbose_left_fixed(
+/// `EXPLAIN VERBOSE` of a two-relation join a WHERE constant on a join key
+/// fixes, each scan holding the constants the keys' classes give it: an
+/// inner join's Nested Loop with no join clause (RP-1065, RP-966) or with
+/// its further ON equalities as the `Join Filter`, or its hash or merge
+/// join on those (RP-1320); a LEFT join's nested loop or hash join on its
+/// ON, either side hashed (RP-1149). A scan under a Materialize, a Hash or
+/// a Sort returns only the columns the join needs (`CP_SMALL_TLIST`), any
+/// other its physical target list (an Index Only Scan its index's), and
+/// prints its own WHERE conjuncts and its classes' equalities prefixed.
+/// `false`, the plan untouched, for any other.
+fn attach_verbose_class_join(
     root: &mut PlanNode,
     v: &secantus_pgplan::ruleutils::VerboseJoin,
 ) -> bool {
     let label = match root.name.as_str() {
-        "Nested Loop Left Join" => "Join Filter",
-        "Hash Left Join" | "Hash Right Join" => "Hash Cond",
+        "Nested Loop" | "Nested Loop Left Join" => "Join Filter",
+        "Hash Join" | "Hash Left Join" | "Hash Right Join" => "Hash Cond",
+        "Merge Join" => "Merge Cond",
         _ => return false,
     };
-    if !matches!(root.details.as_slice(), [(k, _)] if k == label)
+    let clauses = match root.details.as_slice() {
+        [] => root.name == "Nested Loop",
+        [(k, _)] => k == label,
+        _ => false,
+    };
+    if !clauses
         || root.children.len() != 2
         || v.join_filter
         || !v.all_equal
@@ -6265,23 +6882,33 @@ fn attach_verbose_left_fixed(
     {
         return false;
     }
-    let mut drawn = root.clone();
-    let mut used = Vec::new();
-    for child in &mut drawn.children {
-        let narrow = matches!(child.name.as_str(), "Materialize" | "Hash");
-        if narrow && (child.children.len() != 1 || !child.details.is_empty()) {
-            return false;
-        }
-        let mut scan = if narrow {
-            child.children[0].clone()
-        } else {
-            child.clone()
+    // The scan under `n`, and every node above it printed as returning
+    // what the join needs.
+    fn draw(
+        n: &mut PlanNode,
+        narrowed: bool,
+        v: &secantus_pgplan::ruleutils::VerboseJoin,
+        used: &mut Vec<usize>,
+    ) -> Option<usize> {
+        let narrows = match n.name.as_str() {
+            "Materialize" | "Hash" => n.details.is_empty(),
+            "Sort" => matches!(n.details.as_slice(), [(k, _)] if k == "Sort Key"),
+            _ => false,
         };
-        let Some(at) = (0..2).find(|&i| {
+        if narrows {
+            let [child] = n.children.as_mut_slice() else {
+                return None;
+            };
+            let at = draw(child, true, v, used)?;
+            let needed = v.rels[at].needed.join(", ");
+            n.details.insert(0, ("Output".into(), needed));
+            return Some(at);
+        }
+        let at = (0..2).find(|&i| {
             let r = &v.rels[i];
             !used.contains(&i)
                 && verbose_class_scan(
-                    &mut scan,
+                    n,
                     &r.plain,
                     &r.relation,
                     &r.columns,
@@ -6289,70 +6916,20 @@ fn attach_verbose_left_fixed(
                     &r.quals,
                     &r.class_quals,
                 )
-        }) else {
-            return false;
-        };
+        })?;
         used.push(at);
-        if narrow {
-            let needed = v.rels[at].needed.join(", ");
-            // An Index Only Scan returns its index's columns all the same.
-            if !scan.name.starts_with("Index Only Scan ") {
-                scan.details[0].1.clone_from(&needed);
-            }
-            child.details.insert(0, ("Output".into(), needed));
-            child.children[0] = scan;
-        } else {
-            *child = scan;
+        // An Index Only Scan returns its index's columns all the same.
+        if narrowed && !n.name.starts_with("Index Only Scan ") {
+            n.details[0].1 = v.rels[at].needed.join(", ");
         }
-    }
-    drawn
-        .details
-        .insert(0, ("Output".into(), v.output.join(", ")));
-    *root = drawn;
-    true
-}
-
-/// `EXPLAIN VERBOSE` of a two-relation Nested Loop with no join clause,
-/// a WHERE constant on one ON key having fixed the ON's equivalence class
-/// (RP-1065, RP-966): each scan returns its physical target list (an
-/// Index Only Scan its index's), and prints its own WHERE conjuncts and
-/// the class's equality on its key prefixed, as PostgreSQL 15.20 prints
-/// `Filter: (e.a = 3)` over `Index Cond: (k.a = 3)`. `false` when the
-/// loop is not that plan, which is then left to the other shapes.
-fn attach_verbose_class_loop(
-    root: &mut PlanNode,
-    v: &secantus_pgplan::ruleutils::VerboseJoin,
-) -> bool {
-    if root.name != "Nested Loop"
-        || !root.details.is_empty()
-        || root.children.len() != 2
-        || v.join_filter
-        || !v.all_equal
-        || v.expr_on
-        || v.rels.iter().all(|r| r.class_quals.is_empty())
-    {
-        return false;
+        Some(at)
     }
     let mut drawn = root.clone();
     let mut used = Vec::new();
     for child in &mut drawn.children {
-        let Some(at) = (0..2).find(|&i| {
-            !used.contains(&i) && {
-                let r = &v.rels[i];
-                verbose_class_scan(
-                    child,
-                    &r.plain,
-                    &r.relation,
-                    &r.columns,
-                    &r.pkey,
-                    &r.quals,
-                    &r.class_quals,
-                )
-            }
-        }) else {
+        if draw(child, false, v, &mut used).is_none() {
             return false;
-        };
-        used.push(at);
+        }
     }
     drawn
         .details
@@ -6429,6 +7006,58 @@ fn attach_verbose_class_chain(
         return false;
     }
     drawn.details[0].1 = c.output.join(", ");
+    *root = drawn;
+    true
+}
+
+/// `EXPLAIN VERBOSE` of a two-relation nested loop over two scans, the ON
+/// its `Join Filter` (RP-1317): with no Materialize between them both
+/// return their physical target list (`create_nestloop_plan` asks nothing
+/// of either), as PostgreSQL 15.20 prints them. `false`, the plan
+/// untouched, for any other.
+fn attach_verbose_plain_loop(
+    root: &mut PlanNode,
+    v: &secantus_pgplan::ruleutils::VerboseJoin,
+) -> bool {
+    if !matches!(root.details.as_slice(), [(k, _)] if k == "Join Filter")
+        || root.children.len() != 2
+        || v.join_filter
+        || v.expr_on
+    {
+        return false;
+    }
+    let mut drawn = root.clone();
+    let mut used = Vec::new();
+    for scan in &mut drawn.children {
+        if !is_scan_name(&scan.name) || !scan.children.is_empty() {
+            return false;
+        }
+        let Some(at) = v
+            .rels
+            .iter()
+            .position(|r| scan.name.ends_with(&format!(" on {}", r.plain)))
+            .filter(|at| !used.contains(at))
+        else {
+            return false;
+        };
+        used.push(at);
+        let r = &v.rels[at];
+        let (Some(texts), Some(output)) = (
+            all_scan_quals(scan, &r.quals),
+            physical_output(scan, &r.pkey, &r.columns),
+        ) else {
+            return false;
+        };
+        let cut = scan.name.len() - r.plain.len();
+        scan.name = format!("{}{}", &scan.name[..cut], r.relation);
+        for ((_, text), full) in scan.details.iter_mut().zip(texts) {
+            *text = full;
+        }
+        scan.details.insert(0, ("Output".into(), output));
+    }
+    drawn
+        .details
+        .insert(0, ("Output".into(), v.output.join(", ")));
     *root = drawn;
     true
 }
@@ -6957,6 +7586,7 @@ mod heap_fetches_tests {
             scan_in_lengths: Vec::new(),
             scan_array_quals: None,
             scan_patterns: Vec::new(),
+            bpchar_bounds: Vec::new(),
             scan_expr_quals: None,
             join_expr_quals: Vec::new(),
             scan_array_cmp_filter: None,
@@ -6971,6 +7601,7 @@ mod heap_fetches_tests {
             dummy_relation: false,
             semi_join: None,
             join_removals: Vec::new(),
+            barrier_join: None,
             joins_removed: false,
             removed_reads: Vec::new(),
             init_plans: Vec::new(),
@@ -7098,6 +7729,7 @@ mod join_where_tests {
             Some("e".to_string()),
             None,
             vec!["e".to_string()],
+            None,
         )];
         attach_join_where(&mut root, &quals, &|_| Vec::new());
         assert_eq!(
@@ -7127,6 +7759,7 @@ mod join_where_tests {
                 None,
                 None,
                 rels.iter().map(|r| r.to_string()).collect(),
+                None,
             )
         };
         let quals = vec![
@@ -7154,6 +7787,7 @@ mod join_where_tests {
             None,
             None,
             vec!["e".to_string(), "s".to_string()],
+            None,
         )];
         attach_join_where(&mut root, &quals, &|_| Vec::new());
         assert_eq!(
@@ -7198,7 +7832,10 @@ mod placed_join_cond_tests {
 
 #[cfg(test)]
 mod merge_chain_joins_tests {
-    use super::{merge_chain_joins, ChainMerge, ChainMerges, ChainNest, MergeInput, PlanNode};
+    use super::{
+        merge_chain_joins, qualify_keys_by_scan, ChainMerge, ChainMerges, ChainNest, MergeInput,
+        PlanNode,
+    };
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
     /// the pair `k`, `s`, each join a Hash Join.
@@ -7413,5 +8050,48 @@ mod merge_chain_joins_tests {
         let mut after = Vec::new();
         names(&tree, 0, &mut after);
         assert_eq!(after, before);
+    }
+
+    /// A plan with a CTE that is not inlined prefixes every Sort Key and
+    /// Group Key by the one scan below its node (RP-1331). PostgreSQL
+    /// 15.20: `Sort Key: x.a DESC, x.b` over `CTE Scan on c x`, and `Sort
+    /// Key: kk.b` over `Seq Scan on k kk` in `CTE c`; a join's keys, and a
+    /// computed key, are qualified where they are drawn.
+    #[test]
+    fn a_plan_with_a_cte_prefixes_its_keys_by_the_scan_below() {
+        let sort = |key: &str, child: PlanNode| {
+            let mut n = PlanNode::over("Sort", child);
+            n.details.push(("Sort Key".into(), key.into()));
+            n
+        };
+        let key = |n: &PlanNode| n.details[0].1.clone();
+        let mut tree = PlanNode::over("Limit", sort("a DESC, b", PlanNode::new("CTE Scan on c x")));
+        let mut body = sort("b", PlanNode::new("Seq Scan on k kk"));
+        body.subplan_name = Some("CTE c".into());
+        let mut group = PlanNode::over("HashAggregate", PlanNode::new("Seq Scan on k"));
+        group.details.push(("Group Key".into(), "b".into()));
+        tree.init_plans.push(body);
+        tree.init_plans.push(group);
+        qualify_keys_by_scan(&mut tree);
+        assert_eq!(key(&tree.children[0]), "x.a DESC, x.b");
+        assert_eq!(key(&tree.init_plans[0]), "kk.b");
+        assert_eq!(key(&tree.init_plans[1]), "k.b");
+        // An index scan names its relation after the index.
+        let mut ix = sort("b", PlanNode::new("Index Scan using k_pkey on k"));
+        qualify_keys_by_scan(&mut ix);
+        assert_eq!(key(&ix), "k.b");
+        // A computed key and a join's are left as drawn.
+        let mut join = PlanNode::over("Hash Join", PlanNode::new("Seq Scan on e"));
+        join.children.push(PlanNode::new("CTE Scan on c"));
+        for (text, child) in [
+            ("((a + 1))", PlanNode::new("CTE Scan on c")),
+            ("e.a", join.clone()),
+            ("a", join),
+            ("a", PlanNode::new("Result")),
+        ] {
+            let mut n = sort(text, child);
+            qualify_keys_by_scan(&mut n);
+            assert_eq!(key(&n), text);
+        }
     }
 }

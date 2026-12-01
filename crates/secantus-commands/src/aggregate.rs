@@ -924,7 +924,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // A collection that is not there is read by mongod's EOF
                 // plan, which it builds without its planner's checks
                 // (RM-360), as a `find`'s.
-                if !storage.collection_exists(&ctx.db_name, c).unwrap_or(false) {
+                if !crate::stats_admin::has_stats(storage, &ctx.db_name, c) {
                     crate::explain::plans_nothing();
                 } else if let Some(e) = pushed_meta_sort_projection_problem(c, &read_pipeline) {
                     return Err(e);

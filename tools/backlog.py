@@ -426,14 +426,42 @@ def regressions_failed(results: Iterable[dict]) -> list[dict]:
     ]
 
 
+def read_report(text: str) -> tuple[dict[str, dict], list[str]]:
+    """The results in a run's report, by test, and why the run is incomplete
+    (empty when it is not).
+
+    A test whose process dies writes no record, so what failed cannot be read
+    off the records alone: what was collected has to be compared with what
+    reported. An RM-688 regression test that a timeout killed left verify
+    exiting 0 (2026-12-01)."""
+    results: dict[str, dict] = {}
+    collected: list[str] | None = None
+    problems = []
+    for line in text.splitlines():
+        rec = json.loads(line)
+        if "collected" in rec:
+            collected = rec["collected"]
+        elif "lost_worker" in rec:
+            problems.append(f"a worker died: {rec['lost_worker']}")
+        else:
+            results[rec["nodeid"]] = rec
+    if collected is None:
+        problems.append("pytest did not finish collecting")
+    else:
+        problems += [f"never reported: {t}" for t in collected if t not in results]
+    return results, problems
+
+
 def verify(
     items: list[Item],
     regressions: bool = True,
     prefixes: list[str] | None = None,
     skip: list[str] | None = None,
     paths: list[str] | None = None,
-) -> tuple[list[Verdict], list[dict]]:
-    """Run every gap test the items name, in one pytest run.
+) -> tuple[list[Verdict], list[dict], list[str]]:
+    """Run every gap test the items name, in one pytest run: the items'
+    verdicts, the regression tests that failed, and why the run is
+    incomplete (`read_report`).
 
     ``prefixes`` (``["RM"]``) limits the regression tests to those IDs, so
     one server's items and regressions run without the other's reference.
@@ -441,6 +469,7 @@ def verify(
     all of ``tests/backlog``."""
     tests = sorted({t for it in items for t in it.tests})
     results: dict[str, dict] = {}
+    incomplete: list[str] = []
     if tests or regressions:
         with tempfile.TemporaryDirectory() as tmp:
             report = pathlib.Path(tmp) / "report.json"
@@ -462,10 +491,8 @@ def verify(
                 "-m", marks, *run_paths,
             ]  # fmt: skip
             subprocess.run(cmd, cwd=REPO, env=env, check=False)
-            if report.exists():
-                for line in report.read_text(encoding="utf-8").splitlines():
-                    rec = json.loads(line)
-                    results[rec["nodeid"]] = rec
+            text = report.read_text(encoding="utf-8") if report.exists() else ""
+            results, incomplete = read_report(text)
     verdicts = []
     for it in items:
         if not it.verify:
@@ -517,7 +544,7 @@ def verify(
             if s in statuses:
                 verdicts.append(Verdict(it, s, detail))
                 break
-    return verdicts, regressions_failed(results.values())
+    return verdicts, regressions_failed(results.values()), incomplete
 
 
 def main() -> int:
@@ -587,7 +614,7 @@ def main() -> int:
     unknown = sorted(set(args.skip) - {it.id for it in items})
     if unknown:
         ap.error(f"--skip names no item in this selection: {', '.join(unknown)}")
-    verdicts, regressed = verify(
+    verdicts, regressed, incomplete = verify(
         [it for it in items if it.id not in args.skip],
         regressions=not scoped or args.regressions,
         prefixes=prefixes,
@@ -606,13 +633,18 @@ def main() -> int:
         print(f"REGRESSED {','.join(r['fixed_ids'])} {r['nodeid']}: {r['message'][:120]}")
     if regressed:
         counts["REGRESSED"] = len(regressed)
+    for problem in incomplete:
+        print(f"INCOMPLETE {problem}")
+    if incomplete:
+        counts["INCOMPLETE"] = len(incomplete)
     print("=== " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())))
     checked = [
         v
         for v in verdicts
         if v.status != "SKIPPED" and (v.status != "UNCHECKED" or v.item.verify is None)
     ]
-    return 0 if all(v.status in ("OPEN", "ELSEWHERE") for v in checked) and not regressed else 1
+    passed = all(v.status in ("OPEN", "ELSEWHERE") for v in checked)
+    return 0 if passed and not regressed and not incomplete else 1
 
 
 if __name__ == "__main__":

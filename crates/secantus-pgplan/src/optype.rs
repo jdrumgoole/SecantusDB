@@ -121,11 +121,14 @@ impl<'p> Scope<'p> {
         match item.node.as_ref() {
             // A CTE: typed from its query, as a FROM subquery is.
             Some(N::RangeVar(r)) if is_cte(r) => {
-                let def = ctes
-                    .iter()
-                    .rev()
-                    .find(|(n, _)| *n == r.relname)
-                    .and_then(|(_, q)| q.as_ref());
+                // Its query sees the CTEs before it, never itself
+                // (`transformWithClause`): `WITH k AS (SELECT * FROM k)`
+                // reads the table (RP-1684).
+                let at = ctes.iter().rposition(|(n, _)| *n == r.relname);
+                let (before, def) = match at {
+                    Some(at) => (&ctes[..at], ctes[at].1.as_ref()),
+                    None => (ctes, None),
+                };
                 let alias = r
                     .alias
                     .as_ref()
@@ -144,7 +147,7 @@ impl<'p> Scope<'p> {
                             .filter_map(|i| aliased.get(i).or(named.get(i)).cloned())
                             .collect();
                         let at = self.tables.len();
-                        self.add_derived(alias, &colnames, q, ctes, lookup, None);
+                        self.add_derived(alias, &colnames, q, before, lookup, None);
                         self.row_typed(at, "record");
                     }
                     None => self.complete = false,
@@ -922,6 +925,39 @@ pub(crate) fn type_in_statement(
     );
     let scope = Scope::new(&s.from_clause, &ctes, lookup, None);
     operand_type(expr, &scope).filter(|t| !t.is_empty() && t != "unknown")
+}
+
+/// The columns a FROM item shows, in order, named and typed (an empty type
+/// where it cannot be told), a name one of `ctes` has being that CTE;
+/// `None` when they cannot be listed.
+pub(crate) fn from_item_columns(
+    item: &pg_query::protobuf::Node,
+    ctes: &[&pg_query::protobuf::CommonTableExpr],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<Vec<Column>> {
+    // A CTE whose body names itself or a later one (which is another
+    // relation, unless the WITH is RECURSIVE) is not seen into.
+    let seen = ctes.iter().enumerate().map(|(i, c)| {
+        let body = c.ctequery.as_deref().and_then(|n| n.node.as_ref());
+        let forward = body.is_none_or(|b| {
+            b.nodes().into_iter().any(|(n, _, _, _)| {
+                matches!(n, pg_query::NodeRef::RangeVar(rv)
+                    if ctes[i..].iter().any(|l| l.ctename == rv.relname))
+            })
+        });
+        let query = match body {
+            Some(N::SelectStmt(q)) if !forward => Some(((**q).clone(), c.aliascolnames.clone())),
+            _ => None,
+        };
+        (c.ctename.clone(), query)
+    });
+    let seen: Vec<Cte> = seen.collect();
+    let scope = Scope::new(std::slice::from_ref(item), &seen, lookup, None);
+    if !scope.complete {
+        return None;
+    }
+    let mut leaves = scope.tables.iter().map(|(_, d)| d);
+    item_columns(item, &mut leaves)
 }
 
 /// The type of an outer reference (`col`, or `q.col` with any schema in

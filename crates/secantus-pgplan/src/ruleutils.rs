@@ -191,10 +191,6 @@ pub struct Catalog<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<TableDef>,
     /// A view's definition SQL, by name.
     pub view_sql: &'a dyn Fn(&str) -> Option<String>,
-    /// The schema a system view was created in, when printing one:
-    /// initdb resolved its names with that schema first on the path, so a
-    /// relation found there is qualified (`generate_relation_name`).
-    pub home_schema: Option<&'a str>,
 }
 
 struct Printer<'a> {
@@ -1051,7 +1047,11 @@ impl<'a> Printer<'a> {
                     .collect();
                 // No ELSE is an ELSE NULL, which `select_common_type` counts:
                 // `CASE ... THEN u.dd END` resolves to the domain's base.
-                results.push(c.defresult.as_deref().cloned().unwrap_or_else(null_const));
+                // It comes first there (`transformCaseExpr`'s `lcons`).
+                results.insert(
+                    0,
+                    c.defresult.as_deref().cloned().unwrap_or_else(null_const),
+                );
                 self.common_type_dom(&results)?
             }
             N::SubLink(s) => match SubLinkType::try_from(s.sub_link_type).ok()? {
@@ -1092,6 +1092,14 @@ impl<'a> Printer<'a> {
             }
             N::AIndirection(ind) => {
                 let t = self.typ(ind.arg.as_deref()?)?;
+                // A jsonb subscript's result is jsonb, and it takes no slice.
+                if t == "jsonb" {
+                    return ind
+                        .indirection
+                        .iter()
+                        .all(|i| matches!(i.node.as_ref(), Some(N::AIndices(x)) if !x.is_slice))
+                        .then_some(t);
+                }
                 let elem = t.strip_suffix("[]")?.to_string();
                 let mut slice = false;
                 for i in &ind.indirection {
@@ -1152,10 +1160,13 @@ impl<'a> Printer<'a> {
 
     /// The type several expressions resolve to (`select_common_type`), with
     /// an untyped literal taking the others' type, and all-unknown as text.
+    /// A domain is reduced to its base (`getBaseType`), an array of one is
+    /// not: it is no domain itself (RP-1353).
     fn common_type(&mut self, nodes: &[Node]) -> Option<String> {
         let mut out: Option<String> = None;
         for n in nodes {
-            let t = self.typ(n)?;
+            let t = self.typ_dom(n)?;
+            let t = domain_base(&t).unwrap_or(t);
             if t == "unknown" {
                 continue;
             }
@@ -1408,6 +1419,30 @@ impl<'a> Printer<'a> {
     /// directly (as `get_rule_expr` does).
     fn expr_as(&mut self, n: &Node, want: &str) -> Option<()> {
         self.child(n, want, Parent::Direct)
+    }
+
+    /// One subscript of `printSubscripts`, coerced to `want`: the coercion
+    /// is an implicit cast, which `get_rule_expr(.., false)` leaves out
+    /// (`arr[s]` over a smallint, where an operator's shows). A constant is
+    /// of the wanted type: an untyped literal always, a number once
+    /// `eval_const_expressions` has folded its cast.
+    fn subscript(&mut self, n: &Node, want: &str) -> Option<()> {
+        if self.typ_dom(n)? == "unknown" {
+            return self.const_as(n, want);
+        }
+        if self.fold_consts && want == "int4" {
+            let constant = match n.node.as_ref() {
+                Some(N::TypeCast(tc)) if matches!(self.typ(n)?.as_str(), "int2" | "int8") => {
+                    tc.arg.as_deref()?
+                }
+                _ => n,
+            };
+            if let Some(text) = folded_numeric_cast(constant, want) {
+                self.const_number(&text, want);
+                return Some(());
+            }
+        }
+        self.expr(n)
     }
 
     /// `get_rule_expr_paren`: `n` inside `parent`, coerced to `want`.
@@ -1695,17 +1730,19 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_const_expr` for a number: bare when it reads back as its type,
-    /// quoted and labelled otherwise.
+    /// quoted and labelled otherwise (a `bigint`, `smallint` or integral
+    /// `numeric` too, RP-1601).
     fn const_number(&mut self, text: &str, t: &str) {
         let label = display_type(t);
-        if text.starts_with('-') {
+        let bare = match t {
+            "int4" => true,
+            "numeric" => text.contains(['.', 'e', 'E']),
+            _ => false,
+        };
+        if bare && !text.starts_with('-') {
+            self.buf.push_str(text);
+        } else {
             self.buf.push_str(&format!("'{text}'::{label}"));
-            return;
-        }
-        match t {
-            "int4" => self.buf.push_str(text),
-            "numeric" if text.contains(['.', 'e', 'E']) => self.buf.push_str(text),
-            _ => self.buf.push_str(&format!("{text}::{label}")),
         }
     }
 
@@ -1811,7 +1848,7 @@ impl<'a> Printer<'a> {
                             return Some(());
                         }
                         if !elem.ends_with("[]") {
-                            return self.array_expr(a, &target);
+                            return self.array_expr(a, &target, true);
                         }
                     }
                 }
@@ -1953,7 +1990,7 @@ impl<'a> Printer<'a> {
             N::AArrayExpr(a) => {
                 // An array of one domain keeps its members as they are.
                 let t = self.typ_dom(n)?;
-                self.array_expr(a, &t)?;
+                self.array_expr(a, &t, false)?;
             }
             // A FieldSelect: the argument always parenthesised, as
             // ruleutils does unless it is a subscript or another field.
@@ -1967,6 +2004,7 @@ impl<'a> Printer<'a> {
             N::AIndirection(ind) => {
                 let arg = ind.arg.as_deref()?;
                 self.typ(n)?;
+                let jsonb = self.typ(arg)? == "jsonb";
                 let bare = matches!(arg.node.as_ref(), Some(N::ColumnRef(_)));
                 if !bare {
                     self.buf.push('(');
@@ -1982,14 +2020,18 @@ impl<'a> Printer<'a> {
                     self.buf.push('[');
                     if x.is_slice {
                         if let Some(lo) = x.lidx.as_deref() {
-                            self.expr_as(lo, "int4")?;
+                            self.subscript(lo, "int4")?;
                         }
                         self.buf.push(':');
                         if let Some(hi) = x.uidx.as_deref() {
-                            self.expr_as(hi, "int4")?;
+                            self.subscript(hi, "int4")?;
                         }
                     } else {
-                        self.expr_as(x.uidx.as_deref()?, "int4")?;
+                        use crate::jsonb_subs::{subscript_kind, SubscriptKind};
+                        let sub = x.uidx.as_deref()?;
+                        let text =
+                            jsonb && subscript_kind(&self.typ(sub)?).ok()? == SubscriptKind::Text;
+                        self.subscript(sub, if text { "text" } else { "int4" })?;
                     }
                     self.buf.push(']');
                 }
@@ -2032,7 +2074,17 @@ impl<'a> Printer<'a> {
 
     /// `ARRAY[...]` of `array_type` (`transformArrayExpr`): each member
     /// coerced to its element type, a sub-array to the array type itself.
-    fn array_expr(&mut self, a: &pg_query::protobuf::AArrayExpr, array_type: &str) -> Option<()> {
+    /// Under a cast (`cast`) the sub-arrays are built of its type, their
+    /// members coerced; otherwise each is of its own type and coerced
+    /// whole: `ARRAY[ARRAY[u.dd], (ARRAY[u.k])::dint[]]` (RP-1353).
+    fn array_expr(
+        &mut self,
+        a: &pg_query::protobuf::AArrayExpr,
+        array_type: &str,
+        cast: bool,
+    ) -> Option<()> {
+        // With a sub-array among them, every member is of the array type.
+        let multi = multidims(a);
         let elem = array_type.strip_suffix("[]")?.to_string();
         self.buf.push_str("ARRAY[");
         for (i, x) in a.elements.iter().enumerate() {
@@ -2040,7 +2092,8 @@ impl<'a> Printer<'a> {
                 self.buf.push_str(", ");
             }
             match x.node.as_ref() {
-                Some(N::AArrayExpr(sub)) => self.array_expr(sub, array_type)?,
+                Some(N::AArrayExpr(sub)) if cast => self.array_expr(sub, array_type, true)?,
+                _ if multi => self.expr_as(x, array_type)?,
                 _ => self.expr_as(x, &elem)?,
             }
         }
@@ -2932,7 +2985,6 @@ impl<'a> Printer<'a> {
         let parts = names(&f.funcname);
         let name = match parts.as_slice() {
             [s, n] if s == "information_schema" => n,
-            [n] if self.cat.home_schema == Some("information_schema") => n,
             _ => return None,
         };
         let (params, ret) = information_schema_helper(name)?;
@@ -3299,7 +3351,11 @@ impl<'a> Printer<'a> {
             .collect();
         // No ELSE is an ELSE NULL, which `select_common_type` counts:
         // `CASE ... THEN u.dd END` resolves to the domain's base.
-        results.push(c.defresult.as_deref().cloned().unwrap_or_else(null_const));
+        // It comes first there (`transformCaseExpr`'s `lcons`).
+        results.insert(
+            0,
+            c.defresult.as_deref().cloned().unwrap_or_else(null_const),
+        );
         let common = self.common_type_dom(&results)?;
         let arg_type = match c.arg.as_deref() {
             Some(a) => Some(self.typ(a)?),
@@ -3702,6 +3758,9 @@ fn figure_colname(n: &Node) -> String {
             }
         }
         Some(N::AArrayExpr(_)) => "array".into(),
+        // The last field selected, else the name beneath the subscripts:
+        // `arr[1]` is `arr`, `(array[1, 2])[1]` is `array` (RP-1602).
+        Some(N::AIndirection(_)) => crate::nodetostring::target::figure_colname(n),
         Some(N::AExpr(e)) if e.kind == AExprKind::AexprNullif as i32 => "nullif".into(),
         Some(N::SubLink(s)) => match SubLinkType::try_from(s.sub_link_type) {
             Ok(SubLinkType::ExistsSublink) => "exists".into(),
@@ -4896,10 +4955,14 @@ impl Printer<'_> {
                 if j > 0 {
                     self.buf.push(',');
                 }
-                // An implicit numeric widening prints as its argument.
+                // An implicit numeric widening, or an array's coercion to
+                // another array type, prints as its argument.
                 let want = types.get(j)?;
                 let own = self.typ(item)?;
-                if own != *want && is_numberish(&own) && is_numberish(want) {
+                if own != *want
+                    && ((is_numberish(&own) && is_numberish(want))
+                        || (is_array(&own) && is_array(want)))
+                {
                     self.expr(item)?;
                 } else {
                     self.expr_as(item, want)?;
@@ -4962,14 +5025,7 @@ impl Printer<'_> {
                     // path (pg_dump sets it empty); `pg_catalog`'s are
                     // always found.
                     None => {
-                        if let Some(home) = self.cat.home_schema.filter(|h| {
-                            *h != "pg_catalog"
-                                && !crate::is_pg_catalog_relation(&rv.relname)
-                                && crate::system_relation_in(h, &rv.relname)
-                        }) {
-                            self.buf.push_str(&q(home));
-                            self.buf.push('.');
-                        } else if matches!(rv.schemaname.as_str(), "" | "public")
+                        if matches!(rv.schemaname.as_str(), "" | "public")
                             && !crate::is_pg_catalog_relation(&rv.relname)
                             && !crate::schemas::search_path().iter().any(|s| s == "public")
                         {
@@ -5178,6 +5234,10 @@ pub(crate) fn meet_types(o: &str, t: &str) -> Option<String> {
     let (ob, tb) = (domain_base(o), domain_base(t));
     if ob.is_some() || tb.is_some() {
         return meet_types(ob.as_deref().unwrap_or(o), tb.as_deref().unwrap_or(t));
+    }
+    // Two array types coerce as their elements do (RP-1353).
+    if is_array(o) && is_array(t) {
+        return crate::common_array_type(o, t);
     }
     if let Some((meet, _)) = numeric_meet(o, t) {
         if !meet.is_empty() {
@@ -5929,6 +5989,22 @@ pub fn explain_conjuncts(
     where_clause: &pg_query::protobuf::Node,
     def: &TableDef,
 ) -> Option<Vec<(String, Option<String>)>> {
+    Some(
+        explain_conjuncts_costed(where_clause, def)?
+            .into_iter()
+            .map(|(printed, _)| printed)
+            .collect(),
+    )
+}
+
+/// A conjunct as [`explain_conjuncts`] prints it, with its [`qual_cost`].
+pub type CostedConjunct = ((String, Option<String>), Option<f64>);
+
+/// [`explain_conjuncts`], each conjunct with its [`qual_cost`].
+pub fn explain_conjuncts_costed(
+    where_clause: &pg_query::protobuf::Node,
+    def: &TableDef,
+) -> Option<Vec<CostedConjunct>> {
     let mut parts = Vec::new();
     and_clauses(where_clause, &mut parts);
     parts
@@ -5941,7 +6017,21 @@ pub fn explain_conjuncts(
             Some((text, column))
         })
         .collect::<Option<Vec<_>>>()
-        .map(|printed| qual_order(&parts, printed, &def_types(def)))
+        .map(|printed| {
+            let types = def_types(def);
+            let costs: Vec<Option<f64>> = parts
+                .iter()
+                .zip(&printed)
+                .map(|(p, (text, _))| qual_cost(p, text, &types))
+                .collect();
+            let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
+            let order = qual_permutation(&parts, &texts, &types)
+                .unwrap_or_else(|| (0..printed.len()).collect());
+            order
+                .into_iter()
+                .map(|i| (printed[i].clone(), costs[i]))
+                .collect()
+        })
 }
 
 /// Each top-level `OR` conjunct of a WHERE, by the text
@@ -6066,6 +6156,38 @@ fn qual_permutation(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<usize>> {
+    let mut keyed = Vec::with_capacity(texts.len());
+    let mut classes: Vec<String> = Vec::new();
+    for (i, (p, text)) in parts.iter().zip(texts.iter()).enumerate() {
+        let (cost, class) = qual_cost_and_class(p, text, types)?;
+        if let Some(c) = &class {
+            if classes.contains(c) {
+                return None;
+            }
+            classes.push(c.clone());
+        }
+        keyed.push((class.is_some(), cost, i));
+    }
+    // The classes' clauses after the rest, then a stable sort by cost.
+    keyed.sort_by_key(|k| k.0);
+    keyed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Some(keyed.into_iter().map(|(_, _, i)| i).collect())
+}
+
+/// A printed clause's per-row cost (`cost_qual_eval`) in operators, each
+/// one `cpu_operator_cost`; `None` where it is not modelled.
+fn qual_cost(part: &Node, text: &str, types: &dyn Fn(&str) -> Option<String>) -> Option<f64> {
+    let (cost, _) = qual_cost_and_class(part, text, types)?;
+    Some(cost / crate::costsize::CPU_OPERATOR_COST)
+}
+
+/// A clause's per-row cost, and the column or expression of the
+/// equivalence class it joins.
+fn qual_cost_and_class(
+    part: &Node,
+    text: &str,
+    types: &dyn Fn(&str) -> Option<String>,
+) -> Option<(f64, Option<String>)> {
     use crate::costsize::CPU_OPERATOR_COST as OP;
     let literal = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(N::AConst(_)) => true,
@@ -6165,22 +6287,7 @@ fn qual_permutation(
         })()
         .or_else(|| priced(n, text))
     };
-    let mut keyed = Vec::with_capacity(texts.len());
-    let mut classes: Vec<String> = Vec::new();
-    for (i, (p, text)) in parts.iter().zip(texts.iter()).enumerate() {
-        let (cost, class) = classify(p, text)?;
-        if let Some(c) = &class {
-            if classes.contains(c) {
-                return None;
-            }
-            classes.push(c.clone());
-        }
-        keyed.push((class.is_some(), cost, i));
-    }
-    // The classes' clauses after the rest, then a stable sort by cost.
-    keyed.sort_by_key(|k| k.0);
-    keyed.sort_by(|a, b| a.1.total_cmp(&b.1));
-    Some(keyed.into_iter().map(|(_, _, i)| i).collect())
+    classify(part, text)
 }
 
 /// A table's column types by name, for [`qual_order`].
@@ -6416,6 +6523,9 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    // The statement's CTEs, as [`join_conditions_split`] reads them: a
+    // comma join's WHERE over a `CTE Scan` (RP-1330).
+    p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
     p.scopes.push(rtes);
@@ -6527,7 +6637,7 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
             text
         };
         let column = home.as_ref().and_then(|_| qual_column(part));
-        out.push((text, home, column, rels));
+        out.push((text, home, column, rels, None));
     }
     let types = |home: &str, col: &str| {
         p.scopes
@@ -6539,6 +6649,11 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
             .find(|c| c.0 == col)
             .map(|c| c.1.clone())
     };
+    for (qual, part) in out.iter_mut().zip(&parts) {
+        if let Some(home) = &qual.1 {
+            qual.4 = qual_cost(part, &qual.0, &|c| types(home, c));
+        }
+    }
     order_scan_quals(&mut out, &parts, &types);
     Some(out)
 }
@@ -6923,8 +7038,17 @@ fn qual_operators(n: &Node) -> crate::Result<usize> {
 /// A joined SELECT's WHERE conjunct for EXPLAIN: its text, the relation
 /// whose scan it filters (`None`: the top join's), and the column an index
 /// scan there could take it on (RP-369), and the relations it reads
-/// (RP-919: a conjunct over several is the lowest join holding them all).
-pub type JoinQual = (String, Option<String>, Option<String>, Vec<String>);
+/// (RP-919: a conjunct over several is the lowest join holding them all),
+/// and, for a scan's, its per-row cost in operators (`cost_qual_eval`),
+/// which a class's generated equality is sorted against (RP-1300); `None`
+/// where that is not modelled.
+pub type JoinQual = (
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Option<f64>,
+);
 
 /// An expression node over one table, printed as `pg_get_expr` does.
 pub fn expr_node_def(n: &Node, def: &TableDef) -> Option<String> {
@@ -7073,7 +7197,6 @@ fn expr_node_printed_with(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
@@ -7115,7 +7238,6 @@ pub fn explain_sort_keys(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let targets: Vec<&Node> = s
         .target_list
@@ -7280,6 +7402,8 @@ pub fn explain_join_sort_keys(
     }
     let mut p = Printer::new(cat, 0);
     p.fold_consts = true;
+    // A key may read a `CTE Scan` (RP-1331).
+    p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
     p.scopes.push(rtes);
@@ -7334,7 +7458,6 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -7380,7 +7503,6 @@ pub fn expr_def(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -7428,7 +7550,6 @@ pub fn statistics_expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -7701,7 +7822,6 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            home_schema: None,
         };
         viewdef(sql, written, &cat)
     }
@@ -7806,7 +7926,6 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            home_schema: None,
         };
         let cases = [
             (
@@ -7868,7 +7987,6 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            home_schema: None,
         };
         let want = " SELECT vd_u.id\n   FROM vd_u\n  WHERE (vd_u.id IN ( SELECT vd_u_1.id\n           FROM vd_u vd_u_1));";
         for sql in [
@@ -8080,7 +8198,13 @@ mod comma_join_conds_tests {
     }
 
     fn q(text: &str, home: Option<&str>) -> JoinQual {
-        (text.to_string(), home.map(str::to_string), None, Vec::new())
+        (
+            text.to_string(),
+            home.map(str::to_string),
+            None,
+            Vec::new(),
+            None,
+        )
     }
 
     #[test]
@@ -8171,7 +8295,6 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            home_schema: None,
         };
         join_where(s, &cat)
             .unwrap()
@@ -8190,7 +8313,6 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            home_schema: None,
         };
         class_ranks(s, &cat)
     }
@@ -8324,7 +8446,6 @@ pub fn explain_verbose_scan(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let printer = |unqualified: bool| {
         let mut p = Printer::new(&cat, 0);
@@ -8527,10 +8648,13 @@ pub struct VerboseJoin {
     pub sort_keys: Vec<String>,
     /// The query has a LIMIT or an OFFSET: a `Limit` node tops the plan.
     pub limit: bool,
+    /// A RIGHT join: only its nested loop is printed from here (RP-1317),
+    /// its hash and merge joins from [`VerboseChain`].
+    pub right: bool,
 }
 
-/// [`VerboseJoin`] for `SELECT <columns or *> FROM a [LEFT] JOIN b ON
-/// a.x = b.y [AND ...]`; `None` for any other shape.
+/// [`VerboseJoin`] for `SELECT <columns or *> FROM a [LEFT | RIGHT] JOIN b
+/// ON a.x = b.y [AND ...]`; `None` for any other shape.
 pub fn explain_verbose_join(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -8557,7 +8681,9 @@ pub fn explain_verbose_join(
     // A FULL join with no WHERE (RP-1297): its ON restricts neither side,
     // and a WHERE could reduce it (`reduce_outer_joins`).
     let full = jt == pg_query::protobuf::JoinType::JoinFull && s.where_clause.is_none();
+    let right = jt == pg_query::protobuf::JoinType::JoinRight;
     if !full
+        && !right
         && !matches!(
             jt,
             pg_query::protobuf::JoinType::JoinInner | pg_query::protobuf::JoinType::JoinLeft
@@ -8691,7 +8817,6 @@ pub fn explain_verbose_join(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
         let (refname, def, _) = &sides[i];
@@ -8985,6 +9110,7 @@ pub fn explain_verbose_join(
             let carries = |i: usize| match jt {
                 pg_query::protobuf::JoinType::JoinInner => true,
                 pg_query::protobuf::JoinType::JoinLeft => i == 0,
+                pg_query::protobuf::JoinType::JoinRight => i == 1,
                 _ => false,
             };
             let keyed = commuted_constant_equality(part);
@@ -9040,6 +9166,7 @@ pub fn explain_verbose_join(
         expr_key,
         sort_keys,
         limit,
+        right,
     })
 }
 
@@ -9346,7 +9473,6 @@ mod out_parameter_function_tests {
         let cat = Catalog {
             lookup: &none_t,
             view_sql: &none_v,
-            home_schema: None,
         };
         let got = viewdef(
             "SELECT * FROM pg_show_all_settings() AS A(n, s)",
@@ -9702,7 +9828,6 @@ pub fn explain_verbose_chain(
         let cat = Catalog {
             lookup: &none_lookup,
             view_sql: &none_views,
-            home_schema: None,
         };
         let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
             let (refname, def, _) = &sides[i];

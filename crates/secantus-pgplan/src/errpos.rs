@@ -245,8 +245,9 @@ fn resolved_to_text(sql: &str, start: usize) -> bool {
 }
 
 /// `ALTER TABLE | INDEX | VIEW | SEQUENCE | MATERIALIZED VIEW | FOREIGN
-/// TABLE`, whose missing relation PostgreSQL reports without a position.
-pub fn alter_finds_relation_by_name(sql: &str) -> bool {
+/// TABLE | TYPE` (a composite's attributes are altered as a table's
+/// columns are), whose missing relation PostgreSQL reports without a position.
+fn alter_finds_relation_by_name(sql: &str) -> bool {
     let head: String = sql
         .split_whitespace()
         .take(2)
@@ -261,7 +262,78 @@ pub fn alter_finds_relation_by_name(sql: &str) -> bool {
             | "alter sequence"
             | "alter materialized"
             | "alter foreign"
+            | "alter type"
     )
+}
+
+/// Does the statement find the relation `name`, which is missing, by name
+/// and outside any query (`RangeVarGetRelid`, `relation_openrv`, with no
+/// parse state)? PostgreSQL then reports it without a position. A query
+/// `COPY` reads and `CREATE TABLE`'s LIKE do have one, as does a literal an
+/// expression reads as a `regclass` (`default nextval('nosuch')`); a
+/// policy's expressions do not, their parse state having no source text.
+pub fn relation_found_by_name(sql: &str, name: &str) -> bool {
+    use pg_query::protobuf::RangeVar;
+    if alter_finds_relation_by_name(sql) {
+        return true;
+    }
+    // A large query is not parsed again only to place its error.
+    let query = ["select", "insert", "update", "delete", "merge", "with"];
+    if sql
+        .split_whitespace()
+        .next()
+        .is_none_or(|w| query.iter().any(|q| w.eq_ignore_ascii_case(q)))
+    {
+        return false;
+    }
+    let Ok(tree) = pg_query::parse(sql) else {
+        return false;
+    };
+    let Some(node) = tree
+        .protobuf
+        .stmts
+        .first()
+        .and_then(|s| s.stmt.as_ref())
+        .and_then(|s| s.node.as_ref())
+    else {
+        return false;
+    };
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    let named = |r: Option<&RangeVar>| r.is_some_and(|r| r.relname == bare);
+    let any_named = |l: &[pg_query::protobuf::Node]| {
+        l.iter()
+            .any(|n| matches!(n.node.as_ref(), Some(N::RangeVar(r)) if named(Some(r))))
+    };
+    let in_a_literal = || sql.contains(&format!("'{name}'"));
+    match node {
+        N::TruncateStmt(_)
+        | N::LockStmt(_)
+        | N::GrantStmt(_)
+        | N::ReindexStmt(_)
+        | N::VacuumStmt(_)
+        | N::ClusterStmt(_)
+        | N::RefreshMatViewStmt(_)
+        | N::CommentStmt(_)
+        | N::DropStmt(_)
+        | N::RenameStmt(_)
+        | N::CreatePolicyStmt(_)
+        | N::AlterPolicyStmt(_) => true,
+        N::CopyStmt(c) => named(c.relation.as_ref()),
+        N::IndexStmt(i) => named(i.relation.as_ref()),
+        N::CreateTrigStmt(t) => named(t.relation.as_ref()) || named(t.constrrel.as_ref()),
+        N::RuleStmt(r) => named(r.relation.as_ref()),
+        N::CreateStatsStmt(s) => any_named(&s.relations),
+        N::CreatePublicationStmt(_) | N::AlterPublicationStmt(_) => !in_a_literal(),
+        // LIKE's relation is found first, then INHERITS' and PARTITION OF's,
+        // then those the expressions read, and REFERENCES' last.
+        N::CreateStmt(c) => {
+            let like = c.table_elts.iter().any(|e| {
+                matches!(e.node.as_ref(), Some(N::TableLikeClause(l)) if named(l.relation.as_ref()))
+            });
+            !like && (any_named(&c.inh_relations) || !in_a_literal())
+        }
+        _ => false,
+    }
 }
 
 /// Is `message` CREATE FUNCTION / PROCEDURE's 42704 for a type its own
@@ -393,8 +465,14 @@ pub fn error_position(sql: &str, sqlstate: &str, message: &str) -> Option<usize>
     // `ALTER TABLE | INDEX | VIEW | SEQUENCE | MATERIALIZED VIEW | FOREIGN
     // TABLE` find their relation by name, outside any expression
     // (`RangeVarGetRelidExtended`), and a missing one has no position.
-    if sqlstate == "42P01" && alter_finds_relation_by_name(sql) {
-        return None;
+    if sqlstate == "42P01" {
+        let missing = quoted_between(message, "relation ");
+        if missing.map_or_else(
+            || alter_finds_relation_by_name(sql),
+            |name| relation_found_by_name(sql, name),
+        ) {
+            return None;
+        }
     }
     // `ALTER TYPE t ... ATTRIBUTE a`: the type and the attribute are found
     // as a relation and its column, with no position.
@@ -640,8 +718,16 @@ pub fn error_position(sql: &str, sqlstate: &str, message: &str) -> Option<usize>
             }
         }
         "42P01" => {
-            let full = quoted_between(m, "relation ")
-                .or_else(|| quoted_between(m, "missing FROM-clause entry for table "))?;
+            let relation = quoted_between(m, "relation ");
+            // At the name's first part, where its `RangeVar` is.
+            if let Some(at) = relation
+                .filter(|r| r.contains('.'))
+                .and_then(|r| crate::identifier_position(sql, r))
+            {
+                return Some(at);
+            }
+            let full =
+                relation.or_else(|| quoted_between(m, "missing FROM-clause entry for table "))?;
             let name = full.rsplit('.').next()?;
             match ident_at(name) {
                 Some(i) => pos(toks[i].start),

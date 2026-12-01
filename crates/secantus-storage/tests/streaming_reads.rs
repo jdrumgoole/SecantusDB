@@ -330,3 +330,89 @@ fn the_id_index_walks_the_documents_in_id_order() {
             .is_empty());
     });
 }
+
+fn oplog_position(rid: &RecordId) -> i64 {
+    rid.as_long().expect("an oplog entry's RecordId is its ts")
+}
+
+#[test]
+fn the_oplog_is_read_from_a_position_either_way() {
+    with_db(|st| {
+        for i in 0..6 {
+            insert(st, &[doc! { "_id": i }]);
+        }
+        assert!(st.can_stream("local", "oplog.rs").unwrap());
+        let read = |after, max, backward| {
+            st.records_after("local", "oplog.rs", after, max, backward)
+                .unwrap()
+        };
+        let all = read(None, 1000, false);
+        let at: Vec<i64> = all.iter().map(|(r, _)| oplog_position(r)).collect();
+        assert!(at.len() >= 6 && at.is_sorted(), "{at:?}");
+        let positions = |rows: Vec<(RecordId, Vec<u8>)>| -> Vec<i64> {
+            rows.iter().map(|(r, _)| oplog_position(r)).collect()
+        };
+
+        // The newest alone, and the next two back from it.
+        let n = at.len();
+        assert_eq!(positions(read(None, 1, true)), at[n - 1..]);
+        let back = read(Some(RecordId::Long(at[n - 1])), 2, true);
+        assert_eq!(positions(back), [at[n - 2], at[n - 3]]);
+        // On from an entry, and from a position that holds none.
+        let on = read(Some(RecordId::Long(at[2])), 2, false);
+        assert_eq!(positions(on), at[3..5]);
+        let on = read(Some(RecordId::Long(at[2] - 1)), 1, false);
+        assert_eq!(positions(on), at[2..3]);
+        assert!(read(Some(RecordId::Long(at[n - 1])), 10, false).is_empty());
+        assert!(read(Some(RecordId::Long(at[0])), 10, true).is_empty());
+        assert!(read(None, 0, false).is_empty());
+
+        // One entry by its position, `None` where there is none.
+        let found = st
+            .records_by_id(
+                "local",
+                "oplog.rs",
+                &[RecordId::Long(at[1]), RecordId::Long(at[n - 1] + 1)],
+            )
+            .unwrap();
+        assert_eq!(found, [Some(all[1].1.clone()), None]);
+    });
+}
+
+#[test]
+fn a_whole_read_of_the_oplog_keeps_to_its_ts_bounds_and_filter() {
+    with_db(|st| {
+        for i in 0..6 {
+            insert(st, &[doc! { "_id": i }]);
+        }
+        let ts_of = |blob: &[u8]| -> bson::Timestamp {
+            Document::from_reader(&mut std::io::Cursor::new(blob))
+                .unwrap()
+                .get_timestamp("ts")
+                .unwrap()
+        };
+        let find = |filter: Document| -> Vec<bson::Timestamp> {
+            st.find_matching("local", "oplog.rs", &filter)
+                .unwrap()
+                .iter()
+                .map(|b| ts_of(b))
+                .collect()
+        };
+        let ts = find(doc! {});
+        let n = ts.len();
+        // `$gt` starts its scan at its value and its filter leaves it out.
+        assert_eq!(find(doc! { "ts": { "$gt": ts[n - 3] } }), ts[n - 2..]);
+        assert_eq!(
+            find(doc! { "ts": { "$gte": ts[1], "$lt": ts[3] } }),
+            ts[1..3]
+        );
+        assert_eq!(find(doc! { "ts": ts[2] }), ts[2..3]);
+        assert!(find(doc! { "ts": { "$gte": ts[3], "$lte": ts[1] } }).is_empty());
+        let count = |filter: Document| {
+            st.count_matching("local", "oplog.rs", &filter, None)
+                .unwrap()
+        };
+        assert_eq!(count(doc! {}), n);
+        assert_eq!(count(doc! { "ts": { "$gt": ts[n - 3] } }), 2);
+    });
+}

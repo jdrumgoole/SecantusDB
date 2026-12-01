@@ -110,6 +110,31 @@ pub struct CliArgs {
     pub block_compressor: Option<String>,
     /// `--setParameter name=value`, each checked as mongod checks it.
     pub startup_parameters: Vec<(String, bson::Bson)>,
+    /// The Unix domain socket; `None` is `--nounixsocket`.
+    pub unix_socket: Option<crate::UnixSocketOptions>,
+}
+
+/// An integer as mongod reads `--filePermissions`, with C's prefixes: a
+/// leading `0` is octal and `0x` hexadecimal, so `0777` is 511 and `777` is
+/// seven hundred and seventy-seven (measured 8.2.11, 2026-12-01, but for
+/// `0x`, which is `strtol`'s).
+fn parse_c_int(text: &str) -> Option<i32> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text),
+    };
+    let hex = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"));
+    let (digits, radix) = match hex {
+        Some(hex) => (hex, 16),
+        None if digits.len() > 1 && digits.starts_with('0') => (&digits[1..], 8),
+        None => (digits, 10),
+    };
+    if !digits.starts_with(|c: char| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    i32::from_str_radix(&format!("{sign}{digits}"), radix).ok()
 }
 
 /// The `--setParameter`s, each parsed as mongod parses it in the order
@@ -181,6 +206,7 @@ impl CliArgs {
             checkpoint_seconds: cfg.checkpoint_seconds,
             block_compressor: cfg.block_compressor.clone(),
             startup_parameters: startup_parameters(cfg)?,
+            unix_socket: cfg.unix_socket.clone(),
         })
     }
 
@@ -199,6 +225,7 @@ impl CliArgs {
                 require_client_cert: t.require_client_cert,
             }),
             startup_parameters: self.startup_parameters.clone(),
+            unix_socket: self.unix_socket.clone(),
             ..ServerConfig::default()
         }
     }
@@ -307,6 +334,8 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut tls_require_client_cert = false;
     let mut repair = false;
     let mut bind_ip_all = false;
+    let mut no_unix_socket = false;
+    let mut unix_socket = crate::UnixSocketOptions::default();
     let mut cmd_line = bson::Document::new();
 
     let mut iter = args.iter();
@@ -343,6 +372,37 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 o.host = Some(v);
             }
             "--bind_ip_all" => bind_ip_all = true,
+            "--nounixsocket" => {
+                no_unix_socket = true;
+                set_option(
+                    &mut cmd_line,
+                    &["net", "unixDomainSocket", "enabled"],
+                    false.into(),
+                );
+            }
+            "--unixSocketPrefix" => {
+                let v = take_value(flag)?;
+                set_option(
+                    &mut cmd_line,
+                    &["net", "unixDomainSocket", "pathPrefix"],
+                    v.clone().into(),
+                );
+                unix_socket.prefix = PathBuf::from(v);
+            }
+            "--filePermissions" => {
+                let mode = parse_c_int(&take_value(flag)?).ok_or_else(|| {
+                    "Error parsing option \"filePermissions\" as int: \
+                     Did not consume whole string."
+                        .to_string()
+                })?;
+                set_option(
+                    &mut cmd_line,
+                    &["net", "unixDomainSocket", "filePermissions"],
+                    mode.into(),
+                );
+                // `chmod` takes the mode's low twelve bits: -1 is 07777.
+                unix_socket.permissions = mode as u32 & 0o7777;
+            }
             "--port" => {
                 let raw = take_value("--port")?;
                 o.port =
@@ -459,6 +519,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 flag,
                 "--auth"
                     | "--bind_ip_all"
+                    | "--nounixsocket"
                     | "--standalone"
                     | "--repair"
                     | "--enable-test-commands"
@@ -473,6 +534,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         {
             return Err(format!("{flag} does not take a value"));
         }
+    }
+
+    if no_unix_socket {
+        o.unix_socket = Some(None);
+    } else if unix_socket != crate::UnixSocketOptions::default() {
+        o.unix_socket = Some(Some(unix_socket));
     }
 
     // mongod's `--bind_ip_all` is `--bind_ip "*"`, whatever `--bind_ip` says
@@ -537,6 +604,11 @@ OPTIONS:
                                  --bind_ip, mongod's spelling (a comma list)
     --bind_ip_all                Bind every IPv4 address, whatever --bind_ip
                                  says; the same as --bind_ip '*'
+    --nounixsocket               Do not listen on the Unix domain socket
+    --unixSocketPrefix DIR       Directory of the Unix domain socket,
+                                 mongodb-<port>.sock (default: /tmp)
+    --filePermissions MODE       The socket file's mode; octal with a
+                                 leading 0 (default: 0700)
     --port PORT                  Bind port; 0 picks an ephemeral port and
                                  prints it on startup (default: 27017)
     --storage-path PATH          WiredTiger home directory; created if missing,
@@ -691,6 +763,25 @@ mod tests {
         assert!(parse(&["--dbpath"])
             .unwrap_err()
             .contains("--dbpath requires a value"));
+    }
+
+    /// mongod 8.2.11's own answers (measured 2026-12-01).
+    #[test]
+    fn file_permissions_are_read_as_c_reads_an_integer() {
+        for (text, want) in [
+            ("0777", Some(0o777)),
+            ("777", Some(777)),
+            ("0", Some(0)),
+            ("01000", Some(512)),
+            ("-1", Some(-1)),
+            ("0o700", None),
+            ("abc", None),
+            ("", None),
+            ("-", None),
+            ("08", None),
+        ] {
+            assert_eq!(parse_c_int(text), want, "{text:?}");
+        }
     }
 
     /// mongod 8.2.11 (measured 2026-11-30): `--bind_ip_all` is `bindIp: "*"`

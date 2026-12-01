@@ -1,7 +1,7 @@
-"""Gap test of the divergence found while working RP-1218 (a non-public
-domain's RENAME was a silent no-op): RP-1365, a `DROP TYPE` / `DROP
-DOMAIN` of a missing type carries a statement position PostgreSQL does not
-report, and `public.nosuch` loses its qualifier in the message.
+"""Regression test of the divergence found while working RP-1218 (a
+non-public domain's RENAME was a silent no-op): RP-1365, a `DROP TYPE` /
+`DROP DOMAIN` of a missing type carried a statement position PostgreSQL
+does not report, and `public.nosuch` lost its qualifier in the message.
 
 An answer is `(sqlstate, message, position)`. The expected answers were
 measured on PostgreSQL 15.20.
@@ -39,9 +39,9 @@ def answers(dsn: str, statements: list[str]) -> list[Any]:
     return out
 
 
-@pytest.mark.backlog("RP-1365")
+@pytest.mark.backlog_fixed("RP-1365")
 def test_drop_missing_type_error(dsn: str) -> None:
-    """A missing type's 42704 has no position and echoes the name as written."""
+    """A missing type's 42704 had a position and lost a `public.` qualifier."""
     got = answers(
         dsn,
         [

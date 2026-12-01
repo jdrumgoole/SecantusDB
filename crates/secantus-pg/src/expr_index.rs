@@ -103,6 +103,40 @@ impl ExprIndex {
 }
 
 impl PgHandler {
+    /// Whether `table` has an expression index, without planning it.
+    pub(crate) fn has_expr_index(&self, def: &TableDef) -> PgWireResult<bool> {
+        Ok(self
+            .storage
+            .list_indexes_shared(self.db(), &def.name)
+            .map_err(|e| Self::storage_err("could not list the indexes", e))?
+            .iter()
+            .any(|ix| Self::index_expressions(ix).is_some()))
+    }
+
+    /// `row`'s key in the expression index that `field` holds, as an error
+    /// shows it: the values `FormIndexDatum` computes, a `bpchar` keeping the
+    /// trailing blanks its stored key drops (RP-1340). `None` when no index
+    /// of `def` has that field.
+    pub(crate) fn expr_key_as_written(
+        &self,
+        def: &TableDef,
+        field: &str,
+        row: &Document,
+    ) -> PgWireResult<Option<Vec<Bson>>> {
+        self.expr_indexes(def)?
+            .iter()
+            .find(|ix| ix.field == field)
+            .map(|ix| {
+                ix.exprs
+                    .iter()
+                    .map(|e| {
+                        secantus_pgplan::apply_row_expr(e, row).map_err(|e| PgHandler::err(&e))
+                    })
+                    .collect()
+            })
+            .transpose()
+    }
+
     /// `table`'s expression indexes, planned.
     pub(crate) fn expr_indexes(&self, def: &TableDef) -> PgWireResult<Vec<ExprIndex>> {
         let indexes = self
@@ -198,18 +232,17 @@ impl PgHandler {
         let Some(def) = self.lookup_ref(table) else {
             return Ok(rows);
         };
+        // The key is not derived here: the rows come keyed, and an ALTER's
+        // rewrite writes the rows of its NEW shape while `def` is still the
+        // old one, whose key it would put back into them (RP-1341).
         let indexes = self.expr_indexes(&def)?;
-        let keyed = def.has_bpchar_key();
-        if indexes.is_empty() && !keyed {
+        if indexes.is_empty() {
             return Ok(rows);
         }
         rows.into_iter()
             .map(|raw| {
                 let mut d =
                     decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
-                // A `bpchar` key is trimmed however the row was built
-                // (COPY included; RP-693).
-                def.derive_bpchar_keys(&mut d);
                 Self::fill_expr_fields(&indexes, &mut d)?;
                 encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))
             })
@@ -313,14 +346,15 @@ impl PgHandler {
             if set.is_empty() && unset.is_empty() {
                 continue;
             }
-            let Some(id) = old.get("_id") else {
+            let Some(id) = crate::stored_row_id(&old) else {
                 continue;
             };
             self.update_rows_raw(
                 table,
-                &bson::doc! { "_id": { "$eq": id.clone() } },
+                &bson::doc! { "_id": { "$eq": id } },
                 &set,
                 &unset,
+                Some(&new),
             )?;
         }
         Ok(())
@@ -353,6 +387,7 @@ impl PgHandler {
             &bson::doc! { field: { "$exists": true } },
             &Document::new(),
             &[field.to_string()],
+            None,
         )
         .map(|_| ())
     }

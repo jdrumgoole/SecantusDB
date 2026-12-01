@@ -1343,7 +1343,7 @@ impl<'a> Run<'a> {
                 self.pos = 1;
                 let (mut counted, mut skipped) = (0i64, 0i64);
                 if matches!(**input, Node::FastCount) {
-                    (counted, skipped) = fast_count(env);
+                    (counted, skipped) = fast_count(env.docs.len() as i64, env.skip, env.limit);
                 } else {
                     while env.limit == 0 || counted < env.limit {
                         if self.inputs[0].pull(env).is_none() {
@@ -1988,16 +1988,32 @@ pub(crate) fn id_row(value: &Bson, env: &Env) -> Option<usize> {
 }
 
 /// What a count that reads no documents reports: `(counted, skipped)`.
-fn fast_count(env: &Env) -> (i64, i64) {
-    let total = env.docs.len() as i64;
+fn fast_count(total: i64, skip: i64, limit: i64) -> (i64, i64) {
     // The skip asked for, past the collection's end or not
     // (`RecordStoreFastCountStage`; measured 8.2.11).
-    let skipped = env.skip;
+    let skipped = skip;
     let mut counted = (total - skipped).max(0);
-    if env.limit > 0 {
-        counted = counted.min(env.limit);
+    if limit > 0 {
+        counted = counted.min(limit);
     }
     (counted, skipped)
+}
+
+/// What a count of a collection of `total` documents ran, reading none.
+pub(crate) fn fast_count_run(total: i64, skip: i64, limit: i64) -> Stats {
+    let (counted, skipped) = fast_count(total, skip, limit);
+    let mut extra = Document::new();
+    extra.insert("nCounted", num(counted));
+    extra.insert("nSkipped", num(skipped));
+    Stats {
+        extra,
+        work: Some(WorkCounts {
+            works: 1,
+            eof: true,
+            ..WorkCounts::default()
+        }),
+        ..Stats::default()
+    }
 }
 
 /// The documents a plan returns, in the order it returns them.
@@ -2014,7 +2030,7 @@ pub(crate) fn run(plan: &Node, env: &Env, tried: i64) -> Stats {
     }
     let mut root = Run::new(plan, env);
     if matches!(plan, Node::FastCount) {
-        let (counted, skipped) = fast_count(env);
+        let (counted, skipped) = fast_count(env.docs.len() as i64, env.skip, env.limit);
         root.extra.insert("nCounted", num(counted));
         root.extra.insert("nSkipped", num(skipped));
     }

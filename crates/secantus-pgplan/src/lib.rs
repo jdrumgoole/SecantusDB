@@ -16,9 +16,12 @@ use bson::{doc, Bson, Document};
 pub mod acl;
 mod agg_hoist;
 mod agg_support;
+mod barrier_view;
 pub mod deferred;
+mod distinct_query;
 mod dml_pullup;
 mod domain_scope;
+mod from_columns;
 mod in_single;
 mod initplan;
 mod join_alias;
@@ -34,6 +37,7 @@ mod set_op_locations;
 mod sublink_join;
 mod subquery_pullup;
 mod using_on;
+pub use barrier_view::{BarrierJoin, BarrierSide};
 pub use domain_scope::{select_output_domains, select_target_domain};
 pub use initplan::{Coercion, InitPlan};
 pub use join_removal::JoinRemoval;
@@ -181,7 +185,7 @@ mod optype;
 mod semijoin;
 mod semijoin_hash;
 mod sort_input;
-pub use errpos::{alter_finds_relation_by_name, error_position};
+pub use errpos::{error_position, relation_found_by_name};
 pub use semijoin_hash::{with_fresh_subquery_cache, with_scan_cache, ScanCache};
 pub mod alter_routine;
 pub mod collation;
@@ -276,6 +280,12 @@ pub enum Error {
     UndefinedField(String),
     /// A table the catalog does not have -> 42P01.
     UndefinedTable(String),
+    /// A relation `public` holds and the search path does not reach ->
+    /// 42P01, as for one that does not exist. Apart from
+    /// [`Error::UndefinedTable`], whose name is a catalog key: this one is
+    /// the name as written, and looking it up as a key would find the very
+    /// relation the path hides.
+    NotOnPath(String),
     /// A name that cannot be an identifier at all (`'a b'::regclass`, an
     /// empty name) -> 42602.
     InvalidName(String),
@@ -388,7 +398,9 @@ impl std::fmt::Display for Error {
             Error::DuplicateColumn(m) => write!(f, "{m}"),
             Error::UndefinedColumn(c) => write!(f, "column \"{c}\" does not exist"),
             Error::UndefinedField(m) => write!(f, "{m}"),
-            Error::UndefinedTable(t) => write!(f, "relation \"{t}\" does not exist"),
+            Error::UndefinedTable(t) | Error::NotOnPath(t) => {
+                write!(f, "relation \"{t}\" does not exist")
+            }
             Error::InvalidName(m) => write!(f, "{m}"),
             Error::Grouping(m) => write!(f, "{m}"),
             Error::NoArbiter(m) => write!(f, "{m}"),
@@ -523,7 +535,7 @@ impl Error {
             Error::Windowing(_) => "42P20",            // windowing_error
             Error::DuplicateColumn(_) => "42701",      // duplicate_column
             Error::UndefinedColumn(_) | Error::UndefinedField(_) => "42703",
-            Error::UndefinedTable(_) => "42P01",
+            Error::UndefinedTable(_) | Error::NotOnPath(_) => "42P01",
             Error::InvalidName(_) => "42602",    // invalid_name
             Error::Grouping(_) => "42803",       // grouping_error
             Error::NoArbiter(_) => "42P10",      // invalid_column_reference
@@ -671,7 +683,7 @@ pub enum Statement {
     },
     /// `DROP TYPE [IF EXISTS] <names> [CASCADE]`.
     DropType {
-        names: Vec<String>,
+        targets: Vec<TypeTarget>,
         if_exists: bool,
         /// `CASCADE`: drop the functions that depend on the type too (a base
         /// type's I/O functions). RESTRICT -- the default -- refuses with
@@ -803,6 +815,9 @@ pub enum Statement {
         names: Vec<String>,
         if_exists: bool,
     },
+    /// `DROP TRIGGER | RULE | POLICY IF EXISTS` of one whose relation the
+    /// rewrites did not find, with its notice raised: only its tag is left.
+    DropSkipped(&'static str),
     /// `DROP RULE [IF EXISTS] name ON table`.
     DropRule {
         table: String,
@@ -1013,7 +1028,7 @@ pub enum Statement {
     },
     /// `DROP DOMAIN [IF EXISTS] names [CASCADE]`.
     DropDomain {
-        names: Vec<String>,
+        targets: Vec<TypeTarget>,
         if_exists: bool,
         cascade: bool,
     },
@@ -2177,6 +2192,7 @@ pub struct LockTarget {
     pub table: String,
     pub lock: RowLock,
     /// `(key in the select's source rows, the table's stored field)`: the
+    /// stored row id where the rows carry it ([`LOCK_ROW_ID`]). Otherwise the
     /// primary key when the table has one and the select carries it, else
     /// every column it carries (a row equal in all of them is locked too).
     pub ident: Vec<(String, String)>,
@@ -2192,12 +2208,13 @@ pub fn lock_targets(sel: &Select, lookup: &dyn Fn(&str) -> Option<TableDef>) -> 
 }
 
 /// The key a FROM-subquery's materialised rows carry the stored row id of
-/// a table WITHOUT a primary key under, while a locking select reads them
+/// their base table's row under, while a locking select reads them
 /// (`with_lock_row_ids` in the server): it is in no column list, so no
 /// projection reads it, and it lets the lock find exactly the base row
-/// behind each returned one. Without it such a row could only be matched
-/// by the columns the subquery carries, which locked every row equal in
-/// those columns.
+/// behind each returned one, as the ctid in PostgreSQL's row marks does.
+/// Without it a row could only be matched by the columns the subquery
+/// carries: every row equal in them was locked, or, for a composite key
+/// not all of which was carried, none (RP-1618).
 pub const LOCK_ROW_ID: &str = "\u{1f}lockrow";
 
 /// `lock_targets`, where `carry` says the subquery rows on this chain carry
@@ -2318,9 +2335,9 @@ fn output_lock_targets(
             .filter(|c| c.pk)
             .map(|c| c.field())
             .collect();
-        let fields = if pk.is_empty() && carry {
+        let fields = if carry {
             // Identified by its stored row id, carried out of the subquery
-            // under `LOCK_ROW_ID`.
+            // under `LOCK_ROW_ID`, whatever key the table has (RP-1618).
             vec!["_id".to_string()]
         } else if pk.is_empty() {
             def.columns.iter().map(|c| c.field()).collect()
@@ -2761,6 +2778,9 @@ pub struct CteScan {
     pub id: u64,
     /// The planned body.
     pub plan: Box<Statement>,
+    /// The body as SQL, which EXPLAIN plans on its own to draw and price
+    /// the InitPlan `CTE <name>` (RP-1330); empty when it does not deparse.
+    pub sql: String,
 }
 
 thread_local! {
@@ -2774,6 +2794,43 @@ thread_local! {
 }
 
 static NEXT_CTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// The EXPLAIN being planned is of a CTE's body, on its own
+    /// ([`explaining_cte_body`]).
+    static EXPLAINING_CTE_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, planning the EXPLAIN of the body of a CTE PostgreSQL does not
+/// inline, as the server plans it on its own to draw `CTE <name>`
+/// (RP-1330). The body's relations are range table entries of the
+/// statement around it, beside the CTE's own, so `show_sort_group_keys`
+/// prefixes its keys (`useprefix`: more than one entry; RP-1331).
+pub fn explaining_cte_body<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXPLAINING_CTE_BODY.with(|b| b.replace(true));
+    let out = f();
+    EXPLAINING_CTE_BODY.with(|b| b.set(was));
+    out
+}
+
+/// Whether the plan EXPLAIN prints for `query` has a range table of more
+/// than one entry because of a CTE: it is a CTE's body
+/// ([`explaining_cte_body`]), or it reads a CTE of its own that
+/// `SS_process_ctes` does not inline, whose entry and whose body's follow
+/// the statement's (even a body with no relation: `with c as materialized
+/// (select 1 as a) select * from c order by a` is `Sort Key: c.a`).
+fn cte_in_range_table(query: &pg_query::protobuf::node::Node) -> bool {
+    if EXPLAINING_CTE_BODY.with(std::cell::Cell::get) {
+        return true;
+    }
+    let pg_query::protobuf::node::Node::SelectStmt(s) = query else {
+        return false;
+    };
+    let recursive = s.with_clause.as_ref().is_some_and(|w| w.recursive);
+    join_removal::statement_ctes(s)
+        .into_iter()
+        .any(|(cte, count)| count > 0 && join_removal::inlined_cte(cte, count, recursive).is_none())
+}
 
 /// Register which of `s`'s CTEs (`defs`, as `cte_defs` flattened them)
 /// PostgreSQL would not inline: each reference to one is a `CTE Scan` of
@@ -2817,6 +2874,13 @@ fn as_cte_scan(body: &pg_query::protobuf::SelectStmt, plan: Statement) -> Statem
             name,
             id,
             plan: Box::new(plan),
+            sql: pg_query::protobuf::Node {
+                node: Some(pg_query::protobuf::node::Node::SelectStmt(Box::new(
+                    body.clone(),
+                ))),
+            }
+            .deparse()
+            .unwrap_or_default(),
         })),
         None => plan,
     }
@@ -3117,6 +3181,37 @@ pub struct Aggregate {
     /// after grouping and before the ORDER BY. `DISTINCT ON` over an aggregate
     /// is still refused rather than approximated.
     pub distinct: bool,
+}
+
+impl Aggregate {
+    /// The select that filters this aggregate's joined rows, where the
+    /// planner put it there itself: a WHERE over a join that does not
+    /// lower to a filter runs per row in one
+    /// (`aggregate_where_as_subquery`). The query has no such subquery, so
+    /// EXPLAIN reads the aggregate as one straight over the join (RP-1302).
+    /// Its source is the join's placeholder name, which starts with
+    /// [`joins::SEP`] as a subquery the query names does not.
+    pub fn filtered_join(&self) -> Option<&Select> {
+        let sub = self.sub.as_ref()?;
+        let Statement::Select(sel) = sub.plan.as_ref() else {
+            return None;
+        };
+        let over_join = sel
+            .sub
+            .as_ref()
+            .is_some_and(|s| matches!(s.plan.as_ref(), Statement::JoinRows(_)));
+        (sub.alias.starts_with(joins::SEP)
+            && over_join
+            && self.filter.is_empty()
+            && sel.series.is_none()
+            && sel.join.is_none()
+            && sel.windows.is_empty()
+            && sel.order.is_empty()
+            && sel.limit.is_none()
+            && sel.offset == 0
+            && matches!(sel.distinct, Distinct::None))
+        .then_some(sel)
+    }
 }
 
 /// A column reference as `(alias, column)`.
@@ -3846,6 +3941,9 @@ pub struct ExplainOptions {
     /// `patternsel` reads them (RP-404): the lowered filter keeps only
     /// their regexes.
     pub scan_patterns: Vec<ScanPattern>,
+    /// The `char(n)` range bounds the statement's filters compare with, as
+    /// written: the filters hold them trimmed (RP-1313).
+    pub bpchar_bounds: Vec<BpcharBound>,
     /// A single-relation statement whose WHERE runs per row as a residual
     /// only for comparisons of an expression with a constant: each of
     /// those conjuncts, as `clauselist_selectivity` reads it (RP-404).
@@ -3946,6 +4044,10 @@ pub struct ExplainOptions {
     /// the plan of the query without it. The server, which knows the
     /// unique indexes, takes the first whose table is.
     pub join_removals: Vec<JoinRemoval>,
+    /// A join to a `security_barrier` view, planned with the view's table
+    /// in its place (RP-1326). The server takes that plan where it prices
+    /// it.
+    pub barrier_join: Option<Box<BarrierJoin>>,
     /// This is the plan of a query with a join removed (RP-1060): the
     /// removed relation stays in the range table, so the keys print
     /// qualified (`show_sort_group_keys`'s `useprefix`).
@@ -4269,11 +4371,11 @@ pub struct Update {
     /// (RP-686). PostgreSQL joins once and returns from the joined tuple; a
     /// lookup after the write saw the rows the write had changed.
     pub joined: JoinedValues,
-    /// The field of the table's written-`bpchar` PRIMARY KEY column, if it
-    /// has one (`Column::is_written_bpchar_key`): a value assigned to it
-    /// keeps its trailing blanks, and `_id` is derived from it trimmed
-    /// (RP-693).
-    pub bpchar_key: Option<String>,
+    /// The fields of the table's written-`bpchar` PRIMARY KEY columns
+    /// (`Column::is_written_bpchar_key`), each with the field it is keyed by
+    /// (`Column::key_field`): a value assigned to one keeps its trailing
+    /// blanks, and its key field is derived from it trimmed (RP-693).
+    pub bpchar_keys: Vec<(String, String)>,
     /// The fields of the columns that keep an unsized `bpchar` value as
     /// written (`Column::keeps_written_bpchar`), the key's among them: a
     /// value a row expression assigns to one keeps its blanks (RP-693).
@@ -4590,6 +4692,24 @@ pub(crate) fn func_name(f: &pg_query::protobuf::FuncCall) -> Option<String> {
         }
     }
     Some(name.to_string())
+}
+
+/// A type a `DROP TYPE` / `DROP DOMAIN` names, as `get_object_address_type`
+/// is given it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeTarget {
+    /// The catalog key the name resolves to, of the element for an array.
+    pub key: String,
+    /// The name as the statement wrote it (`TypeNameToString`), before the
+    /// search path or `pg_temp` was resolved: what its errors and notices
+    /// print.
+    pub written: String,
+    /// The schema the name gives, or the path found the type in.
+    pub schema: Option<String>,
+    /// The `typname` when the name is one of `pg_catalog`'s own types.
+    pub builtin: Option<String>,
+    /// `t[]`: the array type, which is never the element type itself.
+    pub array: bool,
 }
 
 /// A type name as PostgreSQL's `TypeNameToString` writes it: the name
@@ -5144,10 +5264,8 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
     let scanned = pg_query::scan(sql).ok()?;
     let ident = pg_query::protobuf::Token::Ident as i32;
     let tokens = &scanned.tokens;
-    let spelled = |tok: &pg_query::protobuf::ScanToken| -> Option<String> {
-        if tok.token != ident {
-            return None;
-        }
+    // After a dot any keyword is a name too (`public.tables`).
+    let named_after_dot = |tok: &pg_query::protobuf::ScanToken| -> Option<String> {
         let text = sql.get(tok.start as usize..tok.end as usize)?;
         Some(
             if let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
@@ -5156,6 +5274,9 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
                 text.to_ascii_lowercase()
             },
         )
+    };
+    let spelled = |tok: &pg_query::protobuf::ScanToken| {
+        (tok.token == ident).then(|| named_after_dot(tok)).flatten()
     };
     let is_dot = |i: usize| {
         tokens
@@ -5172,7 +5293,7 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
         for (i, tok) in tokens.iter().enumerate() {
             if spelled(tok).as_deref() == Some(schema)
                 && is_dot(i + 1)
-                && tokens.get(i + 2).and_then(spelled).as_deref() == Some(bare)
+                && tokens.get(i + 2).and_then(named_after_dot).as_deref() == Some(bare)
                 && !is_dot(i + 3)
             {
                 // A catalog-qualified `db.schema.name` points at the `db`.
@@ -11154,8 +11275,15 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             ..
         } => {
             if let Some(c) = def.columns.iter_mut().find(|c| c.name == *column) {
+                let key = c.pk.then(|| c.key_field());
                 c.pg_type = pg_type.clone();
                 c.typmod = *typmod;
+                // Only an unsized `bpchar` key keeps its value outside its
+                // key field, so the layout follows the type; the executor
+                // moves every stored row's value to match.
+                if let Some(key) = key {
+                    c.set_key_field(&key);
+                }
                 c.set_ndims(*ndims);
                 match collation {
                     Some(name) => c.extra.insert("collation", name.clone()),
@@ -11253,19 +11381,17 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             // stored row's values to match.
             let composite = columns.len() > 1;
             for c in def.columns.iter_mut().filter(|c| columns.contains(&c.name)) {
-                // A column keeping its `bpchar` value as written takes the
-                // written-key layout, as a CREATE TABLE key does: the row
-                // keeps the value under the column's name and `_id` is it
-                // trimmed (RP-693). One stored trimmed moves into `_id`.
-                let written =
-                    !composite && c.keeps_written_bpchar() && c.takes_written_bpchar_key();
+                // An unsized `bpchar` takes the written-key layout, as a
+                // CREATE TABLE key does: the row keeps the value under the
+                // column's name and its key field is it trimmed (RP-693).
                 c.pk = true;
                 c.nullable = false;
-                c.field_override = if composite {
-                    Some(format!("_id.{}", c.name))
+                let key = if composite {
+                    format!("_id.{}", c.name)
                 } else {
-                    written.then(|| c.name.clone())
+                    "_id".to_string()
                 };
+                c.set_key_field(&key);
             }
         }
         AlterTableAction::AddForeignKey { fk, .. } => def.foreign_keys.push(fk.clone()),
@@ -11279,7 +11405,7 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
                 // every stored row's values to match.
                 for c in def.columns.iter_mut().filter(|c| c.pk) {
                     c.pk = false;
-                    c.field_override = None;
+                    c.clear_key_field();
                 }
                 for k in ["pk_name", "pk_include", "pk_oid", "pk_column_order"] {
                     def.extra.remove(k);
@@ -12516,6 +12642,54 @@ pub fn set_view_defs_pretty(defs: Vec<(i64, String, String)>) {
     VIEW_DEFS_PRETTY.with(|d| *d.borrow_mut() = defs);
 }
 
+/// `pg_get_viewdef(view [, pretty | wrap_column])`, which the executor
+/// answers: the definition of the view an oid, a regclass or a name gives,
+/// NULL for a relation that is no view. A user's view is published with
+/// the catalog. `system` prints a system view's from its rule's tree, which
+/// takes the whole catalog: the executor reads that by running queries, and
+/// cannot while it publishes the catalog they plan against (RP-798).
+pub fn viewdef_call(
+    args: &[Bson],
+    system: &dyn Fn(i64, nodetostring::deparse::Style) -> Result<Option<String>>,
+) -> Result<Bson> {
+    let Some(view) = args.first().filter(|_| !args.contains(&Bson::Null)) else {
+        return Ok(Bson::Null);
+    };
+    let oid = match view {
+        Bson::Int32(i) => i64::from(*i),
+        Bson::Int64(i) => *i,
+        // The `text` form names the relation, as a regclass would.
+        Bson::String(name) => resolve_regclass(name)?,
+        other => regclass_oid(other).unwrap_or(0),
+    };
+    // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
+    let (pretty, wrap) = match args.get(1) {
+        Some(Bson::Boolean(b)) => (*b, None),
+        Some(Bson::Int32(w)) => (true, Some(i64::from(*w))),
+        Some(Bson::Int64(w)) => (true, Some(*w)),
+        _ => (false, None),
+    };
+    if (1..16384).contains(&oid) {
+        let wrap = wrap.map_or(0, |w| w.clamp(i32::MIN.into(), i32::MAX.into()) as i32);
+        let style = nodetostring::deparse::Style { pretty, wrap };
+        return Ok(system(oid, style)?.map_or(Bson::Null, Bson::String));
+    }
+    let table = match (pretty, wrap) {
+        (_, Some(_)) => &VIEW_DEFS_MARKED,
+        (true, None) => &VIEW_DEFS_PRETTY,
+        (false, None) => &VIEW_DEFS,
+    };
+    let text = table.with(|d| {
+        let d = d.borrow();
+        d.iter()
+            .find(|(o, _, _)| *o == oid)
+            .map(|(_, _, t)| t.clone())
+    });
+    Ok(text.map_or(Bson::Null, |t| {
+        Bson::String(wrap.map_or_else(|| t.clone(), |w| ruleutils::render_wrapped(&t, w)))
+    }))
+}
+
 /// Pretty ruleutils prints a cast's simple operand bare: `(0)::numeric` is
 /// `0::numeric`, `('-1'::integer)::numeric` is `'-1'::integer::numeric`.
 fn unparen_cast_operands(text: &str) -> String {
@@ -12868,6 +13042,7 @@ fn predicate_string_literal(text: &str, ty: &str) -> Option<String> {
 /// in, printed as a WHERE over that table alone would print them.
 fn nullable_side_scan_quals(
     pushed: &[joins::NullableSideQual],
+    with: Option<&pg_query::protobuf::WithClause>,
     cat: &ruleutils::Catalog<'_>,
 ) -> Vec<ruleutils::JoinQual> {
     type Side<'p> = (
@@ -12901,15 +13076,16 @@ fn nullable_side_scan_quals(
                     c
                 })
                 .collect();
-            ruleutils::explain_conjuncts(&and(bare), &def)
+            ruleutils::explain_conjuncts_costed(&and(bare), &def)
         });
         if let Some(ordered) = ordered {
-            out.extend(ordered.into_iter().map(|(text, column)| {
+            out.extend(ordered.into_iter().map(|((text, column), cost)| {
                 (
                     text,
                     Some(alias.to_string()),
                     column,
                     vec![alias.to_string()],
+                    cost,
                 )
             }));
             continue;
@@ -12919,6 +13095,9 @@ fn nullable_side_scan_quals(
                 node: Some(N::RangeVar(rv.clone())),
             }],
             where_clause: Some(Box::new(and(conjuncts))),
+            // The side may be a `CTE Scan` (RP-1331): the statement's WITH
+            // names its columns.
+            with_clause: with.cloned(),
             ..Default::default()
         };
         out.extend(ruleutils::join_where(&alone, cat).unwrap_or_default());
@@ -12930,6 +13109,25 @@ fn nullable_side_scan_quals(
 /// the plan's SHAPE -- this server has no cost model, so it never pretends to
 /// PostgreSQL's numbers.
 fn plan_explain(
+    e: &pg_query::protobuf::ExplainStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Result<Statement> {
+    let (planned, bounds) = noting_bpchar_bounds(|| plan_explain_statement(e, lookup, params));
+    let mut planned = planned?;
+    // A statement planned in this one's place has its own bounds already.
+    if let Statement::Explain { options, .. } = &mut planned {
+        for b in bounds {
+            if !options.bpchar_bounds.contains(&b) {
+                options.bpchar_bounds.push(b);
+            }
+        }
+    }
+    Ok(planned)
+}
+
+/// [`plan_explain`], its `char(n)` range bounds not yet in its options.
+fn plan_explain_statement(
     e: &pg_query::protobuf::ExplainStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
@@ -12959,6 +13157,7 @@ fn plan_explain(
         scan_in_lengths: Vec::new(),
         scan_array_quals: None,
         scan_patterns: Vec::new(),
+        bpchar_bounds: Vec::new(),
         scan_expr_quals: None,
         join_expr_quals: Vec::new(),
         scan_array_cmp_filter: None,
@@ -12980,6 +13179,7 @@ fn plan_explain(
         function_scan_where: None,
         semi_join: None,
         join_removals: Vec::new(),
+        barrier_join: None,
         joins_removed: join_removal::joins_removed(),
         removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
@@ -13116,25 +13316,60 @@ fn plan_explain(
         // One to a single row goes first, and whatever the indexes say:
         // `remove_useless_result_rtes` runs before any join is planned
         // (RP-1106).
-        if let Some(c) = candidates.iter().find(|c| c.always) {
+        if let Some(c) = candidates
+            .iter()
+            .find(|c| c.proof == join_removal::Proof::OneRow)
+        {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query.clone()),
             }));
-            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&c.reads, || {
+                join_removal::after(c.proof, || plan_explain(&alt, lookup, params))
+            });
+        }
+        // One a subquery proves distinct needs no index, so it alone is
+        // enough. The written statement is planned all the same, which
+        // raises what is wrong inside that subquery.
+        let mut candidates = candidates;
+        if let Some(at) = candidates
+            .iter()
+            .position(|c| c.proof == join_removal::Proof::Distinct)
+        {
+            candidates = vec![candidates.swap_remove(at)];
         }
         for c in candidates.into_iter().take(3) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query),
             }));
-            let removed =
-                join_removal::with_joins_removed(&c.reads, || plan_explain(&alt, lookup, params))?;
+            let removed = join_removal::with_joins_removed(&c.reads, || {
+                join_removal::after(c.proof, || plan_explain(&alt, lookup, params))
+            })?;
             options.join_removals.push(JoinRemoval {
                 table: c.table,
                 fixed: c.fixed,
                 removed: Box::new(removed),
             });
+        }
+    }
+    // A join to a `security_barrier` view, which is never pulled up: its
+    // table stands for its subquery's path (RP-1326). Under ANALYZE the
+    // statement runs as written, and VERBOSE's lists over such a plan are
+    // not modelled.
+    if !options.analyze && !options.verbose && options.modify_table.is_none() {
+        if let Some((joined, side)) = barrier_view::barrier_join_of(&query, lookup) {
+            let mut alt = e.clone();
+            alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(joined) }));
+            let mut joined = plan_explain(&alt, lookup, params)?;
+            // Its table's unique indexes prove nothing of the view.
+            if let Statement::Explain { options, .. } = &mut joined {
+                options.join_removals.clear();
+            }
+            options.barrier_join = Some(Box::new(BarrierJoin {
+                joined: Box::new(joined),
+                side,
+            }));
         }
     }
     // The WHERE's constants are simplified before anything is planned
@@ -13191,15 +13426,17 @@ fn plan_explain(
                 // An InitPlan's range table entry makes the range table
                 // longer than one, so the keys are qualified
                 // (`show_sort_group_keys`'s `useprefix`, RP-440).
-                // So does a relation a removed join leaves there (RP-1060).
+                // So does a relation a removed join leaves there (RP-1060),
+                // and a CTE that is not inlined (RP-1331).
                 Some(N::RangeVar(_))
-                    if !options.init_plans.is_empty() || join_removal::joins_removed() =>
+                    if !options.init_plans.is_empty()
+                        || join_removal::joins_removed()
+                        || cte_in_range_table(&query) =>
                 {
                     let none = |_: &str| None;
                     let cat = ruleutils::Catalog {
                         lookup,
                         view_sql: &none,
-                        home_schema: None,
                     };
                     ruleutils::explain_join_sort_keys(s, &cat)
                 }
@@ -13260,6 +13497,13 @@ fn plan_explain(
                 // printed as parse analysis writes them (RP-1167).
                 let using_on = using_on::using_as_on(s, lookup);
                 let s = using_on.as_ref().unwrap_or(s);
+                // A FULL join's side filtered below it prints as its table,
+                // the filter on its scan (RP-1328).
+                let filtered = subquery_pullup::filtered_relations(s, lookup);
+                let (s, mut scan_pushed) = match filtered.as_ref() {
+                    Some((plain, pushed)) => (plain, pushed.clone()),
+                    None => (s, Vec::new()),
+                };
                 // A constant TRUE ON conjunct is folded away (RP-394), and an
                 // inner join's one-table ON conjunct is printed on its table's
                 // scan, as the planner runs it (RP-391).
@@ -13277,7 +13521,6 @@ fn plan_explain(
                 let cat = ruleutils::Catalog {
                     lookup,
                     view_sql: &none,
-                    home_schema: None,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
                 // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),
@@ -13310,8 +13553,10 @@ fn plan_explain(
                 }
                 // Those go first: `deconstruct_jointree` distributes a join's
                 // own quals before the WHERE's.
-                if joined && !nullable_pushed.is_empty() {
-                    let mut first = nullable_side_scan_quals(nullable_pushed, &cat);
+                scan_pushed.extend_from_slice(nullable_pushed);
+                if joined && !scan_pushed.is_empty() {
+                    let mut first =
+                        nullable_side_scan_quals(&scan_pushed, s.with_clause.as_ref(), &cat);
                     first.append(&mut options.join_where);
                     options.join_where = first;
                     ruleutils::order_merged_scan_quals(&mut options.join_where);
@@ -13328,6 +13573,7 @@ fn plan_explain(
             _ => Vec::new(),
         })
     })?;
+    let join_conds = barrier_view::in_from_order(&query, join_conds);
     // Without ANALYZE the statement is planned and not run.
     let inner = if options.analyze {
         plan_node(query, lookup, params)?
@@ -13869,9 +14115,10 @@ fn expand_table_like(
                 .and_then(domains::user_domain);
             let ty = match &domain {
                 Some(d) => quote_type_path(&d.name),
-                None => {
-                    scalar::format_type_text(&col.pg_type, (col.typmod >= 0).then_some(col.typmod))
-                }
+                // The modifier is given even when it is -1: without one an
+                // unsized `bpchar` or `bit` prints as `character` / `bit`,
+                // which reads back as `char(1)` / `bit(1)` (RP-1561).
+                None => scalar::format_type_text(&col.pg_type, Some(col.typmod)),
             };
             let mut sql = format!("{} {ty}", q(&col.name));
             // `transformTableLikeClause` copies `attcollation` with the type
@@ -13899,10 +14146,7 @@ fn expand_table_like(
                     let text = value_text(v).replace('\'', "''");
                     format!(
                         "'{text}'::{}",
-                        scalar::format_type_text(
-                            &col.pg_type,
-                            (col.typmod >= 0).then_some(col.typmod)
-                        )
+                        scalar::format_type_text(&col.pg_type, Some(col.typmod))
                     )
                 });
                 if let Some(d) = col
@@ -14388,18 +14632,19 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     // columns, in TABLE-column order -- the Python server's layout, so the
     // two share a store, and a fixed order so the same key is always the same
     // `_id` (a document's equality depends on its key order).
-    if columns.iter().filter(|c| c.pk).count() > 1 {
-        for c in columns.iter_mut().filter(|c| c.pk) {
-            c.field_override = Some(format!("_id.{}", c.name));
-        }
-    } else if let Some(c) = columns
-        .iter_mut()
-        .find(|c| c.pk && c.takes_written_bpchar_key())
-    {
-        // An unsized `bpchar` key: the row keeps the value as written under
-        // the column's name, and `_id` is that value with its trailing
-        // blanks trimmed, which is what `bpchareq` compares (RP-693).
-        c.field_override = Some(c.name.clone());
+    //
+    // An unsized `bpchar` key column, alone or in a composite key: the row
+    // keeps the value as written under the column's name, and its key field
+    // is that value with its trailing blanks trimmed, which is what
+    // `bpchareq` compares (`Column::set_key_field`; RP-693, RP-1341).
+    let composite = columns.iter().filter(|c| c.pk).count() > 1;
+    for c in columns.iter_mut().filter(|c| c.pk) {
+        let key = if composite {
+            format!("_id.{}", c.name)
+        } else {
+            "_id".to_string()
+        };
+        c.set_key_field(&key);
     }
     let mut def = TableDef::new(&table, columns);
     if let Some(name) = pk_name {
@@ -16396,26 +16641,9 @@ pub fn insert_row_typed(
         let stored = carry_subms(&mut d, &field, value);
         d.insert(field, stored);
     }
+    // The key, in the order it is stored (`canonical_key_order`).
     def.derive_bpchar_keys(&mut d);
-    Ok(canonical_key_order(def, d))
-}
-
-/// A composite primary key's `_id.<name>` fields in TABLE-column order, so the
-/// `_id` subdocument they become on write is the same document however the
-/// INSERT listed its columns.
-pub fn canonical_key_order(def: &TableDef, mut d: Document) -> Document {
-    let key_fields: Vec<String> = def
-        .columns
-        .iter()
-        .filter(|c| c.is_composite_key_member())
-        .map(|c| c.field())
-        .collect();
-    for f in key_fields {
-        if let Some(v) = d.remove(&f) {
-            d.insert(f, v);
-        }
-    }
-    d
+    Ok(d)
 }
 
 /// Does this target list contain an aggregate call?
@@ -17581,7 +17809,12 @@ fn ungrouped_having(
             Ok(())
         })?;
         if let Some(mut parts) = stray {
-            if parts.len() == 1 {
+            // A joined row's key holds its relation (`grouping_error_name`).
+            let keyed = parts.len() == 1 && parts[0].contains(joins::SEP);
+            if keyed {
+                parts[0] = parts[0].replace(joins::SEP, ".");
+            }
+            if parts.len() == 1 && !keyed {
                 if let [only] = s.from_clause.as_slice() {
                     if let Some(N::RangeVar(rv)) = only.node.as_ref() {
                         let q = rv
@@ -27647,7 +27880,7 @@ fn resolve_one_sublink(
                 Error::UndefinedColumn(c) => {
                     c.contains('.') || ENCLOSING_COLUMNS.with(|e| e.borrow().iter().any(|n| n == c))
                 }
-                Error::UndefinedTable(t) => {
+                Error::UndefinedTable(t) | Error::NotOnPath(t) => {
                     OUTER_RELATIONS.with(|o| o.borrow().iter().any(|n| n == t))
                 }
                 _ => matches!(e.sqlstate(), "42703" | "42P01"),
@@ -31114,7 +31347,14 @@ fn plan_select(
     // with the regtype / regclass awareness those need. Anything it refuses
     // becomes a planned SOURCE and the query is rewritten to read it, then
     // planned like any single-source query (see `joins`).
-    let planned = if joins::is_join(s) {
+    let is_join = joins::is_join(s);
+    // An equality an inner join repeats is one clause, on either path
+    // (RP-1314).
+    let folded = is_join
+        .then(|| joins::drop_redundant_equalities(s, lookup).map(Box::new))
+        .flatten();
+    let s = folded.as_deref().unwrap_or(s);
+    let planned = if is_join {
         // A locking JOIN takes the general path, whose rows carry what the
         // executor needs to find the base rows to lock (`lock_targets`).
         let narrow = if !s.locking_clause.is_empty() {
@@ -33574,6 +33814,11 @@ fn grouping_error_name(
         return parts[parts.len() - 2..].join(".");
     }
     let col = parts.last().cloned().unwrap_or_default();
+    // A joined row's key holds its relation already; the FROM is then the
+    // join's own source, whose name is nobody's.
+    if col.contains(joins::SEP) {
+        return col.replace(joins::SEP, ".");
+    }
     match s.from_clause.as_slice() {
         [only] => match only.node.as_ref() {
             Some(N::RangeVar(rv)) => {
@@ -34535,7 +34780,9 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                 match &common {
                     None => common = Some(t),
                     Some(existing) if *existing == t => {}
-                    Some(existing) => match wider_numeric(existing, &t) {
+                    Some(existing) => match wider_numeric(existing, &t)
+                        .or_else(|| common_array_type(existing, &t))
+                    {
                         Some(wider) => common = Some(wider),
                         // A mix this server has no rule for. The value-derived
                         // answer is what it had before, and PostgreSQL would
@@ -34707,7 +34954,6 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                 func_name(f).as_deref(),
                 Some(
                     "pg_get_constraintdef"
-                        | "pg_get_viewdef"
                         | "pg_get_indexdef"
                         | "pg_get_triggerdef"
                         | "pg_get_partkeydef"
@@ -35640,16 +35886,11 @@ pub fn apply_typed_operator(op: &str, a: &Bson, b: &Bson, ty: &str) -> Result<Bs
     eval_binary(op, a.clone(), b.clone())
 }
 
-/// A CASE's result expressions: every THEN, and the ELSE.
+/// A CASE's result expressions: the ELSE, then every THEN, the order
+/// `transformCaseExpr` hands them to `select_common_type` (it puts the
+/// default first, `lcons`), which keeps the first of two types that
+/// coerce each way.
 fn case_results(c: &pg_query::protobuf::CaseExpr) -> Vec<&pg_query::protobuf::Node> {
-    let mut out: Vec<&pg_query::protobuf::Node> = c
-        .args
-        .iter()
-        .filter_map(|w| match w.node.as_ref() {
-            Some(N::CaseWhen(cw)) => cw.result.as_deref(),
-            _ => None,
-        })
-        .collect();
     // No ELSE is an ELSE NULL (`transformCaseExpr`), an untyped input to
     // the CASE's `select_common_type`, so `case when p then d end` over a
     // domain `d` is of its base (RP-665).
@@ -35661,8 +35902,12 @@ fn case_results(c: &pg_query::protobuf::CaseExpr) -> Vec<&pg_query::protobuf::No
                 val: None,
             })),
         });
-    out.push(c.defresult.as_deref().unwrap_or(&ELSE_NULL));
-    out
+    std::iter::once(c.defresult.as_deref().unwrap_or(&ELSE_NULL))
+        .chain(c.args.iter().filter_map(|w| match w.node.as_ref() {
+            Some(N::CaseWhen(cw)) => cw.result.as_deref(),
+            _ => None,
+        }))
+        .collect()
 }
 
 /// `select_common_type` over CASE / COALESCE branches: an untyped literal
@@ -35693,10 +35938,112 @@ fn common_type(nodes: &[&pg_query::protobuf::Node]) -> String {
             Some(cur) if cur == t => cur,
             Some(cur) => wider_numeric(&cur, &t)
                 .or_else(|| wider_datetime(&cur, &t))
-                .unwrap_or(cur),
+                .or_else(|| common_array_type(&cur, &t))
+                .unwrap_or_else(|| set_op_common_type(&cur, &t)),
         });
     }
     out.unwrap_or_else(|| "text".to_string())
+}
+
+/// `select_common_type` of two array types: the first, unless it coerces
+/// implicitly to the second and the second not back. An array coerces as
+/// its elements do (`find_coercion_pathway`'s ARRAYCOERCE), a domain
+/// element as its base; `getBaseType` does not look inside an array, so
+/// `dint[]` and `int4[]` coerce each way and the first stays (RP-1353).
+/// `None` when neither coerces to the other, or one is no array.
+pub(crate) fn common_array_type(a: &str, b: &str) -> Option<String> {
+    let (ea, eb) = (a.strip_suffix("[]")?, b.strip_suffix("[]")?);
+    let (ea, eb) = (domain_base(ea.to_string()), domain_base(eb.to_string()));
+    if ea == eb {
+        return Some(a.to_string());
+    }
+    let (oa, ob) = (pgtypes::oid_of_name(&ea)?, pgtypes::oid_of_name(&eb)?);
+    let implicit = |s: i64, t: i64| {
+        pg_casts::BUILTIN_CASTS
+            .iter()
+            .any(|(_, src, tgt, _, ctx, _)| *src == s && *tgt == t && *ctx == b'i')
+    };
+    match (implicit(oa, ob), implicit(ob, oa)) {
+        (true, false) => Some(b.to_string()),
+        (_, true) => Some(a.to_string()),
+        (false, false) => None,
+    }
+}
+
+/// `coerce_to_common_type` of an array to the array type `target`: an
+/// implicit `ArrayCoerceExpr`, each element coerced to the target's. A
+/// domain's element takes the domain's modifier as an implicit coercion
+/// does (one too long is 22001, not cut) and is checked, a NULL one too.
+fn coerce_array_to(v: Bson, target: &str) -> Result<Bson> {
+    fn each(v: Bson, f: &dyn Fn(Bson) -> Result<Bson>) -> Result<Bson> {
+        match v {
+            Bson::Array(items) => items
+                .into_iter()
+                .map(|i| each(i, f))
+                .collect::<Result<Vec<_>>>()
+                .map(Bson::Array),
+            other => f(other),
+        }
+    }
+    let Some(element) = target.strip_suffix("[]") else {
+        return Ok(v);
+    };
+    if arrays::is_bounded(&v) {
+        let lower = arrays::lower_bounds(&v);
+        return Ok(arrays::bounded(
+            coerce_array_to(arrays::strip(&v), target)?,
+            &lower,
+        ));
+    }
+    if !matches!(v, Bson::Array(_)) {
+        return Ok(v);
+    }
+    match domains::base_type_and_typmod(element) {
+        Some((base, typmod, chain)) => each(v, &|v| {
+            let v = match v {
+                Bson::Null => v,
+                v if typmod >= 0 => {
+                    let v = fit_length(cast_value(v, &base)?, &base, typmod)?;
+                    explicit_typmod(v, &base, typmod)?
+                }
+                v => cast_value(v, &base)?,
+            };
+            domains::check_chain(&chain, &v)?;
+            Ok(v)
+        }),
+        None => each(v, &|v| match v {
+            Bson::Null => Ok(v),
+            v => cast_value(v, element),
+        }),
+    }
+}
+
+/// The value of `n`, a CASE / COALESCE / GREATEST / LEAST branch or a
+/// VALUES item, in their common type `common`: an array of another type is
+/// coerced to it.
+fn branch_to_common(v: Bson, n: &pg_query::protobuf::Node, common: &str) -> Result<Bson> {
+    if common.ends_with("[]") && v != Bson::Null {
+        // An untyped literal is read by the array type's input function.
+        if matches!(n.node.as_ref(), Some(N::AConst(c))
+            if matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))))
+        {
+            let element = common.strip_suffix("[]").unwrap_or(common);
+            return match domain_array_cast(&v, element)? {
+                Some(v) => Ok(v),
+                None => cast_value(v, common),
+            };
+        }
+        let own = static_type(n, &v);
+        if own != common && common_array_type(&own, common).is_some() {
+            return coerce_array_to(v, common);
+        }
+    }
+    // A `char(n)` meeting a string type that is not padded loses its
+    // blanks (`rtrim1`, the cast of bpchar to text, varchar or name).
+    if matches!(common, "text" | "varchar" | "name") && static_type(n, &v) == "bpchar" {
+        return Ok(trim_bpchar(v));
+    }
+    to_common_type(v, common)
 }
 
 /// `getBaseType`: a domain's innermost base type, any other type as it is.
@@ -36371,7 +36718,7 @@ fn plan_values_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
             } else if untyped {
                 unknown_literal_as(v, &common)?
             } else {
-                to_common_type(v, &common)?
+                branch_to_common(v, item, &common)?
             };
         }
     }
@@ -36733,7 +37080,6 @@ fn plan_const_target(
                 || name == "to_regclass"
                 || regobj::to_reg_kind(&name).is_some()
                 || name == "pg_get_constraintdef"
-                || name == "pg_get_viewdef"
                 || name == "pg_get_indexdef"
                 || name == "pg_get_triggerdef"
                 || name == "pg_get_partkeydef"
@@ -38929,11 +39275,6 @@ pub fn set_system_relations(relations: Vec<(String, String, i64)>) {
 pub(crate) fn is_pg_catalog_relation(name: &str) -> bool {
     system_relation("pg_catalog", name).is_some()
         || CATALOG_RELATIONS.iter().any(|(n, _)| *n == name)
-}
-
-/// Is `name` one of `schema`'s system relations?
-pub(crate) fn system_relation_in(schema: &str, name: &str) -> bool {
-    system_relation(schema, name).is_some()
 }
 
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
@@ -47853,6 +48194,79 @@ fn plan_alter_system(a: &pg_query::protobuf::AlterSystemStmt) -> Result<Statemen
     Ok(Statement::AlterSystem { name, value })
 }
 
+/// One target of a `DROP TYPE` / `DROP DOMAIN`: a `TypeName`, or the pair
+/// `schemas::resolve_type_names` leaves of one it rewrote (the resolved
+/// `TypeName` and the name as written).
+fn drop_type_target(obj: &pg_query::protobuf::Node, domain: bool) -> Result<TypeTarget> {
+    let (tn, written) = match obj.node.as_ref() {
+        Some(N::TypeName(tn)) => (tn, type_name_to_string(tn)),
+        Some(N::List(l)) => match l.items.as_slice() {
+            [t, w] => match (t.node.as_ref(), w.node.as_ref()) {
+                (Some(N::TypeName(tn)), Some(N::String(w))) => (tn, w.sval.clone()),
+                _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+            },
+            _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+        },
+        _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+    };
+    let parts: Vec<String> = tn
+        .names
+        .iter()
+        .filter_map(|n| match n.node.as_ref()? {
+            N::String(s) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect();
+    // `DeconstructQualifiedName`, IF EXISTS or not, and with no position.
+    let (schema, bare) = match parts.as_slice() {
+        [] => return Err(Error::Parse("DROP TYPE without a name".into())),
+        [bare] => (None, bare),
+        [schema, bare] => (Some(schema.clone()), bare),
+        [db, schema, bare] => {
+            let current = session_database();
+            if !current.is_empty() && *db != current {
+                set_error_unpositioned();
+                return Err(Error::FeatureNotSupported(format!(
+                    "cross-database references are not implemented: {}",
+                    parts.join(".")
+                )));
+            }
+            (Some(schema.clone()), bare)
+        }
+        _ => {
+            set_error_unpositioned();
+            return Err(Error::Sqlstate(
+                "42601",
+                format!(
+                    "improper qualified name (too many dotted names): {}",
+                    parts.join(".")
+                ),
+            ));
+        }
+    };
+    // Keep the qualifier: `testschema.t` drops the composite keyed on
+    // `testschema.t`, distinct from a bare `t`. `public.t` normalises to
+    // bare `t`, which is how an unqualified composite is stored, except
+    // that `public.uuid` (a type named after a built-in) stays qualified:
+    // its bare name is pg_catalog's.
+    let key = match schema.as_deref() {
+        None => pgtypes::user_type_key(bare),
+        Some("public") if domain || !pgtypes::shadowed_by_catalog(bare) => {
+            pgtypes::user_type_key(bare)
+        }
+        Some(s) => format!("{s}.{bare}"),
+    };
+    let builtin =
+        matches!(schema.as_deref(), None | Some("pg_catalog")) && pgtypes::catalog_holds_type(bare);
+    Ok(TypeTarget {
+        key,
+        written,
+        schema,
+        builtin: builtin.then(|| bare.clone()),
+        array: !tn.array_bounds.is_empty(),
+    })
+}
+
 fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectCast) {
         return user_casts::plan_drop(d);
@@ -47874,6 +48288,14 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     }
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectEventTrigger) {
         return event_triggers::plan_drop(d);
+    }
+    if d.objects.is_empty() {
+        match ObjectType::try_from(d.remove_type) {
+            Ok(ObjectType::ObjectTrigger) => return Ok(Statement::DropSkipped("DROP TRIGGER")),
+            Ok(ObjectType::ObjectRule) => return Ok(Statement::DropSkipped("DROP RULE")),
+            Ok(ObjectType::ObjectPolicy) => return Ok(Statement::DropSkipped("DROP POLICY")),
+            _ => {}
+        }
     }
     // `DROP RULE name ON table`: the object is `[schema.]table.rule`.
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectRule) {
@@ -47998,46 +48420,21 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     // name parts.
     let domain = ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectDomain);
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectType) || domain {
-        let mut names = Vec::new();
-        for obj in &d.objects {
-            let Some(N::TypeName(tn)) = obj.node.as_ref() else {
-                return Err(Error::Unsupported("this DROP TYPE target".into()));
-            };
-            // Keep the qualifier: `testschema.t` drops the composite keyed on
-            // `testschema.t`, distinct from a bare `t`. `public.t` normalises to
-            // bare `t`, which is how an unqualified composite is stored.
-            let parts: Vec<String> = tn
-                .names
-                .iter()
-                .filter_map(|n| match n.node.as_ref()? {
-                    N::String(s) => Some(s.sval.clone()),
-                    _ => None,
-                })
-                .collect();
-            let name = match parts.as_slice() {
-                [] => return Err(Error::Parse("DROP TYPE without a name".into())),
-                [bare] => pgtypes::user_type_key(bare),
-                // `public.uuid` (a type named after a built-in) stays
-                // qualified: its bare name is pg_catalog's.
-                [schema, bare]
-                    if schema == "public" && (domain || !pgtypes::shadowed_by_catalog(bare)) =>
-                {
-                    pgtypes::user_type_key(bare)
-                }
-                _ => parts.join("."),
-            };
-            names.push(name);
-        }
+        let targets = d
+            .objects
+            .iter()
+            .map(|o| drop_type_target(o, domain))
+            .collect::<Result<Vec<_>>>()?;
         let cascade = DropBehavior::try_from(d.behavior) == Ok(DropBehavior::DropCascade);
         if domain {
             return Ok(Statement::DropDomain {
-                names,
+                targets,
                 if_exists: d.missing_ok,
                 cascade,
             });
         }
         return Ok(Statement::DropType {
-            names,
+            targets,
             if_exists: d.missing_ok,
             cascade,
         });
@@ -48946,11 +49343,12 @@ fn plan_update(
         residual,
         returning,
         joined,
-        bpchar_key: def
+        bpchar_keys: def
             .columns
             .iter()
-            .find(|c| c.is_written_bpchar_key())
-            .map(|c| c.field()),
+            .filter(|c| c.is_written_bpchar_key())
+            .map(|c| (c.field(), c.key_field()))
+            .collect(),
         written_bpchar: def
             .columns
             .iter()
@@ -49181,10 +49579,10 @@ pub fn update_row_sets(upd: &Update, row: &Document) -> Result<(Document, Vec<St
         let value = cast_value(apply_subscript_assign(a, row, current)?, &a.pg_type)?;
         set_stored_value(&mut set, &mut unset, a.field.clone(), value);
     }
-    if let Some(key) = &upd.bpchar_key {
-        if let Some(Bson::String(v)) = set.get(key) {
-            let id = Bson::String(v.trim_end_matches(' ').to_string());
-            set.insert("_id", id);
+    for (field, key) in &upd.bpchar_keys {
+        if let Some(Bson::String(v)) = set.get(field) {
+            let trimmed = Bson::String(v.trim_end_matches(' ').to_string());
+            set.insert(key.clone(), trimmed);
         }
     }
     Ok((set, unset))
@@ -49404,7 +49802,7 @@ fn bpchar_default_as_written(column: &Column, raw: &pg_query::protobuf::Node, v:
 fn keeps_bpchar_blanks(def: &TableDef, c: &Column) -> bool {
     (def.system_columns.is_empty() && c.pg_type == "bpchar" && c.typmod <= 4)
         // So does a stored one (RP-693): a PRIMARY KEY in its own field,
-        // `_id` holding the trimmed key; any other in its cell. Not the
+        // its key field holding it trimmed; any other in its cell. Not the
         // trimmed key field an index rewrite reads (`expr_where::rewrite`).
         || (c.keeps_written_bpchar() && !c.extra.get_bool(TRIMMED_BPCHAR_KEY).unwrap_or(false))
 }
@@ -51187,55 +51585,6 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     })
             }));
         }
-        // `pg_get_viewdef(view [, pretty])`: the view's definition, by oid,
-        // regclass or name; NULL for a relation that is no view.
-        if func_name(f).as_deref() == Some("pg_get_viewdef")
-            && !f.args.is_empty()
-            && !correlated::user_function_named("pg_get_viewdef")
-        {
-            let arg = const_value(&f.args[0], params)?;
-            let by_name = match &arg {
-                Bson::String(n) => Some(n.trim_matches('"').to_string()),
-                _ => None,
-            };
-            let oid = match &arg {
-                Bson::Int32(i) => Some(i64::from(*i)),
-                Bson::Int64(i) => Some(*i),
-                Bson::Null => return Ok(Bson::Null),
-                other => regclass_oid(other),
-            };
-            // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
-            let (pretty, wrap) = match f.args.get(1) {
-                Some(a) => match const_value(a, params)? {
-                    Bson::Boolean(b) => (b, None),
-                    Bson::Int32(w) => (true, Some(i64::from(w))),
-                    Bson::Int64(w) => (true, Some(w)),
-                    _ => (false, None),
-                },
-                None => (false, None),
-            };
-            if let Some(wrap) = wrap {
-                return Ok(VIEW_DEFS_MARKED.with(|d| {
-                    d.borrow()
-                        .iter()
-                        .find(|(o, n, _)| Some(*o) == oid || by_name.as_deref() == Some(n.as_str()))
-                        .map_or(Bson::Null, |(_, _, t)| {
-                            Bson::String(ruleutils::render_wrapped(t, wrap))
-                        })
-                }));
-            }
-            let table = if pretty {
-                &VIEW_DEFS_PRETTY
-            } else {
-                &VIEW_DEFS
-            };
-            return Ok(table.with(|d| {
-                d.borrow()
-                    .iter()
-                    .find(|(o, n, _)| Some(*o) == oid || by_name.as_deref() == Some(n.as_str()))
-                    .map_or(Bson::Null, |(_, _, t)| Bson::String(t.clone()))
-            }));
-        }
         // `pg_get_function_arguments(fn)` / `_identity_arguments` / `_result`:
         // a function's signature as `\df` prints it.
         if let Some(which) = func_name(f).as_deref().and_then(|n| match n {
@@ -51741,7 +52090,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         for a in &c.args {
             let v = const_value(a, params)?;
             if v != Bson::Null {
-                return to_common_type(v, &common_type(&c.args.iter().collect::<Vec<_>>()));
+                return branch_to_common(v, a, &common_type(&c.args.iter().collect::<Vec<_>>()));
             }
         }
         return Ok(Bson::Null);
@@ -51829,14 +52178,15 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     .result
                     .as_deref()
                     .ok_or_else(|| Error::Parse("CASE WHEN with no result".into()))?;
-                return to_common_type(
+                return branch_to_common(
                     const_value(result, params)?,
+                    result,
                     &common_type(&case_results(c)),
                 );
             }
         }
         return match c.defresult.as_deref() {
-            Some(d) => to_common_type(const_value(d, params)?, &common_type(&case_results(c))),
+            Some(d) => branch_to_common(const_value(d, params)?, d, &common_type(&case_results(c))),
             None => Ok(Bson::Null),
         };
     }
@@ -51863,7 +52213,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         let args = m
             .args
             .iter()
-            .map(|a| to_common_type(const_value(a, params)?, &common))
+            .map(|a| branch_to_common(const_value(a, params)?, a, &common))
             .collect::<Result<Vec<_>>>()?;
         let name = if m.op == pg_query::protobuf::MinMaxOp::IsGreatest as i32 {
             "greatest"
@@ -51899,8 +52249,8 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     .into(),
             ));
         }
-        // Nested ARRAY[...]s must agree on their type: there is no cast
-        // between array types (`array[[1,2],['3','4']]` is 42846).
+        // Nested ARRAY[...]s meet on one array type, each coerced to it;
+        // two that do not coerce are 42846 (`array[[1,2],['3','4']]`).
         let subs: Vec<String> = a
             .elements
             .iter()
@@ -51908,13 +52258,16 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             .filter(|(n, _)| matches!(n.node.as_ref(), Some(N::AArrayExpr(_))))
             .map(|(n, v)| static_type(n, v))
             .collect();
-        if let Some(first) = subs.first() {
-            if let Some(other) = subs.iter().find(|t| *t != first) {
-                return Err(Error::CannotCoerce(format!(
-                    "ARRAY could not convert type {} to {}",
-                    display_type(other),
-                    display_type(first)
-                )));
+        if let Some((first, rest)) = subs.split_first() {
+            let mut common = first.clone();
+            for other in rest.iter().filter(|t| *t != first) {
+                common = common_array_type(&common, other).ok_or_else(|| {
+                    Error::CannotCoerce(format!(
+                        "ARRAY could not convert type {} to {}",
+                        display_type(other),
+                        display_type(&common)
+                    ))
+                })?;
             }
         }
         // Every element takes the array's element type: an untyped literal
@@ -51925,6 +52278,12 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             .into_iter()
             .zip(&a.elements)
             .map(|(v, n)| {
+                if v != Bson::Null && array_type.ends_with("[]") {
+                    let own = static_type(n, &v);
+                    if own != array_type && common_array_type(&own, &array_type).is_some() {
+                        return coerce_array_to(v, &array_type);
+                    }
+                }
                 if v == Bson::Null
                     || matches!(v, Bson::Array(_))
                     || element.is_empty()
@@ -54077,6 +54436,7 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
     // 14.24). The stored value is unpadded -- padding happens on output --
     // so the literal is stripped to match it, rather than padded to a width
     // the stored side does not carry.
+    let written = value.clone();
     let value = comparison_operand(def, &field, e.rexpr.as_deref(), value)?;
 
     // `=` and the range operators are already NULL-correct: MQL brackets by
@@ -54105,6 +54465,7 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
             ))
         }
     })?;
+    note_bpchar_bound(def, &field, mongo_op, e.rexpr.as_deref(), &written, &value);
     Ok(scalar_filter(def, &field, mongo_op, value))
 }
 
@@ -54746,6 +55107,86 @@ fn bpchar_operand(
     }
 }
 
+/// A `char(n)` column's range bound: the filter holds it as `key`, its
+/// trailing blanks dropped (`bpchar_operand`), and the planner reads its
+/// datum, `written`. The table, stored field, operator and key are what
+/// identify it in a filter; bounds alike but for their blanks are not told
+/// apart, and each is then estimated from its key (RP-1589).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BpcharBound {
+    pub table: String,
+    pub field: String,
+    pub op: colstats::Op,
+    pub key: String,
+    pub written: String,
+}
+
+thread_local! {
+    /// The bounds the EXPLAIN being planned has lowered, or `None` outside
+    /// one ([`noting_bpchar_bounds`]).
+    static BPCHAR_BOUNDS: std::cell::RefCell<Option<Vec<BpcharBound>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, and return with its result the `char(n)` range bounds it
+/// lowered into filters ([`note_bpchar_bound`]).
+fn noting_bpchar_bounds<R>(f: impl FnOnce() -> R) -> (R, Vec<BpcharBound>) {
+    let outer = BPCHAR_BOUNDS.with(|b| b.replace(Some(Vec::new())));
+    let out = f();
+    let found = BPCHAR_BOUNDS.with(|b| b.replace(outer));
+    (out, found.unwrap_or_default())
+}
+
+/// Note the range bound `field mql_op key` of a `char(n)` column, lowered
+/// from the constant `written` (the node `node`), which a cast to
+/// `char(n)` pads to its length (`bpchar()`). A `text` constant is no
+/// such bound: the column is cast to compare with it.
+fn note_bpchar_bound(
+    def: &TableDef,
+    field: &str,
+    mql_op: &str,
+    node: Option<&pg_query::protobuf::Node>,
+    written: &Bson,
+    key: &Bson,
+) {
+    let op = match mql_op {
+        "$lt" => colstats::Op::Lt,
+        "$lte" => colstats::Op::Le,
+        "$gt" => colstats::Op::Gt,
+        "$gte" => colstats::Op::Ge,
+        _ => return,
+    };
+    let (Bson::String(text), Bson::String(key)) = (written, key) else {
+        return;
+    };
+    if field_type(def, field) != Some("bpchar") || text.trim_end_matches(' ') != key {
+        return;
+    }
+    BPCHAR_BOUNDS.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some(bounds) = b.as_mut() else {
+            return;
+        };
+        let width = node
+            .and_then(expr_typmod::analysed_expr_typed)
+            .filter(|(ty, typmod)| ty == "bpchar" && *typmod > 4)
+            .and_then(|(_, typmod)| usize::try_from(typmod - 4).ok());
+        let Bson::String(written) = pad_bpchar(written.clone(), width) else {
+            return;
+        };
+        let bound = BpcharBound {
+            table: def.name.clone(),
+            field: field.to_string(),
+            op,
+            key: key.clone(),
+            written,
+        };
+        if !bounds.contains(&bound) {
+            bounds.push(bound);
+        }
+    });
+}
+
 /// The constant `value` (the node `node`) compared with column `field` of
 /// `def`, read as PostgreSQL resolves the operator: blanks dropped against
 /// a `char(n)` column (`bpchar_operand`), a regtype / regclass by its OID --
@@ -54784,6 +55225,15 @@ fn lower_between(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document>
     };
     let lo = bound(&bounds[0])?;
     let hi = bound(&bounds[1])?;
+    let ops = if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNotBetween) {
+        ["$lt", "$gt"]
+    } else {
+        ["$gte", "$lte"]
+    };
+    for ((node, op), value) in bounds.iter().zip(ops).zip([&lo, &hi]) {
+        let written = const_value(node, params)?;
+        note_bpchar_bound(def, &field, op, Some(node), &written, value);
+    }
     if field_type(def, &field) == Some("date") && (is_instant(&lo) || is_instant(&hi)) {
         let bound = |v: &Bson, node: &pg_query::protobuf::Node, op: &str| {
             if is_instant(v) {
@@ -56246,9 +56696,9 @@ fn reduce_left_join_on_classes(
     Some((rname, gates))
 }
 
-/// A join of relations reached through inner joins only, one of whose
-/// equivalence classes holds two distinct constants (RP-400, RP-1102,
-/// RP-1148). The
+/// A join of relations, one of whose equivalence classes over the
+/// relations no outer join null-extends holds two distinct constants
+/// (RP-400, RP-1102, RP-1148, RP-1495). The
 /// WHERE's and every inner ON's `column = column` equalities merge their
 /// columns' classes (`process_equivalence`, an int2/int4/int8 member with
 /// another of the integer opfamily, a text one with text), and each
@@ -56268,7 +56718,11 @@ fn reduce_left_join_on_classes(
 /// The joins are judged as `reduce_outer_joins` leaves them (RP-1148): a
 /// LEFT join whose nullable side a strict WHERE conjunct proves non-NULL
 /// is an inner join by the time the classes are built, so its ON's
-/// equalities join the classes as an inner join's do.
+/// equalities join the classes as an inner join's do. One left outer keeps
+/// its ON's clauses, and everything below its nullable side, out of the
+/// classes; its preserved side's are read as an inner join's are, for a
+/// dummy preserved side makes the outer join dummy too
+/// (`populate_joinrel_with_paths`, RP-1495).
 fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> bool {
     use pg_query::protobuf::JoinType as J;
     use pg_query::protobuf::Node as PNode;
@@ -56278,7 +56732,7 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
     let reduced = joins::reduced_join_kinds(s, lookup);
     let s = &reduced;
     // (name the query refers to it by, its definition); each inner ON's
-    // quals into `quals`.
+    // quals into `quals`, but none below a nullable side.
     fn relations<'a>(
         n: &'a PNode,
         lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -56299,12 +56753,25 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
                 true
             }
             Some(N::JoinExpr(j)) => {
-                if J::try_from(j.jointype) != Ok(J::JoinInner) {
-                    return false;
-                }
                 let (Some(l), Some(r)) = (j.larg.as_deref(), j.rarg.as_deref()) else {
                     return false;
                 };
+                // The nullable side's relations are named, so that a bare
+                // column is resolved among them too; its quals, and the
+                // outer join's own, hold no class of the whole join.
+                let mut below = Vec::new();
+                match J::try_from(j.jointype) {
+                    Ok(J::JoinInner) => {}
+                    Ok(J::JoinLeft) => {
+                        return relations(l, lookup, out, quals)
+                            && relations(r, lookup, out, &mut below);
+                    }
+                    Ok(J::JoinRight) => {
+                        return relations(l, lookup, out, &mut below)
+                            && relations(r, lookup, out, quals);
+                    }
+                    _ => return false,
+                }
                 if !(relations(l, lookup, out, quals) && relations(r, lookup, out, quals)) {
                     return false;
                 }

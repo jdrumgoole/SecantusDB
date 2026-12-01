@@ -132,13 +132,27 @@ impl PgHandler {
                 None,
             )
             .map_err(|e| Self::storage_err("could not write the large object", e))?;
+        if n > 0 {
+            self.lo_row_written();
+        }
         Ok(n as u64)
+    }
+
+    /// A large object's rows are catalog rows (`pg_largeobject`), so writing
+    /// one gives the transaction its xid, as a Fastpath call or as part of
+    /// a query.
+    fn lo_row_written(&self) {
+        crate::xids::assign_current(
+            &self.storage,
+            self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
 
     fn lo_insert(&self, coll: &str, doc: Document) -> PgWireResult<()> {
         let bytes = encode_doc(&doc)
             .map_err(|e| Self::storage_err("could not encode the large object", e))?;
         self.insert_checked(coll, vec![bytes], "could not write the large object")?;
+        self.lo_row_written();
         Ok(())
     }
 
@@ -539,6 +553,14 @@ impl PgHandler {
         let out = self.fastpath_run(&call);
         if out.is_err() {
             self.stat_xact_failed();
+        }
+        // Outside a block the call was a transaction of its own: an xid it
+        // was given is complete now.
+        if !self.transaction_handle_open() {
+            crate::xids::end(
+                &self.storage,
+                self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
         // Its transaction, and the cycle, end before the answer goes out.
         self.end_message_cycle();

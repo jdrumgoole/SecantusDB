@@ -13,7 +13,7 @@
 use super::*;
 use pg_query::protobuf::{BoolExpr, BoolExprType, ColumnRef, Node, SelectStmt};
 
-fn string_fields(c: &ColumnRef) -> Option<Vec<String>> {
+pub(crate) fn string_fields(c: &ColumnRef) -> Option<Vec<String>> {
     c.fields
         .iter()
         .map(|f| match f.node.as_ref() {
@@ -118,7 +118,7 @@ fn simple(
     Some((name, cols))
 }
 
-fn and_args(n: Node, out: &mut Vec<Node>) {
+pub(crate) fn and_args(n: Node, out: &mut Vec<Node>) {
     if let Some(N::BoolExpr(b)) = n.node.as_ref() {
         if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::AndExpr) {
             out.extend(b.args.iter().cloned());
@@ -323,14 +323,15 @@ fn side_relations(
 
 /// What a JOIN side's body pulls up to: its FROM item, each column it
 /// shows, and its WHERE.
-type Body = (Node, Vec<(String, (String, String))>, Option<Node>);
+pub(crate) type Body = (Node, Vec<(String, (String, String))>, Option<Node>);
 
 /// The body of a JOIN side as `is_simple_subquery` takes it, and what it
 /// pulls up to: a plain SELECT of one FROM item of plain relations, whose
 /// outputs are bare column references, renamed by `names`. A WHERE only
-/// where `allow_where`: its quals become the JOIN's own, which is the same
-/// query for an inner join's side and an outer join's nullable one.
-fn pulled_body(
+/// where `allow_where`: its quals become the JOIN's own for an inner
+/// join's side and an outer join's nullable one, and else stay below it
+/// ([`quals_below`]).
+pub(crate) fn pulled_body(
     sub: &SelectStmt,
     names: &[String],
     allow_where: bool,
@@ -577,7 +578,8 @@ fn refnames(stmt: &N) -> Vec<String> {
 /// Where a pulled-up side's own quals go so that the query stays the
 /// same: the ON of an inner join it is a side of, or of the outer join it
 /// is the nullable side of; the WHERE, for a side no join above ever
-/// null-extends; else nowhere, and a side with quals stays as written.
+/// null-extends; else nowhere above it, and they stay in its own FROM item
+/// ([`quals_below`]).
 #[derive(Clone, Copy, PartialEq)]
 enum QualPlace {
     On,
@@ -654,7 +656,7 @@ fn blank_subqueries(n: &mut Node, lateral: &mut bool) {
 }
 
 /// The AND of `args`, or the one of them.
-fn and_of(mut args: Vec<Node>) -> Node {
+pub(crate) fn and_of(mut args: Vec<Node>) -> Node {
     if args.len() == 1 {
         return args.remove(0);
     }
@@ -699,11 +701,15 @@ fn pulled_later_names(
     };
     for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
         if matches!(side.node.as_ref(), Some(N::RangeSubselect(_))) {
-            // One with a WHERE may stay a subquery where it is: not
-            // counted, which leaves the query as written.
-            if let Some((_, p)) = pulled_side(side, ctes, recursive, false, lookup) {
+            // One whose WHERE has no place below may stay a subquery where
+            // it is: not counted, which leaves the query as written.
+            if let Some((_, p)) = pulled_side(side, ctes, recursive, true, lookup) {
                 let mut rels = Vec::new();
-                if side_relations(&p.item, lookup, &mut rels).is_some() {
+                let pulls = p
+                    .quals
+                    .as_ref()
+                    .is_none_or(|q| quals_below(&p.item, q).is_some());
+                if pulls && side_relations(&p.item, lookup, &mut rels).is_some() {
                     out.extend(rels.into_iter().map(|(r, _)| r));
                 }
             }
@@ -775,6 +781,87 @@ fn rename_relations(
     side_relations(&pulled.item, lookup, &mut check)
 }
 
+/// The relations `pull_up_join_sides` filters below an outer join that
+/// takes no qual for them (a FULL join, RP-1328): the name each is read
+/// under, and its quals, each column qualified.
+pub(crate) type Filtered = Vec<(String, Node)>;
+
+/// Where `quals`, a pulled-up side's WHERE, go inside its own FROM item
+/// when no join above it takes them: each conjunct over one relation is
+/// that relation's, where nothing inside the item null-extends it
+/// (`distribute_qual_to_rels`), and the rest join the ON of an item that
+/// is an inner join. `None` when one has neither place, or reads no
+/// relation (a pseudoconstant, which gates the plan).
+fn quals_below(item: &Node, quals: &Node) -> Option<(Filtered, Vec<Node>)> {
+    use pg_query::protobuf::JoinType;
+    fn preserved(n: &Node, out: &mut Vec<String>) {
+        match n.node.as_ref() {
+            Some(N::RangeVar(rv)) => out.push(join_removal::shown_name(rv)),
+            Some(N::JoinExpr(j)) => {
+                let (left, right) = match JoinType::try_from(j.jointype) {
+                    Ok(JoinType::JoinInner) => (true, true),
+                    Ok(JoinType::JoinLeft) => (true, false),
+                    Ok(JoinType::JoinRight) => (false, true),
+                    _ => (false, false),
+                };
+                for side in [
+                    j.larg.as_deref().filter(|_| left),
+                    j.rarg.as_deref().filter(|_| right),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    preserved(side, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut kept = Vec::new();
+    preserved(item, &mut kept);
+    let inner = matches!(item.node.as_ref(), Some(N::JoinExpr(j))
+        if j.jointype == JoinType::JoinInner as i32);
+    let mut conjuncts = Vec::new();
+    and_args(quals.clone(), &mut conjuncts);
+    let (mut filtered, mut on) = (Filtered::new(), Vec::new());
+    for mut c in conjuncts {
+        let mut rels: Vec<String> = Vec::new();
+        let mut qualified = true;
+        walk_expr(&mut c, &mut |x| {
+            if let Some(N::ColumnRef(c)) = x.node.as_ref() {
+                match string_fields(c).as_deref() {
+                    Some([rel, _]) if rels.contains(rel) => {}
+                    Some([rel, _]) => rels.push(rel.clone()),
+                    _ => qualified = false,
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+        match rels.as_slice() {
+            _ if !qualified => return None,
+            [] => return None,
+            [one] if kept.contains(one) => add_filter(&mut filtered, one, c),
+            _ if inner => on.push(c),
+            _ => return None,
+        }
+    }
+    Some((filtered, on))
+}
+
+/// `qual` after the quals `rel` has already.
+fn add_filter(filtered: &mut Filtered, rel: &str, qual: Node) {
+    match filtered.iter_mut().find(|(r, _)| r == rel) {
+        Some((_, q)) => {
+            let mut args = Vec::new();
+            and_args(q.clone(), &mut args);
+            and_args(qual, &mut args);
+            *q = and_of(args);
+        }
+        None => filtered.push((rel.to_string(), qual)),
+    }
+}
+
 fn is_placeholder(n: &Node) -> bool {
     matches!(n.node.as_ref(), Some(N::RangeVar(rv)) if rv.relname == PLACEHOLDER)
 }
@@ -824,9 +911,37 @@ fn walk_join_quals(n: &mut Node, visit: &mut dyn FnMut(&mut Node) -> Result<()>)
     Ok(())
 }
 
-/// One JOIN side of `s` pulled up, or `None` when none is.
-fn pull_up_one_side(
+/// Each expression of `s` itself: its lists, clauses and joins' ONs.
+fn walk_query(s: &mut SelectStmt, visit: &mut dyn FnMut(&mut Node) -> Result<()>) -> Result<()> {
+    for t in &mut s.target_list {
+        walk_expr(t, visit)?;
+    }
+    if let Some(w) = s.where_clause.as_deref_mut() {
+        walk_expr(w, visit)?;
+    }
+    if let Some(h) = s.having_clause.as_deref_mut() {
+        walk_expr(h, visit)?;
+    }
+    for n in s
+        .group_clause
+        .iter_mut()
+        .chain(s.sort_clause.iter_mut())
+        .chain(s.distinct_clause.iter_mut())
+    {
+        walk_expr(n, visit)?;
+    }
+    for item in &mut s.from_clause {
+        walk_join_quals(item, visit)?;
+    }
+    Ok(())
+}
+
+/// One JOIN side of `s` pulled up, or `None` when none is. The quals of a
+/// side no join above it can take go to `filtered`, which the caller
+/// keeps with the query; it changes only when a side is pulled up.
+pub(crate) fn pull_up_one_side(
     s: &SelectStmt,
+    filtered: &mut Filtered,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<SelectStmt> {
     let ctes = join_removal::statement_ctes(s);
@@ -834,17 +949,22 @@ fn pull_up_one_side(
     let cte_names: Vec<String> = ctes.iter().map(|(c, _)| c.ctename.clone()).collect();
     // Each side that pulls up, in FROM order, until one is taken.
     let mut nth = 0;
-    let (mut copy, alias, pulled, place) = loop {
+    let (mut copy, alias, mut pulled, place) = loop {
         let mut copy = s.clone();
         let mut seen = 0;
         let mut found: Option<(String, PulledSide, QualPlace)> = None;
         for item in &mut copy.from_clause {
             let mut pick = |side: &Node, place: QualPlace| {
-                let allow_where = place != QualPlace::Nowhere;
-                let Some((alias, p)) = pulled_side(side, &ctes, recursive, allow_where, lookup)
-                else {
+                let Some((alias, p)) = pulled_side(side, &ctes, recursive, true, lookup) else {
                     return false;
                 };
+                if place == QualPlace::Nowhere
+                    && p.quals
+                        .as_ref()
+                        .is_some_and(|q| quals_below(&p.item, q).is_none())
+                {
+                    return false;
+                }
                 seen += 1;
                 if seen <= nth {
                     return false;
@@ -875,12 +995,12 @@ fn pull_up_one_side(
         let others = refnames(&N::SelectStmt(Box::new(rest.clone())));
         let mut inner = Vec::new();
         side_relations(&pulled.item, lookup, &mut inner)?;
-        // A subquery that pulls up later is named after this one too,
-        // so its relations count as the FROM's.
-        let mut flat = Vec::new();
+        // A subquery that pulls up later brings its relations up after
+        // this one's, so they take no name from it.
+        let (mut flat, mut later) = (Vec::new(), Vec::new());
         for item in &rest.from_clause {
             from_names(item, &mut flat);
-            pulled_later_names(item, &ctes, recursive, lookup, &mut flat);
+            pulled_later_names(item, &ctes, recursive, lookup, &mut later);
         }
         let mut used: Vec<String> = others
             .iter()
@@ -891,9 +1011,9 @@ fn pull_up_one_side(
         let mut clash = others.contains(&alias);
         for (r, _) in &inner {
             let count = |names: &[String]| names.iter().filter(|n| *n == r).count();
-            if cte_names.contains(r) || count(&others) != count(&flat) {
+            if cte_names.contains(r) || count(&others) != count(&flat) + count(&later) {
                 clash = true;
-            } else if count(&others) > 0 {
+            } else if count(&flat) > 0 {
                 let unique = (1..)
                     .map(|i| format!("{r}_{i}"))
                     .find(|c| !used.contains(c))
@@ -961,6 +1081,11 @@ fn pull_up_one_side(
                 if let [rel, col] = parts.as_slice() {
                     if *rel == alias {
                         match columns.iter().find(|(out, _)| out == col) {
+                            // A relation of the side's own name is told
+                            // from the side until each reference is read.
+                            Some((_, (r, base))) if *r == alias => {
+                                c.fields = vec![string_node(PLACEHOLDER), string_node(base)];
+                            }
                             Some((_, (r, base))) => {
                                 c.fields = vec![string_node(r), string_node(base)];
                             }
@@ -984,29 +1109,16 @@ fn pull_up_one_side(
             }
         }
     }
-    let walked: Result<()> = (|| {
-        for t in &mut copy.target_list {
-            walk_expr(t, &mut rewrite)?;
-        }
-        if let Some(w) = copy.where_clause.as_deref_mut() {
-            walk_expr(w, &mut rewrite)?;
-        }
-        if let Some(h) = copy.having_clause.as_deref_mut() {
-            walk_expr(h, &mut rewrite)?;
-        }
-        for n in copy
-            .group_clause
-            .iter_mut()
-            .chain(copy.sort_clause.iter_mut())
-            .chain(copy.distinct_clause.iter_mut())
-        {
-            walk_expr(n, &mut rewrite)?;
-        }
-        for item in &mut copy.from_clause {
-            walk_join_quals(item, &mut rewrite)?;
-        }
-        Ok(())
-    })();
+    let mut kept = filtered.clone();
+    let mut own_filter = kept
+        .iter()
+        .position(|(rel, _)| *rel == alias)
+        .map(|at| kept.remove(at).1);
+    let walked = match own_filter.as_mut() {
+        Some(q) => walk_expr(q, &mut rewrite),
+        None => Ok(()),
+    }
+    .and_then(|()| walk_query(&mut copy, &mut rewrite));
     if walked.is_err() || !ok {
         return None;
     }
@@ -1020,13 +1132,56 @@ fn pull_up_one_side(
     if missed {
         return None;
     }
-    let mut item = Some(pulled.item);
+    let mut name = |x: &mut Node| -> Result<()> {
+        if let Some(N::ColumnRef(c)) = x.node.as_mut() {
+            if let Some([rel, _]) = string_fields(c).as_deref() {
+                if rel == PLACEHOLDER {
+                    c.fields[0] = string_node(&alias);
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(q) = own_filter.as_mut() {
+        walk_expr(q, &mut name).ok()?;
+    }
+    walk_query(&mut copy, &mut name).ok()?;
+    // A view's filter (its reader's WHERE) becomes one over the columns it
+    // reads, after the view's own.
+    let mut place = place;
+    if let Some(q) = own_filter {
+        let mut args = Vec::new();
+        if let Some(own) = pulled.quals.take() {
+            and_args(own, &mut args);
+        }
+        and_args(q, &mut args);
+        pulled.quals = Some(and_of(args));
+        place = QualPlace::Nowhere;
+    }
     let (mut quals, mut top) = match place {
         QualPlace::On => (pulled.quals, None),
         QualPlace::Where => (None, pulled.quals),
-        QualPlace::Nowhere if pulled.quals.is_some() => return None,
-        QualPlace::Nowhere => (None, None),
+        QualPlace::Nowhere => {
+            if let Some(q) = pulled.quals.as_ref() {
+                let (below, on) = quals_below(&pulled.item, q)?;
+                for (rel, q) in below {
+                    add_filter(&mut kept, &rel, q);
+                }
+                // After the ON's own: the item's jointree is below its
+                // WHERE.
+                if let (false, Some(N::JoinExpr(j))) = (on.is_empty(), pulled.item.node.as_mut()) {
+                    let mut args = Vec::new();
+                    if let Some(own) = j.quals.take() {
+                        and_args(*own, &mut args);
+                    }
+                    args.extend(on);
+                    j.quals = Some(Box::new(and_of(args)));
+                }
+            }
+            (None, None)
+        }
     };
+    let mut item = Some(pulled.item);
     for from in &mut copy.from_clause {
         fill_placeholder(from, &mut item, &mut quals);
     }
@@ -1046,7 +1201,125 @@ fn pull_up_one_side(
     if copy.with_clause.as_ref().is_some_and(|w| w.ctes.is_empty()) {
         copy.with_clause = None;
     }
+    *filtered = kept;
     Some(copy)
+}
+
+/// Read each of `filtered`'s relations as `(SELECT * FROM rel WHERE quals)
+/// rel`, the same rows; `None` when one is not a relation of the FROM.
+fn filter_relations(mut s: SelectStmt, filtered: &Filtered) -> Option<SelectStmt> {
+    for (rel, quals) in filtered {
+        let mut pick = |side: &Node, _: QualPlace| {
+            matches!(side.node.as_ref(), Some(N::RangeVar(rv))
+                if join_removal::shown_name(rv) == *rel)
+        };
+        let from = s
+            .from_clause
+            .iter_mut()
+            .find_map(|item| take_side(item, true, &mut pick))?;
+        let body = SelectStmt {
+            target_list: vec![joins::star_target()],
+            from_clause: vec![from],
+            where_clause: Some(Box::new(quals.clone())),
+            limit_option: pg_query::protobuf::LimitOption::Default as i32,
+            op: pg_query::protobuf::SetOperation::SetopNone as i32,
+            ..Default::default()
+        };
+        let mut side = Some(Node {
+            node: Some(N::RangeSubselect(Box::new(
+                pg_query::protobuf::RangeSubselect {
+                    lateral: false,
+                    subquery: Some(Box::new(Node {
+                        node: Some(N::SelectStmt(Box::new(body))),
+                    })),
+                    alias: Some(pg_query::protobuf::Alias {
+                        aliasname: rel.clone(),
+                        colnames: Vec::new(),
+                    }),
+                },
+            ))),
+        });
+        for item in &mut s.from_clause {
+            fill_placeholder(item, &mut side, &mut None);
+        }
+    }
+    Some(s)
+}
+
+/// The stored table a JOIN's side reads as [`filter_relations`] writes it:
+/// its FROM item, its relation and its quals, each column qualified.
+pub(crate) fn filtered_relation(
+    side: &Node,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<(Node, pg_query::protobuf::RangeVar, Node)> {
+    let Some(N::RangeSubselect(rs)) = side.node.as_ref() else {
+        return None;
+    };
+    let alias = rs.alias.as_ref().filter(|a| a.colnames.is_empty())?;
+    let Some(N::SelectStmt(body)) = rs.subquery.as_deref()?.node.as_ref() else {
+        return None;
+    };
+    let star = matches!(body.target_list.as_slice(), [t] if matches!(t.node.as_ref(),
+        Some(N::ResTarget(rt)) if matches!(
+            rt.val.as_deref().and_then(|v| v.node.as_ref()),
+            Some(N::ColumnRef(c)) if c.fields.len() == 1 && string_fields(c).is_none())));
+    if rs.lateral || !star {
+        return None;
+    }
+    let (item, _, quals) = pulled_body(body, &[], true, lookup)?;
+    let rv = match item.node.as_ref() {
+        Some(N::RangeVar(rv))
+            if join_removal::shown_name(rv) == alias.aliasname && !crate::is_view(&rv.relname) =>
+        {
+            rv.clone()
+        }
+        _ => return None,
+    };
+    Some((item, rv, quals?))
+}
+
+/// `s` with each stored table [`filter_relations`] filters read plainly
+/// again, and its quals, for EXPLAIN to print on that table's scan
+/// (RP-1328): `(SELECT * FROM k WHERE ...) k`, a JOIN's side. `None` when
+/// there is none. One the query wrote that way is the same plan.
+pub(crate) fn filtered_relations(
+    s: &SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<(SelectStmt, Vec<joins::NullableSideQual>)> {
+    let ctes: Vec<String> = join_removal::statement_ctes(s)
+        .iter()
+        .map(|(c, _)| c.ctename.clone())
+        .collect();
+    let mut out = s.clone();
+    let mut pushed = Vec::new();
+    loop {
+        let mut found = None;
+        let mut pick = |side: &Node, _: QualPlace| {
+            found =
+                filtered_relation(side, lookup).filter(|(_, rv, _)| !ctes.contains(&rv.relname));
+            found.is_some()
+        };
+        let taken = out
+            .from_clause
+            .iter_mut()
+            .any(|item| take_side(item, true, &mut pick).is_some());
+        let Some((item, rv, quals)) = found.filter(|_| taken) else {
+            break;
+        };
+        let mut item = Some(item);
+        for from in &mut out.from_clause {
+            fill_placeholder(from, &mut item, &mut None);
+        }
+        let mut conjuncts = Vec::new();
+        and_args(quals, &mut conjuncts);
+        let alias = join_removal::shown_name(&rv);
+        pushed.extend(
+            conjuncts
+                .into_iter()
+                .map(|c| (alias.clone(), rv.clone(), c)),
+        );
+    }
+    (!pushed.is_empty()).then_some((out, pushed))
 }
 
 /// `pull_up_subqueries` for the sides of an EXPLAINed SELECT's JOINs
@@ -1056,6 +1329,8 @@ fn pull_up_one_side(
 /// `e left join kv on kv.a = e.a`, `kv` the view `select * from k`, plans
 /// as `e left join k on k.a = e.a`, and a subquery of a join as that join
 /// nested in the outer one. Repeated, so a view over a view pulls up too.
+/// The WHERE of a FULL join's side stays below the join, on its relation
+/// (RP-1328, [`filter_relations`]).
 /// Anything this cannot prove it rewrites whole is left as written.
 pub(crate) fn pull_up_join_sides(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>) {
     let N::SelectStmt(s) = query else {
@@ -1064,11 +1339,27 @@ pub(crate) fn pull_up_join_sides(query: &mut N, lookup: &dyn Fn(&str) -> Option<
     if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 {
         return;
     }
-    for _ in 0..16 {
-        match pull_up_one_side(s, lookup) {
-            Some(next) => **s = next,
-            None => return,
+    let pull_up = |from: &SelectStmt| {
+        let (mut s, mut filtered) = (from.clone(), Filtered::new());
+        for _ in 0..16 {
+            match pull_up_one_side(&s, &mut filtered, lookup) {
+                Some(next) => s = next,
+                None => break,
+            }
         }
+        (s, filtered)
+    };
+    let (mut pulled, mut filtered) = pull_up(s);
+    // A FULL join the WHERE reduces takes the quals as the join it becomes
+    // does (`reduce_outer_joins`).
+    if !filtered.is_empty() {
+        let (reduced, left) = pull_up(&joins::reduced_join_kinds(s, lookup));
+        if left.len() < filtered.len() {
+            (pulled, filtered) = (reduced, left);
+        }
+    }
+    if let Some(pulled) = filter_relations(pulled, &filtered) {
+        **s = pulled;
     }
 }
 
@@ -1135,8 +1426,7 @@ mod rp1157_join_side_pullup {
     }
 
     /// Its WHERE joins the ON of an inner join or an outer join's nullable
-    /// side, first, and the WHERE for a side nothing null-extends; a FULL
-    /// join's side keeps it.
+    /// side, first, and the WHERE for a side nothing null-extends.
     #[test]
     fn its_where_goes_where_the_query_stays_the_same() {
         assert_eq!(
@@ -1153,10 +1443,64 @@ mod rp1157_join_side_pullup {
             ),
             "SELECT k.b AS b FROM k LEFT JOIN e ON k.a = e.a WHERE k.b = 'v' AND e.b = 'w'"
         );
-        let full = "select s.b from e full join (select * from k where b = 'v') s on s.a = e.a";
+    }
+
+    /// Below a FULL join it filters its own relation (RP-1328), one the
+    /// WHERE reduces takes it in its ON, and a qual over two relations
+    /// joins the ON of their inner join.
+    #[test]
+    fn a_full_joins_side_is_filtered_below_it() {
         assert_eq!(
-            pulled(full),
-            pg_query::parse(full).unwrap().deparse().unwrap()
+            pulled(
+                "select k.x from e full join (select a as x from k where b = 'v') k on k.x = e.a"
+            ),
+            "SELECT k.a AS x FROM e FULL JOIN (SELECT * FROM k WHERE k.b = 'v') k ON k.a = e.a"
+        );
+        assert_eq!(
+            pulled(
+                "select s.a from e full join (select * from k where b = 'v') s on s.a = e.a \
+                 where e.a > 3"
+            ),
+            "SELECT k.a AS a FROM e LEFT JOIN k ON k.b = 'v' AND k.a = e.a WHERE e.a > 3"
+        );
+        assert_eq!(
+            pulled(
+                "select s.a from e full join (select k.a from k join u on u.a = k.a \
+                 where k.b = 'v' and k.b < u.b) s on s.a = e.a"
+            ),
+            "SELECT k.a AS a FROM e FULL JOIN ((SELECT * FROM k WHERE k.b = 'v') k \
+             JOIN u ON u.a = k.a AND k.b < u.b) ON k.a = e.a"
+        );
+    }
+
+    /// A qual no relation below a FULL join can take leaves the side as
+    /// written: one over a relation its own join null-extends, or none.
+    #[test]
+    fn a_full_joins_side_with_no_place_for_its_where_stays() {
+        for sql in [
+            "select s.a from e full join (select k.a from k left join u on u.a = k.a \
+             where u.b = 'v') s on s.a = e.a",
+            "select s.a from e full join (select * from k where false) s on s.a = e.a",
+        ] {
+            assert_eq!(
+                pulled(sql),
+                pg_query::parse(sql).unwrap().deparse().unwrap(),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Two sides of one table are numbered in FROM order, each after the
+    /// relations the FROM has (RP-1731).
+    #[test]
+    fn two_sides_of_one_table_are_numbered_in_from_order() {
+        assert_eq!(
+            pulled(
+                "select s.b, t.b from e left join (select * from k) s on s.a = e.a \
+                 left join (select * from k) t on t.a = e.a"
+            ),
+            "SELECT k.b AS b, k_1.b AS b FROM e LEFT JOIN k ON k.a = e.a \
+             LEFT JOIN k k_1 ON k_1.a = e.a"
         );
     }
 

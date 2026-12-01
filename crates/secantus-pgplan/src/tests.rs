@@ -8900,7 +8900,8 @@ fn a_set_operation_records_each_leaf_sides_column_locations() {
 /// A LEFT join's class is judged as `reduce_outer_joins` leaves the join
 /// (RP-1148): a strict WHERE conjunct on the nullable side makes it inner,
 /// so its ON's equality joins the class and two constants contradict. A
-/// LEFT join the WHERE does not reduce keeps its ON out of the classes.
+/// LEFT join the WHERE does not reduce keeps its ON out of the classes,
+/// but two constants on its preserved side make it dummy (RP-1495).
 #[test]
 fn join_const_contradiction_reads_the_reduced_join() {
     let lookup = |name: &str| {
@@ -8925,4 +8926,85 @@ fn join_const_contradiction_reads_the_reduced_join() {
     assert!(!contradicts(&format!(
         "{left} where e.a = 3 and (k.a = 4 or k.b is null)"
     )));
+    assert!(contradicts(&format!("{left} where e.a = 3 and e.a = 4")));
+    assert!(!contradicts(&format!("{left} where e.a = 3 and e.a = 3")));
+    assert!(contradicts(
+        "select * from k right join e on e.a = k.a where e.a = 3 and e.a = 4"
+    ));
+    assert!(!contradicts(
+        "select * from e left join k on e.a = k.a and k.a = 3 and k.a = 4"
+    ));
+    assert!(!contradicts(
+        "select * from e left join (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a"
+    ));
+    // The WHERE makes the FULL join a LEFT one preserving `e`.
+    assert!(contradicts(
+        "select * from e full join k on e.a = k.a where e.b = 'x' and e.b = 'y'"
+    ));
+}
+
+/// The select an aggregate's joined rows are filtered in is told from a
+/// subquery the query wrote, and is absent where the WHERE is a filter
+/// (RP-1302).
+#[test]
+fn filtered_join_is_only_the_planners_own_select() {
+    let lookup = |name: &str| {
+        matches!(name, "e" | "k").then(|| {
+            TableDef::new(
+                name,
+                vec![
+                    Column::new("a", "int4", true),
+                    Column::new("b", "text", false),
+                ],
+            )
+        })
+    };
+    let filtered = |sql: &str| match plan(sql, &lookup).expect("should plan") {
+        Statement::Aggregate(agg) => agg
+            .filtered_join()
+            .map(|sel| (!sel.filter.is_empty(), sel.residual.is_some())),
+        other => panic!("wrong statement: {other:?}"),
+    };
+    let join = "from e join k on e.a = k.a";
+    let own = filtered(&format!("select count(*) {join} where length(e.b) > 1"));
+    assert!(matches!(own, Some((_, true))), "{own:?}");
+    assert!(filtered("select count(*) from e, k where e.a = k.a").is_some());
+    for sql in [
+        format!("select count(*) {join} where e.a = 3"),
+        format!("select count(*) from (select e.b {join} where length(e.b) > 1) s"),
+        "select count(*) from e where length(b) > 1".to_string(),
+    ] {
+        assert_eq!(filtered(&sql), None, "{sql}");
+    }
+}
+
+/// An indirection's argument is deparsed in the parentheses `c_expr` in
+/// gram.y needs, and in none where it needs none, so the text parses back
+/// to the same tree (RP-1352).
+#[test]
+fn an_indirection_deparses_to_text_that_parses() {
+    for (sql, want) in [
+        ("SELECT (ARRAY[1, 2])[1]", None),
+        ("SELECT ((ARRAY[1, 2, 3])[2:3])[1]", None),
+        ("SELECT (ARRAY(SELECT 1))[1]", None),
+        ("SELECT (CASE WHEN true THEN a END)[1] FROM t", None),
+        ("SELECT (COALESCE(a, b))[1] FROM t", None),
+        ("SELECT (COALESCE(a, b)).f FROM t", None),
+        ("SELECT (GREATEST(a, b))[1] FROM t", None),
+        ("SELECT (a COLLATE \"C\")[1] FROM t", None),
+        ("SELECT ('{1}')[1]", None),
+        ("SELECT (f(a))[1] FROM t", None),
+        ("SELECT (a).f FROM t", None),
+        ("SELECT (a).f[1] FROM t", None),
+        ("SELECT a[1] FROM t", None),
+        ("SELECT (t.a)[1] FROM t", Some("SELECT t.a[1] FROM t")),
+        ("SELECT $1[1]", None),
+        ("SELECT (SELECT a)[1]", None),
+    ] {
+        let parsed = pg_query::parse(sql).expect("parses");
+        let text = parsed.deparse().expect("deparses");
+        assert_eq!(text, want.unwrap_or(sql));
+        let again = pg_query::parse(&text).expect("the deparsed text parses");
+        assert_eq!(again.deparse().expect("deparses again"), text);
+    }
 }
