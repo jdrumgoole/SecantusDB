@@ -554,13 +554,23 @@ def test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it(
     `[513, 1, 511]` (PR #3343). Modelled, 900 ms holds the answer only
     below about 0.2 ms a 2 KB key, and 500 ms to about 1 ms. mongod 8.2.12
     answers the same at 500 ms as at 900 ms, for both key sizes, with and
-    without the documents."""
+    without the documents.
+
+    Looking a document up costs a fixed time of its own, whatever its size:
+    with 300-byte keys and documents of their size a second's share was
+    1,490 lookups, which the same debug server on a busy runner (about
+    0.5 ms each) could not make in 500 ms, and it gave `[1001, 154, 1261]`
+    against `[1490, 763, 1116]` (PR #3349). So each document also carries
+    7,000 bytes the index does not, which the lookup pays for: a share is
+    then 136 keys of 300 bytes and 95 of 2,000, and mongod 8.2.11 and this
+    server agree on `[136, 130, 131]` and `[95, 77, 80]`."""
 
     def counts(client: Any) -> list:
         _seed(client)
         _set(client, maxDbCheckMBperSec=1, dbCheckHealthLogEveryNBatches=1)
         keys = client[DB].keys
-        keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size} for i in range(9000)])
+        pad = {} if skip else {"pad": "p" * 7000}
+        keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size, **pad} for i in range(9000)])
         keys.create_index("x")
         health = client.local["system.healthlog"]
         skipped = health.count_documents({})

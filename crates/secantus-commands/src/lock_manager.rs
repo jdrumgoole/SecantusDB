@@ -2161,6 +2161,9 @@ pub fn next_statement() -> Result<(), crate::CommandError> {
         }
         acquire_chain(&round.lm, round.owner, &round.chain)?;
         round.held = true;
+        // The statement's executor is made under the round: its yield
+        // clock starts here, not before the wait for it.
+        secantus_core::deadline::start_yield_clock();
         Ok(())
     });
     taken.map_err(|_: MaxTimeMsExpired| {
@@ -2206,6 +2209,9 @@ impl Guard {
         let owner = lm.statement_owner();
         match acquire_chain(lm, owner, &chain) {
             Ok(()) => {
+                // As at each statement's round ([`next_statement`]): no
+                // yield for the wait for its locks.
+                secantus_core::deadline::start_yield_clock();
                 let previous_round = PER_STATEMENT.with(|p| {
                     p.replace(per_statement.then(|| StatementRound {
                         lm: lm.clone(),
