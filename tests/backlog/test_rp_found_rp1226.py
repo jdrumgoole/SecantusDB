@@ -3,8 +3,8 @@ of one domain was typed by its base in `pg_get_viewdef`; fixed): a
 multi-dimensional `ARRAY[ARRAY[...]]` printed its sub-arrays cast to the
 element type, and a cast of an `ARRAY[...]` to an array type printed as a
 cast of the whole array, an empty one parenthesised (both fixed); a view
-over a subscripted `ARRAY[...]` cannot be created, and a view column over
-an array of a domain has no `pg_attribute` row.
+over a subscripted `ARRAY[...]` could not be created, and a view column
+over an array of a domain had no `pg_attribute` row (both fixed).
 
 The expected answers were measured on PostgreSQL 15.20 (port 5415, in a
 scratch database) on 2026-11-29.
@@ -109,8 +109,8 @@ def test_view_over_a_subscripted_array_expression(dsn: str) -> None:
 
 
 # A view column over an array of a domain is `dint1226[]` in pg_attribute
-# on PostgreSQL 15.20; here the view has no pg_attribute row at all.
-@pytest.mark.backlog("RP-1353")
+# on PostgreSQL 15.20; the view had no pg_attribute row at all.
+@pytest.mark.backlog_fixed("RP-1353")
 def test_view_column_over_an_array_of_a_domain(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as c:
         for q in _SETUP:

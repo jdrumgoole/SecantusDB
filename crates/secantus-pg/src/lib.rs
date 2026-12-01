@@ -28348,14 +28348,17 @@ impl PgHandler {
                         continue;
                     };
                     for (i, f) in fields.iter().enumerate() {
-                        if let Some(atttypid) = self.type_oid_by_name(f.datatype().name()) {
-                            let mut d = plain(relid, f.name(), atttypid, i + 1);
-                            d.insert(
-                                def.field_of("atttypmod").expect("column"),
-                                Bson::Int32(f.type_modifier()),
-                            );
-                            rows.push(d);
-                        }
+                        // The type's own oid, never looked up again by its
+                        // name: an array's is its `typname` (`_dint`), which
+                        // names no type here, so a view column of a user
+                        // type's array had no row at all (RP-1353).
+                        let atttypid = i64::from(f.datatype().oid());
+                        let mut d = plain(relid, f.name(), atttypid, i + 1);
+                        d.insert(
+                            def.field_of("atttypmod").expect("column"),
+                            Bson::Int32(f.type_modifier()),
+                        );
+                        rows.push(d);
                     }
                 }
                 for ix in self

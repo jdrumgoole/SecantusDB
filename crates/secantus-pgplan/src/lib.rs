@@ -34586,7 +34586,9 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                 match &common {
                     None => common = Some(t),
                     Some(existing) if *existing == t => {}
-                    Some(existing) => match wider_numeric(existing, &t) {
+                    Some(existing) => match wider_numeric(existing, &t)
+                        .or_else(|| common_array_type(existing, &t))
+                    {
                         Some(wider) => common = Some(wider),
                         // A mix this server has no rule for. The value-derived
                         // answer is what it had before, and PostgreSQL would
@@ -35691,16 +35693,11 @@ pub fn apply_typed_operator(op: &str, a: &Bson, b: &Bson, ty: &str) -> Result<Bs
     eval_binary(op, a.clone(), b.clone())
 }
 
-/// A CASE's result expressions: every THEN, and the ELSE.
+/// A CASE's result expressions: the ELSE, then every THEN, the order
+/// `transformCaseExpr` hands them to `select_common_type` (it puts the
+/// default first, `lcons`), which keeps the first of two types that
+/// coerce each way.
 fn case_results(c: &pg_query::protobuf::CaseExpr) -> Vec<&pg_query::protobuf::Node> {
-    let mut out: Vec<&pg_query::protobuf::Node> = c
-        .args
-        .iter()
-        .filter_map(|w| match w.node.as_ref() {
-            Some(N::CaseWhen(cw)) => cw.result.as_deref(),
-            _ => None,
-        })
-        .collect();
     // No ELSE is an ELSE NULL (`transformCaseExpr`), an untyped input to
     // the CASE's `select_common_type`, so `case when p then d end` over a
     // domain `d` is of its base (RP-665).
@@ -35712,8 +35709,12 @@ fn case_results(c: &pg_query::protobuf::CaseExpr) -> Vec<&pg_query::protobuf::No
                 val: None,
             })),
         });
-    out.push(c.defresult.as_deref().unwrap_or(&ELSE_NULL));
-    out
+    std::iter::once(c.defresult.as_deref().unwrap_or(&ELSE_NULL))
+        .chain(c.args.iter().filter_map(|w| match w.node.as_ref() {
+            Some(N::CaseWhen(cw)) => cw.result.as_deref(),
+            _ => None,
+        }))
+        .collect()
 }
 
 /// `select_common_type` over CASE / COALESCE branches: an untyped literal
@@ -35744,10 +35745,112 @@ fn common_type(nodes: &[&pg_query::protobuf::Node]) -> String {
             Some(cur) if cur == t => cur,
             Some(cur) => wider_numeric(&cur, &t)
                 .or_else(|| wider_datetime(&cur, &t))
-                .unwrap_or(cur),
+                .or_else(|| common_array_type(&cur, &t))
+                .unwrap_or_else(|| set_op_common_type(&cur, &t)),
         });
     }
     out.unwrap_or_else(|| "text".to_string())
+}
+
+/// `select_common_type` of two array types: the first, unless it coerces
+/// implicitly to the second and the second not back. An array coerces as
+/// its elements do (`find_coercion_pathway`'s ARRAYCOERCE), a domain
+/// element as its base; `getBaseType` does not look inside an array, so
+/// `dint[]` and `int4[]` coerce each way and the first stays (RP-1353).
+/// `None` when neither coerces to the other, or one is no array.
+pub(crate) fn common_array_type(a: &str, b: &str) -> Option<String> {
+    let (ea, eb) = (a.strip_suffix("[]")?, b.strip_suffix("[]")?);
+    let (ea, eb) = (domain_base(ea.to_string()), domain_base(eb.to_string()));
+    if ea == eb {
+        return Some(a.to_string());
+    }
+    let (oa, ob) = (pgtypes::oid_of_name(&ea)?, pgtypes::oid_of_name(&eb)?);
+    let implicit = |s: i64, t: i64| {
+        pg_casts::BUILTIN_CASTS
+            .iter()
+            .any(|(_, src, tgt, _, ctx, _)| *src == s && *tgt == t && *ctx == b'i')
+    };
+    match (implicit(oa, ob), implicit(ob, oa)) {
+        (true, false) => Some(b.to_string()),
+        (_, true) => Some(a.to_string()),
+        (false, false) => None,
+    }
+}
+
+/// `coerce_to_common_type` of an array to the array type `target`: an
+/// implicit `ArrayCoerceExpr`, each element coerced to the target's. A
+/// domain's element takes the domain's modifier as an implicit coercion
+/// does (one too long is 22001, not cut) and is checked, a NULL one too.
+fn coerce_array_to(v: Bson, target: &str) -> Result<Bson> {
+    fn each(v: Bson, f: &dyn Fn(Bson) -> Result<Bson>) -> Result<Bson> {
+        match v {
+            Bson::Array(items) => items
+                .into_iter()
+                .map(|i| each(i, f))
+                .collect::<Result<Vec<_>>>()
+                .map(Bson::Array),
+            other => f(other),
+        }
+    }
+    let Some(element) = target.strip_suffix("[]") else {
+        return Ok(v);
+    };
+    if arrays::is_bounded(&v) {
+        let lower = arrays::lower_bounds(&v);
+        return Ok(arrays::bounded(
+            coerce_array_to(arrays::strip(&v), target)?,
+            &lower,
+        ));
+    }
+    if !matches!(v, Bson::Array(_)) {
+        return Ok(v);
+    }
+    match domains::base_type_and_typmod(element) {
+        Some((base, typmod, chain)) => each(v, &|v| {
+            let v = match v {
+                Bson::Null => v,
+                v if typmod >= 0 => {
+                    let v = fit_length(cast_value(v, &base)?, &base, typmod)?;
+                    explicit_typmod(v, &base, typmod)?
+                }
+                v => cast_value(v, &base)?,
+            };
+            domains::check_chain(&chain, &v)?;
+            Ok(v)
+        }),
+        None => each(v, &|v| match v {
+            Bson::Null => Ok(v),
+            v => cast_value(v, element),
+        }),
+    }
+}
+
+/// The value of `n`, a CASE / COALESCE / GREATEST / LEAST branch or a
+/// VALUES item, in their common type `common`: an array of another type is
+/// coerced to it.
+fn branch_to_common(v: Bson, n: &pg_query::protobuf::Node, common: &str) -> Result<Bson> {
+    if common.ends_with("[]") && v != Bson::Null {
+        // An untyped literal is read by the array type's input function.
+        if matches!(n.node.as_ref(), Some(N::AConst(c))
+            if matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))))
+        {
+            let element = common.strip_suffix("[]").unwrap_or(common);
+            return match domain_array_cast(&v, element)? {
+                Some(v) => Ok(v),
+                None => cast_value(v, common),
+            };
+        }
+        let own = static_type(n, &v);
+        if own != common && common_array_type(&own, common).is_some() {
+            return coerce_array_to(v, common);
+        }
+    }
+    // A `char(n)` meeting a string type that is not padded loses its
+    // blanks (`rtrim1`, the cast of bpchar to text, varchar or name).
+    if matches!(common, "text" | "varchar" | "name") && static_type(n, &v) == "bpchar" {
+        return Ok(trim_bpchar(v));
+    }
+    to_common_type(v, common)
 }
 
 /// `getBaseType`: a domain's innermost base type, any other type as it is.
@@ -36422,7 +36525,7 @@ fn plan_values_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
             } else if untyped {
                 unknown_literal_as(v, &common)?
             } else {
-                to_common_type(v, &common)?
+                branch_to_common(v, item, &common)?
             };
         }
     }
@@ -51793,7 +51896,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         for a in &c.args {
             let v = const_value(a, params)?;
             if v != Bson::Null {
-                return to_common_type(v, &common_type(&c.args.iter().collect::<Vec<_>>()));
+                return branch_to_common(v, a, &common_type(&c.args.iter().collect::<Vec<_>>()));
             }
         }
         return Ok(Bson::Null);
@@ -51881,14 +51984,15 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     .result
                     .as_deref()
                     .ok_or_else(|| Error::Parse("CASE WHEN with no result".into()))?;
-                return to_common_type(
+                return branch_to_common(
                     const_value(result, params)?,
+                    result,
                     &common_type(&case_results(c)),
                 );
             }
         }
         return match c.defresult.as_deref() {
-            Some(d) => to_common_type(const_value(d, params)?, &common_type(&case_results(c))),
+            Some(d) => branch_to_common(const_value(d, params)?, d, &common_type(&case_results(c))),
             None => Ok(Bson::Null),
         };
     }
@@ -51915,7 +52019,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         let args = m
             .args
             .iter()
-            .map(|a| to_common_type(const_value(a, params)?, &common))
+            .map(|a| branch_to_common(const_value(a, params)?, a, &common))
             .collect::<Result<Vec<_>>>()?;
         let name = if m.op == pg_query::protobuf::MinMaxOp::IsGreatest as i32 {
             "greatest"
@@ -51951,8 +52055,8 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     .into(),
             ));
         }
-        // Nested ARRAY[...]s must agree on their type: there is no cast
-        // between array types (`array[[1,2],['3','4']]` is 42846).
+        // Nested ARRAY[...]s meet on one array type, each coerced to it;
+        // two that do not coerce are 42846 (`array[[1,2],['3','4']]`).
         let subs: Vec<String> = a
             .elements
             .iter()
@@ -51960,13 +52064,16 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             .filter(|(n, _)| matches!(n.node.as_ref(), Some(N::AArrayExpr(_))))
             .map(|(n, v)| static_type(n, v))
             .collect();
-        if let Some(first) = subs.first() {
-            if let Some(other) = subs.iter().find(|t| *t != first) {
-                return Err(Error::CannotCoerce(format!(
-                    "ARRAY could not convert type {} to {}",
-                    display_type(other),
-                    display_type(first)
-                )));
+        if let Some((first, rest)) = subs.split_first() {
+            let mut common = first.clone();
+            for other in rest.iter().filter(|t| *t != first) {
+                common = common_array_type(&common, other).ok_or_else(|| {
+                    Error::CannotCoerce(format!(
+                        "ARRAY could not convert type {} to {}",
+                        display_type(other),
+                        display_type(&common)
+                    ))
+                })?;
             }
         }
         // Every element takes the array's element type: an untyped literal
@@ -51977,6 +52084,12 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             .into_iter()
             .zip(&a.elements)
             .map(|(v, n)| {
+                if v != Bson::Null && array_type.ends_with("[]") {
+                    let own = static_type(n, &v);
+                    if own != array_type && common_array_type(&own, &array_type).is_some() {
+                        return coerce_array_to(v, &array_type);
+                    }
+                }
                 if v == Bson::Null
                     || matches!(v, Bson::Array(_))
                     || element.is_empty()

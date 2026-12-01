@@ -3710,27 +3710,59 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 `tests/backlog/test_rp_found_rp1095.py`.
 
 
-## Found while working RP-1226 (2026-11-29)
+## Found while working RP-1353 (2026-12-01)
 
-Measured on PostgreSQL 15.20 (port 5415, a scratch database) over
-`create domain dint1226 as int` and `u1226 (k int, dd dint1226)`. The gap
-tests are in `tests/backlog/test_rp_found_rp1226.py`.
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
+`create domain dint as int`, `create domain dpos as int check (value > 0)`
+and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
+`tests/backlog/test_rp_found_rp1353.py`.
 
-- [ ] **A view column over an array of a domain has no `pg_attribute`
-      row.** `create view a as select array[dd, dd] as x from u` gives
-      `x` as `dint1226[]` in `pg_attribute` on PostgreSQL 15.20; here the
-      view has no attribute row at all (the domain does have its array
-      type, `_dint1226`, in `pg_type`). The same holds for
-      `array[dd, dd]::dint1226[]`, `COALESCE` / `CASE` of two such arrays
-      and `ARRAY[dd] || ARRAY[dd]`. A mix of sub-arrays,
-      `ARRAY[ARRAY[dd], ARRAY[k]]`, is `dint1226[]` there
-      (`select_common_type` keeps the first of two mutually coercible
-      types), and prints `ARRAY[ARRAY[u1226.dd],
-      (ARRAY[u1226.k])::dint1226[]]`; here the column is `text` and the
-      printer resolves the mix to the base, `ARRAY[ARRAY[(u1226.dd)::integer],
-      ARRAY[u1226.k]]`.
-      Verify: tests/backlog/test_rp_found_rp1226.py::test_view_column_over_an_array_of_a_domain
-      Backlog-ID: RP-1353
+- [ ] **A view column of a scalar domain is its base type in
+      `pg_attribute`.** `create view v as select dd as x from u` gives `x`
+      as `dint` on PostgreSQL 15.20 and `integer` here; so do a domain over
+      an array (`darr`, here `integer[]`), `ad[1]` and
+      `(array[dd, dd])[1]`. The row is filled from the described fields,
+      and a RowDescription sends a domain as its base. The view's recorded
+      `row_fields`, which its row type and `CREATE OR REPLACE VIEW`'s type
+      check read, come from the same fields. `select_output_domains` knows
+      a table's domain columns but not a view's, so a view over a view
+      needs its inner view's columns too.
+      Verify: tests/backlog/test_rp_found_rp1353.py::test_view_column_of_a_scalar_domain
+      Backlog-ID: RP-1623
+- [ ] **A set operation of a domain's array and its base's array is
+      refused.** `select ad from u union all select a from u` is `dint[]`
+      on PostgreSQL 15.20, and `integer[]` with the sides swapped
+      (`select_common_type` keeps the first of two types that coerce each
+      way); here both are 42804 `UNION types dint[] and integer[] cannot
+      be matched`. `unify_set_op_type` judges an array by its element's
+      oid, not its element's base. The rows need `coerce_array_to`, or an
+      element the domain's CHECK refuses is returned.
+      Verify: tests/backlog/test_rp_found_rp1353.py::test_union_of_a_domain_array_and_its_base_array
+      Backlog-ID: RP-1624
+- [ ] **`dint[] || int[]` is typed `dint[]`.** `array[dd] || array[k]` is
+      `integer[]` on PostgreSQL 15.20 (`anycompatiblearray` picks the
+      elements' common type, a domain by its base); here it is `dint[]`.
+      Verify: tests/backlog/test_rp_found_rp1353.py::test_domain_array_concatenated_with_its_base_array
+      Backlog-ID: RP-1625
+- [ ] **`pg_get_viewdef` relabels a domain element appended to its own
+      array.** `array_append(ad, dd)` and `ad || dd` print as written on
+      PostgreSQL 15.20, with `u.dd` bare, as `anycompatible` resolves to
+      the domain; here they print `(u.dd)::integer`.
+      Verify: tests/backlog/test_rp_found_rp1353.py::test_viewdef_of_a_domain_element_appended
+      Backlog-ID: RP-1626
+- [ ] **A `VALUES` list is evaluated whole, past a LIMIT.**
+      `select x from (values (1::dpos), ((-1)::dpos)) v(x) limit 1` is `1`
+      on PostgreSQL 15.20, whose Values Scan evaluates each row as it is
+      fetched; here every row is evaluated first, so it is the second
+      row's 23514.
+      Verify: tests/backlog/test_rp_found_rp1353.py::test_values_rows_past_a_limit_are_not_evaluated
+      Backlog-ID: RP-1628
+- [ ] **`COALESCE` of an interval and a time is accepted.**
+      `coalesce('1 day'::interval, '10:00'::time)` is 42804 `COALESCE types
+      interval and time without time zone cannot be matched` on PostgreSQL
+      15.20 (categories T and D); here it answers the interval.
+      Verify: tests/backlog/test_rp_found_rp1353.py::test_coalesce_of_an_interval_and_a_time
+      Backlog-ID: RP-1627
 
 ## Found while working RP-1217 (2026-11-29)
 
