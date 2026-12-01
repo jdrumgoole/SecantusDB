@@ -1196,7 +1196,7 @@ impl<'a> Run<'a> {
                     return Some(row);
                 }
             },
-            Node::SortMerge { pattern, .. } => {
+            Node::SortMerge { pattern, dedup, .. } => {
                 // Every child with no head is worked to its next document
                 // (a repeat is dropped), in turn; then the least head goes.
                 let mut queue = self
@@ -1206,9 +1206,14 @@ impl<'a> Run<'a> {
                 while let Some(&child) = queue.front() {
                     match self.inputs[child].pull(env) {
                         Some(row) => {
+                            if *dedup {
+                                super::trial::bump(&mut self.extra, "dupsTested");
+                            }
                             if self.seen.insert(row) {
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
+                            } else if *dedup {
+                                super::trial::bump(&mut self.extra, "dupsDropped");
                             }
                         }
                         None => {
@@ -1957,7 +1962,7 @@ pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
                 extra.insert("spilledDataStorageSize", 0_i32);
             }
         }
-        // `OrStats`, and `MergeSortStats`: zero when no child is multikey.
+        // `OrStats`, and `MergeSortStats`: zero when it tests for none.
         Node::Or(_) | Node::SortMerge { .. } => {
             for key in ["dupsTested", "dupsDropped"] {
                 if !extra.contains_key(key) {

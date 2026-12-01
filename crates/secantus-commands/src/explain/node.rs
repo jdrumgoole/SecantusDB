@@ -252,6 +252,10 @@ pub(crate) enum Node {
     AndSorted(Vec<Node>),
     SortMerge {
         pattern: Document,
+        /// Each result is tested for a duplicate (`MergeSortNode::dedup`):
+        /// always for an `$or`'s branches, and for the scans one exploded
+        /// into only when its index is multikey.
+        dedup: bool,
         inputs: Vec<Node>,
     },
     Sort {
@@ -501,7 +505,9 @@ impl Node {
                 extra(&mut out);
                 inputs_of(&mut out, inputs);
             }
-            Node::SortMerge { pattern, inputs } => {
+            Node::SortMerge {
+                pattern, inputs, ..
+            } => {
                 out.insert("stage", "SORT_MERGE");
                 counted(&mut out);
                 out.insert("sortPattern", pattern.clone());

@@ -3070,11 +3070,11 @@ def test_a_time_series_limit_reads_no_more_buckets_than_it(
     _same_line_counts(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
 
 
-@pytest.mark.backlog("RM-913")
+@pytest.mark.backlog_fixed("RM-913")
 def test_a_sort_merge_of_an_or_tests_for_duplicates(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's SORT_MERGE of an `$or`'s branches tests each result
     for a duplicate over plain indexes too (35 tested, 5 dropped, measured
-    2026-11-30). This server counts none, in `explain` and the profile."""
+    2026-11-30). This server counted none, in `explain` and the profile."""
 
     def stages(stage: Any) -> Iterator[dict]:
         if isinstance(stage, dict):

@@ -859,8 +859,7 @@ struct Merge {
     queue: Option<VecDeque<usize>>,
     heads: Heap<Head>,
     seen: HashSet<RecordId>,
-    /// mongod tests each result for a duplicate only when a scan below can
-    /// return one: over a multikey index.
+    /// Each result is tested for a duplicate, as the plan says.
     dedup: bool,
     t: Tally,
 }
@@ -1337,15 +1336,6 @@ impl Stage {
             Stage::Coll(s) => &s.t,
             Stage::Ix(s) => &s.t,
             Stage::Near(n) => &n.t,
-        }
-    }
-
-    /// A scan below reads a multikey index.
-    fn multikey(&self) -> bool {
-        match self {
-            Stage::Ix(s) => s.meta.multikey,
-            Stage::Fetch { input, .. } | Stage::Skip { input, .. } => input.multikey(),
-            _ => false,
         }
     }
 
@@ -2237,7 +2227,11 @@ fn stage_of(
                 report: None,
             })
         }
-        Node::SortMerge { pattern, inputs } => {
+        Node::SortMerge {
+            pattern,
+            dedup,
+            inputs,
+        } => {
             let pattern: Vec<(String, bool)> = pattern
                 .iter()
                 .map(|(k, v)| (k.clone(), crate::util::as_i64(v).unwrap_or(1) < 0))
@@ -2263,14 +2257,13 @@ fn stage_of(
                 };
                 stages.push(s);
             }
-            let dedup = stages.iter().any(Stage::multikey);
             Some(Stage::Merge(Box::new(Merge {
                 pattern,
                 inputs: stages,
                 queue: None,
                 heads: Heap::new(),
                 seen: HashSet::new(),
-                dedup,
+                dedup: *dedup,
                 t: Tally::default(),
             })))
         }
