@@ -27,14 +27,16 @@ impl PgHandler {
         let run = |stmt: &Statement| self.subquery_rows(stmt);
         let planned = self
             .with_executor_hooks(|| {
-                secantus_pgplan::plan_with_session_types_and_subqueries(
-                    &format!("explain {sql}"),
-                    &|n| self.lookup(n),
-                    &[],
-                    &[],
-                    &tz,
-                    Some(&run),
-                )
+                secantus_pgplan::explaining_cte_body(|| {
+                    secantus_pgplan::plan_with_session_types_and_subqueries(
+                        &format!("explain {sql}"),
+                        &|n| self.lookup(n),
+                        &[],
+                        &[],
+                        &tz,
+                        Some(&run),
+                    )
+                })
             })
             .ok()?;
         explain::capturing_tree(|| {

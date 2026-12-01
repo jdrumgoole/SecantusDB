@@ -51772,6 +51772,11 @@ impl PgHandler {
                 }
                 let mut ctes = explain::take_cte_plans();
                 if !ctes.is_empty() {
+                    // A CTE's range table entry, and its body's, make the
+                    // range table longer than one: every Sort Key and
+                    // Group Key is prefixed (RP-1331).
+                    explain::qualify_keys_by_scan(&mut tree);
+                    ctes.iter_mut().for_each(explain::qualify_keys_by_scan);
                     ctes.append(&mut tree.init_plans);
                     tree.init_plans = ctes;
                 }

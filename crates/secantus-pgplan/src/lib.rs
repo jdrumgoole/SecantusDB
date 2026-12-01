@@ -2795,6 +2795,43 @@ thread_local! {
 
 static NEXT_CTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+thread_local! {
+    /// The EXPLAIN being planned is of a CTE's body, on its own
+    /// ([`explaining_cte_body`]).
+    static EXPLAINING_CTE_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, planning the EXPLAIN of the body of a CTE PostgreSQL does not
+/// inline, as the server plans it on its own to draw `CTE <name>`
+/// (RP-1330). The body's relations are range table entries of the
+/// statement around it, beside the CTE's own, so `show_sort_group_keys`
+/// prefixes its keys (`useprefix`: more than one entry; RP-1331).
+pub fn explaining_cte_body<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXPLAINING_CTE_BODY.with(|b| b.replace(true));
+    let out = f();
+    EXPLAINING_CTE_BODY.with(|b| b.set(was));
+    out
+}
+
+/// Whether the plan EXPLAIN prints for `query` has a range table of more
+/// than one entry because of a CTE: it is a CTE's body
+/// ([`explaining_cte_body`]), or it reads a CTE of its own that
+/// `SS_process_ctes` does not inline, whose entry and whose body's follow
+/// the statement's (even a body with no relation: `with c as materialized
+/// (select 1 as a) select * from c order by a` is `Sort Key: c.a`).
+fn cte_in_range_table(query: &pg_query::protobuf::node::Node) -> bool {
+    if EXPLAINING_CTE_BODY.with(std::cell::Cell::get) {
+        return true;
+    }
+    let pg_query::protobuf::node::Node::SelectStmt(s) = query else {
+        return false;
+    };
+    let recursive = s.with_clause.as_ref().is_some_and(|w| w.recursive);
+    join_removal::statement_ctes(s)
+        .into_iter()
+        .any(|(cte, count)| count > 0 && join_removal::inlined_cte(cte, count, recursive).is_none())
+}
+
 /// Register which of `s`'s CTEs (`defs`, as `cte_defs` flattened them)
 /// PostgreSQL would not inline: each reference to one is a `CTE Scan` of
 /// rows its body produces once (RP-1158). A CTE nothing reads is dropped,
@@ -13005,6 +13042,7 @@ fn predicate_string_literal(text: &str, ty: &str) -> Option<String> {
 /// in, printed as a WHERE over that table alone would print them.
 fn nullable_side_scan_quals(
     pushed: &[joins::NullableSideQual],
+    with: Option<&pg_query::protobuf::WithClause>,
     cat: &ruleutils::Catalog<'_>,
 ) -> Vec<ruleutils::JoinQual> {
     type Side<'p> = (
@@ -13057,6 +13095,9 @@ fn nullable_side_scan_quals(
                 node: Some(N::RangeVar(rv.clone())),
             }],
             where_clause: Some(Box::new(and(conjuncts))),
+            // The side may be a `CTE Scan` (RP-1331): the statement's WITH
+            // names its columns.
+            with_clause: with.cloned(),
             ..Default::default()
         };
         out.extend(ruleutils::join_where(&alone, cat).unwrap_or_default());
@@ -13385,9 +13426,12 @@ fn plan_explain_statement(
                 // An InitPlan's range table entry makes the range table
                 // longer than one, so the keys are qualified
                 // (`show_sort_group_keys`'s `useprefix`, RP-440).
-                // So does a relation a removed join leaves there (RP-1060).
+                // So does a relation a removed join leaves there (RP-1060),
+                // and a CTE that is not inlined (RP-1331).
                 Some(N::RangeVar(_))
-                    if !options.init_plans.is_empty() || join_removal::joins_removed() =>
+                    if !options.init_plans.is_empty()
+                        || join_removal::joins_removed()
+                        || cte_in_range_table(&query) =>
                 {
                     let none = |_: &str| None;
                     let cat = ruleutils::Catalog {
@@ -13511,7 +13555,8 @@ fn plan_explain_statement(
                 // own quals before the WHERE's.
                 scan_pushed.extend_from_slice(nullable_pushed);
                 if joined && !scan_pushed.is_empty() {
-                    let mut first = nullable_side_scan_quals(&scan_pushed, &cat);
+                    let mut first =
+                        nullable_side_scan_quals(&scan_pushed, s.with_clause.as_ref(), &cat);
                     first.append(&mut options.join_where);
                     options.join_where = first;
                     ruleutils::order_merged_scan_quals(&mut options.join_where);
