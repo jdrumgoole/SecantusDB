@@ -6523,6 +6523,9 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    // The statement's CTEs, as [`join_conditions_split`] reads them: a
+    // comma join's WHERE over a `CTE Scan` (RP-1330).
+    p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
     p.scopes.push(rtes);

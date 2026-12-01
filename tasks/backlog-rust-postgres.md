@@ -2814,27 +2814,65 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a subquery of no rows], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery of no rows]
       Backlog-ID: RP-1730
 
-- [ ] **A CTE Scan is unpriced, and the join over two is chosen without
-      its estimate.** `explain with c as materialized (select a from k)
-      select * from c` (`k` 1,000 rows, analysed) prints zeros on `CTE
-      Scan on c` and on its CTE's `Seq Scan on k`; PostgreSQL (a private
-      15.20 cluster) prints `CTE Scan on c  (cost=15.00..35.00 rows=1000
-      width=4)` over `Seq Scan on k  (cost=0.00..15.00 rows=1000
-      width=4)`: `cost_ctescan` over the rows `set_cte_size_estimates`
-      takes from the CTE's plan, and the InitPlan's cost added to the top
-      node's (`SS_attach_initplans`). `explain (costs off) with c as
-      (select a from k) select * from c x, c y where x.a = y.a` prints a
-      `Hash Join` with no condition; PostgreSQL prints a `Merge Join` on
-      `(x.a = y.a)` over a Sort of each CTE Scan, the path those estimates
-      make cheapest. For the same reason a join of a table to one hashes
-      the other side: `select e.b, c.b from e left join c on c.a = e.a`
-      (`c` a MATERIALIZED `select a, b from k`) prints `Hash Left Join`
-      hashing the CTE Scan where PostgreSQL prints `Hash Right Join` on
-      `(c.a = e.a)` hashing `e`. The plan was priced as two Seq Scans of
-      `k` while the CTE was inlined, which was the wrong plan. Found while
-      working RP-1158.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_two_cte_scans_is_a_merge_join
-      Backlog-ID: RP-1330
+- [ ] **A CTE Scan under a Filter, a Sort or an Aggregate is unpriced.**
+      `explain with c as materialized (select a from k) select * from c
+      where a = 1` (`k` 1,000 rows, analysed) prints zeros on the `CTE Scan
+      on c`; PostgreSQL (a private 15.20 cluster) prints `CTE Scan on c
+      (cost=15.00..37.50 rows=5 width=4)`: `cost_ctescan` with the qual's
+      cost a tuple, and its selectivity `DEFAULT_EQ_SEL`, a CTE's output
+      having no statistics. `select count(*) from c` prints zeros on the
+      `Aggregate` and its scan for PostgreSQL's `Aggregate
+      (cost=37.50..37.51 rows=1 width=8)` over `CTE Scan on c
+      (cost=0.00..20.00 rows=1000 width=0)`, and `select a from c order by
+      a` on its `Sort` (`cost=84.83..87.33 rows=1000 width=4`). RP-1330
+      priced the CTE's plan, a select that is the scan alone
+      (`price_cte_scan`) and a two-sided join over one
+      (`cte_join_estimate`); the nodes that price a table's scan under
+      them match a `Seq Scan` by name. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_under_a_filter_or_an_aggregate_is_priced
+      Backlog-ID: RP-1735
+
+- [ ] **A CTE that reads another CTE is unpriced, and a WITH inside a
+      CTE is drawn beside it.** `explain with c as materialized (select a
+      from k), d as materialized (select a from c) select * from d`
+      prints zeros on `CTE Scan on d` and on `d`'s plan, `CTE Scan on c`;
+      PostgreSQL (a private 15.20 cluster) prints `CTE Scan on d
+      (cost=35.00..55.00 rows=1000 width=4)` over `CTE Scan on c
+      (cost=0.00..20.00 rows=1000 width=4)`. RP-1330 prices a CTE's plan
+      by planning its body's SQL on its own (`price_cte_plans`), which a
+      body naming a CTE of the statement around it cannot be, so such a
+      body is left as drawn. `with c as materialized (with d as
+      materialized (select a from k) select a from d) select * from c`
+      prints `CTE d` beside `CTE c` under the top node; PostgreSQL prints
+      it under `c`'s own plan, `CTE Scan on d  (cost=15.00..35.00
+      rows=1000 width=4)`. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_reading_another_cte_is_priced
+      Backlog-ID: RP-1736
+
+- [ ] **EXPLAIN does not number a CTE's relation after the query's own
+      of the same name.** `explain (costs off) with c as materialized
+      (select a, b from k) select c.b, k.b from c join k on c.a = k.a`
+      prints `Seq Scan on k` for both; PostgreSQL (a private 15.20
+      cluster) prints `Seq Scan on k k_1` in `CTE c`: `select_rtable_names_for_explain`
+      names every range table entry of the plan, its InitPlans' too, the
+      query's own first. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_bodys_relation_is_numbered_after_the_querys
+      Backlog-ID: RP-1737
+
+- [ ] **A join of CTE Scans returns its rows in the scan's order, not
+      its plan's.** `with c as materialized (select a, b from k order by
+      b, a) select x.a from c x, c y where x.a = y.a` (`k` 1,000 rows,
+      `b` `'v' || (a % 10)`) returns 10, 20, 30, ...: the first side's
+      rows in the CTE's order. PostgreSQL (a private 15.20 cluster)
+      returns 1, 2, 3, ...: its plan is the `Merge Join` on `(x.a = y.a)`
+      over a Sort of each CTE Scan, which EXPLAIN here now prints too
+      (RP-1330), and a merge join returns rows in its key's order. The
+      executor picks a join's method to return a table join's rows in
+      PostgreSQL's order (`general_join_method`, RP-028) only where both
+      sides are plain tables (`plain_leaf_table`). The rows are the same
+      set. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_merge_join_of_cte_scans_returns_rows_in_key_order
+      Backlog-ID: RP-1738
 
 - [ ] **EXPLAIN over a CTE Scan prints a Sort Key unqualified, and an
       outer join's ON conjunct over the CTE alone not on its scan.**
@@ -2846,8 +2884,12 @@ a regression test.
       e left join c x on x.a = e.a and x.a > 0` (`c` a MATERIALIZED
       `select 1 as a`) leaves out `Filter: (a > 0)` on `CTE Scan on c x`,
       where PostgreSQL pushes the nullable side's conjunct (RP-395 pushes
-      it to a relation scan only). Found while working RP-1158.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_qualifies_its_key, tests/backlog/test_rp_cte_scan.py::test_an_on_conjunct_over_a_cte_alone_filters_its_scan
+      it to a relation scan only). Found while working RP-1158. A Sort
+      inside the CTE is unqualified too: `with c as materialized (select
+      a, b from k order by b, a) select a from c` prints `Sort Key: b, a`
+      in `CTE c` for PostgreSQL's `Sort Key: k.b, k.a`, the CTE's plan
+      being drawn as the statement its body is on its own (RP-1330).
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_qualifies_its_key, tests/backlog/test_rp_cte_scan.py::test_an_on_conjunct_over_a_cte_alone_filters_its_scan, tests/backlog/test_rp_cte_scan.py::test_a_sort_in_a_cte_qualifies_its_key
       Backlog-ID: RP-1331
 
 - [ ] **EXPLAIN of a scalar subquery in the select list leaves out its

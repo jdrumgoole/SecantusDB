@@ -49215,6 +49215,9 @@ impl PgHandler {
                 }
                 // Only the CTEs this statement's trees draw (RP-1158).
                 drop(explain::take_cte_plans());
+                // Each CTE it scans is planned and priced on its own first
+                // (RP-1330), before this statement's own settings are set.
+                self.price_cte_plans(&inner);
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _bounds = scan_estimate::explain_bpchar_bounds(&options.bpchar_bounds);
@@ -50259,6 +50262,23 @@ impl PgHandler {
                                 &mut tree,
                                 sel,
                                 (a, b, join, pick, indexes),
+                                &options.join_key_conds(),
+                            );
+                        }
+                    }
+                }
+                // A join with a CTE Scan for a side (RP-1330): the same
+                // paths weighed, that side priced from its CTE's plan.
+                if tree.estimate.is_none() {
+                    if let Statement::Select(sel) = stmt {
+                        if let Some(est) = self
+                            .cte_join_estimate(sel)
+                            .or_else(|| self.cte_join_select_estimate(sel))
+                        {
+                            explain::apply_join_pick(
+                                &mut tree,
+                                sel,
+                                est,
                                 &options.join_key_conds(),
                             );
                         }
@@ -51730,6 +51750,15 @@ impl PgHandler {
                 }
                 // A CTE PostgreSQL does not inline is an InitPlan of the
                 // top node, ahead of the sublinks' (RP-1158).
+                if let Statement::Select(sel) = inner.as_ref() {
+                    self.price_cte_scan(sel, &mut tree);
+                }
+                // `SS_charge_for_initplans`: the top node pays for each
+                // CTE's plan, in its startup cost too (RP-1330).
+                if let (Some(cost), Some(e)) = (explain::cte_plans_cost(), tree.estimate.as_mut()) {
+                    e.0 += cost;
+                    e.1 += cost;
+                }
                 let mut ctes = explain::take_cte_plans();
                 if !ctes.is_empty() {
                     ctes.append(&mut tree.init_plans);
@@ -51737,6 +51766,10 @@ impl PgHandler {
                 }
                 if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
                     explain::draw_barrier_scan(&mut tree, &side, scan);
+                }
+                // Another EXPLAIN asked for this plan (RP-1330).
+                if explain::capture_tree(&tree) {
+                    return Ok(Vec::new());
                 }
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {
