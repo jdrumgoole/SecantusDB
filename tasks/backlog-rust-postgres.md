@@ -2537,21 +2537,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
       Backlog-ID: RP-1617
 
-- [ ] **A join's ON equality written twice is two hash clauses.**
-      `explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a`
-      (`e`, `k` analysed, 1000 rows) prints `Hash Cond: ((e.a = k.a) AND
-      (e.a = k.a))` and `rows=1` here; a private PostgreSQL 15.20 cluster
-      prints `Hash Join (cost=27.50..45.14 rows=1000 width=6)`, `Hash
-      Cond: (e.a = k.a)`, the two clauses one equivalence class
-      (`process_equivalence`) and one join clause. (With `where e.a = 3`
-      the repeat is folded since RP-1138, in `joined_implied_estimate`,
-      and the plan is PostgreSQL's Nested Loop.) A repeated WHERE equality
-      is folded on the narrow path (RP-1150, `fold_repeated_equalities`);
-      the ON's keys are collected apart from it, and `hash_join_estimate`
-      does not fold them. Found while working RP-1150.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join's on equality written twice]
-      Backlog-ID: RP-1314
-
 - [ ] **A comma chain whose class a WHERE constant fixes stays Hash
       Joins beside an `=` over two tables that is not a column pair.**
       `explain (costs off) select e.b from e, k, k k2 where e.a = k.a and
@@ -4840,15 +4825,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a numeric equality], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a timestamp range], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a float8 range]
       Backlog-ID: RP-1416
 
-- [ ] **A WHERE repeating an ON's column equality leaves the join
-      unpriced.** `explain select * from e join e e2 on e.a = e2.a where
-      e.a = e2.a` (or `e.a in (e2.a)`, the same clause) is in PostgreSQL
-      15.20 the plain `Hash Join (cost=27.50..56.25 rows=1000 width=14)`:
-      both are one equivalence class (`process_equivalence`). Here it is an
-      unpriced Hash Join.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a where repeating the on's equality], tests/backlog/test_rp_explain_costs.py::test_plan[a one item in list repeating the on's equality]
-      Backlog-ID: RP-1417
-
 ## Found while working RP-1027 (2026-11-26)
 
 
@@ -6054,3 +6030,85 @@ arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
       `k = 5 and txt is null`.
       Verify: tests/backlog/test_rp_found_rp1352.py::test_explain_orders_a_subscripted_qual_by_cost
       Backlog-ID: RP-1611
+
+## Found while working RP-1314 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over the
+gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
+`f` like `e`.
+
+- [ ] **A join on a type whose `=` is not mergejoinable is drawn as a Merge
+      Join.** Over `x1` and `x2 (x xid, b box)`, `explain (costs off)
+      select 1 from x1 join x2 on x1.x = x2.x` is a `Merge Join` over two
+      Sorts here; PostgreSQL 15.20 prints a `Hash Join` (`xid`'s `=` hashes
+      and does not merge: `oprcanhash`, `oprcanmerge`), and for `x1.b =
+      x2.b` a `Nested Loop` with a Join Filter over a Materialize (`box`'s
+      does neither). The other such types are `cid` and `aclitem`, which
+      hash, and `path`, `circle`, `lseg` and `line`, which do not.
+      No planner code reads `oprcanmerge`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an xid hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a box is a nested loop]
+      Backlog-ID: RP-1631
+- [ ] **`x = x` is not made `x IS NOT NULL`.** `explain (costs off) select
+      1 from e where a = a` prints `Filter: (a = a)`; PostgreSQL 15.20
+      prints `Filter: (a IS NOT NULL)`, as `process_equivalence` replaces
+      a strict `=` of one expression with itself, once for each time it
+      is written (`b = b and b = b` is `((b IS NOT NULL) AND (b IS NOT
+      NULL))`). Beside a join it leaves the plan unpriced.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a column equal to itself is not null]
+      Backlog-ID: RP-1632
+- [ ] **A LEFT join on two hash clauses is unpriced.** `explain select e.b,
+      f.b from e left join f on e.a = f.a and e.b = f.b` prints every cost
+      zero; PostgreSQL 15.20 prints `Hash Left Join (cost=30.00..53.50
+      rows=1000 width=6)`. An equality its ON repeats is a second clause
+      too, as an outer join's ON makes no equivalence class (`e.a = f.a
+      and e.a = f.a` is `cost=30.00..52.51`, `Hash Cond: ((e.a = f.a) AND
+      (e.a = f.a))`). `hash_join_of_with` declines further clauses beside
+      `left_join`. The anti join of this shape is RP-1237.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on equality written twice is priced]
+      Backlog-ID: RP-1633
+- [ ] **An UPDATE's FROM join is joined before the target.** `explain
+      (costs off) update e set b = 'x' from k join f on k.a = f.a where
+      e.a = k.a` hashes `(k join f)` under a join with `e`; PostgreSQL
+      15.20 joins `e` and `k` first and hashes `f`, as its join search
+      takes the target with the FROM's tables.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an update's from join is searched with its target]
+      Backlog-ID: RP-1634
+- [ ] **EXPLAIN of an EXISTS over a join prints `Filter: (...)`.** `explain
+      (costs off) select e.b from e where exists (select 1 from k join f
+      on k.a = f.a where k.b = e.b)` prints a Seq Scan with `Filter:
+      (...)`; PostgreSQL 15.20 pulls the sublink up, a Hash Join of `e`
+      with a HashAggregate (`Group Key: k.b`) over the join. The sublinks
+      pulled up here read one table (RP-411).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an exists over a join is pulled up]
+      Backlog-ID: RP-1635
+- [ ] **A name a sibling FROM item hides has no HINT.** `select 1 from e
+      join k on e.a = k.a, f join k k2 on e.a = k2.a` is 42P01 `missing
+      FROM-clause entry for table "e"`; PostgreSQL 15.20's is `invalid
+      reference to FROM-clause entry for table "e"`, with the HINT `There
+      is an entry for table "e", but it cannot be referenced from this
+      part of the query.` (`errorMissingRTE`). So is a join nested on the
+      other side of a JOIN.
+      Verify: tests/backlog/test_rp_found_rp1314.py::test_a_sibling_items_name_is_an_invalid_reference
+      Backlog-ID: RP-1636
+- [ ] **An ON naming an outer query's table that a later item shadows is
+      42P01.** `select e.a, (select count(*) from (f join k on e.a = k.a)
+      join (select 7 as a) e on e.a = k.a) from e where e.a in (7, 8)` is
+      42P01 `missing FROM-clause entry for table "e"`; PostgreSQL 15.20
+      reads the inner ON's `e` as the outer query's, the only `e` in view
+      there, and the outer ON's as the subquery's, and answers (7, 1000)
+      and (8, 0). Where the name is taken for the local one is not yet
+      known.
+      Verify: tests/backlog/test_rp_found_rp1314.py::test_an_on_names_the_outer_table_a_later_item_shadows
+      Backlog-ID: RP-1637
+- [ ] **An equality repeated with and without its table's name is two
+      clauses.** Over an analysed `g (x int, y text)`, `explain select g.y,
+      k.b from g join k on g.x = k.a and x = k.a` prints `Hash Cond: ((g.x
+      = k.a) AND (g.x = k.a))` and `rows=1`; PostgreSQL 15.20 prints `Hash
+      Join (cost=27.50..45.14 rows=1000 width=6)`, `Hash Cond: (g.x =
+      k.a)`. With one spelling in the ON and the other in the WHERE the
+      join is unpriced. `drop_redundant_equalities` compares the names as
+      written, where `process_equivalence` compares the resolved columns;
+      resolving a bare name there must respect a CTE's name and an
+      ambiguous one's 42702. The rows are right.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an on equality repeated by its bare name], tests/backlog/test_rp_explain_costs.py::test_plan[an on's bare equality repeated by the where]
+      Backlog-ID: RP-1638

@@ -5028,21 +5028,25 @@ fn pushdown_filters(
 
 /// `s` with its joins' ON clauses as the planner sees them, or `None` when
 /// that changes nothing: constant TRUE conjuncts folded away
-/// (`fold_constant_on_quals`, RP-394), then an inner join's one-table
-/// conjuncts moved into the WHERE (`hoist_inner_on_conjuncts`, RP-391),
+/// (`fold_constant_on_quals`, RP-394), an outer join the WHERE proves
+/// inner made one (`reduce_outer_joins`, RP-902), a repeated equality
+/// dropped (`drop_redundant_equalities`, RP-402), then an inner join's
+/// one-table conjuncts moved into the WHERE (`hoist_inner_on_conjuncts`,
+/// RP-391),
 /// and a two-relation join's WHERE equalities between them moved into its
 /// ON (`sink_where_join_equalities`, RP-1127).
 pub(crate) fn prepare_on_quals(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<pg_query::protobuf::SelectStmt> {
-    let deduped = drop_redundant_equalities(s);
-    let s = deduped.as_ref().unwrap_or(s);
-    let folded = fold_constant_on_quals(s).or(deduped.clone());
+    let folded = fold_constant_on_quals(s);
     let base = folded.as_ref().unwrap_or(s);
     let reduced = reduce_outer_joins(base, lookup).or(folded);
     let base = reduced.as_ref().unwrap_or(s);
-    let hoisted = hoist_inner_on_conjuncts(base).or(reduced);
+    // After the reduction: an outer join's ON keeps its repeats.
+    let deduped = drop_redundant_equalities(base, lookup).or(reduced);
+    let base = deduped.as_ref().unwrap_or(s);
+    let hoisted = hoist_inner_on_conjuncts(base).or(deduped);
     let base = hoisted.as_ref().unwrap_or(s);
     sink_where_join_equalities(base).or(hoisted)
 }
@@ -5182,70 +5186,297 @@ fn sink_where_join_equalities(
     Some(out)
 }
 
-/// `s` with every WHERE equality an earlier one repeats dropped, or `None` when there is none
-/// (RP-402).
+/// `s` with every equality of its inner joins' ONs and its WHERE that an
+/// earlier one repeats dropped, or `None` when there is none (RP-402,
+/// RP-1314).
 ///
 /// PostgreSQL's `process_equivalence` finds such a clause redundant: `e.b
 /// = k.b and e.b = k.b` is one join clause, `a = 5 and a = 5` one
-/// restriction. Taken only for an exact repeat (either way round) of an
-/// earlier `=` between columns (by their written names) and non-NULL
-/// literals: a clause redundant only by transitivity (`a = b and b = 5 and
-/// a = 5`) stays, as the classes here do not regenerate what PostgreSQL's
-/// would. Dropping a repeat is safe for the rows.
-fn drop_redundant_equalities(
+/// restriction, wherever each is written -- `deconstruct_recurse` hands it
+/// an inner join's ON after the ONs below it, and the WHERE last. Taken
+/// only for an exact repeat (either way round) of an earlier `=` between
+/// operands [`equality_member`] reads: a clause redundant only by
+/// transitivity (`a = b and b = 5 and a = 5`) stays, as the classes here
+/// do not regenerate what PostgreSQL's would. Kept, as PostgreSQL keeps
+/// them: every conjunct of an outer join's ON (an outer-join clause makes
+/// no class, so a LEFT join hashes on its repeat too), an `=` that is not
+/// mergejoinable ([`never_mergejoinable`]), and `x = x`, which becomes `x
+/// IS NOT NULL` each time it is written. Dropping a repeat is safe for the
+/// rows: a NULL-extended side's ONs are read together, and apart from the
+/// quals above them.
+pub(crate) fn drop_redundant_equalities(
     s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<pg_query::protobuf::SelectStmt> {
-    let w = s.where_clause.as_deref()?;
-    let mut conjuncts = Vec::new();
-    split_and(w, &mut conjuncts);
-    let member = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
-        match n?.node.as_ref()? {
-            N::ColumnRef(c) => {
-                let mut parts = Vec::new();
-                for f in &c.fields {
-                    match f.node.as_ref()? {
-                        N::String(s) => parts.push(s.sval.clone()),
-                        _ => return None,
-                    }
-                }
-                Some(format!("col:{}", parts.join(".")))
-            }
-            N::AConst(c) if !c.isnull => Some(format!("const:{:?}", c.val)),
-            _ => None,
-        }
-    };
-    let mut seen: Vec<(String, String)> = Vec::new();
-    let mut kept = Vec::with_capacity(conjuncts.len());
-    let mut dropped = false;
-    for c in conjuncts {
-        let sides = match c.node.as_ref() {
-            Some(N::AExpr(a))
-                if a.kind == pg_query::protobuf::AExprKind::AexprOp as i32
-                    && matches!(a.name.as_slice(), [one]
-                        if matches!(one.node.as_ref(), Some(N::String(op)) if op.sval == "=")) =>
-            {
-                member(a.lexpr.as_deref()).zip(member(a.rexpr.as_deref()))
-            }
-            _ => None,
+    let never_merges = |c: &pg_query::protobuf::Node| {
+        let Some(N::AExpr(e)) = c.node.as_ref() else {
+            return false;
         };
-        // Two constants compare once, at plan time; not a class.
-        if let Some((l, r)) = sides.filter(|(l, r)| l.starts_with("col:") || r.starts_with("col:"))
-        {
-            let pair = if l <= r { (l, r) } else { (r, l) };
-            if seen.contains(&pair) {
-                dropped = true;
-                continue;
-            }
-            seen.push(pair);
+        [e.lexpr.as_deref(), e.rexpr.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|n| optype::type_in_statement(s, n, lookup))
+            .any(|t| never_mergejoinable(&t))
+    };
+    let mut from = Vec::new();
+    let mut above = SeenEqualities::default();
+    for (i, item) in s.from_clause.iter().enumerate() {
+        let (folded, seen) = fold_on_repeats(item, &never_merges);
+        if let Some(folded) = folded {
+            from.push((i, folded));
         }
-        kept.push(c.clone());
+        above = above.beside(seen);
     }
-    if !dropped {
+    let kept = s
+        .where_clause
+        .as_deref()
+        .and_then(|w| above.keep(w, &never_merges));
+    if from.is_empty() && kept.is_none() {
         return None;
     }
     let mut out = s.clone();
-    out.where_clause = and_of(kept).map(Box::new);
+    for (i, item) in from {
+        out.from_clause[i] = item;
+    }
+    if let Some(kept) = kept {
+        out.where_clause = and_of(kept).map(Box::new);
+    }
     Some(out)
+}
+
+/// The equalities a FROM item's inner-join ONs hold that its rows all
+/// satisfy and a qual above it may repeat, and the names its relations go
+/// by there.
+///
+/// A qual above is matched by its written names, so an equality is here
+/// only when each of its columns is qualified by one of those names: a
+/// bare name can be ambiguous above, and a name that is none of the
+/// item's is an outer query's. Nor does one cross to a sibling item or out
+/// of an aliased join, whose relations are not visible there. Dropping
+/// such a qual would hide its 42702 or 42P01.
+#[derive(Default)]
+struct SeenEqualities {
+    pairs: std::collections::HashSet<(String, String)>,
+    names: Vec<String>,
+}
+
+impl SeenEqualities {
+    /// These and `other`'s, side by side. A name both have
+    /// (`s1.t join s2.t`) is ambiguous above them, so nothing carries up.
+    fn beside(mut self, other: Self) -> Self {
+        if other.names.iter().any(|n| self.names.contains(n)) {
+            self.pairs.clear();
+        } else {
+            self.pairs.extend(other.pairs);
+        }
+        self.names.extend(other.names);
+        self
+    }
+
+    /// The conjuncts of `quals` left once those repeating an equality, one
+    /// of these or an earlier one of its own, are dropped; `None` when none
+    /// is. Its own equalities that carry up are added to these.
+    /// `never_merges` says whether an equality is not mergejoinable.
+    fn keep(
+        &mut self,
+        quals: &pg_query::protobuf::Node,
+        never_merges: &dyn Fn(&pg_query::protobuf::Node) -> bool,
+    ) -> Option<Vec<pg_query::protobuf::Node>> {
+        let mut conjuncts = Vec::new();
+        split_and(quals, &mut conjuncts);
+        let mut own = std::collections::HashSet::new();
+        let mut kept = Vec::with_capacity(conjuncts.len());
+        let mut dropped = false;
+        for c in conjuncts {
+            if let Some((pair, qualifiers)) = equality_pair(c) {
+                if own.contains(&pair) || self.pairs.contains(&pair) {
+                    if !never_merges(c) {
+                        dropped = true;
+                        continue;
+                    }
+                } else {
+                    let carries = qualifiers
+                        .iter()
+                        .all(|q| q.as_ref().is_some_and(|q| self.names.contains(q)));
+                    if carries {
+                        self.pairs.insert(pair);
+                    } else {
+                        own.insert(pair);
+                    }
+                }
+            }
+            kept.push(c.clone());
+        }
+        dropped.then_some(kept)
+    }
+}
+
+/// `item` with its inner joins' repeated ON equalities dropped (`None` when
+/// there is none), and what it leaves for the quals above it: the steps of
+/// [`drop_redundant_equalities`] below the WHERE.
+fn fold_on_repeats(
+    item: &pg_query::protobuf::Node,
+    never_merges: &dyn Fn(&pg_query::protobuf::Node) -> bool,
+) -> (Option<pg_query::protobuf::Node>, SeenEqualities) {
+    use pg_query::protobuf::JoinType;
+    let j = match item.node.as_ref() {
+        Some(N::JoinExpr(j)) => j,
+        Some(N::RangeSubselect(r)) => {
+            let names = r.alias.iter().map(|a| a.aliasname.clone()).collect();
+            return (
+                None,
+                SeenEqualities {
+                    names,
+                    ..Default::default()
+                },
+            );
+        }
+        _ => {
+            let mut seen = SeenEqualities::default();
+            table_aliases(item, &mut seen.names);
+            return (None, seen);
+        }
+    };
+    let side = |n: Option<&pg_query::protobuf::Node>| {
+        n.map_or_else(Default::default, |n| fold_on_repeats(n, never_merges))
+    };
+    let (larg, mut left) = side(j.larg.as_deref());
+    let (rarg, mut right) = side(j.rarg.as_deref());
+    let kind = JoinType::try_from(j.jointype);
+    // A NULL-extended side's equalities do not hold of the rows above.
+    if !matches!(kind, Ok(JoinType::JoinInner | JoinType::JoinLeft)) {
+        left.pairs.clear();
+    }
+    if !matches!(kind, Ok(JoinType::JoinInner | JoinType::JoinRight)) {
+        right.pairs.clear();
+    }
+    let mut seen = left.beside(right);
+    let quals = match j.quals.as_deref() {
+        Some(q) if kind == Ok(JoinType::JoinInner) => seen.keep(q, never_merges),
+        _ => None,
+    };
+    if let Some(alias) = j.alias.as_ref() {
+        seen = SeenEqualities {
+            names: vec![alias.aliasname.clone()],
+            ..Default::default()
+        };
+    }
+    if larg.is_none() && rarg.is_none() && quals.is_none() {
+        return (None, seen);
+    }
+    let mut out = (**j).clone();
+    if let Some(larg) = larg {
+        out.larg = Some(Box::new(larg));
+    }
+    if let Some(rarg) = rarg {
+        out.rarg = Some(Box::new(rarg));
+    }
+    if let Some(kept) = quals {
+        out.quals = and_of(kept).map(Box::new);
+    }
+    let node = pg_query::protobuf::Node {
+        node: Some(N::JoinExpr(Box::new(out))),
+    };
+    (Some(node), seen)
+}
+
+/// The two members an `=` conjunct puts in an equivalence class, in one
+/// order whichever way round it is written, with each of their columns'
+/// qualifier (`None` for a bare or schema-qualified one). `None` for any
+/// other conjunct, for two operands that read no column (compared once, at
+/// plan time) and for `x = x`.
+#[allow(clippy::type_complexity)]
+fn equality_pair(c: &pg_query::protobuf::Node) -> Option<((String, String), Vec<Option<String>>)> {
+    let Some(N::AExpr(e)) = c.node.as_ref() else {
+        return None;
+    };
+    let is_eq = e.kind == pg_query::protobuf::AExprKind::AexprOp as i32
+        && matches!(e.name.as_slice(), [one]
+            if matches!(one.node.as_ref(), Some(N::String(op)) if op.sval == "="));
+    if !is_eq {
+        return None;
+    }
+    let (mut l, mut r, mut qualifiers) = (String::new(), String::new(), Vec::new());
+    equality_member(e.lexpr.as_deref()?, &mut l, &mut qualifiers)?;
+    equality_member(e.rexpr.as_deref()?, &mut r, &mut qualifiers)?;
+    if qualifiers.is_empty() || l == r {
+        return None;
+    }
+    Some((if l <= r { (l, r) } else { (r, l) }, qualifiers))
+}
+
+/// Write to `out` what identifies an equality's operand whatever its place
+/// in the query (`equal()` ignores locations), and to `qualifiers` each of
+/// its columns': a column by its written names, a non-NULL literal, a
+/// parameter, and an operator or a cast over those, the operands
+/// `expr_equalities` keys a join on. `None` for anything else, which could
+/// be volatile (`check_mergejoinable`).
+fn equality_member(
+    n: &pg_query::protobuf::Node,
+    out: &mut String,
+    qualifiers: &mut Vec<Option<String>>,
+) -> Option<()> {
+    use std::fmt::Write;
+    match n.node.as_ref()? {
+        N::ColumnRef(c) => {
+            let parts: Vec<&str> = c
+                .fields
+                .iter()
+                .map(|f| match f.node.as_ref() {
+                    Some(N::String(s)) => Some(s.sval.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            write!(out, "col:{parts:?}").ok()?;
+            qualifiers.push(match parts.as_slice() {
+                [q, _] => Some((*q).to_string()),
+                _ => None,
+            });
+        }
+        N::AConst(c) if !c.isnull => write!(out, "const:{:?}", c.val).ok()?,
+        N::ParamRef(p) => write!(out, "param:{}", p.number).ok()?,
+        N::TypeCast(t) => {
+            let mut ty = t.type_name.clone()?;
+            ty.location = 0;
+            // A modifier is a constant with a location of its own.
+            let mut mods = String::new();
+            for m in std::mem::take(&mut ty.typmods) {
+                equality_member(&m, &mut mods, &mut Vec::new())?;
+                mods.push(',');
+            }
+            write!(out, "cast:{ty:?}[{mods}](").ok()?;
+            equality_member(t.arg.as_deref()?, out, qualifiers)?;
+            out.push(')');
+        }
+        N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+            write!(out, "op:{:?}(", e.name).ok()?;
+            if let Some(l) = e.lexpr.as_deref() {
+                equality_member(l, out, qualifiers)?;
+            }
+            out.push(',');
+            equality_member(e.rexpr.as_deref()?, out, qualifiers)?;
+            out.push(')');
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Whether `=` over a type is not mergejoinable (PostgreSQL 15's
+/// `pg_operator` rows named `=` with `oprcanmerge` false): no equivalence
+/// class takes it, so each time it is written is a clause of its own.
+fn never_mergejoinable(pg_type: &str) -> bool {
+    let mut ty = pg_type.to_string();
+    for _ in 0..16 {
+        match crate::domains::domain_base(&ty) {
+            Some(base) => ty = base,
+            None => break,
+        }
+    }
+    matches!(
+        ty.as_str(),
+        "xid" | "cid" | "aclitem" | "box" | "path" | "circle" | "lseg" | "line"
+    )
 }
 
 /// `s` with every LEFT or RIGHT join whose nullable side the WHERE proves
@@ -6598,6 +6829,110 @@ mod tests {
         };
         **s = prepare_on_quals(s, &|_| None)?;
         Some(parsed.deparse().unwrap())
+    }
+
+    #[test]
+    fn a_repeated_equality_is_dropped() {
+        // RP-1314: in an inner join's ON, either way round.
+        assert_eq!(
+            prepared("select 1 from e join k on e.a = k.a and k.a = e.a").as_deref(),
+            Some("SELECT 1 FROM e JOIN k ON e.a = k.a")
+        );
+        // RP-1417: in the WHERE, or an ON above.
+        assert_eq!(
+            prepared("select 1 from e join k on e.a = k.a where e.a = k.a").as_deref(),
+            Some("SELECT 1 FROM e JOIN k ON e.a = k.a")
+        );
+        assert_eq!(
+            prepared(
+                "select 1 from e join k on e.a = k.a join f on f.a = k.a and k.a = e.a \
+                 where f.a = k.a and e.b < k.b"
+            )
+            .as_deref(),
+            Some("SELECT 1 FROM e JOIN k ON e.a = k.a JOIN f ON f.a = k.a WHERE e.b < k.b")
+        );
+        // RP-1630: an expression, wherever it is written.
+        assert_eq!(
+            prepared("select 1 from e join k on e.a = k.a + 1 and k.a + 1 = e.a").as_deref(),
+            Some("SELECT 1 FROM e JOIN k ON e.a = (k.a + 1)")
+        );
+        assert_eq!(
+            prepared("select 1 from e join k on e.a = k.a + 1 and e.a = k.a + 2"),
+            None
+        );
+        assert_eq!(
+            prepared("select 1 from e join k on e.a = k.a::int8 and e.a = k.a::int2"),
+            None
+        );
+        // Each level below an outer join, but not its own ON.
+        assert_eq!(
+            prepared(
+                "select 1 from e left join (k join f on k.a = f.a and k.a = f.a) \
+                 on e.a = k.a and e.a = k.a"
+            )
+            .as_deref(),
+            Some("SELECT 1 FROM e LEFT JOIN (k JOIN f ON k.a = f.a) ON e.a = k.a AND e.a = k.a")
+        );
+    }
+
+    #[test]
+    fn a_repeat_that_means_something_else_is_kept() {
+        for sql in [
+            // An outer join's ON makes no class, and proves nothing above.
+            "select 1 from e left join k on e.a = k.a and e.a = k.a",
+            "select 1 from e full join k on e.a = k.a and e.a = k.a",
+            "select 1 from (e join k on e.a = k.a) full join f on true where e.a = k.a",
+            // Out of view: a sibling item, the other side, an aliased join.
+            "select 1 from e join k on e.a = k.a, f join g on e.a = k.a",
+            "select 1 from (e join k on e.a = k.a) join (f join g on e.a = k.a) on true",
+            "select 1 from (e join k on e.a = k.a) j join f on e.a = k.a",
+            // A bare name, or one that is none of the join's.
+            "select 1 from e join k on x = y join f on x = y",
+            "select 1 from (f join k on e.a = k.a) join (select 7 as a) e on e.a = k.a",
+            // One name for two tables is ambiguous above them.
+            "select 1 from (s1.e join k on e.a = k.a) join s2.e on e.a = k.a",
+            // `x IS NOT NULL` each time, and a range is no class.
+            "select 1 from e join k on e.a = k.a and e.b = e.b and e.b = e.b and e.a < k.a \
+             and e.a < k.a",
+        ] {
+            let parsed = pg_query::parse(sql).unwrap().protobuf;
+            let Some(N::SelectStmt(s)) =
+                parsed.stmts[0].stmt.as_ref().and_then(|n| n.node.as_ref())
+            else {
+                panic!("a SELECT");
+            };
+            assert_eq!(drop_redundant_equalities(s, &|_| None), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_equality_that_is_not_mergejoinable_is_kept() {
+        let lookup = |name: &str| {
+            matches!(name, "x1" | "x2").then(|| {
+                TableDef::new(
+                    name,
+                    ["xid", "box", "int4"]
+                        .map(|t| secantus_pgcatalog::Column::new(t, t, false))
+                        .to_vec(),
+                )
+            })
+        };
+        let folds = |col: &str| {
+            let sql = format!(
+                "select 1 from x1 join x2 on x1.{col} = x2.{col} and x2.{col} = x1.{col} \
+                 where x1.{col} = x2.{col}"
+            );
+            let parsed = pg_query::parse(&sql).unwrap().protobuf;
+            let Some(N::SelectStmt(s)) =
+                parsed.stmts[0].stmt.as_ref().and_then(|n| n.node.as_ref())
+            else {
+                panic!("a SELECT");
+            };
+            drop_redundant_equalities(s, &lookup).is_some()
+        };
+        assert!(!folds("xid"));
+        assert!(!folds("box"));
+        assert!(folds("int4"));
     }
 
     #[test]

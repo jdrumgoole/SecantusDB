@@ -31158,7 +31158,14 @@ fn plan_select(
     // with the regtype / regclass awareness those need. Anything it refuses
     // becomes a planned SOURCE and the query is rewritten to read it, then
     // planned like any single-source query (see `joins`).
-    let planned = if joins::is_join(s) {
+    let is_join = joins::is_join(s);
+    // An equality an inner join repeats is one clause, on either path
+    // (RP-1314).
+    let folded = is_join
+        .then(|| joins::drop_redundant_equalities(s, lookup).map(Box::new))
+        .flatten();
+    let s = folded.as_deref().unwrap_or(s);
+    let planned = if is_join {
         // A locking JOIN takes the general path, whose rows carry what the
         // executor needs to find the base rows to lock (`lock_targets`).
         let narrow = if !s.locking_clause.is_empty() {
