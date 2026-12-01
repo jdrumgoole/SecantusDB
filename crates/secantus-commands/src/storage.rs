@@ -1854,22 +1854,23 @@ pub trait Storage: Send + Sync {
         })
     }
 
-    /// The WiredTiger table that holds the collection's documents, for
-    /// `$listCatalog`'s `ident`. `None` from a store that has no such table.
+    /// The WiredTiger table (`table:<ident>`) that holds the collection's
+    /// documents, for `collStats`. `None` from a store that has no such table.
     fn collection_ident(&self, _db: &str, _coll: &str) -> Option<String> {
         None
     }
 
-    /// The WiredTiger table that holds index `name`'s entries, for
-    /// `$listCatalog`'s `idxIdent`.
+    /// The WiredTiger table (`table:<ident>`) that holds index `name`'s
+    /// entries, for `collStats`.
     fn index_ident(&self, _db: &str, _coll: &str, _name: &str) -> Option<String> {
         None
     }
 
-    /// The spec of index `name` as the durable catalog lists it, its fields
-    /// in mongod's order (`$listCatalog`'s `spec`), where it keeps one.
-    fn index_catalog_spec(&self, _db: &str, _coll: &str, _name: &str) -> Option<Document> {
-        None
+    /// Every row of the durable catalog (`{md, idxIdent, ident, ns}`), in
+    /// creation order, for `$listCatalog`. None from a store that keeps no
+    /// such catalog.
+    fn catalog_entries(&self) -> Result<Vec<Document>, StorageError> {
+        Ok(Vec::new())
     }
 
     /// Count one use of each of `names`, the indexes a plan just read

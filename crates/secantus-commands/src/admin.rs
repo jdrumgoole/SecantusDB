@@ -899,27 +899,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             if let Some(Bson::Document(change)) = doc.get("timeseries") {
                 ts_changes.insert("timeseries", crate::timeseries::modified(current, change)?);
             }
-            match doc.get("expireAfterSeconds") {
-                None => {}
-                Some(Bson::String(s)) if s == "off" => {
-                    ts_changes.insert("expireAfterSeconds", Bson::Null);
-                }
-                Some(Bson::String(s)) => {
-                    return Ok(CommandError::new(
-                        72,
-                        "InvalidOptions",
-                        format!(
-                            "Invalid string value for the 'clusteredIndex::expireAfterSeconds' \
-                             option. Got: '{s}'. Accepted value is 'off'"
-                        ),
-                    )
-                    .into_reply());
-                }
-                Some(v) => {
-                    let seconds = crate::timeseries::expire_after("collMod", v)?;
-                    ts_changes.insert("expireAfterSeconds", Bson::Int64(seconds));
-                }
-            }
         }
         None if given("timeseries") => {
             return Ok(CommandError::new(
@@ -930,6 +909,29 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             .into_reply());
         }
         None => {}
+    }
+    // A time-series collection's and a clustered one's own TTL; any other
+    // collection's was refused above.
+    match doc.get("expireAfterSeconds") {
+        None => {}
+        Some(Bson::String(s)) if s == "off" => {
+            ts_changes.insert("expireAfterSeconds", Bson::Null);
+        }
+        Some(Bson::String(s)) => {
+            return Ok(CommandError::new(
+                72,
+                "InvalidOptions",
+                format!(
+                    "Invalid string value for the 'clusteredIndex::expireAfterSeconds' \
+                     option. Got: '{s}'. Accepted value is 'off'"
+                ),
+            )
+            .into_reply());
+        }
+        Some(v) => {
+            let seconds = crate::timeseries::expire_after("collMod", v)?;
+            ts_changes.insert("expireAfterSeconds", Bson::Int64(seconds));
+        }
     }
     let mut reply = doc! { "ok": 1.0 };
     // What an index change logs: `o.index` names the index and each option
@@ -1197,15 +1199,15 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // What the command said, for the change event; the defaults written out
     // below are not part of it (mongod 8.2.11).
     let mut given = opts.clone();
-    // Of a time-series collection, the change itself and `"off"`, not what
-    // they are stored as (RM-740).
+    // A time-series change itself and a TTL's `"off"`, not what they are
+    // stored as (RM-740).
     if ts_now.is_some() {
         if let Some(Bson::Document(change)) = doc.get("timeseries") {
             given.insert("timeseries", crate::timeseries::logged_change(change)?);
         }
-        if let Some(Bson::String(off)) = doc.get("expireAfterSeconds") {
-            given.insert("expireAfterSeconds", off.clone());
-        }
+    }
+    if let Some(Bson::String(off)) = doc.get("expireAfterSeconds") {
+        given.insert("expireAfterSeconds", off.clone());
     }
     // A `collMod` that touches validation leaves the collection with BOTH
     // `validationLevel` and `validationAction` written out (the defaults
@@ -1692,84 +1694,10 @@ pub(crate) fn collection_entries(
         if let Some(p) = options.remove("viewPipeline") {
             options.insert("pipeline", p);
         }
-        // An empty validator is how a removed one is stored.
-        if matches!(options.get("validator"), Some(Bson::Document(v)) if v.is_empty()) {
-            options.remove("validator");
-        }
         // `uuid` is an internal option (the collection identity) — it's surfaced
         // under `info.uuid`, not as a collection option. Strip it from `options`.
         options.remove("uuid");
-        // Options at their defaults are not listed: pre-images switched off,
-        // and the simple collation.
-        // mongod lists the options in its own order, not the order given.
-        const ORDER: [&str; 10] = [
-            "capped",
-            "size",
-            "max",
-            "storageEngine",
-            "validator",
-            "validationLevel",
-            "validationAction",
-            "indexOptionDefaults",
-            "viewOn",
-            "pipeline",
-        ];
-        let mut ordered = Document::new();
-        for key in ORDER {
-            if let Some(v) = options.remove(key) {
-                ordered.insert(key, v);
-            }
-        }
-        ordered.extend(std::mem::take(&mut options));
-        options = ordered;
-        options = options
-            .into_iter()
-            .filter(|(_, v)| !matches!(v, Bson::Null))
-            .collect();
-        // An empty `storageEngine`, and `indexOptionDefaults` with no
-        // `storageEngine` in them, are not listed (measured 8.2.11,
-        // 2026-11-25); `indexOptionDefaults: {storageEngine: {}}` is.
-        if matches!(options.get("storageEngine"), Some(Bson::Document(d)) if d.is_empty()) {
-            options.remove("storageEngine");
-        }
-        if matches!(
-            options.get("indexOptionDefaults"),
-            Some(Bson::Document(d)) if !matches!(d.get("storageEngine"), Some(Bson::Document(_)))
-        ) {
-            options.remove("indexOptionDefaults");
-        }
-        let off = |o: &Document, field: &str, key: &str, value: Bson| {
-            o.get_document(field)
-                .is_ok_and(|d| d.get(key) == Some(&value))
-        };
-        if off(
-            &options,
-            "changeStreamPreAndPostImages",
-            "enabled",
-            Bson::Boolean(false),
-        ) {
-            options.remove("changeStreamPreAndPostImages");
-        }
-        if off(
-            &options,
-            "collation",
-            "locale",
-            Bson::String("simple".into()),
-        ) {
-            options.remove("collation");
-        }
-        // A collection-level TTL turned `off` by `collMod` is stored as null.
-        if matches!(options.get("expireAfterSeconds"), Some(Bson::Null)) {
-            options.remove("expireAfterSeconds");
-        }
-        // mongod stores/reports capped `size` / `max` as int32; we may hold the
-        // driver-sent int64. Normalise so the round-tripped options match.
-        for k in ["size", "max"] {
-            if let Some(Bson::Int64(v)) = options.get(k) {
-                let v = *v;
-                options.insert(k, int_bson(v));
-            }
-        }
+        let options = secantus_core::viewdefs::listed_options(&options);
         let coll_type = if is_view {
             "view"
         } else if options.contains_key("timeseries") {
@@ -2074,29 +2002,6 @@ pub(crate) fn listed_indexes(
     coll: &str,
     oplog: bool,
 ) -> Result<Option<Vec<Document>>, CommandError> {
-    indexes_as(storage, db, coll, oplog, false)
-}
-
-/// The indexes of `db.coll` as the catalog keeps their specs (what
-/// `$listCatalog` shows): the options as the request gave them, where
-/// `listIndexes` ([`listed_indexes`]) shows only the ones its kind of index
-/// uses and `sparse` and `background` as bools (8.2.11, RM-791).
-pub(crate) fn catalog_indexes(
-    storage: &dyn crate::storage::Storage,
-    db: &str,
-    coll: &str,
-    oplog: bool,
-) -> Result<Option<Vec<Document>>, CommandError> {
-    indexes_as(storage, db, coll, oplog, true)
-}
-
-fn indexes_as(
-    storage: &dyn crate::storage::Storage,
-    db: &str,
-    coll: &str,
-    oplog: bool,
-    catalog: bool,
-) -> Result<Option<Vec<Document>>, CommandError> {
     let mut indexes = storage.list_indexes(db, coll).map_err(command_error)?;
     // `system.profile` exists and has no index at all (mongod creates it
     // without one), like a set member's oplog.
@@ -2139,9 +2044,7 @@ fn indexes_as(
         ix.remove("binDataOrder");
         ix.remove("multikeyPaths");
         ix.remove(TS_ORIGINAL_SPEC);
-        if !catalog {
-            *ix = listed_spec(std::mem::take(ix));
-        }
+        *ix = listed_spec(std::mem::take(ix));
     }
     // The `_id` index of a collection with a default collation carries it.
     if let Some(default) = crate::util::default_collation(storage, db, coll) {

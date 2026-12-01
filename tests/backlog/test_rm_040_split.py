@@ -3,7 +3,9 @@ measured against mongod 8.2.11 on 2026-11-30."""
 
 from __future__ import annotations
 
+import datetime
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -659,10 +661,11 @@ def test_a_writes_operation_time_is_its_own(rust_mongo: Any, mongod_rs: Any) -> 
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-928")
+@pytest.mark.backlog_fixed("RM-928")
 def test_list_catalog_multikey(rust_mongo: Any, mongod: Any) -> None:
     """`$listCatalog` has each index's `multikeyPaths`, and a geo index once
-    multikey stays so when its documents are gone."""
+    multikey stays so when its documents are gone. This server had no paths, and read a geo index's
+    flag from the documents there were."""
 
     def run(client: Any) -> list:
         db = _fresh(client, "rm040mk")
@@ -678,10 +681,11 @@ def test_list_catalog_multikey(rust_mongo: Any, mongod: Any) -> None:
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-928")
+@pytest.mark.backlog_fixed("RM-928")
 def test_list_catalog_idents(rust_mongo: Any, mongod_rs: Any) -> None:
     """`$listCatalog` names idents without WiredTiger's `table:`, the
-    oplog's among them."""
+    oplog's among them. This server's began with it, and the oplog had
+    none."""
 
     def run(client: Any) -> tuple:
         db = _fresh(client, "rm040id")
@@ -698,9 +702,10 @@ def test_list_catalog_idents(rust_mongo: Any, mongod_rs: Any) -> None:
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-928")
+@pytest.mark.backlog_fixed("RM-928")
 def test_list_catalog_order(rust_mongo: Any, mongod: Any) -> None:
-    """`$listCatalog` lists collections in creation order."""
+    """`$listCatalog` lists collections in creation order. This server
+    listed them by database and then name."""
 
     def run(client: Any) -> list:
         names = ["rm040o_m", "rm040o_z", "rm040o_a"]
@@ -716,4 +721,131 @@ def test_list_catalog_order(rust_mongo: Any, mongod: Any) -> None:
 
     want = run(mongod)
     assert want == ["rm040o_m.c", "rm040o_z.c", "rm040o_a.c"]
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-1060")
+def test_coll_mod_sets_a_clustered_collections_ttl(rust_mongo: Any, mongod_rs: Any) -> None:
+    """`collMod` sets, changes and turns off a clustered collection's own
+    TTL, refuses a string but "off", and logs what it was (8.2.11). This
+    server answered `ok` and changed nothing."""
+
+    def run(client: Any) -> list:
+        db = _fresh(client, "rm1060")
+        db.command("create", "c", clusteredIndex={"key": {"_id": 1}, "unique": True})
+        out = []
+        for value in (5, "off", "off", 7, "bad"):
+            got = mongo_answer(
+                lambda v=value: db.command("collMod", "c", expireAfterSeconds=v)["ok"]
+            )
+            options = next(db.list_collections())["options"]
+            out.append((got, options.get("expireAfterSeconds")))
+        logged = client.local["oplog.rs"].find({"ns": "rm1060.$cmd", "o.collMod": "c"})
+        for entry in logged.sort("$natural", 1):
+            old = entry["o2"]["collectionOptions_old"]
+            out.append((entry["o"], "expireAfterSeconds" in old, old.get("expireAfterSeconds")))
+        return out
+
+    want = run(mongod_rs)
+    assert [ttl for _, ttl in want[:5]] == [5, None, None, 7, 7]
+    assert [old for *_, old in want[5:]] == [None, 5, None, None]
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-1060")
+def test_a_clustered_ttl_turned_off_expires_nothing(rust_mongo: Any, mongod: Any) -> None:
+    """A clustered collection's documents stay once `collMod` has turned its
+    TTL off, and go once it has set one (8.2.11). Until RM-1060 they went on
+    expiring, and one set by `collMod` expired none."""
+
+    def run(client: Any) -> tuple:
+        db = _fresh(client, "rm1060ttl")
+        clustered = {"key": {"_id": 1}, "unique": True}
+        db.command("create", "off", clusteredIndex=clustered, expireAfterSeconds=3600)
+        db.command("create", "on", clusteredIndex=clustered)
+        db.command("collMod", "off", expireAfterSeconds="off")
+        db.command("collMod", "on", expireAfterSeconds=3600)
+        old = datetime.datetime(2020, 1, 1)
+        db.off.insert_one({"_id": old})
+        db.on.insert_one({"_id": old})
+        before = client.admin.command("getParameter", 1, ttlMonitorSleepSecs=1)
+        client.admin.command("setParameter", 1, ttlMonitorSleepSecs=1)
+        try:
+            # The pass that empties `on` may not have reached `off`: wait
+            # for two more.
+            deadline = time.monotonic() + 90
+            while db.on.count_documents({}) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            passes = client.admin.command("serverStatus")["metrics"]["ttl"]["passes"]
+            while time.monotonic() < deadline:
+                if client.admin.command("serverStatus")["metrics"]["ttl"]["passes"] >= passes + 2:
+                    break
+                time.sleep(0.2)
+            else:
+                pytest.fail("the TTL monitor did not make two more passes")
+        finally:
+            seconds = before["ttlMonitorSleepSecs"]
+            client.admin.command("setParameter", 1, ttlMonitorSleepSecs=seconds)
+        return db.off.count_documents({}), db.on.count_documents({})
+
+    want = run(mongod)
+    assert want == (1, 0)
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-1061")
+def test_catalog_rows_are_mongods(rust_mongo: Any, mongod_rs: Any) -> None:
+    """A catalog row has mongod 8.2.11's options (its order, `uuid` first,
+    none at its default), the `_id` index its collection's collation, and
+    its fields where mongod's last write put them; views follow in creation
+    order. `listCollections` has the same options. This server's rows held
+    the options as they were given or stored, and no collation."""
+
+    def run(client: Any) -> list:
+        for name in ("rm1061_z", "rm1061_a"):
+            client.drop_database(name)
+        db = client["rm1061_z"]
+        clustered = {"key": {"_id": 1}, "unique": True}
+        db.command(
+            "create",
+            "all",
+            collation={"locale": "fr"},
+            validationAction="warn",
+            validator={"a": 1},
+            indexOptionDefaults={"storageEngine": {"wiredTiger": {}}},
+            storageEngine={"wiredTiger": {}},
+            changeStreamPreAndPostImages={"enabled": True},
+            max=5,
+            size=8192,
+            capped=True,
+        )
+        db.command(
+            "create", "off", validator={"a": 1}, changeStreamPreAndPostImages={"enabled": True}
+        )
+        db.command("collMod", "off", validator={}, changeStreamPreAndPostImages={"enabled": False})
+        db.command("create", "clustered", clusteredIndex=clustered, expireAfterSeconds=5)
+        db.command("create", "modified", clusteredIndex=clustered, expireAfterSeconds=5)
+        db.command("collMod", "modified", expireAfterSeconds="off")
+        db.command("create", "from", clusteredIndex=clustered)
+        db["from"].rename("renamed")
+        db.command("create", "from2")
+        db.from2.rename("indexed")
+        db.indexed.create_index("a")
+        db.command("createIndexes", "indexed", indexes=[{"key": {"b": 1}, "name": "b", "v": 1}])
+        for name in ("zv", "av"):
+            db.command("create", name, viewOn="all", pipeline=[])
+        client["rm1061_a"].command("create", "v", viewOn="c", pipeline=[])
+        out: list = []
+        for entry in client.admin.aggregate([{"$listCatalog": {}}]):
+            if not entry["db"].startswith("rm1061_"):
+                continue
+            md = entry.get("md", {})
+            options = [(k, v) for k, v in md.get("options", {}).items() if k != "uuid"]
+            specs = [list(i["spec"].items()) for i in md.get("indexes", [])]
+            out.append((entry["ns"], list(entry), list(md.get("options", {})), options, specs))
+        listed = sorted(db.list_collections(), key=lambda c: c["name"])
+        return [*out, [(c["name"], list(c["options"].items())) for c in listed]]
+
+    want = run(mongod_rs)
+    assert [row[0] for row in want[-4:-1]] == ["rm1061_z.zv", "rm1061_z.av", "rm1061_a.v"]
     assert run(rust_mongo) == want
