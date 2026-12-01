@@ -17,8 +17,10 @@ pub mod acl;
 mod agg_hoist;
 mod agg_support;
 pub mod deferred;
+mod distinct_query;
 mod dml_pullup;
 mod domain_scope;
+mod from_columns;
 mod in_single;
 mod initplan;
 mod join_alias;
@@ -13190,20 +13192,36 @@ fn plan_explain_statement(
         // One to a single row goes first, and whatever the indexes say:
         // `remove_useless_result_rtes` runs before any join is planned
         // (RP-1106).
-        if let Some(c) = candidates.iter().find(|c| c.always) {
+        if let Some(c) = candidates
+            .iter()
+            .find(|c| c.proof == join_removal::Proof::OneRow)
+        {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query.clone()),
             }));
-            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&c.reads, || {
+                join_removal::after(c.proof, || plan_explain(&alt, lookup, params))
+            });
+        }
+        // One a subquery proves distinct needs no index, so it alone is
+        // enough. The written statement is planned all the same, which
+        // raises what is wrong inside that subquery.
+        let mut candidates = candidates;
+        if let Some(at) = candidates
+            .iter()
+            .position(|c| c.proof == join_removal::Proof::Distinct)
+        {
+            candidates = vec![candidates.swap_remove(at)];
         }
         for c in candidates.into_iter().take(3) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query),
             }));
-            let removed =
-                join_removal::with_joins_removed(&c.reads, || plan_explain(&alt, lookup, params))?;
+            let removed = join_removal::with_joins_removed(&c.reads, || {
+                join_removal::after(c.proof, || plan_explain(&alt, lookup, params))
+            })?;
             options.join_removals.push(JoinRemoval {
                 table: c.table,
                 fixed: c.fixed,
@@ -17637,7 +17655,12 @@ fn ungrouped_having(
             Ok(())
         })?;
         if let Some(mut parts) = stray {
-            if parts.len() == 1 {
+            // A joined row's key holds its relation (`grouping_error_name`).
+            let keyed = parts.len() == 1 && parts[0].contains(joins::SEP);
+            if keyed {
+                parts[0] = parts[0].replace(joins::SEP, ".");
+            }
+            if parts.len() == 1 && !keyed {
                 if let [only] = s.from_clause.as_slice() {
                     if let Some(N::RangeVar(rv)) = only.node.as_ref() {
                         let q = rv
@@ -33637,6 +33660,11 @@ fn grouping_error_name(
         return parts[parts.len() - 2..].join(".");
     }
     let col = parts.last().cloned().unwrap_or_default();
+    // A joined row's key holds its relation already; the FROM is then the
+    // join's own source, whose name is nobody's.
+    if col.contains(joins::SEP) {
+        return col.replace(joins::SEP, ".");
+    }
     match s.from_clause.as_slice() {
         [only] => match only.node.as_ref() {
             Some(N::RangeVar(rv)) => {

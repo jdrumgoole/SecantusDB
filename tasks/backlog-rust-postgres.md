@@ -2686,25 +2686,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_hash_memory_of_a_join_sorted_on_its_hashed_side
       Backlog-ID: RP-1676
 
-- [ ] **A LEFT JOIN nothing reads, to a subquery distinct on its ON or by
-      NATURAL, is not removed.** A view, an inlined CTE and a FROM subquery
-      over one table are pulled up and their join removed as a table's is,
-      and one with no FROM (a single row) whatever its ON (RP-1106,
-      `join_removal.rs`). Left: `explain (costs off) select e.b from e left
-      join (select distinct a from e) s on s.a = e.a` is a `Hash Left Join`
-      over `Subquery Scan on s` here; PostgreSQL (a private 15.20 cluster)
-      prints `Seq Scan on e`, the subquery distinct on `a`
-      (`query_is_distinct_for`: DISTINCT, GROUP BY, a set operation, an
-      aggregate with no GROUP BY). `select e.b from e natural left join k`
-      is removed there too, the NATURAL columns read as its ON's
-      equalities. And `select e.b, s.a from e left join (select 1 as a) s on
-      true` is `Seq Scan on e` there, `s.a` a PlaceHolderVar evaluated at
-      the scan: an ON that folds to TRUE removes a one-row join even when
-      its columns are read (`remove_useless_results_recurse`), which needs
-      them substituted into the query. Found while working RP-1060.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct subquery nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a natural left join nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on true to a one-row subquery the query reads is removed]
-      Backlog-ID: RP-1106
-
 - [ ] **A join to a security barrier view keeps its Subquery Scan.**
       `explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a
       = e.a` (`kvs` the view `select * from k` marked `security_barrier`)
@@ -2846,6 +2827,14 @@ a regression test.
       `fcntl` (`F_FULLFSYNC`), one per table file and one per log
       write in the stacks read. That is one sample of one start: where the
       first 29 s went is not shown.
+      Seen an eighth time while working RP-1106 (2026-12-01, the M1, 21
+      slice and backlog files at `-n 3`, load average 2.5-3.4): the server
+      of `test_rust_pgserver_slice.py::test_uncorrelated_subqueries_match_postgres[SELECT
+      id FROM sq_dept WHERE budget > ALL ...]`, 1 error beside 2,449
+      passes. The process was still running, but `sample` timed out after
+      60 s, so there is no stack. All 20 of its cases then pass, and 40
+      starts alone on empty stores took 2.83 s (median) and 3.25 s (the
+      longest).
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
@@ -6399,3 +6388,52 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       (0A000), and needs building first.
       Verify: tests/backlog/test_rp_found_rp1361.py::test_view_over_temp_table_is_temporary
       Backlog-ID: RP-1649
+- [ ] **A join's ON, or a NATURAL join's column pair, is not analysed.**
+      A statement PostgreSQL refuses returns rows here. `select e.b from e
+      left join (select distinct a from k) s on s.nosuch = e.a` is 42703
+      `column s.nosuch does not exist` on a private PostgreSQL 15.20
+      cluster; `select e.b from e left join k on k.a` (`a` an int) is 42804
+      `argument of JOIN/ON must be type boolean, not type integer`; and
+      `select e.b from e natural left join (select 'x' as a) s` is 42804
+      `JOIN/USING types integer and text cannot be matched`. Here each runs
+      and returns every row of `e`, and EXPLAIN plans it. Found while
+      working RP-1106.
+      Verify: tests/backlog/test_rp_found_rp1106.py::test_a_joins_condition_is_analysed
+      Backlog-ID: RP-1687
+- [ ] **A LEFT JOIN ON TRUE to a one-row subquery read outside the select
+      list is not removed.** RP-1106 substitutes such a subquery's columns
+      where the select list alone reads them and the join is the whole
+      FROM. Elsewhere PostgreSQL's PlaceHolderVar (`pull_up_simple_subquery`
+      wraps it, `remove_result_refs` moves it) is not its constant: `order
+      by s.a` prints `Sort Key: (1)`, `group by s.a` prints `Group Key: 1`,
+      and `where s.a = e.a` prints `Filter: (1 = a)`, which is never an
+      Index Cond, as the PlaceHolderVar counts as a reference to `e`. Here
+      each is still a Nested Loop over `Subquery Scan on s` (a private
+      PostgreSQL 15.20 cluster prints the scan of `e` alone). Closing it
+      needs an expression the planner does not fold, sort away or match to
+      an index. Left as well: an aggregate or a sublink over the column, its
+      whole row, and one with another join above it. Found while working
+      RP-1106.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery sorted on is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery grouped on is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery a where reads is removed]
+      Backlog-ID: RP-1688
+- [ ] **A LEFT JOIN to a distinct LATERAL subquery, or one whose distinct
+      column is a set-returning call, is not removed.** `explain (costs
+      off) select e.b from e left join lateral (select distinct k.a from k
+      where k.b = e.b) s on s.a = e.a`, and the same over `(select distinct
+      generate_series(1, 2) as g from k) s on s.g = e.a`, print a join; a
+      private PostgreSQL 15.20 cluster prints `Seq Scan on e`.
+      `join_removal.rs` takes no LATERAL item (what it reads of the outer
+      side stays in that scan's target list, RP-1486), and `optype` does
+      not type the call, so its equality is not compared. Found while
+      working RP-1106.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct lateral subquery is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct set-returning call is removed]
+      Backlog-ID: RP-1689
+- [ ] **EXPLAIN does not inline a CTE named as the table it reads.**
+      `explain (costs off) with k as (select * from k) select k.a from k`
+      prints a `CTE Scan on k`; a private PostgreSQL 15.20 cluster inlines
+      the CTE and prints `Seq Scan on k`. `statement_ctes` counts every
+      relation of the CTE's name in the statement, so the table its own
+      body reads makes it two references; a plain WITH's body sees only the
+      CTEs before it. Found while working RP-1106.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
+      Backlog-ID: RP-1690
