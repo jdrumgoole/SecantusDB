@@ -1560,18 +1560,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       would be a stand-in.
       Verify: none -- the socket is decided and not built (its gap tests come first), and tcmalloc waits on a measurement
       Backlog-ID: RM-690
-- [ ] **`secantusd-mdb` does not build on Linux arm64 with GCC's default
-      flags.** On Ubuntu 24.04 arm64 (GCC 13), `cargo build --bin
-      secantusd-mdb` fails compiling the vendored snappy in
-      `secantus-compressors`: `arm_acle.h: inlining failed in call to
-      'always_inline' '__crc32cw': target specific option mismatch`. With
-      `CFLAGS` and `CXXFLAGS` set to `-march=armv8.2-a` it builds. Not
-      checked: which of `build_linux_aarch64`'s settings asks for the CRC
-      instructions, and the smallest flag that satisfies it. Neither
-      released platform (Linux x86_64, macOS arm64) is affected.
-      Found while working RM-690, 2026-11-30.
-      Verify: none -- a build failure on Linux arm64, which neither CI nor this Mac builds on
-      Backlog-ID: RM-921
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
       mongod's settings, a read of their shape is refused (411) or planned
