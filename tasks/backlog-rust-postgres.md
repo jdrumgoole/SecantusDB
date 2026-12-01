@@ -5254,7 +5254,15 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       stand-in; which file, if any, is Joe's call (RP-112 decided only that
       a relation's file is WiredTiger's). Found working phase 6 of
       `tasks/mongod-storage-model-plan.md`.
-      **Decision needed (2026-11-26):** measured on this server: all 64
+      **Decided (Joe, 2026-12-01): option (1)** below. Each system
+      catalog becomes a relation of its own, read and written through its
+      own WiredTiger table as PostgreSQL reads its heaps, and
+      `pg_relation_filepath` names that file. Options (2) and (3) are not
+      to be taken. It rebuilds the catalog layer, so it is sequenced as its
+      own plan (`tasks/plan-rp1075-catalog-relations.md`) over several PRs.
+      The item stays open until every catalog table and catalog index has a
+      file, and no batch takes it before the plan exists.
+      Question was (2026-11-26) which file, if any; measured on this server: all 64
       `pg_catalog` tables (11 of them shared, which PostgreSQL keeps under
       `global/`) and all 122 catalog indexes answer NULL; the 75 catalog
       views answer NULL on both sides, as they should. The catalogs are
