@@ -1282,6 +1282,33 @@ one beside it.
       Verify: tests/backlog/test_rp_found_rp1612.py::test_for_update_over_a_join_body_locks_its_rows, tests/backlog/test_rp_found_rp1612.py::test_for_update_over_an_outer_join_body_is_refused
       Backlog-ID: RP-1619
 
+## Found by a CI run (2026-12-01)
+
+- [ ] **NOT REPRODUCED -- left open as a watch item. A GIN scan of a
+      never-measured `inet[]` table locked all of it, once, on Linux CI
+      (2026-12-01).** RP-1514's regression test
+      `tests/backlog/test_rp_1514.py::test_a_gin_scan_of_a_measured_table_locks_its_pages[inet-analyze]`
+      failed in `pg-oracle (backlog)` of snapshot PR #3380 (run
+      46607825468, `4ad78d163`, a change to view columns and array common
+      types that never reaches a scan's predicate locks): `40001 40001
+      40001 ok ok ok` against PostgreSQL's `ok ok 40001 ok ok ok`. The
+      three rounds BEFORE the test's own ANALYZE each conflicted, which is
+      the shape of the scan falling back to a relation lock (RP-1514's
+      original symptom); the rounds after it were right. `rp287_c` (built by
+      `test_rp_btree_gin_types._conflicts`) leaves autovacuum on. On arm64
+      macOS with a debug build of that commit it did not recur: the test
+      function 3 times (26 of 26 each), the `inet` case 12 times with
+      `autovacuum_naptime = 1` and a pause of 0 to 1.2 s before each round
+      (autovacuum's VACUUM and ANALYZE seen landing before round 1, between
+      rounds 1 and 2, and between 2 and 3; every result PostgreSQL's), the
+      module under `-n 2` twice, and the module with
+      `test_rp_btree_gin_types.py` serially. Not yet tried: an autovacuum
+      worker still RUNNING while a round's scan is planned (a slow Linux
+      runner stretches it), and the CI worker's test order on the shared
+      module-scoped server. On another sighting, start there.
+      Verify: none -- one failure on a Linux runner, not reproduced; RP-1514's regression test stays in CI
+      Backlog-ID: RP-1652
+
 ## Found by a CI run (2026-11-28)
 
 - [ ] **A failed catalog read while publishing the planner's tables
