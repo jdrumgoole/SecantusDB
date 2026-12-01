@@ -723,12 +723,12 @@ def test_an_indirect_write_locks_the_table_it_writes(dsn: str) -> None:
     assert got == dict.fromkeys(_INDIRECT, "55P03")
 
 
-@pytest.mark.backlog("RP-1460")
+@pytest.mark.backlog_fixed("RP-1460")
 def test_merge_finds_a_target_in_any_schema(dsn: str) -> None:
     """A MERGE target outside `public` is found, qualified or through the
     search path: `MERGE 1`, then `MERGE 0` once the row is there, on
-    PostgreSQL 15.20 (a private cluster). Here both are 42P01 `relation "d"
-    does not exist`. Found while working RP-1232."""
+    PostgreSQL 15.20 (a private cluster). Both were 42P01 `relation "d" does
+    not exist` here until RP-1363 (1718fa087). Found while working RP-1232."""
     merge = (
         "merge into {0}d using {0}src on d.a = src.a when not matched then insert values (src.a)"
     )

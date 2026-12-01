@@ -17152,7 +17152,10 @@ impl PgHandler {
             if missing_ok {
                 self.notice(
                     "00000",
-                    format!("relation \"{view}\" does not exist, skipping"),
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(view)
+                    ),
                     None,
                 );
                 return Ok(None);
@@ -21893,7 +21896,7 @@ impl PgHandler {
                         }),
                 };
                 let Some(ix) = found else {
-                    return Err(missing_relation(&Self::comment_relation(names)));
+                    return Err(missing_relation(&names.join(".")));
                 };
                 let key = Self::index_comment_key(ix);
                 self.put_comment_doc(
@@ -23699,7 +23702,10 @@ impl PgHandler {
             PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42704".into(),
-                format!("policy \"{n}\" for table \"{t}\" does not exist"),
+                format!(
+                    "policy \"{n}\" for table \"{}\" does not exist",
+                    secantus_pgplan::schemas::relname_of(t)
+                ),
             )))
         };
         let key = |t: &str, n: &str| format!("{t}\0{n}");
@@ -23783,14 +23789,25 @@ impl PgHandler {
                 table,
                 if_exists,
             } => {
-                if self.lookup(&table).is_none() {
+                if self.rule_relation_kind(&table)?.is_none() {
+                    if if_exists {
+                        self.notice(
+                            "00000",
+                            format!("relation \"{table}\" does not exist, skipping"),
+                            None,
+                        );
+                        return Ok(());
+                    }
                     return Err(missing_table(&table));
                 }
                 if find(&table, &name).is_none() {
                     if if_exists {
                         self.notice(
                             "00000",
-                            format!("policy \"{name}\" for relation \"{table}\" does not exist, skipping"),
+                            format!(
+                                "policy \"{name}\" for relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
                             None,
                         );
                         return Ok(());
@@ -29541,7 +29558,7 @@ impl PgHandler {
                     let _ = secantus_pgplan::take_error_location();
                     if literal.is_some() {
                         literal
-                    } else if secantus_pgplan::alter_finds_relation_by_name(sql) {
+                    } else if secantus_pgplan::relation_found_by_name(sql, name) {
                         None
                     } else {
                         secantus_pgplan::identifier_position(sql, name)
@@ -45365,6 +45382,7 @@ impl PgHandler {
             Statement::DropCast { .. } => "DROP CAST",
             Statement::CreateRule { .. } => "CREATE RULE",
             Statement::DropRule { .. } => "DROP RULE",
+            Statement::DropSkipped(tag) => tag,
             Statement::Fdw(op) => op.tag(),
             Statement::CreateEventTrigger { .. } => "CREATE EVENT TRIGGER",
             Statement::AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
@@ -47818,6 +47836,7 @@ impl PgHandler {
                 name,
                 if_exists,
             } => self.drop_rule(&table, &name, if_exists),
+            Statement::DropSkipped(tag) => Ok(vec![Response::Execution(Tag::new(tag))]),
             Statement::CreateEventTrigger {
                 name,
                 event,
@@ -49052,6 +49071,9 @@ impl PgHandler {
                 let mut chain_conds: Option<Vec<String>> = None;
                 // Its merge joins, drawn on the tree below.
                 let mut chain_merge: Option<explain::ChainMerges> = None;
+                // The first table of its first join, whose join filters
+                // the top join lists first.
+                let mut chain_pair_first: Option<String> = None;
                 if let (None, Statement::Select(sel)) = (&reordered, inner.as_ref()) {
                     // A LEFT join of a table to an inner pair that
                     // `price_nested_outer_join` prices (RP-978) is drawn by
@@ -49063,12 +49085,13 @@ impl PgHandler {
                         self.price_nested_outer_join(sel, &mut written, &options.join_conds)
                     };
                     if !options.analyze && !nested_priced() {
-                        if let Some((s, conds, merge)) =
+                        if let Some(drawn) =
                             self.reorder_three_table_chain(sel, &options.join_conds)
                         {
-                            reordered = Some(Statement::Select(s));
-                            chain_conds = Some(conds);
-                            chain_merge = merge;
+                            reordered = Some(Statement::Select(drawn.select));
+                            chain_conds = Some(drawn.conds);
+                            chain_merge = drawn.merges;
+                            chain_pair_first = Some(drawn.pair_first);
                         }
                     }
                 }
@@ -49089,6 +49112,7 @@ impl PgHandler {
                         // conditions as `class_conds` above derives them.
                         tree = explain::plan_tree(&inner, &chooser);
                         chain_conds = None;
+                        chain_pair_first = None;
                         class_conds = match inner.as_ref() {
                             Statement::Select(sel) => {
                                 self.class_chain_conds(sel, &options.join_conds)
@@ -49113,8 +49137,12 @@ impl PgHandler {
                 // A comma join's WHERE equality is then one of the class's
                 // clauses, never a Join Filter of its own (RP-1154).
                 let mut class_takes_where: Option<Vec<String>> = None;
-                if class_conds.is_some() && explain::joins_all_hash(&tree) {
+                let classed = class_conds.is_some() && explain::joins_all_hash(&tree);
+                if classed {
                     chain_conds = class_conds;
+                }
+                // Those the search takes too (RP-1322).
+                if classed || chain_conds.is_some() {
                     if let Statement::Select(sel) = inner.as_ref() {
                         if let Some(Statement::JoinRows(j)) =
                             sel.sub.as_ref().map(|s| s.plan.as_ref())
@@ -51243,9 +51271,10 @@ impl PgHandler {
                     // does not replace is the Join Filter of the lowest
                     // join holding its tables (RP-1153).
                     explain::attach_join_where(&mut tree, quals, &index_columns);
-                } else if let Some(class) = &class_takes_where {
+                } else {
                     // The class's equalities print nowhere (RP-1154).
-                    let kept: Vec<_> = options
+                    let class = class_takes_where.as_deref().unwrap_or_default();
+                    let mut kept: Vec<_> = options
                         .join_where
                         .iter()
                         .filter(|(text, home, _, rels, _)| {
@@ -51253,9 +51282,15 @@ impl PgHandler {
                         })
                         .cloned()
                         .collect();
+                    // A searched chain's top join lists the filters that
+                    // read the first joined table before the other's
+                    // (`build_joinrel_restrictlist`, RP-1322).
+                    if let Some(first) = &chain_pair_first {
+                        kept.sort_by_key(|(_, home, _, rels, _)| {
+                            home.is_none() && !rels.contains(first)
+                        });
+                    }
                     explain::attach_join_where(&mut tree, &kept, &index_columns);
-                } else {
-                    explain::attach_join_where(&mut tree, &options.join_where, &index_columns);
                 }
                 explain::move_param_conds(&mut tree);
                 // A side's expression comparisons (RP-423) each cost more
@@ -53585,7 +53620,10 @@ impl PgHandler {
                     if missing_ok {
                         self.notice(
                             "00000",
-                            format!("relation \"{name}\" does not exist, skipping"),
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&name)
+                            ),
                             None,
                         );
                         return Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))]);

@@ -250,7 +250,10 @@ impl PgHandler {
             if missing_ok {
                 self.notice(
                     "00000",
-                    format!("relation \"{index}\" does not exist, skipping"),
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(index)
+                    ),
                     None,
                 );
                 return done("ALTER INDEX");
@@ -355,7 +358,7 @@ impl PgHandler {
             }
             return Err(error(
                 "42P01",
-                format!("relation \"{bare}\" does not exist"),
+                format!("relation \"{index}\" does not exist"),
             ));
         };
         let table = ix.table.name.clone();
@@ -507,7 +510,10 @@ impl PgHandler {
             if missing_ok {
                 self.notice(
                     "00000",
-                    format!("relation \"{name}\" does not exist, skipping"),
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(name)
+                    ),
                     None,
                 );
                 return done("ALTER SEQUENCE");
@@ -551,7 +557,12 @@ impl PgHandler {
 
     /// `ALTER TRIGGER t ON tab RENAME TO u`.
     fn rename_trigger(&self, table: &str, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
+        // `renametrig` finds the relation before the trigger.
+        if self.rule_relation_kind(table)?.is_none() {
+            return Err(Self::relation_missing(table));
+        }
         let (old, new) = (format!("{table}::{name}"), format!("{table}::{to}"));
+        let table = secantus_pgplan::schemas::relname_of(table);
         let docs = self.type_catalog_docs(TRIGGER_COLLECTION)?;
         if docs.iter().any(|d| d.get_str("_id") == Ok(new.as_str())) {
             return Err(error(

@@ -2199,12 +2199,12 @@ a regression test.
       `autovacuum_enabled = false` on both servers) went from 46 to 761
       plans and 442 to 986 row orders matching, none lost, every plan
       still apart one with an index scan, a merge join or a nested loop
-      ((2), (3)). Still declined, drawn as written: a WHERE over two tables or
-      a join filter, whose selectivities the search takes from the
-      defaults of tables never analysed (`... from e join k on e.a = k.a
-      join e e2 on e2.a = e.a where e2.b <> k.b` is bushy on PostgreSQL
-      15.19, `e` against a Hash of `(e2 join k)` with the `Join Filter`);
-      a side whose WHERE fixes a unique index (`inner_unique`, not
+      ((2), (3)). A WHERE comparison of two tables' columns over inner
+      joins is searched since 2026-12-01 (RP-1322), a `<>` by
+      `neqjoinsel` over their statistics. Still declined, drawn as
+      written: one beside an outer join, and a join filter in an ON,
+      whose selectivities the search takes from the defaults of tables
+      never analysed; a side whose WHERE fixes a unique index (`inner_unique`, not
       weighed); a key whose distinct count is the 200 default, or whose
       leading index is not one plain B-tree.
       (2) some nested loops. Since 2026-11-30 the search weighs, and
@@ -2599,29 +2599,48 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose expression equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain hashed below its first table], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equality's member is fixed], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain with an expression equality in its on]
       Backlog-ID: RP-1316
 
-- [ ] **A three-table FROM with a comma item is drawn in the order the
-      FROM list makes, not the join order search's.** `explain (costs off)
-      select e.b from e join k on e.a = k.a, k k2 where k2.a = e.a and
-      k2.b = 'v1'` (`e`, `k` analysed, 1000 rows) draws `(e join k)`
-      under a Hash Join with k2; a private PostgreSQL 15.20 cluster joins
-      `e` to the filtered `k2` first and hashes that pair against `k`
-      (`Hash Cond: (k.a = e.a)`, the class's first member each side). The
-      all-comma form (`from e, k, k k2 where e.a = k.a and k2.a = e.a and
-      k2.b = 'v1'`) is drawn alike, and so is a comma item written first
-      (`from k k2, e join k on e.a = k.a where k2.a = e.a`, which
-      PostgreSQL draws as `(e join k2) join k`), a join filter over the
-      comma item (`and e.b <> k2.b`, PostgreSQL's lower join `e join k2`
-      with the `Join Filter`) and an ON on another column (`e join k on
-      e.b = k.b, k k2 where k2.a = e.a`, PostgreSQL's lower join `e join
-      k2`). `reorder_three_table_chain` takes only a chain of two ONs, and
-      `three_table_plan` declines a WHERE equality over two tables
-      (`WHERE_SPANS_EQUALITY`): a comma join's clause is one, so neither
-      search runs. The faithful fix feeds the WHERE's equalities to the
-      search as the class's clauses (`deconstruct_jointree` gives the ONs'
-      and the WHERE's quals one list). The all-ON form of the filtered
-      shape already matches. Found while working RP-1154.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a filtered comma item is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with a filtered table is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item written first is searched]
-      Backlog-ID: RP-1322
+- [ ] **Some three-table comma joins are still drawn, and run, in the
+      FROM list's order.** Since 2026-12-01 `listed_tables`
+      (`join_search.rs`) gives the three-table search a FROM list's WHERE
+      equalities beside the ONs', for inner joins each on one column
+      equality. It declines, and EXPLAIN prints a Hash Join with its
+      equality as a `Join Filter` and no `Hash Cond`, where a private
+      PostgreSQL 15.20 cluster searches (setup in the gap tests):
+      (1) beside an outer join (`e left join k on e.a = k.a, s where s.a =
+      e.a`: PostgreSQL joins `e` and `s` first, under a Nested Loop Left
+      Join), where `join_is_legal` limits the orders and a strict WHERE
+      can reduce the join;
+      (2) beside a JOIN USING or NATURAL, whose merged column is not
+      mapped to its left one;
+      (3) beside an ON that holds more than its equality (`on e.a = k.a
+      and e.b <> k.b`), whose filter is not placed with the WHERE's;
+      (4) with two clauses between two tables (`k2.a = e.a and k2.b =
+      k.b` over `e join k on e.a = k.a`): a join takes one clause;
+      (5) with a table no clause joins (`from e, s, f where e.a = s.a and
+      f.a < 3 and s.c = 1`): no clauseless join is weighed, and the inner
+      side's Materialize is not drawn. Over tables never analysed its rows
+      come out in another order too;
+      (6) with a filter holding an OR arm that compares a column of an
+      analysed table with a constant (`f.c <> s.c or f.c = 3`), whose
+      `eqsel` the search does not read. A filter beside a nested loop is
+      searched and run, but drawn as written.
+      Found while working RP-1322.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a join using is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
+      Backlog-ID: RP-1671
+
+- [ ] **A three-way join with a range on an indexed join key is run in its
+      written order.** `select e.a, k.a, k2.a from e join k on e.b = k.b
+      join k k2 on k2.a = e.a where k2.a < 3 and k.a < 25` (`e`, `k`
+      analysed, 1000 rows, `k.a` the primary key) hashes `k` and then `k2`
+      onto `e`, both read by a Seq Scan, and returns `(1, 1, 1), (1, 11,
+      1), (1, 21, 1), ...`; a private PostgreSQL 15.20 cluster probes
+      `k`'s Index Scan (`Index Cond: (a < 25)`) with a Hash of `e` joined
+      to `k2`'s Index Only Scan, and returns `(1, 1, 1), (2, 2, 2), (1,
+      11, 1), ...`. `three_table_plan` declines such a join, so neither
+      the rows nor EXPLAIN follow its order; the comma form is alike.
+      Found while working RP-1322.
+      Verify: tests/backlog/test_rp_found_rp1322.py::test_a_range_on_a_join_key_is_searched
+      Backlog-ID: RP-1672
 
 - [ ] **A class-constant join is still unpriced where its further ON
       equality wins a hash join, orders it, or holds a constant, and
@@ -2671,20 +2690,6 @@ a regression test.
       them substituted into the query. Found while working RP-1060.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct subquery nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a natural left join nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on true to a one-row subquery the query reads is removed]
       Backlog-ID: RP-1106
-
-- [ ] **An inner join nested in another is planned in its written
-      order.** `explain (costs off) select e.b, k.b from e join (k join u
-      on u.a = k.a) on k.a = e.a` (setup in the gap test) hashes `e` with
-      the pair `k`, `u` on `(e.a = u.a)`; a private PostgreSQL 15.20
-      cluster joins `e` and `k` first, on `(e.a = k.a)`, then hashes `u`
-      on `(k.a = u.a)`: `deconstruct_jointree` flattens nested inner
-      joins into one join problem (up to `join_collapse_limit`), which the
-      server's join search runs only for a chain written `a join b join
-      c`. A subquery of a join pulled up into a join side (RP-1157) comes
-      out as this nested shape. The rows are right. Found while working
-      RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join nested in another is joined in the cheapest order]
-      Backlog-ID: RP-1325
 
 - [ ] **A join to a security barrier view keeps its Subquery Scan.**
       `explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a
@@ -3613,13 +3618,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1340.py::test_an_expression_key_is_printed_pretty
       Backlog-ID: RP-1560
 
-- [ ] **CREATE TABLE (LIKE) finds no table outside `public`.** With
-      `create schema s1; set search_path to s1` and `p` there, `create
-      table l (like p)` and `(like s1.p)` are 42P01 `relation "p" does not
-      exist`; 15.20 runs both. An INSERT resolves both spellings. MERGE has
-      the same answer (RP-1460), perhaps from the same cause (not traced).
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_like_resolves_a_schema
-      Backlog-ID: RP-1563
 
 ## Found while working RP-1070 (2026-11-29)
 
@@ -3810,22 +3808,74 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1353.py::test_coalesce_of_an_interval_and_a_time
       Backlog-ID: RP-1627
 
-## Found while working RP-1217 (2026-11-29)
+## Found while working RP-1363 (2026-12-01)
 
-Measured on PostgreSQL 15.20. The gap tests are in
-`tests/backlog/test_rp_found_rp1217.py`; each runs in a transaction it
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1363.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **A `public.`-qualified missing relation loses its schema in the
-      42P01.** `select * from public.nosuch1217` (and `insert into`,
-      `alter table`, `create index on`, `comment on table`) is `relation
-      "public.nosuch1217" does not exist` on PostgreSQL 15.20, which
-      echoes the name as written; here it is `relation "nosuch1217" does
-      not exist`, the catalog key `public` names being stored bare. Another
-      schema keeps its qualification (`s.nosuch` reads `"s.nosuch"`).
-      `CREATE RULE` already reads the name back from the statement's text.
-      Verify: tests/backlog/test_rp_found_rp1217.py::test_public_qualified_missing_relation_named_as_written
-      Backlog-ID: RP-1363
+- [ ] **`MERGE` refuses a three-part column reference to its target.**
+      `merge into w using (values (1)) q(a) on public.w.id = q.a when
+      matched then delete` is `MERGE 1` on PostgreSQL 15.20; here it is
+      42P01 `invalid reference to FROM-clause entry for table "w"`, and
+      the same for `s.w.id` after `merge into s.w`. `merge::plan` gives
+      the target an alias in the queries it builds, which hides the
+      relation from `schema_refs::check`.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_merge_three_part_reference
+      Backlog-ID: RP-1664
+- [ ] **`ALTER TABLE | SEQUENCE IF EXISTS` of a missing relation sends no
+      notice.** `alter table if exists nosuch add column y int` (and
+      `rename to`, `rename column`) and `alter sequence if exists nosuch
+      restart` send `relation "nosuch" does not exist, skipping` on
+      PostgreSQL 15.20, the name without its schema; here nothing.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
+      Backlog-ID: RP-1665
+- [ ] **A `DROP ... IF EXISTS` notice loses the schema its table was
+      written with.** `drop trigger if exists zz on s.w` sends `trigger
+      "zz" for relation "s.w" does not exist, skipping` on PostgreSQL
+      15.20 (`NameListToString`, so as written; `DROP RULE` and `DROP
+      POLICY` the same); here it is `relation "w"`. The plan carries only
+      the table's key, which a name the path resolved has too.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_drop_if_exists_notice_names_the_table_as_written
+      Backlog-ID: RP-1666
+- [ ] **Some statements accept a missing relation.** `alter sequence sq
+      owned by nosuch.a`, `grant usage on sequence nosuch to public`,
+      `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
+      POLICY` whose USING reads `nosuch` are 42P01 `relation "nosuch" does
+      not exist` with no position on PostgreSQL 15.20; here each answers
+      its command tag. So does a `'nosuch'::regclass` in a policy's USING,
+      an index key over an empty table, a statistics expression, and a trigger's WHEN, a
+      publication's WHERE or `COPY ... FROM`'s (not in the gap test); all
+      but the policy's have the literal's position there.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_missing_relation_refused
+      Backlog-ID: RP-1667
+- [ ] **A view, index or composite type is not found as the relation it
+      is.** On PostgreSQL 15.20 `lock table v`, `create table c (like v)`
+      (or a composite type), `comment on column v.x is 'x'` and `alter
+      table ix rename to iy` (an index) work, `select * from ix` is 42809
+      `"ix" is an index`, and `lock table ix` is 42809 `cannot lock
+      relation "ix"`. Here each is 42P01, or 42809 for the composite's
+      LIKE. (A composite's `COMMENT ON COLUMN` is RP-1370.)
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
+      Backlog-ID: RP-1668
+- [ ] **A `pg_catalog.`-qualified missing relation loses its schema.**
+      `select * from pg_catalog.nosuch` is `relation "pg_catalog.nosuch"
+      does not exist` at 15 on PostgreSQL 15.20; here it is `relation
+      "nosuch"` at 26, the planner reading a catalog by its `relname`.
+      `missing_in_public` (`schemas.rs`) is the check `public` has; a
+      catalog's needs to know every catalog the server answers.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_pg_catalog_qualified_missing_relation
+      Backlog-ID: RP-1669
+- [ ] **A relation's error is placed at the wrong mention, or nowhere.**
+      On PostgreSQL 15.20 `create table n as select * from n` is 42P01 at
+      the second `n` (here the first), `create table c (a int references
+      nosuch, b int default nextval('nosuch'))` at the literal (here at the
+      REFERENCES, looked up later), `select * from public.comp` of a
+      composite type is 42809 at `public` (here at `comp`), and `do $$
+      begin insert into nosuch values (1); end $$` has internal position
+      13 (here none).
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_error_position
+      Backlog-ID: RP-1670
 
 ## Found while working RP-1362 (2026-12-01)
 
@@ -3859,14 +3909,12 @@ rolls back.
       `suppress_redundant_updates_trigger`, is 42883 here.
       Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_on_a_system_catalog_refused
       Backlog-ID: RP-1656
-- [ ] **`public.pg_class` is read as the catalog.** `select 1 from
-      public.pg_class` is 42P01 `relation "public.pg_class" does not exist`
-      at 15 on PostgreSQL 15.20, and `create table public.pg_class (x int)`
-      makes a table; here the first reads the catalog and the second is
-      42P07, as `public`'s names and the catalogs' are both stored bare.
-      `CREATE RULE` reads the schema back from the statement's text;
-      `alter rule r on public.pg_class` is 42501 here and 42P01 there.
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_does_not_hold_the_catalogs
+- [ ] **`public` cannot hold a relation of a catalog's name.** `create
+      table public.pg_class (x int)` makes a table on PostgreSQL 15.20;
+      here it is 42P07, as `public`'s names and the catalogs' are both
+      stored bare. (A reference to a missing `public.pg_class` is 42P01
+      as there, since RP-1363.)
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name
       Backlog-ID: RP-1657
 - [ ] **`CREATE RULE` does not find some of PostgreSQL's own relations, or their rules.**
       A rule on `information_schema.tables` is `CREATE RULE` on PostgreSQL
@@ -3934,8 +3982,8 @@ Measured on PostgreSQL 15.20. The gap test is in
       `DROP DOMAIN`, 11 for `DROP TYPE`). `drop domain public.nosuchd`
       reads `type "public.nosuchd" does not exist` there, echoing the name
       as written; here it is `type "nosuchd"`, the parser folding `public.`
-      into the bare key (`DropStmt` in `secantus-pgplan`), the shape
-      RP-1363 has for relations.
+      into the bare key (`DropStmt` in `secantus-pgplan`), as it did for
+      relations before RP-1363.
       Verify: tests/backlog/test_rp_found_rp1218.py::test_drop_missing_type_error
       Backlog-ID: RP-1365
 
@@ -4409,15 +4457,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
       Found while working RP-1232.
       Verify: tests/backlog/test_rp_found_rp860.py::test_an_indirect_write_locks_the_table_it_writes
       Backlog-ID: RP-1459
-- [ ] **MERGE does not find a target table outside `public`.** `merge into
-      z.d using z.src on d.a = src.a when not matched then insert values
-      (src.a)` is `MERGE 1` on PostgreSQL 15.20 (a private cluster) and
-      42P01 `relation "d" does not exist` here. With `search_path` set to
-      `z` the unqualified form is 42P01 too, while an INSERT finds the
-      table.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_merge_finds_a_target_in_any_schema
-      Backlog-ID: RP-1460
 
 ## Found while working RP-751 (2026-11-10)
 
@@ -5209,7 +5248,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       collection (`ensure_catalog_collections`, `place_new_collection`),
       its samples spread over `open`, `pwrite`, `ftruncate` and `fcntl`,
       so it was moving, slowly, rather than stuck in one call. The file
-      passed alone (18 of 18), its server up in 2.7 s.
+      passed alone (18 of 18), its server up in 2.7 s. And while working
+      RP-1322 (2026-12-01, the corpora and slice files at `-n 3` beside
+      another lane, load average 4): 1 failure beside 1,192 passes,
+      sampled 30 s after its launch at the same place, making a catalog
+      collection. Of its 741 samples, 472 were in the table's create (164
+      in `ftruncate`, 112 in `fcntl`, 92 in `open`, 73 in `pwrite`), so
+      again moving, slowly. Alone the test passed in 4.0 s.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

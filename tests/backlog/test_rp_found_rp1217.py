@@ -5,8 +5,8 @@ than 3F000 (RP-1359, fixed); an ON SELECT rule's `_RETURN` name was checked
 before its relation was found and its action's shape checked (RP-1360,
 fixed); a rule action's missing relation or column was not refused (RP-1361,
 fixed); a rule on a system catalog was accepted (RP-1362, fixed); and a
-`public.`-qualified missing relation loses its schema in every other
-statement's 42P01 (RP-1363).
+`public.`-qualified missing relation lost its schema in every other
+statement's 42P01 (RP-1363, fixed).
 
 An answer is `(sqlstate, message, position)` for an error, or the command
 tag. Each statement runs in a transaction that is rolled back, after the
@@ -202,9 +202,10 @@ PUBLIC_QUALIFIED = [
 ]
 
 
-@pytest.mark.backlog("RP-1363")
+@pytest.mark.backlog_fixed("RP-1363")
 @pytest.mark.parametrize("query", PUBLIC_QUALIFIED)
 def test_public_qualified_missing_relation_named_as_written(dsn: str, query: str) -> None:
-    """PostgreSQL echoes the relation as the statement wrote it."""
+    """The 42P01 named the bare relation; PostgreSQL echoes it as the
+    statement wrote it."""
     sqlstate, message, _ = answer(dsn, query)
     assert (sqlstate, message) == ("42P01", 'relation "public.nosuch1217" does not exist')

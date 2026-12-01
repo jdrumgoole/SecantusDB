@@ -158,7 +158,7 @@ impl PgHandler {
                 let targets = self.run_sql_rows(
                     &format!(
                         "SELECT count(*) FROM {} WHERE {}",
-                        q(&m.target),
+                        m.target_sql,
                         key_match(1)
                     ),
                     &key,
@@ -188,7 +188,7 @@ impl PgHandler {
                         .collect();
                     let sql = format!(
                         "UPDATE {} SET {} WHERE {}",
-                        q(&m.target),
+                        m.target_sql,
                         sets.join(", "),
                         key_match(cols.len() + 1)
                     );
@@ -197,7 +197,7 @@ impl PgHandler {
                     affected += if m.key_is_pk { n.min(1) } else { n };
                 }
                 MergeAction::Delete => {
-                    let sql = format!("DELETE FROM {} WHERE {}", q(&m.target), key_match(1));
+                    let sql = format!("DELETE FROM {} WHERE {}", m.target_sql, key_match(1));
                     let n = run(&sql, &key)?;
                     affected += if m.key_is_pk { n.min(1) } else { n };
                 }
@@ -229,12 +229,12 @@ impl PgHandler {
                 next += 1;
             }
             let sql = if cols.is_empty() {
-                format!("INSERT INTO {} DEFAULT VALUES", q(&m.target))
+                format!("INSERT INTO {} DEFAULT VALUES", m.target_sql)
             } else {
                 let slots: Vec<String> = (1..=cols.len()).map(|n| format!("${n}")).collect();
                 format!(
                     "INSERT INTO {} ({}) VALUES ({})",
-                    q(&m.target),
+                    m.target_sql,
                     cols.join(", "),
                     slots.join(", ")
                 )

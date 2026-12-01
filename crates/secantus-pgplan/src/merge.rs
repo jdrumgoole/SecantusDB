@@ -36,6 +36,8 @@ pub enum MergeAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Merge {
     pub target: String,
+    /// The target as the statements that write it name it.
+    pub target_sql: String,
     /// The target's identity columns: its primary key, or every column.
     pub key: Vec<String>,
     /// Whether `key` is the primary key (else a row is found by every
@@ -152,6 +154,14 @@ pub(crate) fn plan(
         .as_ref()
         .ok_or_else(|| Error::Parse("MERGE with no target".into()))?;
     let target = rel.relname.clone();
+    // The queries built below are planned again, under the session's
+    // `search_path`, which a bare `public` key would be searched along.
+    let target_schema =
+        if schemas::split_key(&target).0 == "public" && schemas::relation_exists(&target) {
+            "public"
+        } else {
+            ""
+        };
     let def = lookup(&target).ok_or_else(|| Error::UndefinedTable(target.clone()))?;
     let alias = rel
         .alias
@@ -214,10 +224,15 @@ pub(crate) fn plan(
                         return Err(Error::Unsupported("a subscripted SET in MERGE".into()));
                     }
                     if def.column(&rt.name).is_none() {
-                        return Err(Error::UndefinedColumn(format!(
-                            "column \"{}\" of relation \"{target}\" does not exist",
-                            rt.name
-                        )));
+                        set_error_location(rt.location);
+                        return Err(Error::Sqlstate(
+                            "42703",
+                            format!(
+                                "column \"{}\" of relation \"{}\" does not exist",
+                                rt.name,
+                                schemas::relname_of(&target)
+                            ),
+                        ));
                     }
                     let val = rt
                         .val
@@ -271,6 +286,7 @@ pub(crate) fn plan(
 
     let target_item = pg_query::protobuf::Node {
         node: Some(N::RangeVar(pg_query::protobuf::RangeVar {
+            schemaname: target_schema.into(),
             relname: target.clone(),
             inh: true,
             relpersistence: "p".into(),
@@ -346,7 +362,13 @@ pub(crate) fn plan(
         limit_option: pg_query::protobuf::LimitOption::Default as i32,
         ..Default::default()
     })?;
+    let quoted = scalar::quote_identifier(&target);
     Ok(Statement::Merge(Merge {
+        target_sql: if target_schema.is_empty() {
+            quoted
+        } else {
+            format!("{target_schema}.{quoted}")
+        },
         target,
         key,
         key_is_pk,

@@ -444,6 +444,24 @@ fn hidden_in_public(name: &str, path: &[String]) -> bool {
         && resolve_unqualified(name) == name
 }
 
+/// A relation's own name (`RangeVar.relname`), from its key or from the
+/// name as written a missing `public` relation has for one.
+pub fn relname_of(key: &str) -> String {
+    match key.strip_prefix("public.") {
+        Some(name) => name.to_string(),
+        None => split_key(key).1,
+    }
+}
+
+/// Is `schema.name` a `public` relation the client named and `public` does
+/// not hold? Its key is then the name as written (`public.name`), which no
+/// relation is stored under, so the lookup that misses reports it as
+/// `RangeVarGetRelidExtended` does (RP-1363). The bare key would also find
+/// a system catalog, which `public` does not hold either.
+fn missing_in_public(schema: &str, name: &str) -> bool {
+    schema == "public" && AS_SENT.with(std::cell::Cell::get) && !relation_exists(name)
+}
+
 /// Resolve each bare call of a built-in's name that a user function of
 /// the same name could also answer, as PostgreSQL resolves it over every
 /// candidate on the path (`pg_catalog` first): a call the user function
@@ -1156,6 +1174,13 @@ fn qualify_reference(r: &mut RangeVar, ctes: &[String], trivial: bool) -> Option
         r.relname = key;
         return None;
     }
+    if missing_in_public(&r.schemaname, &r.relname) {
+        add_alias(r);
+        r.relname = format!("public.{}", r.relname);
+        r.schemaname.clear();
+        r.catalogname.clear();
+        return None;
+    }
     if is_builtin(&r.schemaname) {
         return None;
     }
@@ -1264,8 +1289,39 @@ fn qualify_name_list(l: &mut pg_query::protobuf::List, rest: usize, trivial: boo
         .collect();
 }
 
-fn qualify_constraint(c: &mut pg_query::protobuf::Constraint, ctes: &[String], trivial: bool) {
+/// [`qualify_name_list`], for a statement whose 42P01 names the relation as
+/// written: a `DROP` of a relation names it bare (`table "t" does not
+/// exist`), but one that finds it only for what it holds opens it with
+/// `relation_openrv`.
+fn qualify_name_list_as_written(l: &mut pg_query::protobuf::List, rest: usize, trivial: bool) {
+    if let Some(parts) = strings(l) {
+        let (rel, tail) = parts.split_at(parts.len().saturating_sub(rest));
+        if let [schema, name] | [_, schema, name] = rel {
+            if missing_in_public(schema, name) {
+                l.items = std::iter::once(format!("public.{name}"))
+                    .chain(tail.iter().cloned())
+                    .map(string_node)
+                    .collect();
+                return;
+            }
+        }
+    }
+    qualify_name_list(l, rest, trivial);
+}
+
+/// Fold a REFERENCES target. `making` is the key of the table a CREATE
+/// makes: `public.t` inside `create table public.t` is that table, which
+/// no lookup finds yet.
+fn qualify_constraint(
+    c: &mut pg_query::protobuf::Constraint,
+    ctes: &[String],
+    trivial: bool,
+    making: Option<&str>,
+) {
     if let Some(pk) = c.pktable.as_mut() {
+        if pk.schemaname == "public" && making == Some(pk.relname.as_str()) {
+            return;
+        }
         qualify_reference(pk, ctes, trivial);
         // A REFERENCES target is not a FROM item; no alias belongs on it.
         if pk.alias.as_ref().is_some_and(|a| {
@@ -1300,15 +1356,28 @@ fn self_references(elts: &mut [pg_query::protobuf::Node], bare: &str, key: &str)
     }
 }
 
-fn qualify_elts(elts: &mut [pg_query::protobuf::Node], ctes: &[String], trivial: bool) {
+fn qualify_elts(
+    elts: &mut [pg_query::protobuf::Node],
+    ctes: &[String],
+    trivial: bool,
+    making: Option<&str>,
+) {
     for e in elts {
         match e.node.as_mut() {
-            Some(N::Constraint(c)) => qualify_constraint(c, ctes, trivial),
+            Some(N::Constraint(c)) => qualify_constraint(c, ctes, trivial, making),
             Some(N::ColumnDef(cd)) => {
                 for c in &mut cd.constraints {
                     if let Some(N::Constraint(c)) = c.node.as_mut() {
-                        qualify_constraint(c, ctes, trivial);
+                        qualify_constraint(c, ctes, trivial, making);
                     }
+                }
+            }
+            // The walk does not reach LIKE's relation: `like s.t` copied
+            // `public.t`'s columns.
+            Some(N::TableLikeClause(like)) => {
+                if let Some(r) = like.relation.as_mut() {
+                    qualify_reference(r, ctes, trivial);
+                    drop_added_alias(r);
                 }
             }
             _ => {}
@@ -1426,6 +1495,45 @@ pub fn qualify(node: &mut N) -> Result<()> {
         }
         // Each relation named, as `(name as written, stored key)`.
         let mut relations: Vec<(String, String)> = Vec::new();
+        let mut qualify_one = |r: &mut RangeVar| -> Result<()> {
+            // `RangeVarGetRelidExtended`: a relation qualified by a
+            // database other than the session's is refused before any
+            // lookup.
+            if !r.catalogname.is_empty() {
+                let db = crate::session_database();
+                if !db.is_empty() && r.catalogname != db {
+                    crate::set_error_location(r.location);
+                    return Err(Error::FeatureNotSupported(format!(
+                        "cross-database references are not implemented: \"{}.{}.{}\"",
+                        r.catalogname, r.schemaname, r.relname
+                    )));
+                }
+            }
+            if r.schemaname.is_empty()
+                && !ctes.contains(&r.relname)
+                && hidden_in_public(&r.relname, &path)
+            {
+                return Err(not_on_path(&r.relname, r.location));
+            }
+            let bare = r.relname.clone();
+            if let Some(s) = qualify_reference(r, &ctes, trivial) {
+                if !schemas.contains(&s) {
+                    schemas.push(s);
+                }
+            }
+            if !relations.contains(&(bare.clone(), r.relname.clone())) {
+                relations.push((bare, r.relname.clone()));
+            }
+            Ok(())
+        };
+        // The mutable walk does not descend into a MERGE: its target, the
+        // table written, was read by its bare name. (Its source is
+        // qualified when the query built over it is planned.)
+        if let N::MergeStmt(m) = &mut *node {
+            if let Some(r) = m.relation.as_mut() {
+                qualify_one(r)?;
+            }
+        }
         for (n, _, _) in node.nodes_mut() {
             // The walk does not descend into a TABLESAMPLE's relation.
             let r = match n {
@@ -1438,40 +1546,10 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 }
                 _ => continue,
             };
-            {
-                if target.is_some_and(|t| std::ptr::eq(t, r)) {
-                    continue;
-                }
-                let r = &mut *r;
-                // `RangeVarGetRelidExtended`: a relation qualified by a
-                // database other than the session's is refused before any
-                // lookup.
-                if !r.catalogname.is_empty() {
-                    let db = crate::session_database();
-                    if !db.is_empty() && r.catalogname != db {
-                        crate::set_error_location(r.location);
-                        return Err(Error::FeatureNotSupported(format!(
-                            "cross-database references are not implemented: \"{}.{}.{}\"",
-                            r.catalogname, r.schemaname, r.relname
-                        )));
-                    }
-                }
-                if r.schemaname.is_empty()
-                    && !ctes.contains(&r.relname)
-                    && hidden_in_public(&r.relname, &path)
-                {
-                    return Err(not_on_path(&r.relname, r.location));
-                }
-                let bare = r.relname.clone();
-                if let Some(s) = qualify_reference(&mut *r, &ctes, trivial) {
-                    if !schemas.contains(&s) {
-                        schemas.push(s);
-                    }
-                }
-                if !relations.contains(&(bare.clone(), r.relname.clone())) {
-                    relations.push((bare, r.relname.clone()));
-                }
+            if target.is_some_and(|t| std::ptr::eq(t, r)) {
+                continue;
             }
+            qualify_one(&mut *r)?;
         }
         if !schemas.is_empty() {
             for (n, _, _) in node.nodes_mut() {
@@ -1499,7 +1577,8 @@ pub fn qualify(node: &mut N) -> Result<()> {
     // What the general walk does not reach.
     match node {
         N::CreateStmt(c) => {
-            qualify_elts(&mut c.table_elts, &ctes, trivial);
+            let making = c.relation.as_ref().map(|r| r.relname.clone());
+            qualify_elts(&mut c.table_elts, &ctes, trivial, making.as_deref());
             for p in &mut c.inh_relations {
                 if let Some(N::RangeVar(r)) = p.node.as_mut() {
                     qualify_reference(r, &ctes, trivial);
@@ -1514,11 +1593,11 @@ pub fn qualify(node: &mut N) -> Result<()> {
             for cmd in &mut a.cmds {
                 if let Some(N::AlterTableCmd(cmd)) = cmd.node.as_mut() {
                     match cmd.def.as_mut().and_then(|d| d.node.as_mut()) {
-                        Some(N::Constraint(c)) => qualify_constraint(c, &ctes, trivial),
+                        Some(N::Constraint(c)) => qualify_constraint(c, &ctes, trivial, None),
                         Some(N::ColumnDef(cd)) => {
                             for c in &mut cd.constraints {
                                 if let Some(N::Constraint(c)) = c.node.as_mut() {
-                                    qualify_constraint(c, &ctes, trivial);
+                                    qualify_constraint(c, &ctes, trivial, None);
                                 }
                             }
                         }
@@ -1541,6 +1620,13 @@ pub fn qualify(node: &mut N) -> Result<()> {
         // REINDEX TABLE / INDEX's relation, which the walk does not reach.
         N::ReindexStmt(r) => {
             if let Some(r) = r.relation.as_mut() {
+                qualify_reference(r, &ctes, trivial);
+                drop_added_alias(r);
+            }
+        }
+        // Nor CLUSTER's.
+        N::ClusterStmt(c) => {
+            if let Some(r) = c.relation.as_mut() {
                 qualify_reference(r, &ctes, trivial);
                 drop_added_alias(r);
             }
@@ -1622,19 +1708,30 @@ pub fn qualify(node: &mut N) -> Result<()> {
                     | ObjectType::ObjectForeignTable)
             );
             let index = ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectIndex);
+            // `[schema.]table.name`: the object goes by its table.
+            let on_table = matches!(
+                ObjectType::try_from(d.remove_type),
+                Ok(ObjectType::ObjectTrigger | ObjectType::ObjectRule | ObjectType::ObjectPolicy)
+            );
             // `DropErrorMsgNonExistent` asks for a written schema first: one
             // that does not exist is 3F000, or under IF EXISTS skipped with
             // its own notice (RP-533).
-            if relation_kind || index {
+            if relation_kind || index || on_table {
                 let mut kept = Vec::with_capacity(d.objects.len());
                 for o in std::mem::take(&mut d.objects) {
                     let missing = match o.node.as_ref() {
-                        Some(N::List(l)) => match strings(l).as_deref() {
-                            Some([schema, _]) | Some([_, schema, _]) if !schema_exists(schema) => {
-                                Some(schema.clone())
+                        Some(N::List(l)) => {
+                            let mut parts = strings(l).unwrap_or_default();
+                            if on_table {
+                                parts.pop();
                             }
-                            _ => None,
-                        },
+                            match parts.as_slice() {
+                                [schema, _] | [_, schema, _] if !schema_exists(schema) => {
+                                    Some(schema.clone())
+                                }
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     };
                     match missing {
@@ -1642,12 +1739,38 @@ pub fn qualify(node: &mut N) -> Result<()> {
                             "schema \"{schema}\" does not exist, skipping"
                         )),
                         Some(schema) => {
+                            if on_table {
+                                crate::set_error_unpositioned();
+                            }
                             return Err(Error::Sqlstate(
                                 "3F000",
                                 format!("schema \"{schema}\" does not exist"),
-                            ))
+                            ));
                         }
                         None => kept.push(o),
+                    }
+                }
+                d.objects = kept;
+            }
+            // A table `public` holds, with `public` off the path, is not
+            // found for what it has either.
+            if on_table {
+                let mut kept = Vec::with_capacity(d.objects.len());
+                for o in std::mem::take(&mut d.objects) {
+                    let parts = match o.node.as_ref() {
+                        Some(N::List(l)) => strings(l).unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    match parts.as_slice() {
+                        [table, _] if hidden_in_public(table, &path) => {
+                            if !d.missing_ok {
+                                return Err(not_on_path(table, -1));
+                            }
+                            crate::fts::planner_notice(&format!(
+                                "relation \"{table}\" does not exist, skipping"
+                            ));
+                        }
+                        _ => kept.push(o),
                     }
                 }
                 d.objects = kept;
@@ -1689,6 +1812,8 @@ pub fn qualify(node: &mut N) -> Result<()> {
                     }
                     if relation_kind {
                         qualify_name_list(l, 0, trivial);
+                    } else if on_table {
+                        qualify_name_list_as_written(l, 1, trivial);
                     } else if index {
                         // Index names are per table in storage, so the
                         // schema is carried as the `schema.name` key and
@@ -1713,7 +1838,7 @@ pub fn qualify(node: &mut N) -> Result<()> {
                     | ObjectType::ObjectMatview
                     | ObjectType::ObjectForeignTable,
                 ) => Some(0),
-                Ok(ObjectType::ObjectColumn) => Some(1),
+                Ok(ObjectType::ObjectColumn | ObjectType::ObjectTabconstraint) => Some(1),
                 _ => None,
             };
             if let (Some(rest), Some(N::List(l))) =
@@ -1724,7 +1849,7 @@ pub fn qualify(node: &mut N) -> Result<()> {
                         return Err(not_on_path(&parts[0], -1));
                     }
                 }
-                qualify_name_list(l, rest, trivial);
+                qualify_name_list_as_written(l, rest, trivial);
             }
         }
         N::GrantStmt(g) => {
@@ -1749,13 +1874,22 @@ pub fn qualify(node: &mut N) -> Result<()> {
 /// Does the statement name a user schema anywhere -- a `RangeVar`, or the
 /// name list of a DROP / COMMENT?
 fn node_mentions_schema(node: &N) -> bool {
+    let names_schema = |r: &RangeVar| {
+        !r.catalogname.is_empty()
+            || (!r.schemaname.is_empty()
+                && (!is_builtin(&r.schemaname)
+                    || r.schemaname.starts_with("pg_temp_")
+                    || names_temp_schema(&r.schemaname).is_some()
+                    || missing_in_public(&r.schemaname, &r.relname)))
+    };
     node.nodes().iter().any(|(n, _, _, _)| match n {
-        pg_query::NodeRef::RangeVar(r) => {
-            !r.catalogname.is_empty()
-                || (!r.schemaname.is_empty()
-                    && (!is_builtin(&r.schemaname)
-                        || r.schemaname.starts_with("pg_temp_")
-                        || names_temp_schema(&r.schemaname).is_some()))
+        pg_query::NodeRef::RangeVar(r) => names_schema(r),
+        // The walk does not descend into a TABLESAMPLE's relation.
+        pg_query::NodeRef::RangeTableSample(ts) => {
+            match ts.relation.as_ref().and_then(|r| r.node.as_ref()) {
+                Some(N::RangeVar(r)) => names_schema(r),
+                _ => false,
+            }
         }
         _ => false,
     }) || match node {
@@ -1771,6 +1905,7 @@ fn node_mentions_schema(node: &N) -> bool {
         | N::CreateSeqStmt(_)
         | N::ViewStmt(_)
         | N::CreateTableAsStmt(_)
+        | N::ClusterStmt(_)
         | N::ReindexStmt(_) => true,
         N::AlterTableStmt(_)
         | N::CreatePolicyStmt(_)
@@ -1979,6 +2114,65 @@ mod tests {
         });
         with_env("s, public", &["s"], &["t"], || {
             assert_eq!(as_sent("select * from t").unwrap(), "SELECT * FROM t");
+        });
+    }
+
+    /// `sql`'s tree as `qualify` leaves it when a client sent it.
+    fn sent(sql: &str) -> String {
+        let mut tree = pg_query::parse(sql).unwrap().protobuf;
+        let n = tree.stmts[0].stmt.as_mut().unwrap().node.as_mut().unwrap();
+        let previous = AS_SENT.with(|f| f.replace(true));
+        let out = qualify(n);
+        AS_SENT.with(|f| f.set(previous));
+        out.unwrap();
+        tree.deparse().unwrap()
+    }
+
+    #[test]
+    fn a_missing_public_relation_keeps_its_name_as_written() {
+        with_env("public", &["s"], &["t"], || {
+            assert_eq!(sent("select * from public.t"), "SELECT * FROM public.t");
+            assert_eq!(
+                sent("select * from public.u"),
+                "SELECT * FROM \"public.u\" u"
+            );
+            assert_eq!(sent("truncate public.u"), "TRUNCATE \"public.u\"");
+            // `public` does not hold the catalogs.
+            assert_eq!(
+                sent("select * from public.pg_class"),
+                "SELECT * FROM \"public.pg_class\" pg_class"
+            );
+            // The table a CREATE makes, which no lookup finds yet.
+            assert!(sent("create table public.u (p int references public.u)")
+                .contains("REFERENCES public.u"));
+            // A stored definition is not judged.
+            assert_eq!(deparsed("select * from public.u"), "SELECT * FROM public.u");
+        });
+    }
+
+    #[test]
+    fn relations_the_walk_does_not_reach_are_qualified() {
+        with_env("public", &["s"], &["t", "s.t"], || {
+            let merge = sent("merge into s.t using q on true when matched then delete");
+            assert!(merge.starts_with("MERGE INTO \"s.t\" t "), "{merge}");
+            for (sql, key) in [
+                ("select * from s.t tablesample system (1)", "\"s.t\" t"),
+                ("create table c (like s.t)", "LIKE \"s.t\""),
+                ("cluster s.t using i", "\"s.t\""),
+                ("drop trigger g on s.t", "ON \"s.t\""),
+                ("drop rule g on s.t", "ON \"s.t\""),
+                ("drop policy g on s.t", "ON \"s.t\""),
+            ] {
+                let out = sent(sql);
+                assert!(out.contains(key), "{sql}: {out}");
+            }
+        });
+        with_env("s", &["s"], &["t", "s.t"], || {
+            assert_eq!(sent("drop policy g on t"), "DROP POLICY g ON \"s.t\"");
+            assert_eq!(
+                sent("drop policy g on public.t"),
+                "DROP POLICY g ON public.t"
+            );
         });
     }
 

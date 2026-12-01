@@ -469,7 +469,19 @@ impl PgHandler {
             .iter()
             .any(|d| d.get_str("_id") == Ok(&key))
         {
-            let message = format!("rule \"{name}\" for relation \"{table}\" does not exist");
+            // `get_object_address_relobject` opens the relation first.
+            if self.rule_relation_kind(table)?.is_none() {
+                if if_exists {
+                    let message = format!("relation \"{table}\" does not exist, skipping");
+                    self.notice("00000", message, None);
+                    return Ok(vec![Response::Execution(Tag::new("DROP RULE"))]);
+                }
+                return Err(Self::relation_missing(table));
+            }
+            let message = format!(
+                "rule \"{name}\" for relation \"{}\" does not exist",
+                secantus_pgplan::schemas::relname_of(table)
+            );
             if if_exists {
                 self.notice("00000", format!("{message}, skipping"), None);
                 return Ok(vec![Response::Execution(Tag::new("DROP RULE"))]);
