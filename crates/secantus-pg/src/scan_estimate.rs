@@ -2737,7 +2737,17 @@ impl PgHandler {
         // that scan's filter, through an index where that is the cheaper
         // path (RP-369, in `hash_side`). Not where it names the join key: a
         // constant there joins the key's equivalence class, which leaves no
-        // join clause (RP-363; joined rows, [`Self::class_join`]).
+        // join clause (RP-363; joined rows, [`Self::class_join`]). But a
+        // constant on a LEFT join's nullable key is its ON's own, whose
+        // class is below the outer join (`ec_below_outer_join`): never
+        // `EC_MUST_BE_REDUNDANT`, so the ON's equality stays a join clause,
+        // a merge's too, and the constant restricts that side's scan
+        // (RP-1327).
+        let nullable = left_join.then(|| b.alias.clone());
+        let below_outer = |p: &JoinedSide| {
+            nullable.as_ref() == Some(&p.alias)
+                && matches!(key_constant(&p.filter, &p.field), Some(Some(_)))
+        };
         let priced = |p: &JoinedSide| {
             if redundant {
                 return self.fixed_side(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above);
@@ -2745,11 +2755,18 @@ impl PgHandler {
             if !p.filter.is_empty()
                 && filter_names(&p.filter, &p.field)
                 && !keeps_join_clause(&p.filter, &p.field)
+                && !below_outer(p)
             {
                 return None;
             }
-            let mut h =
-                self.hash_side_with(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above)?;
+            // That side's scan is its cheapest one, a bitmap or an
+            // index-only scan too; its index's other paths are weighed
+            // from `key_index`, the constant one of their quals.
+            let mut h = if below_outer(p) {
+                self.fixed_side(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above)?
+            } else {
+                self.hash_side_with(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above)?
+            };
             // An index-only scan must hold what the scan's expression
             // comparisons read too (`check_index_only`).
             let key_only = p
@@ -12446,8 +12463,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
 /// PostgreSQL also weighs a Merge Anti Join, which is not priced here: a
 /// path is answered only where it is cheaper than the inputs a merge must
 /// start with, so no merge can beat it. A preserved side read through an
-/// index for its own WHERE, and a keyed side read through any index, are
-/// not priced.
+/// index for its own WHERE is not priced.
 ///
 /// Its join filters are `filter` (RP-1237): one more of its quals each, so
 /// `compute_semi_anti_join_factors` multiplies their JOIN_ANTI
@@ -12460,11 +12476,12 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
         return None;
     }
-    // A side keyed by a B-tree is priced where it is read by its own
-    // scan and the model sizes that index (RP-1133).
+    // A side keyed by a B-tree is priced where the model sizes that index
+    // (RP-1133): the nullable one whatever scan its own quals choose,
+    // its key's index weighed beside it (RP-1327).
     if [&a, &b]
         .iter()
-        .any(|s| s.key_indexed && (s.index.is_some() || s.key_index.is_none()))
+        .any(|s| s.key_indexed && s.key_index.is_none())
     {
         return None;
     }
@@ -12816,7 +12833,12 @@ fn hash_join_of_with(
     // PostgreSQL then weighs a merge join reading its index presorted and a
     // nested loop probing it (RP-377): priced below over each side's
     // pathlist. An outer join or a join filter there is not modelled.
-    let unique_key = !multi && (a.unique || b.unique);
+    // So are they where the nullable side of a LEFT join is read through
+    // an index and its key's B-tree is not unique (RP-1327): the probe
+    // takes the side's own index quals beside the join's, and can cost
+    // less than the side's scan.
+    let unique_key =
+        !multi && (a.unique || b.unique || (left_join && b.key_indexed && b.index.is_some()));
     // Over an expression key they are weighed too (RP-1032), the
     // column side's index probed by the expression.
     // A LEFT join whose nullable side is filtered by the constant the

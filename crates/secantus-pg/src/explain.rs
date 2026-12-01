@@ -1317,7 +1317,8 @@ pub(crate) fn param_index_inner(root: &mut PlanNode, p: &crate::scan_estimate::P
     let Some(inner) = root.children.get_mut(1) else {
         return;
     };
-    let Some(table) = inner.name.strip_prefix("Seq Scan on ") else {
+    // Drawn as an index scan where the side's own qual has one (RP-1327).
+    let Some(table) = scanned_table(&inner.name) else {
         return;
     };
     let kind = if p.index_only {

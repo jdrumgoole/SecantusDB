@@ -531,6 +531,13 @@ _ANALYSED_ANTI = _ANALYSED + [
     "analyze sm",
 ]
 
+# Those, and a table of one row (RP-1327).
+_ANALYSED_ANTI_ONE = _ANALYSED_ANTI + [
+    "create table o (a int, c int)",
+    "insert into o select 5, 6",
+    "analyze o",
+]
+
 # Those, twenty and thirty analysed rows, the second's key its primary key,
 # and a weakly correlated column under a non-unique index (RP-354).
 _ANALYSED_INDEXED_SMALL = _ANALYSED + [
@@ -3796,6 +3803,114 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e",
             "  ->  Hash",
             "        ->  Index Scan using u_a on u",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): an ON's
+    # constant on a LEFT or anti join's nullable key leaves its join clause
+    # (`ec_below_outer_join`) and restricts that side's cheapest scan
+    # (RP-1327); and a merge join over such a scan, still unpriced.
+    "a left join's constant on its nullable side is priced": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b, u.b from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=5)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=6)",
+            "        ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join to a view fixing its nullable key": (
+        "RP-1327",
+        _PULLED,
+        "explain select e.b, uv.b from e left join uv on uv.a = e.a",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=5)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=6)",
+            "        ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's nullable constant is read index-only": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b, u.a from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=7)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=4)",
+            "        ->  Index Only Scan using u_a on u  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's constant on a repeated nullable key is a bitmap": (
+        "RP-1327",
+        _ANALYSED_ANTI,
+        "explain select e.b, kx.b from e left join kx on kx.a = e.a and kx.a = 3",
+        [
+            "Hash Right Join  (cost=31.85..37.12 rows=1000 width=6)",
+            "  Hash Cond: (kx.a = e.a)",
+            "  ->  Bitmap Heap Scan on kx  (cost=4.35..9.48 rows=10 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on kx_a  (cost=0.00..4.35 rows=10 width=0)",
+            "              Index Cond: (a = 3)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a merge right join reads its nullable constant in order": (
+        "RP-1714",
+        _ANALYSED_ANTI,
+        "explain select sm.b, kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a < 2",
+        [
+            "Merge Right Join  (cost=1.54..6.36 rows=1 width=5)",
+            "  Merge Cond: (kx.a = sm.a)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..24.28 rows=10 width=7)",
+            "        Index Cond: (a = 3)",
+            "  ->  Sort  (cost=1.26..1.26 rows=1 width=6)",
+            "        Sort Key: sm.a",
+            "        ->  Seq Scan on sm  (cost=0.00..1.25 rows=1 width=6)",
+            "              Filter: (a < 2)",
+        ],
+    ),
+    "a left join probes its nullable index beside its constant": (
+        "RP-1327",
+        _ANALYSED_ANTI_ONE,
+        "explain select o.c, kx.b from o left join kx on kx.a = o.a and kx.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..9.31 rows=1 width=7)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: ((a = o.a) AND (a = 3))",
+        ],
+    ),
+    "a left join probes its nullable index-only beside its constant": (
+        "RP-1327",
+        _ANALYSED_ANTI_ONE,
+        "explain select o.c, kx.a from o left join kx on kx.a = o.a and kx.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..9.31 rows=1 width=8)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Index Only Scan using kx_a on kx  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: ((a = o.a) AND (a = 3))",
+        ],
+    ),
+    "an anti join's constant on its nullable side is an index condition": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b from e left join u on u.a = e.a and u.a = 3 where u.a is null",
+        [
+            "Hash Anti Join  (cost=8.30..35.92 rows=999 width=3)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=4)",
+            "        ->  Index Only Scan using u_a on u  (cost=0.28..8.29 rows=1 width=4)",
             "              Index Cond: (a = 3)",
         ],
     ),
@@ -9296,7 +9411,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's contradictory on gates its priced nullable side": (
-        "RP-1596",
+        "RP-1596:fixed",
         _ANALYSED,
         "explain select * from e left join k on e.a = k.a and k.a = 3 and k.a = 4",
         [
@@ -22342,6 +22457,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1327",
         "RP-1106",
         "RP-1326",
         "RP-1707",

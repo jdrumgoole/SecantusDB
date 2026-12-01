@@ -2470,16 +2470,13 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside another fixed one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key joined to two inner columns], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an indexed equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed varchar outer key and a text inner one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality under its order by]
       Backlog-ID: RP-1595
 
-- [ ] **A LEFT JOIN whose ON contradicts itself on its nullable side is
-      unpriced.** `explain select * from e left join k on e.a = k.a and
-      k.a = 3 and k.a = 4` prints PostgreSQL 15.20's plan (a private
-      cluster), the gated `Result` under the Hash, with every cost zero;
-      PostgreSQL prices it (`Hash Left Join (cost=8.30..25.94 rows=1000
-      width=14)`). Where the nullable side is itself a join, `e left join
-      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a`, the gate is
-      missing as well: both constants print as a `Join Filter`. Found
-      while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's contradictory on gates its priced nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
+- [ ] **A LEFT JOIN whose ON contradicts itself inside a nested nullable
+      join has no gate.** `explain (costs off) select * from e left join
+      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a` prints both
+      constants as a `Join Filter`; PostgreSQL 15.20 (a private cluster)
+      prints the gated `Result`. Over one table the gate was printed, and
+      is priced since RP-1327. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
       Backlog-ID: RP-1596
 
 - [ ] **A contradictory WHERE over a removed LEFT JOIN leaves the join's
@@ -2759,16 +2756,21 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join of two large tables is parallel]
       Backlog-ID: RP-1706
 
-- [ ] **An outer join's ON constant on its nullable side is never an
-      index condition.** `explain (costs off) select e.b, u.b from e left
-      join u on u.a = e.a and u.a = 3` (`u` unique on `a`) prints `Seq
-      Scan on u` with `Filter: (a = 3)` under the Hash; a private
-      PostgreSQL 15.20 cluster prints `Index Scan using u_a on u` with
-      `Index Cond: (a = 3)`. The same holds for the view `uv` (`select *
-      from u where a = 3`), which RP-1157 pulls up into that ON. Found
-      while working RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's constant on its nullable side is an index condition]
-      Backlog-ID: RP-1327
+- [ ] **A LEFT join merging its nullable side's scan of its ON's constant
+      is unpriced.** Over `sm` (20 rows) and `kx` (1000 rows, `a` each of
+      0 to 99 ten times, `kx_a` on `a`), analysed, `explain select sm.b,
+      kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a <
+      2` prints an unpriced `Hash Left Join`; a private PostgreSQL 15.20
+      cluster prints `Merge Right Join  (cost=1.54..6.36 rows=1 width=5)`,
+      its outer the `Index Scan using kx_a on kx` with `Index Cond: (a =
+      3)`, its inner a Sort of `sm`. A merge of two filtered index scans
+      is unpriced too, a bound on the nullable key (`u.a < 4`) as its
+      constant (`k left join u on u.a = k.a and u.a = 3 where k.a < 4` is
+      a `Merge Left Join  (cost=0.55..16.64 rows=3 width=5)`). Which step
+      of `hash_join_of_with` declines them is not yet known. Found while
+      working RP-1327.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join reads its nullable constant in order]
+      Backlog-ID: RP-1714
 
 - [ ] **A FULL join to a filtered subquery prints no Filter.** `explain
       (costs off) select e.b, k.x from e full join (select a as x from k
