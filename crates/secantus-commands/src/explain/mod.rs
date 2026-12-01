@@ -196,6 +196,11 @@ fn hint_refusal(ns: &str, s: &Shape) -> CommandError {
 
 /// mongod's planner error for `s`, as it prints the query it was asked.
 fn planner_error(ns: &str, s: &Shape, reason: &str) -> String {
+    with_canonical(ns, s, |query| query.planner_error(reason))
+}
+
+/// What `print` makes of the query `s` asks of `ns`, as mongod prints it.
+fn with_canonical(ns: &str, s: &Shape, print: impl Fn(&CanonicalQuery) -> String) -> String {
     let simple = doc! {"locale": "simple"};
     let named = s.options.get_document("collation").ok();
     let query = CanonicalQuery {
@@ -210,11 +215,9 @@ fn planner_error(ns: &str, s: &Shape, reason: &str) -> String {
         } else {
             named
         },
-        batch_size: (!s.pipeline)
-            .then(|| s.options.get("batchSize").and_then(crate::util::as_i64))
-            .flatten(),
+        batch_size: s.batch_size,
     };
-    query.planner_error(reason)
+    print(&query)
 }
 
 fn resolve_hint(hint: Option<&Bson>, catalog: &[Arc<IndexInfo>]) -> Result<Hint, CommandError> {
@@ -1084,6 +1087,21 @@ fn plan_for(
         ));
     }
     let storage = ctx.storage()?;
+    // Refused before any plan, the express ones included, and before the
+    // hint is looked up, as the `find` itself is (RM-823).
+    if s.tailable
+        && !storage
+            .collection_is_capped(&ctx.db_name, &s.coll)
+            .map_err(command_error)?
+    {
+        return Err(err(
+            2,
+            "BadValue",
+            with_canonical(&ns, s, |query| {
+                query.query_error("tailable cursor requested on non capped collection")
+            }),
+        ));
+    }
     let implies = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
     let hint = resolve_hint(s.hint.as_ref(), &t.catalog).map_err(|e| {
         if e.code == 2 {
@@ -1192,7 +1210,7 @@ fn plan_for(
         }),
         return_key: s.return_key,
         show_record_id: s.show_record_id,
-        batch_size: s.batch_size,
+        batch_size: s.batch_size.is_some(),
         keys_only: false,
         wanted: None,
         sbe,
@@ -4253,6 +4271,17 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         other => return Err(unexplainable(other)),
     };
     let storage = ctx.storage()?;
+    // A `find` of a view or a time-series collection becomes an aggregation,
+    // and what that does not take is refused as the `find` itself is.
+    if matches!(shape.kind, Kind::Find)
+        && storage
+            .get_collection_options(&db, &shape.coll)
+            .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"))
+    {
+        if let Some(refused) = crate::find::aggregation_refusal(&inner) {
+            return Err(refused);
+        }
+    }
     let request = if crate::views::is_view(storage, &db, &shape.coll) {
         let mut own = shape::find_as_pipeline(&shape);
         own.extend(view_tail(&shape.kind));

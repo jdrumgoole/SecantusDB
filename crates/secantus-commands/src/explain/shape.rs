@@ -39,7 +39,9 @@ pub(crate) struct Shape {
     pub min_max: Option<&'static str>,
     pub return_key: bool,
     pub show_record_id: bool,
-    pub batch_size: bool,
+    pub batch_size: Option<i64>,
+    /// A `find` that asked for a tailable cursor.
+    pub tailable: bool,
     /// An aggregate the planner took whole.
     pub optimized_pipeline: bool,
     /// The aggregate stages the planner did not take.
@@ -90,7 +92,8 @@ impl Shape {
             min_max: None,
             return_key: false,
             show_record_id: false,
-            batch_size: false,
+            batch_size: None,
+            tailable: false,
             optimized_pipeline: false,
             rest: vec![],
             projection_stage: None,
@@ -171,7 +174,8 @@ pub(crate) fn find(coll: &str, inner: &Document) -> Result<Shape, CommandError> 
     }
     s.return_key = flag(inner, "returnKey");
     s.show_record_id = flag(inner, "showRecordId");
-    s.batch_size = inner.contains_key("batchSize");
+    s.batch_size = inner.get("batchSize").and_then(as_i64);
+    s.tailable = flag(inner, "tailable");
     Ok(s)
 }
 

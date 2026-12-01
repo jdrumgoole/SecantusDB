@@ -396,9 +396,9 @@ def test_an_id_against_nan_is_a_bounded_clustered_scan(
 # 2026-11-28): `find` and `explain` of a `find` are both refused, code 2
 # (BadValue) "error processing query: ... tailable cursor requested on non
 # capped collection", whatever the filter (`{_id: 3}`, `{}`, a range). This
-# server refuses the find the same way but explains an `_id` point as
+# server refused the find the same way but explained an `_id` point as
 # EXPRESS_CLUSTERED_IXSCAN, `{}` as a COLLSCAN and a range as a
-# CLUSTERED_IXSCAN.
+# CLUSTERED_IXSCAN, until RM-823.
 
 
 def _tailable(client: Any, flt: dict, explain: bool) -> tuple:
@@ -413,7 +413,7 @@ def _tailable(client: Any, flt: dict, explain: bool) -> tuple:
     return ("err", answer[1], answer[2]) if answer[0] == "err" else ("ok",)
 
 
-@pytest.mark.backlog("RM-823")
+@pytest.mark.backlog_fixed("RM-823")
 @pytest.mark.parametrize("flt", [{"_id": 3}, {}, {"_id": {"$gt": 1}}])
 def test_a_tailable_read_of_an_uncapped_clustered_collection_is_refused(
     rust_mongo: Any, mongod: Any, flt: dict
