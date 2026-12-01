@@ -3464,19 +3464,6 @@ in `tests/backlog/test_rp_found_rp1070.py`.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_folds_an_array_cast_to_bpchar
       Backlog-ID: RP-1312
 
-- [ ] **OPEN -- a `char(n)` range against a constant with trailing blanks
-      is estimated from the constant trimmed.** `c >= 'x19  '`: 15.20
-      estimates 982 rows, here 981. `convert_string_datum` reads the
-      constant's datum as written (an unsized `bpchar` keeps its blanks)
-      while the histogram's bounds are read padded to `char(5)`; here the
-      filter's constant was trimmed when the WHERE was lowered
-      (`bpchar_operand`), so `analyzed_where` never sees the blanks. The
-      fix carries the constant as written beside the trimmed key into
-      `colstats::Column::ineq_sel`. Only the estimate differs: the rows
-      are right.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_range_estimate_reads_the_constant_as_written
-      Backlog-ID: RP-1313
-
 ## Found while working RP-1070 (2026-11-30)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
@@ -5802,3 +5789,79 @@ rows each, `k.a` the primary key).
       is the same aggregate over an index range.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a lone expression filter under an aggregate]
       Backlog-ID: RP-1570
+
+## Found while working RP-1313 (2026-12-01)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
+2,000 analysed rows `('x'||i, i)`. The gap tests are in
+`tests/backlog/test_rp_found_rp1313.py`, each checked to pass on 15.20.
+
+- [ ] **A `char(n)` column compared with `text` is estimated from its statistics.** `c >= 'x19  '::text`
+      (`c char(5)`) is `(cost=0.00..36.00 rows=981)` here; 15.20 says
+      `(cost=0.00..41.00 rows=667)`. The comparison casts the column
+      (`(c)::text`, `rtrim1`): an expression with no statistics, whose
+      call `cost_qual_eval` charges. Only the estimate differs.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_text_constant_has_no_statistics
+      Backlog-ID: RP-1586
+
+- [ ] **EXPLAIN prints a `char(n)` column's cast constant unfolded.** `c >=
+      'x19'::char(5)` prints `'x19'::character(5)` and `c >= 'x19
+      '::varchar` prints `('x19  '::character varying)::bpchar`; 15.20
+      prints the folded constants `'x19  '::character(5)` and `'x19
+      '::bpchar`. RP-1312 is the same for an array. Only the text differs.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_folds_a_cast_constant
+      Backlog-ID: RP-1587
+
+- [ ] **A comparison of an unsized `bpchar` column is unpriced.** `d >= 'x19'`
+      (`d bpchar`) prints `(cost=0.00..0.00 rows=0 width=0)`; 15.20 says
+      `(cost=0.00..36.00 rows=981 width=4)`. The cell keeps its blanks, so
+      the WHERE runs per row (`references_blank_keeping_bpchar`) and the
+      estimate has no filter to read.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_range_on_an_unsized_bpchar_is_priced
+      Backlog-ID: RP-1588
+
+- [ ] **Two `char(n)` bounds alike but for their blanks are estimated alike.** `(c >= 'x19  ' and b < 1000) or (c >= 'x19' and b > 1500)` is
+      `(cost=0.00..46.00 rows=613)` here and `(cost=0.00..51.00 rows=676)`
+      in 15.20. The filter holds both as `x19`, so `where_or` takes them
+      out of the OR as one clause where `equal()` compares the datums, and
+      `explain_bpchar_bound`, which cannot tell them apart, reads the
+      key. The two arms of a UNION ALL over one table also read the key.
+      The fix carries each constant as written with its own clause. (What
+      is left of RP-1313. Outside EXPLAIN, where the planner's estimates
+      also choose a grouping's order, a bound is still read trimmed.)
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_two_bounds_alike_but_for_their_blanks
+      Backlog-ID: RP-1589
+
+- [ ] **EXPLAIN of a UNION ALL names its second scan of a table as the first.** `select b from a union all select b from a` prints `Seq Scan on a`
+      twice; 15.20 prints the second `Seq Scan on a a_1`
+      (`select_rtable_names_for_explain`).
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_second_scan_of_a_table_is_numbered
+      Backlog-ID: RP-1590
+
+- [ ] **EXPLAIN does not price BETWEEN SYMMETRIC or a range against ANY.** `b between symmetric 19 and 15` and `b >= any(array[1900])` print
+      `(cost=0.00..0.00 rows=0 width=0)`; 15.20 says `(cost=0.00..51.00
+      rows=5)` and `(cost=0.00..33.50 rows=101)` (`scalararraysel`). A
+      `char(n)` column is the same.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_symmetric_or_any_range_is_priced
+      Backlog-ID: RP-1591
+
+- [ ] **EXPLAIN leaves out the Filter of a materialized CTE's scan.** `with q as
+      materialized (select b from a where b >= 1900) select * from q`
+      prints the CTE's `Seq Scan on a` with nothing below it; 15.20 prints
+      `Filter: (b >= 1900)` there. Its costs are RP-1330's.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_materialized_ctes_scan_prints_its_filter
+      Backlog-ID: RP-1592
+
+- [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
+      with a Bind value, `explain select b from t where c >= $1` prints
+      the `Seq Scan` alone, priced; 15.20 prints the value below it,
+      `Filter: (c >= 'x19  '::bpchar)`.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_prints_a_bound_parameters_filter
+      Backlog-ID: RP-1593
+
+- [ ] **EXPLAIN EXECUTE of a prepared SELECT is refused.** After `prepare p(int)
+      as select b from t where a = $1`, `explain (costs off) execute p(5)`
+      is 0A000 `EXPLAIN of this statement is not supported yet`; 15.20
+      prints `Seq Scan on t` and `Filter: (a = 5)`.
+      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_execute_prints_the_prepared_plan
+      Backlog-ID: RP-1594

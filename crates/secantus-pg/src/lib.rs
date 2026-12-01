@@ -1281,6 +1281,10 @@ pub(crate) struct IndexQuals {
     clauses: Vec<usize>,
 }
 
+/// The datum behind `field op key`, where the key trims it
+/// (`scan_estimate::explain_bpchar_bound`).
+type WrittenBound<'a> = dyn Fn(&str, secantus_pgplan::colstats::Op, &[u8]) -> Option<Vec<u8>> + 'a;
+
 /// One clause of a lowered WHERE over a measured table (`where_clauses`).
 #[derive(Debug, Clone, PartialEq)]
 enum WhereClause {
@@ -10467,6 +10471,9 @@ impl PgHandler {
         }
         let at = |f: &str| fields.iter().position(|x| *x == f);
         let key = |i: usize, v: &Bson| Self::stats_key(bases[i], v);
+        // A `char(n)` range bound's datum, which its key trims.
+        let written =
+            |f: &str, op: Op, k: &[u8]| scan_estimate::explain_bpchar_bound(&def.name, f, op, k);
         // A conjunction's selectivity, and (at the top) its index quals' per
         // column.
         // A clause an index on its column could take as an index qual
@@ -10505,6 +10512,7 @@ impl PgHandler {
             columns: &[colstats::Column],
             at: &dyn Fn(&str) -> Option<usize>,
             key: &dyn Fn(usize, &Bson) -> Option<Vec<u8>>,
+            written: &WrittenBound,
             only: Option<usize>,
         ) -> Option<f64> {
             let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
@@ -10519,7 +10527,10 @@ impl PgHandler {
                 match item {
                     WhereClause::Cmp(f, op, v) => {
                         let i = at(f)?;
-                        let sel = columns[i].clause_sel(*op, &key(i, v)?)?;
+                        let k = key(i, v)?;
+                        let datum = written(f, *op, &k);
+                        let datum = datum.as_deref().unwrap_or(&k);
+                        let sel = columns[i].clause_sel_written(*op, &k, datum)?;
                         cmps.push((&columns[i], *op, sel));
                     }
                     // An expression over the column has no statistics.
@@ -10564,7 +10575,7 @@ impl PgHandler {
                     WhereClause::Or(arms) => {
                         let sels: Vec<f64> = arms
                             .iter()
-                            .map(|a| conjunction(a, columns, at, key, None))
+                            .map(|a| conjunction(a, columns, at, key, written, None))
                             .collect::<Option<_>>()?;
                         others.push(colstats::or_sel(&sels));
                     }
@@ -10575,14 +10586,14 @@ impl PgHandler {
             }
             Some(colstats::clauselist_of(&cmps, &others))
         }
-        let selectivity = conjunction(&clauses, &columns, &at, &key, None)?;
+        let selectivity = conjunction(&clauses, &columns, &at, &key, &written, None)?;
         let mut index_selectivity = HashMap::new();
         for (i, f) in fields.iter().enumerate() {
             if clauses
                 .iter()
                 .any(|c| index_qual(c).is_some_and(|(g, _)| g == *f))
             {
-                let sel = conjunction(&clauses, &columns, &at, &key, Some(i))?;
+                let sel = conjunction(&clauses, &columns, &at, &key, &written, Some(i))?;
                 index_selectivity.insert(f.to_string(), sel);
             }
         }
@@ -10632,7 +10643,8 @@ impl PgHandler {
                 }
             }
             for s in &mut out {
-                s.selectivity = conjunction(items, &columns, &at, &key, Some(at(&s.field)?))?;
+                s.selectivity =
+                    conjunction(items, &columns, &at, &key, &written, Some(at(&s.field)?))?;
             }
             Some(out)
         };
@@ -48790,6 +48802,7 @@ impl PgHandler {
                 drop(explain::take_cte_plans());
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
+                let _bounds = scan_estimate::explain_bpchar_bounds(&options.bpchar_bounds);
                 let _join_exprs = scan_estimate::explain_join_exprs(&options.join_expr_quals);
                 // What a removed join's ON read stays in its relation's
                 // target list (RP-1486).
