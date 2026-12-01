@@ -10,7 +10,8 @@ behind a range, a scan whose first interval starts exclusive, a tie broken
 by the documents examined and the index prefix, a limit above 101, and a
 hint to a multikey index (RM-331).
 `explain` with `allPlansExecution` lists the plans tried; the winner's own
-run (`executionStages`) is not compared, nor timings and yields.
+run (`executionStages`, which goes on from the trial: RM-824) is compared
+with them. Timings and yields are not.
 """
 
 from __future__ import annotations
@@ -75,6 +76,12 @@ CASES = [
     {"filter": {"t": {"$gte": 1, "$lte": 3}}, "hint": "t_1"},
     {"filter": {"t": {"$gt": 0, "$lt": 4}, "a": 4}, "hint": "t_1", "sort": {"b": 1}},
     {"filter": {"t": {"$all": [1, 2]}}, "hint": "t_1"},
+    # The winner runs out in its trial under a skip, a sort and a limit, and
+    # a limit ends another's trial first.
+    {"filter": {"a": 3, "b": {"$gte": 0}}, "skip": 3},
+    {"filter": {"a": 3, "b": {"$gte": 0}}, "sort": {"t": 1}},
+    {"filter": {"a": 3, "b": {"$gte": 0}}, "limit": 50},
+    {"filter": {"a": 3, "b": {"$gte": 0}}, "limit": 20},
 ]
 
 
@@ -89,6 +96,7 @@ def _tried(client: Any) -> list:
                 {
                     "winningPlan": qp["winningPlan"],
                     "rejectedPlans": qp["rejectedPlans"],
+                    "executionStages": e["executionStats"]["executionStages"],
                     "allPlansExecution": e["executionStats"]["allPlansExecution"],
                 }
             )

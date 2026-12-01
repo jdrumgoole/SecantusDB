@@ -1990,15 +1990,24 @@ fn set_aside(st: &mut Stats) {
 /// cursor loaded only the batches that reached it, and its plan stopped
 /// there: the run is replayed to that point (RM-692). Where the plan holds
 /// a stage that replay does not step, its work counts are left out.
-fn cursor_yields(run: &mut Stats, pulled: Option<i64>, plan: &Node, env: &exec::Env) {
+fn cursor_yields(
+    run: &mut Stats,
+    pulled: Option<i64>,
+    plan: &Node,
+    env: &exec::Env,
+    tried_works: i64,
+) {
     let demand = pulled.filter(|p| *p < run.n_returned);
     if let Some(p) = demand {
-        let (loaded, _, _) = sbe::batches(run.n_returned, Some(p));
-        match trial::worked_until(plan, env, loaded) {
-            Some(stopped) => *run = stopped,
-            None => {
-                strip_work(run);
-                return;
+        // A batch that came back short ran the plan to its end, as `run` did.
+        let (loaded, _, short) = sbe::batches(run.n_returned, Some(p));
+        if !short {
+            match trial::worked_until(plan, env, loaded, tried_works) {
+                Some(stopped) => *run = stopped,
+                None => {
+                    strip_work(run);
+                    return;
+                }
             }
         }
     }
@@ -2994,7 +3003,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             query: Some(&s.filter),
             clustered: exec::is_clustered(storage, &t.db, &t.coll),
         };
-        let mut run = exec::run(&plan, &env);
+        let tried_works = tried
+            .first()
+            .and_then(|(_, _, trial)| trial.work)
+            .map_or(0, |w| w.works);
+        let mut run = exec::run(&plan, &env, tried_works);
         // The winner's stages are the ones the trial worked: what they
         // counted then stands where the run read less (a delete of one
         // document after a trial that read them all).
@@ -3002,7 +3015,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             at_least(&mut run, trial);
         }
         if !s.rest.is_empty() || union::nested() {
-            cursor_yields(&mut run, cursor_pulled, &plan, &env);
+            cursor_yields(&mut run, cursor_pulled, &plan, &env, tried_works);
         }
         run
     });

@@ -3066,21 +3066,6 @@ touched:
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
   Backlog-ID: RM-815
 
-- [ ] **`land_batch.sh` reports a GitHub network error as a red snapshot
-  (2026-11-26).** On PR #3048 (d08c97dcc) the MongoDB lander logged
-  `Post "https://api.github.com/graphql": net/http: TLS handshake
-  timeout` 11 s after opening the wait, then `RED on PR #3048 ...: not
-  merging; bisect`, and exited 1. All 15 of the PR's checks were in fact
-  green or skipped. `scripts/wait_ci.sh` exits 2 when any `gh` call fails
-  (`gh repo view`, `gh pr view`, `gh api`), the same code it uses for a
-  timeout, and the lander treats every non-zero code but 1-with-no-bad-
-  checks as RED. A transient network failure then stops the landing and
-  points a reader at a bisect that has nothing to find. Retry a failed
-  `gh` call a few times with a back-off in `wait_ci.sh`, and give an
-  unrecoverable tool failure its own exit code that the lander reports as
-  such, not as RED. Both batch landers (pg-batch too) use these scripts.
-  Verify: none -- tooling; reproduce by running wait_ci.sh with the network down for one call
-  Backlog-ID: RM-825
 - [ ] **CI's `apt-install` action fails on a third-party apt source that
   refuses every attempt (2026-11-27).** The runner image ships
   `packages.microsoft.com/ubuntu/26.04/prod` in `/etc/apt/sources.list.d/`,
@@ -3326,16 +3311,18 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
       Backlog-ID: RM-854
 
-- [ ] **The winning plan of a multi-plan trial reports one `works` fewer
-      than mongod (2026-11-26).** On a plain collection with two
-      competing indexes, the winner's own `executionStages.works` is one
-      lower than mongod 8.2.11's (2 against 3, 5 against 6). The rejected
-      plans' counters match. `tests/mongod_live/test_plan_trial.py`
-      compares the trial's accounting but says it leaves the winner's own
-      run out, so nothing catches it. mongod's final run counts the work
-      that reports EOF. Found by the RM-739 fix's probes.
-      Verify: tests/backlog/test_rm_824_winner_works.py::test_the_winners_works_count_the_final_eof_run
-      Backlog-ID: RM-824
+- [ ] **The rejected plans of an `$or` beside an indexed predicate are listed
+      in another order.** With indexes `a_1`, `b_1`, `a_1_b_1` and a multikey
+      `t_1`, `{$or: [{a: 1}, {b: 3}], t: 1}` lists, after the winner (`OR` of
+      `a_1` and `b_1`), mongod 8.2.11's `OR` of `b_1` and `a_1_b_1` (score
+      2.69) and then `t_1` (1.24), in `rejectedPlans` and
+      `allPlansExecution`; this server lists `t_1` first. The scores and
+      counters match. Not established: whether mongod tries them in that
+      order or sorts them by score; `plan::tried_by` keeps the order they
+      were tried in and swaps the winner to the front. An order of trying
+      also decides ties. Found working RM-824 (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_824_winner_works.py::test_the_rejected_plans_of_a_contained_or_are_in_mongods_order
+      Backlog-ID: RM-957
 
 - [ ] **A change stream shows a time-series collection's buckets, and
       describes its `create` by the wrong options.** With

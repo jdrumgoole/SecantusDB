@@ -1214,9 +1214,11 @@ impl<'a> Run<'a> {
                 while self.pos < self.inputs.len() {
                     match self.inputs[self.pos].pull(env) {
                         Some(row) => {
+                            super::trial::bump(&mut self.extra, "dupsTested");
                             if self.seen.insert(row) {
                                 return Some(row);
                             }
+                            super::trial::bump(&mut self.extra, "dupsDropped");
                         }
                         None => self.pos += 1,
                     }
@@ -1903,8 +1905,8 @@ pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
                 extra.insert("spilledDataStorageSize", 0_i32);
             }
         }
-        // `MergeSortStats`: zero when no child is multikey.
-        Node::SortMerge { .. } => {
+        // `OrStats`, and `MergeSortStats`: zero when no child is multikey.
+        Node::Or(_) | Node::SortMerge { .. } => {
             for key in ["dupsTested", "dupsDropped"] {
                 if !extra.contains_key(key) {
                     extra.insert(key, 0_i32);
@@ -1937,8 +1939,9 @@ pub(crate) fn rows(plan: &Node, env: &Env) -> Vec<usize> {
     std::iter::from_fn(|| root.pull(env)).collect()
 }
 
-/// Run the plan to completion and report what each stage counted.
-pub(crate) fn run(plan: &Node, env: &Env) -> Stats {
+/// Run the plan to completion and report what each stage counted. `tried`:
+/// the works the plan's trial took, 0 where it had none.
+pub(crate) fn run(plan: &Node, env: &Env, tried: i64) -> Stats {
     let mut root = Run::new(plan, env);
     if matches!(plan, Node::FastCount) {
         let (counted, skipped) = fast_count(env);
@@ -1947,7 +1950,7 @@ pub(crate) fn run(plan: &Node, env: &Env) -> Stats {
     }
     while root.pull(env).is_some() {}
     let mut stats = root.stats();
-    if let Some(worked) = super::trial::worked_through(plan, env) {
+    if let Some(worked) = super::trial::worked_through(plan, env, tried) {
         graft_work(&mut stats, &worked);
     }
     stats

@@ -351,7 +351,16 @@ impl<'a> Stage<'a> {
                     return Work::Eof;
                 }
                 match self.inputs[self.pos].work(env) {
-                    Work::Advanced(row) if !self.seen.insert(row) => Work::NeedTime,
+                    // mongod's OR tests every result for a duplicate.
+                    Work::Advanced(row) => {
+                        bump(&mut self.extra, "dupsTested");
+                        if self.seen.insert(row) {
+                            Work::Advanced(row)
+                        } else {
+                            bump(&mut self.extra, "dupsDropped");
+                            Work::NeedTime
+                        }
+                    }
                     Work::Eof => {
                         self.pos += 1;
                         if self.pos < self.inputs.len() {
@@ -882,24 +891,33 @@ pub(crate) fn within_reads(plan: &Node, env: &Env, need: i64, budget: i64) -> Op
 /// The plan worked to its end, as mongod's executor works the winning plan
 /// (the trial's works and the run's after it are one stage tree's): what
 /// each stage counted. `None`: a stage this does not step.
-pub(crate) fn worked_through(plan: &Node, env: &Env) -> Option<Stats> {
+///
+/// `tried`: the works its trial took, 0 where it had none. The executor
+/// does not see an end the plan came to in its trial: once it has drained
+/// what the trial buffered, `MultiPlanStage::doWork` works the plan again,
+/// and that work's EOF is the one that ends the run (RM-824).
+pub(crate) fn worked_through(plan: &Node, env: &Env, tried: i64) -> Option<Stats> {
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
-    while !matches!(stage.work(env), Work::Eof) {}
+    while !matches!(stage.work(env), Work::Eof) || stage.works <= tried {}
     Some(stage.stats())
 }
 
 /// [`worked_through`], stopped once the plan has returned `need`
 /// documents: a `$cursor` whose batches end there asks it for no more.
-pub(crate) fn worked_until(plan: &Node, env: &Env, need: i64) -> Option<Stats> {
+/// Its trial's `tried` works came first, whatever it is asked for.
+pub(crate) fn worked_until(plan: &Node, env: &Env, need: i64, tried: i64) -> Option<Stats> {
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
+    while stage.works < tried {
+        stage.work(env);
+    }
     while stage.returned < need && !matches!(stage.work(env), Work::Eof) {}
     Some(stage.stats())
 }
 
 /// Adds one to the count `key` in `extra`.
-fn bump(extra: &mut Document, key: &str) {
+pub(crate) fn bump(extra: &mut Document, key: &str) {
     let n = extra.get(key).and_then(crate::util::as_i64).unwrap_or(0);
     extra.insert(key, num(n + 1));
 }
