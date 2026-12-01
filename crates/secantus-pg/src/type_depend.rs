@@ -326,7 +326,7 @@ impl PgHandler {
         for t in &typed {
             self.internal_sql(&format!(
                 "DROP TABLE {} CASCADE",
-                secantus_pgplan::scalar::quote_identifier(t)
+                secantus_pgplan::schemas::key_sql(t)
             ))?;
         }
         // One ALTER per table, dropping all of its columns at once: two

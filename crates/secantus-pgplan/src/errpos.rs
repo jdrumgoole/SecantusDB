@@ -245,7 +245,8 @@ fn resolved_to_text(sql: &str, start: usize) -> bool {
 }
 
 /// `ALTER TABLE | INDEX | VIEW | SEQUENCE | MATERIALIZED VIEW | FOREIGN
-/// TABLE`, whose missing relation PostgreSQL reports without a position.
+/// TABLE | TYPE` (a composite's attributes are altered as a table's
+/// columns are), whose missing relation PostgreSQL reports without a position.
 fn alter_finds_relation_by_name(sql: &str) -> bool {
     let head: String = sql
         .split_whitespace()
@@ -261,6 +262,7 @@ fn alter_finds_relation_by_name(sql: &str) -> bool {
             | "alter sequence"
             | "alter materialized"
             | "alter foreign"
+            | "alter type"
     )
 }
 
@@ -319,6 +321,7 @@ pub fn relation_found_by_name(sql: &str, name: &str) -> bool {
         N::CopyStmt(c) => named(c.relation.as_ref()),
         N::IndexStmt(i) => named(i.relation.as_ref()),
         N::CreateTrigStmt(t) => named(t.relation.as_ref()) || named(t.constrrel.as_ref()),
+        N::RuleStmt(r) => named(r.relation.as_ref()),
         N::CreateStatsStmt(s) => any_named(&s.relations),
         N::CreatePublicationStmt(_) | N::AlterPublicationStmt(_) => !in_a_literal(),
         // LIKE's relation is found first, then INHERITS' and PARTITION OF's,

@@ -19107,7 +19107,7 @@ impl PgHandler {
         }
         let record = self.plan_internal(&format!(
             "ALTER TABLE {} CLUSTER ON {}",
-            secantus_pgplan::scalar::quote_identifier(table),
+            secantus_pgplan::schemas::key_sql(table),
             secantus_pgplan::scalar::quote_identifier(index)
         ))?;
         self.execute_statement(record, 0)?;
@@ -26619,7 +26619,7 @@ impl PgHandler {
                     let natts = self
                         .internal_query(&format!(
                             "SELECT * FROM {} LIMIT 0",
-                            secantus_pgplan::scalar::quote_identifier(&name)
+                            secantus_pgplan::schemas::key_sql(&name)
                         ))
                         .map(|(cols, _)| cols.len())
                         .unwrap_or(0);
@@ -28357,7 +28357,7 @@ impl PgHandler {
                     let Ok(fields) = secantus_pgplan::with_analysed_typmods(|| {
                         self.plan_internal(&format!(
                             "SELECT * FROM {} LIMIT 0",
-                            secantus_pgplan::scalar::quote_identifier(&name)
+                            secantus_pgplan::schemas::key_sql(&name)
                         ))
                         .and_then(|stmt| self.rows_with_schema(&stmt))
                         .map(|(fields, _)| fields)
@@ -29553,7 +29553,7 @@ impl PgHandler {
         let mut out = Self::err(e);
         if let PgWireError::UserError(info) = &mut out {
             let pos = match e {
-                PlanError::UndefinedTable(name) => {
+                PlanError::UndefinedTable(name) | PlanError::NotOnPath(name) => {
                     let literal = secantus_pgplan::take_regclass_literal_position(Some(sql));
                     let _ = secantus_pgplan::take_error_location();
                     if literal.is_some() {
@@ -42890,7 +42890,7 @@ impl PgHandler {
             let field = column.field();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES ({expr})",
-                secantus_pgplan::scalar::quote_identifier(&def.name),
+                secantus_pgplan::schemas::key_sql(&def.name),
                 secantus_pgplan::scalar::quote_identifier(&column.name),
             );
             let tz = self.session_timezone();

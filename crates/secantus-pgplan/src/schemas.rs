@@ -319,6 +319,20 @@ pub fn relation_key(schema: &str, name: &str) -> String {
     }
 }
 
+/// A relation's catalog key as a statement the server runs itself names
+/// it. Such a statement means the stored relation (PostgreSQL has its oid),
+/// and a `public` one's bare key would be looked up through the session's
+/// search path: not found with `public` off it, and another schema's
+/// relation of the name where one is searched first.
+pub fn key_sql(key: &str) -> String {
+    let quoted = crate::scalar::quote_identifier(key);
+    if key.contains('.') {
+        quoted
+    } else {
+        format!("public.{quoted}")
+    }
+}
+
 /// A routine named by its parts (`[schema.]name`): `schema.name` as
 /// written -- `public`, a user schema, or one that does not exist (3F000
 /// once looked up) -- and the bare name for `pg_catalog` and
@@ -1008,7 +1022,30 @@ fn not_on_path(name: &str, location: i32) -> Error {
     if location >= 0 {
         crate::set_error_location(location);
     }
-    Error::UndefinedTable(name.to_string())
+    Error::NotOnPath(name.to_string())
+}
+
+/// Rewrite the relation a utility statement finds by name
+/// (`RangeVarGetRelid`), where the general walk does not reach it. One
+/// `public` holds and the path does not reach is not found: 42P01, or under
+/// IF EXISTS the name as written (`public.t`), which no relation is stored
+/// under, so the statement skips it with its notice.
+fn qualify_by_name(
+    r: &mut RangeVar,
+    ctes: &[String],
+    path: &[String],
+    missing_ok: bool,
+) -> Result<()> {
+    if r.schemaname.is_empty() && hidden_in_public(&r.relname, path) {
+        if !missing_ok {
+            return Err(not_on_path(&r.relname, r.location));
+        }
+        r.relname = format!("public.{}", r.relname);
+        return Ok(());
+    }
+    qualify_reference(r, ctes, path_is_trivial(path));
+    drop_added_alias(r);
+    Ok(())
 }
 
 pub(crate) fn relation_exists(key: &str) -> bool {
@@ -1315,21 +1352,17 @@ fn qualify_name_list_as_written(l: &mut pg_query::protobuf::List, rest: usize, t
 fn qualify_constraint(
     c: &mut pg_query::protobuf::Constraint,
     ctes: &[String],
-    trivial: bool,
+    path: &[String],
     making: Option<&str>,
-) {
+) -> Result<()> {
     if let Some(pk) = c.pktable.as_mut() {
         if pk.schemaname == "public" && making == Some(pk.relname.as_str()) {
-            return;
+            return Ok(());
         }
-        qualify_reference(pk, ctes, trivial);
         // A REFERENCES target is not a FROM item; no alias belongs on it.
-        if pk.alias.as_ref().is_some_and(|a| {
-            pk.relname.ends_with(&format!(".{}", a.aliasname)) && a.colnames.is_empty()
-        }) {
-            pk.alias = None;
-        }
+        qualify_by_name(pk, ctes, path, false)?;
     }
+    Ok(())
 }
 
 /// Point every REFERENCES to the unqualified `bare` at `key`.
@@ -1359,16 +1392,16 @@ fn self_references(elts: &mut [pg_query::protobuf::Node], bare: &str, key: &str)
 fn qualify_elts(
     elts: &mut [pg_query::protobuf::Node],
     ctes: &[String],
-    trivial: bool,
+    path: &[String],
     making: Option<&str>,
-) {
+) -> Result<()> {
     for e in elts {
         match e.node.as_mut() {
-            Some(N::Constraint(c)) => qualify_constraint(c, ctes, trivial, making),
+            Some(N::Constraint(c)) => qualify_constraint(c, ctes, path, making)?,
             Some(N::ColumnDef(cd)) => {
                 for c in &mut cd.constraints {
                     if let Some(N::Constraint(c)) = c.node.as_mut() {
-                        qualify_constraint(c, ctes, trivial, making);
+                        qualify_constraint(c, ctes, path, making)?;
                     }
                 }
             }
@@ -1376,29 +1409,29 @@ fn qualify_elts(
             // `public.t`'s columns.
             Some(N::TableLikeClause(like)) => {
                 if let Some(r) = like.relation.as_mut() {
-                    qualify_reference(r, ctes, trivial);
-                    drop_added_alias(r);
+                    qualify_by_name(r, ctes, path, false)?;
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// The tables a `CREATE` / `ALTER PUBLICATION` names.
 fn qualify_publication_tables(
     objects: &mut [pg_query::protobuf::Node],
     ctes: &[String],
-    trivial: bool,
-) {
+    path: &[String],
+) -> Result<()> {
     for o in objects {
         if let Some(N::PublicationObjSpec(spec)) = o.node.as_mut() {
             if let Some(r) = spec.pubtable.as_mut().and_then(|t| t.relation.as_mut()) {
-                qualify_reference(r, ctes, trivial);
-                drop_added_alias(r);
+                qualify_by_name(r, ctes, path, false)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Strip an explicit no-alias marker we added on a target that takes none.
@@ -1471,6 +1504,15 @@ pub fn qualify(node: &mut N) -> Result<()> {
             }
         }
         _ => {}
+    }
+    // ALTER TABLE IF EXISTS skips one the path does not reach; the walk
+    // would refuse it.
+    if let N::AlterTableStmt(a) = &mut *node {
+        if let Some(r) = a.relation.as_mut().filter(|_| a.missing_ok) {
+            if r.schemaname.is_empty() && hidden_in_public(&r.relname, &path) {
+                qualify_by_name(r, &[], &path, true)?;
+            }
+        }
     }
     let mut ctes: Vec<String> = Vec::new();
     let mut schemas: Vec<String> = Vec::new();
@@ -1578,13 +1620,22 @@ pub fn qualify(node: &mut N) -> Result<()> {
     match node {
         N::CreateStmt(c) => {
             let making = c.relation.as_ref().map(|r| r.relname.clone());
-            qualify_elts(&mut c.table_elts, &ctes, trivial, making.as_deref());
-            for p in &mut c.inh_relations {
-                if let Some(N::RangeVar(r)) = p.node.as_mut() {
-                    qualify_reference(r, &ctes, trivial);
-                    drop_added_alias(r);
+            // IF NOT EXISTS skips a table that exists before any relation
+            // its definition names is looked up (`transformCreateStmt`).
+            let skipped = c.if_not_exists && making.as_deref().is_some_and(relation_exists);
+            let as_sent = AS_SENT.with(|f| f.replace(f.get() && !skipped));
+            let mut named = || -> Result<()> {
+                qualify_elts(&mut c.table_elts, &ctes, &path, making.as_deref())?;
+                for p in &mut c.inh_relations {
+                    if let Some(N::RangeVar(r)) = p.node.as_mut() {
+                        qualify_by_name(r, &ctes, &path, false)?;
+                    }
                 }
-            }
+                Ok(())
+            };
+            let qualified = named();
+            AS_SENT.with(|f| f.set(as_sent));
+            qualified?;
         }
         N::AlterTableStmt(a) => {
             if let Some(r) = a.relation.as_mut() {
@@ -1593,18 +1644,17 @@ pub fn qualify(node: &mut N) -> Result<()> {
             for cmd in &mut a.cmds {
                 if let Some(N::AlterTableCmd(cmd)) = cmd.node.as_mut() {
                     match cmd.def.as_mut().and_then(|d| d.node.as_mut()) {
-                        Some(N::Constraint(c)) => qualify_constraint(c, &ctes, trivial, None),
+                        Some(N::Constraint(c)) => qualify_constraint(c, &ctes, &path, None)?,
                         Some(N::ColumnDef(cd)) => {
                             for c in &mut cd.constraints {
                                 if let Some(N::Constraint(c)) = c.node.as_mut() {
-                                    qualify_constraint(c, &ctes, trivial, None);
+                                    qualify_constraint(c, &ctes, &path, None)?;
                                 }
                             }
                         }
                         Some(N::PartitionCmd(p)) => {
                             if let Some(r) = p.name.as_mut() {
-                                qualify_reference(r, &ctes, trivial);
-                                drop_added_alias(r);
+                                qualify_by_name(r, &ctes, &path, false)?;
                             }
                         }
                         _ => {}
@@ -1620,44 +1670,39 @@ pub fn qualify(node: &mut N) -> Result<()> {
         // REINDEX TABLE / INDEX's relation, which the walk does not reach.
         N::ReindexStmt(r) => {
             if let Some(r) = r.relation.as_mut() {
-                qualify_reference(r, &ctes, trivial);
-                drop_added_alias(r);
+                qualify_by_name(r, &ctes, &path, false)?;
             }
         }
         // Nor CLUSTER's.
         N::ClusterStmt(c) => {
             if let Some(r) = c.relation.as_mut() {
-                qualify_reference(r, &ctes, trivial);
-                drop_added_alias(r);
+                qualify_by_name(r, &ctes, &path, false)?;
             }
         }
         // A policy's, a statistics object's and a publication's table: the
         // walk does not reach them, and a bare name searched only `public`.
         N::CreatePolicyStmt(c) => {
             if let Some(r) = c.table.as_mut() {
-                qualify_reference(r, &ctes, trivial);
-                drop_added_alias(r);
+                qualify_by_name(r, &ctes, &path, false)?;
             }
         }
         N::AlterPolicyStmt(a) => {
             if let Some(r) = a.table.as_mut() {
-                qualify_reference(r, &ctes, trivial);
-                drop_added_alias(r);
+                qualify_by_name(r, &ctes, &path, false)?;
             }
         }
         N::CreateStatsStmt(st) => {
             for r in &mut st.relations {
                 if let Some(N::RangeVar(r)) = r.node.as_mut() {
-                    qualify_reference(r, &ctes, trivial);
-                    drop_added_alias(r);
+                    qualify_by_name(r, &ctes, &path, false)?;
                 }
             }
         }
         N::CreatePublicationStmt(pb) => {
-            qualify_publication_tables(&mut pb.pubobjects, &ctes, trivial)
+            qualify_publication_tables(&mut pb.pubobjects, &ctes, &path)?
         }
         N::AlterPublicationStmt(pb) => {
-            qualify_publication_tables(&mut pb.pubobjects, &ctes, trivial)
+            qualify_publication_tables(&mut pb.pubobjects, &ctes, &path)?
         }
         N::TruncateStmt(t) => {
             for r in &mut t.relations {
@@ -1673,14 +1718,15 @@ pub fn qualify(node: &mut N) -> Result<()> {
         }
         N::AlterSeqStmt(s) => {
             if let Some(r) = s.sequence.as_mut() {
-                qualify_reference(r, &ctes, trivial);
-                drop_added_alias(r);
+                qualify_by_name(r, &ctes, &path, s.missing_ok)?;
             }
         }
         N::RenameStmt(rn) => {
             if let Some(r) = rn.relation.as_mut() {
-                qualify_reference(r, &ctes, trivial);
-                drop_added_alias(r);
+                // `rename_policy` looks its table up without `missing_ok`.
+                let missing_ok = rn.missing_ok
+                    && ObjectType::try_from(rn.rename_type) != Ok(ObjectType::ObjectPolicy);
+                qualify_by_name(r, &ctes, &path, missing_ok)?;
                 // A relation renamed stays in its schema.
                 let renames_relation = matches!(
                     ObjectType::try_from(rn.rename_type),
@@ -2087,7 +2133,7 @@ mod tests {
                 "comment on table t is 'x'",
             ] {
                 assert!(
-                    matches!(as_sent(sql), Err(Error::UndefinedTable(ref n)) if n == "t"),
+                    matches!(as_sent(sql), Err(Error::NotOnPath(ref n)) if n == "t"),
                     "{sql}"
                 );
             }
@@ -2095,6 +2141,33 @@ mod tests {
                 as_sent("drop table t"),
                 Err(Error::Sqlstate("42P01", ref m)) if m == "table \"t\" does not exist"
             ));
+            // Found by name, where the walk does not reach.
+            for sql in [
+                "alter type t rename attribute a to b",
+                "alter table t rename to x",
+                "alter sequence t restart",
+                "create policy p on t",
+                "create table s.k (a int references t)",
+                "create table s.k (like t)",
+                "create table s.k () inherits (t)",
+                "reindex table t",
+            ] {
+                assert!(
+                    matches!(as_sent(sql), Err(Error::NotOnPath(ref n)) if n == "t"),
+                    "{sql}"
+                );
+            }
+            // IF EXISTS skips it: no relation is stored under this key.
+            for sql in [
+                "alter table if exists t add column z int",
+                "alter table if exists t rename to x",
+                "alter sequence if exists t restart",
+            ] {
+                let out = as_sent(sql).unwrap();
+                assert!(out.contains("\"public.t\""), "{sql}: {out}");
+            }
+            // A table that exists: nothing its definition names is judged.
+            assert!(as_sent("create table if not exists s.u (a int references t)").is_ok());
             // Named with its schema, shadowed by a CTE, or not a relation
             // of `public` at all: left to the lookup.
             assert_eq!(
@@ -2126,6 +2199,13 @@ mod tests {
         AS_SENT.with(|f| f.set(previous));
         out.unwrap();
         tree.deparse().unwrap()
+    }
+
+    #[test]
+    fn an_internal_statement_names_the_stored_relation() {
+        assert_eq!(key_sql("t"), "public.t");
+        assert_eq!(key_sql("T t"), "public.\"T t\"");
+        assert_eq!(key_sql("s.t"), "\"s.t\"");
     }
 
     #[test]

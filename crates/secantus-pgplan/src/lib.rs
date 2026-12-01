@@ -276,6 +276,12 @@ pub enum Error {
     UndefinedField(String),
     /// A table the catalog does not have -> 42P01.
     UndefinedTable(String),
+    /// A relation `public` holds and the search path does not reach ->
+    /// 42P01, as for one that does not exist. Apart from
+    /// [`Error::UndefinedTable`], whose name is a catalog key: this one is
+    /// the name as written, and looking it up as a key would find the very
+    /// relation the path hides.
+    NotOnPath(String),
     /// A name that cannot be an identifier at all (`'a b'::regclass`, an
     /// empty name) -> 42602.
     InvalidName(String),
@@ -388,7 +394,9 @@ impl std::fmt::Display for Error {
             Error::DuplicateColumn(m) => write!(f, "{m}"),
             Error::UndefinedColumn(c) => write!(f, "column \"{c}\" does not exist"),
             Error::UndefinedField(m) => write!(f, "{m}"),
-            Error::UndefinedTable(t) => write!(f, "relation \"{t}\" does not exist"),
+            Error::UndefinedTable(t) | Error::NotOnPath(t) => {
+                write!(f, "relation \"{t}\" does not exist")
+            }
             Error::InvalidName(m) => write!(f, "{m}"),
             Error::Grouping(m) => write!(f, "{m}"),
             Error::NoArbiter(m) => write!(f, "{m}"),
@@ -523,7 +531,7 @@ impl Error {
             Error::Windowing(_) => "42P20",            // windowing_error
             Error::DuplicateColumn(_) => "42701",      // duplicate_column
             Error::UndefinedColumn(_) | Error::UndefinedField(_) => "42703",
-            Error::UndefinedTable(_) => "42P01",
+            Error::UndefinedTable(_) | Error::NotOnPath(_) => "42P01",
             Error::InvalidName(_) => "42602",    // invalid_name
             Error::Grouping(_) => "42803",       // grouping_error
             Error::NoArbiter(_) => "42P10",      // invalid_column_reference
@@ -27695,7 +27703,7 @@ fn resolve_one_sublink(
                 Error::UndefinedColumn(c) => {
                     c.contains('.') || ENCLOSING_COLUMNS.with(|e| e.borrow().iter().any(|n| n == c))
                 }
-                Error::UndefinedTable(t) => {
+                Error::UndefinedTable(t) | Error::NotOnPath(t) => {
                     OUTER_RELATIONS.with(|o| o.borrow().iter().any(|n| n == t))
                 }
                 _ => matches!(e.sqlstate(), "42703" | "42P01"),

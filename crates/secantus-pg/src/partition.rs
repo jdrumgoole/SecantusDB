@@ -257,7 +257,7 @@ impl PgHandler {
                     d.name.clone(),
                     format!(
                         "SELECT * FROM {} WHERE {cond}",
-                        secantus_pgplan::scalar::quote_identifier(parent)
+                        secantus_pgplan::schemas::key_sql(parent)
                     ),
                 ))
             })
@@ -1066,7 +1066,7 @@ impl PgHandler {
         let cond = self.partition_path_condition(part)?;
         self.internal_sql(&format!(
             "DELETE FROM {} WHERE {cond}",
-            secantus_pgplan::scalar::quote_identifier(&root.name)
+            secantus_pgplan::schemas::key_sql(&root.name)
         ))
     }
 
@@ -1103,7 +1103,7 @@ impl PgHandler {
         let tz = self.session_timezone();
         let sql = format!(
             "INSERT INTO {} DEFAULT VALUES",
-            secantus_pgplan::scalar::quote_identifier(table)
+            secantus_pgplan::schemas::key_sql(table)
         );
         let stmt = secantus_pgplan::plan_with_session_types_and_subqueries(
             &sql,
@@ -1235,7 +1235,7 @@ impl PgHandler {
         self.rewrite_catalog(name, &def)?;
         self.internal_sql(&format!(
             "DELETE FROM {} WHERE {cond}",
-            secantus_pgplan::scalar::quote_identifier(&root.name)
+            secantus_pgplan::schemas::key_sql(&root.name)
         ))?;
         // The planner must see the table as a table again before its rows
         // are written back to it.
