@@ -1953,8 +1953,10 @@ def _mongod_store_at(
     store is as mongod leaves it by default, `diagnostic.data` included."""
     store = tmp_path / "store"
     store.mkdir()
-    port = _free_port()
-    proc, client = _mongod_on(store, port, "rs0", *extra, diagnostics=True)
+    # The port is `_mongod_on`'s to choose, so that it can take another one
+    # when it loses this one to another process; the one its member is
+    # configured at is read back from the client.
+    proc, client = _mongod_on(store, None, "rs0", *extra, diagnostics=True)
     assert client is not None, "mongod did not start on an empty directory"
     try:
         host, port = client.address or ("127.0.0.1", 0)
