@@ -2146,11 +2146,11 @@ a regression test.
       constant fixes, RP-1065's Nested Loops, prints every node's
       `Output` and its quals prefixed, each join keeping a column while
       an ON clause reading it reaches outside the join:
-      `explain::attach_verbose_class_loop`,
+      `explain::attach_verbose_class_join`,
       `explain::attach_verbose_class_chain`. Its shapes whose plain plan
       differs wait on RP-1138. Since 2026-11-30 a LEFT JOIN on one column
       equality whose WHERE fixes its outer key prints them too, its scans'
-      quals prefixed: `explain::attach_verbose_left_fixed`, RP-1149. Beside
+      quals prefixed: `explain::attach_verbose_class_join`, RP-1149. Beside
       a test of its nullable side or an ON conjunct over that side alone it
       still prints the plain plan.) (Since 2026-11-27 an inner ON's
       conjunct over one relation, `e join k on e.a > 998 and k.a = e.a`,
@@ -2376,21 +2376,6 @@ a regression test.
       working RP-1301.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under an aggregate]
       Backlog-ID: RP-1551
-
-- [ ] **A class-constant join with a further equality stays a Hash Join
-      beside an expression qual on the indexed side.** `explain select
-      e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3 and
-      length(k.b) > 1` prints an unpriced `Hash Join`; a private PostgreSQL
-      15.20 cluster prints `Nested Loop (cost=0.28..25.81 rows=1 width=6)`
-      with `Join Filter: (e.b = k.b)`. Without the expression (RP-1138), or
-      without the further equality (RP-1301), it is right.
-      `joined_implied_estimate` weighs the further equality's hash and
-      merge paths over `hash_side_with`, whose scan beside expression
-      comparisons is `residual_scan_beside`'s, which declines a filtered
-      table with an index that does not lead with that key. Found while
-      working RP-1301.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join with a further equality beside an expression qual]
-      Backlog-ID: RP-1552
 
 - [ ] **A never-analysed table's filtered scan is never an index path.**
       With `u (a int primary key, b text)` of 100 rows never analysed,
@@ -2642,35 +2627,64 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp1322.py::test_a_range_on_a_join_key_is_searched
       Backlog-ID: RP-1672
 
-- [ ] **A class-constant join is still unpriced where its further ON
-      equality wins a hash join, orders it, or holds a constant, and
-      under an aggregate or VERBOSE.**
-      RP-1138 drew the Nested Loop a WHERE constant's class leaves under a
-      LIMIT and beside further ON equalities (`joined_implied_estimate`,
-      the loop weighed against the hash and merge paths with
-      `nest_loop_kept`). Still a `Hash Join` on every ON equality, costs
-      0, where a private PostgreSQL 15.20 cluster prints otherwise (`e`,
-      `k` analysed, 1000 rows):
-      `select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where
-      d1.a = 1` (1000 rows each, `a = g % 2`) is a `Hash Join` on `(d1.b =
-      d2.b)` alone over both scans filtered `(a = 1)`: the hash path won,
-      which the drawing has no form for. `... on e.a = k.a and e.b = k.b
-      where e.a = 3 order by e.b` sorts the Nested Loop: `joined_sort_select`
-      refuses an ORDER BY of a join key. `... where e.a = 3 and k.b =
-      'v3'` puts the second equality in a class with a constant too: a
-      Nested Loop with no Join Filter, `e` filtered `((a = 3) AND (b =
-      'v3'::text))` and `k` `Filter: (b = 'v3'::text)` beside its `Index
-      Cond`. `select count(*) from e join k on e.a = k.a and e.b = k.b
-      where e.a = 3` is the Aggregate over the Nested Loop (the RP-1104
-      block reaches no estimate for it). Also unmodelled: VERBOSE over a
-      loop with a Join Filter (PostgreSQL adds
-      `Inner Unique: true` and the loop's `Output`), a self join (`e join e
-      e2 on e.a = e2.a and e.b = e2.b where e.a = 3`: two filtered Seq
-      Scans), and a LIMIT smaller than the join's rows, whose fractional
-      path is not weighed (the lift leaves such a plan as it was). Found
-      while working RP-1138.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join sorted by its further equality's key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose further equality holds a constant], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a class constant join with a further equality]
+- [ ] **A class-constant join is still unpriced under a small LIMIT, where
+      an index holds a further ON equality's column, where two equalities
+      share a member, and beside a third table.**
+      Since 2026-12-01 each ON equality a WHERE constant fixes is a filter
+      on both scans, wherever the ON writes it, and the others are the
+      join's clauses: the Nested Loop, or the hash or merge join on them
+      where that is cheaper, under an ORDER BY of a join key (with a LIMIT
+      too), a plain Aggregate and VERBOSE (`PgHandler::class_join`,
+      `class_join_order`, `explain::draw_class_join`). Still an unpriced
+      `Hash Join` on every ON equality, where a private PostgreSQL 15.20
+      cluster (the gap tests' tables, analysed) prints otherwise:
+      (1) with no ORDER BY, a LIMIT smaller than the join's rows picks the
+      path by its fraction (`get_cheapest_fractional_path`), over paths
+      kept for their startup cost (`consider_startup`). `select d1.b from
+      d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1 limit 5`
+      keeps the Hash Join on `(d1.b = d2.b)`, and with the first equality
+      alone it is a Nested Loop over a Materialize. The Limit's lift
+      (`limit_lifted`) leaves such a plan as it was.
+      (2) an index that holds a further equality's column gives a presorted
+      merge input or a parameterized scan, which `class_join` does not
+      weigh, so it declines (`no_further_index`): `pk join e5 on pk.a =
+      e5.a and pk.b = e5.c where pk.a = 3`, the primary key `(a, b)`, is a
+      Merge Join reading `pk_pkey` in order, and `e join k on e.a = k.a and
+      e.b = k.b where e.b = 'v3'` is a Hash Join on `(e.a = k.a)`.
+      (3) equalities that share a member are one class: `e5.a = k5.a and
+      e5.c = k5.c and e5.c = k5.a where e5.a = 3` is a Nested Loop of two
+      scans filtered `((c = 3) AND (a = 3))` (`joined_class_sides`
+      declines a repeated column).
+      (4) the pair beside a third table, `from e join k on e.a = k.a and
+      e.b = k.b, d1 where e.a = 3 and d1.b = 5`: only a two-table join is
+      drawn this way. Found while working RP-1138.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant hash join under a small limit], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant nested loop under a small limit], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join merges through an index on its further key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join hashes beside an index on its further key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a third table]
       Backlog-ID: RP-1320
+
+- [ ] **EXPLAIN ANALYZE of an aggregate over a hash join counts nothing
+      below the Aggregate.** `explain (analyze, costs off, timing off,
+      summary off) select count(*) from d1 join d2 on d1.b = d2.b` (1000
+      analysed rows each) prints the Aggregate's `(actual rows=1 loops=1)`
+      over a bare Hash Join, scans and Hash; a private PostgreSQL 15.20
+      cluster prints `(actual rows=1000 loops=1)` on each, and `Buckets:
+      1024  Batches: 1  Memory Usage: 44kB`. The join under a Sort is
+      counted: `analyze_join_children` runs for `Statement::Select` alone
+      and needs the join's row count, which an aggregate's result does not
+      give (`count_hash_join`'s `top`). A class-constant Nested Loop is
+      counted there (`count_class_loop`). Found while working RP-1320.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an aggregate over a hash join]
+      Backlog-ID: RP-1675
+
+- [ ] **EXPLAIN ANALYZE of a hash join sorted on a column of its hashed
+      side prints too little Hash memory.** `explain analyze select e5.c
+      from e5 join k5 on e5.c = k5.c order by k5.b` (`k5 (a int, b text, c
+      int)`, 1000 rows, `b` 'v0' to 'v9') prints the Hash over `k5` with
+      `Memory Usage: 44kB`; a private PostgreSQL 15.20 cluster prints
+      48kB. A likely cause, not checked, is the order of the hashed
+      tuple's columns: `(b, c)` is a byte longer than `(c, b)` (RP-1173).
+      Found while working RP-1320.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_hash_memory_of_a_join_sorted_on_its_hashed_side
+      Backlog-ID: RP-1676
 
 - [ ] **A LEFT JOIN nothing reads, to a subquery distinct on its ON or by
       NATURAL, is not removed.** A view, an inlined CTE and a FROM subquery

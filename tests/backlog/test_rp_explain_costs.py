@@ -64,6 +64,28 @@ _REPEATED_KEYS = _ANALYSED + [
     "analyze d5",
 ]
 
+# Those, and tables whose join on two or three equalities has one a WHERE
+# constant fixes (RP-1320), and one whose primary key holds two of them.
+_CLASS_JOINS = _ANALYSED + [
+    "create table d1 (a int, b int)",
+    "insert into d1 select g % 2, g from generate_series(1, 1000) g",
+    "create table d2 (a int, b int)",
+    "insert into d2 select g % 2, g from generate_series(1, 1000) g",
+    "create table e5 (a int, b text, c int)",
+    "insert into e5 select g % 100, 'v' || (g % 10), g % 7 from generate_series(1, 1000) g",
+    "create table k5 (a int, b text, c int)",
+    "insert into k5 select g % 100, 'v' || (g % 10), g % 7 from generate_series(1, 1000) g",
+    "analyze d1",
+    "analyze d2",
+    "analyze e5",
+    "analyze k5",
+]
+_CLASS_INDEXED = [
+    "create table pk (a int, b int, c int, primary key (a, b))",
+    "insert into pk select g / 100, g % 100, g % 7 from generate_series(0, 9999) g",
+    "analyze pk",
+]
+
 # Those, and a table with no index, for a join's repeated equalities
 # (RP-1314).
 _REPEATED = _ANALYSED + [
@@ -5374,9 +5396,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured likewise on a private PostgreSQL 15.20 cluster: what RP-1138
     # left of a class-constant join -- a further equality that wins a hash
     # join, orders the join, or holds a constant of its own, an Aggregate
-    # over one, and a LEFT join's ORDER BY under a LIMIT.
+    # over one, and a LEFT join's ORDER BY under a LIMIT
+    # (fixed).
     "a class constant join whose further equality hashes": (
-        "RP-1320",
+        "RP-1320:fixed",
         [
             "create table d1 (a int, b int)",
             "insert into d1 select g % 2, g from generate_series(1, 1000) g",
@@ -5398,7 +5421,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a class constant join sorted by its further equality's key": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
         "and e.b = k.b where e.a = 3 order by e.b",
@@ -5414,7 +5437,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a class constant join whose further equality holds a constant": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a "
         "and e.b = k.b where e.a = 3 and k.b = 'v3'",
@@ -5428,7 +5451,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an aggregate over a class constant join with a further equality": (
-        "RP-1320",
+        "RP-1320:fixed",
         _ANALYSED,
         "explain (costs off) select count(*) from e join k on e.a = k.a "
         "and e.b = k.b where e.a = 3",
@@ -5457,6 +5480,408 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Filter: (a = 3)",
             "              ->  Index Scan using k_pkey on k",
             "                    Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise on a private PostgreSQL 15.20 cluster: RP-1320's
+    # class-constant joins, what is fixed and what is left open.
+    "a class constant join's hash join is priced and swapped": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b, d2.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b "
+        "where d1.a = 1 and d1.b < 100",
+        [
+            "Hash Join  (cost=20.62..40.25 rows=25 width=8)",
+            "  Hash Cond: (d2.b = d1.b)",
+            "  ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "        Filter: (a = 1)",
+            "  ->  Hash  (cost=20.00..20.00 rows=50 width=8)",
+            "        ->  Seq Scan on d1  (cost=0.00..20.00 rows=50 width=8)",
+            "              Filter: ((b < 100) AND (a = 1))",
+        ],
+    ),
+    "a class constant written second in the on hashes on the first": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d2.b = d1.b and d1.a = d2.a where d1.a = 1",
+        [
+            "Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "        Filter: (a = 1)",
+            "  ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "        ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join hashes on two further equalities": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.a = k5.a and e5.b = k5.b and "
+        "e5.c = k5.c where e5.a = 3",
+        [
+            "Hash Join  (cost=18.65..37.46 rows=1 width=4)",
+            "  Hash Cond: ((e5.b = k5.b) AND (e5.c = k5.c))",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=10 width=11)",
+            "        ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=11)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "two class constants on one side filter the other": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e.b, k.b from e join k on e.b = k.b and e.a = k.a where k.a "
+        "= 3 and k.b = 'v3'",
+        [
+            "Nested Loop  (cost=0.28..28.30 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((b = 'v3'::text) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "three class constants leave no join clause": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.a = k5.a and e5.b = k5.b and "
+        "e5.c = k5.c where e5.a = 3 and k5.b = 'v3' and e5.c = 4",
+        [
+            "Nested Loop  (cost=0.00..47.01 rows=1 width=4)",
+            "  ->  Seq Scan on e5  (cost=0.00..23.50 rows=1 width=11)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text) AND (c = 4))",
+            "  ->  Seq Scan on k5  (cost=0.00..23.50 rows=1 width=11)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text) AND (c = 4))",
+        ],
+    ),
+    "an aggregate over a class constant hash join is priced": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select count(*) from d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1",
+        [
+            "Aggregate  (cost=46.25..46.26 rows=1 width=8)",
+            "  ->  Hash Join  (cost=23.75..45.62 rows=250 width=0)",
+            "        Hash Cond: (d1.b = d2.b)",
+            "        ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+            "        ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "              ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "                    Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join sorts on its class's select list member": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select k.b, e.b from e join k on e.a = k.a and e.b = k.b where e.a "
+        "= 3 order by e.b",
+        [
+            "Sort  (cost=25.81..25.82 rows=1 width=6)",
+            "  Sort Key: k.b",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join's redundant sort keys are dropped": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a "
+        "= 3 order by e.b, e.a, k.b",
+        [
+            "Sort  (cost=25.81..25.82 rows=1 width=10)",
+            "  Sort Key: e.b",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=10)",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant merge join gives the order by": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.a = k5.a and e5.c = k5.c where "
+        "e5.a = 3 order by k5.c desc",
+        [
+            "Merge Join  (cost=37.33..37.59 rows=14 width=8)",
+            "  Merge Cond: (e5.c = k5.c)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Sort Key: e5.c DESC",
+            "        ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Filter: (a = 3)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Sort Key: k5.c DESC",
+            "        ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a class constant merge join wins under a small limit": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join k5 on e5.b = k5.b and e5.c = k5.c where "
+        "e5.b = 'v3' order by e5.c limit 3",
+        [
+            "Limit  (cost=43.64..43.69 rows=3 width=4)",
+            "  ->  Merge Join  (cost=43.64..65.58 rows=1429 width=4)",
+            "        Merge Cond: (e5.c = k5.c)",
+            "        ->  Sort  (cost=21.82..22.07 rows=100 width=7)",
+            "              Sort Key: e5.c",
+            "              ->  Seq Scan on e5  (cost=0.00..18.50 rows=100 width=7)",
+            "                    Filter: (b = 'v3'::text)",
+            "        ->  Sort  (cost=21.82..22.07 rows=100 width=7)",
+            "              Sort Key: k5.c",
+            "              ->  Seq Scan on k5  (cost=0.00..18.50 rows=100 width=7)",
+            "                    Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a class constant hash join is sorted under a limit": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where "
+        "d1.a = 1 order by d1.b limit 5",
+        [
+            "Limit  (cost=49.78..49.79 rows=5 width=4)",
+            "  ->  Sort  (cost=49.78..50.40 rows=250 width=4)",
+            "        Sort Key: d1.b",
+            "        ->  Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "              Hash Cond: (d1.b = d2.b)",
+            "              ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "                    Filter: (a = 1)",
+            "              ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "                    ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "                          Filter: (a = 1)",
+        ],
+    ),
+    "verbose of a class constant join's join filter": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain verbose select e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Output: e.b, k.b",
+            "  Inner Unique: true",
+            "  Join Filter: (e.b = k.b)",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    "verbose of a class constant hash join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain verbose select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1",
+        [
+            "Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "  Output: d1.b",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on public.d1  (cost=0.00..17.50 rows=500 width=8)",
+            "        Output: d1.a, d1.b",
+            "        Filter: (d1.a = 1)",
+            "  ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "        Output: d2.a, d2.b",
+            "        ->  Seq Scan on public.d2  (cost=0.00..17.50 rows=500 width=8)",
+            "              Output: d2.a, d2.b",
+            "              Filter: (d2.a = 1)",
+        ],
+    ),
+    "verbose of a class constant merge join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain verbose select e5.c from e5 join k5 on e5.a = k5.a and e5.c = k5.c "
+        "where e5.a = 3 order by k5.c",
+        [
+            "Merge Join  (cost=37.33..37.59 rows=14 width=8)",
+            "  Output: e5.c, k5.c",
+            "  Merge Cond: (e5.c = k5.c)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Output: e5.c, e5.a",
+            "        Sort Key: e5.c",
+            "        ->  Seq Scan on public.e5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Output: e5.c, e5.a",
+            "              Filter: (e5.a = 3)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Output: k5.c, k5.a",
+            "        Sort Key: k5.c",
+            "        ->  Seq Scan on public.k5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Output: k5.c, k5.a",
+            "              Filter: (k5.a = 3)",
+        ],
+    ),
+    "analyze of a class constant hash join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select d1.b from d1 "
+        "join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1",
+        [
+            "Hash Join (actual rows=500 loops=1)",
+            "  Hash Cond: (d1.b = d2.b)",
+            "  ->  Seq Scan on d1 (actual rows=500 loops=1)",
+            "        Filter: (a = 1)",
+            "        Rows Removed by Filter: 500",
+            "  ->  Hash (actual rows=500 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 28kB",
+            "        ->  Seq Scan on d2 (actual rows=500 loops=1)",
+            "              Filter: (a = 1)",
+            "              Rows Removed by Filter: 500",
+        ],
+    ),
+    "analyze of a class constant merge join": (
+        "RP-1320:fixed",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select e5.c from e5 "
+        "join k5 on e5.a = k5.a and e5.c = k5.c where e5.a = 3 order by k5.c",
+        [
+            "Merge Join (actual rows=16 loops=1)",
+            "  Merge Cond: (e5.c = k5.c)",
+            "  ->  Sort (actual rows=10 loops=1)",
+            "        Sort Key: e5.c",
+            "        Sort Method: quicksort  Memory: 25kB",
+            "        ->  Seq Scan on e5 (actual rows=10 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 990",
+            "  ->  Sort (actual rows=16 loops=1)",
+            "        Sort Key: k5.c",
+            "        Sort Method: quicksort  Memory: 25kB",
+            "        ->  Seq Scan on k5 (actual rows=10 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 990",
+        ],
+    ),
+    "a class constant join's filter keeps its order with the right side outer": (
+        "RP-1673",
+        _CLASS_JOINS,
+        "explain select e5.c from e5 join e on e.a = e5.a and e.b = e5.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.00..36.12 rows=1 width=4)",
+            "  Join Filter: (e5.b = e.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a join on two keys scans both beside a where": (
+        "RP-1674",
+        _CLASS_JOINS,
+        "explain select e5.c from e join e5 on e.a = e5.a and e.b = e5.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.00..36.12 rows=1 width=4)",
+            "  Join Filter: (e.b = e5.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a class constant hash join under a small limit": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a and d1.b = d2.b where d1.a = 1 limit 5",
+        [
+            "Limit  (cost=23.75..24.19 rows=5 width=4)",
+            "  ->  Hash Join  (cost=23.75..45.62 rows=250 width=4)",
+            "        Hash Cond: (d1.b = d2.b)",
+            "        ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+            "        ->  Hash  (cost=17.50..17.50 rows=500 width=8)",
+            "              ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "                    Filter: (a = 1)",
+        ],
+    ),
+    "a class constant nested loop under a small limit": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a where d1.a = 1 limit 5",
+        [
+            "Limit  (cost=0.00..0.06 rows=5 width=4)",
+            "  ->  Nested Loop  (cost=0.00..3161.25 rows=250000 width=4)",
+            "        ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=500 width=4)",
+            "              ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=4)",
+            "                    Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join merges through an index on its further key": (
+        "RP-1320",
+        _CLASS_JOINS + _CLASS_INDEXED,
+        "explain select pk.c from pk join e5 on pk.a = e5.a and pk.b = e5.c where pk.a = 3",
+        [
+            "Merge Join  (cost=18.95..26.17 rows=10 width=4)",
+            "  Merge Cond: (pk.b = e5.c)",
+            "  ->  Index Scan using pk_pkey on pk  (cost=0.29..101.03 rows=100 width=12)",
+            "        Index Cond: (a = 3)",
+            "  ->  Sort  (cost=18.67..18.69 rows=10 width=8)",
+            "        Sort Key: e5.c",
+            "        ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=8)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a class constant join hashes beside an index on its further key": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.b = 'v3'",
+        [
+            "Hash Join  (cost=18.75..36.51 rows=10 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = 'v3'::text)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a class constant join whose equalities share a member": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain (costs off) select e5.c from e5 join k5 on e5.a = k5.a and e5.c = "
+        "k5.c and e5.c = k5.a where e5.a = 3",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e5",
+            "        Filter: ((c = 3) AND (a = 3))",
+            "  ->  Seq Scan on k5",
+            "        Filter: ((c = 3) AND (a = 3))",
+        ],
+    ),
+    "a class constant join beside a third table": (
+        "RP-1320",
+        _CLASS_JOINS,
+        "explain (costs off) select e.b from e join k on e.a = k.a and e.b = k.b, "
+        "d1 where e.a = 3 and d1.b = 5",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Seq Scan on d1",
+            "        Filter: (b = 5)",
+        ],
+    ),
+    "analyze of an aggregate over a hash join": (
+        "RP-1675",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select count(*) "
+        "from d1 join d2 on d1.b = d2.b",
+        [
+            "Aggregate (actual rows=1 loops=1)",
+            "  ->  Hash Join (actual rows=1000 loops=1)",
+            "        Hash Cond: (d1.b = d2.b)",
+            "        ->  Seq Scan on d1 (actual rows=1000 loops=1)",
+            "        ->  Hash (actual rows=1000 loops=1)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 44kB",
+            "              ->  Seq Scan on d2 (actual rows=1000 loops=1)",
         ],
     ),
     # Measured likewise (fixed, RP-1138): the plain LIMIT, an OFFSET, a
@@ -21277,6 +21702,9 @@ def _marked(name: str, item: str) -> Any:
     fixed = item in (
         "RP-1322",
         "RP-1325",
+        "RP-1552",
+        "RP-1673",
+        "RP-1674",
         "RP-1314",
         "RP-1417",
         "RP-1630",
@@ -21474,6 +21902,21 @@ def fresh_db(dsn: str) -> str:
 def test_plan(name: str, rust_pg: Any) -> None:
     _, setup, query, expected = SCENARIOS[name]
     assert run(fresh_db(_dsn(rust_pg)), setup, query) == expected
+
+
+@pytest.mark.backlog("RP-1676")
+def test_hash_memory_of_a_join_sorted_on_its_hashed_side(rust_pg: Any) -> None:
+    """PostgreSQL 15.20 (a private cluster) prints 48kB for the Hash over
+    `k5`; this server prints 44kB (RP-1676). Only that line is compared: the
+    Sort's `Sort Method` is RP-1296's."""
+    query = (
+        "explain (analyze, costs off, timing off, summary off) "
+        "select e5.c from e5 join k5 on e5.c = k5.c order by k5.b"
+    )
+    plan = run(fresh_db(_dsn(rust_pg)), _CLASS_JOINS, query)
+    assert [line.strip() for line in plan if "Memory Usage" in line] == [
+        "Buckets: 1024  Batches: 1  Memory Usage: 48kB"
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1162")
