@@ -536,18 +536,43 @@ pub fn given_hint(doc: &Document) -> Option<&Bson> {
     }
 }
 
+/// `v` as a `$natural` direction, 1 or -1: a number equal to one of them,
+/// of any numeric type. 1.5 is neither (mongod 8.2.11, 2026-12-01).
+fn direction_of(v: &Bson) -> Option<i32> {
+    let n: f64 = match v {
+        Bson::Int32(n) => f64::from(*n),
+        Bson::Int64(n) => *n as f64,
+        Bson::Double(d) => *d,
+        Bson::Decimal128(d) => d.to_string().parse().ok()?,
+        _ => return None,
+    };
+    if n == 1.0 {
+        Some(1)
+    } else if n == -1.0 {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+/// The direction a `{$natural: 1}` or `{$natural: -1}` hint gives; `None`
+/// for any other hint.
+pub(crate) fn natural_direction(hint: Option<&Bson>) -> Option<i32> {
+    match hint {
+        Some(Bson::Document(spec)) if spec.len() == 1 => {
+            spec.get("$natural").and_then(direction_of)
+        }
+        _ => None,
+    }
+}
+
 /// A `$natural` hint names storage order and nothing else: its value is 1 or
 /// -1 and it has no other key.
 pub fn require_natural_hint(hint: Option<&Bson>) -> Result<(), CommandError> {
     let Some(Bson::Document(spec)) = hint else {
         return Ok(());
     };
-    let Some(direction) = spec.get("$natural") else {
-        return Ok(());
-    };
-    let unit = matches!(crate::util::as_i64(direction), Some(1 | -1))
-        && !matches!(direction, Bson::Boolean(_));
-    if spec.len() != 1 || !unit {
+    if spec.contains_key("$natural") && natural_direction(hint).is_none() {
         return Err(CommandError::new(
             2,
             "BadValue",
@@ -1321,30 +1346,14 @@ pub(crate) fn natural_sort(
             "$natural sort cannot be set to a value other than -1 or 1.",
         )
     };
-    let exact = |v: &Bson| -> Option<i32> {
-        let n: f64 = match v {
-            Bson::Int32(n) => *n as f64,
-            Bson::Int64(n) => *n as f64,
-            Bson::Double(d) => *d,
-            Bson::Decimal128(d) => d.to_string().parse::<f64>().ok()?,
-            _ => return None,
-        };
-        if n == 1.0 {
-            Some(1)
-        } else if n == -1.0 {
-            Some(-1)
-        } else {
-            None
-        }
-    };
-    let direction = match exact(value) {
+    let direction = match direction_of(value) {
         Some(d) if sort.len() == 1 => d,
         _ => return Err(bad_value()),
     };
     match hint {
         None | Some(Bson::Null) => {}
         Some(Bson::Document(h)) if h.len() == 1 && h.contains_key("$natural") => {
-            if h.get("$natural").and_then(exact) != Some(direction) {
+            if h.get("$natural").and_then(direction_of) != Some(direction) {
                 return Err(CommandError::new(
                     2,
                     "BadValue",
@@ -5111,6 +5120,30 @@ mod write_and_sort_validation_tests {
             sort_spec_problem(&doc! {"a": {"$meta": "x"}}).unwrap().1,
             "Illegal $meta sort: $meta: \"x\""
         );
+    }
+
+    #[test]
+    fn a_natural_hint_is_exactly_one_or_minus_one() {
+        let direction = |v: Bson| natural_direction(Some(&Bson::Document(doc! {"$natural": v})));
+        assert_eq!(direction(Bson::Int64(-1)), Some(-1));
+        assert_eq!(direction(Bson::Double(1.0)), Some(1));
+        assert_eq!(direction(Bson::Decimal128("-1".parse().unwrap())), Some(-1));
+        for v in [
+            Bson::Double(1.5),
+            Bson::Double(-1.5),
+            Bson::Double(f64::NAN),
+            Bson::Int32(2),
+            Bson::Boolean(true),
+            Bson::Null,
+        ] {
+            assert_eq!(direction(v.clone()), None, "{v:?}");
+            let hint = Bson::Document(doc! {"$natural": v});
+            assert_eq!(require_natural_hint(Some(&hint)).unwrap_err().code, 2);
+        }
+        let beside = Bson::Document(doc! {"$natural": 1, "a": 1});
+        assert!(require_natural_hint(Some(&beside)).is_err());
+        let other = Bson::Document(doc! {"a": 1});
+        assert!(require_natural_hint(Some(&other)).is_ok());
     }
 
     #[test]

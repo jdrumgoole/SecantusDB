@@ -132,8 +132,15 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // reduced document set, the way `find` does.
     argtypes::require_hint(doc, "hint")?;
     let hint = argtypes::given_hint(doc);
-    argtypes::require_natural_hint(hint)?;
     let storage = ctx.storage()?;
+    // mongod 8.2.11 plans nothing, and so checks no `$natural` hint, for a
+    // collection that is not there (2026-12-01).
+    if storage
+        .collection_exists(&ctx.db_name, &coll)
+        .unwrap_or(true)
+    {
+        argtypes::require_natural_hint(hint)?;
+    }
     // A time-series collection is a view over its buckets on mongod, and
     // answers as one.
     crate::timeseries::check_hint(storage, &ctx.db_name, &coll, &filter, hint)?;

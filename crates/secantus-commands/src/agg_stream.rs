@@ -993,20 +993,8 @@ fn time_series(
     // scan of it (measured 8.2.11: 1,279 after the delete for the default
     // one, as the meta filter of RM-457). Any other hint reads at the
     // command. `{$natural: 1}` reads the buckets in order, as no hint does
-    // (2,303).
-    let natural = |h: &Bson| {
-        h.as_document().is_some_and(|d| {
-            d.len() == 1
-                && d.get("$natural")
-                    .and_then(|n| match n {
-                        Bson::Int32(n) => Some(f64::from(*n)),
-                        Bson::Int64(n) => Some(*n as f64),
-                        Bson::Double(n) => Some(*n),
-                        _ => None,
-                    })
-                    .is_some_and(|n| n == 1.0)
-        })
-    };
+    // (2,303), and `{$natural: -1}` last to first (RM-918).
+    let natural = crate::argtypes::natural_direction(ask.hint);
     // The index a hint names, among those the buckets keep.
     let hinted_index = |hint: &Bson| -> Option<String> {
         if let Some((name, key)) = &default_index {
@@ -1022,7 +1010,7 @@ fn time_series(
     };
     let hinted = match ask.hint {
         None => None,
-        Some(hint) if natural(hint) => None,
+        Some(_) if natural.is_some() => None,
         Some(hint) => match hinted_index(hint) {
             Some(name) => Some(name),
             None => return Ok(None),
@@ -1048,7 +1036,7 @@ fn time_series(
     ));
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
-    // (a hint, `{$natural: 1}` among them, settles the access: RM-363)
+    // (a hint, a `$natural` one among them, settles the access: RM-363)
     if ask.collation.is_some() && ask.hint.is_none() && scan.filters_meta() {
         return Ok(None);
     }
@@ -1066,9 +1054,10 @@ fn time_series(
         ask.hint.is_none() && default_index.is_some() && scan.filters_meta() && !planned_own;
     // A hint to an index is the planner's scan of it, within the bounds the
     // filter gives (measured 8.2.11, 2026-11-30: one of five buckets for
-    // `m: 1` under `m_1_t_1`), and `{$natural: 1}` reads every bucket and
+    // `m: 1` under `m_1_t_1`), and a `$natural` one reads every bucket and
     // no key, whatever index the filter could use (RM-363).
-    let natural_hint = ask.hint.is_some() && hinted.is_none();
+    let natural_hint = natural.is_some();
+    scan.read_backward(natural == Some(-1));
     let scan = if natural_hint {
         scan
     } else if planned_own || planned_default || hinted.is_some() {

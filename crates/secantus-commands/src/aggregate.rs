@@ -814,6 +814,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 let entries = crate::list_catalog::entries(storage, &ctx.db_name, Some(c))?;
                 (ns, entries, pipeline[1..].to_vec())
             } else {
+                // A `$natural` hint's direction, which a `$geoNear` refuses
+                // with its own words and its own checks first (RM-918).
+                if !first_stage_has(&pipeline, "$geoNear") {
+                    argtypes::require_natural_hint(hint)?;
+                }
                 if hint.is_some() || crate::notablescan::enabled(ctx) {
                     let q = crate::explain::pipeline_canonical(c, &pipeline);
                     let read = crate::notablescan::Read {
@@ -844,7 +849,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .first()
                         .and_then(Bson::as_document)
                         .and_then(|d| d.get("$geoNear")),
-                    hint,
+                    // A collection that is not there has no index to check.
+                    hint.filter(|_| storage.collection_exists(&ctx.db_name, c).unwrap_or(true)),
                 ) {
                     check_geo_near_hint(spec, hint, &ctx.db_name, c, storage)?;
                 } else if let Some(spec) = pipeline
@@ -4802,7 +4808,15 @@ pub(crate) fn collection_documents(
     collation: Option<&Collation>,
 ) -> Result<Vec<Document>, CommandError> {
     if crate::ts_store::layout_of(storage, db, coll).is_some() {
-        return crate::ts_store::measurements(storage, db, coll, filter, &Vars::new(), collation);
+        return crate::ts_store::measurements(
+            storage,
+            db,
+            coll,
+            filter,
+            &Vars::new(),
+            collation,
+            false,
+        );
     }
     if !crate::views::is_view(storage, db, coll) {
         let found = storage

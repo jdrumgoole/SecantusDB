@@ -304,6 +304,9 @@ pub(crate) struct BucketScan {
     layout: Layout,
     /// The bucket-level filter (`timeseries::bucket_filter`).
     filter: Document,
+    /// The buckets are read in descending `_id` order, as `{$natural: -1}`
+    /// asks (each still unpacked first measurement first, RM-918).
+    backward: bool,
     /// The `_id` of the last bucket buffered.
     after: Option<[u8; 12]>,
     /// The index scans over the buckets the scan reads in the order of: one
@@ -447,6 +450,7 @@ impl BucketScan {
             coll: coll.to_string(),
             layout,
             filter,
+            backward: false,
             after: None,
             indexes: Vec::new(),
             at: 0,
@@ -555,6 +559,11 @@ impl BucketScan {
         names_meta(&self.filter)
     }
 
+    /// Read the buckets in descending `_id` order.
+    pub(crate) fn read_backward(&mut self, backward: bool) {
+        self.backward = backward;
+    }
+
     /// mongod runs this read in its slot-based engine, which counts the
     /// keys of a scan its own way.
     pub(crate) fn run_in_sbe(&mut self, sbe: bool) {
@@ -604,7 +613,10 @@ impl BucketScan {
         if !self.indexes.is_empty() {
             return self.next_indexed(storage, want, max_bytes);
         }
-        let rows = crate::ts_store::stored_bucket_bytes(storage, &self.db, &self.coll)?;
+        let mut rows = crate::ts_store::stored_bucket_bytes(storage, &self.db, &self.coll)?;
+        if self.backward {
+            rows.reverse();
+        }
         let mut out = Buffered {
             docs: Vec::new(),
             exhausted: true,
@@ -620,7 +632,13 @@ impl BucketScan {
                 continue;
             };
             let key = id.bytes();
-            if self.after.is_some_and(|after| key <= after) {
+            if self.after.is_some_and(|after| {
+                if self.backward {
+                    key >= after
+                } else {
+                    key <= after
+                }
+            }) {
                 continue;
             }
             if count >= want || (count > 0 && bytes > max_bytes) {

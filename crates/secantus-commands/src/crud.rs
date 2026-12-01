@@ -1883,6 +1883,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             &filter,
             &Vars::new(),
             collation.as_ref(),
+            false,
         )?
         .len() as i64
     } else if view_on.is_some() {
@@ -2498,9 +2499,9 @@ pub(crate) fn update_in(
         let mut query = crate::explain::CanonicalQuery::plain(db_name, &coll, &q_spec);
         query.sort = sort_given;
         query.limit = sort_given.map(|_| 1);
-        if let Err(e) =
+        if let Err(e) = argtypes::require_natural_hint(spec.get("hint")).and_then(|()| {
             crate::util::validate_hint(storage, db_name, &coll, spec.get("hint"), &query)
-        {
+        }) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32,
                 "code": e.code,
