@@ -290,7 +290,7 @@ mod tests {
             assert_eq!(rows.lines().count(), heap.tids.len(), "{rel}");
             checked += 1;
         }
-        assert_eq!(checked, 12);
+        assert_eq!(checked, 13);
     }
 
     #[test]

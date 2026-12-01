@@ -261,9 +261,10 @@ impl PgHandler {
             .collect()
     }
 
-    /// `pg_depend`'s rows between relations, as PostgreSQL records them for
-    /// user objects (pg_dump reads them to know which sequence a column
-    /// owns):
+    /// `pg_depend`'s rows: `initdb`'s (RP-1329), `plpgsql`'s extension
+    /// membership among them, then those between relations, as PostgreSQL
+    /// records them for user objects (pg_dump reads them to know which
+    /// sequence a column owns):
     /// - a sequence OWNED BY a column (`serial`) on that column, `a`; an
     ///   identity column's, `i`;
     /// - a partition on its parent, `a`; an `INHERITS` child on each
@@ -283,7 +284,7 @@ impl PgHandler {
             d
         };
         let defs = self.shared_table_defs().unwrap_or_default();
-        let mut out = Vec::new();
+        let mut out = self.builtin_catalog_rows("pg_depend", def).to_vec();
         // Sequences owned by a column.
         for s in self.all_sequence_docs().unwrap_or_default() {
             let (Ok(seq), Ok(owner)) = (s.get_str("_id"), s.get_str("owned_by")) else {

@@ -4308,13 +4308,14 @@ def test_a_fresh_servers_pg_class_holds_a_fresh_clusters_sizes(tmp_path: Any) ->
     assert [tuple(r) for r in got] == FRESH_CLUSTER_SIZES
 
 
-# Found while working RP-1144: `initdb`'s `pg_depend` rows that are not a
-# function's, by depender and referenced catalog and dependency type, as a
-# fresh PostgreSQL 15.20 cluster holds them (private cluster, 2026-11-29):
-# the system views' and `information_schema`'s rewrite rules and row types,
-# the snowball text search objects, the TOAST tables and `plpgsql`. A
-# function's rows are left out: 15.20 has one more built-in function than
-# 15.19, whose catalogs the server serves.
+# Found while working RP-1144: `initdb`'s 1831 `pg_depend` rows, by depender
+# and referenced catalog and dependency type, as a fresh PostgreSQL 15.20
+# cluster holds them (private cluster, 2026-11-29 and 2026-11-30): the system
+# views' and `information_schema`'s rewrite rules and row types, the snowball
+# text search objects, the TOAST tables, `information_schema`'s functions and
+# `plpgsql`. The function 15.20 has and 15.19 has not (oid 4551) is pinned,
+# so it has no row: the rows' keys are the ones 15.19's `pg_depend` indexes
+# hold (a crate test, `catalog_btree.rs`).
 INITDB_DEPENDENCIES = [
     ("pg_class", "pg_class", "a", 8),
     ("pg_class", "pg_class", "i", 4),
@@ -4323,6 +4324,9 @@ INITDB_DEPENDENCIES = [
     ("pg_constraint", "pg_type", "a", 2),
     ("pg_language", "pg_extension", "e", 1),
     ("pg_language", "pg_proc", "n", 3),
+    ("pg_proc", "pg_extension", "e", 3),
+    ("pg_proc", "pg_namespace", "n", 11),
+    ("pg_proc", "pg_proc", "n", 2),
     ("pg_rewrite", "pg_class", "a", 2),
     ("pg_rewrite", "pg_class", "i", 140),
     ("pg_rewrite", "pg_class", "n", 395),
@@ -4337,14 +4341,36 @@ INITDB_DEPENDENCIES = [
 ]
 
 
-@pytest.mark.backlog("RP-1329")
+@pytest.mark.backlog_fixed("RP-1329")
 def test_a_fresh_database_holds_initdbs_dependencies(tmp_path: Any) -> None:
+    """Fixed: only `plpgsql`'s extension membership, 4 of the 1831 rows,
+    was there, where `pg_class` records all of them."""
     from tests.test_rust_pgserver_slice import _Server
 
     with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
         got = conn.execute(
             "select classid::regclass::text, refclassid::regclass::text, deptype::text, "
-            "count(*) from pg_depend where classid <> 'pg_proc'::regclass "
-            "group by 1, 2, 3 order by 1, 2, 3"
+            "count(*) from pg_depend group by 1, 2, 3 order by 1, 2, 3"
         ).fetchall()
     assert [tuple(r) for r in got] == INITDB_DEPENDENCIES
+
+
+@pytest.mark.backlog("RP-1546")
+def test_a_fresh_servers_collations_and_comments_are_the_recorded_ones(tmp_path: Any) -> None:
+    """A fresh cluster's `reltuples` is each catalog's row count, whatever
+    locales the operating system has: `initdb`'s closing VACUUM counted
+    them (PostgreSQL 15.20, private cluster, 2026-11-30: `pg_collation`
+    1283 and 1283, `pg_description` 5233 and 5233)."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
+        got = {
+            name: (
+                conn.execute(
+                    "select reltuples::int8 from pg_class where oid = %s::regclass", (name,)
+                ).fetchone()[0],
+                conn.execute(f"select count(*) from {name}").fetchone()[0],
+            )
+            for name in ("pg_collation", "pg_description")
+        }
+    assert {n: rows for n, (_, rows) in got.items()} == {n: rec for n, (rec, _) in got.items()}

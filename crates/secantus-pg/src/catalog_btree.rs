@@ -721,6 +721,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pg_depends_rows_are_the_ones_its_15_19_indexes_hold() {
+        // The rows were dumped from 15.20, the heap and the indexes from
+        // 15.19 (RP-1329): each row's (classid, objid, objsubid) and
+        // (refclassid, refobjid, refobjsubid) are the keys 15.19's two
+        // indexes hold for its TID, so only `deptype` is 15.20's word.
+        let heap = &initdb_heaps()[&2608];
+        let rows: Vec<Vec<&str>> = crate::system_catalogs::dumped("pg_depend")
+            .lines()
+            .map(|l| l.split('\t').collect())
+            .collect();
+        assert_eq!((rows.len(), heap.tids.len()), (1831, 1831));
+        for (index, first) in [(2673, 0), (2674, 3)] {
+            let keys: HashMap<i64, Vec<Bson>> = layouts()[&index]
+                .in_order()
+                .into_iter()
+                .map(|(key, tid)| (tid, key))
+                .collect();
+            assert_eq!(keys.len(), rows.len(), "index {index}");
+            for (tid, row) in heap.tids.iter().zip(&rows) {
+                let got: Vec<Option<i64>> = keys[tid].iter().map(crate::bson_i64).collect();
+                let want: Vec<Option<i64>> = row[first..first + 3]
+                    .iter()
+                    .map(|v| v.parse().ok())
+                    .collect();
+                assert_eq!(got, want, "index {index}, tid {tid}");
+            }
+        }
+    }
+
+    #[test]
     fn every_recorded_index_builds() {
         assert!(layouts().len() > 150);
         for (oid, l) in layouts() {
