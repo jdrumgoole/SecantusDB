@@ -437,14 +437,14 @@ def test_an_explain_of_a_geo_near_stage_is_the_geo_near_cursor_with_its_query(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-847")
+@pytest.mark.backlog_fixed("RM-847")
 def test_a_near_sphere_on_a_bare_geojson_point_is_a_near_query(
     mongod: Any, rust_mongo: Any
 ) -> None:
     """mongod 8.2.11 reads `{pts: {$nearSphere: {type: "Point",
     coordinates: [5, 5]}}}` (a GeoJSON point with no `$geometry`) as a
     near query and plans it as GEO_NEAR_2DSPHERE over `{t: 1, pts:
-    "2dsphere"}`, listing the leaf as given; `secantusd-mdb` refuses it
+    "2dsphere"}`, listing the leaf as given; `secantusd-mdb` refused it
     with 2, "invalid argument in geo near query: 0"."""
     flt = {"t": 2, "pts": {"$nearSphere": NEAR_PT}}
 
@@ -462,6 +462,145 @@ def test_a_near_sphere_on_a_bare_geojson_point_is_a_near_query(
         return (mongo_answer(planned), mongo_answer(found))
 
     answers = [answer(_load(client)) for client in (mongod, rust_mongo)]
+    assert answers[1] == answers[0]
+
+
+def _near_answers(client: Any, name: str, kind: str, conds: list[dict], ask: Any) -> list:
+    """What `ask(coll, {"p": cond})` answers for each of `conds`, over a
+    grid of points in a fresh collection with a `kind` index."""
+    coll = client["near_operands"][name]
+    coll.drop()
+    coll.insert_many([{"_id": i, "p": [i % 7, i // 7]} for i in range(49)])
+    coll.create_index([("p", kind)])
+    return [(c, mongo_answer(lambda c=c: ask(coll, {"p": c}))) for c in conds]
+
+
+def _ids(coll: Any, flt: dict) -> list:
+    return sorted(d["_id"] for d in coll.find(flt))
+
+
+def _keyed_plan(coll: Any, flt: dict) -> tuple:
+    reply = coll.database.command(
+        {"explain": {"find": coll.name, "filter": flt}, "verbosity": "queryPlanner"}
+    )
+    planner = reply["queryPlanner"]
+    return (
+        planner["parsedQuery"],
+        planner["winningPlan"]["stage"],
+        planner["planCacheShapeHash"],
+    )
+
+
+@pytest.mark.backlog_fixed("RM-1033")
+@pytest.mark.parametrize("op", ["$near", "$nearSphere", "$geoNear"])
+def test_a_near_operand_is_refused_as_mongod_refuses_it(
+    mongod: Any, rust_mongo: Any, op: str
+) -> None:
+    """mongod 8.2.11 reads a near operand as a point (legacy or GeoJSON)
+    and, when it is neither, as `{$geometry: ...}`, naming the first
+    argument it does not know. `secantusd-mdb` named another one, gave a
+    negative `$minDistance` 16898 (mongod: 16894) and a non-number 16897
+    (16893), and took a negative third number and a legacy `$geometry`."""
+    crs = {"type": "name", "properties": {"name": "urn:x-mongodb:crs:strictwinding:EPSG:4326"}}
+    operands: list[Any] = [
+        {"type": "Point"},
+        {"type": "LineString", "coordinates": [[0, 0], [1, 1]]},
+        {"coordinates": [5, 5], "type": 1},
+        {"type": "Point", "coordinates": [200, 5]},
+        dict(NEAR_PT, crs=crs),
+        {"x": "a"},
+        [5, 5, -1],
+        [5, 5, "x"],
+        {"$maxDistance": 3},
+        {"$geometry": 5},
+        {"$geometry": [5, 5]},
+        {"$geometry": ["a", 5]},
+        {"$geometry": {"x": 5, "y": 5}},
+    ]
+    conds = [{op: o} for o in operands]
+    for point in (NEAR_PT, {"type": "Point"}):
+        conds += [
+            {op: point, "$maxDistance": 300000},
+            {op: point, "$minDistance": 300000, "$maxDistance": 600000},
+            {op: point, "$minDistance": -1},
+            {op: point, "$minDistance": "a"},
+            {op: point, "$maxDistance": -1},
+            {op: point, "$foo": 1},
+        ]
+    answers = [_near_answers(c, "refused", "2dsphere", conds, _ids) for c in (mongod, rust_mongo)]
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog_fixed("RM-1034")
+def test_geo_near_and_its_distances_are_planned_and_keyed_as_near(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11 plans the `$geoNear` query operator as it plans
+    `$near` (`secantusd-mdb` explained a COLLSCAN and split its distances
+    off), leaves a near query's distances out of its plan cache key (which
+    had none), and keys a `$nearSphere` of a `$geometry` as a `$near`."""
+    geometry = {"$geometry": NEAR_PT}
+    sphere = [
+        {"$geoNear": NEAR_PT},
+        {"$geoNear": NEAR_PT, "$maxDistance": 300000},
+        {"$geoNear": geometry},
+        {"$near": NEAR_PT, "$maxDistance": 300000},
+        {"$near": {"coordinates": [5, 5]}},
+        {"$near": {"$maxDistance": 3, "$geometry": NEAR_PT}},
+        {"$nearSphere": NEAR_PT, "$minDistance": 5, "$maxDistance": 300000},
+        {"$nearSphere": geometry},
+        {"$near": [5, 5, 0.05]},
+        {"$geoNear": [5, 5], "$maxDistance": 3},
+    ]
+    flat = [
+        {"$geoNear": [5, 5]},
+        {"$geoNear": [5, 5], "$maxDistance": 3},
+        {"$near": [5, 5], "$maxDistance": 3},
+        {"$near": NEAR_PT},
+    ]
+    answers = [
+        [
+            _near_answers(c, "planned", "2dsphere", sphere, _keyed_plan),
+            _near_answers(c, "planned", "2d", flat, _keyed_plan),
+        ]
+        for c in (mongod, rust_mongo)
+    ]
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-1035")
+def test_a_bare_geojson_near_has_mongods_query_shape_hash(mongod: Any, rust_mongo: Any) -> None:
+    """mongod 8.2.11's explain gives a near query on a bare GeoJSON point a
+    `queryShapeHash`; `secantusd-mdb` gives none."""
+
+    def shape(coll: Any, flt: dict) -> Any:
+        return coll.database.command(
+            {"explain": {"find": coll.name, "filter": flt}, "verbosity": "queryPlanner"}
+        ).get("queryShapeHash")
+
+    conds = [{"$near": NEAR_PT}, {"$nearSphere": NEAR_PT, "$maxDistance": 5}]
+    answers = [_near_answers(c, "shape", "2dsphere", conds, shape) for c in (mongod, rust_mongo)]
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-1036")
+def test_a_malformed_near_is_refused_in_mongods_order(mongod: Any, rust_mongo: Any) -> None:
+    """mongod 8.2.11 refuses a near operator in a `$match` (5626500) before
+    it reads the operand, and a `$maxDistance` ahead of a `$near` as an
+    unknown operator; `secantusd-mdb` answers 2 for the operand, and "near
+    must be first in: ..."."""
+
+    def matched(coll: Any, flt: dict) -> list:
+        return list(coll.aggregate([{"$match": flt}]))
+
+    first = [{"$maxDistance": 1, "$near": NEAR_PT}]
+    answers = [
+        [
+            _near_answers(c, "order", "2dsphere", [{"$near": {"type": "Point"}}], matched),
+            _near_answers(c, "order", "2dsphere", first, _ids),
+        ]
+        for c in (mongod, rust_mongo)
+    ]
     assert answers[1] == answers[0]
 
 

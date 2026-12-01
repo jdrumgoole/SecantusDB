@@ -783,84 +783,86 @@ fn bound(v: &Bson, name: &str, codes: (i32, i32)) -> Parsed<f64> {
     }
 }
 
+/// A `$geometry`-less GeoJSON point, as mongod's `parseGeoJSONPoint` reads
+/// one: its `type` may be absent.
+fn geojson_point(d: &Document) -> Parsed<P> {
+    match d.get("type") {
+        None => {}
+        Some(Bson::String(t)) if t == "Point" => {}
+        Some(other) => {
+            let shown = other.as_str().unwrap_or_default();
+            return bad(format!(
+                "Expected geojson geometry with type Point, but got type {shown}"
+            ));
+        }
+    }
+    if let Some(why) = point_crs_problem(d) {
+        return bad(why);
+    }
+    in_bounds(flat_point(d.get("coordinates"))?)
+}
+
+/// A near query's point and whether it is GeoJSON, as mongod's
+/// `GeoParser::parseQueryPoint` tells the two apart: an array, or a document
+/// whose first member is a number, is a legacy point; any other document is
+/// GeoJSON.
+fn query_point(v: &Bson) -> Parsed<(P, bool)> {
+    match v {
+        Bson::Document(d) if d.values().next().and_then(num).is_none() => {
+            Ok((geojson_point(d)?, true))
+        }
+        _ => Ok((flat_point(Some(v))?, false)),
+    }
+}
+
 /// The `$near` query a condition document holds (`{$near: ..., $maxDistance:
 /// ...}`), or `None` when it holds none. Nothing else may share the document.
+///
+/// Read in the two passes of mongod's `GeoNearExpression`: the operand as a
+/// point with its distances beside it (`parseLegacyQuery`, where the point is
+/// legacy or GeoJSON), and when it is not one, as `{$geometry: ...}` with its
+/// distances inside (`parseNewQuery`). Measured on 8.2.11 (2026-12-01).
 pub fn near_condition(cond: &Document) -> Parsed<Option<Near>> {
     let is_near = |k: &str| matches!(k, "$near" | "$nearSphere" | "$geoNear");
     if !cond.keys().any(|k| is_near(k)) {
         return Ok(None);
     }
     let whole = || bson_value_repr(&Bson::Document(cond.clone()));
-    let Some((op, arg)) = cond.iter().next().filter(|(k, _)| is_near(k)) else {
+    let Some((_, first)) = cond.iter().next().filter(|(k, _)| is_near(k)) else {
         return bad(format!("near must be first in: {}", whole()));
     };
-    let mut spherical = op == "$nearSphere" || cond.contains_key("$nearSphere");
+    if members(first).is_none() {
+        return bad(format!("near must be first in: {}", whole()));
+    }
     let (mut min, mut max) = (None, None);
-    let geometry = match arg {
-        Bson::Document(d) => d.get("$geometry"),
-        _ => None,
-    };
-    let (centre, geojson) = if let (Bson::Document(d), Some(g)) = (arg, geometry) {
-        let shown = bson_value_repr(g);
-        let wrong = |why: String| {
-            Fallback::mongo(
-                2,
-                format!("invalid point in geo near query $geometry argument: {shown}  {why}"),
-            )
-        };
-        let reason = |f: Fallback| match f {
-            Fallback::Mongo { message, .. } => wrong(message),
-            other => other,
-        };
-        let centre = match g {
-            Bson::Document(gd) => match gd.get_str("type") {
-                Ok("Point") | Err(_) => {
-                    if let Some(why) = point_crs_problem(gd) {
-                        return Err(wrong(why));
-                    }
-                    in_bounds(flat_point(gd.get("coordinates")).map_err(reason)?).map_err(reason)?
-                }
-                Ok(other) => {
-                    return Err(wrong(format!(
-                        "Expected geojson geometry with type Point, but got type {other}"
-                    )))
-                }
-            },
-            other => in_bounds(flat_point(Some(other)).map_err(reason)?).map_err(reason)?,
-        };
-        for (k, v) in d {
-            match k.as_str() {
-                "$geometry" => {}
-                "$maxDistance" => max = Some(bound(v, "$maxDistance", (2, 2))?),
-                "$minDistance" => min = Some(bound(v, "$minDistance", (2, 2))?),
-                other => return bad(format!("invalid argument in geo near query: {other}")),
-            }
-        }
-        spherical = true;
-        (centre, true)
-    } else {
-        let Some(parts) = members(arg) else {
-            return bad(format!("near must be first in: {}", whole()));
-        };
-        if parts.is_empty() {
-            return bad("$geometry is required for geo near query");
-        }
-        let (Some(x), Some(y)) = (
-            parts.first().and_then(|v| num(v)),
-            parts.get(1).and_then(|v| num(v)),
-        ) else {
-            return bad("invalid argument in geo near query: 0");
-        };
-        if let Some(third) = parts.get(2).and_then(|v| num(v)) {
-            max = Some(third);
-        }
-        ((x, y), false)
-    };
-    for (k, v) in cond.iter().skip(1) {
+    let mut point = None;
+    for (k, v) in cond {
         match k.as_str() {
+            "$near" | "$nearSphere" | "$geoNear" => {
+                let Ok((centre, geojson)) = query_point(v) else {
+                    continue;
+                };
+                // A legacy point's third number is its greatest distance.
+                if !geojson {
+                    let third = members(v).and_then(|m| m.get(2).copied());
+                    if let Some(third) = third {
+                        let Some(third) = num(third) else {
+                            continue;
+                        };
+                        if third < 0.0 {
+                            return Err(Fallback::mongo(
+                                18522,
+                                "max distance must be non-negative",
+                            ));
+                        }
+                        max = Some(third);
+                    }
+                }
+                point = Some((centre, geojson, k == "$nearSphere"));
+            }
             "$maxDistance" => max = Some(bound(v, "$maxDistance", (16895, 16896))?),
-            "$minDistance" => min = Some(bound(v, "$minDistance", (16897, 16898))?),
-            "$near" | "$nearSphere" | "$geoNear" | "$uniqueDocs" => {}
+            "$minDistance" => min = Some(bound(v, "$minDistance", (16893, 16894))?),
+            "$uniqueDocs" => {}
             other => {
                 return Err(Fallback::mongo(
                     34413,
@@ -869,7 +871,10 @@ pub fn near_condition(cond: &Document) -> Parsed<Option<Near>> {
             }
         }
     }
-    if spherical && !geojson {
+    let Some((centre, geojson, sphere_op)) = point else {
+        return near_geometry(cond, first).map(Some);
+    };
+    if sphere_op && !geojson {
         if in_bounds(centre).is_err() {
             return bad("Legacy point is out of bounds for spherical query");
         }
@@ -879,11 +884,78 @@ pub fn near_condition(cond: &Document) -> Parsed<Option<Near>> {
     }
     Ok(Some(Near {
         centre,
-        spherical,
+        spherical: sphere_op || geojson,
         geojson,
         min,
         max,
     }))
+}
+
+/// `{$near: {$geometry: ..., $maxDistance: ..., $minDistance: ...}}`:
+/// mongod's `parseNewQuery`.
+fn near_geometry(cond: &Document, arg: &Bson) -> Parsed<Near> {
+    if let Some((k, v)) = cond.iter().nth(1) {
+        return bad(format!(
+            "geo near accepts just one argument when querying for a GeoJSON point. \
+             Extra field found: {k}: {}",
+            bson_value_repr(v)
+        ));
+    }
+    let (mut min, mut max) = (None, None);
+    let mut centre = None;
+    let empty = Document::new();
+    let args = match arg {
+        Bson::Document(d) => d,
+        Bson::Array(a) if !a.is_empty() => {
+            return bad("invalid argument in geo near query: 0");
+        }
+        _ => &empty,
+    };
+    for (k, v) in args {
+        match k.as_str() {
+            // Anything but an object is passed over.
+            "$geometry" if members(v).is_none() => {}
+            "$geometry" => {
+                let shown = match v {
+                    Bson::Array(a) => Bson::Document(
+                        a.iter()
+                            .enumerate()
+                            .map(|(i, x)| (i.to_string(), x.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
+                let shown = bson_value_repr(&shown);
+                let (p, geojson) = query_point(v).map_err(|f| match f {
+                    Fallback::Mongo { message, .. } => Fallback::mongo(
+                        2,
+                        format!(
+                            "invalid point in geo near query $geometry argument: \
+                             {shown}  {message}"
+                        ),
+                    ),
+                    other => other,
+                })?;
+                if !geojson {
+                    return bad(format!("$near requires geojson point, given {shown}"));
+                }
+                centre = Some(p);
+            }
+            "$maxDistance" => max = Some(bound(v, "$maxDistance", (2, 2))?),
+            "$minDistance" => min = Some(bound(v, "$minDistance", (2, 2))?),
+            other => return bad(format!("invalid argument in geo near query: {other}")),
+        }
+    }
+    let Some(centre) = centre else {
+        return bad("$geometry is required for geo near query");
+    };
+    Ok(Near {
+        centre,
+        spherical: true,
+        geojson: true,
+        min,
+        max,
+    })
 }
 
 impl Near {
@@ -2056,5 +2128,35 @@ mod tests {
              cross. Edge locations in degrees: [0.0000000, 0.0000000]-[3.0000000, 3.0000000] and \
              [0.0000000, 3.0000000]-[3.0000000, 0.0000000]"
         );
+    }
+
+    /// Measured on mongod 8.2.11 (RM-847, RM-1033).
+    #[test]
+    fn a_near_operand_is_a_point_or_a_geometry() {
+        let point = doc! { "type": "Point", "coordinates": [5, 6] };
+        for op in ["$near", "$nearSphere", "$geoNear"] {
+            let near = near_condition(&doc! { op: point.clone(), "$maxDistance": 7 })
+                .unwrap()
+                .unwrap();
+            assert_eq!(near.centre, (5.0, 6.0));
+            assert!(near.spherical && near.geojson);
+            // Metres, even under `$nearSphere`.
+            assert_eq!(near.max, Some(7.0));
+        }
+        let legacy = near_condition(&doc! { "$near": { "type": 5, "y": 6 } })
+            .unwrap()
+            .unwrap();
+        assert!(!legacy.geojson && !legacy.spherical);
+        let refused = |cond: Document| match near_condition(&cond) {
+            Err(Fallback::Mongo { code, .. }) => code,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert_eq!(refused(doc! { "$near": [5, 5, -1] }), 18522);
+        assert_eq!(refused(doc! { "$near": [5, 5], "$minDistance": -1 }), 16894);
+        assert_eq!(
+            refused(doc! { "$near": [5, 5], "$minDistance": "a" }),
+            16893
+        );
+        assert_eq!(refused(doc! { "$near": { "$geometry": [5, 5] } }), 2);
     }
 }

@@ -48,7 +48,7 @@ fn match_type_rank(op: &str) -> i32 {
         // GEO_NEAR follows `$expr` and precedes the twins it derives
         // (8.2.11, 2026-11-24: `$expr`, GEONEAR, `$_internalExprEq`).
         "$geoWithin" | "$within" | "$geoIntersects" => 21,
-        "$near" | "$nearSphere" => 22,
+        "$near" | "$nearSphere" | "$geoNear" => 22,
         // mongod's enum order for the twins `$expr` derives (8.2.11): only
         // `$_internalExprEq` beside `$_internalExprLt` was measured.
         "$_internalExprEq" => 23,
@@ -273,7 +273,7 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
     // A `$near` is one node with its `$maxDistance` / `$minDistance`
     // (measured 8.2.11: `{loc: {$nearSphere: [0, 0], $maxDistance: 0.25}}`
     // is its own `parsedQuery`), not a clause per operator.
-    if spec.contains_key("$near") || spec.contains_key("$nearSphere") {
+    if is_near(spec) {
         return vec![one(path, value.clone())];
     }
     let mut out: Vec<Document> = Vec::new();
@@ -723,12 +723,19 @@ fn elem_match_is_value(arg: &Document) -> bool {
     })
 }
 
+/// Whether a field's condition is a near query.
+fn is_near(spec: &Document) -> bool {
+    ["$near", "$nearSphere", "$geoNear"]
+        .iter()
+        .any(|op| spec.contains_key(op))
+}
+
 /// The clauses one `field: <value>` entry parses to, in the order written.
 fn field_written(path: &str, value: &Bson) -> Vec<Document> {
     let Bson::Document(spec) = value else {
         return field_clauses(path, value);
     };
-    if !is_operator_doc(value) || spec.contains_key("$near") || spec.contains_key("$nearSphere") {
+    if !is_operator_doc(value) || is_near(spec) {
         return field_clauses(path, value);
     }
     let mut out = Vec::new();

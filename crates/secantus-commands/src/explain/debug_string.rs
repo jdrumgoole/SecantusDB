@@ -199,7 +199,7 @@ fn predicate(path: &str, ops: &Document, level: usize, out: &mut String) {
     // `$nearSphere` (a `$geometry` point is not, even there; measured 8.2.11).
     if let Some((op, arg)) = ops
         .iter()
-        .find(|(k, _)| matches!(k.as_str(), "$near" | "$nearSphere"))
+        .find(|(k, _)| matches!(k.as_str(), "$near" | "$nearSphere" | "$geoNear"))
     {
         let geometry = matches!(arg, Bson::Document(d) if d.contains_key("$geometry"));
         let distance = |v: Option<&Bson>| match v {
@@ -210,6 +210,11 @@ fn predicate(path: &str, ops: &Document, level: usize, out: &mut String) {
         };
         let inside = match arg {
             Bson::Document(d) if geometry => distance(d.get("$maxDistance")),
+            // A legacy point's third number is its greatest distance.
+            Bson::Document(d) if distance(d.values().next()).is_some() => {
+                distance(d.values().nth(2))
+            }
+            Bson::Array(a) => distance(a.get(2)),
             _ => None,
         };
         let max = inside

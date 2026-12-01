@@ -3259,16 +3259,28 @@ produce the dump it exists for.
       bounds; the others are sort-key bytes it cannot print yet).
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_rings_scan_lists_the_other_fields_bounds
       Backlog-ID: RM-857
-- [ ] **A `$nearSphere` on a GeoJSON point with no `$geometry` is
-      refused.** Found closing RM-787 (2026-11-28, mongod 8.2.11). mongod
-      reads `{t: 2, pts: {$nearSphere: {type: "Point", coordinates: [5,
-      5]}}}` as a near query over `{t: 1, pts: "2dsphere"}`
-      (GEO_NEAR_2DSPHERE, the leaf listed as given) and returns its
-      documents; `secantusd-mdb` refuses the find and its explain with 2,
-      "invalid argument in geo near query: 0". The same point under
-      `$geometry` is planned as mongod plans it.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_near_sphere_on_a_bare_geojson_point_is_a_near_query
-      Backlog-ID: RM-847
+- [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
+      Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
+      hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash
+      whichever of `type` and `coordinates` is first; `crs`, an extra
+      member and a missing `type` each change it); `secantusd-mdb` gives
+      none (`near` in `query_shape.rs`). Two shapes were tried and hash
+      wrongly: the `$geometry` representative with `type` first, and with
+      `coordinates` first. Every `$geoNear` operator, `$uniqueDocs`, a
+      legacy point's third number and a `$geometry` with no `type` have
+      none either.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_bare_geojson_near_has_mongods_query_shape_hash
+      Backlog-ID: RM-1035
+- [ ] **A malformed near query is refused for the wrong reason in a
+      `$match`, and with its distance first.** Found closing RM-847
+      (2026-12-01, mongod 8.2.11). In an aggregation's `$match` mongod
+      refuses a near operator (5626500) before reading its operand, so
+      `{$near: {type: "Point"}}` is 5626500; `secantusd-mdb` reads the
+      operand first and answers 2. In a find, `{$maxDistance: 1, $near:
+      <point>}` is 2, "unknown operator: $maxDistance", where
+      `secantusd-mdb` says "near must be first in: ...".
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_malformed_near_is_refused_in_mongods_order
+      Backlog-ID: RM-1036
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 
