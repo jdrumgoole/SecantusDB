@@ -17152,7 +17152,10 @@ impl PgHandler {
             if missing_ok {
                 self.notice(
                     "00000",
-                    format!("relation \"{view}\" does not exist, skipping"),
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(view)
+                    ),
                     None,
                 );
                 return Ok(None);
@@ -21893,7 +21896,7 @@ impl PgHandler {
                         }),
                 };
                 let Some(ix) = found else {
-                    return Err(missing_relation(&Self::comment_relation(names)));
+                    return Err(missing_relation(&names.join(".")));
                 };
                 let key = Self::index_comment_key(ix);
                 self.put_comment_doc(
@@ -23699,7 +23702,10 @@ impl PgHandler {
             PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42704".into(),
-                format!("policy \"{n}\" for table \"{t}\" does not exist"),
+                format!(
+                    "policy \"{n}\" for table \"{}\" does not exist",
+                    secantus_pgplan::schemas::relname_of(t)
+                ),
             )))
         };
         let key = |t: &str, n: &str| format!("{t}\0{n}");
@@ -23783,14 +23789,25 @@ impl PgHandler {
                 table,
                 if_exists,
             } => {
-                if self.lookup(&table).is_none() {
+                if self.rule_relation_kind(&table)?.is_none() {
+                    if if_exists {
+                        self.notice(
+                            "00000",
+                            format!("relation \"{table}\" does not exist, skipping"),
+                            None,
+                        );
+                        return Ok(());
+                    }
                     return Err(missing_table(&table));
                 }
                 if find(&table, &name).is_none() {
                     if if_exists {
                         self.notice(
                             "00000",
-                            format!("policy \"{name}\" for relation \"{table}\" does not exist, skipping"),
+                            format!(
+                                "policy \"{name}\" for relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
                             None,
                         );
                         return Ok(());
@@ -29541,7 +29558,7 @@ impl PgHandler {
                     let _ = secantus_pgplan::take_error_location();
                     if literal.is_some() {
                         literal
-                    } else if secantus_pgplan::alter_finds_relation_by_name(sql) {
+                    } else if secantus_pgplan::relation_found_by_name(sql, name) {
                         None
                     } else {
                         secantus_pgplan::identifier_position(sql, name)
@@ -45365,6 +45382,7 @@ impl PgHandler {
             Statement::DropCast { .. } => "DROP CAST",
             Statement::CreateRule { .. } => "CREATE RULE",
             Statement::DropRule { .. } => "DROP RULE",
+            Statement::DropSkipped(tag) => tag,
             Statement::Fdw(op) => op.tag(),
             Statement::CreateEventTrigger { .. } => "CREATE EVENT TRIGGER",
             Statement::AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
@@ -47818,6 +47836,7 @@ impl PgHandler {
                 name,
                 if_exists,
             } => self.drop_rule(&table, &name, if_exists),
+            Statement::DropSkipped(tag) => Ok(vec![Response::Execution(Tag::new(tag))]),
             Statement::CreateEventTrigger {
                 name,
                 event,
@@ -53585,7 +53604,10 @@ impl PgHandler {
                     if missing_ok {
                         self.notice(
                             "00000",
-                            format!("relation \"{name}\" does not exist, skipping"),
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&name)
+                            ),
                             None,
                         );
                         return Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))]);

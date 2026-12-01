@@ -181,7 +181,7 @@ mod optype;
 mod semijoin;
 mod semijoin_hash;
 mod sort_input;
-pub use errpos::{alter_finds_relation_by_name, error_position};
+pub use errpos::{error_position, relation_found_by_name};
 pub use semijoin_hash::{with_fresh_subquery_cache, with_scan_cache, ScanCache};
 pub mod alter_routine;
 pub mod collation;
@@ -803,6 +803,9 @@ pub enum Statement {
         names: Vec<String>,
         if_exists: bool,
     },
+    /// `DROP TRIGGER | RULE | POLICY IF EXISTS` of one whose relation the
+    /// rewrites did not find, with its notice raised: only its tag is left.
+    DropSkipped(&'static str),
     /// `DROP RULE [IF EXISTS] name ON table`.
     DropRule {
         table: String,
@@ -5180,10 +5183,8 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
     let scanned = pg_query::scan(sql).ok()?;
     let ident = pg_query::protobuf::Token::Ident as i32;
     let tokens = &scanned.tokens;
-    let spelled = |tok: &pg_query::protobuf::ScanToken| -> Option<String> {
-        if tok.token != ident {
-            return None;
-        }
+    // After a dot any keyword is a name too (`public.tables`).
+    let named_after_dot = |tok: &pg_query::protobuf::ScanToken| -> Option<String> {
         let text = sql.get(tok.start as usize..tok.end as usize)?;
         Some(
             if let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
@@ -5192,6 +5193,9 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
                 text.to_ascii_lowercase()
             },
         )
+    };
+    let spelled = |tok: &pg_query::protobuf::ScanToken| {
+        (tok.token == ident).then(|| named_after_dot(tok)).flatten()
     };
     let is_dot = |i: usize| {
         tokens
@@ -5208,7 +5212,7 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
         for (i, tok) in tokens.iter().enumerate() {
             if spelled(tok).as_deref() == Some(schema)
                 && is_dot(i + 1)
-                && tokens.get(i + 2).and_then(spelled).as_deref() == Some(bare)
+                && tokens.get(i + 2).and_then(named_after_dot).as_deref() == Some(bare)
                 && !is_dot(i + 3)
             {
                 // A catalog-qualified `db.schema.name` points at the `db`.
@@ -48028,6 +48032,14 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     }
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectEventTrigger) {
         return event_triggers::plan_drop(d);
+    }
+    if d.objects.is_empty() {
+        match ObjectType::try_from(d.remove_type) {
+            Ok(ObjectType::ObjectTrigger) => return Ok(Statement::DropSkipped("DROP TRIGGER")),
+            Ok(ObjectType::ObjectRule) => return Ok(Statement::DropSkipped("DROP RULE")),
+            Ok(ObjectType::ObjectPolicy) => return Ok(Statement::DropSkipped("DROP POLICY")),
+            _ => {}
+        }
     }
     // `DROP RULE name ON table`: the object is `[schema.]table.rule`.
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectRule) {

@@ -3810,22 +3810,74 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1353.py::test_coalesce_of_an_interval_and_a_time
       Backlog-ID: RP-1627
 
-## Found while working RP-1217 (2026-11-29)
+## Found while working RP-1363 (2026-12-01)
 
-Measured on PostgreSQL 15.20. The gap tests are in
-`tests/backlog/test_rp_found_rp1217.py`; each runs in a transaction it
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1363.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **A `public.`-qualified missing relation loses its schema in the
-      42P01.** `select * from public.nosuch1217` (and `insert into`,
-      `alter table`, `create index on`, `comment on table`) is `relation
-      "public.nosuch1217" does not exist` on PostgreSQL 15.20, which
-      echoes the name as written; here it is `relation "nosuch1217" does
-      not exist`, the catalog key `public` names being stored bare. Another
-      schema keeps its qualification (`s.nosuch` reads `"s.nosuch"`).
-      `CREATE RULE` already reads the name back from the statement's text.
-      Verify: tests/backlog/test_rp_found_rp1217.py::test_public_qualified_missing_relation_named_as_written
-      Backlog-ID: RP-1363
+- [ ] **`MERGE` refuses a three-part column reference to its target.**
+      `merge into w using (values (1)) q(a) on public.w.id = q.a when
+      matched then delete` is `MERGE 1` on PostgreSQL 15.20; here it is
+      42P01 `invalid reference to FROM-clause entry for table "w"`, and
+      the same for `s.w.id` after `merge into s.w`. `merge::plan` gives
+      the target an alias in the queries it builds, which hides the
+      relation from `schema_refs::check`.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_merge_three_part_reference
+      Backlog-ID: RP-1664
+- [ ] **`ALTER TABLE | SEQUENCE IF EXISTS` of a missing relation sends no
+      notice.** `alter table if exists nosuch add column y int` (and
+      `rename to`, `rename column`) and `alter sequence if exists nosuch
+      restart` send `relation "nosuch" does not exist, skipping` on
+      PostgreSQL 15.20, the name without its schema; here nothing.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
+      Backlog-ID: RP-1665
+- [ ] **A `DROP ... IF EXISTS` notice loses the schema its table was
+      written with.** `drop trigger if exists zz on s.w` sends `trigger
+      "zz" for relation "s.w" does not exist, skipping` on PostgreSQL
+      15.20 (`NameListToString`, so as written; `DROP RULE` and `DROP
+      POLICY` the same); here it is `relation "w"`. The plan carries only
+      the table's key, which a name the path resolved has too.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_drop_if_exists_notice_names_the_table_as_written
+      Backlog-ID: RP-1666
+- [ ] **Some statements accept a missing relation.** `alter sequence sq
+      owned by nosuch.a`, `grant usage on sequence nosuch to public`,
+      `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
+      POLICY` whose USING reads `nosuch` are 42P01 `relation "nosuch" does
+      not exist` with no position on PostgreSQL 15.20; here each answers
+      its command tag. So does a `'nosuch'::regclass` in a policy's USING,
+      an index key over an empty table, a statistics expression, and a trigger's WHEN, a
+      publication's WHERE or `COPY ... FROM`'s (not in the gap test); all
+      but the policy's have the literal's position there.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_missing_relation_refused
+      Backlog-ID: RP-1667
+- [ ] **A view, index or composite type is not found as the relation it
+      is.** On PostgreSQL 15.20 `lock table v`, `create table c (like v)`
+      (or a composite type), `comment on column v.x is 'x'` and `alter
+      table ix rename to iy` (an index) work, `select * from ix` is 42809
+      `"ix" is an index`, and `lock table ix` is 42809 `cannot lock
+      relation "ix"`. Here each is 42P01, or 42809 for the composite's
+      LIKE. (A composite's `COMMENT ON COLUMN` is RP-1370.)
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
+      Backlog-ID: RP-1668
+- [ ] **A `pg_catalog.`-qualified missing relation loses its schema.**
+      `select * from pg_catalog.nosuch` is `relation "pg_catalog.nosuch"
+      does not exist` at 15 on PostgreSQL 15.20; here it is `relation
+      "nosuch"` at 26, the planner reading a catalog by its `relname`.
+      `missing_in_public` (`schemas.rs`) is the check `public` has; a
+      catalog's needs to know every catalog the server answers.
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_pg_catalog_qualified_missing_relation
+      Backlog-ID: RP-1669
+- [ ] **A relation's error is placed at the wrong mention, or nowhere.**
+      On PostgreSQL 15.20 `create table n as select * from n` is 42P01 at
+      the second `n` (here the first), `create table c (a int references
+      nosuch, b int default nextval('nosuch'))` at the literal (here at the
+      REFERENCES, looked up later), `select * from public.comp` of a
+      composite type is 42809 at `public` (here at `comp`), and `do $$
+      begin insert into nosuch values (1); end $$` has internal position
+      13 (here none).
+      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_error_position
+      Backlog-ID: RP-1670
 
 ## Found while working RP-1362 (2026-12-01)
 
@@ -3859,14 +3911,12 @@ rolls back.
       `suppress_redundant_updates_trigger`, is 42883 here.
       Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_on_a_system_catalog_refused
       Backlog-ID: RP-1656
-- [ ] **`public.pg_class` is read as the catalog.** `select 1 from
-      public.pg_class` is 42P01 `relation "public.pg_class" does not exist`
-      at 15 on PostgreSQL 15.20, and `create table public.pg_class (x int)`
-      makes a table; here the first reads the catalog and the second is
-      42P07, as `public`'s names and the catalogs' are both stored bare.
-      `CREATE RULE` reads the schema back from the statement's text;
-      `alter rule r on public.pg_class` is 42501 here and 42P01 there.
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_does_not_hold_the_catalogs
+- [ ] **`public` cannot hold a relation of a catalog's name.** `create
+      table public.pg_class (x int)` makes a table on PostgreSQL 15.20;
+      here it is 42P07, as `public`'s names and the catalogs' are both
+      stored bare. (A reference to a missing `public.pg_class` is 42P01
+      as there, since RP-1363.)
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name
       Backlog-ID: RP-1657
 - [ ] **`CREATE RULE` does not find some of PostgreSQL's own relations, or their rules.**
       A rule on `information_schema.tables` is `CREATE RULE` on PostgreSQL
@@ -3934,8 +3984,8 @@ Measured on PostgreSQL 15.20. The gap test is in
       `DROP DOMAIN`, 11 for `DROP TYPE`). `drop domain public.nosuchd`
       reads `type "public.nosuchd" does not exist` there, echoing the name
       as written; here it is `type "nosuchd"`, the parser folding `public.`
-      into the bare key (`DropStmt` in `secantus-pgplan`), the shape
-      RP-1363 has for relations.
+      into the bare key (`DropStmt` in `secantus-pgplan`), as it did for
+      relations before RP-1363.
       Verify: tests/backlog/test_rp_found_rp1218.py::test_drop_missing_type_error
       Backlog-ID: RP-1365
 

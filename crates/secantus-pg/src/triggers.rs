@@ -355,6 +355,7 @@ impl PgHandler {
             .iter()
             .any(|d| d.get_str("_id") == Ok(key.as_str()));
         if !exists {
+            let table = secantus_pgplan::schemas::relname_of(table);
             if if_exists {
                 self.notice(
                     "00000",

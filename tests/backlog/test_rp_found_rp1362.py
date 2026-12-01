@@ -4,7 +4,7 @@
 or misreported (RP-1653, fixed); `ALTER RULE` looked for the rule before
 its relation (RP-1654, fixed); the other DDL on a system catalog is
 accepted (RP-1656); a role that does not own a table may change or drop
-it (RP-1655); `public.pg_class` is read as the catalog (RP-1657);
+it (RP-1655); `public` cannot hold a table of a catalog's name (RP-1657);
 `CREATE RULE` does not find every relation of PostgreSQL's own, nor its
 rules (RP-1658); and `COMMENT ON TABLE` of a catalog is a 42P01
 (RP-1659).
@@ -210,15 +210,21 @@ PUBLIC_CATALOG = {
         None,
         None,
     ),
-    "create table public.pg_class (x int)": "CREATE TABLE",
 }
 
 
-@pytest.mark.backlog("RP-1657")
+@pytest.mark.backlog_fixed("RP-1657")
 @pytest.mark.parametrize("query", list(PUBLIC_CATALOG))
 def test_public_does_not_hold_the_catalogs(dsn: str, query: str) -> None:
-    """`public.pg_class` is a name in `public`, which has none."""
+    """`public.pg_class` was read as the catalog; it is a name in `public`,
+    which has none."""
     assert answer(dsn, query) == PUBLIC_CATALOG[query]
+
+
+@pytest.mark.backlog("RP-1657")
+def test_public_can_hold_a_catalogs_name(dsn: str) -> None:
+    """`public` may hold a table of a catalog's name."""
+    assert answer(dsn, "create table public.pg_class (x int)") == "CREATE TABLE"
 
 
 SYSTEM_RELATIONS = {
