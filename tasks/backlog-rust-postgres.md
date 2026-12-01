@@ -1259,6 +1259,11 @@ one beside it.
       entries a commit names. RP-715's first-against-warm failure (83 ms
       against 3 x 21 ms + 20 ms, PR #2992 at `47b7dbed4`) is a different
       comparison and was not looked at again.
+      Failed again on CI on 2026-12-01 (PR #3398 at `eba474be7`, run
+      46677405534): a ratio median of 1.14, 26.0 ms against 30.4 ms,
+      rounds 1.07 to 1.53, on a runner slower than the diagnostic one.
+      This was its first failure on `pg-batch-ci` since the 2026-11-27
+      fixes.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
