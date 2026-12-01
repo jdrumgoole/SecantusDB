@@ -3289,16 +3289,33 @@ produce the dump it exists for.
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **A `2dsphere` `$near`'s ring scans print `[MinKey, MaxKey]` for
-      the index's other fields.** Found closing RM-780 (2026-11-29, mongod
-      8.2.11). For `{pts: {$near: {$geometry: ...}}, t: 2}` over `{t: 1,
-      pts: "2dsphere"}`, each ring's IXSCAN (in `executionStages` and in the
-      executed `winningPlan`) lists `t: ["[2, 2]"]` on mongod;
-      `secantusd-mdb` scans with that bound but prints `[MinKey, MaxKey]`
-      (`ring_stages` in `explain/exec.rs` renders only the geo field's
-      bounds; the others are sort-key bytes it cannot print yet).
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_rings_scan_lists_the_other_fields_bounds
-      Backlog-ID: RM-857
+- [ ] **`explain` of a `$near` absorbs predicates its search does not
+      apply.** Found closing RM-857 (2026-12-01, mongod 8.2.11; the rows a
+      find returns, and their order, are mongod's). `geo_near_access` in
+      `explain/plan.rs` absorbs a predicate `leaf_bounds` decides, but the
+      search's bounds come from `trailing_intervals` in `explain/geo.rs`,
+      which declines some of them (`$eq` beside `$gt`, `$ne`, `$not`, two
+      clauses of an `$and`, an equality to a document, a regex); the search
+      is then not replayed, its rings are not listed and the predicate is
+      dropped, so `nReturned` is every document (60 for 30). Also:
+      `{$mod: [2, 0]}` is bounded but not filtered, so reports 60 for 30; a
+      multikey `{$gte: 2, $lte: 2}` reports 60 for 45; an equality to an
+      array and `$type` list no rings; and an `$or` on `z` over `{t: 1,
+      pts: "2dsphere", z: -1}` bounds `z` to `["[2, 2]", "[1, 1]"]` on
+      mongod, `[MaxKey, MinKey]` here. The search should take the bounds
+      the planner built.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
+      Backlog-ID: RM-1056
+- [ ] **A `2dsphere` `$near`'s rings examine a key or so more or fewer
+      than mongod's.** Found closing RM-857 (2026-12-01, mongod 8.2.11).
+      For `{pts: {$near: ...}, t: 2}` over `{t: 1, pts: "2dsphere"}` the
+      rings examine 20, 23, 5, 2, 0 keys on mongod and 21, 23, 5, 2, 1
+      here (the first ring also seeks 9 times there, 10 here). The last
+      ring has one interval; its seek finds no key to examine on mongod. A
+      descending `t` differs more (`{$gt: 1}`: 114 keys, 108 here): the
+      scan's keys ignore the field's direction (`geoorder/scan.rs`).
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_after_an_equality_examines_mongods_keys
+      Backlog-ID: RM-1057
 - [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
       Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
       hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash

@@ -250,14 +250,14 @@ def test_an_executed_flat_near_plan_lists_each_rings_scan_as_mongod_does(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-857")
+@pytest.mark.backlog_fixed("RM-857")
 def test_a_sphere_near_rings_scan_lists_the_other_fields_bounds(
     mongod: Any, rust_mongo: Any
 ) -> None:
     """mongod 8.2.11's ring IXSCANs under a GEO_NEAR_2DSPHERE over `{t: 1,
     pts: "2dsphere"}` for `{pts: {$near: ...}, t: 2}` list `t`'s bounds as
-    `["[2, 2]"]`; `secantusd-mdb` lists `["[MinKey, MaxKey]"]` (its scans
-    are bounded; only the rendering is wrong)."""
+    `["[2, 2]"]`; `secantusd-mdb` listed `["[MinKey, MaxKey]"]` (its scans
+    were bounded; only the rendering was wrong)."""
     flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": 2}
     answers = []
     for client in (mongod, rust_mongo):
@@ -266,6 +266,120 @@ def test_a_sphere_near_rings_scan_lists_the_other_fields_bounds(
         while near["stage"] != "GEO_NEAR_2DSPHERE":
             near = near["inputStage"]
         answers.append([r["inputStage"]["indexBounds"]["t"] for r in near["inputStages"]])
+    assert answers[1] == answers[0]
+
+
+def _near_stage(reply: dict) -> dict:
+    stage = reply["executionStats"]["executionStages"]
+    while not stage["stage"].startswith("GEO_NEAR") and "inputStage" in stage:
+        stage = stage["inputStage"]
+    return stage
+
+
+@pytest.mark.backlog_fixed("RM-857")
+def test_a_sphere_near_rings_scan_prints_each_kind_of_bound(mongod: Any, rust_mongo: Any) -> None:
+    """Each ring's IXSCAN lists the bounds of every field but the geo one as
+    mongod 8.2.11 does: a point in the query's own type, ranges, several
+    intervals, high to low under a descending field (one no predicate bounds
+    included), and those of one predicate when the field is multikey."""
+    indexes = [
+        [("t", 1), ("pts", "2dsphere")],
+        [("t", -1), ("pts", "2dsphere")],
+        [("pts", "2dsphere"), ("t", -1)],
+        [("t", 1), ("pts", "2dsphere"), ("z", -1)],
+    ]
+    preds: list = [2, 2.0, {"$gte": 1, "$lt": 3}, {"$gt": 1}, {"$in": [1, 3]}, {"$exists": True}]
+
+    def read(client: Any, index: list, arrays: bool) -> list:
+        coll = client["gw857"]["b"]
+        coll.drop()
+        docs = _geo_wildcard_docs()
+        if arrays:
+            for d in docs:
+                d["t"] = [d["t"], (d["t"] + 1) % 4]
+        coll.insert_many(docs)
+        coll.create_index(index, name="i")
+        out = []
+        for pred in preds:
+            flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": pred}
+            reply = _winning(coll, flt, "executionStats")
+            rings = _near_stage(reply).get("inputStages", [])
+            assert rings, (index, pred)
+            for ring in rings:
+                bounds = dict(ring["inputStage"]["indexBounds"])
+                bounds.pop("pts")
+                out.append((str(pred), bounds))
+        return out
+
+    for index in indexes:
+        for arrays in (False, True):
+            # Every ring of a search has the same bounds on these fields.
+            ref, got = (
+                [x for i, x in enumerate(rows) if x not in rows[:i]]
+                for rows in (read(mongod, index, arrays), read(rust_mongo, index, arrays))
+            )
+            assert got == ref, (index, arrays)
+
+
+@pytest.mark.backlog_fixed("RM-1058")
+def test_a_near_of_one_ring_lists_it_as_its_input_stage(mongod: Any, rust_mongo: Any) -> None:
+    """mongod 8.2.11 prints a stage's only child as `inputStage`, so a
+    `$near` whose search took one ring has no `inputStages`, in its
+    execution stages or its executed plan; `secantusd-mdb` listed an array
+    of one. Both replies' stages, whole."""
+    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": "a"}
+    answers = []
+    for client in (mongod, rust_mongo):
+        reply = _winning(_load(client), flt, "executionStats")
+        near = _near_stage(reply)
+        plan = reply["queryPlanner"]["winningPlan"]
+        answers.append((near.get("inputStage"), "inputStages" in near, plan))
+    assert answers[0][0] is not None
+    for stage in (a[0] for a in answers if a[0]):
+        for s in (stage, stage["inputStage"]):
+            s.pop("executionTimeMillisEstimate")
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-1056")
+def test_a_sphere_nears_explain_applies_every_predicate_it_absorbs(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11's explain of a `$near` over `{t: 1, pts: "2dsphere"}`
+    reports 30, 15, 30 and 0 documents for these predicates on `t`;
+    `secantusd-mdb` reports all 60 (a find returns the right ones)."""
+    preds: list = [
+        {"t": {"$ne": 1, "$gt": 0}},
+        {"t": {"$eq": 2, "$gt": 1}},
+        {"$and": [{"t": {"$gt": 0}}, {"t": {"$lt": 3}}]},
+        {"t": {"$eq": {"a": 1}}},
+    ]
+    answers = []
+    for client in (mongod, rust_mongo):
+        coll = _load(client)
+        answers.append(
+            [
+                _winning(coll, {"pts": {"$near": {"$geometry": NEAR_PT}}, **p}, "executionStats")[
+                    "executionStats"
+                ]["nReturned"]
+                for p in preds
+            ]
+        )
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-1057")
+def test_a_sphere_near_after_an_equality_examines_mongods_keys(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """mongod 8.2.11's rings for `{pts: {$near: ...}, t: 2}` over `{t: 1,
+    pts: "2dsphere"}` examine 20, 23, 5, 2 and 0 keys; `secantusd-mdb`'s
+    21, 23, 5, 2 and 1."""
+    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": 2}
+    answers = []
+    for client in (mongod, rust_mongo):
+        near = _near_stage(_winning(_load(client), flt, "executionStats"))
+        answers.append([r["inputStage"]["keysExamined"] for r in near["inputStages"]])
     assert answers[1] == answers[0]
 
 

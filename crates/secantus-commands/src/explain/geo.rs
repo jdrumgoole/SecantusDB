@@ -16,6 +16,7 @@
 //! could serve is left to the planner, as are a compound geo index's
 //! trailing fields under anything but an equality.
 
+use super::bounds::{render_bounds, sort_key, Interval};
 use crate::near::Found;
 use crate::storage::{RecordId, Storage, StorageError};
 use bson::{Bson, Document};
@@ -173,6 +174,59 @@ fn clauses(filter: &Document) -> Vec<(&str, &Bson)> {
     out
 }
 
+/// What the query makes of one field of a geo index, with its values kept:
+/// explain prints them, and a scan reads their keys ([`Trailing::keys`]).
+#[derive(Clone, Debug)]
+pub(crate) enum Trailing {
+    /// Every key: no predicate bounds the field (or it is the geo one).
+    Full,
+    /// One value (an equality).
+    Point(Bson),
+    /// The intervals of a range predicate.
+    Ranges(Vec<Interval>),
+}
+
+impl Trailing {
+    /// The bounds as the byte-sortable keys a scan compares.
+    fn keys(&self) -> Option<FieldBounds> {
+        Some(match self {
+            Trailing::Full => FieldBounds::Full,
+            Trailing::Point(v) => {
+                FieldBounds::Point(secantus_core::sortkey::encode_value(v, None).ok()?)
+            }
+            Trailing::Ranges(list) => FieldBounds::Ranges(
+                list.iter()
+                    .map(|i| (sort_key(&i.lo), i.lo_incl, sort_key(&i.hi), i.hi_incl))
+                    .collect(),
+            ),
+        })
+    }
+
+    /// The bounds as mongod prints them. `descending`: the index holds the
+    /// field's keys from high to low.
+    pub(crate) fn render(&self, descending: bool) -> Vec<Bson> {
+        match self {
+            Trailing::Full => render_bounds(&[Interval::all()], descending),
+            Trailing::Point(v) => render_bounds(&[Interval::point(v.clone())], descending),
+            Trailing::Ranges(list) => render_bounds(list, descending),
+        }
+    }
+}
+
+/// [`trailing_intervals`] as the keys a scan compares.
+pub(crate) fn trailing_bounds(
+    index: &GeoIndex,
+    filter: &Document,
+    multikey: &[bool],
+) -> Option<Vec<FieldBounds>> {
+    trailing_keys(&trailing_intervals(index, filter, multikey)?)
+}
+
+/// Each field's bounds as the keys a scan compares.
+pub(crate) fn trailing_keys(bounds: &[Trailing]) -> Option<Vec<FieldBounds>> {
+    bounds.iter().map(Trailing::keys).collect()
+}
+
 /// The bounds of the index's non-geo fields from the filter: one value
 /// under an equality, all of them with no predicate. `None` when a field
 /// has another predicate, whose bounds this does not build. `multikey`
@@ -181,16 +235,16 @@ fn clauses(filter: &Document) -> Vec<(&str, &Bson)> {
 /// order, since two of them may be met by different elements of an array
 /// (measured 8.2.11: `{t: {$gte: 1, $lte: 2}}` over a multikey `t` scans
 /// `[-inf, 2]`, and a document holding `[3, 0]` is returned).
-pub(crate) fn trailing_bounds(
+pub(crate) fn trailing_intervals(
     index: &GeoIndex,
     filter: &Document,
     multikey: &[bool],
-) -> Option<Vec<FieldBounds>> {
+) -> Option<Vec<Trailing>> {
     let cl = clauses(filter);
     let mut out = Vec::with_capacity(index.fields.len());
     for (at, field) in index.fields.iter().enumerate() {
         if at == index.geo_at {
-            out.push(FieldBounds::Full);
+            out.push(Trailing::Full);
             continue;
         }
         let preds: Vec<&Bson> = cl
@@ -203,7 +257,7 @@ pub(crate) fn trailing_bounds(
             continue;
         }
         let bound = match preds.as_slice() {
-            [] => FieldBounds::Full,
+            [] => Trailing::Full,
             // A range on the field bounds it too (measured 8.2.11:
             // `{loc: "2dsphere", k: 1}` with `k: {$gte: "a"}` scans
             // `["a", {})`).
@@ -222,7 +276,7 @@ pub(crate) fn trailing_bounds(
 
 /// The bounds of an equality on a trailing field: one value, never an
 /// array, a document, a regex or null.
-fn equality_bounds(v: &Bson) -> Option<FieldBounds> {
+fn equality_bounds(v: &Bson) -> Option<Trailing> {
     let value = match v {
         Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) => {
             if d.len() == 1 {
@@ -239,15 +293,15 @@ fn equality_bounds(v: &Bson) -> Option<FieldBounds> {
     ) {
         return None;
     }
-    Some(FieldBounds::Point(
-        secantus_core::sortkey::encode_value(value, None).ok()?,
-    ))
+    // A value with no key bounds nothing.
+    secantus_core::sortkey::encode_value(value, None).ok()?;
+    Some(Trailing::Point(value.clone()))
 }
 
 /// The bounds of a multikey trailing field: those of the first predicate of
 /// the query, in canonical order, that bounds it (`plan.rs` takes one the
 /// same way).
-fn multikey_bounds(field: &str, preds: &[&Bson]) -> Option<FieldBounds> {
+fn multikey_bounds(field: &str, preds: &[&Bson]) -> Option<Trailing> {
     // Each operator is a predicate of its own once canonical.
     let mut each: Vec<Bson> = Vec::new();
     for pred in preds {
@@ -282,7 +336,7 @@ fn multikey_bounds(field: &str, preds: &[&Bson]) -> Option<FieldBounds> {
 
 /// The bounds a trailing field's operators make, each operator's
 /// intervals intersected: `None` for one the bounds do not cover.
-fn range_bounds(pred: &Document, multikey: bool) -> Option<FieldBounds> {
+fn range_bounds(pred: &Document, multikey: bool) -> Option<Trailing> {
     let ctx = super::bounds::Ctx {
         multikey,
         sparse: false,
@@ -290,7 +344,7 @@ fn range_bounds(pred: &Document, multikey: bool) -> Option<FieldBounds> {
         plain_strings: true,
         keys_only: false,
     };
-    let mut list: Option<Vec<super::bounds::Interval>> = None;
+    let mut list: Option<Vec<Interval>> = None;
     for (op, arg) in pred {
         let (part, _) = super::bounds::leaf_bounds(&bson::doc! { op.clone(): arg.clone() }, ctx)?;
         list = Some(match list {
@@ -298,19 +352,7 @@ fn range_bounds(pred: &Document, multikey: bool) -> Option<FieldBounds> {
             Some(have) => super::bounds::intersect(&have, &part),
         });
     }
-    Some(FieldBounds::Ranges(
-        list?
-            .into_iter()
-            .map(|i| {
-                (
-                    super::bounds::sort_key(&i.lo),
-                    i.lo_incl,
-                    super::bounds::sort_key(&i.hi),
-                    i.hi_incl,
-                )
-            })
-            .collect(),
-    ))
+    Some(Trailing::Ranges(list?))
 }
 
 /// The geo predicate the filter puts on the index's field, as the bounds
