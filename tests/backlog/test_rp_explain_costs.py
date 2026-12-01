@@ -42,6 +42,24 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and a table with no index, for a join's repeated equalities
+# (RP-1314).
+_REPEATED = _ANALYSED + [
+    "create table f (a int, b text)",
+    "insert into f select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze f",
+]
+
+# Those, and one whose columns no other table has.
+_BARE = _ANALYSED + [
+    "create table g (x int, y text)",
+    "insert into g select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze g",
+]
+
+# Two tables of types whose `=` is not mergejoinable (RP-1631).
+_UNMERGEABLE = ["create table x1 (x xid, b box)", "create table x2 (x xid, b box)"]
+
 # Those, and a table of ten rows a key and one of four, for the counts of
 # a class-constant join's scans (RP-1303).
 _CLASS_COUNTS = _ANALYSED + [
@@ -8360,9 +8378,338 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
-    # Fixed in part (RP-1138 folds the repeat beside a class constant).
+    # RP-1314, measured on a private PostgreSQL 15.20 cluster: the repeat
+    # commuted, beside another key, a join filter, a Sort, a third table,
+    # under ANALYZE, and below an outer join's nullable side.
+    "a join's on equality written twice, commuted": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and k.a = e.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice around another": (
+        "RP-1314",
+        _REPEATED,
+        "explain select e.b, f.b from e join f on e.a = f.a and e.b = f.b and e.a = f.a",
+        [
+            "Hash Join  (cost=30.00..53.50 rows=100 width=6)",
+            "  Hash Cond: ((e.a = f.a) AND (e.b = f.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice beside a join filter": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a and e.b < k.b",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=333 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice under a sort": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a order by e.b",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=6)",
+            "  Sort Key: e.b",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's on equality written twice under analyze": (
+        "RP-1314",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a and e.a = k.a",
+        [
+            "Hash Join (actual rows=1000 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=1000 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 48kB",
+            "        ->  Seq Scan on k (actual rows=1000 loops=1)",
+        ],
+    ),
+    "a chain's on equalities written twice": (
+        "RP-1314",
+        _REPEATED,
+        "explain (costs off) select e.b, k.b, f.b from e join k on e.a = k.a and e.a ="
+        " k.a join f on f.a = k.a and f.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = f.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on f",
+        ],
+    ),
+    "a nullable side's on equality written twice": (
+        "RP-1314",
+        _REPEATED,
+        "explain (costs off) select e.b, k.b, f.b from e left join (k join f on f.a ="
+        " k.a and f.a = k.a) on e.b = k.b",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.b = e.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (f.a = k.a)",
+            "        ->  Seq Scan on f",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a reduced left join's on equality written twice": (
+        "RP-1314",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a and e.a = k.a where k.b = 'v1'",
+        [
+            "Hash Join  (cost=18.75..36.39 rows=100 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # An outer join's ON makes no equivalence class: both are kept.
+    "a left join's on equality written twice is two clauses": (
+        "RP-1314",
+        _REPEATED,
+        "explain (costs off) select e.b, f.b from e left join f on e.a = f.a and e.a = f.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: ((e.a = f.a) AND (e.a = f.a))",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on f",
+        ],
+    ),
+    # An ON's equality the WHERE or a later ON repeats (RP-1417).
+    "a where repeats its join's on equality": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where k.a = e.a and e.b = 'v1'",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a where repeats its left join's on equality": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a where e.a = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a where repeats its on's equality to a constant": (
+        "RP-1417",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.a = 3 where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a later on repeats an earlier one's equality": (
+        "RP-1417",
+        _REPEATED,
+        "explain (costs off) select e.b, k.b, f.b from e join k on e.a = k.a join f on"
+        " f.a = k.a and e.a = k.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = f.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on f",
+        ],
+    ),
+    # An expression's equality written twice (RP-1630).
+    "a join's expression equality written twice": (
+        "RP-1630",
+        _REPEATED,
+        "explain select e.b, f.b from e join f on e.a = f.a + 1 and e.a = f.a + 1",
+        [
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=6)",
+            "  Hash Cond: ((f.a + 1) = e.a)",
+            "  ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join's expression equality repeated by its where": (
+        "RP-1630",
+        _REPEATED,
+        "explain select e.b, f.b from e join f on e.b = f.b || 'x' where f.b || 'x' = e.b",
+        [
+            "Merge Join  (cost=129.66..224.66 rows=5000 width=6)",
+            "  Merge Cond: (e.b = ((f.b || 'x'::text)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: ((f.b || 'x'::text))",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    # Found while working RP-1314, measured likewise.
+    "a join on an xid hashes": (
+        "RP-1631",
+        _UNMERGEABLE,
+        "explain (costs off) select 1 from x1 join x2 on x1.x = x2.x",
+        [
+            "Hash Join",
+            "  Hash Cond: (x1.x = x2.x)",
+            "  ->  Seq Scan on x1",
+            "  ->  Hash",
+            "        ->  Seq Scan on x2",
+        ],
+    ),
+    "a join on a box is a nested loop": (
+        "RP-1631",
+        _UNMERGEABLE,
+        "explain (costs off) select 1 from x1 join x2 on x1.b = x2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (x1.b = x2.b)",
+            "  ->  Seq Scan on x1",
+            "  ->  Materialize",
+            "        ->  Seq Scan on x2",
+        ],
+    ),
+    "a column equal to itself is not null": (
+        "RP-1632",
+        _ANALYSED,
+        "explain (costs off) select 1 from e where a = a",
+        [
+            "Seq Scan on e",
+            "  Filter: (a IS NOT NULL)",
+        ],
+    ),
+    "a left join on two hash clauses is priced": (
+        "RP-1633",
+        _REPEATED,
+        "explain select e.b, f.b from e left join f on e.a = f.a and e.b = f.b",
+        [
+            "Hash Left Join  (cost=30.00..53.50 rows=1000 width=6)",
+            "  Hash Cond: ((e.a = f.a) AND (e.b = f.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's on equality written twice is priced": (
+        "RP-1633",
+        _REPEATED,
+        "explain select e.b, f.b from e left join f on e.a = f.a and e.a = f.a",
+        [
+            "Hash Left Join  (cost=30.00..52.51 rows=1000 width=6)",
+            "  Hash Cond: ((e.a = f.a) AND (e.a = f.a))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on f  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an update's from join is searched with its target": (
+        "RP-1634",
+        _REPEATED,
+        "explain (costs off) update e set b = 'x' from k join f on k.a = f.a where e.a = k.a",
+        [
+            "Update on e",
+            "  ->  Hash Join",
+            "        Hash Cond: (k.a = f.a)",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+        ],
+    ),
+    "an exists over a join is pulled up": (
+        "RP-1635",
+        _REPEATED,
+        "explain (costs off) select e.b from e where exists (select 1 from k join f on"
+        " k.a = f.a where k.b = e.b)",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k.b)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  HashAggregate",
+            "              Group Key: k.b",
+            "              ->  Hash Join",
+            "                    Hash Cond: (f.a = k.a)",
+            "                    ->  Seq Scan on f",
+            "                    ->  Hash",
+            "                          ->  Seq Scan on k",
+        ],
+    ),
+    "an on equality repeated by its bare name": (
+        "RP-1638",
+        _BARE,
+        "explain select g.y, k.b from g join k on g.x = k.a and x = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (g.x = k.a)",
+            "  ->  Seq Scan on g  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an on's bare equality repeated by the where": (
+        "RP-1638",
+        _BARE,
+        "explain select g.y, k.b from g join k on x = k.a where g.x = k.a",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=1000 width=6)",
+            "  Hash Cond: (g.x = k.a)",
+            "  ->  Seq Scan on g  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # RP-1138 folds the repeat beside a class constant.
     "a join's on equality written twice beside a class constant": (
-        "RP-1314:fixed",
+        "RP-1314",
         _ANALYSED,
         "explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a where e.a = 3",
         [
@@ -20407,6 +20754,9 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1314",
+        "RP-1417",
+        "RP-1630",
         "RP-1495",
         "RP-1600",
         "RP-1601",
