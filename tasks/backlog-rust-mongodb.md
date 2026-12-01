@@ -940,13 +940,40 @@ These are explicit non-goals. Don't add them without a reason.
       whose read is a COLLSCAN. Measured 2026-11-30.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_time_series_group_names_its_plan_and_engine
       Backlog-ID: RM-938
-- [ ] **An aggregate of an `$or` with an `$expr` names the wrong indexes.** mongod
-      8.2.11 says `IXSCAN { a: 1 }, IXSCAN { b: 1 }`, as its branches'
-      trials chose; this server says `IXSCAN { a: 1 }` twice (`count` and
-      `distinct` too). Its writes say what mongod's do. Measured
-      2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_contested_or_with_an_expr_names_each_branch_it_tried
-      Backlog-ID: RM-939
+- [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
+      `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
+      sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads
+      both branches through `b_1` (500 keys); this server reads the first
+      through `a_1` (600), so documents the sort ties can come back in
+      another order. Without the sort, or without the `$expr`, they agree.
+      Cause not found. Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_sorted_or_with_an_expr_reads_the_index_mongod_does
+      Backlog-ID: RM-971
+- [ ] **An `$or` beside an unindexed clause examines half mongod's
+      documents.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], z: null}` over
+      `a_1` and `b_1`, both read `b_1` for each branch, but mongod 8.2.11
+      counts two documents for each key (`docsExamined` 202 for 101 keys
+      in the first batch, 400 for 200 in all) and this server one. An
+      `$expr` in place of `z` does the same. Likely a FETCH in each branch
+      and one above the `OR` (not checked). Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_counts_the_fetch_in_each_branch
+      Backlog-ID: RM-972
+- [ ] **An `$or` whose branches an `$expr` beside it empties names two
+      scans.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
+      4]}}` over `a_1` and `b_1`, mongod 8.2.11 says `IXSCAN { b: 1 }`; this
+      server says it twice. Both examine no key, in a `find` or a write.
+      Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_branch_an_expr_empties_names_one_scan
+      Backlog-ID: RM-973
+- [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
+      `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
+      0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
+      (200 keys); this server reads the `$expr`'s range of `b_1` (900).
+      `plan::distinct_plan` tries only single indexes (`candidate_uses`),
+      and `plan::candidates` offers nothing for a query with `wanted` set.
+      Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr
+      Backlog-ID: RM-974
 - [ ] **A time-series read ignores the direction of a `$natural` hint.**
       mongod 8.2.11 reads the buckets backward under `{$natural: -1}`
       (`v: 4, 9, 14, ...` first over five series of `v = i`, `m = i % 5`)

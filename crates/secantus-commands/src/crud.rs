@@ -1318,6 +1318,8 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut write_errors: Vec<Bson> = Vec::new();
     // Command-level `let` → vars visible to `$expr` in each spec's `q` filter.
     let let_vars = crate::util::command_let_vars(doc.get("let"), ctx);
+    // mongod substitutes them before it plans a write's query too.
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     // A `let` mongod refuses is reported for each statement it reaches.
     let let_problem = match doc.get("let") {
         Some(Bson::Document(vars)) => argtypes::let_problem(vars),
@@ -1787,6 +1789,8 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut paged = false;
     // Its stages (`execStats`, RM-359), and whether it read the record count.
     let mut stages: Option<Document> = None;
+    // The plan a stream ran, which a trial may have chosen (RM-939).
+    let mut summary: Option<String> = None;
     let mut fast_count = false;
     // A time-series collection counts the measurements its buckets unpack to.
     let time_series = crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some();
@@ -1933,9 +1937,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
             })?
         };
-        if let Some((counted, keys, docs, run)) = counted {
+        if let Some((counted, keys, docs, run, plan)) = counted {
             examined = Some((keys, docs));
             stages = run;
+            summary = plan;
             paged = true;
             counted
         } else if filter.is_empty() {
@@ -2034,6 +2039,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             keys_examined,
             docs_examined,
             exec_stages: stages,
+            plan_summary: summary,
             ..Default::default()
         });
     }
@@ -2042,15 +2048,15 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 /// A `count` run as mongod's plan for it runs, when a stream can run it
 /// (RM-023): how many documents it counts after `skip`, up to `limit`, the
-/// keys and documents it examined, and its stages (`execStats`, RM-359).
-/// `None`: count as before.
+/// keys and documents it examined, its stages (`execStats`, RM-359) and the
+/// plan's summary. `None`: count as before.
 #[allow(clippy::type_complexity)]
 fn count_read(
     storage: &dyn crate::Storage,
     ask: &crate::explain::order::Ask,
     skip: i64,
     limit: i64,
-) -> Result<Option<(i64, i64, i64, Option<Document>)>, StorageError> {
+) -> Result<Option<(i64, i64, i64, Option<Document>, Option<String>)>, StorageError> {
     let planned = crate::explain::order::Planned::Count { skip, limit };
     let Some(plan) = crate::explain::order::counted_plan(storage, ask, planned)? else {
         return Ok(None);
@@ -2073,7 +2079,8 @@ fn count_read(
     let stages = crate::profiler::profiled()
         .then(|| stream.count_stats(&plan, n))
         .flatten();
-    Ok(Some((n, keys, docs, stages)))
+    let summary = crate::explain::summary::summary_of_plan(&plan, storage, ask.db, ask.coll);
+    Ok(Some((n, keys, docs, stages, summary)))
 }
 
 /// Stages allowed in a pipeline-form (`u: [...]`) update
@@ -2325,6 +2332,8 @@ pub(crate) fn update_in(
     // Command-level `let` → vars visible to `$expr` in each spec's `q` filter
     // (and to pipeline-form `u` expressions). Resolved once for the batch.
     let let_vars = crate::util::resolve_let_vars_at(doc.get("let"), cluster_time.ok());
+    // mongod substitutes them before it plans a write's query too.
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     let standalone = cluster_time == Err(true);
 
     // Collection validator on the POST-APPLY document (code 121) unless

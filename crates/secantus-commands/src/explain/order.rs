@@ -1428,7 +1428,7 @@ fn trial_buffer(trial: &plan::Trial, need: i64) -> TrialBuffer {
 
 /// A plan the subplanner made of a rooted `$or`, under the stages that
 /// pass its documents along.
-fn subplanned(node: &Node) -> bool {
+pub(crate) fn subplanned(node: &Node) -> bool {
     match node {
         Node::Subplan(_) => true,
         Node::Projection { input, .. }
@@ -3248,6 +3248,9 @@ pub(crate) struct Counted {
     pub docs: Vec<Vec<u8>>,
     pub keys_examined: i64,
     pub docs_examined: i64,
+    /// The plan's summary, where a trial chose the plan or its branches',
+    /// which the catalog alone cannot name (RM-939).
+    pub summary: Option<String>,
     /// What the plan's blocking sort of documents took in, in the order it
     /// took it, when `keep_sort_input` asked and the plan has one.
     pub sort_input: Option<Vec<Vec<u8>>>,
@@ -3301,6 +3304,7 @@ pub(crate) fn count_scanned(
             docs: vec![empty; all.docs.len()],
             keys_examined: all.keys_examined,
             docs_examined: all.docs_examined,
+            summary: None,
             sort_input: None,
         },
         summary.join(", "),
@@ -3336,6 +3340,9 @@ pub(crate) fn find_counted(
     let Some((plan, trial)) = planned else {
         return Ok(None);
     };
+    let summary = (trial.is_some() || subplanned(&plan))
+        .then(|| super::summary::summary_of_plan(&plan, storage, ask.db, ask.coll))
+        .flatten();
     // No budget here: the pipeline's leading `$sort` holds the sort to its
     // budget and counts its spills, once (a second count doubled them).
     let opts = super::stream::Options {
@@ -3362,6 +3369,7 @@ pub(crate) fn find_counted(
         docs: all.docs,
         keys_examined: all.keys_examined,
         docs_examined: all.docs_examined,
+        summary,
         sort_input: stream.take_sort_input(),
     }))
 }

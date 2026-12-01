@@ -1099,7 +1099,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         crate::opdebug::note_examined(
                             counted.keys_examined,
                             counted.docs_examined,
-                            None,
+                            counted.summary,
                         );
                         sort_input = counted.sort_input;
                         return Ok(counted.docs);
