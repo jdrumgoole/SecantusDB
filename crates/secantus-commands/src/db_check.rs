@@ -1559,6 +1559,7 @@ struct CheckedIndex {
     /// As mongod shows it, with no field that is this server's own.
     spec: Document,
     fields: Vec<String>,
+    ordering: Ordering,
     /// Where the check starts and ends, as KeyString prefixes and as
     /// documents.
     low: Vec<u8>,
@@ -1573,6 +1574,20 @@ impl CheckedIndex {
     fn document(&self, key: &IndexKeyRow) -> Document {
         let values = key.values.iter().cloned();
         self.fields.iter().cloned().zip(values).collect()
+    }
+
+    /// The bound the hash read makes of a key: its decoded values written
+    /// again, as a KeyString prefix. As in mongod 8.2.11 this is not always
+    /// the key read: a `Decimal128` between 2**53 and 2**55 with a fraction
+    /// can decode as another number (RM-892). A collated string is the
+    /// collator's sort key already.
+    fn decoded_bound(&self, key: &IndexKeyRow) -> Result<Vec<u8>, CommandError> {
+        let mut b = Builder::new(Version::V1, self.ordering);
+        for v in &key.values {
+            b.append_bson_element(v)
+                .map_err(|e| error(1, format!("a dbCheck bound has no key: {e:?}")))?;
+        }
+        Ok(b.buffer().to_vec())
     }
 }
 
@@ -1721,7 +1736,9 @@ impl Checker<'_> {
     ///   `skipLookupForExtraKeys`) and to find where the batch ends
     ///   ([`Self::look_up`]);
     /// - then on one new snapshot, whose timestamp its oplog entry carries,
-    ///   to hash the keys' KeyStrings ([`Self::hash_keys`]).
+    ///   to hash the keys' KeyStrings ([`Self::hash_keys`]), between bounds
+    ///   made of the batch's decoded keys
+    ///   ([`CheckedIndex::decoded_bound`]).
     ///
     /// `false` when the server is stopping or the run was killed.
     fn extra_index_keys(&self) -> Result<bool, CommandError> {
@@ -1739,16 +1756,18 @@ impl Checker<'_> {
             .cloned()
             .unwrap_or_default();
         let mut from = index.low.clone();
+        let mut hash_from = index.low.clone();
         for number in 1.. {
             let mut found = LookedUp::default();
             let hashed = self
                 .look_up(&index, &throttle, &from, &mut found)
                 .and_then(|()| {
                     let high = match (&found.next, &found.last) {
-                        (Some(_), Some(last)) => &last.key,
-                        _ => &index.high,
+                        (Some(_), Some(last)) => index.decoded_bound(last)?,
+                        _ => index.high.clone(),
                     };
-                    self.hash_keys(&index, &throttle, &from, high, found.last.as_ref())
+                    let last = found.last.as_ref();
+                    self.hash_keys(&index, &throttle, &hash_from, &high, last)
                 });
             let (hashed, read_at) = match hashed {
                 Ok(hashed) => hashed,
@@ -1806,6 +1825,7 @@ impl Checker<'_> {
             }
             start = index.document(&next);
             first_key = unnamed(&next);
+            hash_from = index.decoded_bound(&next)?;
             from = next.key;
         }
         Ok(true)
@@ -1941,6 +1961,7 @@ impl Checker<'_> {
             name: name.to_string(),
             spec: shown_spec,
             fields,
+            ordering,
             low,
             high,
             start,
