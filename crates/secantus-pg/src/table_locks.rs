@@ -10,7 +10,6 @@
 //! An autocommit statement takes no hold (it waits on the others' holds),
 //! so a `LOCK` does not wait for one that is IN FLIGHT.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -31,9 +30,6 @@ struct Table {
     /// The sessions waiting, and on what: `(pid, table, mode)`.
     waiting: Mutex<Vec<(i32, String, i32)>>,
     released: Condvar,
-    /// `holds.len()`, readable without the lock: the common case -- no
-    /// `LOCK TABLE` anywhere -- costs every statement one atomic load.
-    count: AtomicUsize,
 }
 
 fn table() -> &'static Table {
@@ -42,7 +38,6 @@ fn table() -> &'static Table {
         holds: Mutex::new(Vec::new()),
         waiting: Mutex::new(Vec::new()),
         released: Condvar::new(),
-        count: AtomicUsize::new(0),
     })
 }
 
@@ -120,9 +115,14 @@ pub fn mode_name(mode: i32) -> &'static str {
     }
 }
 
-/// Is any table locked at all?
-pub fn any() -> bool {
-    table().count.load(Ordering::Relaxed) > 0
+/// Does `pid` hold `mode` on `table`?
+pub fn holds(table_name: &str, pid: i32, mode: i32) -> bool {
+    table()
+        .holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|h| h.table == table_name && h.pid == pid && h.mode == mode)
 }
 
 /// Wait until `mode` on `table` would not conflict with another session's
@@ -204,7 +204,6 @@ pub fn acquire<E>(
             pid,
             mode,
         });
-        t.count.store(holds.len(), Ordering::Relaxed);
     }
     Ok(true)
 }
@@ -221,7 +220,6 @@ pub fn release(pid: i32) {
     holds.retain(|h| h.pid != pid);
     let changed = holds.len() != before;
     if changed {
-        t.count.store(holds.len(), Ordering::Relaxed);
         t.released.notify_all();
     }
     drop(holds);

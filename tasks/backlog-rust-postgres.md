@@ -4432,31 +4432,95 @@ Measured on PostgreSQL 15.19 (the shared reference on port 5415).
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 tests are in `tests/backlog/test_rp_found_rp860.py`.
 
+## Found while working RP-1418 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, where
+every test in `tests/backlog/test_rp_found_rp1418.py` passes.
+
+- [ ] **A temporary or unlogged sequence is stored as a permanent one.**
+      `pg_class.relpersistence` is `p` where PostgreSQL has `t` and `u`. A
+      temporary one is told by its schema and goes with its session, but
+      nothing keeps UNLOGGED, so an unlogged one's `nextval` and `setval`
+      take an xid (`sequence_needs_wal` knows the persistence of the table
+      a sequence belongs to, not its own).
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_keeps_its_persistence
+      Backlog-ID: RP-1715
+
+- [ ] **A sequence's CACHE is recorded and not applied.** PostgreSQL
+      gives each session CACHE values at a time (`SeqTable`'s `last` and
+      `cached`), so two sessions taking turns at a CACHE 5 sequence get 1, 6,
+      2, 7; here 1, 2, 3, 4. `sequences::next` is `nextval_internal` for a
+      cache of one; what is missing is the fetch count and the session's
+      table, which `setval`, ALTER SEQUENCE, a new relfilenode and DISCARD
+      SEQUENCES each clear or reset.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_hands_out_its_cache
+      Backlog-ID: RP-1716
+
+- [ ] **`ALTER SEQUENCE ... NO MAXVALUE` / `NO MINVALUE` changes
+      nothing.** PostgreSQL puts the type's bound back (and forgets the
+      values already logged). Here `SequenceOptions` cannot tell it from the
+      option not being given.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_sequence_no_maxvalue_removes_the_bound
+      Backlog-ID: RP-1717
+
+- [ ] **A row `INSERT ... ON CONFLICT` skips takes an xid.**
+      PostgreSQL checks the arbiter (`ExecCheckIndexConstraints`) before it
+      writes anything. Here `insert_on_conflict` stamps the row and inserts
+      it, then takes it back when that conflicts.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_on_conflict_checks_its_arbiter_before_it_writes
+      Backlog-ID: RP-1718
+
+- [ ] **Every ALTER TABLE takes ACCESS EXCLUSIVE.** PostgreSQL takes
+      what its actions need (`AlterTableGetLockLevel`): SHARE UPDATE
+      EXCLUSIVE for VALIDATE CONSTRAINT or SET WITHOUT CLUSTER, SHARE ROW
+      EXCLUSIVE for ENABLE TRIGGER, and so on. Here `ddl_locks` takes mode 8
+      for all, so they wait for readers, and take an xid when they change
+      nothing.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_table_takes_the_lock_its_actions_need
+      Backlog-ID: RP-1719
+
+- [ ] **GRANT on a type, a language or a database records
+      nothing.** It answers GRANT, and `typacl`, `lanacl` and `datacl` stay
+      NULL where PostgreSQL 15.20 adds the role.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_grant_on_a_type_a_language_or_a_database_is_recorded
+      Backlog-ID: RP-1720
+
+- [ ] **`ALTER STATISTICS ... SET STATISTICS` changes nothing.** It
+      answers ALTER STATISTICS, and `stxstattarget` does not change.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_statistics_records_its_target
+      Backlog-ID: RP-1721
+
+- [ ] **`INSERT INTO t SELECT` of fewer columns than `t` has is
+      42601 when `t` has a conditional rule.** It is `table "__rule_in" has 1
+      columns available but 2 columns specified`; PostgreSQL inserts the row,
+      its other columns their defaults. Naming the columns works.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_an_insert_select_of_fewer_columns_through_a_rule
+      Backlog-ID: RP-1722
+
+- [ ] **A `FOR UPDATE` cursor locks its rows before they are
+      fetched.** PostgreSQL locks each row as FETCH reaches it (`ExecLockRows`),
+      so DECLARE alone locks none and takes no xid. Here the rows are
+      locked, and the xid taken, before the first FETCH.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_locking_cursor_locks_a_row_as_it_is_fetched
+      Backlog-ID: RP-1723
+
+- [ ] **`CREATE SCHEMA public` succeeds.** PostgreSQL 15.20 answers
+      42P06, and does nothing with IF NOT EXISTS. Here `public` has no row in
+      `__sql_schemas__`, the one place CREATE SCHEMA looks, so it makes one.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_the_public_schema_exists_to_create_schema
+      Backlog-ID: RP-1724
+
+- [ ] **`pg_stat_activity.client_addr` and `client_port` are NULL.**
+      PostgreSQL shows the connection's. The addresses are on the backend's
+      entry (`BackendEntry::addrs`), which `inet_client_addr()` reads.
+      Verify: tests/backlog/test_rp_found_rp1418.py::test_pg_stat_activity_shows_the_client
+      Backlog-ID: RP-1725
+
 ## Found while working RP-1230 (2026-11-30)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1230.py`, whose expected
 answers all pass on that cluster.
-
-- [ ] **A transaction takes its xid only from a row write or a placed
-      catalog row.** On PostgreSQL 15.19 DDL (`CREATE TABLE`, `COMMENT`,
-      ...), `nextval`, a row lock (`SELECT ... FOR UPDATE`) and an ACCESS
-      EXCLUSIVE table lock each assign one, at the first change; here,
-      of these, only DDL whose catalog rows are placed does, since
-      2026-11-30 (`catalog_places.rs`, RP-291: making or dropping a
-      table, a view, a function or a database; regression test
-      `test_ddl_that_writes_a_placed_catalog_row_takes_an_xid`). After
-      the rest `txid_current_if_assigned()` is null and the DEBUG5
-      trace prints 0. The other way round, a write in a block that
-      touches no row (and a COPY that fails on its first) takes none
-      there and one here: `wait_for_table_locks` assigns it as the
-      statement starts, for `pg_locks`. `xids::assign` already gives the
-      innermost subtransaction's; what is missing is calling it where
-      any other catalog row is written (`xids::catalog_writer`; not per
-      statement: `CREATE TABLE IF NOT EXISTS` of a table that exists
-      takes none).
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_transaction_takes_its_xid_at_its_first_change
-      Backlog-ID: RP-1418
 
 - [ ] **DDL counts the wrong number of command ids.** The `cmin` of a row
       written after a statement in its block is how many
