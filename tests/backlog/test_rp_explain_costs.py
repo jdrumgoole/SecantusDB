@@ -55,6 +55,27 @@ _UNINDEXED_PAIR = _ANALYSED + [
     "analyze e2",
 ]
 
+# Those, and two with a secondary index, one of two columns (RP-1301).
+_EXPR_INDEXED = _ANALYSED + [
+    "create table x (a int, b text, c int)",
+    "insert into x select g % 50, 'v' || (g % 10), g from generate_series(1, 5000) g",
+    "create index x_a on x (a)",
+    "analyze x",
+    "create table ac (a int, c int, b text)",
+    "insert into ac select g, g % 7, 'v' || (g % 10) from generate_series(1, 2000) g",
+    "create index ac_ac on ac (a, c)",
+    "analyze ac",
+]
+
+# A table with a primary key and one with no index, never analysed
+# (RP-1553).
+_NEVER_KEYED = [
+    "create table u (a int primary key, b text)",
+    "insert into u select g, 'v' from generate_series(1, 100) g",
+    "create table w (a int, b text)",
+    "insert into w select g, 'v' from generate_series(1, 100) g",
+]
+
 # Those, and a table with a partial index (RP-1412), one with an index on
 # its text column (RP-1413).
 _PARTIAL_INDEX = _ANALYSED + [
@@ -5737,6 +5758,198 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
             "        Index Cond: (a = 3)",
             "        Filter: (length(b) > 1)",
+        ],
+    ),
+    # Measured likewise (RP-1301): each path a side's quals reach filters the
+    # rows it fetches by the expression, whichever one wins.
+    "a class constant join beside an expression qual on both sides": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a"
+        " where e.a = 3 and length(k.b) > 1 and length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..30.81 rows=1 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+        ],
+    ),
+    "a class constant join beside an expression qual an index holds": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a where e.a = 3 and k.a % 2 = 1",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+            "        Filter: ((a % 2) = 1)",
+        ],
+    ),
+    "a class constant join beside an expression qual on a bitmap scan": (
+        "RP-1301",
+        _EXPR_INDEXED,
+        "explain select e.b, x.b from e join x on e.a = x.a where e.a = 3 and length(x.b) > 1",
+        [
+            "Nested Loop  (cost=5.04..52.62 rows=33 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Bitmap Heap Scan on x  (cost=5.04..34.79 rows=33 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+            "        ->  Bitmap Index Scan on x_a  (cost=0.00..5.03 rows=100 width=0)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's fixed key beside an expression qual on the indexed side": (
+        "RP-1301",
+        _ANALYSED,
+        "explain select e.b, k.b from k left join e on e.a = k.a where k.a = 3 and length(k.b) > 1",
+        [
+            "Nested Loop Left Join  (cost=0.28..25.81 rows=1 width=6)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    # Alone in the FROM (RP-1545): a sequential scan where that is cheaper,
+    # an index-only scan, and a BitmapOr.
+    "a wide range beside an expression filter is a sequential scan": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 900 and length(c) > 1",
+        [
+            "Seq Scan on k1000  (cost=0.00..23.50 rows=300 width=4)",
+            "  Filter: ((a < 900) AND (length(c) > 1))",
+        ],
+    ),
+    "a range beside an expression filter the index holds is index only": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and a % 2 = 1",
+        [
+            "Index Only Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=1 width=4)",
+            "  Index Cond: (a < 20)",
+            "  Filter: ((a % 2) = 1)",
+        ],
+    ),
+    "an OR beside an expression filter is a BitmapOr": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select * from i3000 where (a = 7 or b = 9) and length(c) > 1",
+        [
+            "Bitmap Heap Scan on i3000  (cost=9.03..27.25 rows=20 width=11)",
+            "  Recheck Cond: ((a = 7) OR (b = 9))",
+            "  Filter: (length(c) > 1)",
+            "  ->  BitmapOr  (cost=9.03..9.03 rows=61 width=0)",
+            "        ->  Bitmap Index Scan on i3000_pkey  (cost=0.00..4.29 rows=1 width=0)",
+            "              Index Cond: (a = 7)",
+            "        ->  Bitmap Index Scan on i3000_b  (cost=0.00..4.73 rows=60 width=0)",
+            "              Index Cond: (b = 9)",
+        ],
+    ),
+    # Found while working RP-1301, on the same cluster (fixed): the scan an
+    # equality on the key reads printed zeros, and a total of 16.005
+    # printed as 16.00, its startup added before its run cost was summed.
+    "an equality beside an expression filter is priced": (
+        "RP-1554",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a = 5 and length(c) > 1",
+        [
+            "Index Scan using k1000_pkey on k1000  (cost=0.28..8.30 rows=1 width=4)",
+            "  Index Cond: (a = 5)",
+            "  Filter: (length(c) > 1)",
+        ],
+    ),
+    "a bitmap scan beside an expression filter rounds its total": (
+        "RP-1555",
+        _EXPR_INDEXED,
+        "explain select a from ac where a < 30 and length(b) > 1",
+        [
+            "Bitmap Heap Scan on ac  (cost=4.50..16.01 rows=10 width=4)",
+            "  Recheck Cond: (a < 30)",
+            "  Filter: (length(b) > 1)",
+            "  ->  Bitmap Index Scan on ac_ac  (cost=0.00..4.50 rows=29 width=0)",
+            "        Index Cond: (a < 30)",
+        ],
+    ),
+    # Found likewise, open.
+    "an expression filter beside an index range under a limit": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1 limit 2",
+        [
+            "Limit  (cost=0.28..3.08 rows=2 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=4)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under a sort": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1 order by b",
+        [
+            "Sort  (cost=8.78..8.80 rows=6 width=8)",
+            "  Sort Key: b",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=8)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under an aggregate": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select count(*) from k1000 where a < 20 and length(c) > 1",
+        [
+            "Aggregate  (cost=8.72..8.73 rows=1 width=8)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=0)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "a class constant join with a further equality beside an expression qual": (
+        "RP-1552",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b = k.b"
+        " where e.a = 3 and length(k.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=6)",
+            "  Join Filter: (e.b = k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 1)",
+        ],
+    ),
+    "a range over a never analysed table is a bitmap scan": (
+        "RP-1553",
+        _NEVER_KEYED,
+        "explain select b from u where a < 20",
+        [
+            "Bitmap Heap Scan on u  (cost=7.43..22.72 rows=423 width=32)",
+            "  Recheck Cond: (a < 20)",
+            "  ->  Bitmap Index Scan on u_pkey  (cost=0.00..7.33 rows=423 width=0)",
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a class constant join over never analysed tables": (
+        "RP-1553",
+        _NEVER_KEYED,
+        "explain select w.b, u.b from w join u on w.a = u.a where w.a = 3",
+        [
+            "Nested Loop  (cost=0.15..34.11 rows=6 width=64)",
+            "  ->  Index Scan using u_pkey on u  (cost=0.15..8.17 rows=1 width=36)",
+            "        Index Cond: (a = 3)",
+            "  ->  Seq Scan on w  (cost=0.00..25.88 rows=6 width=36)",
+            "        Filter: (a = 3)",
         ],
     ),
     # Found likewise: under a plain Aggregate the join beside an
@@ -18682,6 +18895,10 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1301",
+        "RP-1545",
+        "RP-1554",
+        "RP-1555",
         "RP-1300",
         "RP-1547",
         "RP-1486",

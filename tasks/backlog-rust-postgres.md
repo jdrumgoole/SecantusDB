@@ -2279,16 +2279,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a descending limit over a range reads the index backward]
       Backlog-ID: RP-1544
 
-- [ ] **A range beside an expression filter does not read the index.**
-      `explain select a from k1000 where a < 20 and length(c) > 1`
-      (analysed, `a` the primary key) is an unpriced Seq Scan; a private
-      PostgreSQL 15.20 cluster prints `Index Scan using k1000_pkey
-      (cost=0.28..8.70 rows=6 width=4)` with `Filter: (length(c) > 1)`.
-      `residual_scan_beside` (scan_estimate.rs) declines a filtered table
-      with an index. Found while working RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range beside an expression filter reads the index]
-      Backlog-ID: RP-1545
-
 - [ ] **A LEFT JOIN's generated equality goes after its ON's own
       constant.** `explain (costs off) select e2.b, e.b from e2 left join e
       on e.a = e2.a and e.b = 'v3' where e2.a = 3` (two tables of 1000
@@ -2325,22 +2315,50 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a NOT of a boolean column]
       Backlog-ID: RP-1550
 
-- [ ] **A join a class constant fixes stays a Hash Join beside an
-      expression qual on the indexed side.** `explain select e.b, k.b from
-      e join k on e.a = k.a where e.a = 3 and length(k.b) > 1` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) prints an unpriced `Hash
-      Join` whose Hash is over `Index Scan using k_pkey on k` with only
-      `Filter: (length(b) > 1)`; a private PostgreSQL 15.20 cluster prints
-      `Nested Loop (cost=0.28..25.81 rows=1 width=6)` over that Index Scan
-      (`cost=0.28..8.30`) with `Index Cond: (a = 3)` and the Filter.
-      `joined_implied_estimate` (scan_estimate.rs) prices a side with
-      expression comparisons as its sequential scan
-      (`residual_scan_beside`), which declines a filtered table with an
-      index; no index path here takes expression quals
-      (`user_scan_path_reading`, `index_scan_estimate`). Found while
-      working RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an expression qual on the indexed side]
-      Backlog-ID: RP-1301
+- [ ] **An expression filter beside an index range is unpriced under a
+      Sort, a LIMIT or an Aggregate.** `explain select a from k1000 where
+      a < 20 and length(c) > 1 limit 2` (analysed, `a` the primary key)
+      prints an unpriced `Limit` over `Seq Scan on k1000`; a private
+      PostgreSQL 15.20 cluster prints `Limit (cost=0.28..3.08 rows=2
+      width=4)` over `Index Scan using k1000_pkey`. `... order by b` is an
+      unpriced Sort over a Seq Scan, and `select count(*) ...` an unpriced
+      Aggregate over a Subquery Scan, each over that Index Scan there.
+      Without `length(c) > 1` all three are right, and the scan alone is
+      right since RP-1301: `user_paths` takes the expression comparisons,
+      but `user_upper_path`, which plans these, passes it none. Found while
+      working RP-1301.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under an aggregate]
+      Backlog-ID: RP-1551
+
+- [ ] **A class-constant join with a further equality stays a Hash Join
+      beside an expression qual on the indexed side.** `explain select
+      e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3 and
+      length(k.b) > 1` prints an unpriced `Hash Join`; a private PostgreSQL
+      15.20 cluster prints `Nested Loop (cost=0.28..25.81 rows=1 width=6)`
+      with `Join Filter: (e.b = k.b)`. Without the expression (RP-1138), or
+      without the further equality (RP-1301), it is right.
+      `joined_implied_estimate` weighs the further equality's hash and
+      merge paths over `hash_side_with`, whose scan beside expression
+      comparisons is `residual_scan_beside`'s, which declines a filtered
+      table with an index that does not lead with that key. Found while
+      working RP-1301.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join with a further equality beside an expression qual]
+      Backlog-ID: RP-1552
+
+- [ ] **A never-analysed table's filtered scan is never an index path.**
+      With `u (a int primary key, b text)` of 100 rows never analysed,
+      `explain select b from u where a < 20` prints `Seq Scan on u
+      (cost=0.00..25.88 rows=423 width=32)`, a wrong plan and not an
+      unpriced one; a private PostgreSQL 15.20 cluster prints `Bitmap Heap
+      Scan on u (cost=7.43..22.72 rows=423 width=32)` over `Bitmap Index
+      Scan on u_pkey`. A join to it whose WHERE fixes the key (`select w.b,
+      u.b from w join u on w.a = u.a where w.a = 3`) is an unpriced Hash
+      Join, a Nested Loop over `Index Scan using u_pkey` there.
+      `user_paths` declines a table with no statistics unless it reads an
+      InitPlan, though it has PostgreSQL's defaults for that case. Found
+      while working RP-1301.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range over a never analysed table is a bitmap scan], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join over never analysed tables]
+      Backlog-ID: RP-1553
 
 - [ ] **A plain aggregate over a class-constant join beside an
       expression qual prints a Subquery Scan with no name.** `explain
