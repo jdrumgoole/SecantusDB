@@ -13870,9 +13870,10 @@ fn expand_table_like(
                 .and_then(domains::user_domain);
             let ty = match &domain {
                 Some(d) => quote_type_path(&d.name),
-                None => {
-                    scalar::format_type_text(&col.pg_type, (col.typmod >= 0).then_some(col.typmod))
-                }
+                // The modifier is given even when it is -1: without one an
+                // unsized `bpchar` or `bit` prints as `character` / `bit`,
+                // which reads back as `char(1)` / `bit(1)` (RP-1561).
+                None => scalar::format_type_text(&col.pg_type, Some(col.typmod)),
             };
             let mut sql = format!("{} {ty}", q(&col.name));
             // `transformTableLikeClause` copies `attcollation` with the type
@@ -13900,10 +13901,7 @@ fn expand_table_like(
                     let text = value_text(v).replace('\'', "''");
                     format!(
                         "'{text}'::{}",
-                        scalar::format_type_text(
-                            &col.pg_type,
-                            (col.typmod >= 0).then_some(col.typmod)
-                        )
+                        scalar::format_type_text(&col.pg_type, Some(col.typmod))
                     )
                 });
                 if let Some(d) = col
