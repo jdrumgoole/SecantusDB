@@ -575,6 +575,8 @@ pub(crate) struct Outcome {
     pub order: Vec<usize>,
     /// The rounds of work the trial ran: each plan's `works`.
     pub works: i64,
+    /// Why the trial ended, for `metrics.query.multiPlanner`.
+    pub stopped: super::multi_planner::Stopped,
 }
 
 /// `kBonusEpsilon`.
@@ -610,17 +612,25 @@ pub(crate) fn run(
         .collect::<Option<_>>()?;
     let max_works = max_works(total);
     let mut works = 0i64;
+    // Every plan works once a round, the round a plan ends the trial
+    // included; each plan that ends it is counted
+    // (`MultiPlanStage::workAllPlans`).
+    let mut stopped = super::multi_planner::Stopped {
+        works_limit: true,
+        ..Default::default()
+    };
     while works < max_works {
         works += 1;
-        let mut done = false;
+        let mut round = super::multi_planner::Stopped::default();
         for stage in stages.iter_mut() {
             match stage.work(env) {
-                Work::Advanced(_) => done |= stage.returned >= need,
-                Work::Eof => done = true,
-                Work::NeedTime => {}
+                Work::Advanced(_) if stage.returned >= need => round.results_limit += 1,
+                Work::Eof => round.eof += 1,
+                Work::Advanced(_) | Work::NeedTime => {}
             }
         }
-        if done {
+        if round.results_limit + round.eof > 0 {
+            stopped = round;
             break;
         }
     }
@@ -669,6 +679,7 @@ pub(crate) fn run(
         stats,
         order,
         works,
+        stopped,
     })
 }
 

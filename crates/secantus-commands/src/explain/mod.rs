@@ -29,6 +29,7 @@ pub(crate) mod geo;
 pub(crate) mod hoist;
 mod hybrid;
 mod json_schema;
+pub(crate) mod multi_planner;
 mod node;
 pub(crate) mod order;
 mod parsed;

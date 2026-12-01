@@ -515,7 +515,8 @@ impl StatusCounters {
         doc! { "killedDueToMaxTimeMSExpired": Bson::Int64(self.max_time_expired.load(Relaxed)) }
     }
 
-    /// `metrics.query`: the multi-document updates and deletes.
+    /// `metrics.query`: the multi-document updates and deletes, the spills
+    /// and the plan trials.
     pub fn query(&self) -> Document {
         let names = [
             "deleteManyCount",
@@ -545,6 +546,7 @@ impl StatusCounters {
         };
         out.insert("bucketAuto", spills(&BUCKET_AUTO_METRICS));
         out.insert("group", spills(&GROUP_METRICS));
+        out.insert("multiPlanner", crate::explain::multi_planner::document());
         out.insert("setWindowFields", spills(&WINDOW_METRICS));
         out.insert(
             "sort",

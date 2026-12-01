@@ -398,6 +398,18 @@ These are explicit non-goals. Don't add them without a reason.
   Backlog-ID: RM-960
   Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
 
+- [ ] **An aggregate whose `$group` is answered by a DISTINCT_SCAN runs
+      no plan trial and caches no plan.** Over `a_1` and `a_1_b_1`,
+      `[{$sort: {a: 1}}, {$group: {_id: "$a", f: {$first: "$b"}}}]` makes
+      mongod 8.2.11 try the two DISTINCT_SCANs on each of the first two
+      runs (`metrics.query.multiPlanner`: one trial, 2 plans, 202 works,
+      both stopping at 101 groups) and run the cached plan on the third,
+      its entry active at 101 works. This server's `explain` names the same
+      winner and rejected plan, but the aggregate itself tries nothing and
+      `$planCacheStats` lists no entry. Found 2026-12-01 building RM-856.
+      Verify: tests/backlog/test_rm_found_2026_12_01_group_distinct_trial.py::test_a_group_answered_by_a_distinct_scan_tries_and_caches_its_plan
+      Backlog-ID: RM-989
+
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
 
 - **AUTHORISED DIVERGENCE (Joe): Decimal128 transcendentals keep the
@@ -3237,28 +3249,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **RM-610's explain test measures wall time, which moves with the
-      machine.**
-      `tests/backlog/test_rm_found_2026_11_13_contested_reads.py::test_a_contested_read_costs_what_it_returns`
-      compares how an `explain` at `queryPlanner` of a contested `find` grows
-      in time from 10,000 to 100,000 documents against mongod's (within
-      3x). Its sibling for a `find` with a limit and an `updateOne` timed
-      the same way and failed on Linux CI about one run in two after
-      storage-model phase 4a-4b (PRs #2918, #2920, `main` a70d23e2), and
-      again on PG snapshot PR #3127 (run 46122467550, job 140909740969,
-      2026-11-28), where mongod's own `find` went from 0.83 to 3.52 ms. That
-      test now compares `explain`'s `allPlansExecution` counts instead (both
-      servers 101 returned, 101 keys and 101 documents examined, for the
-      winning plan and each of the three trial plans, at both sizes; mongod
-      8.2.11, 2026-11-28). An `explain` at `queryPlanner` reports no counts,
-      so this one can count only through `metrics.query.multiPlanner`,
-      which mongod moves for it (202 works at both sizes) and this server
-      does not keep (RM-856; `metrics.queryExecutor`, RM-846,
-      does not move for an explain at `queryPlanner`); convert it when
-      that lands.
-      Backlog-ID: RM-728
-      Verify: none -- a test-quality item: the behaviour is right on every run measured here; what is wrong is that the test can fail on timing alone
-
 - [ ] **RUST MongoDB server: `serverStatus` has no
       `metrics.queryExecutor`.** mongod 8.2.11 counts the work every read
       and write does there: `scanned` (index keys examined), `scannedObjects`
@@ -3268,8 +3258,7 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       keys, 50 documents and one collection scan; a contested `find` with a
       limit of 101 over `{a: {$gte: 0}, b: {$gte: 0}}` (indexes on `a` and
       `b`) by 101 and 101, at 10,000 documents and at 100,000. This server's
-      `metrics` has no `queryExecutor` key. It is also what a test can count
-      when `explain` reports nothing (RM-728). Found 2026-11-28.
+      `metrics` has no `queryExecutor` key. Found 2026-11-28.
       Verify: tests/backlog/test_rm_found_2026_11_28_query_executor.py::test_a_find_moves_the_query_executor_counters_as_mongod
       Backlog-ID: RM-846
 
@@ -3286,20 +3275,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       to a count (RM-814).
       Verify: tests/backlog/test_rm_found_2026_11_28_single_write_retest.py::test_a_single_update_or_delete_tests_a_miss_once
       Backlog-ID: RM-855
-
-- [ ] **RUST MongoDB server: `serverStatus` has no
-      `metrics.query.multiPlanner`.** mongod 8.2.11 counts every plan trial
-      there, `explain` at `queryPlanner` included, which reports no counts
-      of its own: `classicCount`, `classicNumPlans`, `classicWorks` and
-      `stoppingCondition.hitResultsLimit`. An `explain` at `queryPlanner` of
-      a `find` over `{a: {$gte: 0}, b: {$gte: 0}}` with limit 101 (indexes on
-      `a` and `b`) adds 1, 2, 202 and 2, over 10,000 documents and over
-      100,000 alike. This server's `metrics` has no `query.multiPlanner`
-      key. It is the count RM-728's explain test can compare in place of
-      the time the explain took (`metrics.queryExecutor`, RM-846, does not
-      move for an explain at `queryPlanner`). Found 2026-11-28.
-      Verify: tests/backlog/test_rm_found_2026_11_28_multiplanner_metrics.py::test_an_explain_at_query_planner_counts_its_trial_in_server_status
-      Backlog-ID: RM-856
 
 - [ ] **A write to a collection waits for a running write's whole statement.**
       mongod 8.2.11 lets a second writer update a document while a

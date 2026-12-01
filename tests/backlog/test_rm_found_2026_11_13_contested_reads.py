@@ -5,26 +5,22 @@ stops once the read has what it needs.
 The reference is mongod, asked live (`mongod_rs`, a one-member replica set);
 the Rust server is `secantusd-mdb` (`rust_mongo`). A read that stops at its
 limit costs the same over 10,000 documents and 100,000, one that reads every
-match costs ten times as much. The find and the write compare what `explain`
-says each plan examined, mongod's own measure of the cost; the explain at
-`queryPlanner` reports no counts, so it still compares how each server's
-time grows (RM-728: wall time moved with the machine and failed on CI; it
-can count through `metrics.queryExecutor` once RM-846 lands).
+match costs ten times as much. Each test counts that cost rather than timing
+it (RM-728: wall time moved with the machine and failed on CI, mongod's own
+explain going from 0.91 to 3.21 ms in run 46605220923). The find and the
+write compare what `explain` says each plan examined. The explain at
+`queryPlanner` reports no counts, so it compares what `serverStatus` says the
+trial did (`metrics.query.multiPlanner`, RM-856), and how many storage reads
+each server made (`wiredTiger.cursor`).
 """
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 _QUERY = {"a": {"$gte": 0}, "b": {"$gte": 0}}
-#: A tenfold collection: a read that stops at what it needs costs about the
-#: same over both, one that reads every match about ten times as much.
-#: Three separates the two with room for timing noise.
-_RATIO = 3.0
 
 
 def _seed(db: Any, n: int) -> None:
@@ -37,49 +33,44 @@ def _seed(db: Any, n: int) -> None:
     db.c.create_index("b")
 
 
-def _best_ms(call: Callable[[], Any]) -> float:
-    best = float("inf")
-    for _ in range(3):
-        began = time.monotonic()
-        call()
-        best = min(best, time.monotonic() - began)
-    return best * 1000
-
-
-#: Each server's measured milliseconds, `{server: {n: {name: ms}}}`, so a
-#: failure says what was measured (RM-728).
-_TIMES: dict[str, dict[int, dict[str, float]]] = {}
-
-
-def _growth(client: Any, names: tuple[str, ...], label: str = "") -> dict[str, bool]:
-    """For each operation `names` picks over the contested query: whether
-    its time over 100,000 documents is within `_RATIO` of its time over
-    10,000."""
-    db = client["rm_found_contested_reads"]
-    every: dict[str, Callable[[], Any]] = {
-        "find with a limit": lambda: list(db.c.find(_QUERY).limit(101)),
-        "updateOne": lambda: db.command(
-            "update", "c", updates=[{"q": _QUERY, "u": {"$inc": {"z": 1}}}]
-        ),
-        "explain at queryPlanner": lambda: db.command(
-            "explain", {"find": "c", "filter": _QUERY, "limit": 101}, verbosity="queryPlanner"
-        ),
+def _counters(client: Any) -> dict[str, int]:
+    """The plan trials' counters and the storage engine's cursor reads."""
+    status = client.admin.command("serverStatus")
+    multi = status["metrics"]["query"]["multiPlanner"]
+    cursor = status["wiredTiger"]["cursor"]
+    return {
+        "classicCount": multi["classicCount"],
+        "classicNumPlans": multi["classicNumPlans"],
+        "classicWorks": multi["classicWorks"],
+        "hitResultsLimit": multi["stoppingCondition"]["hitResultsLimit"],
+        "reads": cursor["cursor next calls"] + cursor["cursor prev calls"],
     }
-    reads = {name: every[name] for name in names}
-    times: dict[int, dict[str, float]] = {}
+
+
+def _explain_cost(client: Any) -> dict[int, dict[str, int]]:
+    """What an explain at `queryPlanner` of the contested find with a limit
+    adds to `_counters`, over 10,000 documents and 100,000: the fewest of
+    three runs, so that a background thread's reads in one window do not
+    count."""
+    db = client["rm_found_contested_reads"]
+    out: dict[int, dict[str, int]] = {}
     try:
         for n in (10_000, 100_000):
             _seed(db, n)
-            times[n] = {name: _best_ms(call) for name, call in reads.items()}
+            runs = []
+            for _ in range(3):
+                before = _counters(client)
+                db.command(
+                    "explain",
+                    {"find": "c", "filter": _QUERY, "limit": 101},
+                    verbosity="queryPlanner",
+                )
+                after = _counters(client)
+                runs.append({k: after[k] - before[k] for k in after})
+            out[n] = {k: min(r[k] for r in runs) for k in runs[0]}
     finally:
         client.drop_database("rm_found_contested_reads")
-    _TIMES[label] = {n: {k: round(v, 2) for k, v in t.items()} for n, t in times.items()}
-    # A floor of 1 ms keeps a sub-millisecond read's jitter from counting
-    # as growth.
-    return {
-        name: max(times[100_000][name], 1.0) <= _RATIO * max(times[10_000][name], 1.0)
-        for name in reads
-    }
+    return out
 
 
 def _examined(client: Any) -> dict[int, dict[str, list]]:
@@ -127,11 +118,17 @@ def test_a_contested_find_and_write_of_one_cost_what_they_return(
 
 @pytest.mark.backlog_fixed("RM-610")
 def test_a_contested_read_costs_what_it_returns(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod's cost of an explain at queryPlanner is flat in the
+    """mongod's cost of an explain at `queryPlanner` is flat in the
     collection's size; this server's grew with it, as explain read the
     whole collection first, until RM-610 tried its plans over what they
-    reach."""
-    names = ("explain at queryPlanner",)
-    theirs = _growth(mongod_rs, names, "mongod")
-    assert all(theirs.values()), (theirs, _TIMES)
-    assert _growth(rust_mongo, names, "secantusd-mdb") == theirs, _TIMES
+    reach. mongod 8.2.11 runs one trial of two plans, 202 works, both
+    stopping at the limit, and reads 202 entries at both sizes; this server
+    runs the same trial and reads the same number of entries at both sizes
+    (2026-12-01: 3,523, as its trial reads ahead of the plans)."""
+    theirs = _explain_cost(mongod_rs)
+    assert theirs[10_000] == theirs[100_000], theirs
+    assert theirs[100_000]["classicWorks"] == 202, theirs
+    ours = _explain_cost(rust_mongo)
+    assert ours[10_000] == ours[100_000], ours
+    trial = ("classicCount", "classicNumPlans", "classicWorks", "hitResultsLimit")
+    assert {k: ours[100_000][k] for k in trial} == {k: theirs[100_000][k] for k in trial}
