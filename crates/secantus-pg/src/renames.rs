@@ -38,7 +38,7 @@ impl PgHandler {
     ) -> PgWireResult<Vec<Response>> {
         match kind {
             "index" => self.rename_index(target, to, missing_ok),
-            "constraint" => self.rename_constraint(target, sub, to),
+            "constraint" => self.rename_constraint(target, sub, to, missing_ok),
             "sequence" => self.rename_sequence(target, to, missing_ok),
             "trigger" => self.rename_trigger(target, sub, to),
             "rule" => self.rename_rule(target, sub, to),
@@ -457,8 +457,25 @@ impl PgHandler {
 
     /// `ALTER TABLE t RENAME CONSTRAINT c TO d`: a CHECK, FOREIGN KEY, UNIQUE
     /// or PRIMARY KEY (whose index takes the new name as well).
-    fn rename_constraint(&self, table: &str, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
+    fn rename_constraint(
+        &self,
+        table: &str,
+        name: &str,
+        to: &str,
+        missing_ok: bool,
+    ) -> PgWireResult<Vec<Response>> {
         let Some(mut def) = self.lookup(table) else {
+            if missing_ok {
+                self.notice(
+                    "00000",
+                    format!(
+                        "relation \"{}\" does not exist, skipping",
+                        secantus_pgplan::schemas::relname_of(table)
+                    ),
+                    None,
+                );
+                return done("ALTER TABLE");
+            }
             return Err(error(
                 "42P01",
                 format!("relation \"{table}\" does not exist"),
@@ -1000,28 +1017,27 @@ impl PgHandler {
             info.hint = Some("Use ALTER TABLE instead.".into());
             return Err(PgWireError::UserError(Box::new(info)));
         }
+        // A composite type's attributes are its relation's columns, found
+        // as a relation is (`renameatt`), not as a type.
+        let missing = || {
+            error(
+                "42P01",
+                format!(
+                    "relation \"{}\" does not exist",
+                    secantus_pgplan::pgtypes::user_type_catalog_name(target)
+                ),
+            )
+        };
         let Some(mut doc) = self
             .type_catalog_docs(Self::COMPOSITE_COLLECTION)?
             .iter()
             .find(|d| d.get_str("_id") == Ok(target))
             .map(|d| Document::clone(d))
         else {
-            return Err(error(
-                "42704",
-                format!(
-                    "type \"{}\" does not exist",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(target)
-                ),
-            ));
+            return Err(missing());
         };
         let Some(Bson::Array(fields)) = doc.get_mut("fields") else {
-            return Err(error(
-                "42704",
-                format!(
-                    "type \"{}\" does not exist",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(target)
-                ),
-            ));
+            return Err(missing());
         };
         let name_of = |f: &Bson| match f {
             Bson::Array(f) => f.first().and_then(Bson::as_str).map(str::to_string),

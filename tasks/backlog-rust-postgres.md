@@ -2835,6 +2835,17 @@ a regression test.
       report. All 69 of its cases pass alone. 150 starts on empty stores,
       three at a time, took 3.05 s (median) and 4.91 s (the longest) with
       RP-1319's change, 3.96 s and 4.94 s without it, run after it.
+      Seen a seventh time while working RP-1369 (2026-12-01, the M1, 165
+      backlog files at `-n 3`, load average 2.5-3): the server of
+      `test_rp_found_rp825.py::test_a_like_copy_of_a_domain_column_is_one_of_the_domain`,
+      1 error beside 5,503 passes. It passes alone, and three starts on
+      empty stores took 3.0-3.6 s. The harness sampled this one at 30 s: it
+      was still making progress, not stuck. Of 700 ms, 522 were in
+      `ensure_catalog_collections` (creating the catalog's WiredTiger
+      tables) and 177 in `install_session_state`. 345 of the 700 were in
+      `fcntl` (`F_FULLFSYNC`), one per table file and one per log
+      write in the stacks read. That is one sample of one start: where the
+      first 29 s went is not shown.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
@@ -3953,19 +3964,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1219.py`.
 
-- [ ] **A composite type `public` holds is still reached as a relation with
-      `public` off the path.** After `create type public.c as (a int); set
-      search_path = s`, `alter type c rename attribute a to b` renames
-      `public.c`'s attribute here, and `alter type c add attribute b int`
-      (or `drop attribute a`, `alter attribute a type text`) is 42809
-      `"c" is a composite type` at position 12; on PostgreSQL 15.20 each
-      is 42P01 `relation "c" does not exist` with no position. The
-      general `RangeVar` walk in `qualify` (`schemas.rs`) raises
-      `UndefinedTable`, which `err` in `secantus-pg` turns into the
-      42809 a composite read from FROM gets, and `RenameStmt`'s relation
-      is not checked at all.
-      Verify: tests/backlog/test_rp_found_rp1219.py::test_hidden_composite_attribute_ddl
-      Backlog-ID: RP-1369
 - [ ] **`COMMENT ON COLUMN` of a composite type's attribute is 42P01.**
       `create type c as (a int); comment on column c.a is 'x'` is
       `COMMENT` on PostgreSQL 15.20 (a composite type is a relation of
@@ -3983,6 +3981,59 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       queue, so an analysis-time notice (RP-011's, RP-1219's) comes last.
       Verify: tests/backlog/test_rp_found_rp1219.py::test_drop_if_exists_notices_in_order
       Backlog-ID: RP-1371
+
+## Found while working RP-1369 (2026-12-01)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1369.py`.
+
+- [ ] **A policy outlives its table, and does not follow its rename.**
+      After `create policy p on t`, `drop table t` leaves `p` in
+      `pg_policy` here, and a new table `t` has it (`create policy p on t`
+      is then 42710 `policy "p" for table "t" already exists`); after
+      `alter table t rename to u` the policy is `t`'s still, its
+      `polrelid` naming no relation. On PostgreSQL 15.20 the policy goes
+      with the table and follows the rename, being kept by the table's
+      oid. `__sql_policies__` is keyed by the table's name, and neither
+      DROP TABLE nor RENAME touches it.
+      Verify: tests/backlog/test_rp_found_rp1369.py::test_policy_follows_its_table
+      Backlog-ID: RP-1680
+- [ ] **Some names still reach `public` with `public` off the path.**
+      After `create table public.t (a int); set search_path = s`,
+      `to_regclass('t')` is `public.t` and `pg_relation_size('t')` a size
+      here; PostgreSQL 15.20 answers NULL, and 42P01 `relation "t" does
+      not exist` at the literal. `regclass_literal` (`schemas.rs`) knows
+      only `::regclass` and the sequence functions. A table's own bare
+      name in its REFERENCES (`create table public.n (a int primary key, b
+      int references n)`) is 42P01 there too, and is accepted here.
+      Verify: tests/backlog/test_rp_found_rp1369.py::test_name_still_reaching_public_off_path
+      Backlog-ID: RP-1681
+- [ ] **A statement that names a composite type as a relation gets the
+      wrong answer.** With `c` a composite type, `alter table c rename
+      column a to b` and `create table k (like c)` succeed on PostgreSQL
+      15.20; `truncate c`, `comment on table c` and `create policy p on c`
+      are 42809 `"c" is not a table`, `alter sequence c` `"c" is not a
+      sequence`, and `alter table c rename to d` and `grant` `"c" is a
+      composite type`. Here most are 42P01, and LIKE and TRUNCATE 42809
+      `"c" is a composite type`. (`analyze c` and `vacuum c`, `CLUSTER`,
+      `REINDEX`, `CREATE TRIGGER`, `CREATE STATISTICS`' detail and `ALTER
+      TABLE`'s hint `Use ALTER TYPE instead.` differ too; not in the gap
+      test.) The other way round, `alter type t rename attribute a to b`
+      of a table or a view is `ALTER TYPE` there and an error here, `alter
+      type v add attribute` of a view is 42809 `"v" is not a composite
+      type` there and 42P01 here, and an `ADD ATTRIBUTE` of a missing type
+      has the type's position there and none here.
+      Verify: tests/backlog/test_rp_found_rp1369.py::test_composite_type_as_a_relation
+      Backlog-ID: RP-1682
+- [ ] **A by-name statement on a missing schema's relation is 42P01, not
+      3F000.** `alter table nosch.t add column z int` (and `rename`,
+      `alter sequence nosch.q restart`, `create policy p on nosch.t`,
+      `alter type nosch.c add attribute z int`) is 3F000 `schema "nosch"
+      does not exist` with no position on PostgreSQL 15.20
+      (`LookupExplicitNamespace`); here it is 42P01 `relation "nosch.t"
+      does not exist`. A FROM item's and a DML target's are 42P01 there.
+      Verify: tests/backlog/test_rp_found_rp1369.py::test_by_name_statement_of_a_missing_schema
+      Backlog-ID: RP-1683
 
 ## Found while working RP-1218 (2026-11-29)
 

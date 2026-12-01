@@ -164,7 +164,11 @@ impl PgHandler {
                         },
                     )?;
                     for t in &typed {
-                        cascade_sql(format!("ALTER TABLE {} ADD COLUMN {} {ty}", q(t), q(&attr)))?;
+                        cascade_sql(format!(
+                            "ALTER TABLE {} ADD COLUMN {} {ty}",
+                            secantus_pgplan::schemas::key_sql(t),
+                            q(&attr)
+                        ))?;
                     }
                 }
                 AttributeAction::Drop {
@@ -193,7 +197,7 @@ impl PgHandler {
                     for t in &typed {
                         cascade_sql(format!(
                             "ALTER TABLE {} DROP COLUMN IF EXISTS {}",
-                            q(t),
+                            secantus_pgplan::schemas::key_sql(t),
                             q(&attr)
                         ))?;
                     }
@@ -240,7 +244,7 @@ impl PgHandler {
                     for t in &typed {
                         cascade_sql(format!(
                             "ALTER TABLE {} ALTER COLUMN {} TYPE {ty}",
-                            q(t),
+                            secantus_pgplan::schemas::key_sql(t),
                             q(&attr)
                         ))?;
                     }
@@ -292,7 +296,7 @@ impl PgHandler {
                 .swap(true, std::sync::atomic::Ordering::Relaxed);
             let renamed = self.internal_sql(&format!(
                 "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                q(t),
+                secantus_pgplan::schemas::key_sql(t),
                 q(attr),
                 q(to)
             ));
