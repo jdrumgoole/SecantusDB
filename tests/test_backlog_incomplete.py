@@ -77,6 +77,8 @@ def test_a_killed_test_is_seen_in_a_real_run(tmp_path: Path, workers: str, die: 
     out = subprocess.run(
         [
             sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            # In file order: in one process, what follows the killed test never runs.
+            "-p", "no:randomly",
             "-c", os.devnull, "--rootdir", str(tmp_path), "-n", workers, str(tmp_path),
         ],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
