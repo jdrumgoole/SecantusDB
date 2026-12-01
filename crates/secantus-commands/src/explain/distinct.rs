@@ -56,6 +56,7 @@ pub(crate) fn scan_values(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implied,

@@ -417,6 +417,7 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         show_record_id: s.show_record_id,
         batch_size: s.batch_size.is_some(),
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implies,

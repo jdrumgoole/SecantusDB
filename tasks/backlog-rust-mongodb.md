@@ -2080,16 +2080,6 @@ Still different, all 77:
       RM-909.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
       Backlog-ID: RM-993
-- [ ] **A count of null over a multikey index fetches its documents.** For
-      `{a: null}` over a multikey `a_1` or `a_1_b_1`, mongod 8.2.11
-      counts with a `COUNT_SCAN`, and for `{a: {$in: [null, 3]}}` with an
-      IXSCAN and no FETCH; this server fetches and rechecks. The counts
-      agree. `bounds::eq_bounds` is exact only for a field that is not
-      multikey. The probe's dotted `a.b_1` showed no difference for these
-      queries, so the rule is not simply to drop that check. Found
-      2026-12-01 working RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_count_of_null_over_a_multikey_index_fetches_nothing
-      Backlog-ID: RM-994
 - [ ] **A count over empty bounds reports one key examined.** For a count of
       `{a: {$gte: 99, $lt: 5}}` over `a_1_b_1`, mongod 8.2.11
       reports `totalKeysExamined: 0` and this server 1, both over an
@@ -2414,15 +2404,24 @@ What is left, all on the RUST MongoDB server:
       **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
       Backlog-ID: RM-861
-- [ ] **`count` keeps an index-exact null `$in` in its `FETCH` filter.**
-      mongod 8.2.11 plans `count` with `IS_COUNT`, under which `{b: {$in:
-      [1, null]}}` over `b_-1` (not multikey) is answered by the index: on
-      a view `{$match: {a: {$gt: 1}}}` the `FETCH` filters on `a` alone.
-      This server's fetch filter keeps the `$in` (and so the SBE plan
-      reads `b` too, two slots more). The count matches; `find` keeps the
-      `$in` on both. Found 2026-11-29 working RM-831.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_drops_a_null_in_from_the_fetch_filter
-      Backlog-ID: RM-862
+- [ ] **A `$count` over a compound, multikey or dotted index is explained
+      in the classic shape.** mongod 8.2.11 explains a group that reads no
+      field over each as SBE: a `GROUP` over a `COUNT_SCAN` (one interval)
+      or a bare `IXSCAN` (several); this server prints the classic `FETCH`
+      over `IXSCAN`. `seekable` (`explain/mod.rs`) takes single-field,
+      undotted indexes that are not multikey. `count` on a view is the
+      same. The counts match. Found 2026-12-01 working RM-862.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_other_indexes_runs_in_sbe
+      Backlog-ID: RM-1018
+- [ ] **A `$count` over several points of an index reads its documents.**
+      mongod 8.2.11 runs `{$match: {b: {$in: [1, 2]}}}, {$count: "n"}`
+      over `b_-1` from the keys: the profiler's `docsExamined` is 0 and
+      `keysExamined` 13; this server fetches each document (13, and 14
+      keys). Its explain has been mongod's since RM-862;
+      `order::count_scanned` runs only a `COUNT_SCAN`, of one interval.
+      Found 2026-12-01 working RM-862.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_several_points_reads_no_document
+      Backlog-ID: RM-1019
 - [ ] **An `executionStats` explain of `count` on a view writes the plan
       cache.** mongod 8.2.11 leaves `$planCacheStats` empty after it (a
       real `count` caches its plan on both servers); this server stores

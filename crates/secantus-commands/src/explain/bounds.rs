@@ -39,7 +39,10 @@ pub(crate) struct Ctx {
     pub collated: bool,
     /// The index holds plain string keys (it has no collation of its own).
     pub plain_strings: bool,
-    /// `count` reads no documents, so an equality to null needs no recheck.
+    /// The read needs no field of its documents (a `count`, or a front whose
+    /// group reads none), so a null answered by the index needs no recheck; never
+    /// set for a dotted path through an array, whose null keys do not say
+    /// it ([`keys_decide_null`]).
     pub keys_only: bool,
 }
 
@@ -185,19 +188,30 @@ fn has_string(v: &Bson) -> bool {
     }
 }
 
+/// Whether null keys of `field` say its value is null or missing: not where
+/// the path is dotted and holds arrays (`{p: [1]}` keys `p.q` as null and
+/// does not match it; measured 8.2.11, RM-862).
+pub(crate) fn keys_decide_null(field: &str, multikey: bool) -> bool {
+    !multikey || !field.contains('.')
+}
+
+/// How far null keys decide an equality to null (`$gte` / `$lte` null is
+/// the same predicate): mongod's `EXACT_MAYBE_COVERED`, exact only where
+/// the read needs no field of its documents (measured 8.2.11, RM-862).
+fn null_tight(ctx: Ctx) -> Tight {
+    if ctx.keys_only {
+        Tight::Exact
+    } else {
+        Tight::FetchFilter
+    }
+}
+
 fn eq_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
     if ctx.collated && has_string(v) {
         return None;
     }
     match v {
-        Bson::Null => {
-            let tight = if ctx.keys_only && !ctx.multikey {
-                Tight::Exact
-            } else {
-                Tight::FetchFilter
-            };
-            (!ctx.sparse).then(|| (vec![Interval::point(Bson::Null)], tight))
-        }
+        Bson::Null => (!ctx.sparse).then(|| (vec![Interval::point(Bson::Null)], null_tight(ctx))),
         Bson::Undefined => None,
         Bson::Array(items) => {
             let first = items.first().cloned().unwrap_or(Bson::Undefined);
@@ -270,7 +284,7 @@ fn range_bounds(op: &str, v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> 
                 return None;
             }
             if incl {
-                Some((vec![Interval::point(Bson::Null)], Tight::FetchFilter))
+                Some((vec![Interval::point(Bson::Null)], null_tight(ctx)))
             } else {
                 Some((vec![], Tight::Exact))
             }
