@@ -1892,41 +1892,61 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **An unknown literal for an `oid` parameter is not read by `oidin`.**
-      PostgreSQL 15.20 coerces an untyped literal given an `oid`
-      parameter with `oidin` at parse analysis: `pg_get_userbyid('abc')`
-      and `pg_stat_get_numscans('pg_class')` are 22P02 `invalid input
-      syntax for type oid: "abc"` (`""` for an empty string), positioned
-      at the literal, while `' 1259 '` reads as 1259; and a `text`
-      argument matches no candidate (`pg_stat_get_numscans('pg_class'::text)`
-      is 42883 `function pg_stat_get_numscans(text) does not exist`). Here
-      the first two answer `unknown (OID=-1)` and NULL, the `pg_stat_*`
-      helper in `pgstat_sql.rs` looks a non-numeric string up as a user
-      relation's name, and the `text` call answers NULL. The faithful fix
-      coerces the literal to `oid` where the planner resolves the
-      function's argument types, for every function with an `oid`
-      parameter, not inside each executor helper (found while working
-      RP-1143).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin
-      Backlog-ID: RP-1319
-- [ ] **A superuser cannot signal the two launchers.** PostgreSQL 15.20
-      (private cluster, 2026-11-29) has the autovacuum launcher and the
-      logical replication launcher in its proc array, so a superuser's
-      `pg_cancel_backend` / `pg_terminate_backend` of either is true with
-      no WARNING: a cancel leaves the autovacuum launcher running under
-      the same pid, a terminate ends it and the postmaster starts another
-      under a new pid (and a new `backend_start`), and a cancel of the
-      logical replication launcher ends it, the postmaster starting it
-      again `bgw_restart_time` (5 s) later under a new pid. Here (since
-      RP-1141 each has its `pg_stat_activity` row) both answer false with
-      "PID n is not a PostgreSQL backend process", which is right only for
-      the auxiliary processes. The faithful fix signals the launcher
-      threads: a terminate ends the launcher (the logical launcher's
-      pending counts flushed as it exits, `pgstat_shutdown_hook`) and the
-      server starts a new one, with a pid drawn then; found while working
-      RP-1141.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_superuser_signals_the_launchers
-      Backlog-ID: RP-1323
+- [ ] **An untyped literal for a catalog function's parameter of a type
+      other than `oid` is not coerced.** PostgreSQL 15.20 reads it with the
+      parameter type's input function as the call is analysed:
+      `col_description('1259', 'x')` is 22P02 for type integer and
+      `pg_get_indexdef('2662', 0, 'x')` 22P02 for type boolean, at the
+      literal, where this server answers NULL and the definition. A call
+      its unknown arguments leave ambiguous is 42725
+      (`pg_size_pretty('5')`, `pg_get_viewdef('abc', null)`); here they
+      answer. `funcsig.rs`'s `select_candidates`, `unknown_resolution` and
+      `polymorphic_args` pass over every `pg_*` name and catalog reader
+      because the catalog columns' types once only approximated
+      PostgreSQL's. They no longer do: of 1,956 columns in the 202 catalog
+      relations both servers read, 7 differ (2026-11-30: four of
+      `pg_statistic_ext_data`'s, three of `pg_stats_ext`'s), so the
+      exclusion can go. `oid` parameters are judged already (`oid_call`,
+      RP-1319). The check of a SQL function's body at CREATE misses the
+      same for any function, `select abs('x')::int` among them: it types a
+      constant as the parameter that would stand in its place, and
+      `infer_param_types` takes only an `oid` from a function's signature.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_a_literal_for_a_parameter_of_another_type_is_coerced, tests/backlog/test_rp_oid_literal.py::test_a_function_body_reads_a_literal_argument
+      Backlog-ID: RP-1534
+- [ ] **A function given an argument analysis cannot type is not looked up
+      by its type.** PostgreSQL 15.20: `pg_get_userbyid(upper('x'))` is
+      42883 `function pg_get_userbyid(text) does not exist` and
+      `pg_get_userbyid(array[1])` 42883 for `integer[]`, at the call. Here
+      `call_arg_type` (`optype.rs`) gives no type for `upper`, whose
+      overloads include a polymorphic one, nor for an ARRAY constructor, so
+      the call is not judged and the value reaches the function: 22P02 for
+      `"X"`, and 0A000 `a cast of array to oid`.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_an_expression_argument_is_looked_up_by_its_type
+      Backlog-ID: RP-1535
+- [ ] **A catalog function given the name of an object that does not exist
+      answers.** PostgreSQL 15.20: `pg_get_viewdef('nosuch')` is 42P01
+      `relation "nosuch" does not exist` and `pg_database_size('nosuchdb')`
+      3D000 `database "nosuchdb" does not exist`; here NULL and a size.
+      Each takes the `text` / `name` overload, whose lookup fails as the
+      function runs, so neither error has a position. The same lookups in
+      `has_table_privilege('nosuch', 'select')` and
+      `pg_has_role('nosuch', 'member')` give the right error here with a
+      position PostgreSQL does not send.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
+      Backlog-ID: RP-1536
+- [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
+      15.20 (private cluster, 2026-11-30) refuses a negative one before
+      it signals anything (22003 `"timeout" must not be negative`, the
+      session lives on), and with a positive one waits until the process
+      is gone; when the time passes first, its source answers false with
+      a WARNING (`pg_wait_until_termination`; not measured). Here the
+      planner reads only the first argument, so `pg_terminate_backend(pid, -1)` ends the session and a
+      positive timeout returns at once. The fix carries the second
+      argument (positional or named) to the executor and waits there,
+      interruptibly, for a client backend's or a launcher's exit; found
+      while working RP-1323.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
+      Backlog-ID: RP-1537
 - [ ] **A fresh database's `pg_depend` holds 4 of `initdb`'s 1831 rows.**
       Only `plpgsql`'s extension membership is there. A fresh PostgreSQL
       15.20 cluster (private, 2026-11-29) also holds the system views' and
@@ -2595,6 +2615,14 @@ a regression test.
       on the other lane's build (medians of 6, interleaved; 4.65 s and
       4.75 s the longest), which had RP-1074's change instead, so the two
       differ by more than RP-1521.
+      Seen a sixth time while working RP-1319 (2026-11-30, the M1, 110
+      slice, differential, corpora and backlog files at `-n 3`, load
+      average 2-3.4): the server of
+      `test_rust_pgserver_differential.py::test_parameterised_query_matches_postgres[SELECT
+      %s::jsonb -> 'a'-...]`, 1 error beside 6,015 passes, and no crash
+      report. All 69 of its cases pass alone. 150 starts on empty stores,
+      three at a time, took 3.05 s (median) and 4.91 s (the longest) with
+      RP-1319's change, 3.96 s and 4.94 s without it, run after it.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
@@ -4847,7 +4875,14 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       sync. 120 starts four at a time with nothing else running did not
       stall (median 4.8 s, at most 6.0). Not yet known: what holds the disk
       up, and whether making the catalog collections in one transaction
-      would shorten what a start waits on.
+      would shorten what a start waits on. Seen again while working RP-1323
+      (2026-11-30, 17 backlog files at `-n 3`, load average 3-4): the
+      server of `test_rp_batch30.py`, 1 error beside 227 passes. Sampled
+      30 s after its launch, its main thread was making a catalog
+      collection (`ensure_catalog_collections`, `place_new_collection`),
+      its samples spread over `open`, `pwrite`, `ftruncate` and `fcntl`,
+      so it was moving, slowly, rather than stuck in one call. The file
+      passed alone (18 of 18), its server up in 2.7 s.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

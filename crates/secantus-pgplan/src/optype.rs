@@ -2454,7 +2454,14 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             for a in &f.args {
                 walk(a, scope, cx)?;
             }
+            if let Some(filter) = f.agg_filter.as_deref() {
+                regclass::scan(filter, scope)?;
+            }
             regclass::arguments(f, scope)?;
+            regclass::scan_sort(&f.agg_order, scope)?;
+            if let Some(w) = f.over.as_deref() {
+                regclass::scan_window(w, scope)?;
+            }
             aggregate_clause_on_plain_function(f, scope)?;
         }
         // A FROM subquery sees the outer query only when it is LATERAL.
@@ -2723,6 +2730,24 @@ fn check_select(
     }) {
         walk(n, &scope, &cx)?;
     }
+    // The clauses the walk does not reach, for their literals alone.
+    for n in s
+        .limit_offset
+        .iter()
+        .chain(s.limit_count.iter())
+        .map(|n| &**n)
+        .chain(s.values_lists.iter().flat_map(|r| match r.node.as_ref() {
+            Some(N::List(l)) => l.items.as_slice(),
+            _ => &[],
+        }))
+    {
+        regclass::scan(n, &scope)?;
+    }
+    for w in &s.window_clause {
+        if let Some(N::WindowDef(w)) = w.node.as_ref() {
+            regclass::scan_window(w, &scope)?;
+        }
+    }
     if s.op == pg_query::protobuf::SetOperation::SetopNone as i32 {
         sortable::check_clauses(s, &scope)?;
     } else {
@@ -2981,44 +3006,47 @@ thread_local! {
 /// (`abs(length('ab'))` calls `abs(int4)`). Kept out of `operand_type`, so
 /// the operator check is not moved by it.
 fn call_arg_types(f: &pg_query::protobuf::FuncCall, scope: &Scope) -> Option<Vec<String>> {
-    f.args
-        .iter()
-        .map(|a| match a.node.as_ref() {
-            Some(N::AConst(c))
-                if matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))) =>
-            {
-                Some(String::new())
-            }
-            Some(N::FuncCall(inner))
-                if inner.agg_order.is_empty()
-                    && inner.over.is_none()
-                    && !inner.agg_star
-                    && !inner.func_variadic =>
-            {
-                operand_type(a, scope).or_else(|| {
-                    let name = func_name(inner)?;
-                    if correlated::user_function_named(&name)
-                        || inner.funcname.len() > 2
-                        || !crate::funcsig::is_builtin_function_name(&name)
-                    {
-                        return None;
-                    }
-                    let args = call_arg_types(inner, scope)?;
-                    if args.iter().any(String::is_empty) {
-                        // An untyped literal: `func_select_candidate`'s
-                        // unknown-argument rules (`length('ab')` is text's).
-                        let args: Vec<String> = args
-                            .into_iter()
-                            .map(|a| if a.is_empty() { "unknown".into() } else { a })
-                            .collect();
-                        return crate::funcsig::resolved_result_type(&name, &args);
-                    }
-                    crate::funcsig::selected_result_type(&name, &args)
-                })
-            }
-            _ => operand_type(a, scope),
-        })
-        .collect()
+    f.args.iter().map(|a| call_arg_type(a, scope)).collect()
+}
+
+/// One argument's type, as [`call_arg_types`] gives it.
+fn call_arg_type(a: &pg_query::protobuf::Node, scope: &Scope) -> Option<String> {
+    match a.node.as_ref() {
+        Some(N::AConst(c)) if matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))) => {
+            Some(String::new())
+        }
+        Some(N::TypeCast(_)) if crate::unknown_args::coerced_oid(a).is_some() => {
+            Some(String::new())
+        }
+        Some(N::FuncCall(inner))
+            if inner.agg_order.is_empty()
+                && inner.over.is_none()
+                && !inner.agg_star
+                && !inner.func_variadic =>
+        {
+            operand_type(a, scope).or_else(|| {
+                let name = func_name(inner)?;
+                if correlated::user_function_named(&name)
+                    || inner.funcname.len() > 2
+                    || !crate::funcsig::is_builtin_function_name(&name)
+                {
+                    return None;
+                }
+                let args = call_arg_types(inner, scope)?;
+                if args.iter().any(String::is_empty) {
+                    // An untyped literal: `func_select_candidate`'s
+                    // unknown-argument rules (`length('ab')` is text's).
+                    let args: Vec<String> = args
+                        .into_iter()
+                        .map(|a| if a.is_empty() { "unknown".into() } else { a })
+                        .collect();
+                    return crate::funcsig::resolved_result_type(&name, &args);
+                }
+                crate::funcsig::selected_result_type(&name, &args)
+            })
+        }
+        _ => operand_type(a, scope),
+    }
 }
 
 fn record_builtin_call(f: &pg_query::protobuf::FuncCall, scope: &Scope) {

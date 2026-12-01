@@ -15,6 +15,11 @@
 //! scans. Here its counts are a backend's pending ones, under a pid no
 //! client backend has, which the shutdown's `flush_all` folds in.
 //!
+//! A superuser's cancel or terminate ends it (RP-1323): a cancel is an
+//! error, a terminate a shutdown (`ProcessInterrupts`), and both exit with
+//! status 1. Its counts are flushed then too, and the postmaster starts it
+//! again `bgw_restart_time` later as a new process, its latch set again.
+//!
 //! No apply worker is ever started: an enabled subscription is refused, so
 //! the list it scans holds none to start (and no worker connects to a
 //! publisher here).
@@ -25,10 +30,15 @@ use std::time::{Duration, Instant};
 
 use secantus_storage::Storage;
 
+use crate::background::{self, Kind, Process};
 use crate::{DatabaseRegistry, PgHandler};
 
 /// `DEFAULT_NAPTIME_PER_CYCLE`: the longest the launcher sleeps.
 const NAPTIME: Duration = Duration::from_secs(180);
+
+/// `bgw_restart_time`: how long after it exits the postmaster starts it
+/// again (`ApplyLauncherRegister`).
+const RESTART_TIME: Duration = Duration::from_secs(5);
 
 /// The longest the server's start waits for the launcher's start scans.
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -71,12 +81,12 @@ impl Latch {
     }
 
     /// `WaitLatch(WL_LATCH_SET | WL_TIMEOUT)` then `ResetLatch`: back when
-    /// the latch is set, `timeout` passes, or `stop` is raised.
-    fn wait(&self, timeout: Duration, stop: &AtomicBool) {
+    /// the latch is set, `timeout` passes, or `stop` says to.
+    fn wait(&self, timeout: Duration, stop: impl Fn() -> bool) {
         let deadline = Instant::now() + timeout;
         let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if *set || stop.load(Ordering::SeqCst) {
+            if *set || stop() {
                 break;
             }
             let now = Instant::now();
@@ -133,7 +143,7 @@ pub(crate) fn launch(
     let thread = std::thread::Builder::new()
         .name("secantus-pg-logical-launcher".into())
         .stack_size(crate::server::WORKER_STACK_BYTES)
-        .spawn(move || main_loop(weak, databases, l, s, started))
+        .spawn(move || launchers(weak, databases, l, s, started))
         .ok()?;
     // Its start's two scans are made before a client is served: a
     // PostgreSQL launcher makes them in a few milliseconds, before a
@@ -149,28 +159,75 @@ pub(crate) fn launch(
     })
 }
 
-/// `ApplyLauncherMain`'s loop.
-fn main_loop(
+/// One launcher after another, as the postmaster starts them.
+fn launchers(
     storage: Weak<Storage>,
     databases: Arc<DatabaseRegistry>,
     latch: Arc<Latch>,
     stop: Arc<AtomicBool>,
     started: std::sync::mpsc::Sender<()>,
 ) {
-    for wake in 0u64.. {
-        if stop.load(Ordering::SeqCst) {
+    loop {
+        let Some(me) = storage
+            .upgrade()
+            .and_then(|store| background::current(&store, Kind::LogicalLauncher))
+        else {
+            return;
+        };
+        main_loop(&storage, &databases, &latch, &stop, &me, &started);
+        // The server's stop flushes its counts with every backend's.
+        if stop.load(Ordering::SeqCst) || !me.exiting() {
             return;
         }
         {
             let Some(store) = storage.upgrade() else {
                 return;
             };
-            scan_subscriptions(&store, &databases);
+            // `pgstat_shutdown_hook`, before its status entry goes.
+            crate::pgstat::end_background(Arc::as_ptr(&store) as usize, LAUNCHER_PID);
+            background::exited(&store, me.pid);
+        }
+        let exited = Instant::now();
+        while exited.elapsed() < RESTART_TIME {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+        let Some(store) = storage.upgrade() else {
+            return;
+        };
+        latch.set();
+        background::launch(&store, Kind::LogicalLauncher);
+    }
+}
+
+/// `ApplyLauncherMain`'s loop, for the process `me`. Returns when `me` is
+/// told to exit or the server stops: a signal's wake scans nothing.
+fn main_loop(
+    storage: &Weak<Storage>,
+    databases: &Arc<DatabaseRegistry>,
+    latch: &Latch,
+    stop: &AtomicBool,
+    me: &Process,
+    started: &std::sync::mpsc::Sender<()>,
+) {
+    let done = || stop.load(Ordering::SeqCst) || me.exiting();
+    for wake in 0u64.. {
+        if done() {
+            return;
+        }
+        {
+            let Some(store) = storage.upgrade() else {
+                return;
+            };
+            scan_subscriptions(&store, databases);
         }
         if wake == 1 {
+            // Only the server's start waits for it.
             let _ = started.send(());
         }
-        latch.wait(NAPTIME, &stop);
+        latch.wait(NAPTIME, done);
     }
 }
 
@@ -222,10 +279,10 @@ mod tests {
         let latch = Latch::default();
         let stop = AtomicBool::new(false);
         let t = Instant::now();
-        latch.wait(Duration::from_secs(5), &stop);
+        latch.wait(Duration::from_secs(5), || stop.load(Ordering::SeqCst));
         assert!(t.elapsed() < Duration::from_secs(1));
         let t = Instant::now();
-        latch.wait(Duration::from_millis(120), &stop);
+        latch.wait(Duration::from_millis(120), || stop.load(Ordering::SeqCst));
         assert!(t.elapsed() >= Duration::from_millis(120));
     }
 
@@ -233,10 +290,12 @@ mod tests {
     fn a_set_latch_wakes_a_sleeper() {
         let latch = Arc::new(Latch::default());
         let stop = Arc::new(AtomicBool::new(false));
-        latch.wait(Duration::ZERO, &stop);
+        latch.wait(Duration::ZERO, || stop.load(Ordering::SeqCst));
         let (l, s) = (latch.clone(), stop.clone());
         let t = Instant::now();
-        let sleeper = std::thread::spawn(move || l.wait(Duration::from_secs(30), &s));
+        let sleeper = std::thread::spawn(move || {
+            l.wait(Duration::from_secs(30), || s.load(Ordering::SeqCst))
+        });
         std::thread::sleep(Duration::from_millis(100));
         latch.set();
         sleeper.join().unwrap();
@@ -247,10 +306,12 @@ mod tests {
     fn a_stop_ends_the_wait() {
         let latch = Arc::new(Latch::default());
         let stop = Arc::new(AtomicBool::new(false));
-        latch.wait(Duration::ZERO, &stop);
+        latch.wait(Duration::ZERO, || stop.load(Ordering::SeqCst));
         let (l, s) = (latch.clone(), stop.clone());
         let t = Instant::now();
-        let sleeper = std::thread::spawn(move || l.wait(Duration::from_secs(30), &s));
+        let sleeper = std::thread::spawn(move || {
+            l.wait(Duration::from_secs(30), || s.load(Ordering::SeqCst))
+        });
         std::thread::sleep(Duration::from_millis(100));
         stop.store(true, Ordering::SeqCst);
         latch.nudge();

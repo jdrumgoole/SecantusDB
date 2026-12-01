@@ -43481,8 +43481,8 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
         };
     }
     // `oid` is an UNSIGNED 32-bit integer: a negative literal wraps
-    // (`(-1)::oid` is 4294967295), a value past 2^32-1 is out of range, and a
-    // non-numeric string is invalid text. All measured on PG 14.
+    // (`(-1)::oid` is 4294967295), and a value past 2^32-1 is out of range
+    // (measured on PG 14). A string is read by `oidin`.
     if target == "oid" {
         let out_of_range = || Error::NumericOutOfRange("OID out of range".into());
         let from_i64 = |v: i64| -> Result<Bson> {
@@ -43502,14 +43502,7 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
                 Some(v) => from_i64(v),
                 None => Err(out_of_range()),
             },
-            Bson::String(text) => match text.trim().parse::<i64>() {
-                Ok(v) if (0..(1i64 << 32)).contains(&v) => Ok(Bson::Int64(v)),
-                Ok(_) => Err(out_of_range()),
-                Err(_) => Err(Error::InvalidText(format!(
-                    "invalid input syntax for type oid: \"{}\"",
-                    text.trim()
-                ))),
-            },
+            Bson::String(text) => vectors::oid_in(&text).map(|oid| Bson::Int64(i64::from(oid))),
             other => Err(Error::Unsupported(format!(
                 "a cast of {} to oid",
                 bson_kind(&other)
@@ -44338,6 +44331,14 @@ fn infer_param_types_uncached(sql: &str, declared: &[Option<String>]) -> Vec<Opt
     };
     let previous_types = PLAN_PARAM_TYPES.with(|t| t.replace(declared.to_vec()));
     for (node, _, _, _) in parsed.nodes() {
+        // `pg_get_userbyid($1)`: the type of the parameter it is given to
+        // (RP-1319).
+        if let pg_query::NodeRef::FuncCall(f) = node {
+            for i in unknown_args::oid_param_refs(f, &inferred) {
+                inferred[i] = Some("oid".to_string());
+            }
+            continue;
+        }
         // `$1::int4range`: a cast names the parameter's type outright, which
         // is how PostgreSQL types an unknown parameter under a cast. Only a
         // range-family target: that is the one family psycopg sends untyped.
