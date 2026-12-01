@@ -708,6 +708,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // The pipeline's first read of its collection itself (not through a
     // view): its filter, sort and limit, for the indexes its plan uses.
     let mut first_read_of_coll: Option<(Document, Option<Document>, i64)> = None;
+    // The indexes of the plan that read ran, where several were contested.
+    let mut first_read_ran: Option<Vec<String>> = None;
     // The stages of the pipeline, a view's in front.
     let mut read_pipeline: Vec<Bson> = Vec::new();
     // Whether the leading `$sort` blocks, for the pipeline run below.
@@ -1171,7 +1173,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     );
                 }
                 // The plan the pipeline's first read runs uses its indexes
-                // once (a `$lookup`'s reads count none: measured 8.2.11).
+                // once. A `$lookup`'s own reads, which mongod counts, are not
+                // counted here yet (RM-966).
                 let first_read = crate::explain::order::Ask {
                     db: &ctx.db_name,
                     coll: c,
@@ -1187,7 +1190,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     limit: lead.limit,
                     asked: Default::default(),
                 };
-                crate::explain::order::count_index_use(
+                first_read_ran = crate::explain::order::count_index_use(
                     storage,
                     &first_read,
                     crate::explain::order::Uses::Find,
@@ -1576,20 +1579,23 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let (true, Some((filter, sort, limit)), Some(c)) =
         (cursor_id != 0, first_read_of_coll.as_ref(), coll.as_deref())
     {
-        let plan_indexes = crate::explain::order::plan_indexes(
-            storage,
-            &crate::explain::order::Ask {
-                db: &ctx.db_name,
-                coll: c,
-                filter,
-                sort: sort.as_ref(),
-                hint,
-                collation: collation.as_ref(),
-                vars: &vars,
-                limit: *limit,
-                asked: Default::default(),
-            },
-        );
+        let untried = || {
+            crate::explain::order::plan_indexes(
+                storage,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: c,
+                    filter,
+                    sort: sort.as_ref(),
+                    hint,
+                    collation: collation.as_ref(),
+                    vars: &vars,
+                    limit: *limit,
+                    asked: Default::default(),
+                },
+            )
+        };
+        let plan_indexes = first_read_ran.unwrap_or_else(untried);
         if !plan_indexes.is_empty()
             && crate::agg_executor::holds_executor(ctx, doc, c, &read_pipeline)
         {
