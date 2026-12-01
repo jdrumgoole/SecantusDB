@@ -2085,7 +2085,12 @@ Still different, all 77:
       fastest, so for `{$or: [{a: 0, b: 2}, {c: 2, d: 2}, {b: 2, t: 1}], e:
       null}` over five single-field indexes the ten plans differ: mongod
       tries the one of three `AND_SORTED`s, this server never does, and the
-      winners differ. The cap can leave out the best plan of single scans,
+      winners differ. Measured 2026-12-01 (RM-851) over 2x2, 3x2, 2x3, 4x2,
+      2x4, 2x2x2 and 2x3x1 candidates a branch: every branch advances
+      together until a branch runs out; that step wraps (each position
+      modulo its count) and starts an odometer, the first branch fastest,
+      which skips the combinations of equal positions and ends back where
+      it started (2x3: 00, 11, 02, 12, 10, 01). The cap can leave out the best plan of single scans,
       which is how an `AND_SORTED` branch can win in mongod. mongod also puts
       an `AND_SORTED` branch elsewhere among the `OR`'s inputs, and gave
       `OR(b_1, c_1)` where this server has `OR(b_1, b_1, c_1)`. Once such a
@@ -2101,18 +2106,6 @@ Still different, all 77:
       won at the root. Found 2026-11-29 working RM-694.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_or_branch_combinations_are_tried_in_lockstep
       Backlog-ID: RM-899
-- [ ] **Two `$or` clauses plan differently from mongod.** For
-      `{$and: [{$or: [{a: 3}, {b: 5}]}, {$or: [{c: 1}, {c: {$gt: 5}}]}]}`
-      over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`, mongod 8.2.11 caches
-      `FETCH(filter: second $or) <- OR(a_1, b_1)` (9682 bytes on macOS
-      arm64); this server caches an `OR` of `OR`s over the compound
-      indexes, the second `$or` pushed into each branch, and sizes none.
-      Over `a_1`, `b_1` and `c_1` mongod caches `OR(a_1, b_1)` (5188) and
-      this server caches no entry at all. Both are the enumeration of a
-      contained `$or` (mongod's `plan_enumerator` / `OrPushdownTag`), so
-      read `rust-mongodb-explain` first. Found 2026-11-29 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_cache_mongods_plan_over_compound_indexes, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_over_single_field_indexes_are_cached, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_entry_reports_mongods_size
-      Backlog-ID: RM-894
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
 
@@ -2455,13 +2448,27 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **Two `$or`s in one `$and` are planned through the first only.**
-      mongod 8.2.11 plans `{$and: [{$or: [{a: 1}, {b: 2}]}, {$or: [{c: 3},
-      {d: 4}]}]}` over `a_1`, `b_1`, `c_1` and `d_1` through either `$or`
-      (the other is a rejected plan, and its trial caches an entry); this
-      server offers the first `$or`'s plan alone. Found 2026-11-28 (RM-826).
-      Verify: tests/backlog/test_rm_found_2026_11_28_rm826.py::test_two_ors_in_one_and_are_each_planned
-      Backlog-ID: RM-851
+- [ ] **A shared scan of an `$or` beside other clauses rechecks in one
+      FETCH, not two.** When branches share one scan whose bounds do not
+      decide them, mongod 8.2.11 rechecks the `$or` in a FETCH of its own
+      under the one of the other clauses: `{$or: [{a: null}, {a: {$gt:
+      95}}], c: {$lt: 5}, b: {$gt: 1}}` over `a_1` and `c_1` reads
+      `FETCH(b, c) <- FETCH($or) <- IXSCAN a_1` (entry 4565 bytes on macOS
+      arm64). This server has one FETCH of all three (4376). Nesting them
+      in `index_plans` / `access` needs the stream and the executors
+      checked over a FETCH of a FETCH, and `plan::or_tags` finds the `$or`
+      read among several by what the FETCHes recheck. Found 2026-12-01
+      (RM-851).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_a_shared_inexact_or_scan_has_a_fetch_of_its_own
+      Backlog-ID: RM-987
+- [ ] **An `AND_SORTED`'s FETCH rechecks in the canonical order.** mongod
+      8.2.11 puts the clauses the scans were assigned first: `{$or: [{a: 1},
+      {b: 2}], e: 3, f: 4}` over the four fields' indexes lists `e`, `f`,
+      then the `$or` above `AND_SORTED(e_1, f_1)`; this server lists the
+      `$or` first (`index_plans` takes `assemble(parts)`). Found 2026-12-01
+      (RM-851).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_an_intersection_rechecks_its_own_clauses_first
+      Backlog-ID: RM-988
 - [ ] **An `$or` with a compound branch beside a clause is enumerated as the
       product of its branches' indexes; mongod's list is shorter.** mongod
       8.2.11 lists eight plans for `{$or: [{a: 3, b: 1}, {b: 5}], c: {$lt:
@@ -3333,19 +3340,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       probing RM-701.
       Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
       Backlog-ID: RM-854
-
-- [ ] **The rejected plans of an `$or` beside an indexed predicate are listed
-      in another order.** With indexes `a_1`, `b_1`, `a_1_b_1` and a multikey
-      `t_1`, `{$or: [{a: 1}, {b: 3}], t: 1}` lists, after the winner (`OR` of
-      `a_1` and `b_1`), mongod 8.2.11's `OR` of `b_1` and `a_1_b_1` (score
-      2.69) and then `t_1` (1.24), in `rejectedPlans` and
-      `allPlansExecution`; this server lists `t_1` first. The scores and
-      counters match. Not established: whether mongod tries them in that
-      order or sorts them by score; `plan::tried_by` keeps the order they
-      were tried in and swaps the winner to the front. An order of trying
-      also decides ties. Found working RM-824 (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_824_winner_works.py::test_the_rejected_plans_of_a_contained_or_are_in_mongods_order
-      Backlog-ID: RM-957
 
 - [ ] **A change stream shows a time-series collection's buckets, and
       describes its `create` by the wrong options.** With

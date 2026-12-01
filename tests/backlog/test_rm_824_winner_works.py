@@ -113,12 +113,13 @@ def test_a_short_batch_runs_the_cursors_plan_to_its_end(rust_mongo: Any, mongod:
     assert ask(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-957")
+@pytest.mark.backlog_fixed("RM-957")
 def test_the_rejected_plans_of_a_contained_or_are_in_mongods_order(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 (2026-12-01) lists the `OR` of `b_1` and `a_1_b_1`, then
-    `t_1`; this server lists them the other way round."""
+    `t_1`, in the order it tries them; this server listed them the other way
+    round."""
 
     def ask(client: Any) -> list:
         db = client[DB]

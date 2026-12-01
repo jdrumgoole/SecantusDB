@@ -25,11 +25,11 @@ def _rejected(client: Any, indexes: list, query: dict) -> int:
     return len(reply["queryPlanner"].get("rejectedPlans", []))
 
 
-@pytest.mark.backlog("RM-851")
+@pytest.mark.backlog_fixed("RM-851")
 def test_two_ors_in_one_and_are_each_planned(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 plans `{$and: [{$or: [{a: 1}, {b: 2}]}, {$or: [{c: 3},
     {d: 4}]}]}` over `a_1`, `b_1`, `c_1` and `d_1` through either `$or`, one
-    rejected plan; this server plans the first `$or` only."""
+    rejected plan; this server planned the first `$or` only."""
     q = {"$and": [{"$or": [{"a": 1}, {"b": 2}]}, {"$or": [{"c": 3}, {"d": 4}]}]}
     ix = ["a", "b", "c", "d"]
     assert _rejected(mongod, ix, q) == 1
