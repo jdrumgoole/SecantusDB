@@ -1299,6 +1299,31 @@ one beside it.
 
 ## Found by a CI run (2026-12-01)
 
+- [ ] **An INSERT after a SIGKILL restart failed `WT_DUPLICATE_KEY`
+      inside WiredTiger, once, on Linux CI (2026-12-01).**
+      `tests/test_rust_crash_kill_loop.py::test_pg_kill_loop` (PR #3398 at
+      `7df34719`, run 46706965226, seed 907841292): a writer's
+      transaction of three single-row INSERTs into a table with only a
+      PRIMARY KEY (`('txn', [849, 853, 857])`) failed with `could not
+      insert: WiredTiger error -31801: WT_DUPLICATE_KEY`, 0.34 s before
+      the next kill, so the server was up. Every id the test writes is
+      fresh, so no user key repeats.
+      What has been ruled out from the code:
+        - the tuple-header table, whose cursor opens with WiredTiger's
+          default `overwrite=true`;
+        - the `_id` index, which maps a duplicate to `DuplicateId`.
+      That leaves the collection's own table, opened `overwrite=false` by
+      `Storage::insert`'s batch path: a RecordId the counter
+      (`mint_record_id`, which starts at the largest committed key plus
+      one) handed out was already there. PostgreSQL never fails an INSERT
+      of a new key this way.
+      Not reproduced on arm64 macOS: 15 runs, 144 kill cycles, the CI
+      seed among them. A Linux diagnostic (branch `diag-pg-kill-loop`)
+      runs the loop for 4 x 40 kills and names the table, the RecordId,
+      the counter and the largest committed key when it fails.
+      Verify: none -- one failure on a Linux runner, not reproduced; `test_pg_kill_loop` is where it shows
+      Backlog-ID: RP-1729
+
 - [ ] **NOT REPRODUCED -- left open as a watch item. A GIN scan of a
       never-measured `inet[]` table locked all of it, once, on Linux CI
       (2026-12-01).** RP-1514's regression test
