@@ -6,9 +6,9 @@ indexed `=` ANDed with a filter), on a `char(5)` column:
   `'{x1,x2}'::bpchar[]` (RP-1311, fixed).
 - An `ARRAY[...]::bpchar[]` written as such is still printed unfolded,
   `(ARRAY['x1'::text, 'x2'::text])::bpchar[]` (RP-1312).
-- A range against a constant with trailing blanks is estimated from the
+- A range against a constant with trailing blanks was estimated from the
   constant trimmed, where `convert_string_datum` reads the datum as
-  written: 981 rows where 15.20 estimates 982 (RP-1313).
+  written: 981 rows where 15.20 estimates 982 (RP-1313, fixed).
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8
 (2026-11-29) over the same 2,000 analysed rows.
@@ -85,9 +85,10 @@ def test_explain_folds_an_array_cast_to_bpchar(dsn: str) -> None:
     assert plan[1:] == ["  Filter: (c = ANY ('{x1,x2}'::bpchar[]))"]
 
 
-@pytest.mark.backlog("RP-1313")
+@pytest.mark.backlog_fixed("RP-1313")
 def test_range_estimate_reads_the_constant_as_written(dsn: str) -> None:
-    """The constant's trailing blanks place it in its histogram bin."""
+    """The constant's trailing blanks, which place it in its histogram
+    bin, were dropped: 981 rows."""
     [plan] = _plans(dsn, ["select b from {t} where c >= 'x19  '"])
     # 15.20.
     assert plan == [

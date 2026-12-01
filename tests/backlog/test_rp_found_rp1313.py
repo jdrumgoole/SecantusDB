@@ -1,0 +1,170 @@
+"""RP-1313's other paths, and the gap tests of divergences found while
+working it (a `char(n)` range bound estimated from its constant as
+written).
+
+Every expected plan was measured on a fresh private PostgreSQL 15.20
+cluster in C.UTF-8 (2026-12-01), over 2,000 analysed rows.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+
+import psycopg
+import pytest
+
+from tests.backlog.conftest import pg_answer
+from tests.backlog.test_rp_batch26 import _dsn
+from tests.backlog.test_rp_found_rp1070 import _explain
+
+_ROWS = "insert into {t} select 'x'||i, i from generate_series(1, 2000) i"
+_CHAR = ["create table {t} (c char(5), b int)", _ROWS]
+_UNSIZED = ["create table {t} (d bpchar, b int)", _ROWS]
+
+
+@pytest.fixture(scope="module")
+def dsn(rust_pg: object) -> Iterator[str]:
+    yield _dsn(rust_pg) + " dbname=postgres"
+
+
+@pytest.mark.backlog_fixed("RP-1313")
+@pytest.mark.parametrize(
+    ("where", "top"),
+    [
+        ("c >= 'x19'", "(cost=0.00..36.00 rows=981 width=4)"),
+        ("c > 'x19  '", "(cost=0.00..36.00 rows=981 width=4)"),
+        ("c < 'x19  '", "(cost=0.00..36.00 rows=1018 width=4)"),
+        ("'x19  ' <= c", "(cost=0.00..36.00 rows=982 width=4)"),
+        ("not (c < 'x19  ')", "(cost=0.00..36.00 rows=982 width=4)"),
+        ("c >= 'x19  ' or b < 5", "(cost=0.00..41.00 rows=984 width=4)"),
+        ("c between 'x15 ' and 'x19  '", "(cost=0.00..41.00 rows=461 width=4)"),
+        ("c >= 'x19'::char(5)", "(cost=0.00..36.00 rows=982 width=4)"),
+        ("c >= 'x19  '::varchar", "(cost=0.00..36.00 rows=982 width=4)"),
+    ],
+)
+def test_a_range_reads_its_constant_as_written(dsn: str, where: str, top: str) -> None:
+    """However the bound is written, its trailing blanks (a cast's padding
+    included) placed it in its histogram bin."""
+    plan = _explain(dsn, {"a": _CHAR}, f"select b from {{a}} where {where}")
+    assert plan[0] == f"Seq Scan on a  {top}"
+
+
+@pytest.mark.backlog_fixed("RP-1313")
+def test_a_bound_parameter_is_read_as_written(dsn: str) -> None:
+    """So is one that is a Bind value."""
+    t = f"bp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for stmt in (*_CHAR, "analyze {t}"):
+            c.execute(stmt.format(t=t))
+        try:
+            tops = [
+                c.execute(f"explain select b from {t} where c >= %s", (v,)).fetchall()[0][0]
+                for v in ("x19  ", "x19")
+            ]
+        finally:
+            c.execute(f"drop table {t}")
+    assert [top.split("  ")[1] for top in tops] == [
+        "(cost=0.00..36.00 rows=982 width=4)",
+        "(cost=0.00..36.00 rows=981 width=4)",
+    ]
+
+
+@pytest.mark.backlog("RP-1586")
+def test_a_text_constant_has_no_statistics(dsn: str) -> None:
+    """Against `text` the column is cast, an expression with no statistics."""
+    plan = _explain(dsn, {"a": _CHAR}, "select b from {a} where c >= 'x19  '::text")
+    assert plan == [
+        "Seq Scan on a  (cost=0.00..41.00 rows=667 width=4)",
+        "  Filter: ((c)::text >= 'x19  '::text)",
+    ]
+
+
+@pytest.mark.backlog("RP-1587")
+def test_explain_folds_a_cast_constant(dsn: str) -> None:
+    """A constant's length cast and relabel are folded into it."""
+    plans = [
+        _explain(dsn, {"a": _CHAR}, f"select b from {{a}} where c >= {k}")[1]
+        for k in ("'x19'::char(5)", "'x19  '::varchar")
+    ]
+    assert plans == ["  Filter: (c >= 'x19  '::character(5))", "  Filter: (c >= 'x19  '::bpchar)"]
+
+
+@pytest.mark.backlog("RP-1588")
+def test_a_range_on_an_unsized_bpchar_is_priced(dsn: str) -> None:
+    plan = _explain(dsn, {"a": _UNSIZED}, "select b from {a} where d >= 'x19'")
+    assert plan == [
+        "Seq Scan on a  (cost=0.00..36.00 rows=981 width=4)",
+        "  Filter: (d >= 'x19'::bpchar)",
+    ]
+
+
+@pytest.mark.backlog("RP-1589")
+def test_two_bounds_alike_but_for_their_blanks(dsn: str) -> None:
+    """Each is estimated as written, and they are not one clause that
+    `process_duplicate_ors` could take out of the OR."""
+    plan = _explain(
+        dsn,
+        {"a": _CHAR},
+        "select b from {a} where (c >= 'x19  ' and b < 1000) or (c >= 'x19' and b > 1500)",
+    )
+    assert plan[0] == "Seq Scan on a  (cost=0.00..51.00 rows=676 width=4)"
+
+
+@pytest.mark.backlog("RP-1590")
+def test_a_second_scan_of_a_table_is_numbered(dsn: str) -> None:
+    """`select_rtable_names_for_explain` makes each scan's name unique."""
+    plan = _explain(dsn, {"a": _CHAR}, "select b from {a} union all select b from {a}")
+    assert [line.split("  (cost")[0] for line in plan[1:]] == [
+        "  ->  Seq Scan on a",
+        "  ->  Seq Scan on a a_1",
+    ]
+
+
+@pytest.mark.backlog("RP-1591")
+@pytest.mark.parametrize(
+    ("where", "top"),
+    [
+        ("b between symmetric 19 and 15", "(cost=0.00..51.00 rows=5 width=6)"),
+        ("b >= any(array[1900])", "(cost=0.00..33.50 rows=101 width=6)"),
+    ],
+)
+def test_a_symmetric_or_any_range_is_priced(dsn: str, where: str, top: str) -> None:
+    plan = _explain(dsn, {"a": _CHAR}, f"select c from {{a}} where {where}")
+    assert plan[0] == f"Seq Scan on a  {top}"
+
+
+@pytest.mark.backlog("RP-1592")
+def test_a_materialized_ctes_scan_prints_its_filter(dsn: str) -> None:
+    plan = _explain(
+        dsn,
+        {"a": _CHAR},
+        "with q as materialized (select b from {a} where b >= 1900) select * from q",
+    )
+    assert plan[3:] == ["          Filter: (b >= 1900)"]
+
+
+@pytest.mark.backlog("RP-1593")
+def test_explain_prints_a_bound_parameters_filter(dsn: str) -> None:
+    t = f"bp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {t} (c char(5), b int)")
+        try:
+            q = f"explain (costs off) select b from {t} where c >= %s"
+            plan = [r[0] for r in c.execute(q, ("x19  ",)).fetchall()]
+        finally:
+            c.execute(f"drop table {t}")
+    assert plan == [f"Seq Scan on {t}", "  Filter: (c >= 'x19  '::bpchar)"]
+
+
+@pytest.mark.backlog("RP-1594")
+def test_explain_execute_prints_the_prepared_plan(dsn: str) -> None:
+    t = f"ex_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {t} (a int, b int)")
+        try:
+            c.execute(f"prepare {t}_p(int) as select b from {t} where a = $1")
+            plan = pg_answer(c, f"explain (costs off) execute {t}_p(5)")
+        finally:
+            c.execute(f"drop table {t}")
+    assert plan == ("ok", [(f"Seq Scan on {t}",), ("  Filter: (a = 5)",)])

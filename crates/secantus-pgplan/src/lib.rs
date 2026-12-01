@@ -3877,6 +3877,9 @@ pub struct ExplainOptions {
     /// `patternsel` reads them (RP-404): the lowered filter keeps only
     /// their regexes.
     pub scan_patterns: Vec<ScanPattern>,
+    /// The `char(n)` range bounds the statement's filters compare with, as
+    /// written: the filters hold them trimmed (RP-1313).
+    pub bpchar_bounds: Vec<BpcharBound>,
     /// A single-relation statement whose WHERE runs per row as a residual
     /// only for comparisons of an expression with a constant: each of
     /// those conjuncts, as `clauselist_selectivity` reads it (RP-404).
@@ -12966,6 +12969,25 @@ fn plan_explain(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<Statement> {
+    let (planned, bounds) = noting_bpchar_bounds(|| plan_explain_statement(e, lookup, params));
+    let mut planned = planned?;
+    // A statement planned in this one's place has its own bounds already.
+    if let Statement::Explain { options, .. } = &mut planned {
+        for b in bounds {
+            if !options.bpchar_bounds.contains(&b) {
+                options.bpchar_bounds.push(b);
+            }
+        }
+    }
+    Ok(planned)
+}
+
+/// [`plan_explain`], its `char(n)` range bounds not yet in its options.
+fn plan_explain_statement(
+    e: &pg_query::protobuf::ExplainStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Result<Statement> {
     // `transformExplainStmt` analyses the statement before `ExplainQuery`
     // reads a single option, so a statement PostgreSQL refuses is refused
     // under every EXPLAIN form, ANALYZE included, ahead of an option's own
@@ -12991,6 +13013,7 @@ fn plan_explain(
         scan_in_lengths: Vec::new(),
         scan_array_quals: None,
         scan_patterns: Vec::new(),
+        bpchar_bounds: Vec::new(),
         scan_expr_quals: None,
         join_expr_quals: Vec::new(),
         scan_array_cmp_filter: None,
@@ -54107,6 +54130,7 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
     // 14.24). The stored value is unpadded -- padding happens on output --
     // so the literal is stripped to match it, rather than padded to a width
     // the stored side does not carry.
+    let written = value.clone();
     let value = comparison_operand(def, &field, e.rexpr.as_deref(), value)?;
 
     // `=` and the range operators are already NULL-correct: MQL brackets by
@@ -54135,6 +54159,7 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
             ))
         }
     })?;
+    note_bpchar_bound(def, &field, mongo_op, e.rexpr.as_deref(), &written, &value);
     Ok(scalar_filter(def, &field, mongo_op, value))
 }
 
@@ -54776,6 +54801,86 @@ fn bpchar_operand(
     }
 }
 
+/// A `char(n)` column's range bound: the filter holds it as `key`, its
+/// trailing blanks dropped (`bpchar_operand`), and the planner reads its
+/// datum, `written`. The table, stored field, operator and key are what
+/// identify it in a filter; bounds alike but for their blanks are not told
+/// apart, and each is then estimated from its key (RP-1589).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BpcharBound {
+    pub table: String,
+    pub field: String,
+    pub op: colstats::Op,
+    pub key: String,
+    pub written: String,
+}
+
+thread_local! {
+    /// The bounds the EXPLAIN being planned has lowered, or `None` outside
+    /// one ([`noting_bpchar_bounds`]).
+    static BPCHAR_BOUNDS: std::cell::RefCell<Option<Vec<BpcharBound>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, and return with its result the `char(n)` range bounds it
+/// lowered into filters ([`note_bpchar_bound`]).
+fn noting_bpchar_bounds<R>(f: impl FnOnce() -> R) -> (R, Vec<BpcharBound>) {
+    let outer = BPCHAR_BOUNDS.with(|b| b.replace(Some(Vec::new())));
+    let out = f();
+    let found = BPCHAR_BOUNDS.with(|b| b.replace(outer));
+    (out, found.unwrap_or_default())
+}
+
+/// Note the range bound `field mql_op key` of a `char(n)` column, lowered
+/// from the constant `written` (the node `node`), which a cast to
+/// `char(n)` pads to its length (`bpchar()`). A `text` constant is no
+/// such bound: the column is cast to compare with it.
+fn note_bpchar_bound(
+    def: &TableDef,
+    field: &str,
+    mql_op: &str,
+    node: Option<&pg_query::protobuf::Node>,
+    written: &Bson,
+    key: &Bson,
+) {
+    let op = match mql_op {
+        "$lt" => colstats::Op::Lt,
+        "$lte" => colstats::Op::Le,
+        "$gt" => colstats::Op::Gt,
+        "$gte" => colstats::Op::Ge,
+        _ => return,
+    };
+    let (Bson::String(text), Bson::String(key)) = (written, key) else {
+        return;
+    };
+    if field_type(def, field) != Some("bpchar") || text.trim_end_matches(' ') != key {
+        return;
+    }
+    BPCHAR_BOUNDS.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some(bounds) = b.as_mut() else {
+            return;
+        };
+        let width = node
+            .and_then(expr_typmod::analysed_expr_typed)
+            .filter(|(ty, typmod)| ty == "bpchar" && *typmod > 4)
+            .and_then(|(_, typmod)| usize::try_from(typmod - 4).ok());
+        let Bson::String(written) = pad_bpchar(written.clone(), width) else {
+            return;
+        };
+        let bound = BpcharBound {
+            table: def.name.clone(),
+            field: field.to_string(),
+            op,
+            key: key.clone(),
+            written,
+        };
+        if !bounds.contains(&bound) {
+            bounds.push(bound);
+        }
+    });
+}
+
 /// The constant `value` (the node `node`) compared with column `field` of
 /// `def`, read as PostgreSQL resolves the operator: blanks dropped against
 /// a `char(n)` column (`bpchar_operand`), a regtype / regclass by its OID --
@@ -54814,6 +54919,15 @@ fn lower_between(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document>
     };
     let lo = bound(&bounds[0])?;
     let hi = bound(&bounds[1])?;
+    let ops = if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNotBetween) {
+        ["$lt", "$gt"]
+    } else {
+        ["$gte", "$lte"]
+    };
+    for ((node, op), value) in bounds.iter().zip(ops).zip([&lo, &hi]) {
+        let written = const_value(node, params)?;
+        note_bpchar_bound(def, &field, op, Some(node), &written, value);
+    }
     if field_type(def, &field) == Some("date") && (is_instant(&lo) || is_instant(&hi)) {
         let bound = |v: &Bson, node: &pg_query::protobuf::Node, op: &str| {
             if is_instant(v) {

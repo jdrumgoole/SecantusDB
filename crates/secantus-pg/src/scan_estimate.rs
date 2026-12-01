@@ -9951,6 +9951,51 @@ pub(crate) fn explain_pattern(
     })
 }
 
+thread_local! {
+    /// The EXPLAIN being estimated: its `char(n)` range bounds as written,
+    /// which the lowered filter keeps only trimmed (RP-1313).
+    static EXPLAIN_BPCHAR_BOUNDS: std::cell::RefCell<Vec<secantus_pgplan::BpcharBound>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Holds an EXPLAIN's `char(n)` range bounds until it is dropped, then
+/// puts back those of the EXPLAIN it was run in, if any.
+pub(crate) struct BpcharBoundsGuard(Vec<secantus_pgplan::BpcharBound>);
+
+impl Drop for BpcharBoundsGuard {
+    fn drop(&mut self) {
+        EXPLAIN_BPCHAR_BOUNDS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// Make `bounds` (`ExplainOptions::bpchar_bounds`) what this EXPLAIN's
+/// scans read a `char(n)` column's range bounds as, until the guard is
+/// dropped.
+pub(crate) fn explain_bpchar_bounds(bounds: &[secantus_pgplan::BpcharBound]) -> BpcharBoundsGuard {
+    BpcharBoundsGuard(EXPLAIN_BPCHAR_BOUNDS.with(|c| c.replace(bounds.to_vec())))
+}
+
+/// The bound behind `field op key` over `table`, as it was written;
+/// `None` where this EXPLAIN holds none, or holds several that differ in
+/// their blanks, which the filter does not tell apart.
+pub(crate) fn explain_bpchar_bound(
+    table: &str,
+    field: &str,
+    op: secantus_pgplan::colstats::Op,
+    key: &[u8],
+) -> Option<Vec<u8>> {
+    EXPLAIN_BPCHAR_BOUNDS.with(|c| {
+        let c = c.borrow();
+        let mut found = c.iter().filter(|b| {
+            b.table == table && b.field == field && b.op == op && b.key.as_bytes() == key
+        });
+        match (found.next(), found.next()) {
+            (Some(b), None) => Some(b.written.clone().into_bytes()),
+            _ => None,
+        }
+    })
+}
+
 /// An expression comparison as a scan's cost model sees it: on no column
 /// an index holds, so a filter of each row the scan fetches.
 fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
