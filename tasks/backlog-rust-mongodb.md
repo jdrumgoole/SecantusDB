@@ -1061,12 +1061,6 @@ These are explicit non-goals. Don't add them without a reason.
   say) are told to connect to. Measured 2026-11-30, found with RM-305.
   Backlog-ID: RM-940
   Verify: tests/backlog/test_rm_001_028.py::test_a_wildcard_bind_advertises_the_host_name
-- [ ] **`getLog`'s lines do not end with a newline.** Every string in the
-  `log` of mongod 8.2.11's `getLog` ends with `\n`, for `global` and
-  `startupWarnings` alike; this server's (`serverinfo::get_log`) end at the
-  closing brace. Measured 2026-11-30, found with RM-305.
-  Verify: tests/backlog/test_rm_001_028.py::test_each_get_log_line_ends_with_a_newline
-  Backlog-ID: RM-919
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

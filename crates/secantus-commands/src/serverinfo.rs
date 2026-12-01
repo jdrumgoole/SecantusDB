@@ -649,9 +649,10 @@ pub fn get_log(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         ctx.logs.as_ref().map_or(0, |l| l.total_written())
     };
     let from = selected.len().saturating_sub(crate::logbuf::GET_LOG_LINES);
+    // Each line keeps the newline that ends it (8.2.11, 2026-11-30).
     let formatted: Vec<Bson> = selected[from..]
         .iter()
-        .map(|e| Bson::String(e.render()))
+        .map(|e| Bson::String(e.render() + "\n"))
         .collect();
     Ok(doc! {
         "totalLinesWritten": i32::try_from(total).unwrap_or(i32::MAX),
