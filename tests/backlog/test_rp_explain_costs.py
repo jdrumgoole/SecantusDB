@@ -42,6 +42,17 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and two smaller tables, one of them repeating its keys, for a
+# comma join's search (RP-1322).
+_COMMA = _ANALYSED + [
+    "create table f (a int, b text, c int)",
+    "insert into f select (g * 7) % 500, 'w' || (g % 50), g % 100 from generate_series(1, 500) g",
+    "create table s (a int, c int)",
+    "insert into s select g * 3, g % 10 from generate_series(1, 60) g",
+    "analyze f",
+    "analyze s",
+]
+
 # Those, and two tables of 500 and of 10 rows a key, where a join on a
 # further equality hashes (RP-1316).
 _REPEATED_KEYS = _ANALYSED + [
@@ -9453,7 +9464,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured likewise: a FROM with a comma item in PostgreSQL's join
-    # search order; drawn here in the FROM list's (RP-1322).
+    # search order; it was drawn in the FROM list's (RP-1322).
     "a join beside a filtered comma item is searched": (
         "RP-1322",
         _ANALYSED,
@@ -9504,6 +9515,249 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on k k2",
             "  ->  Hash",
             "        ->  Seq Scan on k",
+        ],
+    ),
+    "a join filter over a comma item is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a, k k2 "
+        "where k2.a = e.a and e.b <> k2.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k2.a)",
+            "        Join Filter: (e.b <> k2.b)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a comma item beside an on of another column is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.b = k.b, k k2 where k2.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k2.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a cross join's where equality is searched": (
+        "RP-1322",
+        _ANALYSED,
+        "explain (costs off) select e.b from e join k on e.a = k.a cross join k k2 "
+        "where k2.a = e.a and k2.b = 'v1'",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k2.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k k2",
+            "                          Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a comma item joined to a later one is searched in range table order": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select e.a, f.a, s.a from e, f, s where e.a = s.a and f.c = s.c",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.c = s.c)",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a comma class's filtered table is probed": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, k.a from f, e, k "
+        "where f.a = e.a and k.a = f.a and f.c = 5",
+        [
+            "Nested Loop",
+            "  Join Filter: (f.a = k.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "                    Filter: (c = 5)",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a three-way comma join lists its pair's filters first": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and f.c <> s.c and f.b <> e.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.b <> e.b) AND (f.c <> s.c))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a three-way on chain lists its pair's filters first": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f join e on f.a = e.a join s on e.a = s.a "
+        "where f.c <> s.c and f.b <> e.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.b <> e.b) AND (f.c <> s.c))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a chain's where filter is searched": (
+        "RP-1322",
+        _COMMA,
+        "explain (costs off) select e.a, k.a, f.a from e join k on e.b = k.b join f on f.a = e.a "
+        "where k.a <> f.c",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.b = k.b)",
+            "  Join Filter: (k.a <> f.c)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    # Measured likewise: shapes of a comma join the search still declines.
+    "a comma item beside a left join is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.a, k.a, s.a from e left join k on e.a = k.a, s "
+        "where s.a = e.a",
+        [
+            "Nested Loop Left Join",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = s.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on s",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a comma item beside a join using is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.b, f.b from e join k using (a), f where f.b = e.b",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.b = f.b)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "a comma item beside an on filter is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.a, k.a, f.a from e join k on e.a = k.a and e.b <> k.b, f "
+        "where f.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (e.b <> k.b)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a comma item joined on two columns is searched": (
+        "RP-1671",
+        _ANALYSED,
+        "explain (costs off) select e.a, k.a, k2.a from e join k on e.a = k.a, k k2 "
+        "where k2.a = e.a and k2.b = k.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: ((k.a = k2.a) AND (k.b = k2.b))",
+            "              ->  Seq Scan on k",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k k2",
+        ],
+    ),
+    "a comma item no clause joins is materialized": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select e.a, s.a, f.a from e, s, f "
+        "where e.a = s.a and f.a < 3 and s.c = 1",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = s.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on s",
+            "                    Filter: (c = 1)",
+            "  ->  Materialize",
+            "        ->  Seq Scan on f",
+            "              Filter: (a < 3)",
+        ],
+    ),
+    "a three-way comma join with an or filter is searched": (
+        "RP-1671",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and (f.c <> s.c or f.c = 3)",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.c <> s.c) OR (f.c = 3))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): with a
@@ -21021,6 +21275,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1322",
+        "RP-1325",
         "RP-1314",
         "RP-1417",
         "RP-1630",

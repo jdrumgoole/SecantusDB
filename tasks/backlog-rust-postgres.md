@@ -2199,12 +2199,12 @@ a regression test.
       `autovacuum_enabled = false` on both servers) went from 46 to 761
       plans and 442 to 986 row orders matching, none lost, every plan
       still apart one with an index scan, a merge join or a nested loop
-      ((2), (3)). Still declined, drawn as written: a WHERE over two tables or
-      a join filter, whose selectivities the search takes from the
-      defaults of tables never analysed (`... from e join k on e.a = k.a
-      join e e2 on e2.a = e.a where e2.b <> k.b` is bushy on PostgreSQL
-      15.19, `e` against a Hash of `(e2 join k)` with the `Join Filter`);
-      a side whose WHERE fixes a unique index (`inner_unique`, not
+      ((2), (3)). A WHERE comparison of two tables' columns over inner
+      joins is searched since 2026-12-01 (RP-1322), a `<>` by
+      `neqjoinsel` over their statistics. Still declined, drawn as
+      written: one beside an outer join, and a join filter in an ON,
+      whose selectivities the search takes from the defaults of tables
+      never analysed; a side whose WHERE fixes a unique index (`inner_unique`, not
       weighed); a key whose distinct count is the 200 default, or whose
       leading index is not one plain B-tree.
       (2) some nested loops. Since 2026-11-30 the search weighs, and
@@ -2599,29 +2599,48 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose expression equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain hashed below its first table], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equality's member is fixed], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain with an expression equality in its on]
       Backlog-ID: RP-1316
 
-- [ ] **A three-table FROM with a comma item is drawn in the order the
-      FROM list makes, not the join order search's.** `explain (costs off)
-      select e.b from e join k on e.a = k.a, k k2 where k2.a = e.a and
-      k2.b = 'v1'` (`e`, `k` analysed, 1000 rows) draws `(e join k)`
-      under a Hash Join with k2; a private PostgreSQL 15.20 cluster joins
-      `e` to the filtered `k2` first and hashes that pair against `k`
-      (`Hash Cond: (k.a = e.a)`, the class's first member each side). The
-      all-comma form (`from e, k, k k2 where e.a = k.a and k2.a = e.a and
-      k2.b = 'v1'`) is drawn alike, and so is a comma item written first
-      (`from k k2, e join k on e.a = k.a where k2.a = e.a`, which
-      PostgreSQL draws as `(e join k2) join k`), a join filter over the
-      comma item (`and e.b <> k2.b`, PostgreSQL's lower join `e join k2`
-      with the `Join Filter`) and an ON on another column (`e join k on
-      e.b = k.b, k k2 where k2.a = e.a`, PostgreSQL's lower join `e join
-      k2`). `reorder_three_table_chain` takes only a chain of two ONs, and
-      `three_table_plan` declines a WHERE equality over two tables
-      (`WHERE_SPANS_EQUALITY`): a comma join's clause is one, so neither
-      search runs. The faithful fix feeds the WHERE's equalities to the
-      search as the class's clauses (`deconstruct_jointree` gives the ONs'
-      and the WHERE's quals one list). The all-ON form of the filtered
-      shape already matches. Found while working RP-1154.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join beside a filtered comma item is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with a filtered table is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item written first is searched]
-      Backlog-ID: RP-1322
+- [ ] **Some three-table comma joins are still drawn, and run, in the
+      FROM list's order.** Since 2026-12-01 `listed_tables`
+      (`join_search.rs`) gives the three-table search a FROM list's WHERE
+      equalities beside the ONs', for inner joins each on one column
+      equality. It declines, and EXPLAIN prints a Hash Join with its
+      equality as a `Join Filter` and no `Hash Cond`, where a private
+      PostgreSQL 15.20 cluster searches (setup in the gap tests):
+      (1) beside an outer join (`e left join k on e.a = k.a, s where s.a =
+      e.a`: PostgreSQL joins `e` and `s` first, under a Nested Loop Left
+      Join), where `join_is_legal` limits the orders and a strict WHERE
+      can reduce the join;
+      (2) beside a JOIN USING or NATURAL, whose merged column is not
+      mapped to its left one;
+      (3) beside an ON that holds more than its equality (`on e.a = k.a
+      and e.b <> k.b`), whose filter is not placed with the WHERE's;
+      (4) with two clauses between two tables (`k2.a = e.a and k2.b =
+      k.b` over `e join k on e.a = k.a`): a join takes one clause;
+      (5) with a table no clause joins (`from e, s, f where e.a = s.a and
+      f.a < 3 and s.c = 1`): no clauseless join is weighed, and the inner
+      side's Materialize is not drawn. Over tables never analysed its rows
+      come out in another order too;
+      (6) with a filter holding an OR arm that compares a column of an
+      analysed table with a constant (`f.c <> s.c or f.c = 3`), whose
+      `eqsel` the search does not read. A filter beside a nested loop is
+      searched and run, but drawn as written.
+      Found while working RP-1322.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a join using is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
+      Backlog-ID: RP-1671
+
+- [ ] **A three-way join with a range on an indexed join key is run in its
+      written order.** `select e.a, k.a, k2.a from e join k on e.b = k.b
+      join k k2 on k2.a = e.a where k2.a < 3 and k.a < 25` (`e`, `k`
+      analysed, 1000 rows, `k.a` the primary key) hashes `k` and then `k2`
+      onto `e`, both read by a Seq Scan, and returns `(1, 1, 1), (1, 11,
+      1), (1, 21, 1), ...`; a private PostgreSQL 15.20 cluster probes
+      `k`'s Index Scan (`Index Cond: (a < 25)`) with a Hash of `e` joined
+      to `k2`'s Index Only Scan, and returns `(1, 1, 1), (2, 2, 2), (1,
+      11, 1), ...`. `three_table_plan` declines such a join, so neither
+      the rows nor EXPLAIN follow its order; the comma form is alike.
+      Found while working RP-1322.
+      Verify: tests/backlog/test_rp_found_rp1322.py::test_a_range_on_a_join_key_is_searched
+      Backlog-ID: RP-1672
 
 - [ ] **A class-constant join is still unpriced where its further ON
       equality wins a hash join, orders it, or holds a constant, and
@@ -2671,20 +2690,6 @@ a regression test.
       them substituted into the query. Found while working RP-1060.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a distinct subquery nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a natural left join nothing reads is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on true to a one-row subquery the query reads is removed]
       Backlog-ID: RP-1106
-
-- [ ] **An inner join nested in another is planned in its written
-      order.** `explain (costs off) select e.b, k.b from e join (k join u
-      on u.a = k.a) on k.a = e.a` (setup in the gap test) hashes `e` with
-      the pair `k`, `u` on `(e.a = u.a)`; a private PostgreSQL 15.20
-      cluster joins `e` and `k` first, on `(e.a = k.a)`, then hashes `u`
-      on `(k.a = u.a)`: `deconstruct_jointree` flattens nested inner
-      joins into one join problem (up to `join_collapse_limit`), which the
-      server's join search runs only for a chain written `a join b join
-      c`. A subquery of a join pulled up into a join side (RP-1157) comes
-      out as this nested shape. The rows are right. Found while working
-      RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join nested in another is joined in the cheapest order]
-      Backlog-ID: RP-1325
 
 - [ ] **A join to a security barrier view keeps its Subquery Scan.**
       `explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a
@@ -5243,7 +5248,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       collection (`ensure_catalog_collections`, `place_new_collection`),
       its samples spread over `open`, `pwrite`, `ftruncate` and `fcntl`,
       so it was moving, slowly, rather than stuck in one call. The file
-      passed alone (18 of 18), its server up in 2.7 s.
+      passed alone (18 of 18), its server up in 2.7 s. And while working
+      RP-1322 (2026-12-01, the corpora and slice files at `-n 3` beside
+      another lane, load average 4): 1 failure beside 1,192 passes,
+      sampled 30 s after its launch at the same place, making a catalog
+      collection. Of its 741 samples, 472 were in the table's create (164
+      in `ftruncate`, 112 in `fcntl`, 92 in `open`, 73 in `pwrite`), so
+      again moving, slowly. Alone the test passed in 4.0 s.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
