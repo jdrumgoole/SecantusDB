@@ -32,11 +32,11 @@ def _exists_explains(client: Any) -> Any:
     return out
 
 
-@pytest.mark.backlog("RM-845")
+@pytest.mark.backlog_fixed("RM-845")
 def test_explain_canonicalises_a_non_boolean_exists(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 prints `$exists: <truthy>` as `$exists: true` and
     `$exists: <falsy>` as `$not: {$exists: true}` in `parsedQuery` and the
-    plan's `filter`, a string being truthy. This server echoes a number
-    (`$exists: 1`), so an aggregate over it is not run in SBE, and
-    canonicalises a string to `$not`. The rows returned already match."""
+    plan's `filter`, a string being truthy. This server echoed a number
+    (`$exists: 1`), so an aggregate over it was not run in SBE, and
+    canonicalised a string to `$not`. The rows returned matched."""
     assert _exists_explains(rust_mongo) == _exists_explains(mongod)

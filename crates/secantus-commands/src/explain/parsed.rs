@@ -72,7 +72,7 @@ fn regex_clause(pattern: &str, options: &str) -> Document {
 /// One operator document, rewritten as mongod prints it.
 fn operator(mut d: Document, style: Style) -> Document {
     // `{$exists: false}` is `{$not: {$exists: true}}`.
-    if d.len() == 1 && d.get("$exists").is_some_and(|v| !crate::util::truthy(v)) {
+    if d.len() == 1 && d.get("$exists") == Some(&Bson::Boolean(false)) {
         return doc! { "$not": { "$exists": true } };
     }
     // `$in` lists its values once each, in sort order: `[1, 1.0]` is one
@@ -148,6 +148,17 @@ fn operator(mut d: Document, style: Style) -> Document {
             // The value form of `$elemMatch` sorts its operators.
             ("$elemMatch", Bson::Document(inner)) if inner.keys().all(|x| x.starts_with('$')) => {
                 let mut pairs: Vec<(String, Bson)> = operator(inner, style).into_iter().collect();
+                // `$exists: false` beside other operators is a `$not` too,
+                // where no `$not` of its own holds the one key a document
+                // has for it.
+                if !pairs.iter().any(|(op, _)| op == "$not") {
+                    for (op, arg) in &mut pairs {
+                        if op == "$exists" && *arg == Bson::Boolean(false) {
+                            *op = "$not".to_string();
+                            *arg = Bson::Document(doc! { "$exists": true });
+                        }
+                    }
+                }
                 if style.sorted {
                     pairs.sort_by_key(|(op, _)| rank(op));
                 }
@@ -629,6 +640,7 @@ pub(super) fn same_clause(a: &Document, b: &Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bson::bson;
 
     #[test]
     fn always_true_stays_only_alone() {
@@ -642,6 +654,45 @@ mod tests {
         for (filter, want) in cases {
             assert_eq!(parsed_query(&filter), want, "{filter}");
         }
+    }
+
+    /// `$exists` reads any argument as mongod reads a boolean, wherever it
+    /// is an operator, and nowhere else (RM-845; measured 8.2.11,
+    /// 2026-12-01).
+    #[test]
+    fn an_exists_argument_is_a_boolean() {
+        let exists = doc! {"$exists": true};
+        for yes in [
+            bson!(1),
+            bson!(0.5),
+            bson!("x"),
+            bson!(""),
+            bson!([]),
+            bson!({}),
+        ] {
+            assert_eq!(
+                parsed_query(&doc! {"a": {"$exists": yes.clone()}}),
+                doc! {"a": exists.clone()},
+                "{yes}"
+            );
+        }
+        for no in [bson!(0), bson!(0.0), Bson::Null, bson!(false)] {
+            assert_eq!(
+                parsed_query(&doc! {"a": {"$exists": no.clone()}}),
+                doc! {"a": {"$not": exists.clone()}},
+                "{no}"
+            );
+        }
+        assert_eq!(
+            parsed_query(&doc! {"a": {"$elemMatch": {"$exists": 0, "$gt": 0}}}),
+            doc! {"a": {"$elemMatch": {"$gt": 0, "$not": exists.clone()}}}
+        );
+        assert_eq!(
+            parsed_query(&doc! {"a": {"$not": {"$exists": 1}}}),
+            doc! {"a": {"$not": exists}}
+        );
+        let value = doc! {"a": {"$eq": {"$exists": 1}}};
+        assert_eq!(parsed_query(&value), value);
     }
 
     #[test]

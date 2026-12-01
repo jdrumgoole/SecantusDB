@@ -327,28 +327,14 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
                     match member {
                         Bson::Document(d) if d.len() == 1 && d.contains_key("$elemMatch") => {
                             let inner = d.get("$elemMatch").cloned().unwrap_or(Bson::Null);
-                            out.push(one(
-                                path,
-                                wrap("$elemMatch", Bson::Document(canonical_match(&inner))),
-                            ));
+                            out.push(canonical_elem_match(path, &inner));
                         }
                         other => out.push(equal_to(path, other)),
                     }
                 }
             }
-            "$elemMatch" => {
-                if !matches!(arg, Bson::Document(d) if !elem_match_is_value(d)) {
-                    // The VALUE form (`{$elemMatch: {$gt: 1}}`) applies the
-                    // operators to the elements themselves, so it is not a
-                    // sub-document query.
-                    out.push(one(path, wrap("$elemMatch", arg.clone())));
-                } else {
-                    out.push(one(
-                        path,
-                        wrap("$elemMatch", Bson::Document(canonical_match(arg))),
-                    ));
-                }
-            }
+            "$elemMatch" => out.push(canonical_elem_match(path, arg)),
+            "$exists" | "$not" => out.push(one(path, wrap(op, exists_as_bool(op, arg)))),
             "$type" => out.push(one(path, wrap("$type", type_codes(arg)))),
             "$regex" => {
                 // `$options` belongs to the same clause as the `$regex` it
@@ -369,6 +355,74 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
         }
     }
     out
+}
+
+/// `path`'s `$elemMatch`, its sub-query canonical.
+fn canonical_elem_match(path: &str, arg: &Bson) -> Document {
+    match arg {
+        Bson::Document(d) if !elem_match_is_value(d) => one(
+            path,
+            wrap("$elemMatch", Bson::Document(canonical_match(arg))),
+        ),
+        // The VALUE form (`{$elemMatch: {$gt: 1}}`) applies the operators to
+        // the elements themselves, so it is not a sub-document query.
+        other => one(
+            path,
+            wrap("$elemMatch", exists_as_bool("$elemMatch", other)),
+        ),
+    }
+}
+
+/// `op`'s argument with each `$exists` in it given the boolean mongod reads
+/// its own argument as (`BSONElement::trueValue`). Only where `$exists` is
+/// an operator: in `{$eq: {$exists: 1}}` it is a field of a value.
+fn exists_as_bool(op: &str, arg: &Bson) -> Bson {
+    fn filter(d: &Document) -> Document {
+        d.iter()
+            .map(|(key, value)| {
+                let value = match (key.as_str(), value) {
+                    ("$and" | "$or" | "$nor", Bson::Array(items)) => Bson::Array(
+                        items
+                            .iter()
+                            .map(|item| match item {
+                                Bson::Document(d) => Bson::Document(filter(d)),
+                                other => other.clone(),
+                            })
+                            .collect(),
+                    ),
+                    (path, Bson::Document(ops))
+                        if !path.starts_with('$') && is_operator_doc(value) =>
+                    {
+                        Bson::Document(operators(ops))
+                    }
+                    _ => value.clone(),
+                };
+                (key.clone(), value)
+            })
+            .collect()
+    }
+    fn operators(d: &Document) -> Document {
+        d.iter()
+            .map(|(op, arg)| (op.clone(), exists_as_bool(op, arg)))
+            .collect()
+    }
+    match (op, arg) {
+        ("$exists", _) => Bson::Boolean(crate::query::true_value(arg)),
+        ("$elemMatch", Bson::Document(d)) if !elem_match_is_value(d) => Bson::Document(filter(d)),
+        ("$not" | "$elemMatch", Bson::Document(d)) => Bson::Document(operators(d)),
+        ("$all", Bson::Array(items)) => Bson::Array(
+            items
+                .iter()
+                .map(|item| match item {
+                    Bson::Document(d) if d.len() == 1 && d.contains_key("$elemMatch") => {
+                        Bson::Document(operators(d))
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        _ => arg.clone(),
+    }
 }
 
 /// What `{a: {$nin: []}}` parses to: the `$not` of an `$alwaysFalse`.
@@ -732,7 +786,10 @@ fn elem_match(path: &str, arg: &Bson) -> Document {
         Bson::Document(d) if !elem_match_is_value(d) => {
             one(path, wrap("$elemMatch", Bson::Document(written(d))))
         }
-        other => one(path, wrap("$elemMatch", other.clone())),
+        other => one(
+            path,
+            wrap("$elemMatch", exists_as_bool("$elemMatch", other)),
+        ),
     }
 }
 
