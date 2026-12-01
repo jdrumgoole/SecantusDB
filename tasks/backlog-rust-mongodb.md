@@ -1077,9 +1077,10 @@ These are explicit non-goals. Don't add them without a reason.
   `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
   standalone, and the startup warnings 22120 (no access control) after
   9529903 when authorization is off and 22140 (bound to localhost) when no
-  bind option is given. mongod writes about fifty more there that
-  this server does not: the network lines (`Listening on`, 23015, on
-  `listener`, first), the spill engine's shutdown
+  bind option is given. Since 2026-12-01 it writes `Listening on` (23015)
+  on `listener` for each address, the Unix socket first. mongod writes
+  about fifty more there that this server does not: the spill engine's
+  shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
   comes on `ReplCoord-0`) and FTDC lines; nor the
@@ -1096,7 +1097,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on
+  Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
 - [ ] **A server bound to every address advertises 0.0.0.0.** With
   `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
   `hosts` and `primary` and the member in `local.system.replset` are

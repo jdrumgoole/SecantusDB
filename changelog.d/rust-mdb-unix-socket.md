@@ -20,4 +20,5 @@ the next one on that port replaces it.
   socket that cannot be made stops the start with mongod's exit code. RM-690 in
   part (`tests/backlog/test_rm_690_unix_socket.py::test_the_socket_serves_and_names_its_client`
   and the rest of that file; `crates/secantus-server/tests/tls.rs`). FTDC's
-  `tcmalloc` section is still missing.
+  `tcmalloc` section is still missing. The log lines close part of RM-305
+  (`tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on`).
