@@ -34,12 +34,14 @@ pub const STAGED_DOC_OVERHEAD_BYTES: usize = 136;
 
 /// What ends a batch of a batched delete, each 0 for no limit: the server
 /// parameters `batchedDeletesTargetBatchTimeMS`,
-/// `batchedDeletesTargetBatchDocs` and `batchedDeletesTargetStagedDocBytes`.
+/// `batchedDeletesTargetBatchDocs` and `batchedDeletesTargetStagedDocBytes`;
+/// and whether a deleteMany is batched at all, `batchUserMultiDeletes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchedDeleteTargets {
     pub batch_time_ms: i64,
     pub batch_docs: i64,
     pub staged_doc_bytes: i64,
+    pub user_multi_deletes: bool,
 }
 
 /// mongod 8.2.11's defaults.
@@ -49,6 +51,7 @@ impl Default for BatchedDeleteTargets {
             batch_time_ms: 5,
             batch_docs: 10,
             staged_doc_bytes: 2 * 1024 * 1024,
+            user_multi_deletes: true,
         }
     }
 }
@@ -1490,6 +1493,13 @@ pub trait Storage: Send + Sync {
     /// What ends a batch of a batched delete. Default: mongod's defaults.
     fn batched_delete_targets(&self) -> BatchedDeleteTargets {
         BatchedDeleteTargets::default()
+    }
+
+    /// Whether a delete of many from `db.coll` is batched, as mongod decides
+    /// it: `batchUserMultiDeletes` is on, the collection records no
+    /// pre-images, and it is in no transaction. Default: by the parameter.
+    fn batches_deletes(&self, _db: &str, _coll: &str) -> Result<bool, StorageError> {
+        Ok(self.batched_delete_targets().user_multi_deletes)
     }
 
     /// Change what ends a batch of the batched deletes that start from now.

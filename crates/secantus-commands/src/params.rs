@@ -352,6 +352,8 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // What ends a batch of a batched delete, 0 for no limit, read by each
     // delete as it starts (RM-896; bounds measured on 8.2.11, 2026-11-30).
     (BATCH_TIME_MS, ParamKind::Int64AtLeast(0)),
+    // Off, a deleteMany deletes and logs each document alone (RM-914).
+    (BATCH_USER_DELETES, ParamKind::Bool),
     (BATCH_DOCS, ParamKind::Int64AtLeast(0)),
     (
         STAGED_DOC_BYTES,
@@ -373,6 +375,7 @@ const SETTABLE: &[(&str, ParamKind)] = &[
 ];
 
 /// The batched delete's targets (`storage::BatchedDeleteTargets`).
+const BATCH_USER_DELETES: &str = "batchUserMultiDeletes";
 const BATCH_TIME_MS: &str = "batchedDeletesTargetBatchTimeMS";
 const BATCH_DOCS: &str = "batchedDeletesTargetBatchDocs";
 const STAGED_DOC_BYTES: &str = "batchedDeletesTargetStagedDocBytes";
@@ -555,6 +558,7 @@ impl ServerParams {
             batch_time_ms: self.number(BATCH_TIME_MS, default.batch_time_ms),
             batch_docs: self.number(BATCH_DOCS, default.batch_docs),
             staged_doc_bytes: self.number(STAGED_DOC_BYTES, default.staged_doc_bytes),
+            user_multi_deletes: self.flag(BATCH_USER_DELETES, default.user_multi_deletes),
         }
     }
 
@@ -754,6 +758,7 @@ const SBE_GROUP_BUDGET: &str =
 /// cache's, which mongod takes only at startup.
 const STARTUP: &[(&str, bool)] = &[
     (crate::accepted::PARAMETER, true),
+    (BATCH_USER_DELETES, true),
     ("TransactionRecordMinimumLifetimeMinutes", false),
     ("disableLogicalSessionCacheRefresh", true),
     ("localLogicalSessionTimeoutMinutes", false),
@@ -974,12 +979,7 @@ fn coerce(kind: ParamKind, value: &Bson) -> Option<Bson> {
             _ => None,
         },
         // Accepts every BSON type; only these four are falsey.
-        ParamKind::Bool => Some(Bson::Boolean(
-            !matches!(
-                value,
-                Bson::Boolean(false) | Bson::Null | Bson::Int32(0) | Bson::Int64(0)
-            ) && *value != Bson::Double(0.0),
-        )),
+        ParamKind::Bool => Some(Bson::Boolean(crate::util::true_value(value))),
     }
 }
 
@@ -1357,8 +1357,10 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             }
             if let Some(s) = store.as_ref() {
                 s.set(name, coerced.clone());
-                if let (BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES, Ok(storage)) =
-                    (name.as_str(), ctx.storage())
+                if let (
+                    BATCH_USER_DELETES | BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES,
+                    Ok(storage),
+                ) = (name.as_str(), ctx.storage())
                 {
                     storage.set_batched_delete_targets(s.batched_delete_targets());
                 }
@@ -2176,6 +2178,18 @@ mod tests {
         params.set_startup(BATCH_DOCS, Bson::Int64(3));
         let targets = params.batched_delete_targets();
         assert_eq!((targets.batch_docs, targets.batch_time_ms), (3, 5));
+        assert!(targets.user_multi_deletes);
+        // RM-914, measured on mongod 8.2.11 (2026-12-01).
+        assert_eq!(
+            parse("batchUserMultiDeletes=2"),
+            Err(
+                "Bad value for parameter \"batchUserMultiDeletes\": Value is not a valid boolean"
+                    .to_string()
+            )
+        );
+        let (name, value) = parse("batchUserMultiDeletes=false").unwrap();
+        params.set_startup(&name, value);
+        assert!(!params.batched_delete_targets().user_multi_deletes);
     }
 
     #[test]

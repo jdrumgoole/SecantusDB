@@ -3392,13 +3392,25 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_a_time_series_ttl_index_expiry
       Backlog-ID: RM-906
 
-- [ ] **`batchUserMultiDeletes` is not a server parameter.** mongod 8.2.11
-      answers `getParameter` with it (true) and sets it at run time; false
-      makes a deleteMany delete and log each document on its own, a plain
-      `d` entry each. This server refuses the name (72) and always batches.
-      Found working RM-896 (2026-11-30).
-      Verify: tests/backlog/test_rm_found_rm740.py::test_batching_user_multi_deletes_can_be_turned_off
-      Backlog-ID: RM-914
+- [ ] **A write's pre-images take no locks of their own.** Each pre-image
+      mongod 8.2.11 stores takes the global, replication state transition,
+      database and collection locks once more, which a profile entry's
+      `locks` counts: a deleteMany or updateMany of 5 documents from a
+      collection that records pre-images takes each in `w` 6 times. This
+      server takes each once, pre-images or not. A delete of one takes 3,
+      3, 2 and 3 there, 2 each without pre-images. The same with mongod's
+      time-based yields off. Found working RM-914 (2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm914.py::test_each_pre_image_takes_its_locks
+      Backlog-ID: RM-976
+
+- [ ] **A profiled write counts a global `r` lock mongod does not take.**
+      The profile entry of a deleteMany, a delete of one or an updateMany
+      counts `Global: {r: 1}` beside its `w`; mongod 8.2.11's counts no
+      `r`. A findAndModify counts 2 against mongod's 1. Measured with
+      profiling level 2, pre-images on and off, mongod's time-based yields
+      on and off. Found working RM-914 (2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm914.py::test_a_profiled_write_takes_no_global_is
+      Backlog-ID: RM-977
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 

@@ -880,6 +880,7 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::Int32(104_857_600),
         ),
         // What ends a batch of a batched delete (RM-896).
+        ("batchUserMultiDeletes", true, Bson::Boolean(true)),
         ("batchedDeletesTargetBatchDocs", true, Bson::Int64(10)),
         ("batchedDeletesTargetBatchTimeMS", true, Bson::Int64(5)),
         (

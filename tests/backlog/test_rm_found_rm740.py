@@ -190,11 +190,11 @@ def _unbatched(client: Any) -> tuple:
     return held, was, ops
 
 
-@pytest.mark.backlog("RM-914")
+@pytest.mark.backlog_fixed("RM-914")
 def test_batching_user_multi_deletes_can_be_turned_off(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 reads and sets `batchUserMultiDeletes` (true by
     default); false deletes and logs each document of a deleteMany alone.
-    This server does not know it."""
+    This server did not know it."""
     want = _unbatched(mongod_rs)
     assert want == (True, True, ["d", "d", "d"]), want
     assert _unbatched(rust_mongo) == want

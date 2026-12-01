@@ -1589,7 +1589,12 @@ impl CmdStorage for StorageAdapter {
             batch_time_ms: t.batch_time_ms,
             batch_docs: t.batch_docs,
             staged_doc_bytes: t.staged_doc_bytes,
+            user_multi_deletes: t.user_multi_deletes,
         }
+    }
+
+    fn batches_deletes(&self, db: &str, coll: &str) -> Result<bool, StorageError> {
+        self.inner.batches_deletes(db, coll).map_err(map_err)
     }
 
     fn set_batched_delete_targets(&self, t: secantus_commands::storage::BatchedDeleteTargets) {
@@ -1598,6 +1603,7 @@ impl CmdStorage for StorageAdapter {
                 batch_time_ms: t.batch_time_ms,
                 batch_docs: t.batch_docs,
                 staged_doc_bytes: t.staged_doc_bytes,
+                user_multi_deletes: t.user_multi_deletes,
             });
     }
 
