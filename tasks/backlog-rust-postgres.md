@@ -3644,16 +3644,6 @@ Measured on PostgreSQL 15.20 (port 5415, a scratch database) over
 `create domain dint1226 as int` and `u1226 (k int, dd dint1226)`. The gap
 tests are in `tests/backlog/test_rp_found_rp1226.py`.
 
-- [ ] **A view over a subscripted `ARRAY[...]` cannot be created.**
-      `select (array[1, 2])[1]` runs, but `create view s as select
-      (array[1, 2])[1] as x` is 42601 `syntax error at or near "["`;
-      PostgreSQL 15.20 creates it, `pg_get_viewdef` prints `(ARRAY[1,
-      2])[1]`, and the view reads 1. The view's stored text loses the
-      parentheses an `A_Indirection` over an `A_ArrayExpr` needs (a
-      subscript straight after `ARRAY[...]` does not parse); not yet
-      traced to the step that writes it.
-      Verify: tests/backlog/test_rp_found_rp1226.py::test_view_over_a_subscripted_array_expression
-      Backlog-ID: RP-1352
 - [ ] **A view column over an array of a domain has no `pg_attribute`
       row.** `create view a as select array[dd, dd] as x from u` gives
       `x` as `dint1226[]` in `pg_attribute` on PostgreSQL 15.20; here the
@@ -5920,3 +5910,60 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       prints `Seq Scan on t` and `Filter: (a = 5)`.
       Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_execute_prints_the_prepared_plan
       Backlog-ID: RP-1594
+
+## Found while working RP-1352 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
+`create type ct as (a int, b int[])` and `t (k int, s smallint, txt text,
+arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
+`tests/backlog/test_rp_found_rp1352.py`.
+
+- [ ] **A field of a composite value cannot be subscripted in one step.**
+      `select (c).b[2] from t` is 0A000 `this field selection is not
+      supported yet`, as are `(c).b[1:1]` and `(row(1, array[2,
+      3])::ct).b[1]`; PostgreSQL 15.20 answers 7, `{6}` and 2 (`((c).b)[2]`
+      works here). A view over it is created, with the column typed
+      `integer[]` where 15.20 says `integer`, and fails when read.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_a_subscripted_field_of_a_composite
+      Backlog-ID: RP-1605
+- [ ] **`pg_get_viewdef` prints a composite column's field as written.**
+      Over `select (c).a as x from t` it answers ` SELECT (c).a AS x FROM
+      t;`; 15.20 prints ` SELECT (t.c).a AS x` and the FROM on its own
+      line. The printer types only a built-in call's field
+      (`field_of_call`), so any other field selection falls back to the
+      stored text.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_composite_field
+      Backlog-ID: RP-1606
+- [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
+      collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
+      FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no
+      `CollateClause` arm).
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_collate
+      Backlog-ID: RP-1607
+- [ ] **`pg_get_viewdef` prints a call of a user's function as written.**
+      Over `select fi(k) as x from t`, with `fi(int)` a SQL function, it
+      answers ` SELECT fi(k) AS x FROM t;`; 15.20 prints `fi(t.k)`.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_users_function
+      Backlog-ID: RP-1608
+- [ ] **An untyped literal is not an array subscript.** `select arr['1']
+      from t` is 42804 `array subscript must have type integer`; 15.20
+      coerces the literal to `integer` and answers the element, and
+      `arr['x']` is 22P02 `invalid input syntax for type integer: "x"` at
+      the literal. Both are decided from the value here
+      (`arrays::subscript_index`), not from the subscript's type.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_an_untyped_literal_array_subscript
+      Backlog-ID: RP-1609
+- [ ] **`pg_get_expr` of a DEFAULT that was folded prints its value.**
+      `default (array[4, 5])[2]` reads back as `5`, `default array[4, 5]`
+      as `'{4,5}'::integer[]` and `default coalesce(null, 3)` as `3`;
+      15.20 prints the expression: `(ARRAY[4, 5])[2]`, `ARRAY[4, 5]`,
+      `COALESCE(NULL::integer, 3)`.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_expr_of_a_constant_expression_default
+      Backlog-ID: RP-1610
+- [ ] **EXPLAIN puts a subscripted qual before a cheaper one.** `where
+      arr[1] = 5 and txt is null` prints `Filter: ((arr[1] = 5) AND (txt
+      IS NULL))`; 15.20 sorts the cheaper qual first (`order_qual_clauses`),
+      `((txt IS NULL) AND (arr[1] = 5))`, as this server does for
+      `k = 5 and txt is null`.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_explain_orders_a_subscripted_qual_by_cost
+      Backlog-ID: RP-1611

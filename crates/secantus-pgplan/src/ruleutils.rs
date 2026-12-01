@@ -1092,6 +1092,14 @@ impl<'a> Printer<'a> {
             }
             N::AIndirection(ind) => {
                 let t = self.typ(ind.arg.as_deref()?)?;
+                // A jsonb subscript's result is jsonb, and it takes no slice.
+                if t == "jsonb" {
+                    return ind
+                        .indirection
+                        .iter()
+                        .all(|i| matches!(i.node.as_ref(), Some(N::AIndices(x)) if !x.is_slice))
+                        .then_some(t);
+                }
                 let elem = t.strip_suffix("[]")?.to_string();
                 let mut slice = false;
                 for i in &ind.indirection {
@@ -1408,6 +1416,30 @@ impl<'a> Printer<'a> {
     /// directly (as `get_rule_expr` does).
     fn expr_as(&mut self, n: &Node, want: &str) -> Option<()> {
         self.child(n, want, Parent::Direct)
+    }
+
+    /// One subscript of `printSubscripts`, coerced to `want`: the coercion
+    /// is an implicit cast, which `get_rule_expr(.., false)` leaves out
+    /// (`arr[s]` over a smallint, where an operator's shows). A constant is
+    /// of the wanted type: an untyped literal always, a number once
+    /// `eval_const_expressions` has folded its cast.
+    fn subscript(&mut self, n: &Node, want: &str) -> Option<()> {
+        if self.typ_dom(n)? == "unknown" {
+            return self.const_as(n, want);
+        }
+        if self.fold_consts && want == "int4" {
+            let constant = match n.node.as_ref() {
+                Some(N::TypeCast(tc)) if matches!(self.typ(n)?.as_str(), "int2" | "int8") => {
+                    tc.arg.as_deref()?
+                }
+                _ => n,
+            };
+            if let Some(text) = folded_numeric_cast(constant, want) {
+                self.const_number(&text, want);
+                return Some(());
+            }
+        }
+        self.expr(n)
     }
 
     /// `get_rule_expr_paren`: `n` inside `parent`, coerced to `want`.
@@ -1967,6 +1999,7 @@ impl<'a> Printer<'a> {
             N::AIndirection(ind) => {
                 let arg = ind.arg.as_deref()?;
                 self.typ(n)?;
+                let jsonb = self.typ(arg)? == "jsonb";
                 let bare = matches!(arg.node.as_ref(), Some(N::ColumnRef(_)));
                 if !bare {
                     self.buf.push('(');
@@ -1982,14 +2015,18 @@ impl<'a> Printer<'a> {
                     self.buf.push('[');
                     if x.is_slice {
                         if let Some(lo) = x.lidx.as_deref() {
-                            self.expr_as(lo, "int4")?;
+                            self.subscript(lo, "int4")?;
                         }
                         self.buf.push(':');
                         if let Some(hi) = x.uidx.as_deref() {
-                            self.expr_as(hi, "int4")?;
+                            self.subscript(hi, "int4")?;
                         }
                     } else {
-                        self.expr_as(x.uidx.as_deref()?, "int4")?;
+                        use crate::jsonb_subs::{subscript_kind, SubscriptKind};
+                        let sub = x.uidx.as_deref()?;
+                        let text =
+                            jsonb && subscript_kind(&self.typ(sub)?).ok()? == SubscriptKind::Text;
+                        self.subscript(sub, if text { "text" } else { "int4" })?;
                     }
                     self.buf.push(']');
                 }
@@ -3702,6 +3739,9 @@ fn figure_colname(n: &Node) -> String {
             }
         }
         Some(N::AArrayExpr(_)) => "array".into(),
+        // The last field selected, else the name beneath the subscripts:
+        // `arr[1]` is `arr`, `(array[1, 2])[1]` is `array` (RP-1602).
+        Some(N::AIndirection(_)) => crate::nodetostring::target::figure_colname(n),
         Some(N::AExpr(e)) if e.kind == AExprKind::AexprNullif as i32 => "nullif".into(),
         Some(N::SubLink(s)) => match SubLinkType::try_from(s.sub_link_type) {
             Ok(SubLinkType::ExistsSublink) => "exists".into(),

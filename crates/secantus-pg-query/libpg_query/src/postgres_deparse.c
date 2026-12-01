@@ -4631,20 +4631,23 @@ static void deparseCaseWhen(DeparseState *state, CaseWhen *case_when)
 
 static void deparseAIndirection(DeparseState *state, A_Indirection *a_indirection)
 {
-	ListCell *lc;
-	bool need_parens =
-		IsA(a_indirection->arg, A_Indirection) ||
-		IsA(a_indirection->arg, FuncCall) ||
-		IsA(a_indirection->arg, A_Expr) ||
-		IsA(a_indirection->arg, TypeCast) ||
-		IsA(a_indirection->arg, RowExpr) ||
-		(IsA(a_indirection->arg, ColumnRef) && !IsA(linitial(a_indirection->indirection), A_Indices)) ||
-		IsA(a_indirection->arg, JsonFuncExpr);
+	Node *arg = a_indirection->arg;
+
+	// SecantusDB: "c_expr" in gram.y takes an indirection straight after a
+	// PARAM, a select_with_parens and (through "columnref") a column that is
+	// subscripted; everything else is '(' a_expr ')' opt_indirection.
+	// Upstream lists the nodes that need the parentheses instead, and misses
+	// A_ArrayExpr, an ARRAY(...) or EXISTS SubLink, CaseExpr, CoalesceExpr,
+	// MinMaxExpr, CollateClause and others (RP-1352).
+	bool need_parens = !(
+		IsA(arg, ParamRef) ||
+		(IsA(arg, SubLink) && castNode(SubLink, arg)->subLinkType == EXPR_SUBLINK) ||
+		(IsA(arg, ColumnRef) && IsA(linitial(a_indirection->indirection), A_Indices)));
 
 	if (need_parens)
 		deparseAppendStringInfoChar(state, '(');
 
-	deparseExpr(state, a_indirection->arg, need_parens ? DEPARSE_NODE_CONTEXT_A_EXPR : DEPARSE_NODE_CONTEXT_NONE);
+	deparseExpr(state, arg, need_parens ? DEPARSE_NODE_CONTEXT_A_EXPR : DEPARSE_NODE_CONTEXT_NONE);
 
 	if (need_parens)
 		deparseAppendStringInfoChar(state, ')');

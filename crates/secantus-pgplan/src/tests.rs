@@ -8961,3 +8961,34 @@ fn filtered_join_is_only_the_planners_own_select() {
         assert_eq!(filtered(&sql), None, "{sql}");
     }
 }
+
+/// An indirection's argument is deparsed in the parentheses `c_expr` in
+/// gram.y needs, and in none where it needs none, so the text parses back
+/// to the same tree (RP-1352).
+#[test]
+fn an_indirection_deparses_to_text_that_parses() {
+    for (sql, want) in [
+        ("SELECT (ARRAY[1, 2])[1]", None),
+        ("SELECT ((ARRAY[1, 2, 3])[2:3])[1]", None),
+        ("SELECT (ARRAY(SELECT 1))[1]", None),
+        ("SELECT (CASE WHEN true THEN a END)[1] FROM t", None),
+        ("SELECT (COALESCE(a, b))[1] FROM t", None),
+        ("SELECT (COALESCE(a, b)).f FROM t", None),
+        ("SELECT (GREATEST(a, b))[1] FROM t", None),
+        ("SELECT (a COLLATE \"C\")[1] FROM t", None),
+        ("SELECT ('{1}')[1]", None),
+        ("SELECT (f(a))[1] FROM t", None),
+        ("SELECT (a).f FROM t", None),
+        ("SELECT (a).f[1] FROM t", None),
+        ("SELECT a[1] FROM t", None),
+        ("SELECT (t.a)[1] FROM t", Some("SELECT t.a[1] FROM t")),
+        ("SELECT $1[1]", None),
+        ("SELECT (SELECT a)[1]", None),
+    ] {
+        let parsed = pg_query::parse(sql).expect("parses");
+        let text = parsed.deparse().expect("deparses");
+        assert_eq!(text, want.unwrap_or(sql));
+        let again = pg_query::parse(&text).expect("the deparsed text parses");
+        assert_eq!(again.deparse().expect("deparses again"), text);
+    }
+}
