@@ -3375,17 +3375,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
 
-- [ ] **A string `_id` under a collation is a `COLLSCAN` of a clustered
-      collection, where mongod bounds it to the strings.** mongod 8.2.11
-      explains `{_id: "a"}` with `collation: {locale: "en"}` as a
-      `CLUSTERED_IXSCAN` with `minRecord: ""`, `maxRecord: {}` and the
-      predicate as its filter; `$gt`, `$lt` and an `$in` of strings the
-      same, `{$in: ["k002", 2]}` from 2 to `{}`, and `{_id: {a: 1}}`
-      `[{a: 1}, {a: 1}]`. `plan::rid_clause` bounds none of them
-      (`stringy`), for a find and every other command. Found fixing RM-816.
-      Verify: tests/backlog/test_rm_816_found.py::test_a_collated_string_id_bounds_the_clustered_scan
-      Backlog-ID: RM-915
-
 - [ ] **A partial index of a time-series collection is accepted whatever its
       filter, where mongod refuses one it cannot translate to the buckets
       (2026-11-28).** mongod 8.2.11 refuses `partialFilterExpression` of
@@ -3553,7 +3542,13 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       not stream use the store's matcher) and leaves those rows out. The
       answer depends on the plan that wins. `find` alone was probed;
       measure `count`, `aggregate` and the writes before changing them, as
-      a write's match decides what it deletes. Found fixing RM-822.
+      a write's match decides what it deletes. Measured 2026-12-01 over
+      string `_id`s with no collation: the string range ends at `{}`
+      included, so `{_id: {$gt: "a"}}` takes an `_id` of `{}` too, in
+      `count`, `distinct`, `aggregate`, `update` and `delete` alike (mongod
+      deletes that document, this server keeps it). `nReturned` differs
+      there as well, as this server's range leaves that end out.
+      Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
       Backlog-ID: RM-948
 - [ ] **A comparison of a clustered `_id` to MinKey or MaxKey is bounded by
@@ -3569,6 +3564,72 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       collation. Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
       Backlog-ID: RM-949
+
+## Found working RM-915, collated clustered scans (2026-12-01)
+
+- [ ] **A clustered scan under the collection's own collation is not bounded
+      by collation keys.** On a collection created with `{locale: "en",
+      strength: 2}`, mongod 8.2.11 explains `{_id: {$gt: "a"}}` with the
+      key as `minRecord` (`")\x01\x05"`), a string inside a document
+      (`{a: "W\x01\x05"}`) the same. This server prints the string itself
+      and replays the scan in binary order, so `nReturned` and
+      `totalDocsExamined` are wrong too (1 for 3). `find` returns the
+      right strings; mongod's returns an `_id` of `{}` as well (RM-948).
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_matching_collation_bounds_the_scan_by_its_keys
+      Backlog-ID: RM-1037
+
+- [ ] **A comparison of a clustered `_id` to a binary, a timestamp or code is
+      a `COLLSCAN`.** mongod 8.2.11 bounds each by its type, whatever the
+      collation: binary from empty binary to the zero ObjectId, timestamps
+      from (0, 0) to (4294967295, 4294967295), code from `Code("")` to
+      `Code("", {})`, code with scope from that to MaxKey. `rid_bracket`
+      has no bracket for them. The code-with-scope end needs RM-949's open
+      end. mongod also returns the next type's first value (RM-948).
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_comparison_of_any_type_bounds_the_scan
+      Backlog-ID: RM-1038
+
+- [ ] **A descending sort on a clustered `_id` under another collation.**
+      mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds
+      hold no string: over the `_id`s 1..3, `{_id: {$gt: 1}}` sorted
+      `{_id: -1}` with `collation: {locale: "en"}` returns `[2, 3]`,
+      the wrong order (`limit: 2` takes the wrong end). This server scans
+      backward and returns `[3, 2]`. It did before RM-915.
+      **Decision needed (2026-12-01):** reproduce mongod's order (faithful;
+      one condition on `backward` in `clustered_scan`, for the read and its
+      `explain`), or record the sorted answer as a scope decision.
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
+      Backlog-ID: RM-1039
+
+- [ ] **A `$natural` hint on a clustered collection adds a SORT for a sort on
+      `_id` that the scan returns.** mongod 8.2.11 explains `{_id: {$gt:
+      1}}` sorted `{_id: 1}` with `hint: {$natural: 1}` as the
+      `CLUSTERED_IXSCAN` alone, with or without a collation; this server puts
+      a `SORT` over it (`clustered_scan` reports no sort where a direction
+      is given).
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_natural_hint_on_a_bounded_scan_keeps_its_sort
+      Backlog-ID: RM-1040
+
+- [ ] **`explain` miscounts a collated comparison to a document holding a
+      string.** Under `{locale: "en", strength: 2}`, `{v: {$gte: {a:
+      "x"}}}` over `{a: "X"}`, `{a: "x"}` and `{b: 1}` returns 2
+      documents here and on mongod 8.2.11, but this server's
+      `executionStats.nReturned` is 1. Any collection, clustered or not;
+      `Env::evaluate` in `explain/exec.rs` is where explain matches.
+      Verify: tests/backlog/test_rm_found_rm915.py::test_explain_collates_a_string_inside_a_document
+      Backlog-ID: RM-1041
+
+- [ ] **A collated `find` sort with a limit leaves equal strings in another
+      order than mongod.** Under `{locale: "en", strength: 2}`, `"B"`, `"a"`
+      and `"b"` inserted in that order, matched by `$in: ["a", "b"]`, sorted
+      descending with `limit: 2` are `["b", "B"]` on mongod 8.2.11 (macOS
+      arm64 and the `mongo:8.2.11` Linux aarch64 image alike), and
+      `["B", "b"]` here, on a clustered collection's `_id` and an ordinary
+      field alike. x86_64 was not measured. The cause was not looked into;
+      `TopK` in `secantus-core`'s `sorter.rs` is the model of mongod's
+      sorter. Not the SBE accumulators' heap ties, which are a scope
+      decision.
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
+      Backlog-ID: RM-1042
 
 ## Found working RM-951, `$text` refusals (2026-12-01)
 

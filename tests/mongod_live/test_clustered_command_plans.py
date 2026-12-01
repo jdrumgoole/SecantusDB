@@ -65,7 +65,7 @@ def _commands() -> list[dict]:
             out.append(_update(q, True, hint=hint))
             out.append(_delete(q, 0, hint=hint))
             out.append(_fam(q, update=_SET, hint=hint))
-    # A string under a collation is RM-915, a find's gap too.
+    # Strings under a collation: `test_clustered_collated_scans.py`.
     for q in ({"_id": 3}, _RANGE):
         out.append({"count": "c", "query": q, "collation": _COLLATION})
         out.append({"distinct": "c", "key": "x", "query": q, "collation": _COLLATION})

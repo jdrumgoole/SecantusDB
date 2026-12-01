@@ -3637,28 +3637,39 @@ fn unsorted(mut a: Access) -> Access {
     a
 }
 
+/// What one clause of a conjunction says of a clustered collection's scan.
+struct RidClause {
+    range: RidRange,
+    /// The range decides the clause: the scan does not recheck it.
+    decided: bool,
+    /// Some comparison of it bounds the scan by a value no collation
+    /// orders: mongod's `hasCompatibleCollation`, without which a scan
+    /// under another collation than the table's provides no sort.
+    ordered: bool,
+}
+
 /// The `_id` range one clause of a conjunction bounds a clustered
 /// collection's scan to, and whether the clause is decided by it (the scan
 /// then does not recheck it): mongod's `handleRIDRangeScan` reads a
 /// comparison of `_id` to a value as bounds, and an `$in` as the bounds of
 /// its first and last value, rechecked (measured 8.2.11, 2026-11-26).
-fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
+///
+/// A value that holds a string, at any depth, is ordered by the query's
+/// collation where that is not the table's (`collated`), so it bounds the
+/// scan by its whole type, both ends included, whatever the comparison; an
+/// `$in` then spans what its values bound, and an `$expr` comparison bounds
+/// nothing. A value without a string (`{a: 1}`, `[1]`) bounds it as ever
+/// (measured 8.2.11, 2026-12-01, RM-915).
+fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
     let (path, pred) = clause.iter().next().filter(|_| clause.len() == 1)?;
     if path != "_id" {
         return None;
     }
     let pred = pred.as_document()?;
-    // A string, or what holds one, is ordered by the query's collation, not
-    // the table's: no range.
-    let stringy = |v: &Bson| {
-        collated
-            && matches!(
-                v,
-                Bson::String(_) | Bson::Document(_) | Bson::Array(_) | Bson::Symbol(_)
-            )
-    };
+    let stringy = |v: &Bson| collated && super::bounds::has_string(v);
     let mut range: Option<RidRange> = None;
     let mut decided = true;
+    let mut ordered = !collated;
     for (op, v) in pred {
         let across_types = op.starts_with("$_internalExpr");
         let op = match op.as_str() {
@@ -3671,7 +3682,13 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
         };
         let one = match (op, v) {
             (_, Bson::RegularExpression(_)) => return None,
-            ("$eq", v) if !stringy(v) => RidRange {
+            ("$eq" | "$gt" | "$gte" | "$lt" | "$lte", v) if stringy(v) => {
+                if across_types {
+                    return None;
+                }
+                rid_type(v)?
+            }
+            ("$eq", v) => RidRange {
                 min: v.clone(),
                 min_incl: true,
                 max: v.clone(),
@@ -3683,7 +3700,9 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
                 max: Bson::Null,
                 max_incl: true,
             },
-            ("$gt" | "$gte" | "$lt" | "$lte", v) if !matches!(v, Bson::Array(_)) && !stringy(v) => {
+            ("$gt" | "$gte" | "$lt" | "$lte", v)
+                if !(across_types && matches!(v, Bson::Array(_))) =>
+            {
                 let incl = matches!(op, "$gte" | "$lte");
                 let own = if matches!(op, "$gt" | "$gte") {
                     RidRange {
@@ -3709,41 +3728,42 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
                 if across_types || matches!(v, Bson::MinKey | Bson::MaxKey) {
                     own
                 } else {
-                    let (lo, min_incl, max, max_incl) = super::bounds::bracket(v)?;
-                    // Numbers start at NaN, below minus infinity.
-                    let min = match lo {
-                        Bson::Double(f64::NEG_INFINITY) => Bson::Double(f64::NAN),
-                        lo => lo,
-                    };
-                    let bracket = RidRange {
-                        min,
-                        min_incl,
-                        max,
-                        max_incl,
-                    };
                     // Where they meet, mongod prints the bracket's end.
-                    tighten(bracket, own)
+                    tighten(rid_bracket(v)?, own)
                 }
             }
             ("$in", Bson::Array(items)) => {
                 if items
                     .iter()
-                    .any(|i| matches!(i, Bson::RegularExpression(_)) || stringy(i))
+                    .any(|i| matches!(i, Bson::RegularExpression(_)))
                 {
                     return None;
                 }
-                let mut sorted: Vec<&Bson> = items.iter().collect();
-                sorted.sort_by(|a, b| super::bounds::cmp(a, b));
-                let (first, last) = (sorted.first()?, sorted.last()?);
                 decided = false;
-                RidRange {
-                    min: (*first).clone(),
-                    min_incl: true,
-                    max: (*last).clone(),
-                    max_incl: true,
+                let mut span: Option<RidRange> = None;
+                for item in items {
+                    let one = if stringy(item) {
+                        rid_type(item)?
+                    } else {
+                        RidRange {
+                            min: item.clone(),
+                            min_incl: true,
+                            max: item.clone(),
+                            max_incl: true,
+                        }
+                    };
+                    span = Some(match span {
+                        None => one,
+                        Some(s) => widen(s, one),
+                    });
                 }
+                span?
             }
             _ => return None,
+        };
+        ordered |= match v {
+            Bson::Array(items) if op == "$in" => !items.iter().any(stringy),
+            v => !stringy(v),
         };
         // A comparison under a collation of the query's own is still
         // rechecked.
@@ -3753,7 +3773,65 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
             Some(r) => tighten(r, one),
         });
     }
-    range.map(|r| (r, decided))
+    range.map(|range| RidClause {
+        range,
+        decided,
+        ordered,
+    })
+}
+
+/// The `_id`s of the type of `v`, up to the first value of the next type.
+fn rid_bracket(v: &Bson) -> Option<RidRange> {
+    let (min, min_incl, max, max_incl) = match v {
+        Bson::Array(_) => (
+            Bson::Array(vec![]),
+            true,
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![],
+            }),
+            false,
+        ),
+        v => super::bounds::bracket(v)?,
+    };
+    // Numbers start at NaN, below minus infinity.
+    let min = match min {
+        Bson::Double(f64::NEG_INFINITY) => Bson::Double(f64::NAN),
+        min => min,
+    };
+    Some(RidRange {
+        min,
+        min_incl,
+        max,
+        max_incl,
+    })
+}
+
+/// The type of a value another collation orders, both ends included: the
+/// scan reads the first value of the next type too, and its filter drops it.
+fn rid_type(v: &Bson) -> Option<RidRange> {
+    Some(RidRange {
+        min_incl: true,
+        max_incl: true,
+        ..rid_bracket(v)?
+    })
+}
+
+/// The range from the lower start of two inclusive ranges to the higher end.
+fn widen(a: RidRange, b: RidRange) -> RidRange {
+    use std::cmp::Ordering::{Greater, Less};
+    RidRange {
+        min: match super::bounds::cmp(&b.min, &a.min) {
+            Less => b.min,
+            _ => a.min,
+        },
+        min_incl: true,
+        max: match super::bounds::cmp(&b.max, &a.max) {
+            Greater => b.max,
+            _ => a.max,
+        },
+        max_incl: true,
+    }
 }
 
 /// The range both ranges hold: the higher start, the lower end, the
@@ -3793,9 +3871,15 @@ fn clustered_scan(
     let collated = collation_differs(cluster, q.collation);
     let mut range: Option<RidRange> = None;
     let mut kept: Vec<Document> = Vec::new();
+    let mut ordered = !collated;
     for part in parts {
         match rid_clause(part, collated) {
-            Some((one, decided)) => {
+            Some(RidClause {
+                range: one,
+                decided,
+                ordered: o,
+            }) => {
+                ordered |= o;
                 range = Some(match range {
                     None => one,
                     Some(r) => tighten(r, one),
@@ -3811,6 +3895,10 @@ fn clustered_scan(
     // they are tighter than the filter's (mongod 8.2.11: `{_id: {$gt: 3}}`
     // with `min({_id: 2})` is `minRecord: 3`); an end not given stays open.
     if let Some((lo, hi)) = q.clustered_ends {
+        ordered |= [lo, hi]
+            .into_iter()
+            .flatten()
+            .any(|v| !super::bounds::has_string(v));
         let given = RidRange {
             min: lo.cloned().unwrap_or(Bson::MinKey),
             min_incl: true,
@@ -3822,10 +3910,14 @@ fn clustered_scan(
             Some(r) => tighten(r, given),
         });
     }
-    // The sort on `_id` the scan returns, in the order it reads.
-    let sort_on_id = sort_of(q).and_then(|s| match s.iter().collect::<Vec<_>>().as_slice() {
-        [(path, dir)] if *path == "_id" => crate::util::as_i64(dir),
-        _ => None,
+    // The sort on `_id` the scan returns, in the order it reads: not where
+    // the query's collation would order the `_id`s it reads otherwise
+    // (measured 8.2.11, 2026-12-01, RM-915).
+    let sort_on_id = sort_of(q).filter(|_| ordered).and_then(|s| {
+        match s.iter().collect::<Vec<_>>().as_slice() {
+            [(path, dir)] if *path == "_id" => crate::util::as_i64(dir),
+            _ => None,
+        }
     });
     let backward_by_sort = sort_on_id.map(|d| d < 0);
     if range.is_none() && sort_on_id.is_none() && backward.is_none() {
