@@ -1246,6 +1246,10 @@ mod tests {
             ),
             "unexpected log line: {line0}"
         );
+        // RM-919: each ends with one newline, as mongod's do.
+        for line in log {
+            assert!(line.as_str().unwrap().ends_with("}\n"), "{line}");
+        }
     }
 
     #[test]

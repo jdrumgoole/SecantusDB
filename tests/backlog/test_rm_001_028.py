@@ -1356,13 +1356,15 @@ def test_a_wildcard_bind_advertises_the_host_name(tmp_path: Any) -> None:
         assert (hello["me"], hello["hosts"]) == (expected, [expected])
 
 
-@pytest.mark.backlog("RM-919")
+@pytest.mark.backlog_fixed("RM-919")
 def test_each_get_log_line_ends_with_a_newline(rust_mongo: Any) -> None:
     """Every string mongod 8.2.11's `getLog` returns, from either log, ends
     with a newline (measured 2026-11-30: 84 of 84 from `global`, 2 of 2
-    from `startupWarnings`). This server's do not."""
-    log = rust_mongo.admin.command("getLog", "global")["log"]
-    assert log and all(line.endswith("\n") for line in log), log[-1]
+    from `startupWarnings`). This server's ended at the closing brace."""
+    for name in ("global", "startupWarnings"):
+        log = rust_mongo.admin.command("getLog", name)["log"]
+        assert log, name
+        assert all(line.endswith("}\n") for line in log), (name, log[-1])
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:
