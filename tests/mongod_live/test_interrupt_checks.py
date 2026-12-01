@@ -889,6 +889,11 @@ PIPELINES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str
         _pipeline([_MOD, _GROUP_A, {"$sort": {"_id": 1}}, _KEEPING, {"$limit": 50}], batchSize=20),
         _PIPELINE,
     ),
+    "aggregate grouping after an $addFields, then $redact, $unwind and a $sort ahead of it": (
+        _documents(300),
+        _pipeline([_MOD, _GROUP_A, _REDACT, {"$unwind": "$a"}, {"$sort": {"_id": 1}}]),
+        _PIPELINE,
+    ),
     "aggregate grouping after an $addFields, then $unwind and $sort on its array": (
         _documents(300),
         _pipeline([_MOD, _GROUP_A, {"$unwind": "$a"}, _BY_A]),

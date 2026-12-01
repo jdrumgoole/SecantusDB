@@ -844,8 +844,7 @@ These are explicit non-goals. Don't add them without a reason.
         since 2026-11-29 by `$skip`s and `$limit`s too, side by side
         included, a `$match` after one of them, and a `$limit` a `$sort`
         before it takes in, and since 2026-11-30 by `$unwind`s and
-        `$redact`s, before a `$sort` too unless mongod moves the `$sort`
-        ahead of the `$unwind` and this server does not, RM-912, and by
+        `$redact`s, before a `$sort` too, and by
         further `$group`s and `$count`s, and since the same day with
         `$match`es, `$redact`s and `$unwind`s among the stages before the
         first `$group`, `$count` or closing `$sort`, but not behind a
@@ -884,17 +883,25 @@ These are explicit non-goals. Don't add them without a reason.
       e01df2d2 (2026-11-08), each command checked against a probe of its own.
       Backlog-ID: RM-360
       Verify: tests/backlog/test_rm_355_364.py::test_every_line_counts_its_interrupt_checks
-- [ ] **A `$sort` behind a `$redact` is not moved ahead of an `$unwind`.**
-      mongod 8.2.11 runs `[{$addFields}, {$group}, {$redact}, {$unwind:
-      "$a"}, {$sort: {_id: 1}}]` with the `$sort` ahead of the `$unwind`
-      (by `explain`, measured 2026-11-30). This server makes that move only
-      when no `$redact` is ahead: `explain/hoist.rs` `hoist` stops at the
-      first stage its `leading` does not take. `sort_passes_unwind` tells
-      which pairs swap. The `Slow query` line of such a pipeline prints no
-      `numInterruptChecks` until it is moved (mongod 18 and a `getMore` of
-      5 over 300 groups, RM-360).
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_goes_ahead_of_an_unwind_behind_a_redact
-      Backlog-ID: RM-912
+- [ ] **A `$match` behind a `$sort` stays there when a stage the optimizer
+      does not take leads.** mongod 8.2.11 moves it ahead of a `$sort`, an
+      `$unwind` or a `$project` it does not depend on wherever they stand:
+      `[{$sample}, {$unwind: "$a"}, {$sort: {n: 1}}, {$match: {x: {$gt:
+      1}}}]` lists `$sample`, `$match`, `$sort`, `$unwind`, and so behind a
+      `$facet`, `$bucketAuto`, `$densify`, `$setWindowFields` or
+      `$redact` and `$limit`; a `$unionWith` takes a copy into each side.
+      This server's `hoist` (`explain/hoist.rs`) stops at the first stage
+      `leading` does not take, so the `$match` filters last: the same
+      documents, after more work. `sorts_move_ahead` has no such stop.
+      Found 2026-12-01 working RM-912.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
+      Backlog-ID: RM-1073
+- [ ] **`explain` lists the `$unwind` a `$graphLookup` absorbed.** mongod
+      8.2.11 lists `[{$graphLookup: {..., as: "z"}}, {$unwind: "$z"}]` as
+      one `$graphLookup`, as it does a `$lookup`; this server folds only
+      the `$lookup` (`explain/shape.rs`). Found 2026-12-01 working RM-912.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_graph_lookup_absorbs_the_unwind_of_its_as
+      Backlog-ID: RM-1074
 - [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
       does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
       {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
