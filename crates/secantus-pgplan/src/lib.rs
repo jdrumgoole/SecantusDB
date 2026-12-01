@@ -681,7 +681,7 @@ pub enum Statement {
     },
     /// `DROP TYPE [IF EXISTS] <names> [CASCADE]`.
     DropType {
-        names: Vec<String>,
+        targets: Vec<TypeTarget>,
         if_exists: bool,
         /// `CASCADE`: drop the functions that depend on the type too (a base
         /// type's I/O functions). RESTRICT -- the default -- refuses with
@@ -1026,7 +1026,7 @@ pub enum Statement {
     },
     /// `DROP DOMAIN [IF EXISTS] names [CASCADE]`.
     DropDomain {
-        names: Vec<String>,
+        targets: Vec<TypeTarget>,
         if_exists: bool,
         cascade: bool,
     },
@@ -4639,6 +4639,24 @@ pub(crate) fn func_name(f: &pg_query::protobuf::FuncCall) -> Option<String> {
         }
     }
     Some(name.to_string())
+}
+
+/// A type a `DROP TYPE` / `DROP DOMAIN` names, as `get_object_address_type`
+/// is given it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeTarget {
+    /// The catalog key the name resolves to, of the element for an array.
+    pub key: String,
+    /// The name as the statement wrote it (`TypeNameToString`), before the
+    /// search path or `pg_temp` was resolved: what its errors and notices
+    /// print.
+    pub written: String,
+    /// The schema the name gives, or the path found the type in.
+    pub schema: Option<String>,
+    /// The `typname` when the name is one of `pg_catalog`'s own types.
+    pub builtin: Option<String>,
+    /// `t[]`: the array type, which is never the element type itself.
+    pub array: bool,
 }
 
 /// A type name as PostgreSQL's `TypeNameToString` writes it: the name
@@ -48047,6 +48065,79 @@ fn plan_alter_system(a: &pg_query::protobuf::AlterSystemStmt) -> Result<Statemen
     Ok(Statement::AlterSystem { name, value })
 }
 
+/// One target of a `DROP TYPE` / `DROP DOMAIN`: a `TypeName`, or the pair
+/// `schemas::resolve_type_names` leaves of one it rewrote (the resolved
+/// `TypeName` and the name as written).
+fn drop_type_target(obj: &pg_query::protobuf::Node, domain: bool) -> Result<TypeTarget> {
+    let (tn, written) = match obj.node.as_ref() {
+        Some(N::TypeName(tn)) => (tn, type_name_to_string(tn)),
+        Some(N::List(l)) => match l.items.as_slice() {
+            [t, w] => match (t.node.as_ref(), w.node.as_ref()) {
+                (Some(N::TypeName(tn)), Some(N::String(w))) => (tn, w.sval.clone()),
+                _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+            },
+            _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+        },
+        _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+    };
+    let parts: Vec<String> = tn
+        .names
+        .iter()
+        .filter_map(|n| match n.node.as_ref()? {
+            N::String(s) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect();
+    // `DeconstructQualifiedName`, IF EXISTS or not, and with no position.
+    let (schema, bare) = match parts.as_slice() {
+        [] => return Err(Error::Parse("DROP TYPE without a name".into())),
+        [bare] => (None, bare),
+        [schema, bare] => (Some(schema.clone()), bare),
+        [db, schema, bare] => {
+            let current = session_database();
+            if !current.is_empty() && *db != current {
+                set_error_unpositioned();
+                return Err(Error::FeatureNotSupported(format!(
+                    "cross-database references are not implemented: {}",
+                    parts.join(".")
+                )));
+            }
+            (Some(schema.clone()), bare)
+        }
+        _ => {
+            set_error_unpositioned();
+            return Err(Error::Sqlstate(
+                "42601",
+                format!(
+                    "improper qualified name (too many dotted names): {}",
+                    parts.join(".")
+                ),
+            ));
+        }
+    };
+    // Keep the qualifier: `testschema.t` drops the composite keyed on
+    // `testschema.t`, distinct from a bare `t`. `public.t` normalises to
+    // bare `t`, which is how an unqualified composite is stored, except
+    // that `public.uuid` (a type named after a built-in) stays qualified:
+    // its bare name is pg_catalog's.
+    let key = match schema.as_deref() {
+        None => pgtypes::user_type_key(bare),
+        Some("public") if domain || !pgtypes::shadowed_by_catalog(bare) => {
+            pgtypes::user_type_key(bare)
+        }
+        Some(s) => format!("{s}.{bare}"),
+    };
+    let builtin =
+        matches!(schema.as_deref(), None | Some("pg_catalog")) && pgtypes::catalog_holds_type(bare);
+    Ok(TypeTarget {
+        key,
+        written,
+        schema,
+        builtin: builtin.then(|| bare.clone()),
+        array: !tn.array_bounds.is_empty(),
+    })
+}
+
 fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectCast) {
         return user_casts::plan_drop(d);
@@ -48200,46 +48291,21 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     // name parts.
     let domain = ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectDomain);
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectType) || domain {
-        let mut names = Vec::new();
-        for obj in &d.objects {
-            let Some(N::TypeName(tn)) = obj.node.as_ref() else {
-                return Err(Error::Unsupported("this DROP TYPE target".into()));
-            };
-            // Keep the qualifier: `testschema.t` drops the composite keyed on
-            // `testschema.t`, distinct from a bare `t`. `public.t` normalises to
-            // bare `t`, which is how an unqualified composite is stored.
-            let parts: Vec<String> = tn
-                .names
-                .iter()
-                .filter_map(|n| match n.node.as_ref()? {
-                    N::String(s) => Some(s.sval.clone()),
-                    _ => None,
-                })
-                .collect();
-            let name = match parts.as_slice() {
-                [] => return Err(Error::Parse("DROP TYPE without a name".into())),
-                [bare] => pgtypes::user_type_key(bare),
-                // `public.uuid` (a type named after a built-in) stays
-                // qualified: its bare name is pg_catalog's.
-                [schema, bare]
-                    if schema == "public" && (domain || !pgtypes::shadowed_by_catalog(bare)) =>
-                {
-                    pgtypes::user_type_key(bare)
-                }
-                _ => parts.join("."),
-            };
-            names.push(name);
-        }
+        let targets = d
+            .objects
+            .iter()
+            .map(|o| drop_type_target(o, domain))
+            .collect::<Result<Vec<_>>>()?;
         let cascade = DropBehavior::try_from(d.behavior) == Ok(DropBehavior::DropCascade);
         if domain {
             return Ok(Statement::DropDomain {
-                names,
+                targets,
                 if_exists: d.missing_ok,
                 cascade,
             });
         }
         return Ok(Statement::DropType {
-            names,
+            targets,
             if_exists: d.missing_ok,
             cascade,
         });

@@ -4069,22 +4069,22 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1369.py::test_by_name_statement_of_a_missing_schema
       Backlog-ID: RP-1683
 
-## Found while working RP-1218 (2026-11-29)
+## Found while working RP-1365 (2026-12-01)
 
-Measured on PostgreSQL 15.20. The gap test is in
-`tests/backlog/test_rp_found_rp1218.py`.
+Measured on a private PostgreSQL 15.20 cluster. The tests are in
+`tests/backlog/test_rp_found_rp1365.py`.
 
-- [ ] **A `DROP TYPE` / `DROP DOMAIN` of a missing type carries a
-      position, and a `public.` qualifier is lost.** `drop domain nosuchd`
-      (and `drop type nosucht`, `drop domain s.nosuchd`) is 42704 with no
-      statement position on PostgreSQL 15.20; here it carries one (13 for
-      `DROP DOMAIN`, 11 for `DROP TYPE`). `drop domain public.nosuchd`
-      reads `type "public.nosuchd" does not exist` there, echoing the name
-      as written; here it is `type "nosuchd"`, the parser folding `public.`
-      into the bare key (`DropStmt` in `secantus-pgplan`), as it did for
-      relations before RP-1363.
-      Verify: tests/backlog/test_rp_found_rp1218.py::test_drop_missing_type_error
-      Backlog-ID: RP-1365
+- [ ] **An `ALTER` or a `COMMENT` of a missing `public.` type loses the
+      qualifier.** `alter domain public.nosuchd set not null`, `alter type
+      public.nosucht owner to postgres` and `comment on domain
+      public.nosuchd is 'x'` are 42704 `type "public.nosuchd" does not
+      exist` (`"public.nosucht"` for the type) with no position on
+      PostgreSQL 15.20 (`TypeNameToString`); here the name is bare, and the
+      COMMENT's has position 19. A DROP's keeps it since RP-1365, whose
+      `TypeTarget` carries the name as written. (`comment on type` is
+      RP-1399's.)
+      Verify: tests/backlog/test_rp_found_rp1365.py::test_alter_of_a_missing_public_type
+      Backlog-ID: RP-1702
 
 ## Found while working RP-1048 (2026-11-25)
 

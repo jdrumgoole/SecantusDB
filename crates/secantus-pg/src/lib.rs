@@ -29741,23 +29741,23 @@ impl PgHandler {
     /// position PostgreSQL would point at when the statement names it.
     fn positioned(mut e: PgWireError, sql: &str) -> PgWireError {
         if let PgWireError::UserError(info) = &mut e {
-            // The type an ALTER TYPE / ALTER DOMAIN names, and the operator
-            // an ALTER OPERATOR does, are looked up without a location, so
-            // their 42704 / 42883 has no position (15.19).
+            // The type an ALTER or a DROP of a TYPE / DOMAIN names, and the
+            // operator an ALTER OPERATOR does, are looked up without a
+            // location, so their 42704 / 42883 has no position (15.19).
             let words: Vec<String> = sql
                 .split_whitespace()
                 .take(2)
                 .map(str::to_ascii_lowercase)
                 .collect();
-            let alter_type = matches!(
+            let names_type = matches!(
                 words
                     .iter()
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .as_slice(),
-                ["alter", "type" | "domain"]
+                ["alter" | "drop", "type" | "domain"]
             );
-            if alter_type && info.code == "42704" && info.message.starts_with("type ") {
+            if names_type && info.code == "42704" && info.message.starts_with("type ") {
                 return e;
             }
             let alter_operator = words.first().map(String::as_str) == Some("alter")
@@ -45882,9 +45882,11 @@ impl PgHandler {
             }
         };
         let types_dropped: Vec<String> = match &stmt {
-            Statement::DropType { names, .. } | Statement::DropDomain { names, .. } => {
-                names.clone()
-            }
+            Statement::DropType { targets, .. } | Statement::DropDomain { targets, .. } => targets
+                .iter()
+                .filter(|t| !t.array)
+                .map(|t| t.key.clone())
+                .collect(),
             _ => Vec::new(),
         };
         let temp_created = match &stmt {
@@ -48347,50 +48349,26 @@ impl PgHandler {
             }
 
             Statement::DropType {
-                names,
+                targets,
                 if_exists,
                 cascade,
             } => {
-                // A temp type is named `pg_temp.t`, or bare `t` while the
-                // session's temp namespace (first in the path) holds it.
-                let names: Vec<String> = names
-                    .into_iter()
-                    .map(|n| self.temp_type_key(&n).unwrap_or(n))
-                    .collect();
+                let found = self.find_drop_targets(&targets, false, if_exists)?;
+                self.refuse_undroppable_types(&found)?;
                 self.ensure_collection(Self::ENUM_COLLECTION)?;
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::RANGE_COLLECTION)?;
-                // The user types the statement names that exist: a DROP of
+                // The user types the statement names: a DROP of
                 // several goes through one dependency walk
                 // (`performMultipleDeletions`), so what depends on one of
                 // them is refused, or cascaded to, once, and one of them
                 // over another is not a dependent of it (RP-607).
                 let domains = self.domains()?;
-                let mut targets: Vec<String> = Vec::new();
-                for name in &names {
-                    let exists = domains.iter().any(|d| d.name == *name)
-                        || self.enums()?.iter().any(|(n, _, _)| n == name)
-                        || self.composites()?.iter().any(|(n, _, _)| n == name)
-                        || self.ranges()?.iter().any(|(n, _, _)| n == name);
-                    if exists && !targets.contains(name) {
-                        targets.push(name.clone());
-                    }
-                }
+                let targets: Vec<String> = found.iter().map(|t| t.key.clone()).collect();
                 if targets.len() > 1 {
                     self.drop_type_value_dependents(&targets, &targets, cascade)?;
                 }
-                for name in &names {
-                    // A bare built-in name is pg_catalog's type, even beside a
-                    // `public` one of that name (measured on 15.19).
-                    if secantus_pgplan::pgtypes::shadowed_by_catalog(name) {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "2BP01".into(), // dependent_objects_still_exist
-                            format!(
-                                "cannot drop type {name} because it is required by the database system"
-                            ),
-                        ))));
-                    }
+                for (name, written) in found.iter().map(|t| (&t.key, &t.written)) {
                     // A table's row type goes with the table, not on its own
                     // (measured on 16). `findDependentObjects` reads the
                     // type's own INTERNAL dependency on the table before any
@@ -48538,26 +48516,13 @@ impl PgHandler {
                         self.note_uncommitted_type(Self::RANGE_COLLECTION, name, None);
                     }
                     let removed = from_enum + from_comp + from_range + from_domain;
+                    // Found above and not there to remove: another session
+                    // dropped it in between.
                     if removed == 0 {
-                        if if_exists {
-                            self.notice(
-                                "00000",
-                                format!(
-                                    "type \"{}\" does not exist, skipping",
-                                    secantus_pgplan::pgtypes::user_type_catalog_name(name)
-                                ),
-                                None,
-                            );
-                            continue;
-                        }
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "42704".into(), // undefined_object
-                            format!(
-                                "type \"{}\" does not exist",
-                                secantus_pgplan::pgtypes::user_type_catalog_name(name)
-                            ),
-                        ))));
+                        return Err(Self::user_error(
+                            "42704", // undefined_object
+                            format!("type \"{written}\" does not exist"),
+                        ));
                     }
                 }
                 Ok(vec![Response::Execution(Tag::new("DROP TYPE"))])
@@ -52458,11 +52423,11 @@ impl PgHandler {
                 Ok(vec![Response::Execution(Tag::new("ALTER DOMAIN"))])
             }
             Statement::DropDomain {
-                names,
+                targets,
                 if_exists,
                 cascade,
             } => {
-                self.drop_domains(&names, if_exists, cascade)?;
+                self.drop_domains(&targets, if_exists, cascade)?;
                 Ok(vec![Response::Execution(Tag::new("DROP DOMAIN"))])
             }
             Statement::Grant {
