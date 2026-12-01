@@ -185,7 +185,8 @@ fn value_of(v: &secantus_core::bsoncolumn::Value) -> Result<Bson, CommandError> 
 }
 
 /// The measurements of `db.coll` that `filter` matches, in `mongod`'s scan
-/// order (bucket by bucket, each in the order it holds them).
+/// order (bucket by bucket, each in the order it holds them). `backward`
+/// reads the buckets last to first, each still in its own order.
 pub(crate) fn measurements(
     storage: &dyn Storage,
     db: &str,
@@ -193,6 +194,7 @@ pub(crate) fn measurements(
     filter: &Document,
     vars: &Vars,
     collation: Option<&Collation>,
+    backward: bool,
 ) -> Result<Vec<Document>, CommandError> {
     let Some(layout) = layout_of(storage, db, coll) else {
         return Ok(Vec::new());
@@ -204,7 +206,11 @@ pub(crate) fn measurements(
         layout.span_ms / 1000,
     );
     let mut out = Vec::new();
-    for bucket in stored_buckets(storage, db, coll)? {
+    let mut buckets = stored_buckets(storage, db, coll)?;
+    if backward {
+        buckets.reverse();
+    }
+    for bucket in buckets {
         if !bucket_filter.is_empty() && !crate::ts_buckets::bucket_matches(&bucket, &bucket_filter)?
         {
             continue;
@@ -366,19 +372,14 @@ pub(crate) fn insert_or_fail(
     }
 }
 
-/// A read of `db.coll` when it is a time-series collection: the matching
-/// measurements in scan order, or by `sort` (ties in scan order). `None`
-/// for any other collection.
+/// The read `ask` describes, when it is of a time-series collection: the
+/// matching measurements in scan order, which a `{$natural: -1}` hint turns
+/// round, or by its sort (ties in scan order). `None` for any other collection.
 pub(crate) fn find(
     storage: &dyn Storage,
-    db: &str,
-    coll: &str,
-    filter: &Document,
-    sort: Option<&Document>,
-    collation: Option<&Collation>,
-    vars: &Vars,
+    ask: &crate::explain::order::Ask,
 ) -> Result<Option<Vec<Vec<u8>>>, crate::storage::StorageError> {
-    if layout_of(storage, db, coll).is_none() {
+    if layout_of(storage, ask.db, ask.coll).is_none() {
         return Ok(None);
     }
     let as_storage = |e: CommandError| crate::storage::StorageError::WriteError {
@@ -386,9 +387,19 @@ pub(crate) fn find(
         errmsg: e.errmsg,
         exec: false,
     };
-    let mut found = measurements(storage, db, coll, filter, vars, collation).map_err(as_storage)?;
-    if let Some(sort) = sort.filter(|s| !s.is_empty()) {
-        let _active = secantus_core::collation::activate(collation);
+    let backward = crate::argtypes::natural_direction(ask.hint) == Some(-1);
+    let mut found = measurements(
+        storage,
+        ask.db,
+        ask.coll,
+        ask.filter,
+        ask.vars,
+        ask.collation,
+        backward,
+    )
+    .map_err(as_storage)?;
+    if let Some(sort) = ask.sort.filter(|s| !s.is_empty()) {
+        let _active = secantus_core::collation::activate(ask.collation);
         let fields = secantus_core::aggregate::sort_fields(&Bson::Document(sort.clone()))
             .map_err(match_error)
             .map_err(as_storage)?;

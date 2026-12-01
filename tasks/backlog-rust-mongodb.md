@@ -997,16 +997,32 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **A time-series read ignores the direction of a `$natural` hint.**
-      mongod 8.2.11 reads the buckets backward under `{$natural: -1}`
-      (`v: 4, 9, 14, ...` first over five series of `v = i`, `m = i % 5`)
-      and refuses `{$natural: 2}` (`$natural hint cannot be set to a value
-      other than -1 or 1.`). This server reads them forward for both, whole,
-      so its line counts nothing either: `agg_stream::time_series` streams
-      only `{$natural: 1}`. An `aggregate` with no filter is the same.
-      Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_natural_hint_on_a_time_series_collection_gives_its_direction
-      Backlog-ID: RM-918
+- [ ] **A time-series read sorted on its meta field sorts measurements, not
+      buckets.** mongod 8.2.11 sorts the buckets on `meta` below
+      `$_internalUnpackBucket`, so each series' measurements stay in their
+      bucket's order (`0, 5, 10, ...` under `sort: {m: 1}`), under a
+      `$natural` hint of either direction too. This server sorts the
+      unpacked measurements (`ts_store::find`, and the aggregate's `$sort`)
+      and leaves equal ones in its sorter's order. Found 2026-12-01 (RM-918).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_meta_sort_of_a_time_series_collection_sorts_its_buckets
+      Backlog-ID: RM-1043
+- [ ] **A time bound on a time-series read does not bound the buckets it
+      counts as examined.** mongod 8.2.11 starts and stops its
+      `CLUSTERED_IXSCAN` at the bucket `_id`s the bound gives: 3 of 5
+      buckets for `t < base + 4h` over one bucket every two hours. A
+      `$natural: -1` hint examines 2 there, and 4 for `t > base + 4h`; the
+      slot-based engine's reads (an inclusion `$project`, a `$group`) count
+      one less at a bound in some shapes. `BucketScan::next_buffer` reads
+      every bucket and counts all 5. Found 2026-12-01 (RM-918).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined
+      Backlog-ID: RM-1044
+- [ ] **A `$geoNear` with no `key` on a time-series collection answers 27.**
+      mongod 8.2.11 refuses it with 5892921 (`Failed to optimize pipeline ::
+      caused by :: Must specify 'key' option for $geoNear on a time-series
+      collection`). This server says it found no geo index. Found 2026-12-01
+      (RM-918).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_geo_near_of_a_time_series_collection_needs_its_key
+      Backlog-ID: RM-1045
 - [ ] **A SORT_MERGE of an `$or`'s branches counts no duplicates tested.**
       mongod 8.2.11's tests every result it merges for an `$or`, over plain
       indexes too (`dupsTested: 35, dupsDropped: 5`); this server says 0 and
