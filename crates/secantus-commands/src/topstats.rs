@@ -209,7 +209,7 @@ pub fn command(
         "findAndModify" | "findandmodify"
             if doc
                 .get_document("query")
-                .is_ok_and(|q| crate::argtypes::unknown_operator_in_filter(q).is_some()) =>
+                .is_ok_and(|q| secantus_core::query::parse_refusal(q).is_some()) =>
         {
             return None;
         }

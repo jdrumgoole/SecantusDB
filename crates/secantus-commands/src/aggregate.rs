@@ -447,18 +447,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     // The command's `let`, which mongod substitutes before it folds.
     let fold_vars = crate::util::command_let_vars(doc.get("let"), ctx);
-    // An operator the query language does not have is a parse error, whether
-    // or not the collection has a document to test it on.
     for stage in pipeline.iter().filter_map(Bson::as_document) {
         if let Some(Bson::Document(filter)) = stage.get("$match") {
-            if let Some((code, msg)) = argtypes::unknown_operator_in_filter(filter) {
-                return Err(CommandError::new(
-                    code,
-                    crate::util::error_code_name(code),
-                    msg,
-                ));
-            }
-            // So is a constant `$expr` sub-expression that fails (RM-176).
+            // A constant `$expr` sub-expression that fails is refused before
+            // a document is read (RM-176).
             if let Some((code, msg)) =
                 secantus_core::expr_rewrite::constant_expr_error_in_filter_with(filter, &fold_vars)
             {
@@ -2378,7 +2370,10 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
             ("$replaceRoot", Bson::Document(s)) => {
                 (false, s.get("newRoot").map_or(Ok(()), expr_parse::operand))
             }
-            ("$match", Bson::Document(filter)) => (false, filter_expr_parse(filter)),
+            ("$match", Bson::Document(filter)) => (false, filter_parse(filter)),
+            ("$geoNear", Bson::Document(s)) => {
+                (false, s.get_document("query").map_or(Ok(()), filter_parse))
+            }
             ("$lookup", Bson::Document(s)) => {
                 if let Some(Bson::Document(vars)) = s.get("let") {
                     if let Err(f) = vars.values().try_for_each(expr_parse::operand) {
@@ -2424,6 +2419,13 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
         }
     }
     Ok(())
+}
+
+/// A stage's filter, each `$expr` in its place: an operator the query
+/// language does not have and a bad argument are parse errors, whether or
+/// not there is a document to test them on (RM-911).
+fn filter_parse(filter: &Document) -> Result<(), Fallback> {
+    secantus_core::query::filter_parses(filter, &secantus_core::expr_parse::operand)
 }
 
 /// Every `$expr` in a query filter, through `$and` / `$or` / `$nor`.

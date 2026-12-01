@@ -2352,16 +2352,39 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **`explain` of a filter that does not parse is not refused as the
-      command is.** For `$size` of -1, 1.5 or 2147483648 and `$type: []`,
-      mongod 8.2.11 gives `explain` the command's own error (2 `Failed to
-      parse $size. ...`, 9 `a must match at least one type`); this server's
-      `find` and `aggregate` do too, but its explain of the `find` answers 2
-      `unsupported or invalid query filter` (`find.rs`) and of an aggregate
-      whose `$match` holds the filter before a `$count`, a plan. Found
-      2026-11-30 working RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm071_explain.py::test_explain_refuses_a_bad_filter_as_the_command_does
-      Backlog-ID: RM-911
+- [ ] **A misplaced `$near` is not always refused with 5626500.** mongod
+      8.2.11 answers 5626500 (`$geoNear, $near, and $nearSphere are not
+      allowed in this context ...`) for a `$near` in a `$match` of a
+      `$facet`, `$lookup` or `$unionWith` pipeline, over an empty collection
+      too; this server runs the pipeline. So also the explain of a view's
+      `find` (291 here), and `{a: {$near: [0, 0], $foo: 1}}` in a
+      `$geoNear`'s `query` (34413 here). A malformed one in a `$match` is
+      RM-1036, though `{a: {$near: "x"}}` is `near must be first` on mongod
+      there too. Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_near_in_a_sub_pipeline_is_refused
+      Backlog-ID: RM-1053
+- [ ] **An undefined variable in some pipeline filters is not refused
+      (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
+      `{$expr: "$$NOPE"}` in a `$match` of a `$unionWith` pipeline (2
+      `query uses a construct the Rust server does not support` here; the
+      command's `let` is not in scope there) and in a `$geoNear`'s `query`
+      (accepted here, as is a constant `{$divide: [1, 0]}`, which mongod
+      refuses as it optimizes). In any `$match` it is also named ahead of a
+      bad argument after it (`{$or: [{$expr: "$$NOPE"}, {a: {$size: -1}}]}`),
+      where this server, which checks variables after the whole pipeline has
+      parsed, names the argument. Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_an_undefined_variable_in_a_pipeline_filter_is_refused
+      Backlog-ID: RM-1054
+- [ ] **An `update` or `delete` does not fold its `let` into its filter.**
+      mongod 8.2.11 refuses `{$expr: {$divide: [1, "$$v"]}}` with `let: {v:
+      0}` as 2 `Failed to optimize expression :: caused by :: can't $divide
+      by zero`, over an empty collection and in an explain too. This server
+      answers `can't $divide by zero` when it meets a document, else `ok`.
+      A 2026-10-24 measurement (`expression_problem_in_filter_with`) has the
+      two answering `n: 0` on an empty collection: find what differed before
+      fixing it. Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_write_folds_its_let_into_its_filter
+      Backlog-ID: RM-1055
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},

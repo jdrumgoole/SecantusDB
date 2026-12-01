@@ -4540,8 +4540,26 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         other => return Err(unexplainable(other)),
     };
     let storage = ctx.storage()?;
-    // A write has no dry run to refuse its `$text`.
+    // A write has no dry run to refuse its filter, or its `$text`.
     if matches!(shape.kind, Kind::Update { .. } | Kind::Delete { .. }) {
+        let constants = inner
+            .get_array("updates")
+            .ok()
+            .and_then(|u| u.first()?.as_document()?.get_document("c").ok());
+        let bound: Vec<String> = [inner.get_document("let").ok(), constants]
+            .into_iter()
+            .flatten()
+            .flat_map(|d| d.keys().cloned())
+            .collect();
+        // Only a `findAndModify` folds its `let` in, as when it runs.
+        let found = if lowered == "findandmodify" {
+            crate::argtypes::expression_problem_in_filter_with(&shape.filter, &bound, &vars)
+        } else {
+            crate::argtypes::expression_problem_in_filter(&shape.filter, &bound)
+        };
+        if let Some((code, message)) = found {
+            return Err(err(code, &crate::util::error_code_name(code), message));
+        }
         if let Some(refused) =
             crate::crud::text_query_problem(storage, &db, &shape.coll, &shape.filter)
         {

@@ -1585,7 +1585,7 @@ pub fn list_collections(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // mongod parses the filter before it lists anything, so an operator it
     // does not know is refused even when nothing would have been tested.
     if let Some(Bson::Document(f)) = doc.get("filter") {
-        if let Some((code, msg)) = argtypes::unknown_operator_in_filter(f) {
+        if let Some((code, msg)) = secantus_core::query::parse_refusal(f) {
             return Err(CommandError::new(
                 code,
                 crate::util::error_code_name(code),
