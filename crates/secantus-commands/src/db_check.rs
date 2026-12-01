@@ -26,6 +26,7 @@ use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, Document, Time
 use md5::{Digest, Md5};
 use secantus_core::keystring::{Builder, Ordering, Version};
 
+use crate::lock_manager::{self, LockManager, Mode, Owner, Resource};
 use crate::ops::{BuildOpGuard, OpRegistry, RunningOp};
 use crate::params::ServerParams;
 use crate::storage::{IndexFrom, IndexKeyRow, RecordId, Storage};
@@ -74,7 +75,8 @@ struct RunsState {
     /// Each collection's run by number, the running one first, with what
     /// mongod reports of it.
     queue: VecDeque<(u64, Document)>,
-    threads: Vec<JoinHandle<()>>,
+    /// Each run's thread, with its operation.
+    threads: Vec<(Arc<RunningOp>, JoinHandle<()>)>,
 }
 
 impl DbCheckRuns {
@@ -93,6 +95,7 @@ impl DbCheckRuns {
     /// it goes on.
     fn pause(&self, time: Duration, op: &RunningOp) -> bool {
         let until = Instant::now() + time;
+        let _waiting = Waiting::new(op);
         let mut state = lock(&self.state);
         loop {
             if state.stopping || op.killed() {
@@ -118,7 +121,12 @@ impl DbCheckRuns {
             std::mem::take(&mut state.threads)
         };
         self.changed.notify_all();
-        for thread in threads {
+        // One may be waiting for a lock (`fsyncLock` holds up its writes).
+        for (op, _) in &threads {
+            op.kill_flag()
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        for (_, thread) in threads {
             if thread.join().is_err() {
                 eprintln!("secantus: a dbCheck thread panicked");
             }
@@ -132,16 +140,19 @@ impl DbCheckRuns {
         if state.stopping {
             return Err(error(11600, "interrupted at shutdown"));
         }
-        state.threads.retain(|t| !t.is_finished());
+        state.threads.retain(|(_, t)| !t.is_finished());
+        let op = run.op.clone();
         let thread = std::thread::Builder::new()
             .name("dbCheck".to_string())
             .spawn(move || {
+                lock_manager::begin_operation();
+                let _admission = run.op.check_admission().map(lock_manager::admission_scope);
                 if let Err(e) = run.go(&runs) {
                     run.failed(&e);
                 }
             })
             .map_err(|e| error(1, format!("could not start the dbCheck thread: {e}")))?;
-        state.threads.push(thread);
+        state.threads.push((op, thread));
         Ok(())
     }
 
@@ -165,6 +176,7 @@ impl DbCheckRuns {
     /// Wait for run `id` to reach the front: whether it did before the
     /// server stopped or the run was killed.
     fn wait_turn(&self, id: u64, op: &RunningOp) -> bool {
+        let _waiting = Waiting::new(op);
         let mut state = lock(&self.state);
         loop {
             if state.stopping || op.killed() {
@@ -174,6 +186,35 @@ impl DbCheckRuns {
                 return true;
             }
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// A run's operation waits, until this drops.
+struct Waiting<'a>(&'a RunningOp);
+
+impl<'a> Waiting<'a> {
+    fn new(op: &'a RunningOp) -> Self {
+        op.check_waiting(true);
+        Waiting(op)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.check_waiting(false);
+    }
+}
+
+/// A run's locks and the execution ticket taken with them, let go on drop;
+/// none off the server, which has no lock manager.
+#[must_use = "the locks are let go when this drops"]
+struct Round(Option<(Arc<LockManager>, Owner)>);
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        if let Some((locks, owner)) = &self.0 {
+            locks.release(*owner);
         }
     }
 }
@@ -554,11 +595,14 @@ pub fn db_check(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .unwrap_or_else(|| Arc::new(OpRegistry::new()));
     // Weak: the runs hold the thread that holds the operation.
     let waker = Arc::downgrade(&runs);
-    let (op, listed) = registry.begin_db_check(Box::new(move || {
-        if let Some(runs) = waker.upgrade() {
-            runs.wake();
-        }
-    }));
+    let (op, listed) = registry.begin_db_check(
+        ctx.locks.clone(),
+        Box::new(move || {
+            if let Some(runs) = waker.upgrade() {
+                runs.wake();
+            }
+        }),
+    );
     let started = runs.start(Run {
         storage,
         server,
@@ -661,6 +705,63 @@ impl Run {
         self.op.killed() || runs.stopping()
     }
 
+    /// Count an interrupt check: one for each document or index key read.
+    fn checked(&self) {
+        secantus_core::deadline::count_check();
+        self.op.check_counted();
+    }
+
+    /// Take the global lock in `global`, with an execution ticket, after
+    /// the state transition lock in IX when `transition`, as mongod's run
+    /// does; `None` when the server is stopping or the run was killed. The
+    /// kill flag is watched only here: the reads look for a kill
+    /// themselves, between two documents.
+    fn round(
+        &self,
+        runs: &DbCheckRuns,
+        transition: bool,
+        global: Mode,
+    ) -> Result<Option<Round>, CommandError> {
+        if self.interrupted(runs) {
+            return Ok(None);
+        }
+        let Some((locks, owner)) = self.op.check_locker() else {
+            return Ok(Some(Round(None)));
+        };
+        let mut chain = vec![(Resource::Global, global)];
+        if transition {
+            chain.insert(0, (Resource::ReplicationStateTransition, Mode::Ix));
+        }
+        let taken = {
+            let _watch = secantus_core::deadline::watch_interrupt(self.op.kill_flag());
+            chain.iter().try_for_each(|link| {
+                let taken = lock_manager::acquire_chain(locks, owner, std::slice::from_ref(link));
+                // Its row has what it took while it waits for the next.
+                self.op.check_locked();
+                taken
+            })
+        };
+        let refused = lock_manager::take_ticket_error();
+        match taken {
+            Ok(()) => Ok(Some(Round(Some((locks.clone(), owner))))),
+            Err(_) if self.interrupted(runs) => Ok(None),
+            Err(e) => Err(refused.unwrap_or_else(|| e.into())),
+        }
+    }
+
+    /// Write an oplog entry under its locks; `None` as [`Self::round`].
+    fn write(
+        &self,
+        runs: &DbCheckRuns,
+        ns: &str,
+        entry: Document,
+    ) -> Result<Option<Timestamp>, CommandError> {
+        let Some(_round) = self.round(runs, true, Mode::Ix)? else {
+            return Ok(None);
+        };
+        append(self.storage.as_ref(), ns, entry).map(Some)
+    }
+
     fn go(&self, runs: &DbCheckRuns) -> Result<(), CommandError> {
         let storage = self.storage.as_ref();
         match &self.work {
@@ -691,9 +792,11 @@ impl Run {
                     }
                 };
                 healthlog(storage, "dbCheckStart", Some((target, options)))?;
-                append(storage, "admin.$cmd", marker("start"))?;
+                let started = self.write(runs, "admin.$cmd", marker("start"))?;
                 let extra_keys = options.param("validateMode") == EXTRA_KEYS;
-                let checked = if extra_keys {
+                let checked = if started.is_none() {
+                    Ok(false)
+                } else if extra_keys {
                     checker.extra_index_keys()
                 } else {
                     checker.documents()
@@ -703,7 +806,8 @@ impl Run {
                     self.failed(&e);
                     Ok::<_, CommandError>(true)
                 });
-                if !checked? {
+                // Killed as it waited to write its stop entry, it has none.
+                if !checked? || self.write(runs, "admin.$cmd", marker("stop"))?.is_none() {
                     if runs.stopping() {
                         return Ok(());
                     }
@@ -715,14 +819,13 @@ impl Run {
                     }
                     return healthlog(storage, "dbCheckStop", Some((target, options)));
                 }
-                append(storage, "admin.$cmd", marker("stop"))?;
                 healthlog(storage, "dbCheckStop", Some((target, options)))
             }
             Work::Database(targets) => {
                 let options = Options::whole_database();
                 let marker = |kind: &str| doc! {"dbCheck": "admin.$cmd", "type": kind};
                 healthlog(storage, "dbCheckStart", None)?;
-                append(storage, "admin.$cmd", marker("start"))?;
+                self.write(runs, "admin.$cmd", marker("start"))?;
                 let mut killed = false;
                 for target in targets {
                     let checker = Checker {
@@ -744,7 +847,10 @@ impl Run {
                     }
                 }
                 if !killed {
-                    append(storage, "admin.$cmd", marker("stop"))?;
+                    self.write(runs, "admin.$cmd", marker("stop"))?;
+                    if runs.stopping() {
+                        return Ok(());
+                    }
                 }
                 healthlog(storage, "dbCheckStop", None)
             }
@@ -924,8 +1030,9 @@ impl Checker<'_> {
 
     /// Write a batch's oplog entry; every
     /// `dbCheckHealthLogEveryNBatches`th of a collection's is recorded in
-    /// the health log too.
-    fn log_batch(&self, number: i64, batch: Logged<'_>) -> Result<(), CommandError> {
+    /// the health log too. `false` when the server is stopping or the run
+    /// was killed.
+    fn log_batch(&self, number: i64, batch: Logged<'_>) -> Result<bool, CommandError> {
         let every = self
             .run
             .server
@@ -958,9 +1065,16 @@ impl Checker<'_> {
             entry.insert("maxKey", value(&batch.end));
             entry.insert("readTimestamp", batch.read_at);
         }
-        let ts = append(self.storage(), ns, entry)?;
+        let Some(ts) = self.run.write(self.runs, ns, entry)? else {
+            return Ok(false);
+        };
+        // The wait for a majority takes locks as a journal's does.
+        let majority = self.options.write_concern.get_str("w") == Ok("majority");
+        if majority && self.run.round(self.runs, true, Mode::Is)?.is_none() {
+            return Ok(false);
+        }
         if !record {
-            return Ok(());
+            return Ok(true);
         }
         let mut data = Document::new();
         if self.options.params.is_some() {
@@ -1000,7 +1114,8 @@ impl Checker<'_> {
                 "operation": "dbCheckBatch",
                 "data": data,
             },
-        )
+        )?;
+        Ok(true)
     }
 
     /// Check the collection's documents; `false` when the server is
@@ -1017,6 +1132,10 @@ impl Checker<'_> {
                 Document::new(),
             )
         };
+        // mongod looks the collection up under a lock of its own.
+        if self.run.round(self.runs, false, Mode::Is)?.is_none() {
+            return Ok(false);
+        }
         if !self.target.exists(storage)? {
             gone()?;
             return Ok(true);
@@ -1077,9 +1196,13 @@ impl Checker<'_> {
             .unwrap_or_else(|| doc! {"_id": Bson::MaxKey});
         let (mut at, mut count, mut bytes) = (Position::Start, 0_i64, 0_i64);
         for number in 1.. {
+            let Some(round) = self.run.round(self.runs, false, Mode::Is)? else {
+                return Ok(false);
+            };
             let read = at_snapshot(storage, || {
                 self.read_batch(&scan, at.clone(), &mut throttle)
             });
+            drop(round);
             // A collection dropped under the read looks like one that came
             // to its end: nothing of such a batch is written.
             if !self.target.exists(storage)? {
@@ -1094,7 +1217,7 @@ impl Checker<'_> {
                 (Some(id), false) => doc! {"_id": id.clone()},
                 _ => last_end.clone(),
             };
-            self.log_batch(
+            let logged = self.log_batch(
                 number,
                 Logged {
                     md5: &batch.md5,
@@ -1106,6 +1229,9 @@ impl Checker<'_> {
                     keys: None,
                 },
             )?;
+            if !logged {
+                return Ok(false);
+            }
             count += batch.count;
             bytes += batch.bytes;
             self.run.op.check_progress(count, total);
@@ -1174,6 +1300,7 @@ impl Checker<'_> {
                 batch.bytes += size;
                 batch.last = Some(shown(&id, scan.collation.as_ref()));
                 batch.at = position;
+                self.run.checked();
                 if !throttle.wait(raw.len(), self.run, self.runs) {
                     return Ok(None);
                 }
@@ -1555,6 +1682,7 @@ impl<'a> Walk<'a> {
         if key.key.as_slice() > self.high && !key.key.starts_with(self.high) {
             return Ok(None);
         }
+        self.checker.run.checked();
         self.pay(key_size(&key) + THROTTLE_OVERHEAD)?;
         Ok(Some((key, doc)))
     }
@@ -1650,7 +1778,7 @@ impl Checker<'_> {
                 .as_ref()
                 .map(|k| index.document(k))
                 .unwrap_or_default();
-            self.log_batch(
+            let logged = self.log_batch(
                 number,
                 Logged {
                     md5: &hashed.md5,
@@ -1666,6 +1794,9 @@ impl Checker<'_> {
                     keys: Some((last, index.spec.clone(), hashed.same)),
                 },
             )?;
+            if !logged {
+                return Ok(false);
+            }
             // These limits count what was looked up, not what was hashed.
             count += found.count;
             size += found.size;
@@ -1842,6 +1973,8 @@ impl Checker<'_> {
             }
             let mut extra = Vec::new();
             let mut table = None;
+            let round = self.run.round(self.runs, false, Mode::Is)?;
+            let round = round.ok_or(Stop::Interrupted)?;
             let (read, _) = at_snapshot(storage, || {
                 let lookup = !self.skips_lookup();
                 let mut walk = Walk::new(self, index, throttle, &index.high, &from, lookup);
@@ -1849,6 +1982,7 @@ impl Checker<'_> {
                 table = walk.table;
                 Ok(read)
             })?;
+            drop(round);
             let more = read?;
             // A collection or index dropped under the read looks like one
             // whose documents are gone: nothing it found is recorded.
@@ -1968,6 +2102,8 @@ impl Checker<'_> {
             .run
             .server
             .number("dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot", 1000);
+        let round = self.run.round(self.runs, false, Mode::Is)?;
+        let round = round.ok_or(Stop::Interrupted)?;
         let (hashed, read_at) = at_snapshot(storage, || {
             let hash = || -> Result<Hashed, Stop> {
                 let mut walk = Walk::new(self, index, throttle, high, from, false);
@@ -1993,6 +2129,7 @@ impl Checker<'_> {
             };
             Ok(hash())
         })?;
+        drop(round);
         let hashed = hashed?;
         // A collection dropped under the read looks like one at its end.
         if !self.target.exists(storage)? {

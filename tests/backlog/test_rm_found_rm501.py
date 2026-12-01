@@ -8,6 +8,8 @@ the Rust server is `secantusd-mdb` (`rust_mongo`).
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -43,3 +45,42 @@ def test_a_delete_many_profile_entry_counts_its_yields(rust_mongo: Any, mongod_r
     theirs = _delete_many_yields(mongod_rs)
     assert theirs == 5, theirs
     assert _delete_many_yields(rust_mongo) == theirs
+
+
+def _yields_after_a_lock_wait(client: Any) -> list:
+    """The profile entries' `numYield` for deletes of three documents, each
+    held up 0.3 s by `fsyncLock` before it ran, and whether each waited."""
+    db = client[DB]
+    out = []
+    for _ in range(3):
+        db.lock_wait.drop()
+        db.lock_wait.insert_many([{"_id": i, "a": 1} for i in range(3)])
+        db.command("profile", 2)
+        client.admin.command("fsync", lock=True)
+        unlock = threading.Timer(0.3, client.admin.command, args=("fsyncUnlock",))
+        unlock.start()
+        began = time.monotonic()
+        try:
+            db.command({"delete": "lock_wait", "deletes": [{"q": {"a": 1}, "limit": 0}]})
+        finally:
+            unlock.join()
+            db.command("profile", 0)
+        waited = time.monotonic() - began >= 0.25
+        entries = db.system.profile.find({"op": "remove", "ns": f"{DB}.lock_wait"})
+        out.append(([e.get("numYield") for e in entries], waited))
+        db.system.profile.drop()
+    db.lock_wait.drop()
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-609")
+def test_a_wait_for_a_lock_is_no_yield(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod's yield clock starts when the plan executor is made, after
+    the statement took its locks: a delete held up by `fsyncLock` yields as
+    one that was not. This server's clock started when the command came in,
+    so the wait was a yield, and so was any 10 ms a slow build took to get
+    as far as the executor (`numYield: 6` for the slow deleteMany above, on
+    a busy CI runner, PR #3349)."""
+    theirs = _yields_after_a_lock_wait(mongod_rs)
+    assert theirs == [([0], True)] * 3, theirs
+    assert _yields_after_a_lock_wait(rust_mongo) == theirs

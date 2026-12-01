@@ -5,13 +5,16 @@ the health log. Measured 2026-11-30; each test compares with a live mongod.
 
 from __future__ import annotations
 
+import json
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+import pymongo
 import pytest
-from bson import Int64, MaxKey, MinKey
-from pymongo.errors import OperationFailure
+from bson import Binary, Int64, MaxKey, MinKey
+from pymongo.errors import OperationFailure, PyMongoError
 
 from tests.backlog.conftest import rust_mongo_server
 from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
@@ -551,13 +554,23 @@ def test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it(
     `[513, 1, 511]` (PR #3343). Modelled, 900 ms holds the answer only
     below about 0.2 ms a 2 KB key, and 500 ms to about 1 ms. mongod 8.2.12
     answers the same at 500 ms as at 900 ms, for both key sizes, with and
-    without the documents."""
+    without the documents.
+
+    Looking a document up costs a fixed time of its own, whatever its size:
+    with 300-byte keys and documents of their size a second's share was
+    1,490 lookups, which the same debug server on a busy runner (about
+    0.5 ms each) could not make in 500 ms, and it gave `[1001, 154, 1261]`
+    against `[1490, 763, 1116]` (PR #3349). So each document also carries
+    7,000 bytes the index does not, which the lookup pays for: a share is
+    then 136 keys of 300 bytes and 95 of 2,000, and mongod 8.2.11 and this
+    server agree on `[136, 130, 131]` and `[95, 77, 80]`."""
 
     def counts(client: Any) -> list:
         _seed(client)
         _set(client, maxDbCheckMBperSec=1, dbCheckHealthLogEveryNBatches=1)
         keys = client[DB].keys
-        keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size} for i in range(9000)])
+        pad = {} if skip else {"pad": "p" * 7000}
+        keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size, **pad} for i in range(9000)])
         keys.create_index("x")
         health = client.local["system.healthlog"]
         skipped = health.count_documents({})
@@ -775,24 +788,303 @@ def test_extra_index_keys_are_recorded_as_mongod(tmp_path: Path) -> None:
         assert run(rust) == theirs
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_a_db_check_row_has_every_field(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11's row of a running check also has `currentOpTime`,
-    `numYields`, `queues`, `locks` and the like."""
+    `numYields`, `queues`, `locks` and the like, which it lacked; a killed
+    one has `killPending` after `opid`."""
 
-    def fields(client: Any) -> set:
+    def fields(client: Any) -> tuple:
         _big(client)
+        _quiet(client)
         client[DB].command({"dbCheck": "big"})
         everything = {"allUsers": True, "idleConnections": True}
-        _wait("not listed", lambda: any(r["ns"] for r in _rows(client, **everything)))
+        _wait("not listed", lambda: any(r.get("ns") for r in _rows(client, **everything)))
         time.sleep(0.4)
         (row,) = _rows(client, **everything)
         client[DB].big.drop()
         _wait("still listed", lambda: not _rows(client, **everything))
         _seed(client)
-        return set(row)
+        return list(row), row["numYields"], type(row["numYields"])
 
     assert fields(rust_mongo) == fields(mongod_rs)
+
+
+def _batch_counts(client: Any, cmd: dict) -> list:
+    """What a run's row says it took and holds, at each of its first three
+    waits for the throttle with a read's locks held."""
+    _big(client)
+    keys = client[DB].keys
+    keys.drop()
+    keys.insert_many([{"_id": i, "x": f"{i:05}" + "z" * 300} for i in range(6000)])
+    keys.create_index("x")
+    if cmd["dbCheck"] == 1:
+        for name in client[DB].list_collection_names():
+            if name != "big":
+                client[DB].drop_collection(name)
+    _quiet(client)
+    client[DB].command(cmd)
+    everything = {"allUsers": True, "idleConnections": True}
+    out: list = []
+
+    def three() -> bool:
+        for r in _rows(client, **everything):
+            if r["active"] or r.get("locks") != {"Global": "r"}:
+                continue
+            seen = [
+                r["queues"],
+                r["currentQueue"],
+                r["lockStats"],
+                r["flowControlStats"],
+                r["waitingForLock"],
+                r["waitingForFlowControl"],
+            ]
+            if seen not in out:
+                out.append(seen)
+        return len(out) >= 3
+
+    _wait("too few waits", three)
+    for r in _rows(client, **everything):
+        client.admin.command({"killOp": 1, "op": r["opid"]})
+    _wait("still listed", lambda: not _rows(client, **everything))
+    _seed(client)
+    return out[:3]
+
+
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        {"dbCheck": "big"},
+        {"dbCheck": "big", "batchWriteConcern": {"w": 1}},
+        {"dbCheck": 1},
+        {
+            "dbCheck": "keys",
+            **EXTRA,
+            "skipLookupForExtraKeys": True,
+            "maxDocsPerBatch": 2500,
+            "maxBatchTimeMillis": 20000,
+        },
+    ],
+    ids=["majority", "w1", "database", "extra_keys"],
+)
+def test_a_db_check_takes_mongods_locks_and_tickets(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    cmd: dict,
+) -> None:
+    """A run's own locks, execution tickets and flow control tickets, batch
+    by batch: it holds the global IS and a ticket through the throttle's
+    waits, and waits for a majority under locks of their own.
+
+    Its count ends a batch of keys, not its time: the default second is
+    also the throttle's, and mongod 8.2.11 itself gave four answers in five
+    runs (2026-11-30); by count both gave one in five."""
+    assert _batch_counts(rust_mongo, cmd) == _batch_counts(mongod_rs, cmd)
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_a_db_check_row_has_its_held_tickets(
+    tmp_path: Path,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """A batch holds its ticket past `delinquentAcquisitionIntervalMillis`
+    (30 by default, as this module's mongod has it), which the row counts."""
+
+    def delinquency(client: Any) -> Any:
+        _big(client)
+        _quiet(client)
+        client[DB].command({"dbCheck": "big"})
+        everything = {"allUsers": True, "idleConnections": True}
+        held: list = []
+
+        def found() -> bool:
+            held.extend(r for r in _rows(client, **everything) if "delinquencyInfo" in r)
+            return bool(held)
+
+        _wait("no delinquency", found, 10)
+        for r in _rows(client, **everything):
+            client.admin.command({"killOp": 1, "op": r["opid"]})
+        _wait("still listed", lambda: not _rows(client, **everything))
+        info = held[0]["delinquencyInfo"]
+        return (
+            [(k, type(v)) for k, v in info.items()],
+            info["totalDelinquentAcquisitions"],
+            info["maxAcquisitionDelinquencyMillis"] > 500,
+            list(held[0]).index("numInterruptChecks") - list(held[0]).index("delinquencyInfo"),
+        )
+
+    interval = ("--setParameter", "delinquentAcquisitionIntervalMillis=30")
+    with rust_mongo_server(tmp_path / "store", *interval) as client:
+        assert delinquency(client) == delinquency(mongod_rs)
+
+
+def _waits_for_a_lock(client: Any) -> Any:
+    """Start a run under `fsyncLock`: its row as it waits to write."""
+    _big(client)
+    _quiet(client)
+    client.admin.command({"fsync": 1, "lock": True})
+    # The command takes no write's locks, so it answers (RM-943).
+    with pymongo.timeout(10):
+        client[DB].command({"dbCheck": "big"})
+    found: list = []
+
+    def waiting() -> bool:
+        rows = _rows(client, allUsers=True, idleConnections=True)
+        found.extend(r for r in rows if r["waitingForLock"])
+        return bool(found)
+
+    _wait("not waiting", waiting, 10)
+    return found[0]
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_a_db_check_row_has_the_lock_it_waits_for(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """The lock a run waits for is among its `locks`, and counted."""
+
+    def waiting(client: Any) -> Any:
+        try:
+            row = _waits_for_a_lock(client)
+        finally:
+            client.admin.command({"fsyncUnlock": 1})
+        for r in _rows(client, allUsers=True, idleConnections=True):
+            client.admin.command({"killOp": 1, "op": r["opid"]})
+        _wait("still listed", lambda: not _rows(client, allUsers=True, idleConnections=True))
+        _seed(client)
+        return row["locks"], row["lockStats"]
+
+    assert waiting(rust_mongo) == waiting(mongod_rs)
+
+
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize("end", ["kill", "stop"])
+def test_a_db_check_waiting_for_a_lock_ends(tmp_path: Path, end: str) -> None:
+    """`killOp` ends a run's wait for a lock, and so does stopping the
+    server, which waits for its runs' threads."""
+    with rust_mongo_server(tmp_path / "store") as client:
+        row = _waits_for_a_lock(client)
+        if end == "kill":
+            client.admin.command({"killOp": 1, "op": row["opid"]})
+            everything = {"allUsers": True, "idleConnections": True}
+            _wait("still listed", lambda: not _rows(client, **everything), 5)
+            client.admin.command({"fsyncUnlock": 1})
+        began = time.monotonic()
+    # The fixture kills a server that has not stopped after 20 seconds.
+    assert time.monotonic() - began < 15, "the server did not stop"
+
+
+@pytest.mark.backlog_fixed("RM-943")
+@pytest.mark.parametrize("target", ["big", 1], ids=["collection", "database"])
+def test_the_db_check_command_takes_a_reads_locks(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    target: Any,
+) -> None:
+    """The `dbCheck` command, unlike its run, only reads: it took a write's
+    locks, so it did not answer under `fsyncLock`, and a flow control
+    ticket."""
+
+    def line(client: Any) -> Any:
+        for name in client[DB].list_collection_names():
+            client[DB].drop_collection(name)
+        for name in ("big", "m1", "m2"):
+            client[DB][name].insert_one({"_id": 1})
+        _quiet(client)
+        client[DB].command({"profile": 0, "slowms": -1})
+        try:
+            client[DB].command({"dbCheck": target})
+        finally:
+            client[DB].command({"profile": 0, "slowms": 100})
+        _wait("busy", lambda: not _rows(client, allUsers=True, idleConnections=True))
+        lines = [json.loads(x) for x in client.admin.command("getLog", "global")["log"]]
+        attr = [
+            x["attr"]
+            for x in lines
+            if x.get("msg") == "Slow query"
+            and x["attr"].get("command", {}).get("dbCheck") == target
+        ][-1]
+        _seed(client)
+        return attr["locks"], attr.get("flowControl")
+
+    assert line(rust_mongo) == line(mongod_rs)
+
+
+@pytest.mark.backlog_fixed("RM-944")
+def test_commands_that_write_nothing_answer_under_fsync_lock(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """Their locks are none, or a read's. They took a write's, so until the
+    unlock a pymongo client could not close (it sends `endSessions`), nor
+    `currentOp` find an operation, nor `killOp` kill one."""
+
+    def answers(client: Any) -> list:
+        sessions = [{"id": Binary(uuid.uuid4().bytes, 4)}]
+        commands: list[dict] = [
+            *({name: sessions} for name in ("endSessions", "refreshSessions", "killSessions")),
+            *({name: []} for name in ("killAllSessions", "killAllSessionsByPattern")),
+            *({n: 1} for n in ("startSession", "currentOp", "lockInfo", "replSetGetStatus")),
+            *({n: 1} for n in ("replSetGetConfig", "rotateCertificates", "logout")),
+            {"killOp": 1, "op": 999999},
+            {"setParameter": 1, "logLevel": 0},
+            {"replSetFreeze": 0},
+            {"profile": -1},
+        ]
+        out: list = []
+        client.admin.command({"fsync": 1, "lock": True})
+        try:
+            for command in commands:
+                name = next(iter(command))
+                try:
+                    with pymongo.timeout(5):
+                        out.append((name, client.admin.command(command)["ok"]))
+                except OperationFailure as e:
+                    out.append((name, e.code))
+                except PyMongoError as e:
+                    out.append((name, type(e).__name__))
+        finally:
+            client.admin.command({"fsyncUnlock": 1})
+        return out
+
+    theirs = answers(mongod_rs)
+    assert all(ok == 1.0 for name, ok in theirs if name != "replSetFreeze"), theirs
+    assert answers(rust_mongo) == theirs
+
+
+@pytest.mark.backlog("RM-688")
+def test_a_db_check_makes_mongods_interrupt_checks(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """The checks a run makes from one batch's throttle wait to the next's:
+    65 on mongod 8.2.11 (2026-11-30), for 53 documents and a wait for a
+    majority."""
+
+    def checks(client: Any) -> int:
+        _big(client)
+        _quiet(client)
+        client[DB].command({"dbCheck": "big"})
+        everything = {"allUsers": True, "idleConnections": True}
+        at: dict = {}
+
+        def three() -> bool:
+            for r in _rows(client, **everything):
+                if not r["active"] and r["locks"] == {"Global": "r"} and "progress" in r:
+                    at[r["progress"]["done"]] = r["numInterruptChecks"]
+            return len(at) >= 3
+
+        _wait("too few waits", three)
+        for r in _rows(client, **everything):
+            client.admin.command({"killOp": 1, "op": r["opid"]})
+        _wait("still listed", lambda: not _rows(client, **everything))
+        _seed(client)
+        _, second, third = sorted(at)[:3]
+        return at[third] - at[second]
+
+    assert checks(rust_mongo) == checks(mongod_rs)
