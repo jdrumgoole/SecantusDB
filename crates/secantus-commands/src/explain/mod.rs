@@ -2214,7 +2214,8 @@ fn rejected_stats(st: &mut Stats, run: &Stats, levels: usize) {
 
 /// mongod builds an executed explain's `winningPlan` from the stages that
 /// ran, so a GEO_NEAR stage lists there the FETCH over IXSCAN of each ring
-/// it searched, without their counts (measured 8.2.11, RM-780); the
+/// it searched (one ring as its `inputStage`), without their counts
+/// (measured 8.2.11, RM-780); the
 /// `queryPlanner` verbosity, which runs nothing, lists none.
 fn near_stages_into_plan(planner: &mut Document, executed: &Document) {
     fn walk(plan: &mut Document, ran: &Document) {
@@ -2230,6 +2231,8 @@ fn near_stages_into_plan(planner: &mut Document, executed: &Document) {
                     .map(|r| Bson::Document(without_counts(r)))
                     .collect();
                 plan.insert("inputStages", listed);
+            } else if let Ok(ring) = ran.get_document("inputStage") {
+                plan.insert("inputStage", without_counts(ring));
             }
             return;
         }
