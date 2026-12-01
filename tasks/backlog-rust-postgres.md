@@ -1928,25 +1928,23 @@ a regression test.
       while working RP-1323.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
       Backlog-ID: RP-1537
-- [ ] **A fresh database's `pg_depend` holds 4 of `initdb`'s 1831 rows.**
-      Only `plpgsql`'s extension membership is there. A fresh PostgreSQL
-      15.20 cluster (private, 2026-11-29) also holds the system views' and
-      `information_schema`'s rewrite rules' dependencies (`pg_rewrite` on
-      `pg_class`, `pg_type`, `pg_proc`: 686), their relations' on their row
-      types and schemas (`pg_class` on `pg_type`, `pg_namespace`, and on
-      `pg_class`: 765), the row and array types' (298), the
-      snowball text search objects' (60), `plpgsql`'s on its handler
-      functions (3) and two domain constraints' (2), with 16 functions'
-      rows (15.20 has one more built-in function than 15.19). A
-      database-wide ANALYZE measures 4 rows where `pg_class` holds
-      initdb's 1831 and re-measures the catalog, which a fresh cluster's
-      first ANALYZE does not. The same first ANALYZE re-measures
-      `pg_collation` (911 rows here, 1283 on the box's cluster) and
-      `pg_description` (5137, 5233), whose rows `initdb` takes from the
-      operating system's locales, so which set a fresh server should hold
-      needs its own probe (found while working RP-1144).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_database_holds_initdbs_dependencies
-      Backlog-ID: RP-1329
+- [ ] **A fresh server's `pg_collation` and `pg_description` hold fewer
+      rows than its `pg_class` records.** `pg_collation` holds 911 rows
+      where `pg_class.reltuples` says 1283, and `pg_description` 5137 where
+      it says 5232; a fresh PostgreSQL 15.20 cluster (private, 2026-11-30)
+      holds 1283 and 5233, with the same `reltuples`. A first database-wide
+      ANALYZE so finds both catalogs changed. `initdb` takes the missing
+      collations from the operating system (`pg_import_system_collations`):
+      375 libc ones there, 3 here, the 907 ICU ones on both sides.
+      `pg_description` has 796 of the 892 collation comments, 2
+      `pg_extension` comments against 1, and 3228 function comments against
+      3229 (15.20 has one more function than 15.19). Which libc locales a
+      fresh server should hold -- the host's, as `initdb` reads them, or a
+      recorded set -- is not settled: probe `pg_import_system_collations` on
+      macOS and Linux first (found while working RP-1144; this was part of
+      RP-1329).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
+      Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the
       built-in catalogs. A plain `ANALYZE` (or `VACUUM ANALYZE`)

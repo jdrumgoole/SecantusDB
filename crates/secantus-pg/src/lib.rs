@@ -25357,8 +25357,9 @@ impl PgHandler {
         }
     }
 
-    /// PostgreSQL 15.19's built-in rows of `pg_proc`, `pg_type` or
-    /// `pg_constraint` (`pg15_catalog_rows.txt`), parsed once: they hold no
+    /// PostgreSQL 15.19's built-in rows of `pg_proc`, `pg_type`,
+    /// `pg_constraint` or `pg_depend` (`pg15_catalog_rows.txt`), parsed
+    /// once: they hold no
     /// value that depends on the session.
     fn builtin_catalog_rows(&self, name: &str, def: &TableDef) -> Arc<Vec<Document>> {
         type Builtins = Mutex<HashMap<String, Arc<Vec<Document>>>>;
