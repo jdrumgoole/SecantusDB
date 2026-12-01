@@ -3267,7 +3267,7 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
 }
 
 /// Commands a connection may invoke before authenticating (`--auth` on): the
-/// driver handshake plus the SCRAM round-trip itself.
+/// driver handshake, the SCRAM round-trip itself, and `connectionStatus`.
 fn is_pre_auth_command(name: &str) -> bool {
     matches!(
         name,
@@ -3282,6 +3282,7 @@ fn is_pre_auth_command(name: &str) -> bool {
             | "authenticate"
             | "endSessions"
             | "whatsmyuri"
+            | "connectionStatus"
     )
 }
 

@@ -485,13 +485,17 @@ pub fn fsync_unlock(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     }
 }
 
-/// `connectionStatus`: who this connection has authenticated as. The
-/// privileges are listed only when asked for, and `uuid` names the
-/// connection for as long as it lasts.
+/// `connectionStatus`: who this connection has authenticated as, every role
+/// its users hold or inherit, by database and then name, and, only when
+/// asked for, what those roles allow, one entry for each resource. `--auth`
+/// makes no difference to any of it, and a client that has not logged in may
+/// ask. mongod 8.2.11 lists the privileges in a hash order that changes from
+/// run to run; here they are in the order the roles give them. `uuid` names
+/// the connection for as long as it lasts.
 pub fn connection_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let privileges = flag(doc, "connectionStatus", "showPrivileges")?;
+    let authz = crate::rbac::effective(ctx)?;
     let mut users = Vec::new();
-    let mut roles = Vec::new();
     let mut uuid = [0_u8; 16];
     if let Some(auth) = ctx.conn_auth.as_ref().and_then(|a| a.lock().ok()) {
         for (db, user) in &auth.authenticated {
@@ -499,19 +503,19 @@ pub fn connection_status(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
                 doc! {"user": user.clone(), "db": db.clone()},
             ));
         }
-        for (role, db) in &auth.effective_roles {
-            roles.push(Bson::Document(
-                doc! {"role": role.clone(), "db": db.clone()},
-            ));
-        }
         uuid = auth.client_uuid;
     }
+    let roles: Vec<Bson> = authz
+        .all_roles
+        .iter()
+        .map(|(db, role)| Bson::Document(doc! {"role": role.as_str(), "db": db.as_str()}))
+        .collect();
     let mut info = doc! {
         "authenticatedUsers": users,
         "authenticatedUserRoles": roles,
     };
     if privileges {
-        info.insert("authenticatedUserPrivileges", Vec::<Bson>::new());
+        info.insert("authenticatedUserPrivileges", authz.privileges.to_bson());
     }
     Ok(doc! {
         "authInfo": info,

@@ -27,6 +27,7 @@
 //! on the connection until a user or role command changes anything
 //! ([`crate::params::ServerParams::invalidate_user_cache`]).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::privileges::{PrivilegeSet, Resource};
@@ -39,6 +40,9 @@ pub(crate) struct Authz {
     pub(crate) principals: Vec<(String, String)>,
     /// The roles those users hold directly, as `(role, db)`.
     pub(crate) roles: Vec<(String, String)>,
+    /// Those roles and every role they inherit, as `(db, role)` in the
+    /// order mongod's `connectionStatus` lists them: by database, then name.
+    pub(crate) all_roles: BTreeSet<(String, String)>,
     pub(crate) privileges: PrivilegeSet,
 }
 
@@ -217,11 +221,15 @@ pub(crate) fn effective(ctx: &CommandContext) -> Result<Arc<Authz>, CommandError
     let inherited = crate::umc::inherit(ctx, &roles)?;
     let authz = Arc::new(Authz {
         principals,
-        roles: roles.clone(),
+        roles,
+        all_roles: inherited
+            .roles
+            .into_iter()
+            .map(|(role, db)| (db, role))
+            .collect(),
         privileges: inherited.privileges,
     });
     let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-    guard.effective_roles = roles;
     guard.privileges = generation.map(|generation| CachedAuthz {
         generation,
         authz: authz.clone(),
@@ -269,6 +277,7 @@ mod tests {
         Authz {
             principals: vec![("admin".into(), "u".into())],
             roles: Vec::new(),
+            all_roles: BTreeSet::new(),
             privileges: set,
         }
     }

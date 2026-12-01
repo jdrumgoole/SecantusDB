@@ -1788,11 +1788,19 @@ Still different:
       here yet. (Found with RM-924.)
       Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_namespaces_it_has_counted
       Backlog-ID: RM-962
-- [ ] **`connectionStatus` lists no privileges for a user who has some.** With
-      `showPrivileges: true`, `authenticatedUserPrivileges` is always empty;
-      mongod lists each resource and its actions. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_connection_status_lists_a_users_privileges
-      Backlog-ID: RM-925
+- [ ] **Under `--auth`, some commands need a login or not where mongod
+      differs.** Before any login, mongod 8.2.11 refuses `buildInfo` and
+      `whatsmyuri` (13, `Command buildInfo requires authentication`), and
+      this server answers them; mongod answers `listCommands`, and this
+      server refuses it. mongod's `buildInfo` follows its `buildInfoAuthMode`
+      parameter (`requiresAuth` by default), which this server does not have:
+      build that with it. mongod's `listCommands` gives `requiresAuth: false`
+      to `_isSelf`, `authenticate`, `connectionStatus`, `hello`, `isMaster`,
+      `listCommands`, `ping`, `saslContinue` and `saslStart` alone, so
+      measure `endSessions`, which this server also answers, too. (Found with
+      RM-925.)
+      Verify: tests/backlog/test_rm_040_split.py::test_commands_open_before_login
+      Backlog-ID: RM-965
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
   `/proc/self/mountinfo` line does not match mongod's pattern (a private

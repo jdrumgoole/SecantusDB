@@ -1150,6 +1150,7 @@ fn open_and_closed_by_default() {
 
         c.conn_auth = Some(Arc::new(Mutex::new(ConnectionAuth::new())));
         assert_eq!(run(c, DB, doc! {"ping": 1}), None);
+        assert_eq!(run(c, DB, doc! {"connectionStatus": 1}), None);
         let refused = on(c, DB, find("c1"));
         assert_eq!(code(&refused), Some(13));
         assert_eq!(
@@ -1157,5 +1158,46 @@ fn open_and_closed_by_default() {
             "Command find requires authentication"
         );
         assert_eq!(run(c, DB, doc! {"noSuchCommand": 1}), Some(59));
+    });
+}
+
+/// `connectionStatus` lists every role the user holds or inherits, by
+/// database and then name, and with `showPrivileges` one entry for each
+/// resource, with or without access control, as the records are now.
+#[test]
+fn connection_status_lists_roles_and_privileges() {
+    with_wt(|c| {
+        role(
+            c,
+            "inner",
+            vec![privilege(DB, "x", &["insert", "find"])],
+            vec![],
+        );
+        role(
+            c,
+            "outer",
+            vec![privilege(DB, "x", &["remove"])],
+            vec![held("inner", "admin")],
+        );
+        user(c, "u", vec![held("outer", "admin")]);
+        for require_auth in [true, false] {
+            as_user(c, "u");
+            c.require_auth = require_auth;
+            let reply = on(
+                c,
+                "admin",
+                doc! {"connectionStatus": 1, "showPrivileges": true},
+            );
+            assert_eq!(
+                reply.get_document("authInfo").unwrap(),
+                &doc! {
+                    "authenticatedUsers": [{"user": "u", "db": "admin"}],
+                    "authenticatedUserRoles": [held("inner", "admin"), held("outer", "admin")],
+                    "authenticatedUserPrivileges": [
+                        privilege(DB, "x", &["find", "insert", "remove"]),
+                    ],
+                }
+            );
+        }
     });
 }

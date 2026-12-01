@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from tests.backlog.conftest import only_on
+from tests.backlog.conftest import mongo_answer, only_on
 from tests.backlog.test_rm_057_084 import _login, auth_rust
 
 pymongo = pytest.importorskip("pymongo")
@@ -288,11 +288,11 @@ def test_top_lists_the_namespaces_it_has_counted(rust_mongo: Any, mongod: Any) -
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-925")
+@pytest.mark.backlog_fixed("RM-925")
 def test_connection_status_lists_a_users_privileges(tmp_path: Any) -> None:
     """mongod 8.2.11 (`--auth`, measured 2026-11-30) lists what a
     `readWrite` user may do, `find` and `insert` among it, on the role's
-    database and on its `system.js`."""
+    database and on its `system.js`. This server listed nothing."""
     with auth_rust(tmp_path) as (host, port):
         bob = _login(host, port, "bob", "p5b")
         info = bob.p5b.command("connectionStatus", showPrivileges=True)["authInfo"]
@@ -303,6 +303,127 @@ def test_connection_status_lists_a_users_privileges(tmp_path: Any) -> None:
         if p["resource"].get("db") == "p5b"
     }
     assert found == {"": (True, True), "system.js": (True, True)}
+
+
+@pytest.mark.backlog_fixed("RM-925")
+def test_connection_status_merges_privileges_by_resource(tmp_path: Any) -> None:
+    """A role's own privileges and the ones it inherits are one entry for
+    each resource, with mongod 8.2.11's actions in its order (`--auth`,
+    measured 2026-12-01; the order of the entries changes there from run to
+    run)."""
+    resource = {"db": "p5b", "collection": "x"}
+    with auth_rust(tmp_path) as (host, port):
+        root = _login(host, port, "root", "admin")
+        root.admin.command(
+            "createRole",
+            "inner",
+            roles=[],
+            privileges=[
+                {"resource": resource, "actions": ["insert", "find"]},
+                {"resource": {"db": "p5b", "system_buckets": "w"}, "actions": ["find"]},
+            ],
+        )
+        root.admin.command(
+            "createRole",
+            "outer",
+            roles=["inner"],
+            privileges=[
+                {"resource": resource, "actions": ["remove"]},
+                {"resource": {"cluster": True}, "actions": ["shutdown"]},
+            ],
+        )
+        root.admin.command("createUser", "carol", pwd="pw", roles=["outer"])
+        root.close()
+        carol = _login(host, port, "carol", "admin")
+        info = carol.admin.command("connectionStatus", showPrivileges=True)["authInfo"]
+        plain = carol.admin.command("connectionStatus")["authInfo"]
+        carol.close()
+    assert sorted(info["authenticatedUserPrivileges"], key=str) == sorted(
+        [
+            {"resource": resource, "actions": ["find", "insert", "remove"]},
+            {"resource": {"db": "p5b", "system_buckets": "w"}, "actions": ["find"]},
+            {"resource": {"cluster": True}, "actions": ["shutdown"]},
+        ],
+        key=str,
+    )
+    assert "authenticatedUserPrivileges" not in plain
+
+
+def _role_pairs(client: Any) -> list:
+    info = client.admin.command("connectionStatus")["authInfo"]
+    return [(r["db"], r["role"]) for r in info["authenticatedUserRoles"]]
+
+
+@pytest.mark.backlog_fixed("RM-963")
+def test_connection_status_lists_inherited_roles(rust_mongo: Any) -> None:
+    """mongod 8.2.11 (measured 2026-12-01, with `--auth` and without) lists
+    the roles a user holds and those they inherit, by database and then
+    name, as they are now. This server listed only the ones held, in the
+    order granted, and without `--auth` missed another connection's grant."""
+    admin = rust_mongo.admin
+    admin.command("createRole", "rm963in", roles=["clusterMonitor"], privileges=[])
+    admin.command(
+        "createRole", "rm963out", roles=["rm963in", {"role": "read", "db": "p"}], privileges=[]
+    )
+    admin.command(
+        "createUser", "rm963", pwd="pw", roles=[{"role": "dbOwner", "db": "p"}, "rm963out"]
+    )
+    host, port = rust_mongo.address
+    user = _login(host, port, "rm963", "admin")
+    try:
+        want = [
+            ("admin", "clusterMonitor"),
+            ("admin", "rm963in"),
+            ("admin", "rm963out"),
+            ("p", "dbOwner"),
+            ("p", "read"),
+        ]
+        assert _role_pairs(user) == want
+        admin.command("grantRolesToUser", "rm963", roles=[{"role": "dbAdmin", "db": "p"}])
+        assert _role_pairs(user) == [*want[:3], ("p", "dbAdmin"), *want[3:]]
+        admin.command("revokeRolesFromUser", "rm963", roles=["rm963out"])
+        assert _role_pairs(user) == [("p", "dbAdmin"), ("p", "dbOwner")]
+    finally:
+        user.close()
+        admin.command("dropUser", "rm963")
+        admin.command("dropRole", "rm963out")
+        admin.command("dropRole", "rm963in")
+
+
+@pytest.mark.backlog_fixed("RM-964")
+def test_connection_status_needs_no_login(tmp_path: Any) -> None:
+    """mongod 8.2.11 (`--auth`, measured 2026-12-01) answers
+    `connectionStatus` before any login, everything empty. This server
+    refused it (13)."""
+    with auth_rust(tmp_path) as (host, port):
+        anon = pymongo.MongoClient(host=host, port=port, directConnection=True)
+        got = mongo_answer(
+            lambda: anon.admin.command("connectionStatus", showPrivileges=True)["authInfo"]
+        )
+        anon.close()
+    assert got == (
+        "ok",
+        {
+            "authenticatedUsers": [],
+            "authenticatedUserRoles": [],
+            "authenticatedUserPrivileges": [],
+        },
+    )
+
+
+@pytest.mark.backlog("RM-965")
+def test_commands_open_before_login(tmp_path: Any) -> None:
+    """mongod 8.2.11 (`--auth`, measured 2026-12-01), before any login:
+    `buildInfo` (with `buildInfoAuthMode` at its default, `requiresAuth`)
+    and `whatsmyuri` are refused with 13, and `listCommands` answers."""
+    with auth_rust(tmp_path) as (host, port):
+        anon = pymongo.MongoClient(host=host, port=port, directConnection=True)
+        got = {
+            name: mongo_answer(lambda name=name: anon.admin.command(name)["ok"])[:2]
+            for name in ("buildInfo", "whatsmyuri", "listCommands")
+        }
+        anon.close()
+    assert got == {"buildInfo": ("err", 13), "whatsmyuri": ("err", 13), "listCommands": ("ok", 1.0)}
 
 
 @pytest.mark.backlog_fixed("RM-926")
