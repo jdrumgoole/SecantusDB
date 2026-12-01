@@ -1951,14 +1951,13 @@ a regression test.
       Verify: tests/backlog/test_rp_oid_literal.py::test_an_expression_argument_is_looked_up_by_its_type
       Backlog-ID: RP-1535
 - [ ] **A catalog function given the name of an object that does not exist
-      answers.** PostgreSQL 15.20: `pg_get_viewdef('nosuch')` is 42P01
-      `relation "nosuch" does not exist` and `pg_database_size('nosuchdb')`
-      3D000 `database "nosuchdb" does not exist`; here NULL and a size.
-      Each takes the `text` / `name` overload, whose lookup fails as the
-      function runs, so neither error has a position. The same lookups in
-      `has_table_privilege('nosuch', 'select')` and
-      `pg_has_role('nosuch', 'member')` give the right error here with a
-      position PostgreSQL does not send.
+      answers.** PostgreSQL 15.20: `pg_database_size('nosuchdb')` is 3D000
+      `database "nosuchdb" does not exist`; here a size. It takes the
+      `name` overload, whose lookup fails as the function runs, so the
+      error has no position. The same lookups in `pg_get_viewdef('nosuch')`
+      (42P01, NULL here until RP-798), `has_table_privilege('nosuch',
+      'select')` and `pg_has_role('nosuch', 'member')` give the right error
+      here with a position PostgreSQL does not send.
       Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
       Backlog-ID: RP-1536
 - [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
@@ -4370,37 +4369,6 @@ with ICU) with the `_SETUP` in `tests/backlog/test_rp_found_rp782.py`:
 `xu782f` a domain over `text` `collate "und-x-icu"`, `xc782f` one
 `collate "C"`.
 
-- [ ] **`pg_get_viewdef` of 11 system views is NULL.** PostgreSQL
-      deparses every `pg_catalog` and `information_schema` view's rule.
-      Here `system_view_defs` prints `system_views.sql`'s and
-      `information_schema.sql`'s queries through `ruleutils`, which
-      reproduces 69 of the 75 `pg_catalog` views and 60 of the 65
-      `information_schema` views exactly (none printed wrong, measured
-      2026-11-28 in both print modes against PostgreSQL 15.20) and
-      leaves the rest NULL rather than print them as written. Remaining:
-      the 6 other `pg_catalog` views (`pg_policies`,
-      `pg_publication_tables`, `pg_seclabels`,
-      `pg_stat_replication_slots`, `pg_stats_ext`, `pg_stats_ext_exprs`),
-      which the printer refuses (`pg_stat_replication_slots`' query cannot
-      even be a user view here: `LATERAL
-      pg_stat_get_replication_slot(slot_name) s` gives `s` no columns,
-      42703 `column s.slot_name does not exist`; `pg_stats_ext` reads a
-      column named `values`; `pg_seclabels` a `rel.tableoid` system
-      column); and the 5 `information_schema` views calling
-      `_pg_expandarray` (`key_column_usage`, `parameters`,
-      `data_type_privileges`, `element_types`,
-      `triggered_update_columns`), an `information_schema` SQL function
-      returning `SETOF record` with a polymorphic OUT column `x` (the
-      argument array's element type) and `n int`. They need a
-      set-returning record call in a subquery's target list
-      (`information_schema._pg_expandarray(c.conkey) AS x`), field
-      selection on that column (`(ss.x).n`, `(ta0.tgat).x`), and a
-      subscript by it (`ss.confkey[(ss.x).n]`); the printer types none
-      of these. A user view over `generate_series(1, c.relnatts)` is
-      still refused: ruleutils casts the int2 argument to `integer`,
-      which the printer does not add.
-      Verify: tests/backlog/test_rp_found_rp782.py::test_pg_get_viewdef_of_the_remaining_system_views
-      Backlog-ID: RP-798
 
 ## Found while working RP-816 (2026-11-11)
 
@@ -6537,3 +6505,51 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       CTEs before it. Found while working RP-1106.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
+
+## Found while working RP-798 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
+C.UTF-8).
+
+- [ ] **`LIKE` and `ILIKE` are wrong for a text holding a newline.** Over the
+      rows 1 `E'a\nb'`, 2 `'a b'` and 3 `E'a b\n'`, PostgreSQL 15.20 answers
+      `t like '%b'`, `t like 'a_b'` and `t ilike 'A%B'` with 1 and 2, and
+      `t not like '%b'` with 3; here 2 and 3, and 1. So a multi-line value
+      is missed and one ending in a newline wrongly found, in a WHERE and
+      in an expression (`select E'a\nb' like '%b%'` is false here), except
+      that `E'a\n' like 'a'` is right in an expression. `%` and `_`
+      match any character in PostgreSQL's `MatchText`, and the pattern
+      spans the whole text. `like_to_regex` writes them as `.*` and `.`,
+      which stop at a newline, and ends the pattern with `$`, which the
+      `$regex` filter reads as PCRE (RP-1235 is the same `$` for `~`). The
+      lowered regex also reaches `ScanPattern` and the storage layer's
+      prefix scan, so a new spelling (`(?s)`, `\z`) has to keep those
+      reading its fixed prefix; `like_match::like_match` is already the port
+      of `MatchText` for the per-row path.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_like_matches_across_a_newline
+      Backlog-ID: RP-1709
+- [ ] **`pg_views` lists no system view.** PostgreSQL 15.20 has a row for
+      each of the 140 views of `pg_catalog` and `information_schema`, its
+      definition `pg_get_viewdef`'s; here only the database's own views
+      (`catalog_rows`' `"pg_views"` arm reads `VIEW_COLLECTION` alone, and
+      names every schema `public`). `PgHandler::system_viewdef` now prints
+      the definitions.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_pg_views_lists_the_system_views
+      Backlog-ID: RP-1710
+- [ ] **`pg_get_viewdef` of a user view over `generate_series(1, <int2
+      column>)` is as written.** For `select c.relname, g.n from pg_class c,
+      generate_series(1, c.relnatts) g(n)` PostgreSQL 15.20 prints `LATERAL
+      generate_series(1, (c.relnatts)::integer) g(n)`, the implicit cast to
+      the overload chosen; `ruleutils` does not add it and refuses the
+      view. The system views are printed from their analysed query
+      (`nodetostring::deparse`, a port of `get_query_def`), which prints
+      it: a user view's query printed the same way would close this.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_viewdef_of_a_series_to_a_smallint_column
+      Backlog-ID: RP-1711
+- [ ] **`pg_stat_get_replication_slot` is not supported.** `select
+      s.slot_name, s.spill_txns from pg_replication_slots r, lateral
+      pg_stat_get_replication_slot(slot_name) s` is no rows on PostgreSQL
+      15.20; here 0A000, and a view over it is 42703 `column s.slot_name
+      does not exist`, as `s` has no columns.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_a_lateral_pg_stat_get_replication_slot
+      Backlog-ID: RP-1712

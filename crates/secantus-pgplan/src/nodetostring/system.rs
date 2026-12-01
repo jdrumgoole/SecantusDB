@@ -5,8 +5,11 @@
 //! `information_schema.sql` sets its own.
 
 use super::catalog::{Catalog, PG_CATALOG_NAMESPACE};
-use super::nodes::Oid;
-use super::parse::{analyze_create_rule, analyze_create_view, split_initdb_file, AnalysisContext};
+use super::nodes::{Oid, Query};
+use super::parse::{
+    analyze_create_rule, analyze_create_view, analyze_view_query, split_initdb_file,
+    AnalysisContext,
+};
 use super::{AnalysisError, RuleTrees};
 use pg_query::protobuf::node::Node as N;
 
@@ -19,6 +22,42 @@ pub type SystemRule = (Oid, String, Result<RuleTrees, AnalysisError>);
 /// Analyse every rule the two files create.
 pub fn system_rule_trees(cat: &Catalog) -> Vec<SystemRule> {
     let mut out = Vec::new();
+    for_each_rule(cat, &mut |ctx, source, index, relid, rule| {
+        out.push(match rule {
+            None => (
+                relid,
+                "_RETURN".to_string(),
+                analyze_create_view(ctx, source, index, relid),
+            ),
+            Some(name) => (
+                relid,
+                name.to_string(),
+                analyze_create_rule(ctx, source, index, relid),
+            ),
+        });
+    });
+    out
+}
+
+/// Every view the two files create, with the query its `_RETURN` rule
+/// stores (or why there is none), for `pg_get_viewdef` (RP-798).
+pub fn system_view_queries(cat: &Catalog) -> Vec<(Oid, Result<Query, AnalysisError>)> {
+    let mut out = Vec::new();
+    for_each_rule(cat, &mut |ctx, source, index, relid, rule| {
+        if rule.is_none() {
+            out.push((relid, analyze_view_query(ctx, source, index, relid)));
+        }
+    });
+    out
+}
+
+/// What [`for_each_rule`] calls: with the context `initdb` analyses the
+/// statement in, its source and place there, its relation, and a
+/// `CREATE RULE`'s name (`None` for a `CREATE VIEW`).
+type RuleVisitor<'v> = dyn FnMut(&AnalysisContext<'_>, &str, usize, Oid, Option<&str>) + 'v;
+
+/// Visit every `CREATE VIEW` and `CREATE RULE` of the two files, in order.
+fn for_each_rule(cat: &Catalog, visit: &mut RuleVisitor<'_>) {
     let mut path: Vec<Oid> = vec![PG_CATALOG_NAMESPACE];
     for file in [SYSTEM_VIEWS, INFORMATION_SCHEMA] {
         for chunk in split_initdb_file(file) {
@@ -26,11 +65,8 @@ pub fn system_rule_trees(cat: &Catalog) -> Vec<SystemRule> {
                 continue;
             };
             for (i, raw) in parsed.protobuf.stmts.iter().enumerate() {
-                let Some(node) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) else {
-                    continue;
-                };
-                match node {
-                    N::VariableSetStmt(v) if v.name == "search_path" => {
+                let (target, rule) = match raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                    Some(N::VariableSetStmt(v)) if v.name == "search_path" => {
                         path = v
                             .args
                             .iter()
@@ -44,49 +80,27 @@ pub fn system_rule_trees(cat: &Catalog) -> Vec<SystemRule> {
                                 _ => None,
                             })
                             .collect();
+                        continue;
                     }
-                    N::ViewStmt(v) => {
-                        let Some(rv) = v.view.as_ref() else { continue };
-                        let Some(relid) = lookup(cat, &path, &rv.schemaname, &rv.relname) else {
-                            continue;
-                        };
-                        let ctx = AnalysisContext {
-                            catalog: cat,
-                            search_path: path.clone(),
-                            temp_namespace: None,
-                            allow_system_table_mods: true,
-                        };
-                        out.push((
-                            relid,
-                            "_RETURN".to_string(),
-                            analyze_create_view(&ctx, &chunk, i, relid),
-                        ));
-                    }
-                    N::RuleStmt(r) => {
-                        let Some(rv) = r.relation.as_ref() else {
-                            continue;
-                        };
-                        let Some(relid) = lookup(cat, &path, &rv.schemaname, &rv.relname) else {
-                            continue;
-                        };
-                        let ctx = AnalysisContext {
-                            catalog: cat,
-                            search_path: path.clone(),
-                            temp_namespace: None,
-                            allow_system_table_mods: true,
-                        };
-                        out.push((
-                            relid,
-                            r.rulename.clone(),
-                            analyze_create_rule(&ctx, &chunk, i, relid),
-                        ));
-                    }
-                    _ => {}
-                }
+                    Some(N::ViewStmt(v)) => (v.view.as_ref(), None),
+                    Some(N::RuleStmt(r)) => (r.relation.as_ref(), Some(r.rulename.as_str())),
+                    _ => continue,
+                };
+                let Some(relid) =
+                    target.and_then(|rv| lookup(cat, &path, &rv.schemaname, &rv.relname))
+                else {
+                    continue;
+                };
+                let ctx = AnalysisContext {
+                    catalog: cat,
+                    search_path: path.clone(),
+                    temp_namespace: None,
+                    allow_system_table_mods: true,
+                };
+                visit(&ctx, &chunk, i, relid, rule);
             }
         }
     }
-    out
 }
 
 /// The relation a `CREATE` names: in its schema, or the creation
@@ -98,51 +112,4 @@ fn lookup(cat: &Catalog, path: &[Oid], schema: &str, name: &str) -> Option<Oid> 
         cat.namespace_oid(schema)?
     };
     cat.rels_named(name).find(|r| r.nsp == nsp).map(|r| r.oid)
-}
-
-/// Every view the two files create: `(schema, name, query SQL)`, the
-/// query deparsed from the `CREATE VIEW` as `initdb` parses it, for
-/// `pg_get_viewdef` to print (RP-798).
-pub fn system_view_queries() -> &'static [(String, String, String)] {
-    static OUT: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
-    OUT.get_or_init(|| {
-        let mut out = Vec::new();
-        for (file, schema) in [
-            (SYSTEM_VIEWS, "pg_catalog"),
-            (INFORMATION_SCHEMA, "information_schema"),
-        ] {
-            for chunk in split_initdb_file(file) {
-                let Ok(parsed) = pg_query::parse(&chunk) else {
-                    continue;
-                };
-                for raw in &parsed.protobuf.stmts {
-                    let Some(N::ViewStmt(v)) = raw.stmt.as_ref().and_then(|s| s.node.as_ref())
-                    else {
-                        continue;
-                    };
-                    let (Some(rv), Some(q)) = (v.view.as_ref(), v.query.as_ref()) else {
-                        continue;
-                    };
-                    let query = pg_query::protobuf::ParseResult {
-                        version: parsed.protobuf.version,
-                        stmts: vec![pg_query::protobuf::RawStmt {
-                            stmt: Some(Box::new((**q).clone())),
-                            stmt_location: 0,
-                            stmt_len: 0,
-                        }],
-                    };
-                    let Ok(sql) = pg_query::deparse(&query) else {
-                        continue;
-                    };
-                    let nsp = if rv.schemaname.is_empty() {
-                        schema
-                    } else {
-                        rv.schemaname.as_str()
-                    };
-                    out.push((nsp.to_string(), rv.relname.clone(), sql));
-                }
-            }
-        }
-        out
-    })
 }

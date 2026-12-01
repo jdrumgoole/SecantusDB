@@ -1465,6 +1465,17 @@ pub fn analyze_create_view(
     stmt_index: usize,
     view_relid: Oid,
 ) -> R<RuleTrees> {
+    analyze_view_query(ctx, source, stmt_index, view_relid).map(select_rule_trees)
+}
+
+/// The query of a `CREATE VIEW` as `StoreViewQuery` stores it, with the OLD
+/// and NEW entries.
+pub fn analyze_view_query(
+    ctx: &AnalysisContext<'_>,
+    source: &str,
+    stmt_index: usize,
+    view_relid: Oid,
+) -> R<Query> {
     let parsed = parse_source(source)?;
     let raw = parsed
         .stmts
@@ -1561,7 +1572,7 @@ pub fn analyze_create_view(
         .filter(|t| !t.resjunk)
         .map(|t| t.resname.clone().unwrap_or_default())
         .collect();
-    Ok(store_view_query(q, colnames, view_relid, 'v'))
+    Ok(stored_view_query(q, colnames, view_relid, 'v'))
 }
 
 /// The stored trees of `CREATE MATERIALIZED VIEW`: `create_ctas_internal`
@@ -1644,7 +1655,12 @@ pub fn analyze_create_matview(
         })
         .collect();
     check_new_relation_columns(ctx.catalog, &columns, ctx.allow_system_table_mods)?;
-    Ok(store_view_query(q, colnames, matview_relid, 'm'))
+    Ok(select_rule_trees(stored_view_query(
+        q,
+        colnames,
+        matview_relid,
+        'm',
+    )))
 }
 
 /// `MergeAttributes`' duplicate check and `CheckAttributeNamesTypes` /
@@ -1821,12 +1837,7 @@ pub(crate) fn view_query_is_auto_updatable(
 /// `StoreViewQuery`: `UpdateRangeTableOfViewParse` puts OLD and NEW
 /// entries for the relation in front of the range table (every Var moves
 /// up two), then the query is the `_RETURN` rule's one action.
-fn store_view_query(
-    mut q: Query,
-    colnames: Vec<String>,
-    view_relid: Oid,
-    relkind: char,
-) -> RuleTrees {
+fn stored_view_query(mut q: Query, colnames: Vec<String>, view_relid: Oid, relkind: char) -> Query {
     let rte = |name: &str| RangeTblEntry {
         alias: Some(Alias::new(name)),
         eref: Alias {
@@ -1850,6 +1861,11 @@ fn store_view_query(
     offset_var_nodes(&mut q, 2);
     q.rtable.insert(0, rte("new"));
     q.rtable.insert(0, rte("old"));
+    q
+}
+
+/// An unconditional SELECT rule's trees.
+fn select_rule_trees(q: Query) -> RuleTrees {
     RuleTrees {
         ev_qual: "<>".to_string(),
         ev_action: super::out::queries_to_string(&[q]),

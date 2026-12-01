@@ -12595,6 +12595,54 @@ pub fn set_view_defs_pretty(defs: Vec<(i64, String, String)>) {
     VIEW_DEFS_PRETTY.with(|d| *d.borrow_mut() = defs);
 }
 
+/// `pg_get_viewdef(view [, pretty | wrap_column])`, which the executor
+/// answers: the definition of the view an oid, a regclass or a name gives,
+/// NULL for a relation that is no view. A user's view is published with
+/// the catalog. `system` prints a system view's from its rule's tree, which
+/// takes the whole catalog: the executor reads that by running queries, and
+/// cannot while it publishes the catalog they plan against (RP-798).
+pub fn viewdef_call(
+    args: &[Bson],
+    system: &dyn Fn(i64, nodetostring::deparse::Style) -> Result<Option<String>>,
+) -> Result<Bson> {
+    let Some(view) = args.first().filter(|_| !args.contains(&Bson::Null)) else {
+        return Ok(Bson::Null);
+    };
+    let oid = match view {
+        Bson::Int32(i) => i64::from(*i),
+        Bson::Int64(i) => *i,
+        // The `text` form names the relation, as a regclass would.
+        Bson::String(name) => resolve_regclass(name)?,
+        other => regclass_oid(other).unwrap_or(0),
+    };
+    // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
+    let (pretty, wrap) = match args.get(1) {
+        Some(Bson::Boolean(b)) => (*b, None),
+        Some(Bson::Int32(w)) => (true, Some(i64::from(*w))),
+        Some(Bson::Int64(w)) => (true, Some(*w)),
+        _ => (false, None),
+    };
+    if (1..16384).contains(&oid) {
+        let wrap = wrap.map_or(0, |w| w.clamp(i32::MIN.into(), i32::MAX.into()) as i32);
+        let style = nodetostring::deparse::Style { pretty, wrap };
+        return Ok(system(oid, style)?.map_or(Bson::Null, Bson::String));
+    }
+    let table = match (pretty, wrap) {
+        (_, Some(_)) => &VIEW_DEFS_MARKED,
+        (true, None) => &VIEW_DEFS_PRETTY,
+        (false, None) => &VIEW_DEFS,
+    };
+    let text = table.with(|d| {
+        let d = d.borrow();
+        d.iter()
+            .find(|(o, _, _)| *o == oid)
+            .map(|(_, _, t)| t.clone())
+    });
+    Ok(text.map_or(Bson::Null, |t| {
+        Bson::String(wrap.map_or_else(|| t.clone(), |w| ruleutils::render_wrapped(&t, w)))
+    }))
+}
+
 /// Pretty ruleutils prints a cast's simple operand bare: `(0)::numeric` is
 /// `0::numeric`, `('-1'::integer)::numeric` is `'-1'::integer::numeric`.
 fn unparen_cast_operands(text: &str) -> String {
@@ -13335,7 +13383,6 @@ fn plan_explain_statement(
                     let cat = ruleutils::Catalog {
                         lookup,
                         view_sql: &none,
-                        home_schema: None,
                     };
                     ruleutils::explain_join_sort_keys(s, &cat)
                 }
@@ -13413,7 +13460,6 @@ fn plan_explain_statement(
                 let cat = ruleutils::Catalog {
                     lookup,
                     view_sql: &none,
-                    home_schema: None,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
                 // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),
@@ -34845,7 +34891,6 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                 func_name(f).as_deref(),
                 Some(
                     "pg_get_constraintdef"
-                        | "pg_get_viewdef"
                         | "pg_get_indexdef"
                         | "pg_get_triggerdef"
                         | "pg_get_partkeydef"
@@ -36972,7 +37017,6 @@ fn plan_const_target(
                 || name == "to_regclass"
                 || regobj::to_reg_kind(&name).is_some()
                 || name == "pg_get_constraintdef"
-                || name == "pg_get_viewdef"
                 || name == "pg_get_indexdef"
                 || name == "pg_get_triggerdef"
                 || name == "pg_get_partkeydef"
@@ -39168,11 +39212,6 @@ pub fn set_system_relations(relations: Vec<(String, String, i64)>) {
 pub(crate) fn is_pg_catalog_relation(name: &str) -> bool {
     system_relation("pg_catalog", name).is_some()
         || CATALOG_RELATIONS.iter().any(|(n, _)| *n == name)
-}
-
-/// Is `name` one of `schema`'s system relations?
-pub(crate) fn system_relation_in(schema: &str, name: &str) -> bool {
-    system_relation(schema, name).is_some()
 }
 
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
@@ -51481,55 +51520,6 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                         };
                         Bson::String(text)
                     })
-            }));
-        }
-        // `pg_get_viewdef(view [, pretty])`: the view's definition, by oid,
-        // regclass or name; NULL for a relation that is no view.
-        if func_name(f).as_deref() == Some("pg_get_viewdef")
-            && !f.args.is_empty()
-            && !correlated::user_function_named("pg_get_viewdef")
-        {
-            let arg = const_value(&f.args[0], params)?;
-            let by_name = match &arg {
-                Bson::String(n) => Some(n.trim_matches('"').to_string()),
-                _ => None,
-            };
-            let oid = match &arg {
-                Bson::Int32(i) => Some(i64::from(*i)),
-                Bson::Int64(i) => Some(*i),
-                Bson::Null => return Ok(Bson::Null),
-                other => regclass_oid(other),
-            };
-            // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
-            let (pretty, wrap) = match f.args.get(1) {
-                Some(a) => match const_value(a, params)? {
-                    Bson::Boolean(b) => (b, None),
-                    Bson::Int32(w) => (true, Some(i64::from(w))),
-                    Bson::Int64(w) => (true, Some(w)),
-                    _ => (false, None),
-                },
-                None => (false, None),
-            };
-            if let Some(wrap) = wrap {
-                return Ok(VIEW_DEFS_MARKED.with(|d| {
-                    d.borrow()
-                        .iter()
-                        .find(|(o, n, _)| Some(*o) == oid || by_name.as_deref() == Some(n.as_str()))
-                        .map_or(Bson::Null, |(_, _, t)| {
-                            Bson::String(ruleutils::render_wrapped(t, wrap))
-                        })
-                }));
-            }
-            let table = if pretty {
-                &VIEW_DEFS_PRETTY
-            } else {
-                &VIEW_DEFS
-            };
-            return Ok(table.with(|d| {
-                d.borrow()
-                    .iter()
-                    .find(|(o, n, _)| Some(*o) == oid || by_name.as_deref() == Some(n.as_str()))
-                    .map_or(Bson::Null, |(_, _, t)| Bson::String(t.clone()))
             }));
         }
         // `pg_get_function_arguments(fn)` / `_identity_arguments` / `_result`:
