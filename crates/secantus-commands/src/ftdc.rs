@@ -209,17 +209,20 @@ fn coll_stats(ctx: &mut CommandContext, host: &Bson, db: &str, coll: &str) -> Ha
 /// socket). `crate::accepted` has the depth and the discarding.
 fn transport_layer_stats(ctx: &CommandContext) -> Document {
     let depth = ctx.server_params.as_ref().map_or(0, |p| p.backlog_depth());
-    let listeners: Vec<Bson> = ctx
-        .server_address
-        .iter()
-        .map(|(host, port)| {
-            let address = match host.contains(':') {
-                true => format!("[{host}]:{port}"),
-                false => format!("{host}:{port}"),
-            };
-            Bson::Document(doc! {address: depth})
-        })
-        .collect();
+    // The Unix socket is first; its depth, which only TCP reports, is 0.
+    let socket = ctx
+        .server_params
+        .as_ref()
+        .and_then(|p| p.unix_socket())
+        .map(|path| Bson::Document(doc! {path: 0_i32}));
+    let tcp = ctx.server_address.iter().map(|(host, port)| {
+        let address = match host.contains(':') {
+            true => format!("[{host}]:{port}"),
+            false => format!("{host}:{port}"),
+        };
+        Bson::Document(doc! {address: depth})
+    });
+    let listeners: Vec<Bson> = socket.into_iter().chain(tcp).collect();
     doc! {
         "listenerSocketBacklogQueueDepths": listeners,
         "connsDiscardedDueToClientDisconnect": ctx
@@ -361,6 +364,19 @@ mod tests {
         let depths = stats.get_array("listenerSocketBacklogQueueDepths").unwrap();
         assert_eq!(depths[0], Bson::Document(doc! {"[::1]:27017": 7_i32}));
         assert_eq!(stats.get_i64("connsDiscardedDueToClientDisconnect"), Ok(1));
+        let params = crate::params::ServerParams::new();
+        params.set_unix_socket("/tmp/mongodb-27017.sock".to_string());
+        params.set_backlog_depth(7);
+        ctx.server_params = Some(std::sync::Arc::new(params));
+        assert_eq!(
+            transport_layer_stats(&ctx)
+                .get_array("listenerSocketBacklogQueueDepths")
+                .unwrap(),
+            &vec![
+                Bson::Document(doc! {"/tmp/mongodb-27017.sock": 0_i32}),
+                Bson::Document(doc! {"[::1]:27017": 7_i32}),
+            ]
+        );
     }
 
     #[test]

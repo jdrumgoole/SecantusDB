@@ -102,6 +102,9 @@ pub struct ResolvedConfig {
 
     /// `--setParameter name=value`, as given (checked by `CliArgs`).
     pub set_parameters: Vec<String>,
+
+    /// The Unix domain socket; `None` is `--nounixsocket`.
+    pub unix_socket: Option<crate::UnixSocketOptions>,
 }
 
 impl Default for ResolvedConfig {
@@ -135,6 +138,7 @@ impl Default for ResolvedConfig {
             tls_ca_file: None,
             tls_require_client_cert: false,
             set_parameters: Vec::new(),
+            unix_socket: Some(crate::UnixSocketOptions::default()),
         }
     }
 }
@@ -171,6 +175,8 @@ pub struct ConfigOverrides {
     pub tls_ca_file: Option<String>,
     pub tls_require_client_cert: Option<bool>,
     pub set_parameters: Option<Vec<String>>,
+    /// The Unix socket the command line asks for (`Some(None)` is none).
+    pub unix_socket: Option<Option<crate::UnixSocketOptions>>,
 }
 
 impl ConfigOverrides {
@@ -243,6 +249,9 @@ impl ConfigOverrides {
             base.tls_ca_file = Some(v.clone());
         }
         set_copy!(tls_require_client_cert);
+        if let Some(v) = &self.unix_socket {
+            base.unix_socket = v.clone();
+        }
     }
 }
 
