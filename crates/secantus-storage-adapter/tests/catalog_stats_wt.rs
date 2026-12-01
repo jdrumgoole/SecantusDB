@@ -124,9 +124,21 @@ fn list_catalog_lists_collections_then_views() {
         assert_eq!(
             indexes,
             [
-                ("_id_".to_string(), false, vec!["spec", "ready", "multikey"]),
-                ("a_1".to_string(), true, vec!["spec", "ready", "multikey"]),
-                ("b_1".to_string(), false, vec!["spec", "ready", "multikey"]),
+                (
+                    "_id_".to_string(),
+                    false,
+                    vec!["spec", "ready", "multikey", "multikeyPaths"]
+                ),
+                (
+                    "a_1".to_string(),
+                    true,
+                    vec!["spec", "ready", "multikey", "multikeyPaths"]
+                ),
+                (
+                    "b_1".to_string(),
+                    false,
+                    vec!["spec", "ready", "multikey", "multikeyPaths"]
+                ),
             ]
         );
         // Every index, the `_id` index included, is a table of its own,
@@ -138,16 +150,16 @@ fn list_catalog_lists_collections_then_views() {
             idx_ident.get_str("a_1").unwrap(),
             idx_ident.get_str("b_1").unwrap(),
         );
-        assert!(id.starts_with("table:index-"), "{id}");
-        assert!(a.starts_with("table:index-"), "{a}");
-        assert!(b.starts_with("table:index-"), "{b}");
+        assert!(id.starts_with("index-"), "{id}");
+        assert!(a.starts_with("index-"), "{a}");
+        assert!(b.starts_with("index-"), "{b}");
         assert_ne!(id, a);
         assert_ne!(a, b);
         assert_ne!(id, b);
         // Each collection's documents are in a table of their own, named by
         // its ident as mongod names them.
         let coll_ident = coll.get_str("ident").unwrap().to_string();
-        assert!(coll_ident.starts_with("table:collection-"), "{coll_ident}");
+        assert!(coll_ident.starts_with("collection-"), "{coll_ident}");
 
         // The time-series collection's buckets are a collection of their own.
         let buckets = entry("system.buckets.ts");
@@ -177,19 +189,13 @@ fn list_catalog_lists_collections_then_views() {
             &doc! {"meta": 1, "control.min.t": 1, "control.max.t": 1}
         );
         let buckets_ident = buckets.get_str("ident").unwrap();
-        assert!(
-            buckets_ident.starts_with("table:collection-"),
-            "{buckets_ident}"
-        );
+        assert!(buckets_ident.starts_with("collection-"), "{buckets_ident}");
         assert_ne!(buckets_ident, coll_ident);
         // View definitions are the documents of `system.views`, a
         // collection with a table of its own, as on mongod (storage-model
         // phase 7).
         let views_ident = entry("system.views").get_str("ident").unwrap().to_string();
-        assert!(
-            views_ident.starts_with("table:collection-"),
-            "{views_ident}"
-        );
+        assert!(views_ident.starts_with("collection-"), "{views_ident}");
 
         // Views come after every collection.
         let first_view = all
@@ -220,18 +226,21 @@ fn list_catalog_lists_collections_then_views() {
     });
 }
 
-/// A set member's oplog is spread over the oplog's shard tables: no one
-/// table holds it, so it names none.
+/// A set member's oplog is one table, which its catalog row names.
 #[test]
-fn list_catalog_oplog_has_no_single_table() {
+fn list_catalog_oplog_names_its_table() {
     with_wt(|c| {
         c.replica_set_name = Some("rs0".into());
         let oplog = batch(&catalog("local", Bson::String("oplog.rs".into()), c));
         assert_eq!(oplog.len(), 1);
         assert_eq!(
             keys(&oplog[0]),
-            ["db", "name", "type", "md", "idxIdent", "ns"]
+            ["db", "name", "type", "ident", "idxIdent", "md", "ns"]
         );
+        assert!(oplog[0]
+            .get_str("ident")
+            .unwrap()
+            .starts_with("collection-"));
         assert_eq!(
             oplog[0]
                 .get_document("md")

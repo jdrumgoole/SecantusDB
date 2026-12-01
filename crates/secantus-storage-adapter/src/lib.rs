@@ -1958,11 +1958,8 @@ impl CmdStorage for StorageAdapter {
         })
     }
 
-    fn index_catalog_spec(&self, db: &str, coll: &str, name: &str) -> Option<Document> {
-        match self.stored_as(db, coll)? {
-            Stored::Catalog => None,
-            Stored::Collection(coll) => self.inner.index_catalog_spec(db, &coll, name).ok()?,
-        }
+    fn catalog_entries(&self) -> Result<Vec<Document>, StorageError> {
+        self.inner.catalog_entries().map_err(map_err)
     }
 
     fn record_index_use(&self, db: &str, coll: &str, names: &[String]) {

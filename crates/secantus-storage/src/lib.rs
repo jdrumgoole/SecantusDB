@@ -1387,14 +1387,14 @@ fn record_index_ident(
     Ok(())
 }
 
-/// The WiredTiger table that holds `(db, coll)`'s documents (`$listCatalog`'s
-/// `ident`, `pg_relation_filepath`), if it has one.
+/// The WiredTiger table that holds `(db, coll)`'s documents
+/// (`pg_relation_filepath`), if it has one.
 pub(crate) fn collection_table(session: &Session, db: &str, coll: &str) -> Result<Option<String>> {
     Ok(placement_ident(session, db, coll)?.map(|(i, _)| mdb_catalog::table_uri(&i)))
 }
 
 /// The WiredTiger table that holds index `name`'s entries on `(db, coll)`
-/// (`$listCatalog`'s `idxIdent`, `pg_relation_filepath`): an `index-<UUID>`
+/// (`pg_relation_filepath`): an `index-<UUID>`
 /// table, the `_id` index's included.
 pub(crate) fn index_table_of(
     session: &Session,
@@ -8453,6 +8453,7 @@ fn ensure_oplog_table(session: &Session, nonlogged: bool, size_if_new: i64) -> R
         "autoIndexId": false,
     };
     let entry = mdb_catalog::entry_doc(OPLOG_NS, options, &[], &ident, &[]);
+    let entry = mdb_catalog::laid_out(&entry, None)?.unwrap_or(entry);
     let id = NEXT_CATALOG_ID.fetch_add(1, Ordering::SeqCst);
     mdb_catalog::write_entry(session, id, &entry)?;
     Ok(OplogTable {
@@ -11246,7 +11247,7 @@ impl Storage {
     }
 
     /// The WiredTiger table holding `(db, coll)`'s documents, if it has one
-    /// (`$listCatalog`'s `ident`, `pg_relation_filepath`). Read through the
+    /// (`pg_relation_filepath`). Read through the
     /// open user transaction when one is bound, so a collection it created
     /// has its table (RP-1135).
     pub fn collection_table_name(&self, db: &str, coll: &str) -> Result<Option<String>> {
@@ -11381,8 +11382,15 @@ impl Storage {
         index_table_of(&session, db, coll, name)
     }
 
+    /// Every `_mdb_catalog` row, in creation order: what mongod's
+    /// `$listCatalog` reads (RM-928).
+    pub fn catalog_entries(&self) -> Result<Vec<Document>> {
+        let session = self.op_session()?;
+        mdb_catalog::all_entries(&session)
+    }
+
     /// The spec of index `name` as `_mdb_catalog` lists it, its fields in
-    /// the order mongod keeps (RM-734): `$listCatalog`'s `spec`.
+    /// the order mongod keeps (RM-734). For tests of the registry.
     pub fn index_catalog_spec(&self, db: &str, coll: &str, name: &str) -> Result<Option<Document>> {
         let session = self.conn.open_session()?;
         let cur = session.open_cursor(IDX_TABLE, None)?;
@@ -12797,9 +12805,9 @@ impl Storage {
                 // mongod's key order.
                 let mut old_opts = Document::new();
                 old_opts.insert("uuid", uuid_binary(&ui));
-                for (k, v) in &state_before {
+                for (k, v) in secantus_core::viewdefs::listed_options(&state_before) {
                     if k != "uuid" {
-                        old_opts.insert(k.clone(), v.clone());
+                        old_opts.insert(k, v);
                     }
                 }
                 let mut o2 = Document::new();
@@ -27458,7 +27466,7 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
         let cur = session.open_cursor(COLL_TABLE, None)?;
         cur.set_key_ss(db, coll);
         match cur.search() {
-            Ok(()) => decode_doc(&cur.get_value_u()?)?,
+            Ok(()) => secantus_core::viewdefs::listed_options(&decode_doc(&cur.get_value_u()?)?),
             Err(e) if e.is_not_found() => {
                 return mdb_catalog::remove_entry(session, placement.catalog_id);
             }
@@ -27470,8 +27478,13 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
     // `system.profile`, nor a time-series collection).
     if placement.indexes.contains_key(ID_INDEX_NAME) {
         let id_key = bson::doc! {"_id": 1i32};
+        let mut id_spec = bson::doc! {"v": 2i32, "key": id_key.clone(), "name": ID_INDEX_NAME};
+        // The `_id` index has its collection's default collation.
+        if let Some(collation) = options.get("collation") {
+            id_spec.insert("collation", collation.clone());
+        }
         indexes.push(mdb_catalog::CatalogIndex {
-            spec: bson::doc! {"v": 2i32, "key": id_key.clone(), "name": ID_INDEX_NAME},
+            spec: id_spec,
             ready: true,
             multikey: false,
             multikey_paths: Some(mdb_catalog::multikey_paths(&id_key, &[])),
@@ -27575,14 +27588,11 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
         }
     }
     // A row that already says this is left alone: no write, no conflict.
-    // Compared as bytes: `Document`'s equality ignores field order, and the
-    // order of an index's spec is part of what is kept (RM-734).
-    if let Some(have) = mdb_catalog::read_entry(session, placement.catalog_id)? {
-        if encode_doc(&have)? == encode_doc(&entry)? {
-            return Ok(());
-        }
+    let have = mdb_catalog::read_entry(session, placement.catalog_id)?;
+    match mdb_catalog::laid_out(&entry, have.as_ref())? {
+        Some(entry) => mdb_catalog::write_entry(session, placement.catalog_id, &entry),
+        None => Ok(()),
     }
-    mdb_catalog::write_entry(session, placement.catalog_id, &entry)
 }
 
 fn collection_registered(session: &Session, db: &str, coll: &str) -> Result<bool> {
