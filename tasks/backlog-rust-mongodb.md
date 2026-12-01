@@ -3074,26 +3074,6 @@ touched:
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
   Backlog-ID: RM-815
 
-- [ ] **CI's `apt-install` action fails on a third-party apt source that
-  refuses every attempt (2026-11-27).** The runner image ships
-  `packages.microsoft.com/ubuntu/26.04/prod` in `/etc/apt/sources.list.d/`,
-  and on some runs it answers `403 Forbidden` to `InRelease` ("The
-  repository ... is no longer signed"). `apt-get update` then exits 100
-  on all three of `.github/actions/apt-install`'s attempts ("apt-get
-  update exited 100; giving up after 3 attempts") and the job fails in
-  its toolchain step before any test runs, while the Ubuntu archive and
-  repo.mongodb.org answer fine. Seen twice: rm-batch PR #3073 (run
-  45966663001, `pg-oracle (backlog)`) and pg-batch PR #3080 (8f45d44a,
-  run 45998998087, job 140505550026, `mdb-binary (live)`); the same jobs
-  pass an hour apart, so the 403 comes and goes. The retries are built
-  for a stalled Ubuntu mirror, not for a source that refuses. No job
-  installs from Microsoft's repository: move that source aside before
-  `apt-get update` in the action (or treat an update failure confined to
-  sources no job needs as non-fatal), so a refusal there cannot fail a
-  job. Both batch landers read this failure as RED.
-  Verify: none -- CI infrastructure; reproduce by adding a source that answers 403 to a runner's sources.list.d
-  Backlog-ID: RM-835
-
 ## The macOS `test` lane wedges for its whole 30-minute cap, rarely (2026-09-18)
 
 `test (macos-14, 3.12, 4)` on PR #1468 ran 35 minutes and was killed by the

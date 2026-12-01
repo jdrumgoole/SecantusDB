@@ -61,6 +61,9 @@ runs:
       run: |
         set -uo pipefail
 
+        # A source no job needs must not decide whether the update succeeds.
+        "${GITHUB_ACTION_PATH}/disable-unused-sources.sh" || exit 1
+
         # Bound each individual transfer too, so a black-holed mirror errors out
         # (and moves to the next mirror) rather than sitting on the socket.
         # Acquire::Retries lets apt re-try a failed index on its own first.
