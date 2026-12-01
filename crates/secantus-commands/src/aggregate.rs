@@ -8461,15 +8461,9 @@ fn sort_after_cursor_stage(
                 matches!(name(s).as_str(), "$redact" | "$unwind")
                     && !crate::agg_stream::mentions_meta(s)
             };
-            // One it does not move there, behind a `$redact`, mongod does:
-            // the stages would run in another order (RM-912).
-            let unmoved = after[..held]
-                .windows(2)
-                .any(|w| crate::explain::hoist::sort_passes_unwind(&w[0], &w[1]));
-            if !unmoved
-                && after[..held]
-                    .iter()
-                    .all(|s| one_for_one(s) || sortable(s) || remade(s) || regroups(s))
+            if after[..held]
+                .iter()
+                .all(|s| one_for_one(s) || sortable(s) || remade(s) || regroups(s))
             {
                 // After them, a `$skip` or `$limit` (not one a `$sort`
                 // takes in, nor one beside another, which mongod's
@@ -8578,11 +8572,6 @@ fn sort_after_cursor_stage(
         }
     }
     let (sort, between) = rest.split_last()?;
-    // One mongod moves the `$sort` ahead of, and this server does not, runs
-    // in another order (RM-912).
-    let unmoved = rest
-        .windows(2)
-        .any(|w| crate::explain::hoist::sort_passes_unwind(&w[0], &w[1]));
     let front = front_names(between);
     (query.skip == 0
         && query.limit == 0
@@ -8590,7 +8579,6 @@ fn sort_after_cursor_stage(
         && name(sort) == "$sort"
         && !crate::agg_meta::reads_sort_key(sort)
         && !crate::agg_stream::mentions_meta(sort)
-        && !unmoved
         && between.iter().all(|s| one_for_one(s) || refiltered(s)))
     .then(|| AfterCursorStage {
         // The `$sort` pulls what those stages pass on, which the run keeps

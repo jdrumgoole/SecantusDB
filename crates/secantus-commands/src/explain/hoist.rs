@@ -769,45 +769,39 @@ fn takes_limit(stage: &Bson) -> bool {
         })
 }
 
-/// A stage a `$limit` moves ahead of, to the `$sort` before it
-/// (`canSwapWithSkippingOrLimitingStage`): one that hands on one document
-/// for each it reads (measured 8.2.11: a `$project`, `$addFields`, `$set`,
-/// `$replaceRoot`, a `$lookup`; not an `$unwind`, `$group` or `$match`).
-/// Each `$sort` right behind a `$lookup` moved ahead of it when no key of
-/// the sort is the `$lookup`'s `as`, below it or above it (measured 8.2.11,
-/// RM-827: `[$lookup, {$sort: {a: 1}}]` sorts the query under the join,
-/// through two `$lookup`s too, a `let` / `pipeline` one included; a sort on
-/// `z`, `z.b` or `{a: 1, z: 1}` with `as: "z"` stays behind it, as does one
-/// behind an `$addFields` or an absorbed `$unwind`). A key of `$meta` was
-/// not measured, so such a sort stays.
-fn sorts_ahead_of_lookups(out: &mut [Bson]) {
-    let as_of = |s: &Bson| -> Option<String> {
-        let d = s.as_document().filter(|d| d.len() == 1)?;
-        Some(
-            d.get_document("$lookup")
-                .ok()?
-                .get_str("as")
-                .ok()?
-                .to_string(),
-        )
-    };
+/// Each `$sort` moved ahead of the stages right before it that mongod's
+/// optimizer swaps it with, wherever they stand in the pipeline:
+///
+/// - an `$unwind` the sort reads nothing of ([`sort_passes_unwind`]),
+///   behind a `$redact`, `$sample`, `$bucketAuto`, `$unionWith`, `$facet`,
+///   `$densify`, `$setWindowFields` or a `$limit` too (measured 8.2.11
+///   2026-12-01, RM-912);
+/// - a `$lookup` or `$graphLookup` no key of the sort is the `as` of, below
+///   it or above it (measured 8.2.11, RM-827 and RM-912: `[$lookup, {$sort:
+///   {a: 1}}]` sorts the query under the join, through two `$lookup`s too,
+///   a `let` / `pipeline` one included; a sort on `z`, `z.b` or `{a: 1, z:
+///   1}` with `as: "z"` stays behind it, as does one behind an
+///   `$addFields`). A `$graphLookup`'s `depthField` is inside its `as`. A
+///   sort with a key of `$meta` stays behind a `$graphLookup` (measured)
+///   and, not measured, a `$lookup`.
+///
+/// Neither moves past an `$unwind` of the join's `as` right behind it,
+/// which the join has absorbed by then (`[$lookup as z, {$unwind: "$z"},
+/// {$sort: {n: 1}}]` sorts last); `explain` hoists again once it has folded
+/// the two into a `$lookup` with `unwinding`, which nothing passes either.
+fn sorts_move_ahead(out: &mut [Bson]) {
     let free_of = |sort: &Document, path: &str| {
-        sort.iter().all(|(k, v)| {
-            !matches!(v, Bson::Document(_))
-                && k != path
-                && !k.starts_with(&format!("{path}."))
-                && !path.starts_with(&format!("{k}."))
-        })
+        sort.iter()
+            .all(|(k, v)| !matches!(v, Bson::Document(_)) && !paths_overlap(k, path))
     };
     let mut at = 1;
     while at < out.len() {
-        let moves = out[at]
-            .as_document()
-            .filter(|d| d.len() == 1)
-            .and_then(|d| d.get_document("$sort").ok())
-            .zip(as_of(&out[at - 1]))
-            .is_some_and(|(sort, path)| free_of(sort, &path));
-        if moves {
+        let before = &out[at - 1];
+        let unwinds = sort_passes_unwind(out, at);
+        let joins = as_sort(&out[at])
+            .zip(join_as(before))
+            .is_some_and(|(sort, path)| free_of(sort, path));
+        if unwinds || joins {
             out.swap(at - 1, at);
             at = (at - 1).max(1);
         } else {
@@ -816,11 +810,22 @@ fn sorts_ahead_of_lookups(out: &mut [Bson]) {
     }
 }
 
+/// A stage a `$limit` moves ahead of, to the `$sort` before it
+/// (`canSwapWithSkippingOrLimitingStage`): one that hands on one document
+/// for each it reads (measured 8.2.11: a `$project`, `$addFields`, `$set`,
+/// `$replaceRoot`, a `$lookup`; not an `$unwind`, `$group` or `$match`).
 fn limit_passes(stage: &Bson) -> bool {
     transforms_one_by_one(stage)
         || stage
             .as_document()
-            .is_some_and(|d| d.len() == 1 && d.contains_key("$lookup"))
+            .filter(|d| d.len() == 1)
+            .and_then(|d| d.get("$lookup"))
+            .is_some_and(|spec| {
+                // One that absorbed an `$unwind` changes the count.
+                !spec
+                    .as_document()
+                    .is_some_and(|l| l.contains_key("unwinding"))
+            })
 }
 
 fn paging_amount(stage: &Bson, name: &str) -> Option<i64> {
@@ -877,7 +882,13 @@ fn sorts_take_limits(stages: &mut Vec<Bson>) {
                 skipped = 0;
                 continue;
             }
-            if !limit_passes(&stages[j]) {
+            // Over a `$graphLookup` too, which a `$sort` moves ahead of
+            // (measured 8.2.11, RM-912: `[$graphLookup, $sort, {$limit:
+            // 3}]` is a top-3 sort under the join).
+            let graph = stages[j]
+                .as_document()
+                .is_some_and(|d| d.len() == 1 && d.contains_key("$graphLookup"));
+            if !graph && !limit_passes(&stages[j]) {
                 break;
             }
             j += 1;
@@ -1461,7 +1472,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     // `$group` or an `$unwind` the `$limit` stays where it is).
     // A `$match` is part of that front only ahead of every `$skip` and
     // `$limit`: one behind them stays classic.
-    sorts_ahead_of_lookups(&mut out);
+    sorts_move_ahead(&mut out);
     let front = |ahead: &[Bson]| {
         ahead.iter().enumerate().all(|(i, s)| {
             limit_passes(s)
@@ -1500,10 +1511,9 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             if !out[..at].iter().all(leading) {
                 break;
             }
-            // A `$sort` on fields an `$unwind` leaves alone goes ahead of
-            // it (measured 8.2.11: `[{$unwind: "$t"}, {$sort: {a: 1}}]`
-            // reads `a_1` and lists only the `$unwind`).
-            if sort_passes_unwind(&out[at - 1], &out[at]) {
+            // A `$sort` right behind an `$unwind` once a `$match` between
+            // them has moved ([`sorts_move_ahead`]).
+            if sort_passes_unwind(&out, at) {
                 out.swap(at - 1, at);
                 continue 'again;
             }
@@ -1602,6 +1612,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
         }
         break;
     }
+    sorts_move_ahead(&mut out);
     join_matches(&mut out);
     list_matches_ahead_of_redacts(&mut out);
     sorts_take_limits(&mut out);
@@ -1636,20 +1647,41 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     out
 }
 
-/// Whether `stage` is a `$sort` that goes ahead of the `$unwind` `before`
-/// it: one on fields the `$unwind` leaves alone.
-pub(crate) fn sort_passes_unwind(before: &Bson, stage: &Bson) -> bool {
+/// Whether `stages[at]` is a `$sort` that goes ahead of the `$unwind` right
+/// before it: one on fields the `$unwind` leaves alone, unless the
+/// `$lookup` or `$graphLookup` before that has absorbed the `$unwind`.
+fn sort_passes_unwind(stages: &[Bson], at: usize) -> bool {
+    let Some(before) = at.checked_sub(1).and_then(|i| stages.get(i)) else {
+        return false;
+    };
     let unwound = before
         .as_document()
         .filter(|d| d.len() == 1)
         .and_then(|d| d.get("$unwind"))
         .and_then(unwind_paths);
-    match (unwound, as_sort(stage)) {
-        (Some(unwound), Some(sort)) => sort
+    let (Some(unwound), Some(sort)) = (unwound, as_sort(&stages[at])) else {
+        return false;
+    };
+    let absorbed = at > 1
+        && join_as(&stages[at - 2])
+            .zip(unwound.first())
+            .is_some_and(|(field, path)| field == path);
+    !absorbed
+        && sort
             .keys()
-            .all(|k| !unwound.iter().any(|w| paths_overlap(k, w))),
-        _ => false,
-    }
+            .all(|k| !unwound.iter().any(|w| paths_overlap(k, w)))
+}
+
+/// The `as` of a `$lookup` or `$graphLookup`, but not of a `$lookup` folded
+/// with the `$unwind` it absorbed (`unwinding`).
+fn join_as(stage: &Bson) -> Option<&str> {
+    let d = stage.as_document().filter(|d| d.len() == 1)?;
+    d.get_document("$lookup")
+        .or_else(|_| d.get_document("$graphLookup"))
+        .ok()
+        .filter(|spec| !spec.contains_key("unwinding"))?
+        .get_str("as")
+        .ok()
 }
 
 /// The paths an `$unwind` writes: its array, and the index field it names.
@@ -1778,6 +1810,65 @@ mod tests {
 
     /// A `$fill` with a `method` overrides a `$sort` in front, as the
     /// window it parses into does; one of values only does not (RM-767).
+    #[test]
+    fn a_sort_moves_ahead_of_an_unwind_behind_any_stage() {
+        let unwind = doc! { "$unwind": "$a" };
+        let sort = doc! { "$sort": { "n": 1 } };
+        for ahead in [
+            doc! { "$redact": "$$KEEP" },
+            doc! { "$sample": { "size": 5 } },
+            doc! { "$unionWith": "d" },
+            doc! { "$facet": { "a": [] } },
+        ] {
+            assert_eq!(
+                hoist_matches(&stages(vec![ahead.clone(), unwind.clone(), sort.clone()])),
+                stages(vec![ahead.clone(), sort.clone(), unwind.clone()])
+            );
+            for kept in [
+                vec![
+                    ahead.clone(),
+                    unwind.clone(),
+                    doc! { "$sort": { "a.b": 1 } },
+                ],
+                vec![
+                    ahead,
+                    doc! { "$unwind": { "path": "$a", "includeArrayIndex": "n" } },
+                    sort.clone(),
+                ],
+            ] {
+                assert_eq!(hoist_matches(&stages(kept.clone())), stages(kept));
+            }
+        }
+    }
+
+    #[test]
+    fn a_sort_stays_behind_an_unwind_a_join_absorbed() {
+        let sort = doc! { "$sort": { "n": 1 } };
+        let unwind = doc! { "$unwind": "$z" };
+        let lookup = doc! { "$lookup": {
+        "from": "d", "localField": "a", "foreignField": "b", "as": "z" } };
+        let graph = doc! { "$graphLookup": {
+        "from": "d", "startWith": "$a", "connectFromField": "a",
+        "connectToField": "b", "as": "z" } };
+        let folded = doc! { "$lookup": {
+        "from": "d", "localField": "a", "foreignField": "b", "as": "z",
+        "unwinding": { "preserveNullAndEmptyArrays": false } } };
+        for kept in [
+            vec![lookup, unwind.clone(), sort.clone()],
+            vec![graph.clone(), unwind, sort.clone()],
+            vec![folded.clone(), sort.clone()],
+            vec![sort.clone(), folded, doc! { "$limit": 3_i64 }],
+        ] {
+            assert_eq!(hoist_matches(&stages(kept.clone())), stages(kept));
+        }
+        // Over a `$graphLookup`, with the `$limit` it takes.
+        let limit = doc! { "$limit": 3_i64 };
+        assert_eq!(
+            hoist_matches(&stages(vec![graph.clone(), sort.clone(), limit.clone()])),
+            stages(vec![sort, limit, graph])
+        );
+    }
+
     #[test]
     fn a_fill_with_a_method_overrides_a_sort() {
         let k = doc! { "$sort": { "k": 1 } };
