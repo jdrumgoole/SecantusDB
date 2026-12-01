@@ -4,20 +4,28 @@
 
 use bson::Document;
 
+#[derive(Clone)]
 pub(crate) struct Host {
     pub hostname: String,
     /// `uname -m`: `arm64` on Apple silicon, `x86_64`, `aarch64` on Linux.
     pub machine: String,
-    /// The machine's memory in bytes (`ProcessInfo::getMemSizeBytes`):
-    /// `hw.memsize` on macOS, `MemTotal` kB times 1024 on Linux.
-    pub mem_size_bytes: Option<u64>,
-    /// The same in whole MiB, rounded down (`hostInfo`'s `memSizeMB`).
+    /// The memory this process may use, in bytes
+    /// (`ProcessInfo::getMemSizeBytes`): the machine's (`hw.memsize` on
+    /// macOS, `MemTotal` kB times 1024 on Linux), or on Linux the cgroup's
+    /// limit when that is lower.
+    pub mem_limit_bytes: Option<u64>,
+    /// The machine's memory in whole MiB, rounded down (`hostInfo`'s
+    /// `memSizeMB`, `ProcessInfo::getSystemMemSizeMB`).
     pub mem_size_mb: Option<i64>,
+    /// `mem_limit_bytes` in whole MiB (`memLimitMB`,
+    /// `ProcessInfo::getMemSizeMB`).
     pub mem_limit_mb: Option<i64>,
     pub logical_cores: i32,
     pub available_cores: i32,
     pub physical_cores: Option<i32>,
     pub sockets: Option<i32>,
+    /// The NUMA nodes, 0 when NUMA is not enabled.
+    pub numa_nodes: i32,
     pub os_type: String,
     pub os_name: String,
     pub os_version: String,
@@ -133,13 +141,14 @@ mod platform {
         Host {
             hostname: nodename,
             machine,
-            mem_size_bytes: bytes,
+            mem_limit_bytes: bytes,
             mem_size_mb: mem,
             mem_limit_mb: mem,
             logical_cores: logical,
             available_cores: available_cores(),
             physical_cores: sysctl_int("hw.physicalcpu").map(|n| n as i32),
             sockets: sysctl_int("hw.packages").map(|n| n as i32),
+            numa_nodes: 0,
             os_type: "Darwin".into(),
             os_name: "Mac OS X".into(),
             os_version: sysctl_string("kern.osrelease").unwrap_or_default(),
@@ -149,86 +158,8 @@ mod platform {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
-    use super::*;
-
-    /// `MemTotal` in bytes: the kB `/proc/meminfo` gives, times 1024, as
-    /// mongod's `ProcessInfo` reads it.
-    fn meminfo_bytes() -> Option<u64> {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        meminfo_total_bytes(&text)
-    }
-
-    /// Distinct `(physical id, core id)` pairs and distinct `physical id`s.
-    fn cpuinfo() -> (Option<i32>, Option<i32>) {
-        let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
-            return (None, None);
-        };
-        let mut cores = std::collections::BTreeSet::new();
-        let mut sockets = std::collections::BTreeSet::new();
-        let mut physical = None;
-        for line in text.lines() {
-            let mut parts = line.splitn(2, ':');
-            let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            match k.trim() {
-                "physical id" => {
-                    physical = Some(v.trim().to_string());
-                    sockets.insert(v.trim().to_string());
-                }
-                "core id" => {
-                    cores.insert((physical.clone(), v.trim().to_string()));
-                }
-                _ => {}
-            }
-        }
-        let count = |n: usize| (n > 0).then_some(n as i32);
-        (count(cores.len()), count(sockets.len()))
-    }
-
-    fn os_name() -> String {
-        std::fs::read_to_string("/etc/os-release")
-            .ok()
-            .and_then(|t| {
-                t.lines()
-                    .find_map(|l| l.strip_prefix("PRETTY_NAME="))
-                    .map(|v| v.trim_matches('"').to_string())
-            })
-            .unwrap_or_else(|| "Linux".into())
-    }
-
-    pub(super) fn read() -> Host {
-        let (nodename, machine) = uname();
-        let (physical, sockets) = cpuinfo();
-        // SAFETY: sysconf has no preconditions.
-        let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        let bytes = meminfo_bytes();
-        let mem = bytes.map(to_mb);
-        Host {
-            hostname: nodename,
-            machine,
-            mem_size_bytes: bytes,
-            mem_size_mb: mem,
-            mem_limit_mb: mem,
-            logical_cores: if online > 0 {
-                online as i32
-            } else {
-                available_cores()
-            },
-            available_cores: available_cores(),
-            physical_cores: physical,
-            sockets,
-            os_type: "Linux".into(),
-            os_name: os_name(),
-            os_version: release,
-            extra: Document::new(),
-        }
-    }
-}
+#[path = "hostinfo_linux.rs"]
+mod platform;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
@@ -238,13 +169,14 @@ mod platform {
         Host {
             hostname: std::env::var("COMPUTERNAME").unwrap_or_default(),
             machine: std::env::consts::ARCH.into(),
-            mem_size_bytes: None,
+            mem_limit_bytes: None,
             mem_size_mb: None,
             mem_limit_mb: None,
             logical_cores: available_cores(),
             available_cores: available_cores(),
             physical_cores: None,
             sockets: None,
+            numa_nodes: 0,
             os_type: std::env::consts::OS.into(),
             os_name: std::env::consts::OS.into(),
             os_version: String::new(),
@@ -263,6 +195,12 @@ impl Host {
 /// `None` where it cannot be read.
 pub fn mem_size_mb() -> Option<i64> {
     Host::read().mem_size_mb
+}
+
+/// The memory this process may use in megabytes (`memLimitMB`), which a
+/// cgroup can hold below the machine's; `None` where it cannot be read.
+pub fn mem_limit_mb() -> Option<i64> {
+    Host::read().mem_limit_mb
 }
 
 #[cfg(test)]

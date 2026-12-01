@@ -96,8 +96,9 @@ def test_connection_status_lists_a_users_privileges(tmp_path: Any) -> None:
 
 @pytest.mark.backlog("RM-926")
 def test_host_info_extra_fields(rust_mongo: Any, mongod: Any) -> None:
-    """`hostInfo.extra` has the fields mongod's has on this platform (on
-    macOS `scheduler` is the one missing; on Linux all are)."""
+    """`hostInfo.extra` has the fields mongod's has on macOS (`scheduler` is
+    the one missing). Linux: `test_rm_926_host_info_linux.py`."""
+    only_on("darwin", why="scheduler is a macOS field")
     want = set(mongod.admin.command("hostInfo")["extra"])
     got = set(rust_mongo.admin.command("hostInfo")["extra"])
     assert got == want

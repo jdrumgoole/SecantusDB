@@ -79,7 +79,7 @@ pub mod ftdc;
 pub mod ftdc_file;
 pub mod handshake;
 mod hostinfo;
-pub use hostinfo::mem_size_mb;
+pub use hostinfo::mem_limit_mb;
 mod interrupt;
 mod lastop;
 mod list_catalog;
