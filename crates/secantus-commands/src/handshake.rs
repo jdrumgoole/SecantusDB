@@ -653,6 +653,14 @@ pub const BUILD_ARCH: &str = if cfg!(all(target_os = "macos", target_arch = "aar
     std::env::consts::ARCH
 };
 
+/// The build's `target_os` as mongod names it: `macOS` on macOS (mongod
+/// 8.2.11, measured 2026-12-01), where Rust says `macos`.
+const BUILD_OS: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    std::env::consts::OS
+};
+
 /// What `buildInfo` reports, without its `ok`: also the `buildinfo` of each
 /// `local.startup_log` record, as mongod writes both from one builder.
 pub fn build_info_document() -> Document {
@@ -660,7 +668,8 @@ pub fn build_info_document() -> Document {
     // THIS build: no source modules, no script engine, a Rust compiler, and
     // WiredTiger as the one storage engine. `maxBsonObjectSize` is an int64
     // here and an int32 in `hello`, as on mongod.
-    doc! {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut info = doc! {
         "version": SERVER_VERSION,
         "secantusVersion": env!("CARGO_PKG_VERSION"),
         "versionArray": SERVER_VERSION_ARRAY.iter().map(|n| Bson::Int32(*n)).collect::<Vec<_>>(),
@@ -679,14 +688,17 @@ pub fn build_info_document() -> Document {
             "cxxflags": "",
             "linkflags": "",
             "target_arch": BUILD_ARCH,
-            "target_os": std::env::consts::OS,
+            "target_os": BUILD_OS,
             "cppdefines": "",
         },
         "bits": 64_i32,
         "debug": cfg!(debug_assertions),
         "maxBsonObjectSize": Bson::Int64(i64::from(MAX_BSON_OBJECT_SIZE)),
-        "storageEngines": ["wiredTiger"],
-    }
+    };
+    #[cfg(target_os = "macos")]
+    info.insert("macOS", crate::hostinfo::macos_build_info());
+    info.insert("storageEngines", vec!["wiredTiger"]);
+    info
 }
 
 /// `maxAwaitTimeMS` as mongod reads it: any number, truncated toward zero.
