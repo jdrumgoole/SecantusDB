@@ -1502,63 +1502,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
       Backlog-ID: RM-688
-- [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
-      Since 2026-11-14 samples go to `diagnostic.data` in mongod's format
-      (RM-417), and since 2026-11-30 its periodic metadata is mongod
-      8.2.11's: whole at each file's first capture, then only what changed,
-      every `diagnosticDataCollectionMetadataCaptureFrequency` samples.
-      Since 2026-11-30 Linux also discards and counts the connections
-      whose client left before they were accepted, under
-      `pessimisticConnectivityCheckForAcceptedConnections`, and measures
-      the TCP listener's backlog depth as each accept starts. Open, probed
-      2026-11-30 on Linux arm64 mongod 8.2.11 (the `mongo:8.2.11` image):
-      - Linux mongod's FTDC `serverStatus` has a `tcmalloc` section, its
-        own allocator's counters, and this server's has none, on any
-        platform. With `diagnosticDataCollectionVerboseTCMalloc` on it
-        gains a per-CPU `tcmalloc.cpuCache`, as `serverStatus` with
-        `tcmalloc: 2` gives (`3` adds `formattedString`). This server does
-        not link tcmalloc, so it has no such counters to report.
-      - In `transportLayerStats` mongod lists its Unix domain socket
-        (`/tmp/mongodb-<port>.sock`) first, on Linux and macOS; this server
-        does not listen on one. mongod opens it by default, so building it
-        changes what every server start, the embedded ones included, puts
-        in `/tmp` (decided below).
-      **Decided (Joe, 2026-12-01):** (1) the socket is (a): listen by
-      default as mongod does, with its three options, the embedded servers
-      included. (2) tcmalloc is measured first: build a Linux test server
-      with Google's tcmalloc, compare it with mimalloc (speed, memory,
-      program size, build time) and bring Joe the numbers; the released
-      server's allocator does not change before that. Nothing else of this
-      item is left.
-      (1) *The Unix socket.* Measured on mongod 8.2.11: macOS and Linux
-      both make it mode 0700; on macOS it is logged before the TCP address
-      (`Listening on`, 23015), a clean stop removes it, a SIGKILL leaves
-      it and the next start on the port binds over the leftover. A client
-      over it is `anonymous unix socket:27017` to `whatsmyuri` (server on
-      29417). A prefix too long for a socket address stops startup (exit
-      100, 20558 "File name too long"). Each server killed on a fresh port
-      leaves a file: this Mac's `/tmp` held over 60 `mongodb-*.sock` files
-      (some may be live; their owners were not checked).
-      `--nounixsocket`, `--unixSocketPrefix` and `--filePermissions`
-      control it; none of their names appears in the MongoDB server's Rust
-      code. Size, from reading `crates/secantus-server/src/lib.rs`: the
-      request loop (`serve`) is already generic, but the listeners, the
-      accept loop, the kill registry, the disconnect check, and the peer
-      address and loopback checks use TCP types, so each needs a Unix
-      case, beside the options, the file's lifecycle and the FTDC entry.
-      Not prototyped; how mongod treats TLS, the localhost exception and
-      the connection limits on the socket is still to be probed.
-      (2) *`tcmalloc`.* Linux arm64 mongod 8.2.11 says `allocator:
-      "tcmalloc-google"` and fills the section from that allocator; this
-      server's `buildInfo` says `mimalloc`. A probe of that image with
-      `serverStatus` `tcmalloc: 2` gave no `cpuCache`, unlike the bullet
-      above (`usingPerCPUCaches: true`, `maxPerCPUCacheSizeBytes: 0` in
-      its default reply); why is not established, so re-probe before
-      building it. After the measurement the choice is to link tcmalloc
-      on Linux and report its counters, or to keep mimalloc and leave the
-      section out as a scope decision. Filling it from mimalloc's numbers
-      would be a stand-in.
-      Verify: none -- the socket is decided and not built (its gap tests come first), and tcmalloc waits on a measurement
+- [ ] **FTDC has no `tcmalloc` section, which Linux mongod's has.** Linux
+      mongod's FTDC `serverStatus` has a `tcmalloc` section, its own
+      allocator's counters, and this server's has none, on any platform:
+      mongod 8.2.11 says `allocator: "tcmalloc-google"` (Linux arm64, the
+      `mongo:8.2.11` image, 2026-11-30) and this server's `buildInfo` says
+      `mimalloc`. With `diagnosticDataCollectionVerboseTCMalloc` on mongod
+      is said to add a per-CPU `tcmalloc.cpuCache`, as `serverStatus` with
+      `tcmalloc: 2` gives (`3` adds `formattedString`); but a probe of that
+      image with `tcmalloc: 2` gave none (`usingPerCPUCaches: true`,
+      `maxPerCPUCacheSizeBytes: 0` in its default reply). Why is not
+      established, so re-probe before building it.
+      **Decided (Joe, 2026-12-01): measure first.** Build a Linux test
+      server with Google's tcmalloc, compare it with mimalloc (speed,
+      memory, program size, build time) and bring Joe the numbers; the
+      released server's allocator does not change before that. The choice
+      is then to link tcmalloc on Linux and report its counters, or to keep
+      mimalloc and leave the section out as a scope decision. Filling it
+      from mimalloc's numbers would be a stand-in.
+      Verify: none -- tcmalloc waits on a measurement, then on a decision for Joe
       Backlog-ID: RM-690
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep

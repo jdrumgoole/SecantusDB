@@ -34,8 +34,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use transport::UnixSocketOptions;
 use transport::{Conn, Listener, SocketFile};
+pub use transport::{UnixSocketError, UnixSocketOptions};
 
 use bson::{doc, Bson, Document};
 use secantus_commands::logbuf::{LogBuffer, LogEntry};

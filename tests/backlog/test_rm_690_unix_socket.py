@@ -117,7 +117,7 @@ def _both(run: Callable[[str], Any], want: Any) -> None:
     assert got == want
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_the_socket_serves_and_names_its_client() -> None:
     def run(kind: str) -> tuple:
         with _server(kind) as s:
@@ -129,7 +129,7 @@ def test_the_socket_serves_and_names_its_client() -> None:
     _both(run, (0o700, 1.0, UNIX_PEER, False))
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_the_socket_options() -> None:
     def run(kind: str) -> tuple:
         with _server(kind, "--filePermissions", "0777") as s:
@@ -140,7 +140,7 @@ def test_the_socket_options() -> None:
     _both(run, (0o777, False))
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_a_killed_servers_socket_is_bound_over() -> None:
     def run(kind: str) -> tuple:
         home = Path(tempfile.mkdtemp(prefix="sx", dir="/tmp"))
@@ -157,7 +157,7 @@ def test_a_killed_servers_socket_is_bound_over() -> None:
     _both(run, (True, UNIX_PEER, False))
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_the_localhost_exception_holds_over_the_socket() -> None:
     def run(kind: str) -> tuple:
         with _server(kind, "--auth") as s:
@@ -170,7 +170,7 @@ def test_the_localhost_exception_holds_over_the_socket() -> None:
     _both(run, (UNIX_PEER, 1.0, ("err", 13)))
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 def test_the_socket_is_listed_before_tcp() -> None:
     """In the log's `Listening on` lines, FTDC's `transportLayerStats` and
     `getCmdLineOpts`, whose path is each server's own."""
@@ -220,7 +220,7 @@ def _ftdc_listeners(client: Any) -> list:
     raise AssertionError("no FTDC sample")
 
 
-@pytest.mark.backlog("RM-690")
+@pytest.mark.backlog_fixed("RM-690")
 @pytest.mark.parametrize(
     ("value", "want"), [("777", 0o1411), ("-1", 0o7777), ("0o700", 2), ("abc", 2)]
 )
@@ -251,3 +251,34 @@ def _listening(port: int) -> bool:
     except OSError:
         return False
     return True
+
+
+@pytest.mark.backlog_fixed("RM-690")
+@pytest.mark.parametrize(
+    ("directory", "want"), [("missing", 1), ("read-only", 48), ("too-long", 100)]
+)
+def test_a_socket_that_cannot_be_made_stops_the_start(directory: str, want: int) -> None:
+    """The exit code, and for a directory that is not one mongod's message."""
+    if directory == "read-only" and os.geteuid() == 0:
+        pytest.skip("root may write to a read-only directory")
+
+    def run(kind: str) -> tuple:
+        home = Path(tempfile.mkdtemp(prefix="sx", dir="/tmp"))
+        prefix = home / ("p" * 100 if directory == "too-long" else "p")
+        if directory != "missing":
+            prefix.mkdir()
+        if directory == "read-only":
+            prefix.chmod(0o500)
+        server = Server(kind, home, _free_port(), ("--unixSocketPrefix", str(prefix)))
+        try:
+            code = server.proc.wait(timeout=30)
+            said = f"{prefix} must be a directory" in (home / "log").read_text()
+            return code, said
+        finally:
+            server.stop()
+            prefix.parent.chmod(0o700)
+            if prefix.exists():
+                prefix.chmod(0o700)
+            shutil.rmtree(home, ignore_errors=True)
+
+    _both(run, (want, directory == "missing"))

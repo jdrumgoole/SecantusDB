@@ -43,6 +43,7 @@ const UNIX_PEER: &str = "anonymous unix socket:27017";
 /// The Unix socket's file, removed when the server stops, as mongod
 /// removes its own. A killed server leaves it, and the next one on the port
 /// binds over it.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct SocketFile(PathBuf);
 
 impl SocketFile {
@@ -86,6 +87,38 @@ impl Listener {
     }
 }
 
+/// Why the Unix socket could not be listened on, and what mongod exits with
+/// then (8.2.11 on Linux, measured 2026-12-01): 100 for a path too long for
+/// a socket's address, else 48. `bind`'s error holds it.
+#[derive(Debug)]
+pub struct UnixSocketError {
+    path: PathBuf,
+    error: io::Error,
+}
+
+impl UnixSocketError {
+    pub fn exit_code(&self) -> u8 {
+        // The standard library checks the length, and says it this way.
+        match self.error.kind() {
+            io::ErrorKind::InvalidInput => 100,
+            _ => 48,
+        }
+    }
+
+    /// The one `bind` failed with, if it was the socket that failed.
+    pub fn of(error: &io::Error) -> Option<&UnixSocketError> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for UnixSocketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.error)
+    }
+}
+
+impl std::error::Error for UnixSocketError {}
+
 /// Listen on the Unix socket of the server on `port`, over any file a
 /// killed server left. Call it only once the TCP port is bound: a server
 /// that cannot have the port must not remove the socket of the one that
@@ -97,7 +130,10 @@ pub(crate) fn bind_unix(
 ) -> io::Result<(Listener, SocketFile)> {
     use std::os::unix::fs::PermissionsExt;
     let path = options.path(port);
-    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let named = |error: io::Error| {
+        let path = path.clone();
+        io::Error::new(error.kind(), UnixSocketError { path, error })
+    };
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(named(e)),
         _ => {}
@@ -107,7 +143,7 @@ pub(crate) fn bind_unix(
     let file = SocketFile(path.clone());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(options.permissions))
         .map_err(named)?;
-    listener.set_nonblocking(true)?;
+    listener.set_nonblocking(true).map_err(named)?;
     Ok((Listener::Unix(listener), file))
 }
 
