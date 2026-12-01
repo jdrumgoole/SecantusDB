@@ -382,6 +382,22 @@ These are explicit non-goals. Don't add them without a reason.
   as a set (`tests/mongod_reference.py::sort_type_lists`), as
   `test_wrong_type_lists_mongods_set_of_types` now does.
 
+- [ ] **A new connection waits for the listener's next poll: about 7 ms
+  before its first reply, where mongod answers in 0.3 ms.** The accept loop
+  (`crates/secantus-server/src/lib.rs::accept_loop`) polls non-blocking
+  listeners and sleeps `ACCEPT_POLL` (5 ms; about 6.7 ms on macOS) whenever
+  none had a connection, where mongod waits in its listener (ASIO's
+  `async_accept`) and accepts the moment one arrives. Measured 2026-12-01 on
+  this Mac, connect then `hello`, 30 connections each: release
+  `secantusd-mdb` p50 7.4 ms, mongod 8.2.11 0.3 ms; with the connection
+  already accepted the first `hello` takes 0.3 ms on both, so the time is
+  the accept, not the command. A client that opens a connection per
+  operation, or a pool growing under load, pays it on each. The fix is a
+  blocking wait on the listeners (`poll` over their descriptors, waking for
+  the housekeeping deadline and for `stop`), not a shorter sleep.
+  Backlog-ID: RM-960
+  Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
+
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
 
 - **AUTHORISED DIVERGENCE (Joe): Decimal128 transcendentals keep the
