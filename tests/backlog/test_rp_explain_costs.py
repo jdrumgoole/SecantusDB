@@ -42,6 +42,21 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and a table of ten rows a key and one of four, for the counts of
+# a class-constant join's scans (RP-1303).
+_CLASS_COUNTS = _ANALYSED + [
+    "create table m (a int, b text)",
+    "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+    "create table w (a int, b text)",
+    "insert into w select g % 5, 'w' || g from generate_series(1, 20) g",
+    "create table ix (a int, b text)",
+    "insert into ix select g % 100, 'v' || g from generate_series(1, 1000) g",
+    "create index ix_a on ix (a)",
+    "analyze m",
+    "analyze w",
+    "analyze ix",
+]
+
 # Those, and a table with a boolean column (RP-1547, RP-1550), or a second
 # one with no index (RP-1300, RP-1548, RP-1549).
 _BOOLEAN = _ANALYSED + [
@@ -6221,6 +6236,319 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a = 3)",
             "        Rows Removed by Filter: 999",
             "  ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Likewise (RP-1303): its scans counted over joined rows, rescanned,
+    # never run, through a bitmap or an index alone, and under an Aggregate.
+    "analyze of a class constant join over joined rows": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b as x, k.b as y"
+        " from e join k on e.a = k.a where e.a = 3 and k.b = 'zz'",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=0 loops=1)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'zz'::text)",
+            "        Rows Removed by Filter: 1",
+        ],
+    ),
+    "analyze of a class constant join never runs its inner side": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 5000",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=0 loops=1)",
+            "        Filter: (a = 5000)",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Index Scan using k_pkey on k (never executed)",
+            "        Index Cond: (a = 5000)",
+        ],
+    ),
+    "analyze of a class constant join never runs its inner side, json": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off, format json) select e.b"
+        " from e join k on e.a = k.a where e.a = 5000",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "Nested Loop",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Join Type": "Inner",\n'
+            '      "Actual Rows": 0,\n'
+            '      "Actual Loops": 1,\n'
+            '      "Inner Unique": false,\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Seq Scan",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Relation Name": "e",\n'
+            '          "Alias": "e",\n'
+            '          "Actual Rows": 0,\n'
+            '          "Actual Loops": 1,\n'
+            '          "Filter": "(a = 5000)",\n'
+            '          "Rows Removed by Filter": 1000\n'
+            "        },\n"
+            "        {\n"
+            '          "Node Type": "Index Only Scan",\n'
+            '          "Parent Relationship": "Inner",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Scan Direction": "Forward",\n'
+            '          "Index Name": "k_pkey",\n'
+            '          "Relation Name": "k",\n'
+            '          "Alias": "k",\n'
+            '          "Actual Rows": 0,\n'
+            '          "Actual Loops": 0,\n'
+            '          "Index Cond": "(a = 5000)",\n'
+            '          "Rows Removed by Index Recheck": 0,\n'
+            '          "Heap Fetches": 0\n'
+            "        }\n"
+            "      ]\n"
+            "    },\n"
+            '    "Triggers": [\n'
+            "    ]\n"
+            "  }\n"
+            "]",
+        ],
+    ),
+    "analyze of a class constant join through a materialize": (
+        "RP-1303",
+        _CLASS_COUNTS,
+        "explain (analyze, costs off, timing off, summary off) select m.b, w.b from m"
+        " join w on m.a = w.a where m.a = 3",
+        [
+            "Nested Loop (actual rows=400 loops=1)",
+            "  ->  Seq Scan on m (actual rows=100 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 900",
+            "  ->  Materialize (actual rows=4 loops=100)",
+            "        ->  Seq Scan on w (actual rows=4 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 16",
+        ],
+    ),
+    "analyze of a class constant join never runs its inner seq scan": (
+        "RP-1303",
+        _CLASS_COUNTS,
+        "explain (analyze, costs off, timing off, summary off) select m.b, w.b from m"
+        " join w on m.a = w.a where m.a = 3 and m.b < 'a'",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on m (actual rows=0 loops=1)",
+            "        Filter: ((b < 'a'::text) AND (a = 3))",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Seq Scan on w (never executed)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join over a bitmap scan's filter": (
+        "RP-1303",
+        _CLASS_COUNTS,
+        "explain (analyze, costs off, timing off, summary off) select ix.b, w.b from ix"
+        " join w on ix.a = w.a where ix.a = 3 and ix.b = 'v3'",
+        [
+            "Nested Loop (actual rows=4 loops=1)",
+            "  ->  Bitmap Heap Scan on ix (actual rows=1 loops=1)",
+            "        Recheck Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+            "        Rows Removed by Filter: 9",
+            "        Heap Blocks: exact=5",
+            "        ->  Bitmap Index Scan on ix_a (actual rows=10 loops=1)",
+            "              Index Cond: (a = 3)",
+            "  ->  Seq Scan on w (actual rows=4 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 16",
+        ],
+    ),
+    "analyze of a class constant join beside an expression filter": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 and length(k.b) > 5",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=0 loops=1)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (length(b) > 5)",
+            "        Rows Removed by Filter: 1",
+        ],
+    ),
+    "analyze of a class constant join under an aggregate": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select count(*) from e"
+        " join k on e.a = k.a where e.a = 3",
+        [
+            "Aggregate (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 999",
+            "        ->  Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+            "              Heap Fetches: 1",
+        ],
+    ),
+    "analyze of a class constant join, verbose": (
+        "RP-1303",
+        _ANALYSED,
+        "explain (analyze, verbose, costs off, timing off, summary off) select e.b, k.b"
+        " from e join k on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  Output: e.b, k.b",
+            "  ->  Seq Scan on public.e (actual rows=1 loops=1)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on public.k (actual rows=1 loops=1)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    # Found with it: a further equality on a side the class's constant
+    # makes unique (`relation_has_unique_index_for` reads both).
+    "a class constant join's further equality is inner unique, json": (
+        "RP-1574",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off, format json) select e.b,"
+        " k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "Nested Loop",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Join Type": "Inner",\n'
+            '      "Actual Rows": 1,\n'
+            '      "Actual Loops": 1,\n'
+            '      "Inner Unique": true,\n'
+            '      "Join Filter": "(e.b = k.b)",\n'
+            '      "Rows Removed by Join Filter": 0,\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Seq Scan",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Relation Name": "e",\n'
+            '          "Alias": "e",\n'
+            '          "Actual Rows": 1,\n'
+            '          "Actual Loops": 1,\n'
+            '          "Filter": "(a = 3)",\n'
+            '          "Rows Removed by Filter": 999\n'
+            "        },\n"
+            "        {\n"
+            '          "Node Type": "Index Scan",\n'
+            '          "Parent Relationship": "Inner",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Scan Direction": "Forward",\n'
+            '          "Index Name": "k_pkey",\n'
+            '          "Relation Name": "k",\n'
+            '          "Alias": "k",\n'
+            '          "Actual Rows": 1,\n'
+            '          "Actual Loops": 1,\n'
+            '          "Index Cond": "(a = 3)",\n'
+            '          "Rows Removed by Index Recheck": 0\n'
+            "        }\n"
+            "      ]\n"
+            "    },\n"
+            '    "Triggers": [\n'
+            "    ]\n"
+            "  }\n"
+            "]",
+        ],
+    ),
+    # Found with it, still open.
+    "analyze of a class constant join under a limit": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 limit 1",
+        [
+            "Limit (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 2",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a three-table class constant chain": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b, k2.b"
+        " from e join k on e.a = k.a join k k2 on k2.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 999",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2 (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join over a dead version": (
+        "RP-1572",
+        _ANALYSED + ["update k set a = 2003 where a = 3", "insert into k values (3, 'x')"],
+        "explain (analyze, costs off, timing off, summary off) select e.b from e join k"
+        " on e.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+            "        Heap Fetches: 2",
+        ],
+    ),
+    "a class constant join beside an inequality": (
+        "RP-1573",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where e.a = 3"
+        " and e.b < k.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside an inequality in its on": (
+        "RP-1573",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a and e.b < k.b"
+        " where e.a = 3",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k",
             "        Index Cond: (a = 3)",
         ],
     ),
@@ -19136,6 +19464,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1303",
+        "RP-1574",
         "RP-1302",
         "RP-1159",
         "RP-1301",
