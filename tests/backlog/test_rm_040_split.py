@@ -126,14 +126,15 @@ def test_connection_status_lists_a_users_privileges(tmp_path: Any) -> None:
     assert found == {"": (True, True), "system.js": (True, True)}
 
 
-@pytest.mark.backlog("RM-926")
+@pytest.mark.backlog_fixed("RM-926")
 def test_host_info_extra_fields(rust_mongo: Any, mongod: Any) -> None:
-    """`hostInfo.extra` has the fields mongod's has on macOS (`scheduler` is
-    the one missing). Linux: `test_rm_926_host_info_linux.py`."""
+    """`hostInfo.extra` has mongod 8.2.11's fields on macOS, in its order,
+    with its types and values (`scheduler`, the `kern.sched` sysctl, was
+    missing). Linux: `test_rm_926_host_info_linux.py`."""
     only_on("darwin", why="scheduler is a macOS field")
-    want = set(mongod.admin.command("hostInfo")["extra"])
-    got = set(rust_mongo.admin.command("hostInfo")["extra"])
-    assert got == want
+    want = mongod.admin.command("hostInfo")["extra"]
+    got = rust_mongo.admin.command("hostInfo")["extra"]
+    assert [(k, type(v), v) for k, v in got.items()] == [(k, type(v), v) for k, v in want.items()]
 
 
 @pytest.mark.backlog("RM-927")
