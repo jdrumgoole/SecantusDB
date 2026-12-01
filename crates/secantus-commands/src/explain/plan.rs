@@ -883,6 +883,15 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
             tagged.insert(l.clause);
         }
     }
+    // A scan that the branches of an `$or` share, or a merge over them:
+    // the tags are under the `$or` ([`or_tags`]).
+    let bounded = match access_of_plan(winner)? {
+        Node::IxScan(ix) => !ix.whole && !ix.no_bounds,
+        _ => true,
+    };
+    if tagged.is_empty() && bounded && parts.iter().any(|p| p.contains_key("$or")) {
+        return None;
+    }
     Some((index.clone(), tagged))
 }
 
@@ -890,7 +899,7 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// (`{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1` and `b_1`): which
 /// clause of `q.canonical` is the `$or`, and the index each of its branches
 /// was assigned -- mongod's index tags under the `OR`. `None` unless the
-/// query is a conjunction holding one `$or`, every branch is one predicate
+/// query is a conjunction, the plan shows which `$or` it reads, every branch is one predicate
 /// (or a conjunction of them), one of them
 /// on the leading field of exactly one scanned index. Another clause whose
 /// path a branch's index holds is pushed into that branch (mongod's
@@ -898,14 +907,20 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// predicates of one such clause are on the index.
 pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
+    let mut above: Vec<Document> = Vec::new();
     let inputs = loop {
         match node {
-            Node::Fetch { input, .. }
-            | Node::Sort { input, .. }
+            Node::Fetch { filter, input } => {
+                above.extend(filter.iter().flat_map(clauses));
+                node = input;
+            }
+            Node::Sort { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. } => node = input,
-            Node::Or(inputs) => break inputs,
+            Node::Or(inputs) | Node::SortMerge { inputs, .. } => break inputs.as_slice(),
+            // The branches share one scan.
+            Node::IxScan(_) => break std::slice::from_ref(node),
             _ => return None,
         }
     };
@@ -922,14 +937,26 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     if parts.len() < 2 {
         return None;
     }
-    let mut ors = parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.contains_key("$or"));
-    let (at, or) = ors.next()?;
-    if ors.next().is_some() {
-        return None;
-    }
+    let ors: Vec<usize> = (0..parts.len())
+        .filter(|i| parts[*i].contains_key("$or"))
+        .collect();
+    // Of several, the plan reads the one it does not recheck above the scans.
+    let at = match ors.as_slice() {
+        [one] => *one,
+        _ => {
+            let mut read = ors.into_iter().filter(|i| {
+                let mut c = parts[*i].clone();
+                sort_by_tags(&mut c);
+                !above.contains(&c)
+            });
+            let one = read.next()?;
+            if read.next().is_some() {
+                return None;
+            }
+            one
+        }
+    };
+    let or = &parts[at];
     let mut tags = Vec::new();
     let branches = or.get_array("$or").ok()?;
     for branch in branches {
@@ -978,7 +1005,7 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     // tag this does not model.
     let mut pushdowns = Vec::new();
     for (i, p) in parts.iter().enumerate() {
-        if i == at {
+        if i == at || p.contains_key("$or") {
             continue;
         }
         let mut dests = Vec::new();
@@ -1269,6 +1296,15 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
         }
     }
     assemble(rest.into_iter().map(|(_, c)| c).collect())
+}
+
+/// `sortUsingTags` over clauses no index is assigned: what is rechecked
+/// above an `OR` comes by path, and so do the children of each logical
+/// clause (measured 8.2.11, 2026-12-01: `{$or: [{a: 1}, {b: 2}], c: {$gt:
+/// 1}, e: {$lt: 9}}` rechecks `c` first, where the canonical order has `e`).
+fn sort_untagged(rest: &mut [Document]) {
+    rest.sort_by_key(secantus_core::residual_key);
+    rest.iter_mut().for_each(sort_by_tags);
 }
 
 /// `sortUsingTags` below the top: every `$and` / `$or` / `$nor` a residual
@@ -1633,7 +1669,7 @@ fn or_access_as(
     type Branch = (IxScan, bool, Document);
     let mut shared: Vec<(usize, Vec<Branch>)> = Vec::new();
     let mut own = Vec::new();
-    let mut rechecked = vec![false; outer.len()];
+    let mut rechecked: Vec<bool> = outer.iter().map(|c| c.contains_key("$or")).collect();
     for (branch_at, branch) in branches.iter().enumerate() {
         let doc = branch.as_document()?;
         let mut parts = clauses(doc);
@@ -1642,7 +1678,10 @@ fn or_access_as(
             .iter()
             .flat_map(|p| p.keys().filter(|k| !k.starts_with('$')).cloned())
             .collect();
-        parts.extend(outer.iter().cloned());
+        // Only predicates are pushed down: another `$or` beside this one is
+        // rechecked above it (measured 8.2.11, RM-894: `OR(a_1, b_1)` under
+        // a FETCH, with `a_1_c_1` and `b_1_c_1` there to take its `c`).
+        parts.extend(outer.iter().filter(|c| !c.contains_key("$or")).cloned());
         let combined = if outer.is_empty() {
             doc.clone()
         } else {
@@ -1728,19 +1767,26 @@ fn or_access_as(
             if !matches!(access.scan, Node::IxScan(_)) {
                 rechecked.iter_mut().for_each(|r| *r = true);
             }
+            // The branch's filter holds a logical clause with its children
+            // sorted as `residual` sorts them, so an outer `$or` is compared
+            // in that order too.
+            let sorted: Vec<Document> = outer
+                .iter()
+                .map(|c| {
+                    let mut c = c.clone();
+                    sort_by_tags(&mut c);
+                    c
+                })
+                .collect();
+            let is_outer = |c: &Document| outer.contains(c) || sorted.contains(c);
             for (k, clause) in outer.iter().enumerate() {
-                if left.contains(clause) {
+                if left.contains(clause) || left.contains(&sorted[k]) {
                     rechecked[k] = true;
                 }
             }
-            access.fetch_filter = access.fetch_filter.and_then(|f| {
-                assemble(
-                    clauses(&f)
-                        .into_iter()
-                        .filter(|c| !outer.contains(c))
-                        .collect(),
-                )
-            });
+            access.fetch_filter = access
+                .fetch_filter
+                .and_then(|f| assemble(clauses(&f).into_iter().filter(|c| !is_outer(c)).collect()));
         }
         let at = access
             .index
@@ -1954,6 +2000,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
         if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog, cluster) {
             let mut kept = kept.into_iter();
             rest.retain(|_| kept.next().unwrap_or(true));
+            sort_untagged(&mut rest);
             rest.extend(recheck);
             let sorted = matches!(scan, Node::SortMerge { .. });
             return Access {
@@ -2679,36 +2726,48 @@ fn index_plans(
     // branches' `a_1_b_1`, `d_1_b_1` and `c_1` over `d_1_b_1` alone).
     // mongod offers every combination of the branches' indexes
     // (`or_variants`).
+    // Each `$or` of several is read so in turn, the others rechecked as any
+    // clause beside it (measured 8.2.11, 2026-12-01: `{$and: [{$or: [{a:
+    // 1}, {b: 2}]}, {$or: [{c: 3}, {d: 4}]}]}` over the four fields' indexes
+    // tries a plan per `$or`, and never reads both in one).
+    // They come before the plans of one index (`PlanEnumerator` lists an
+    // `AND`'s subnodes first), so they win a tie (measured 8.2.11: `{$or:
+    // [{a: {$gte: 0}}, {b: {$gte: 0}}], c: {$gte: 0}}` where every document
+    // matches reads `a_1` and `b_1`, not `c_1`).
+    let mut ors = Vec::new();
     if parts.len() > 1 {
-        if let Some(at) = parts.iter().position(|p| p.contains_key("$or")) {
-            if let Ok(branches) = parts[at].get_array("$or") {
-                let rest: Vec<Document> = parts
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != at)
-                    .map(|(_, c)| c.clone())
-                    .collect();
-                for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
-                    let mut kept = kept.into_iter();
-                    let mut rest = rest.clone();
-                    rest.retain(|_| kept.next().unwrap_or(true));
-                    rest.extend(recheck);
-                    let sorted = matches!(scan, Node::SortMerge { .. });
-                    out.push((
-                        Access {
-                            scan,
-                            fetch_filter: assemble(rest),
-                            indexed: true,
-                            index: None,
-                            sorted,
-                            subplan: false,
-                        },
-                        None,
-                    ));
-                }
+        for (at, part) in parts.iter().enumerate() {
+            let Ok(branches) = part.get_array("$or") else {
+                continue;
+            };
+            let rest: Vec<Document> = parts
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != at)
+                .map(|(_, c)| c.clone())
+                .collect();
+            for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
+                let mut kept = kept.into_iter();
+                let mut rest = rest.clone();
+                rest.retain(|_| kept.next().unwrap_or(true));
+                sort_untagged(&mut rest);
+                rest.extend(recheck);
+                let sorted = matches!(scan, Node::SortMerge { .. });
+                ors.push((
+                    Access {
+                        scan,
+                        fetch_filter: assemble(rest),
+                        indexed: true,
+                        index: None,
+                        sorted,
+                        subplan: false,
+                    },
+                    None,
+                ));
             }
         }
     }
+    out.splice(0..0, ors);
     if sort_of(q).is_some() && !out.iter().any(|(a, _)| a.sorted) {
         out.extend(
             sort_walks(q, catalog, filter, false)
