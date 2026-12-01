@@ -497,6 +497,21 @@ pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
     if !due {
         return Ok(false);
     }
+    relock()
+}
+
+/// A yield a plan asks for whatever the clock says (`NEED_YIELD`): a
+/// forward scan of the oplog's, as it waits for the writes in flight. As at
+/// [`yield_point`], whose next yield is a period from this one, the
+/// operation checks for interrupt and takes its locks again.
+pub fn yield_now() -> Result<bool, MaxTimeMsExpired> {
+    YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+    relock()
+}
+
+/// Check for interrupt, and take the statement's locks again: false where
+/// it has none to take ([`no_yields`]).
+fn relock() -> Result<bool, MaxTimeMsExpired> {
     check_for_interrupt()?;
     let relock = YIELD_HOOK.with(|h| h.borrow().clone());
     if let Some(relock) = relock {

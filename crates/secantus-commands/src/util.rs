@@ -304,7 +304,9 @@ pub(crate) fn hint_is_known(
     // a hint: `ok` on a missing namespace, BadValue the moment the collection
     // exists, empty or not. The storage layer's `resolve_hint` has the same
     // guard.
-    if !storage.collection_exists(db, coll).unwrap_or(true) {
+    if !storage.collection_exists(db, coll).unwrap_or(true)
+        && !crate::stats_admin::has_stats(storage, db, coll)
+    {
         return true;
     }
     // A hidden index is no index to a hint, on a write as on a read.
@@ -786,6 +788,11 @@ pub(crate) fn truthy_number_or_bool(v: &Bson) -> Option<bool> {
 /// A numeric field of a reply, 0 when absent.
 pub(crate) fn as_i64_field(doc: &Document, field: &str) -> i64 {
     doc.get(field).and_then(as_i64).unwrap_or(0)
+}
+
+/// Whether `db.coll` is the oplog.
+pub(crate) fn is_oplog(db: &str, coll: &str) -> bool {
+    (db, coll) == ("local", "oplog.rs")
 }
 
 #[cfg(test)]

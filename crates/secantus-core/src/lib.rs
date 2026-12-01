@@ -76,6 +76,7 @@ mod group_spill;
 pub mod hashed;
 mod jsonschema;
 mod numeric;
+pub mod oplog_scan;
 pub mod order;
 mod paths;
 mod regexutil;

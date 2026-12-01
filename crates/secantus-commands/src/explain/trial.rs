@@ -512,6 +512,7 @@ impl<'a> Stage<'a> {
                 works: self.works,
                 advanced: self.returned,
                 need_time: self.need_time,
+                need_yield: 0,
                 eof: self.is_eof(),
                 seeks,
                 dups_tested,

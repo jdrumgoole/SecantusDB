@@ -89,6 +89,8 @@ struct Tally {
     eof_work: bool,
     /// Works past that one that found the stage at its end again.
     eof_again: i64,
+    /// The work that waited for the oplog's writes in flight.
+    need_yield: i64,
     keys: i64,
     docs: i64,
     seeks: i64,
@@ -252,6 +254,9 @@ struct Cx<'a> {
     /// How many more results the batch takes (0: as many as its bytes
     /// allow): what a FETCH may read ahead.
     want: usize,
+    /// The read is below a write, which may itself have deleted the
+    /// document a scan stopped at.
+    write: bool,
 }
 
 impl Cx<'_> {
@@ -691,6 +696,18 @@ struct CollScan {
     /// The far end's RecordId and whether it is inside, once the scan has
     /// started.
     far: Option<(Vec<u8>, bool)>,
+    /// A scan of the oplog that has not started.
+    oplog: Option<super::node::OplogScan>,
+    /// The last position a scan of the oplog may return.
+    last: Option<i64>,
+    /// The scan read past its far end, where nothing can follow it.
+    passed: bool,
+    /// How many documents the next read of the store takes.
+    chunk: usize,
+    /// `after` is a document the scan was given, not where it starts.
+    seen: bool,
+    /// Whether the collection is capped, once it has been looked up.
+    capped: std::cell::Cell<Option<bool>>,
     t: Tally,
 }
 
@@ -704,8 +721,92 @@ impl CollScan {
             end,
             range: None,
             far: None,
+            oplog: None,
+            last: None,
+            passed: false,
+            chunk: CHUNK,
+            seen: false,
+            capped: std::cell::Cell::new(None),
             t: Tally::default(),
         }
+    }
+
+    /// A scan of the oplog, as it starts: it waits for the writes in
+    /// flight, whichever way it reads, and a bounded one is positioned just
+    /// before its first entry. Its reads start small, as an index scan's do:
+    /// an entry may be as long as a transaction.
+    fn start_oplog(&mut self, cx: &Cx) -> Result<(), StorageError> {
+        let Some(scan) = self.oplog.take() else {
+            return Ok(());
+        };
+        cx.storage.wait_for_oplog_visibility();
+        if scan.waits {
+            // The wait is a yield of mongod's: one check for interrupt as it
+            // waits, and the yield's own (measured 8.2.11: three checks with
+            // the lock's, and `numYields: 1`).
+            secantus_core::deadline::check_for_interrupt().map_err(|_| out_of_time())?;
+            secantus_core::deadline::yield_now().map_err(|_| out_of_time())?;
+            self.t.own += 1;
+            self.t.need_yield += 1;
+        }
+        if let Some(min) = scan.min {
+            self.after = Some(RecordId::Long(min - 1));
+        }
+        self.last = scan.max;
+        self.chunk = match cx.want {
+            0 => FIRST_CHUNK,
+            want => want.min(FIRST_CHUNK),
+        };
+        Ok(())
+    }
+
+    /// Where the scan stopped must still be there for it to go on from in
+    /// a capped collection: what was deleted from its front may reach past
+    /// it, and the scan would pass over those documents unread. mongod ends
+    /// the cursor (measured 8.2.11, 2026-12-01: either way).
+    ///
+    /// Each read of the store is of its own snapshot, so this is asked
+    /// AFTER one, before what it read is used: a document that is still
+    /// there then was there when the read was made, and so was everything
+    /// after it. Asked only before, it would miss what was deleted between
+    /// the two.
+    fn check_position(
+        &self,
+        storage: &dyn Storage,
+        db: &str,
+        coll: &str,
+    ) -> Result<(), StorageError> {
+        let Some(after) = self
+            .after
+            .as_ref()
+            .filter(|_| self.seen && !self.t.eof_work)
+        else {
+            return Ok(());
+        };
+        let capped = match self.capped.get() {
+            Some(capped) => capped,
+            None => {
+                let capped = storage.collection_is_capped(db, coll)?;
+                self.capped.set(Some(capped));
+                capped
+            }
+        };
+        if !capped {
+            return Ok(());
+        }
+        let held = storage.records_by_id(db, coll, std::slice::from_ref(after))?;
+        if !matches!(held.as_deref(), Some([None])) {
+            return Ok(());
+        }
+        let at = after.as_long().unwrap_or_default();
+        Err(StorageError::WriteError {
+            code: 136,
+            errmsg: format!(
+                "CollectionScan died due to position in capped collection being deleted. \
+                 Last seen record id: RecordId({at})"
+            ),
+            exec: false,
+        })
     }
 
     /// Position a ranged scan on its near end, buffering the document at
@@ -742,6 +843,9 @@ impl CollScan {
 
     /// Whether the document at `rid` is past the far end of a ranged scan.
     fn past(&self, rid: &RecordId) -> bool {
+        if let (Some(last), RecordId::Long(at)) = (self.last, rid) {
+            return *at > last;
+        }
         let (Some((far, incl)), RecordId::Bytes(at)) = (&self.far, rid) else {
             return false;
         };
@@ -780,6 +884,7 @@ impl CollScan {
                 "a clustered scan of a collection keyed by no _id".into(),
             ));
         }
+        self.start_oplog(cx)?;
         loop {
             if self.buf.is_empty() {
                 if self.end {
@@ -789,13 +894,17 @@ impl CollScan {
                     cx.db,
                     cx.coll,
                     self.after.clone(),
-                    CHUNK,
+                    self.chunk,
                     self.backward,
                 )?
                 else {
                     return Err(StorageError::Internal("this store cannot stream".into()));
                 };
-                self.end = rows.len() < CHUNK;
+                if !cx.write {
+                    self.check_position(cx.storage, cx.db, cx.coll)?;
+                }
+                self.end = rows.len() < self.chunk;
+                self.chunk = (self.chunk * 2).min(CHUNK);
                 self.buf.extend(rows);
                 if self.buf.is_empty() {
                     return Ok(None);
@@ -803,15 +912,18 @@ impl CollScan {
             }
             let (rid, blob) = self.buf.pop_front().expect("a row is buffered");
             self.after = Some(rid.clone());
+            self.seen = true;
             cx.docs += 1;
             self.t.docs += 1;
-            self.t.own += 1;
             if self.past(&rid) {
-                // The first document past the end is read, and ends it.
+                // The first document past the end is read, and ends it: the
+                // one work finds the end (measured 8.2.11).
                 self.buf.clear();
                 self.end = true;
+                self.passed = true;
                 return Ok(None);
             }
+            self.t.own += 1;
             let keep = match &self.filter {
                 None => true,
                 Some(f) => cx.matches(&blob, f)?,
@@ -1339,6 +1451,31 @@ impl Stage {
         }
     }
 
+    /// The scan of the collection below read past its far end.
+    fn passed_end(&self) -> bool {
+        match self {
+            Stage::Coll(scan) => scan.passed,
+            Stage::Fetch { input, .. } | Stage::Skip { input, .. } => input.passed_end(),
+            _ => false,
+        }
+    }
+
+    /// The works a scan of the oplog below waited in.
+    fn waited(&self) -> i64 {
+        match self {
+            Stage::Coll(scan) => scan.t.need_yield,
+            Stage::Fetch { input, .. }
+            | Stage::Skip { input, .. }
+            | Stage::SortKeys { input, .. }
+            | Stage::SortDocs { input, .. } => input.waited(),
+            Stage::Point { .. }
+            | Stage::Ix(_)
+            | Stage::Near(_)
+            | Stage::Or { .. }
+            | Stage::Merge(_) => 0,
+        }
+    }
+
     /// mongod's `isEOF` for the stage: a scan, an OR or a SORT once a work
     /// found its end; a FETCH or a SKIP when its input is; a SORT_MERGE
     /// once every child is at its end and every head handed out.
@@ -1835,6 +1972,26 @@ impl Stage {
         None
     }
 
+    /// [`CollScan::check_position`] for every scan of the collection below.
+    fn check_position(
+        &self,
+        storage: &dyn Storage,
+        db: &str,
+        coll: &str,
+    ) -> Result<(), StorageError> {
+        let check = |s: &Stage| s.check_position(storage, db, coll);
+        match self {
+            Stage::Coll(scan) => scan.check_position(storage, db, coll),
+            Stage::Point { .. } | Stage::Ix(_) | Stage::Near(_) => Ok(()),
+            Stage::Fetch { input, .. }
+            | Stage::Skip { input, .. }
+            | Stage::SortKeys { input, .. }
+            | Stage::SortDocs { input, .. } => check(input),
+            Stage::Or { inputs, .. } => inputs.iter().try_for_each(check),
+            Stage::Merge(merge) => merge.inputs.iter().try_for_each(check),
+        }
+    }
+
     fn yield_children(&mut self) {
         match self {
             Stage::Point { .. } => {}
@@ -2027,6 +2184,7 @@ pub(crate) fn scan_reach(
         keys: 0,
         docs: 0,
         want: 0,
+        write: false,
     };
     let mut ended = false;
     for _ in 0..works {
@@ -2084,6 +2242,7 @@ fn stage_of(
             range: Some(range),
             backward,
             filter,
+            ..
         } => {
             // Below an OR the branch's own filter is the scan's.
             let filter = command.cloned().or_else(|| filter.clone());
@@ -2091,11 +2250,13 @@ fn stage_of(
             scan.range = Some(range.clone());
             Some(Stage::Coll(scan))
         }
-        Node::CollScan { backward, .. } => Some(Stage::Coll(CollScan::new(
-            *backward,
-            command.cloned(),
-            false,
-        ))),
+        Node::CollScan {
+            backward, oplog, ..
+        } => {
+            let mut scan = CollScan::new(*backward, command.cloned(), false);
+            scan.oplog = *oplog;
+            Some(Stage::Coll(scan))
+        }
         Node::Fetch { filter, input } => {
             let Some(input) = stage_of(input, None, opts, false)? else {
                 return Ok(None);
@@ -2762,6 +2923,7 @@ impl Stream {
             keys: self.keys,
             docs: self.docs,
             want: 0,
+            write: self.write,
         };
         let mut out = Vec::new();
         let mut bytes = 0usize;
@@ -2824,6 +2986,7 @@ impl Stream {
         // A `getMore` restores the plan its last batch saved.
         if !self.first {
             self.yields.restored += 1;
+            self.restore(storage)?;
         }
         let out = self.batch(storage, want, max_bytes, false);
         // A batch that leaves the cursor open saves the plan for the next
@@ -2884,7 +3047,44 @@ impl Stream {
         want: usize,
         max_bytes: usize,
     ) -> Result<Batch, StorageError> {
+        self.restore(storage)?;
         self.batch(storage, want, max_bytes, true)
+    }
+
+    /// Restore the plan for another batch, which fails before it returns
+    /// anything, a document held over from the last one included, when a
+    /// scan cannot go on ([`CollScan::check_position`]).
+    fn restore(&self, storage: &dyn Storage) -> Result<(), StorageError> {
+        if self.done {
+            return Ok(());
+        }
+        self.root.check_position(storage, &self.db, &self.coll)
+    }
+
+    /// Whether the collection scan read past its far end: a tailable one
+    /// has nothing to wait for then.
+    pub(crate) fn passed_end(&self) -> bool {
+        self.root.passed_end()
+    }
+
+    /// Run the plan, as `explain` does, until it has returned `upto`
+    /// results (`None`: to its end), keeping none of them: how many there
+    /// were.
+    pub(crate) fn run(
+        &mut self,
+        storage: &dyn Storage,
+        upto: Option<usize>,
+    ) -> Result<usize, StorageError> {
+        let mut n = 0;
+        while upto.is_none_or(|u| n < u) {
+            let want = upto.map_or(CHUNK, |u| (u - n).min(CHUNK));
+            let batch = self.batch(storage, want, usize::MAX, false)?;
+            n += batch.docs.len();
+            if batch.exhausted {
+                break;
+            }
+        }
+        Ok(n)
     }
 
     /// mongod's trial of the plan against the others that could answer the
@@ -3193,13 +3393,36 @@ impl Stream {
 
     /// What each stage of `plan` did, yielding `y` times.
     pub(crate) fn report_with(&self, plan: &Node, y: Yields) -> Option<Report> {
-        self.top(plan, y, false, false)
+        let mut out = self.top(plan, y, false, false)?;
+        self.waited(&mut out.stats);
+        Some(out)
+    }
+
+    /// The work a scan of the oplog waited in, which was a work of each
+    /// stage above it too and which none of them returned from
+    /// (`NEED_YIELD`). There is one scan below them all.
+    fn waited(&self, stats: &mut Stats) {
+        let n = self.root.waited();
+        let mut at = (n > 0).then_some(stats);
+        while let Some(stage) = at {
+            if let Some(w) = stage.work.as_mut() {
+                w.need_yield += n;
+                w.need_time -= n;
+            }
+            at = stage.children.first_mut();
+        }
     }
 
     /// A `count`'s run: its COUNT stage over the stream's, which counted
     /// `counted` after the results it skipped. The COUNT works once more when
     /// it reaches its limit, finding itself at its end (measured 8.2.11).
     pub(crate) fn count_stats(&self, plan: &Node, counted: i64) -> Option<Document> {
+        let stats = self.count_run(plan, counted)?;
+        Some(exec_stats_doc(plan, &stats))
+    }
+
+    /// [`Self::count_stats`], as the stages counted it.
+    pub(crate) fn count_run(&self, plan: &Node, counted: i64) -> Option<Stats> {
         let Node::Count(input) = plan else {
             return None;
         };
@@ -3209,7 +3432,7 @@ impl Stream {
         let mut extra = Document::new();
         extra.insert("nCounted", num(counted));
         extra.insert("nSkipped", num(skipped));
-        let stats = Stats {
+        let mut stats = Stats {
             n_returned: 0,
             keys: 0,
             docs: 0,
@@ -3225,7 +3448,8 @@ impl Stream {
                 c.millis,
             )),
         };
-        Some(exec_stats_doc(plan, &stats))
+        self.waited(&mut stats);
+        Some(stats)
     }
 
     /// The stages the stream runs for those above the plan's first FETCH or
@@ -3311,7 +3535,8 @@ pub(crate) struct Report {
 }
 
 /// mongod's `CommonStats` for a stage: every work advanced, needed more
-/// time, or returned EOF (no work here waits to yield).
+/// time, or returned EOF (the one that waits is told apart after:
+/// [`Stream::waited`]).
 fn work_counts(
     works: i64,
     advanced: i64,
@@ -3325,6 +3550,7 @@ fn work_counts(
         works,
         advanced,
         need_time: works - advanced - i64::from(eof_work) - t.eof_again,
+        need_yield: 0,
         eof,
         seeks: t.seeks,
         dups_tested: t.dups_tested,
@@ -3875,4 +4101,169 @@ fn key_document(entry: &EntryKey, blob: &[u8]) -> Result<Document, StorageError>
         out.insert(field.clone(), value);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod capped_position_tests {
+    use super::*;
+    use crate::storage::UpdateOutcome;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// A capped collection of documents 1 to 600, whose second read finds
+    /// the first 300 deleted since the scan last looked.
+    struct Truncated {
+        rows: Mutex<BTreeMap<i64, Vec<u8>>>,
+        reads: Mutex<usize>,
+    }
+
+    impl Truncated {
+        fn new() -> Truncated {
+            let row = |i: i64| (i, bson::to_vec(&doc! { "_id": i }).expect("encodable"));
+            Truncated {
+                rows: Mutex::new((1..=600).map(row).collect()),
+                reads: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Storage for Truncated {
+        fn collection_is_capped(&self, _: &str, _: &str) -> Result<bool, StorageError> {
+            Ok(true)
+        }
+        fn records_after(
+            &self,
+            _: &str,
+            _: &str,
+            after: Option<RecordId>,
+            max: usize,
+            _backward: bool,
+        ) -> Result<Option<crate::storage::Records>, StorageError> {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            let mut rows = self.rows.lock().unwrap();
+            if *reads == 2 {
+                rows.retain(|at, _| *at > 300);
+            }
+            let from = after.and_then(|a| a.as_long()).unwrap_or(0) + 1;
+            let found = rows.range(from..).take(max);
+            Ok(Some(
+                found
+                    .map(|(at, b)| (RecordId::Long(*at), b.clone()))
+                    .collect(),
+            ))
+        }
+        fn records_by_id(
+            &self,
+            _: &str,
+            _: &str,
+            rids: &[RecordId],
+        ) -> Result<Option<Vec<Option<Vec<u8>>>>, StorageError> {
+            let rows = self.rows.lock().unwrap();
+            let get = |r: &RecordId| rows.get(&r.as_long()?).cloned();
+            Ok(Some(rids.iter().map(get).collect()))
+        }
+        fn find(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Document,
+            _: Option<&Document>,
+            _: Option<crate::storage::RawHint<'_>>,
+        ) -> Result<Vec<Vec<u8>>, StorageError> {
+            unreachable!("the stream reads records")
+        }
+        fn insert(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<Vec<u8>>,
+            _: bool,
+        ) -> Result<(usize, Vec<Document>), StorageError> {
+            unreachable!("the stream reads records")
+        }
+        fn update_matching(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Document,
+            _: &Document,
+            _: bool,
+            _: bool,
+        ) -> Result<UpdateOutcome, StorageError> {
+            unreachable!("the stream reads records")
+        }
+        fn delete_matching(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Document,
+            _: usize,
+        ) -> Result<usize, StorageError> {
+            unreachable!("the stream reads records")
+        }
+        fn count_matching(&self, _: &str, _: &str, _: &Document) -> Result<usize, StorageError> {
+            unreachable!("the stream reads records")
+        }
+    }
+
+    fn scan() -> Stream {
+        let plan = Node::CollScan {
+            filter: None,
+            backward: false,
+            range: None,
+            oplog: None,
+        };
+        Stream::of_plan(&plan, "db", "c", &Document::new(), &Vars::new())
+            .expect("no error")
+            .expect("a collection scan streams")
+    }
+
+    fn lost_at(result: Result<Batch, StorageError>) -> Option<String> {
+        match result {
+            Err(StorageError::WriteError {
+                code: 136, errmsg, ..
+            }) => Some(errmsg),
+            _ => None,
+        }
+    }
+
+    /// Deleted after the `getMore` found its position there, and before it
+    /// read on.
+    #[test]
+    fn a_position_lost_as_a_batch_reads_on_is_found() {
+        let store = Truncated::new();
+        let mut stream = scan();
+        let first = stream.next_batch(&store, 2, usize::MAX).expect("a batch");
+        assert_eq!(first.docs.len(), 2);
+        let why = lost_at(stream.next_batch(&store, 2, usize::MAX));
+        assert!(why.is_some_and(|w| w.ends_with("RecordId(2)")));
+    }
+
+    /// Deleted between two reads of the store that fill one batch.
+    #[test]
+    fn a_position_lost_within_a_batch_is_found() {
+        let store = Truncated::new();
+        let why = lost_at(scan().next_batch(&store, 0, usize::MAX));
+        assert!(why.is_some_and(|w| w.ends_with(&format!("RecordId({CHUNK})"))));
+    }
+
+    /// A write may have deleted the document its scan stopped at.
+    #[test]
+    fn a_write_reads_on_past_what_it_deleted() {
+        let store = Truncated::new();
+        let mut stream = scan();
+        stream.for_write();
+        let mut read = 0;
+        loop {
+            let (batch, error) = stream.pull_for_write(&store, 0, usize::MAX, false);
+            assert!(error.is_none());
+            let batch = batch.expect("a batch");
+            read += batch.docs.len();
+            if batch.exhausted {
+                break;
+            }
+        }
+        assert_eq!(read, CHUNK + 300);
+    }
 }

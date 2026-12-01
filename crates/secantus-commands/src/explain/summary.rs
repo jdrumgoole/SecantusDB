@@ -271,7 +271,7 @@ fn plan_info_with(
         }
         _ => None,
     };
-    if !storage.collection_exists(db, &s.coll).unwrap_or(false) {
+    if !crate::stats_admin::has_stats(storage, db, &s.coll) {
         out.summary = Some("EOF".to_string());
         return out;
     }
@@ -421,6 +421,7 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         wanted: None,
         sbe: false,
         implies: &implies,
+        oplog: plan::OplogRead::of(db, &s.coll, s.tailable),
         trial: None,
     };
     Some(match &s.kind {

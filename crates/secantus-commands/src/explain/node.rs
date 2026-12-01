@@ -231,12 +231,27 @@ pub(crate) struct RidRange {
     pub max_incl: bool,
 }
 
+/// What a scan of `local.oplog.rs` does that no other collection's does
+/// (measured 8.2.11, 2026-12-01, RM-1048).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OplogScan {
+    /// Where the filter's `ts` comparisons start and stop a forward scan
+    /// (`secantus_core::oplog_scan`). The scan still runs the whole filter.
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    /// Its first work waits for the writes in flight to be visible, which
+    /// it counts as a yield: a forward scan's that is not tailable.
+    pub waits: bool,
+}
+
 /// A stage of the plan.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
     CollScan {
         filter: Option<Document>,
         backward: bool,
+        /// A scan of the oplog.
+        oplog: Option<OplogScan>,
         /// A clustered collection's scan between two `_id`s: mongod names
         /// it CLUSTERED_IXSCAN.
         range: Option<RidRange>,
@@ -342,6 +357,8 @@ pub(crate) struct WorkCounts {
     pub works: i64,
     pub advanced: i64,
     pub need_time: i64,
+    /// Works that waited (`NEED_YIELD`): only a scan of the oplog's first.
+    pub need_yield: i64,
     pub eof: bool,
     pub seeks: i64,
     pub dups_tested: i64,
@@ -405,7 +422,7 @@ impl Node {
                 out.insert("works", num(w.works));
                 out.insert("advanced", num(w.advanced));
                 out.insert("needTime", num(w.need_time));
-                out.insert("needYield", 0_i32);
+                out.insert("needYield", num(w.need_yield));
                 out.insert("saveState", num(w.saved));
                 out.insert("restoreState", num(w.restored));
                 out.insert("isEOF", i32::from(w.eof));
@@ -434,6 +451,7 @@ impl Node {
                 filter,
                 backward,
                 range,
+                oplog,
             } => {
                 out.insert(
                     "stage",
@@ -455,6 +473,14 @@ impl Node {
                     }
                     if r.max != Bson::MaxKey {
                         out.insert("maxRecord", r.max.clone());
+                    }
+                }
+                if let Some(scan) = oplog {
+                    if let Some(min) = scan.min {
+                        out.insert("minRecord", Bson::Int64(min));
+                    }
+                    if let Some(max) = scan.max {
+                        out.insert("maxRecord", Bson::Int64(max));
                     }
                 }
                 if let Some(s) = stats {

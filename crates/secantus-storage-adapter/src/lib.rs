@@ -465,6 +465,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.notify_oplog_waiters();
     }
 
+    fn wait_for_oplog_visibility(&self) {
+        self.inner.wait_for_oplog_visibility();
+    }
+
     fn oplog_tail_seq(&self) -> i64 {
         // The change-stream OPEN position (this trait method's only caller
         // is the open-seeding path): sync mode, the visible tail — the
