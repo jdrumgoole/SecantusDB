@@ -1362,17 +1362,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **`dbCheck`'s `extraIndexKeysCheck` hashes a decimal key mongod's
-      batch skips.** For a `Decimal128` between 2**53 and 2**55 with a
-      fraction (`9007199254740993.5`, in `maxDocsPerBatch: 1` batches among
-      other decimals), mongod 8.2.11 records the batch's
-      bounds as the lossy decoding of its key (`9007199254740992.5`, as this
-      server does) and hashes no key in it (the MD5 of nothing); this server
-      hashes the document's key. Whether mongod's decoder or its re-seek
-      from the decoded bound drops the key was not measured. Found
-      2026-11-29 working RM-838.
-      Verify: tests/backlog/test_rm_db_check_decimal_batch.py::test_a_fraction_past_two_to_the_53_hashes_as_mongod
-      Backlog-ID: RM-892
 - [ ] **A `$lookup` behind a query under a collation is explained as a
       classic stage.** mongod 8.2.11 explains a `$lookup` under the
       command's collation as SBE with a `$match`, `$limit`, `$skip` or
