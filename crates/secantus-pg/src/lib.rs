@@ -49688,11 +49688,12 @@ impl PgHandler {
                             Some(cleared.clone())
                         } else {
                             self.joined_sort_select(&cleared)
+                                .or_else(|| self.class_join_order(&cleared, None).map(|o| o.select))
                         };
                         let fixed = self.join_select_implied_estimate(&cleared).is_some()
                             || self.join_select_left_implied(&cleared).is_some()
                             || joined.as_ref().is_some_and(|s| {
-                                self.joined_implied_estimate(s).is_some()
+                                self.class_join(s, false).is_some()
                                     || self.joined_left_implied(s).is_some()
                             });
                         fixed.then(|| {
@@ -49721,7 +49722,18 @@ impl PgHandler {
                 // no Sort either (RP-1172): its pathkey is redundant, so the
                 // Sort is lifted off and the join priced as it is without
                 // one, the column a resjunk entry of its target list.
+                // Over a class-constant join's own keys (RP-1320), the Sort
+                // is put back on the key PostgreSQL sorts on, or the plan
+                // is the merge join in that order.
                 let mut merge_ordered: Option<&str> = None;
+                let mut class_sort_key: Option<String> = None;
+                // The Limit lifted off the join, its offset and count.
+                let limited = match inner.as_ref() {
+                    Statement::Select(sel) if limit_lifted.is_some() => {
+                        Some((sel.offset, sel.limit.map_or(0, |n| n.max(1))))
+                    }
+                    _ => None,
+                };
                 let mut order_redundant = false;
                 let joined_sort = match stmt {
                     Statement::Select(sel)
@@ -49739,6 +49751,12 @@ impl PgHandler {
                                 let (s, suffix) = self.joined_merge_order_select(sel)?;
                                 merge_ordered = Some(suffix);
                                 Some(s)
+                            })
+                            .or_else(|| {
+                                let order = self.class_join_order(sel, limited)?;
+                                merge_ordered = order.merged;
+                                class_sort_key = Some(order.sort_key);
+                                Some(order.select)
                             })
                     }
                     _ => None,
@@ -49806,64 +49824,32 @@ impl PgHandler {
                 // The same, planned as joined rows (RP-376): a Nested Loop
                 // of the two filtered scans, a side read through its index
                 // where `set_cheapest` keeps that path.
+                // Its hash or merge join on the ON's further equalities
+                // where that is cheaper (RP-1320).
+                // The same under a plain Aggregate (RP-1104): the join
+                // planned as its select's, AGG_PLAIN over it.
                 if tree.name == "Hash Join" {
                     if let Statement::Select(sel) = stmt {
                         let sel = joined_sort.as_ref().unwrap_or(sel);
-                        // An ON's further equalities are its Join Filter
-                        // (RP-1138). Under VERBOSE their loop's lists and
-                        // `Inner Unique` are not modelled.
-                        if let Some((plan, a, b, join, implied, from, indexes, further)) = self
-                            .joined_implied_estimate(sel)
-                            .filter(|est| est.7.is_empty() || !options.verbose)
-                        {
-                            explain::implied_nest_loop(&mut tree, &implied, &from);
-                            if !further.is_empty() {
-                                let text = explain::class_join_filter(&further, plan.b_outer);
-                                tree.details.insert(0, ("Join Filter".into(), text));
-                            }
-                            explain::price_nest_loop(&mut tree, &plan, a, b, join);
-                            tree.inner_unique = self.class_join_unique(sel, plan.b_outer);
-                            // Outer then inner, as the scans now sit.
-                            let [a_index, b_index] = indexes;
-                            let in_order = if plan.b_outer {
-                                [b_index, a_index]
-                            } else {
-                                [a_index, b_index]
-                            };
-                            explain::name_scan_indexes(&mut tree, &in_order);
+                        if let Some(class) = self.class_join(sel, merge_ordered.is_some()) {
+                            let unique = self.class_join_unique(sel, class.b_outer());
+                            explain::draw_class_join(&mut tree, &class, unique);
                         }
                     }
                 }
-                // The same under a plain Aggregate (RP-1104): the join
-                // planned as its select's, AGG_PLAIN over its Nested Loop.
                 if tree.name == "Aggregate"
                     && tree.details.is_empty()
                     && tree.children.len() == 1
                     && tree.children[0].name == "Hash Join"
                 {
                     if let Statement::Aggregate(agg) = stmt {
-                        if let Some((plan, a, b, join, implied, from, indexes, further)) =
-                            PgHandler::aggregate_join_select(agg)
-                                .and_then(|sel| self.joined_implied_estimate(&sel))
-                                .filter(|est| est.7.is_empty() || !options.verbose)
-                        {
-                            let loop_ = &mut tree.children[0];
-                            explain::implied_nest_loop(loop_, &implied, &from);
-                            if !further.is_empty() {
-                                let text = explain::class_join_filter(&further, plan.b_outer);
-                                loop_.details.insert(0, ("Join Filter".into(), text));
-                            }
-                            explain::price_nest_loop(loop_, &plan, a, b, join);
-                            loop_.inner_unique = PgHandler::aggregate_join_select(agg)
-                                .is_some_and(|sel| self.class_join_unique(&sel, plan.b_outer));
-                            let [a_index, b_index] = indexes;
-                            let in_order = if plan.b_outer {
-                                [b_index, a_index]
-                            } else {
-                                [a_index, b_index]
-                            };
-                            explain::name_scan_indexes(loop_, &in_order);
-                            tree.estimate = scan_estimate::plain_agg_estimate(join, &agg.items);
+                        let class = PgHandler::aggregate_join_select(agg)
+                            .and_then(|sel| Some((self.class_join(&sel, false)?, sel)));
+                        if let Some((class, sel)) = class {
+                            let unique = self.class_join_unique(&sel, class.b_outer());
+                            explain::draw_class_join(&mut tree.children[0], &class, unique);
+                            tree.estimate =
+                                scan_estimate::plain_agg_estimate(class.join, &agg.items);
                         }
                     }
                 }
@@ -50145,14 +50131,19 @@ impl PgHandler {
                     } else {
                         tree.estimate
                     };
+                    // The ORDER BY of a class-constant join was weighed
+                    // under the Limit, its merge join beside the Sort
+                    // (`class_join_order`, RP-1320).
+                    let class_ordered = class_sort_key.is_some();
                     let whole = |j: &scan_estimate::Estimate| {
-                        if sorted {
+                        if sorted || class_ordered {
                             tree.estimate.is_some()
                         } else {
                             count == 0 || (count + offset) as f64 >= j.2
                         }
                     };
-                    match join.filter(|j| merge_ordered.is_none() && whole(j)) {
+                    let drawn = class_ordered || merge_ordered.is_none();
+                    match join.filter(|j| drawn && whole(j)) {
                         Some(join) => {
                             let mut input = join;
                             if sorted {
@@ -51144,7 +51135,18 @@ impl PgHandler {
                     &options.scan_or_arms,
                     &index_columns,
                 );
-                explain::attach_sort_keys(&mut tree, &options.sort_keys);
+                // A class-constant join's Sort is on its class's member of
+                // the target list (RP-1320).
+                let mut verbose_join = options.verbose_join.clone();
+                match class_sort_key.map(|key| vec![key]) {
+                    Some(keys) => {
+                        if let Some(v) = &mut verbose_join {
+                            v.sort_keys.clone_from(&keys);
+                        }
+                        explain::attach_sort_keys(&mut tree, &Some(keys));
+                    }
+                    None => explain::attach_sort_keys(&mut tree, &options.sort_keys),
+                }
                 explain::attach_series_scan(&mut tree, &options.series_scan);
                 explain::attach_function_scan(&mut tree, &options.function_scan);
                 if let (Some(shown), Some(call)) =
@@ -51320,7 +51322,7 @@ impl PgHandler {
                 );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
                 explain::attach_verbose(&mut tree, &options.verbose_scan);
-                explain::attach_verbose_join(&mut tree, &options.verbose_join);
+                explain::attach_verbose_join(&mut tree, &verbose_join);
                 explain::attach_verbose_chain(&mut tree, &options.verbose_chain);
                 explain::attach_verbose_nested_join(&mut tree, &options.verbose_nested);
                 explain::attach_scan_filters(&mut tree, &class_filters, options.verbose);
@@ -51469,8 +51471,17 @@ impl PgHandler {
                     // A join's children: their rows, loops and counters
                     // (RP-386). Under the narrow path's Sort (RP-1056), or
                     // one over joined rows (RP-1119), the join returned
-                    // every row the Sort did.
-                    let joined_sort = self.joined_sort_select(sel);
+                    // every row the Sort did; a class-constant join's too,
+                    // which may be the merge join in that order instead
+                    // (RP-1320), counted in ascending order alone.
+                    let class_order = self.class_join_order(sel, None);
+                    let merged = class_order
+                        .as_ref()
+                        .filter(|o| o.merged == Some(""))
+                        .map(|o| o.select.clone());
+                    let joined_sort = self
+                        .joined_sort_select(sel)
+                        .or_else(|| class_order.filter(|o| o.merged.is_none()).map(|o| o.select));
                     if tree.name == "Sort"
                         && tree.children.len() == 1
                         && (sel.join.is_some() || joined_sort.is_some())
@@ -51489,10 +51500,10 @@ impl PgHandler {
                         if sel.join.is_none() && joined_sort.is_none() {
                             self.analyze_plain_sort(&mut tree, sel, rows);
                         }
-                        let redundant = self.joined_redundant_order_select(sel);
+                        let unsorted = self.joined_redundant_order_select(sel).or(merged);
                         self.analyze_join_children(
                             &mut tree,
-                            redundant.as_ref().unwrap_or(sel),
+                            unsorted.as_ref().unwrap_or(sel),
                             rows,
                         );
                     }

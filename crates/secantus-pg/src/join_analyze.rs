@@ -1049,6 +1049,11 @@ impl PgHandler {
         let (outer_table, outer_alias) = filtered_seq_scan(&tree.children[0])?;
         let (outer_key, inner_key, read, (_, _, plan_rows, plan_width)) = match top {
             Some(_) => {
+                // A class-constant join this server did not draw as one
+                // prints every ON equality (RP-1320).
+                if crate::explain::split_conjuncts(&tree.details[0].1).len() != 1 {
+                    return None;
+                }
                 let estimate = hash.children[0].estimate?;
                 let (o, i, r) = self.hash_join_reads(sel, &outer_alias, &inner_alias)?;
                 (o, i, r, estimate)
@@ -1742,7 +1747,10 @@ impl PgHandler {
         if scan.details.is_empty() {
             return Some((docs, read));
         }
-        let filter = self.join_leaf_scan_filter(sel, alias)?;
+        let filter = match self.class_scan_filter(sel, alias) {
+            Some(filter) => filter,
+            None => self.join_leaf_scan_filter(sel, alias)?,
+        };
         // A Filter the plan prints must be a filter this found.
         if filter.is_empty() {
             return None;
@@ -1998,6 +2006,7 @@ impl PgHandler {
             Statement::Select(sel) => {
                 let cleared = if tree.name == "Sort" {
                     self.joined_sort_select(sel)
+                        .or_else(|| self.class_join_order(sel, None).map(|o| o.select))
                 } else {
                     self.joined_redundant_order_select(sel)
                 };
