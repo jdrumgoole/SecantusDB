@@ -928,14 +928,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A contested query's `$expr` is not run where another predicate fails.** mongod 8.2.11 runs the
-      `$expr` of `{a: 1, b: {$gt: 2}, $expr}` on a document `a`'s index gave
-      whose `b` fails, so one it fails on stops an update or a delete of many
-      part-way (160 updated, code 14); this server's FETCH tests `b` first and
-      writes all 400. A `find`, `count` and `distinct` answer too, where
-      mongod's fail. Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_is_run_on_documents_another_predicate_leaves_out
-      Backlog-ID: RM-936
 - [ ] **A trial does not fail when its `$expr` does.** mongod 8.2.11's trial
       reads on past the first match, and fails the command when every plan
       fails (`error while multiplanner was selecting best plan :: caused by
@@ -943,6 +935,11 @@ These are explicit non-goals. Don't add them without a reason.
       fails for no match (`exec::Env::evaluate`): a write of one updates
       document 3, a write of many over an `$or` writes a document first,
       and a read's error has its executor's prefix. Measured 2026-11-30.
+      Over `a_1` and `b_1`, a find sorted by `b` answers too, and over
+      `{a: 1, b: 1}` so do reads and writes of `{a: 1, $or: [{b: {$gt: 2},
+      $expr}, {b: 77}]}`, where mongod's trial fails (measured 2026-12-01,
+      RM-936: the 39 of 1,062 replies compared that still differ are all ones
+      whose trial fails on mongod).
       Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_that_fails_in_the_trial_fails_a_write_of_one
       Backlog-ID: RM-937
 - [ ] **A time-series read beside an index of its own names that index.** For

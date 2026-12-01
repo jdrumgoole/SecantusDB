@@ -82,16 +82,99 @@ def _failing_expr_write(client: Any, bad: int, many: bool) -> Any:
         client.drop_database(db.name)
 
 
-@pytest.mark.backlog("RM-936")
+@pytest.mark.backlog_fixed("RM-936")
 def test_an_expr_is_run_on_documents_another_predicate_leaves_out(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 runs the `$expr` of `{a: 1, b: {$gt: 2}, $expr}` on
     document 401 (`b: 1`), which fails the update after 160 documents
-    (measured 2026-11-30). This server tests `b` first and updates 400."""
+    (measured 2026-11-30). This server tested `b` first and updated 400."""
     want = _failing_expr_write(mongod, 401, True)
     assert want == ([14], 160)
     assert _failing_expr_write(rust_mongo, 401, True) == want
+
+
+_FAILING = {"$gt": [{"$add": ["$c", 1]}, 0]}
+
+
+@pytest.mark.backlog_fixed("RM-936")
+@pytest.mark.parametrize(
+    "indexes", [("a", "b"), ("a",), ()], ids=["contested", "one_index", "no_index"]
+)
+@pytest.mark.parametrize("bad", [401, 402], ids=["b_fails", "a_fails"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        {"a": 1, "b": {"$gt": 2}, "$expr": _FAILING},
+        {"$expr": _FAILING, "a": 1, "b": {"$gt": 2}},
+        {"$and": [{"$expr": _FAILING}, {"a": 1}, {"b": {"$gt": 2}}]},
+    ],
+    ids=["expr_last", "expr_first", "and"],
+)
+def test_an_expr_is_run_in_the_plans_order_not_the_filters(
+    rust_mongo: Any, mongod: Any, indexes: tuple, bad: int, q: dict
+) -> None:
+    """mongod 8.2.11 runs a filter in the order `explain` prints it: an
+    `$expr` before what a FETCH has left to test, and last in a COLLSCAN,
+    wherever the filter has it (measured 2026-12-01). This server ran the
+    filter as written, so it answered where mongod fails and failed where
+    mongod answers. Whether each command fails is compared, not the error's
+    prefix (RM-937)."""
+
+    def answers(client: Any) -> dict:
+        db = client[fresh("expr_order")]
+        try:
+            for field in indexes:
+                db.g.create_index(field)
+            db.g.insert_many(
+                [
+                    {"_id": i, "a": 1 if i % 2 else 2, "b": i % 10, "c": "x" if i == bad else 1}
+                    for i in range(1000)
+                ]
+            )
+            find = {"find": "g", "filter": q, "batchSize": 2000}
+            reads = {
+                "find": find,
+                "sort": {**find, "sort": {"c": 1}},
+                "count": {"count": "g", "query": q},
+                "distinct": {"distinct": "g", "key": "b", "query": q},
+                "group": {
+                    "aggregate": "g",
+                    "pipeline": [{"$match": q}, {"$group": {"_id": "$b"}}],
+                    "cursor": {},
+                },
+                # Last: it writes.
+                "findAndModify": {
+                    "findAndModify": "g",
+                    "query": q,
+                    "sort": {"_id": -1},
+                    "update": {"$set": {"q": 1}},
+                },
+            }
+            out: dict = {}
+            for name, command in reads.items():
+                reply = db.command(command, check=False)
+                first = reply.get("cursor", {}).get("firstBatch", [])
+                value = reply.get("value") or {}
+                values = sorted(reply.get("values", []))
+                out[name] = (
+                    reply.get("code"),
+                    reply.get("n"),
+                    len(first),
+                    values,
+                    value.get("_id"),
+                )
+            deleted = db.command({"delete": "g", "deletes": [{"q": q, "limit": 0}]}, check=False)
+            errors = [e["code"] for e in deleted.get("writeErrors", [])]
+            out["delete"] = (errors, db.g.count_documents({}))
+            return out
+        finally:
+            client.drop_database(db.name)
+
+    want = answers(mongod)
+    fails = bool(indexes) and bad == 401
+    assert want["find"][0] == (14 if fails else None)
+    assert answers(rust_mongo) == want
 
 
 @pytest.mark.backlog("RM-937")

@@ -2383,6 +2383,10 @@ impl Stream {
     /// only narrow which documents are fetched, so the counts are the same).
     /// A FETCH below an OR keeps its own filter, which decides what the OR
     /// passes on and so remembers.
+    ///
+    /// A filter with an `$expr`, which can fail on a document, is run in the
+    /// plan's order instead ([`in_plan_order`]): which documents the `$expr`
+    /// is run on decides whether the command fails (RM-936).
     pub(crate) fn of_plan(
         plan: &Node,
         db: &str,
@@ -2489,6 +2493,12 @@ impl Stream {
         // The topmost FETCH (or the collection scan) matches the command's
         // filter; a bare scan at the top is wrapped in a reading FETCH.
         let top = match node {
+            Node::Fetch { filter: own, .. } if runs_expr(filter) => {
+                Some(in_plan_order(own.as_ref(), filter))
+            }
+            Node::CollScan { filter: own, .. } if runs_expr(filter) => {
+                Some(own.clone().unwrap_or_default())
+            }
             Node::Fetch { .. } | Node::CollScan { .. } => Some(command.clone().unwrap_or_default()),
             _ => None,
         };
@@ -3736,6 +3746,106 @@ pub(crate) fn yielded(stats: &mut Stats, y: Yields) {
 /// The stages' clock now: a write's start, for its stage's time.
 pub(crate) fn clock_ms() -> i64 {
     coarse_ms()
+}
+
+/// Whether `filter` runs an `$expr`: one at its top, or in an `$and`, `$or`
+/// or `$nor`. Not when a field's predicate holds one too (`{v: {$elemMatch:
+/// {$expr: true}}}`), which mongod refuses: that filter is run as it is
+/// written, which refuses it, where the plan's may have left it out.
+fn runs_expr(filter: &Document) -> bool {
+    fn misplaced(filter: &Document) -> bool {
+        filter.iter().any(|(k, v)| match (k.as_str(), v) {
+            ("$and" | "$or" | "$nor", Bson::Array(parts)) => {
+                parts.iter().filter_map(Bson::as_document).any(misplaced)
+            }
+            _ if k.starts_with('$') => false,
+            (_, Bson::Document(pred)) => holds_operator(pred, &["$expr"]),
+            _ => false,
+        })
+    }
+    fn placed(filter: &Document) -> bool {
+        filter.iter().any(|(k, v)| match (k.as_str(), v) {
+            ("$expr", _) => true,
+            ("$and" | "$or" | "$nor", Bson::Array(parts)) => {
+                parts.iter().filter_map(Bson::as_document).any(placed)
+            }
+            _ => false,
+        })
+    }
+    placed(filter) && !misplaced(filter)
+}
+
+/// Whether one of `names` is a key of `filter`, at any depth.
+fn holds_operator(filter: &Document, names: &[&str]) -> bool {
+    fn walk(v: &Bson, names: &[&str]) -> bool {
+        match v {
+            Bson::Document(d) => holds_operator(d, names),
+            Bson::Array(a) => a.iter().any(|v| walk(v, names)),
+            _ => false,
+        }
+    }
+    filter
+        .iter()
+        .any(|(k, v)| names.contains(&k.as_str()) || walk(v, names))
+}
+
+/// `filter` with each clause that holds an `$expr` after its siblings, in an
+/// `$and` too: what the matches are found with before a plan is chosen, so
+/// that the `$expr` is run only on documents the other clauses match. mongod
+/// runs it in the plan's order, and answers where no document the plan
+/// reads fails it (measured 8.2.11, 2026-12-01, RM-936).
+pub(super) fn expr_last(filter: &Document) -> std::borrow::Cow<'_, Document> {
+    fn ordered(filter: &Document) -> Document {
+        let mut clauses: Vec<(String, Bson)> = filter
+            .iter()
+            .map(|(k, v)| match v {
+                Bson::Array(parts) if k == "$and" => {
+                    let mut parts: Vec<Bson> = parts
+                        .iter()
+                        .map(|p| match p {
+                            Bson::Document(d) => Bson::Document(ordered(d)),
+                            other => other.clone(),
+                        })
+                        .collect();
+                    parts.sort_by_key(|p| p.as_document().is_some_and(runs_expr));
+                    (k.clone(), Bson::Array(parts))
+                }
+                _ => (k.clone(), v.clone()),
+            })
+            .collect();
+        clauses.sort_by_key(|(k, v)| runs_expr(&doc! { k.clone(): v.clone() }));
+        clauses.into_iter().collect()
+    }
+    if runs_expr(filter) {
+        std::borrow::Cow::Owned(ordered(filter))
+    } else {
+        std::borrow::Cow::Borrowed(filter)
+    }
+}
+
+/// What a plan's topmost FETCH runs for the command's filter `command`,
+/// which holds an `$expr`: the FETCH's own filter (`own`), in the order the
+/// plan has it, as mongod runs it. An `$expr` comes before a predicate the
+/// index does not decide, and is run on documents that predicate leaves out
+/// (measured 8.2.11, 2026-12-01). The command's other clauses follow: the
+/// plan's filter leaves out what the bounds decided, and a document may have
+/// changed since its entry was read. A clause with an `$expr` or a
+/// `$sampleRate` is not run twice: one that draws a random number would
+/// draw two.
+fn in_plan_order(own: Option<&Document>, command: &Document) -> Document {
+    let mut parts: Vec<Bson> = own.cloned().map(Bson::Document).into_iter().collect();
+    let rest: Document = command
+        .iter()
+        .filter(|(k, v)| !holds_operator(&doc! { *k: (*v).clone() }, &["$expr", "$sampleRate"]))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !rest.is_empty() {
+        parts.push(Bson::Document(rest));
+    }
+    if parts.is_empty() {
+        return Document::new();
+    }
+    doc! { "$and": parts }
 }
 
 /// Drop the topmost filter of a plan whose command filter is empty.
