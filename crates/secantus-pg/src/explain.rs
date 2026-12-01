@@ -7605,6 +7605,7 @@ mod heap_fetches_tests {
             joins_removed: false,
             removed_reads: Vec::new(),
             init_plans: Vec::new(),
+            target_init_plans: Vec::new(),
             modify_table: None,
             sort_keys: None,
             series_scan: None,

@@ -337,6 +337,135 @@ fn planned(
     Ok((sublinks, plans))
 }
 
+/// The `location` of the cast that stands for the output parameter `$0`
+/// of a select list's InitPlan, `$n`'s being `n` below it: no position in
+/// any statement's text.
+const PARAM_LOCATION: i32 = -1_332_000;
+
+/// The parameter `n` stands for, when it stands for an InitPlan's output
+/// in a select list ([`target_init_plans`]): a value fixed before the scan
+/// and never folded, so an operator over it is evaluated for every row.
+pub fn init_plan_param(n: &pg_query::protobuf::Node) -> Option<usize> {
+    match n.node.as_ref() {
+        Some(N::TypeCast(t)) if t.location <= PARAM_LOCATION => {
+            usize::try_from(PARAM_LOCATION - t.location).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The InitPlans `query`'s select list makes, in their order, with the
+/// sublinks they stood for (RP-1332): each uncorrelated scalar subquery in
+/// a target, bare or inside an expression (`SS_process_sublinks` over the
+/// target list, which `subquery_planner` preprocesses before any qual, so
+/// these are numbered ahead of the WHERE's), a set operation's arms in
+/// their order.
+///
+/// Each is replaced in `query` by a NULL of its type, marked as the Param
+/// the plan reads ([`init_plan_param`]): a value of that type and width
+/// that costs nothing to evaluate. Recognised: a FROM-less one-target
+/// SELECT, as for a qual. One that does not plan on its own (it reads the
+/// outer row) is left as written.
+pub(crate) fn target_init_plans(
+    query: &mut N,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Result<Vec<Statement>> {
+    let mut plans = Vec::new();
+    if let N::SelectStmt(s) = query {
+        lift_targets(s, lookup, params, &mut plans)?;
+    }
+    Ok(plans)
+}
+
+fn lift_targets(
+    s: &mut pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+    plans: &mut Vec<Statement>,
+) -> Result<()> {
+    // A UNION ALL's arms are members of the statement's own append
+    // relation (`flatten_simple_union_all`), their sublinks the
+    // statement's. Any other set operation plans each arm as a subquery,
+    // its InitPlans on that arm's plan: not modelled.
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 {
+        if s.op != pg_query::protobuf::SetOperation::SetopUnion as i32 || !s.all {
+            return Ok(());
+        }
+        let all_union_all = |arm: Option<&pg_query::protobuf::SelectStmt>| {
+            arm.is_some_and(|a| {
+                a.op == pg_query::protobuf::SetOperation::SetopNone as i32
+                    || (a.op == pg_query::protobuf::SetOperation::SetopUnion as i32 && a.all)
+            })
+        };
+        if !all_union_all(s.larg.as_deref()) || !all_union_all(s.rarg.as_deref()) {
+            return Ok(());
+        }
+    }
+    for arm in [s.larg.as_deref_mut(), s.rarg.as_deref_mut()]
+        .into_iter()
+        .flatten()
+    {
+        lift_targets(arm, lookup, params, plans)?;
+    }
+    for t in &mut s.target_list {
+        let Some(N::ResTarget(rt)) = t.node.as_mut() else {
+            continue;
+        };
+        let Some(v) = rt.val.as_deref_mut() else {
+            continue;
+        };
+        // The column keeps the name the subquery gave it.
+        let written = rt.name.is_empty().then(|| expression_column_name(v));
+        let before = plans.len();
+        walk_expr(v, &mut |node| {
+            let Some(sl) = sub(node) else {
+                return Ok(());
+            };
+            let e = ExplainStmt {
+                query: sl.subselect.clone(),
+                options: Vec::new(),
+            };
+            let Ok(Statement::Explain { inner, options }) = plan_explain(&e, lookup, params) else {
+                return Ok(());
+            };
+            // One with InitPlans of its own is drawn with them under it,
+            // numbered first: not modelled.
+            if !options.target_init_plans.is_empty() || !options.init_plans.is_empty() {
+                return Ok(());
+            }
+            let Statement::SelectConstant(sc) = inner.as_ref() else {
+                return Ok(());
+            };
+            let [(_, _, ty, _)] = sc.columns.as_slice() else {
+                return Ok(());
+            };
+            let Ok(n) = i32::try_from(plans.len()) else {
+                return Ok(());
+            };
+            *node = pg_query::protobuf::Node {
+                node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                    arg: Some(Box::new(pg_query::protobuf::Node {
+                        node: Some(N::AConst(pg_query::protobuf::AConst {
+                            isnull: true,
+                            location: -1,
+                            val: None,
+                        })),
+                    })),
+                    type_name: Some(type_name_node(ty)),
+                    location: PARAM_LOCATION - n,
+                }))),
+            };
+            plans.push(*inner);
+            Ok(())
+        })?;
+        if let (Some(name), true) = (written, plans.len() > before) {
+            rt.name = name;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +519,54 @@ mod tests {
         // Each a clause an index on its column takes.
         let columns: Vec<Option<&str>> = quals.iter().map(|(_, c)| c.as_deref()).collect();
         assert_eq!(columns, [Some("a"), Some("b")]);
+    }
+
+    /// Each uncorrelated scalar subquery of the select list is an InitPlan
+    /// in the list's order, replaced by its numbered parameter; one that
+    /// reads the outer row, one with an InitPlan of its own and one in a
+    /// UNION's arm are left as written (RP-1332).
+    #[test]
+    fn select_list_sublinks_are_lifted_in_order() {
+        let mut q = where_of("select a + (select 1), (select 'x'::text), (select a) from e");
+        let plans = target_init_plans(&mut q, &e, &[]).unwrap();
+        assert_eq!(plans.len(), 2);
+        let N::SelectStmt(s) = &q else { unreachable!() };
+        let vals: Vec<&pg_query::protobuf::Node> = s
+            .target_list
+            .iter()
+            .map(|t| match t.node.as_ref() {
+                Some(N::ResTarget(rt)) => rt.val.as_deref().unwrap(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let Some(N::AExpr(sum)) = vals[0].node.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(init_plan_param(sum.rexpr.as_deref().unwrap()), Some(0));
+        assert_eq!(init_plan_param(vals[1]), Some(1));
+        assert!(matches!(vals[2].node.as_ref(), Some(N::SubLink(_))));
+        // A cast the statement wrote is no parameter.
+        let written = where_of("select null::int4");
+        let N::SelectStmt(w) = &written else {
+            unreachable!()
+        };
+        let Some(N::ResTarget(rt)) = w.target_list[0].node.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(init_plan_param(rt.val.as_deref().unwrap()), None);
+
+        for sql in [
+            "select (select (select 1))",
+            "select (select 1) union select 2",
+        ] {
+            let mut q = where_of(sql);
+            assert!(
+                target_init_plans(&mut q, &e, &[]).unwrap().is_empty(),
+                "{sql}"
+            );
+        }
+        let mut q = where_of("select (select 1) union all select (select 2)");
+        assert_eq!(target_init_plans(&mut q, &e, &[]).unwrap().len(), 2);
     }
 
     /// A column PostgreSQL coerces to compare is no index key (RP-440).

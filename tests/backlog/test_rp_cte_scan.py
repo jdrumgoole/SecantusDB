@@ -563,7 +563,7 @@ def test_each_nullable_side_conjunct_over_a_cte_filters_its_scan(
     ]
 
 
-@pytest.mark.backlog("RP-1332")
+@pytest.mark.backlog_fixed("RP-1332")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -580,5 +580,5 @@ def test_each_nullable_side_conjunct_over_a_cte_filters_its_scan(
 def test_a_select_list_scalar_subquery_is_an_initplan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The FROM-less one is 0A000; the other prints no InitPlan (RP-1332)."""
+    """The FROM-less one was 0A000; the other printed no InitPlan (RP-1332)."""
     assert _plan(rust_pg, query) == expected
