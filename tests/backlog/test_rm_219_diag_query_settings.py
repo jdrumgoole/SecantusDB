@@ -780,8 +780,14 @@ def _departed_clients(client: Any) -> tuple:
             time.sleep(0.2)
         finally:
             os.kill(pid, signal.SIGCONT)
-        # A connection made after them is accepted after them.
-        with pymongo.MongoClient(*address, directConnection=True) as later:
+        # A connection made after them is accepted after them. It polls: a
+        # streaming client also opens a round-trip monitor's connection in
+        # the background, which closing it can leave queued, and Linux
+        # mongod 8.2.11 then counts a fourth departed client (CI run
+        # 46641804322: `[4, 3]`).
+        with pymongo.MongoClient(
+            *address, directConnection=True, serverMonitoringMode="poll"
+        ) as later:
             later.admin.command("ping")
         return discarded() - before
 
