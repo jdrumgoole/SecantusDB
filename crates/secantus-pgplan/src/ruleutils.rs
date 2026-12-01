@@ -1051,7 +1051,11 @@ impl<'a> Printer<'a> {
                     .collect();
                 // No ELSE is an ELSE NULL, which `select_common_type` counts:
                 // `CASE ... THEN u.dd END` resolves to the domain's base.
-                results.push(c.defresult.as_deref().cloned().unwrap_or_else(null_const));
+                // It comes first there (`transformCaseExpr`'s `lcons`).
+                results.insert(
+                    0,
+                    c.defresult.as_deref().cloned().unwrap_or_else(null_const),
+                );
                 self.common_type_dom(&results)?
             }
             N::SubLink(s) => match SubLinkType::try_from(s.sub_link_type).ok()? {
@@ -1160,10 +1164,13 @@ impl<'a> Printer<'a> {
 
     /// The type several expressions resolve to (`select_common_type`), with
     /// an untyped literal taking the others' type, and all-unknown as text.
+    /// A domain is reduced to its base (`getBaseType`), an array of one is
+    /// not: it is no domain itself (RP-1353).
     fn common_type(&mut self, nodes: &[Node]) -> Option<String> {
         let mut out: Option<String> = None;
         for n in nodes {
-            let t = self.typ(n)?;
+            let t = self.typ_dom(n)?;
+            let t = domain_base(&t).unwrap_or(t);
             if t == "unknown" {
                 continue;
             }
@@ -1845,7 +1852,7 @@ impl<'a> Printer<'a> {
                             return Some(());
                         }
                         if !elem.ends_with("[]") {
-                            return self.array_expr(a, &target);
+                            return self.array_expr(a, &target, true);
                         }
                     }
                 }
@@ -1987,7 +1994,7 @@ impl<'a> Printer<'a> {
             N::AArrayExpr(a) => {
                 // An array of one domain keeps its members as they are.
                 let t = self.typ_dom(n)?;
-                self.array_expr(a, &t)?;
+                self.array_expr(a, &t, false)?;
             }
             // A FieldSelect: the argument always parenthesised, as
             // ruleutils does unless it is a subscript or another field.
@@ -2071,7 +2078,17 @@ impl<'a> Printer<'a> {
 
     /// `ARRAY[...]` of `array_type` (`transformArrayExpr`): each member
     /// coerced to its element type, a sub-array to the array type itself.
-    fn array_expr(&mut self, a: &pg_query::protobuf::AArrayExpr, array_type: &str) -> Option<()> {
+    /// Under a cast (`cast`) the sub-arrays are built of its type, their
+    /// members coerced; otherwise each is of its own type and coerced
+    /// whole: `ARRAY[ARRAY[u.dd], (ARRAY[u.k])::dint[]]` (RP-1353).
+    fn array_expr(
+        &mut self,
+        a: &pg_query::protobuf::AArrayExpr,
+        array_type: &str,
+        cast: bool,
+    ) -> Option<()> {
+        // With a sub-array among them, every member is of the array type.
+        let multi = multidims(a);
         let elem = array_type.strip_suffix("[]")?.to_string();
         self.buf.push_str("ARRAY[");
         for (i, x) in a.elements.iter().enumerate() {
@@ -2079,7 +2096,8 @@ impl<'a> Printer<'a> {
                 self.buf.push_str(", ");
             }
             match x.node.as_ref() {
-                Some(N::AArrayExpr(sub)) => self.array_expr(sub, array_type)?,
+                Some(N::AArrayExpr(sub)) if cast => self.array_expr(sub, array_type, true)?,
+                _ if multi => self.expr_as(x, array_type)?,
                 _ => self.expr_as(x, &elem)?,
             }
         }
@@ -3338,7 +3356,11 @@ impl<'a> Printer<'a> {
             .collect();
         // No ELSE is an ELSE NULL, which `select_common_type` counts:
         // `CASE ... THEN u.dd END` resolves to the domain's base.
-        results.push(c.defresult.as_deref().cloned().unwrap_or_else(null_const));
+        // It comes first there (`transformCaseExpr`'s `lcons`).
+        results.insert(
+            0,
+            c.defresult.as_deref().cloned().unwrap_or_else(null_const),
+        );
         let common = self.common_type_dom(&results)?;
         let arg_type = match c.arg.as_deref() {
             Some(a) => Some(self.typ(a)?),
@@ -4938,10 +4960,14 @@ impl Printer<'_> {
                 if j > 0 {
                     self.buf.push(',');
                 }
-                // An implicit numeric widening prints as its argument.
+                // An implicit numeric widening, or an array's coercion to
+                // another array type, prints as its argument.
                 let want = types.get(j)?;
                 let own = self.typ(item)?;
-                if own != *want && is_numberish(&own) && is_numberish(want) {
+                if own != *want
+                    && ((is_numberish(&own) && is_numberish(want))
+                        || (is_array(&own) && is_array(want)))
+                {
                     self.expr(item)?;
                 } else {
                     self.expr_as(item, want)?;
@@ -5220,6 +5246,10 @@ pub(crate) fn meet_types(o: &str, t: &str) -> Option<String> {
     let (ob, tb) = (domain_base(o), domain_base(t));
     if ob.is_some() || tb.is_some() {
         return meet_types(ob.as_deref().unwrap_or(o), tb.as_deref().unwrap_or(t));
+    }
+    // Two array types coerce as their elements do (RP-1353).
+    if is_array(o) && is_array(t) {
+        return crate::common_array_type(o, t);
     }
     if let Some((meet, _)) = numeric_meet(o, t) {
         if !meet.is_empty() {
