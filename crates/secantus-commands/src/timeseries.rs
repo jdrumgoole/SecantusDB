@@ -485,16 +485,7 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
 
 /// Apply `collMod`'s `timeseries` document to a stored definition.
 pub(crate) fn modified(current: &Document, change: &Document) -> Result<Document, CommandError> {
-    const PATH: &str = "collMod.timeseries";
-    let (mut gran, mut span, mut rounding) = (None, None, None);
-    for (k, v) in change {
-        match k.as_str() {
-            "granularity" => gran = granularity(PATH, v)?,
-            "bucketMaxSpanSeconds" => span = Some(seconds(PATH, k, v)?),
-            "bucketRoundingSeconds" => rounding = Some(seconds(PATH, k, v)?),
-            _ => return Err(unknown(PATH, k)),
-        }
-    }
+    let (gran, span, rounding) = parsed_change(change)?;
     let time = current.get_str("timeField").unwrap_or_default();
     let meta = current.get_str("metaField").ok();
     let was_gran = current.get_str("granularity").ok();
@@ -537,6 +528,31 @@ pub(crate) fn modified(current: &Document, change: &Document) -> Result<Document
         return Ok(stored(time, meta, None, Some(span)));
     }
     Ok(current.clone())
+}
+
+/// The granularity, span and rounding a `collMod`'s `timeseries` gives; one
+/// given as null is not given.
+#[allow(clippy::type_complexity)]
+fn parsed_change(
+    change: &Document,
+) -> Result<(Option<String>, Option<i64>, Option<i64>), CommandError> {
+    const PATH: &str = "collMod.timeseries";
+    let (mut gran, mut span, mut rounding) = (None, None, None);
+    for (k, v) in change {
+        match k.as_str() {
+            "granularity" => gran = granularity(PATH, v)?,
+            "bucketMaxSpanSeconds" | "bucketRoundingSeconds" if matches!(v, Bson::Null) => {}
+            "bucketMaxSpanSeconds" => span = Some(seconds(PATH, k, v)?),
+            "bucketRoundingSeconds" => rounding = Some(seconds(PATH, k, v)?),
+            _ => return Err(unknown(PATH, k)),
+        }
+    }
+    Ok((gran, span, rounding))
+}
+
+/// What parsing a `collMod`'s `timeseries` refuses, whatever it changes.
+pub(crate) fn check_change(change: &Document) -> Result<(), CommandError> {
+    parsed_change(change).map(|_| ())
 }
 
 /// A `collMod`'s `timeseries` change as mongod 8.2.11 logs it: the fields

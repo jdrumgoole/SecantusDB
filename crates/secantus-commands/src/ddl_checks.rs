@@ -269,16 +269,86 @@ pub(crate) fn coll_mod(doc: &Document) -> Result<(), CommandError> {
             ))
         }
     }
-    if let Some(Bson::Document(index)) = doc.get("index") {
-        if index.contains_key("name") && index.contains_key("keyPattern") {
-            return Err(CommandError::new(
-                72,
-                "InvalidOptions",
-                "Cannot specify both key pattern and name.",
-            ));
-        }
-    }
     Ok(())
+}
+
+/// The fields `collMod.index` takes. Anything else is refused as the command
+/// is parsed, before its namespace is looked up (mongod 8.2.11) --
+/// `collation` and `sparse` among them: neither can be changed on an index.
+pub(crate) fn coll_mod_index_fields(doc: &Document) -> Result<(), CommandError> {
+    const KNOWN: &[&str] = &[
+        "name",
+        "keyPattern",
+        "expireAfterSeconds",
+        "hidden",
+        "unique",
+        "prepareUnique",
+        "forceNonUnique",
+    ];
+    let Ok(index) = doc.get_document("index") else {
+        return Ok(());
+    };
+    if let Some(unknown) = index.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        return Err(CommandError::new(
+            40415,
+            "IDLUnknownField",
+            format!("BSON field 'collMod.index.{unknown}' is an unknown field."),
+        ));
+    }
+    match index.get("expireAfterSeconds") {
+        None
+        | Some(
+            Bson::Null | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_),
+        ) => Ok(()),
+        Some(other) => Err(CommandError::new(
+            14,
+            "TypeMismatch",
+            format!(
+                "BSON field 'collMod.index.expireAfterSeconds' is the wrong type '{}', expected \
+                 types '[long, int, decimal, double]'",
+                bson_type_name(other)
+            ),
+        )),
+    }
+}
+
+/// What mongod 8.2.11 refuses of a parsed `collMod` before it looks for the
+/// namespace, so of any collection, view or missing name: one sent to a
+/// buckets collection, then a `timeseries` change beside any other option
+/// (RM-905). A `timeseries` that sets nothing is no change, an option given
+/// as null is not given, and `dryRun: false` is.
+pub(crate) fn coll_mod_time_series_alone(
+    doc: &Document,
+    coll: &str,
+) -> Result<Option<CommandError>, CommandError> {
+    let changes = match doc.get_document("timeseries") {
+        Ok(change) => {
+            crate::timeseries::check_change(change)?;
+            change.values().any(|v| !matches!(v, Bson::Null))
+        }
+        Err(_) => false,
+    };
+    if coll.starts_with("system.buckets.") {
+        return Ok(Some(CommandError::new(
+            73,
+            "InvalidNamespace",
+            "collMod on a time-series collection's underlying buckets collection is not \
+             supported.",
+        )));
+    }
+    let beside = doc.iter().any(|(k, v)| {
+        k != "timeseries"
+            && crate::admin::COLLMOD_FIELDS.contains(&k.as_str())
+            && !matches!(v, Bson::Null)
+    });
+    Ok((changes && beside).then(|| {
+        CommandError::new(
+            72,
+            "InvalidOptions",
+            "Cannot combine timeseries option with other modification options in a single \
+             collMod command. Send separate collMod commands for timeseries and other options.",
+        )
+    }))
 }
 
 /// What `collMod` refuses once it knows the collection it is changing.
@@ -289,7 +359,29 @@ pub(crate) fn coll_mod_on(doc: &Document, options: &Document) -> Option<CommandE
         .get_document("index")
         .is_ok_and(|i| i.contains_key("unique"));
     if dry && !converts {
-        return refused("dry run mode requires an valid index modification.");
+        return refused(if doc.get_document("index").is_ok() {
+            "dry run mode requires an index modification with unique: true."
+        } else {
+            "dry run mode requires an valid index modification."
+        });
+    }
+    if let Ok(index) = doc.get_document("index") {
+        let given = |f: &str| !matches!(index.get(f), None | Some(Bson::Null));
+        if given("name") && given("keyPattern") {
+            return refused("Cannot specify both key pattern and name.");
+        }
+        if options.contains_key("timeseries") {
+            if !given("name") && !given("keyPattern") {
+                return refused("Must specify either index name or key pattern.");
+            }
+            // Before the index is looked for, and whatever else is asked.
+            if given("expireAfterSeconds") {
+                return refused(
+                    "TTL indexes are not supported for time-series collections. Please refer to \
+                     the documentation and use the top-level 'expireAfterSeconds' option instead",
+                );
+            }
+        }
     }
     if options.contains_key("timeseries") {
         return None;

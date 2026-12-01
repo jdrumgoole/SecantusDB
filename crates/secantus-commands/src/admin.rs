@@ -702,6 +702,12 @@ pub fn coll_mod(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     Ok(reply)
 }
 
+/// A field of a `collMod.index`, unless it is null: one given as null is one
+/// not given.
+fn given_in<'a>(spec: &'a Document, field: &str) -> Option<&'a Bson> {
+    spec.get(field).filter(|v| !matches!(v, Bson::Null))
+}
+
 fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     argtypes::require_object(doc, "index", "collMod.index")?;
     argtypes::require_object(doc, "validator", "collMod.validator")?;
@@ -768,6 +774,25 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ))
         }
     };
+    let new_pipeline = match doc.get("pipeline") {
+        None | Some(Bson::Null) => None,
+        Some(Bson::Array(p)) => Some(p.clone()),
+        Some(v) => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "BSON field 'collMod.pipeline' is the wrong type '{}', expected type 'array'",
+                    secantus_core::query::bson_type_name(v)
+                ),
+            ))
+        }
+    };
+    crate::ddl_checks::coll_mod_index_fields(doc)?;
+    argtypes::require_object(doc, "timeseries", "collMod.timeseries")?;
+    if let Some(refused) = crate::ddl_checks::coll_mod_time_series_alone(doc, &coll)? {
+        return Err(refused);
+    }
     let storage = ctx.storage()?;
     let exists = storage
         .list_collections(&ctx.db_name)
@@ -799,20 +824,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // stored under the wrong key and changed nothing.
     let is_view = crate::views::is_view(storage, &ctx.db_name, &coll);
     let given = |f: &str| !matches!(doc.get(f), None | Some(Bson::Null));
-    let new_pipeline = match doc.get("pipeline") {
-        None | Some(Bson::Null) => None,
-        Some(Bson::Array(p)) => Some(p.clone()),
-        Some(v) => {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field 'collMod.pipeline' is the wrong type '{}', expected type 'array'",
-                    secantus_core::query::bson_type_name(v)
-                ),
-            ))
-        }
-    };
     let new_view_on = doc.get_str("viewOn").ok().map(String::from);
     if is_view {
         const NOT_ON_A_VIEW: [&str; 5] = [
@@ -928,26 +939,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut index_logged: Option<(Document, Document)> = None;
     // Index modification: `collMod {index: {keyPattern|name, prepareUnique|unique|expireAfterSeconds}}`.
     if let Some(Bson::Document(index_spec)) = doc.get("index") {
-        // The fields `collMod.index` takes; anything else is refused before
-        // the index is looked up (measured 8.2.11, 2026-10-10 -- `collation`
-        // and `sparse` among them: neither can be changed on an index).
-        const KNOWN: &[&str] = &[
-            "name",
-            "keyPattern",
-            "expireAfterSeconds",
-            "hidden",
-            "unique",
-            "prepareUnique",
-            "forceNonUnique",
-        ];
-        if let Some(unknown) = index_spec.keys().find(|k| !KNOWN.contains(&k.as_str())) {
-            return Ok(CommandError::new(
-                40415,
-                "IDLUnknownField",
-                format!("BSON field 'collMod.index.{unknown}' is an unknown field."),
-            )
-            .into_reply());
-        }
         let indexes = storage
             .list_indexes(&ctx.db_name, &coll)
             .map_err(command_error)?;
@@ -985,13 +976,21 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             return Ok(CommandError::new(
                 27,
                 "IndexNotFound",
-                format!("cannot find index {wanted} for ns {}.{}", ctx.db_name, coll),
+                format!(
+                    "cannot find index {wanted} for ns {}.{}{coll}",
+                    ctx.db_name,
+                    if ts_now.is_some() {
+                        "system.buckets."
+                    } else {
+                        ""
+                    }
+                ),
             )
             .into_reply());
         };
         if !["expireAfterSeconds", "hidden", "unique", "prepareUnique"]
             .iter()
-            .any(|f| index_spec.contains_key(*f))
+            .any(|f| given_in(index_spec, f).is_some())
         {
             return Ok(CommandError::new(
                 72,
@@ -1012,7 +1011,7 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // mongod applies `expireAfterSeconds`, then `hidden`, then `unique`,
         // whatever order the command gives them (measured 8.2.11, RM-734): the
         // order the spec lists the fields they add.
-        if let Some(new_expiry) = index_spec.get("expireAfterSeconds") {
+        let new_expiry = if let Some(new_expiry) = given_in(index_spec, "expireAfterSeconds") {
             // Checked as mongod checks it (measured 8.2.11, 2026-10-10). Every
             // one of these used to be stored: a string, a negative number, and
             // a TTL on a compound index, which then deleted documents.
@@ -1049,7 +1048,43 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 ));
             }
             // A value past int32 is stored, and reported, as int32's largest.
-            let seconds = seconds.min(i64::from(i32::MAX));
+            Some(seconds.min(i64::from(i32::MAX)))
+        } else {
+            None
+        };
+        // Checked before the expiry, `hidden` or `prepareUnique` is applied, so
+        // one of these refusals changes nothing, and a conversion to unique
+        // needs an index already prepared, not one this command prepares.
+        let already_unique = target.get_bool("unique").unwrap_or(false);
+        let prepared = target.get_bool("prepareUnique").unwrap_or(false);
+        if index_spec.get("unique").and_then(Bson::as_bool) == Some(false) {
+            return Ok(
+                CommandError::new(2, "BadValue", "Cannot make index non-unique").into_reply(),
+            );
+        }
+        // The conversion is a second step: the index must already be refusing
+        // new duplicates.
+        if index_spec.get("unique").and_then(Bson::as_bool) == Some(true)
+            && !already_unique
+            && !prepared
+        {
+            return Ok(CommandError::new(
+                72,
+                "InvalidOptions",
+                "Cannot make index unique with 'prepareUnique=false'. Run collMod to set it \
+                 first.",
+            )
+            .into_reply());
+        }
+        if ts_now.is_some() && given_in(index_spec, "prepareUnique").is_some() {
+            return Ok(CommandError::new(
+                72,
+                "InvalidOptions",
+                "cannot set 'prepareUnique' for indexes of a time-series collection.",
+            )
+            .into_reply());
+        }
+        if let Some(seconds) = new_expiry {
             // Both as int64, and no `_old` for an index that had no TTL.
             if let Some(old) = target.get("expireAfterSeconds").and_then(as_i64) {
                 reply.insert("expireAfterSeconds_old", old);
@@ -1088,8 +1123,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // `prepareUnique` arms the index: new dup writes are rejected (11000)
         // while pre-existing duplicates are tolerated — the staging step before
         // a `unique: true` conversion.
-        let already_unique = target.get_bool("unique").unwrap_or(false);
-        let mut prepared = target.get_bool("prepareUnique").unwrap_or(false);
         if let Some(prep) = index_spec.get("prepareUnique").and_then(Bson::as_bool) {
             // The reply names the change only when there is one, and a unique
             // index has nothing left to prepare.
@@ -1109,27 +1142,7 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         &doc! {"prepareUnique": prep},
                     )
                     .map_err(command_error)?;
-                prepared = prep;
             }
-        }
-        if index_spec.get("unique").and_then(Bson::as_bool) == Some(false) {
-            return Ok(
-                CommandError::new(2, "BadValue", "Cannot make index non-unique").into_reply(),
-            );
-        }
-        // The conversion is a second step: the index must already be refusing
-        // new duplicates.
-        if index_spec.get("unique").and_then(Bson::as_bool) == Some(true)
-            && !already_unique
-            && !prepared
-        {
-            return Ok(CommandError::new(
-                72,
-                "InvalidOptions",
-                "Cannot make index unique with 'prepareUnique=false'. Run collMod to set it \
-                 first.",
-            )
-            .into_reply());
         }
         // `unique: true` converts the index; if any docs already share a key the
         // conversion is refused with 359 and the offending `_id` groups reported
@@ -4541,7 +4554,7 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
 const KNOWN_INDEX_PLUGINS: &[&str] = &["2d", "2dsphere", "text", "hashed", "2dsphere_bucket"];
 
 /// The fields `collMod` accepts, besides the generic command arguments.
-const COLLMOD_FIELDS: &[&str] = &[
+pub(crate) const COLLMOD_FIELDS: &[&str] = &[
     "validator",
     "validationLevel",
     "validationAction",
