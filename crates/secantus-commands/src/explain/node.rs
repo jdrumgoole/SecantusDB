@@ -185,11 +185,16 @@ impl IxScan {
         }
     }
 
-    /// The first and last key of a scan with one interval per field, for
-    /// `COUNT_SCAN`. `None` when some field has several intervals.
+    /// The first and last key of a scan of one run of keys, for
+    /// `COUNT_SCAN` (`IndexBoundsBuilder::isSingleInterval`): fields bounded
+    /// by a point, then at most one by a range, then none bounded. A field
+    /// after an exclusive end takes the value that leaves out every key
+    /// holding that end (measured 8.2.11, 2026-12-01). `None` for any other
+    /// scan.
     pub fn single_range(&self) -> Option<(Document, bool, Document, bool)> {
         let (mut start, mut end) = (Document::new(), Document::new());
         let (mut start_incl, mut end_incl) = (true, true);
+        let mut ranged = false;
         for ((field, dir), list) in self.index.fields().into_iter().zip(&self.bounds) {
             let [one] = list.as_slice() else { return None };
             let (lo, lo_incl, hi, hi_incl) = if dir < 0 {
@@ -197,10 +202,19 @@ impl IxScan {
             } else {
                 (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
             };
+            if ranged {
+                if !one.is_all() {
+                    return None;
+                }
+                start.insert(field, if start_incl { lo } else { hi }.clone());
+                end.insert(field, if end_incl { hi } else { lo }.clone());
+                continue;
+            }
+            ranged = !one.is_point();
             start.insert(field, lo.clone());
             end.insert(field, hi.clone());
-            start_incl &= lo_incl;
-            end_incl &= hi_incl;
+            start_incl = lo_incl;
+            end_incl = hi_incl;
         }
         Some((start, start_incl, end, end_incl))
     }

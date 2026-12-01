@@ -459,7 +459,9 @@ fn type_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
             // An object's bracket runs from the empty object to the empty
             // array, and a date's across every date: `[{}, [])` and
             // `[new Date(min), new Date(max)]`, as mongod scans them
-            // (measured 8.2.11, RM-155).
+            // (measured 8.2.11, RM-155). No other type is in either bracket,
+            // so the bounds decide the predicate, multikey or not (measured
+            // 8.2.11, 2026-12-01).
             3 => {
                 list.push(Interval::new(
                     Bson::Document(Document::new()),
@@ -467,7 +469,6 @@ fn type_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
                     Bson::Array(Vec::new()),
                     false,
                 ));
-                tight = tight.max(inexact);
             }
             9 => {
                 list.push(Interval::new(
@@ -476,7 +477,6 @@ fn type_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
                     Bson::DateTime(bson::DateTime::from_millis(i64::MAX)),
                     true,
                 ));
-                tight = tight.max(inexact);
             }
             _ => return None,
         }

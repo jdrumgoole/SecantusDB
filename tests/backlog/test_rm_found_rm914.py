@@ -3,10 +3,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from bson import Decimal128
+
+from tests.backlog.opdebug import no_timed_yields_on
+
+
+@pytest.fixture(autouse=True)
+def _no_timed_yields(rust_mongo: Any, mongod_rs: Any) -> Iterator[None]:
+    """Both servers with their executors' time-based yields off, so the
+    stages' `saveState` / `restoreState` are the commands' own."""
+    with no_timed_yields_on(rust_mongo, mongod_rs):
+        yield
+
 
 NAME = "batchUserMultiDeletes"
 

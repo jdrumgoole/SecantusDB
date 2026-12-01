@@ -799,13 +799,27 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             }
             tagged.insert(leaf.clause);
             match tight {
+                // A compound sparse index keys a document that holds any of
+                // its fields, with null for the missing ones, so a key does
+                // not say this field exists (mongod 8.2.11 rechecks it;
+                // the count over `{a: 1, b: 1}` took in `{b: 1}`, RM-909).
+                // A wildcard entry is not compound: it keys a path only where
+                // the path exists.
+                Tight::Exact
+                    if index.key.len() > 1
+                        && wildcard_path.is_none()
+                        && leaf.pred.contains_key("$exists") => {}
                 Tight::Exact => {
                     covered.insert(leaf.clause);
                 }
-                Tight::IndexFilter => {
+                // The whole index's multikeyness decides, not this field's:
+                // a key of a multikey index may be one of several a document
+                // has, so mongod filters none of them on the scan
+                // (`!index.multikey`; measured 8.2.11, RM-909).
+                Tight::IndexFilter if !index.is_multikey() => {
                     on_key.insert(leaf.clause);
                 }
-                Tight::FetchFilter => {}
+                Tight::IndexFilter | Tight::FetchFilter => {}
             }
         }
         if list.is_some() {
