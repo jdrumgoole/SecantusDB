@@ -1754,10 +1754,6 @@ Still different:
       the error. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_sizes_are_the_tables_bytes_on_disk
       Backlog-ID: RM-922
-- [ ] **`buildInfo` has no `macOS` block.** mongod's macOS build lists one.
-      Other operating systems' blocks were not measured. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_build_info_names_the_macos_target
-      Backlog-ID: RM-923
 - [ ] **`latencyStats` is zeros.** `$collStats`' `latencyStats` counts
       nothing, has no `transactions` section, and its sections have no
       `queryableEncryptionLatencyMicros`. (Split from RM-040.)

@@ -42,14 +42,46 @@ def test_sizes_are_the_tables_bytes_on_disk(rust_mongo: Any, mongod: Any) -> Non
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-923")
+@pytest.mark.backlog_fixed("RM-923")
 def test_build_info_names_the_macos_target(rust_mongo: Any, mongod: Any) -> None:
-    """mongod's macOS build has a `macOS` block in `buildInfo`."""
+    """mongod's macOS build has a `macOS` block in `buildInfo`, and in
+    `local.startup_log`'s `buildinfo`: the product version, kernel release
+    and kernel version of the system it runs on, between
+    `maxBsonObjectSize` and `storageEngines` (8.2.11). This server had no
+    such block."""
     only_on("darwin", why="a Linux mongod's buildInfo has no macOS block")
-    want = mongod.admin.command("buildInfo").get("macOS")
-    assert want is not None
-    got = rust_mongo.admin.command("buildInfo").get("macOS")
-    assert got is not None and set(got) == set(want), got
+
+    def run(client: Any) -> list:
+        infos = [
+            client.admin.command("buildInfo"),
+            client.local.startup_log.find_one(sort=[("$natural", -1)])["buildinfo"],
+        ]
+        out = []
+        for info in infos:
+            keys = list(info)
+            at = keys.index("maxBsonObjectSize")
+            out.append((keys[at : at + 3], list(info.get("macOS", {}).items())))
+        return out
+
+    want = run(mongod)
+    for keys, block in want:
+        assert keys == ["maxBsonObjectSize", "macOS", "storageEngines"]
+        assert [k for k, _ in block] == ["osProductVersion", "osRelease", "version"]
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-958")
+def test_build_info_names_the_macos_target_os(rust_mongo: Any, mongod: Any) -> None:
+    """macOS mongod 8.2.11 names its `buildEnvironment.target_os` `macOS`;
+    this server gave Rust's name, `macos`."""
+    only_on("darwin", why="macOS mongod says macOS where Rust says macos")
+
+    def run(client: Any) -> str:
+        return client.admin.command("buildInfo")["buildEnvironment"]["target_os"]
+
+    want = run(mongod)
+    assert want == "macOS"
+    assert run(rust_mongo) == want
 
 
 @pytest.mark.backlog("RM-924")
