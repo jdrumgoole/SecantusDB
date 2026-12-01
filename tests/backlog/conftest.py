@@ -31,6 +31,7 @@ import os
 import pathlib
 import platform
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -159,6 +160,33 @@ def mongo_answer(fn: Callable[[], Any]) -> tuple:
 
 #: A `delinquentAcquisitionIntervalMillis` no ticket is held past (a day).
 NO_DELINQUENCY_MILLIS = 86_400_000
+
+
+def stop_process(pid: int) -> None:
+    """SIGSTOP `pid`, and on Linux wait until each of its threads is stopped:
+    `kill` returns before they are, and a listener still running accepts a
+    client before it leaves. Linux mongod 8.2.11 discarded 592 of 600 such
+    clients without the wait and 600 of 600 with it (2026-11-30). A
+    rate limiter's bucket refills from that early accept: accepted before the
+    stop and followed by a stall of a second, RM-008's comparison admitted
+    two connections at once, on mongod and on this server (2026-12-01)."""
+    os.kill(pid, signal.SIGSTOP)
+    if not sys.platform.startswith("linux"):
+        return
+
+    def running() -> list:
+        out = []
+        for stat in pathlib.Path(f"/proc/{pid}/task").glob("*/stat"):
+            # The state follows the parenthesised thread name.
+            state = stat.read_text().rpartition(") ")[2][0]
+            if state != "T":
+                out.append((stat.parent.name, state))
+        return out
+
+    deadline = time.monotonic() + 10
+    while left := running():
+        assert time.monotonic() < deadline, f"threads not stopped: {left}"
+        time.sleep(0.001)
 
 
 def drain_output(proc: subprocess.Popen) -> None:

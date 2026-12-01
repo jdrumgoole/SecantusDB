@@ -12,14 +12,13 @@ import re
 import signal
 import socket
 import time
-from pathlib import Path
 from typing import Any
 
 import bson
 import pymongo
 import pytest
 
-from tests.backlog.conftest import OS, only_on, rust_mongo_server
+from tests.backlog.conftest import OS, only_on, rust_mongo_server, stop_process
 from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
 
 # --------------------------------------------------- getDiagnosticData --
@@ -734,30 +733,6 @@ def test_the_sample_switches_are_parameters(
 PESSIMISTIC = "pessimisticConnectivityCheckForAcceptedConnections"
 
 
-def _stop(pid: int) -> None:
-    """SIGSTOP `pid`, and on Linux wait until each of its threads is stopped:
-    `kill` returns before they are, and a listener still running accepts a
-    client before it leaves. Linux mongod 8.2.11 discarded 592 of 600 such
-    clients without the wait and 600 of 600 with it (2026-11-30)."""
-    os.kill(pid, signal.SIGSTOP)
-    if OS != "linux":
-        return
-
-    def running() -> list:
-        out = []
-        for stat in Path(f"/proc/{pid}/task").glob("*/stat"):
-            # The state follows the parenthesised thread name.
-            state = stat.read_text().rpartition(") ")[2][0]
-            if state != "T":
-                out.append((stat.parent.name, state))
-        return out
-
-    deadline = time.monotonic() + 10
-    while left := running():
-        assert time.monotonic() < deadline, f"threads not stopped: {left}"
-        time.sleep(0.001)
-
-
 def _departed_clients(client: Any) -> tuple:
     """What the server makes of clients that left before it accepted them,
     with the pessimistic check off and then on: how many more it says it
@@ -772,7 +747,7 @@ def _departed_clients(client: Any) -> tuple:
     def leave(sent: bytes) -> int:
         before = discarded()
         try:
-            _stop(pid)
+            stop_process(pid)
             for _ in range(3):
                 with socket.create_connection(address, timeout=5) as s:
                     if sent:

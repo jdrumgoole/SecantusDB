@@ -19,7 +19,7 @@ import bson
 import pymongo
 import pytest
 
-from tests.backlog.conftest import mongo_answer
+from tests.backlog.conftest import mongo_answer, stop_process
 
 _REPLY_NOISE = ("$clusterTime", "operationTime")
 
@@ -241,7 +241,9 @@ def _admitted(client: Any, queue: int) -> list:
     stopped (SIGSTOP) while the first `1 + queue` connect and send their
     `hello`: the kernel completes the handshakes in its listen backlog, and on
     SIGCONT the server accepts them together, whatever the client's load.
-    Every wait is measured from the SIGCONT, in one thread.
+    Every wait is measured from the SIGCONT, in one thread. `stop_process`
+    returns once every thread has stopped: a listener still running admits
+    the first connection early, and its token can be back by the SIGCONT.
 
     The rest connect only once those are admitted or queued, which the
     server's own `queues.ingressSessionEstablishment` counts say. mongod
@@ -284,8 +286,8 @@ def _admitted(client: Any, queue: int) -> list:
             assert reply.get("ok") == 1, reply
         time.sleep(1.2)  # a full bucket
         before = _establishment_counts(control)
-        os.kill(pid, signal.SIGSTOP)
         stopped = True
+        stop_process(pid)
         for _ in range(1 + queue):
             s = socket.create_connection((host, port), timeout=10)
             s.sendall(request)
