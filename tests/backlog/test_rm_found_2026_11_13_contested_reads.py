@@ -22,6 +22,9 @@ import pytest
 
 _QUERY = {"a": {"$gte": 0}, "b": {"$gte": 0}}
 
+#: How many explains `_explain_cost` measures at each size.
+_RUNS = 15
+
 
 def _seed(db: Any, n: int) -> None:
     db.drop_collection("c")
@@ -50,15 +53,21 @@ def _counters(client: Any) -> dict[str, int]:
 def _explain_cost(client: Any) -> dict[int, dict[str, int]]:
     """What an explain at `queryPlanner` of the contested find with a limit
     adds to `_counters`, over 10,000 documents and 100,000: the fewest of
-    three runs, so that a background thread's reads in one window do not
-    count."""
+    `_RUNS` runs. The storage counters are the whole server's, and both
+    servers read in the background while idle (2026-12-01, half-second
+    windows: mongod 8.2.11 0 to 2 reads, this server 2), so one window in
+    eight here carried a read that was not the explain's, and CI run
+    46623998385 found one in all three of its windows at 100,000 (3,520
+    against 3,519). Another thread only adds reads, so the fewest is the
+    explain's own; the first run, which also builds what later ones reuse
+    (4 reads more), never is."""
     db = client["rm_found_contested_reads"]
     out: dict[int, dict[str, int]] = {}
     try:
         for n in (10_000, 100_000):
             _seed(db, n)
             runs = []
-            for _ in range(3):
+            for _ in range(_RUNS):
                 before = _counters(client)
                 db.command(
                     "explain",
