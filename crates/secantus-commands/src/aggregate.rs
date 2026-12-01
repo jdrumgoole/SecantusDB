@@ -324,6 +324,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let Ok(storage) = ctx.storage() {
         crate::opdebug::note_resolved_views(storage, &ctx.db_name, coll.as_deref(), &pipeline);
     }
+    // Its accesses end before it runs (`topstats`); its `explain` counts
+    // them itself.
+    let accesses = match ctx.storage() {
+        Ok(storage) => crate::topstats::reads(|| {
+            crate::opdebug::read_namespaces(storage, &ctx.db_name, coll.as_deref(), &pipeline)
+        }),
+        Err(_) => crate::topstats::reads(Vec::new),
+    };
     // `$score`, `$rankFusion` and `$scoreFusion`, as the stages that run them.
     let pipeline = if crate::hybrid::mentions_hybrid(&pipeline) {
         match crate::hybrid::prepare(pipeline, coll.as_deref()) {
@@ -709,6 +717,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `$sort` or `$project` of a `$bucket`, `$sortByCount` or `$count`
     // (RM-360).
     let mut sorted_after_sbe: Option<AfterCursorStage> = None;
+    drop(accesses);
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
         Some(c) => {
@@ -5826,14 +5835,11 @@ fn apply_coll_stats(
         let storage_stats = crate::stats_admin::storage_stats(storage, db, coll, scale)?;
         out.insert("storageStats", storage_stats);
     }
-    if spec.is_some_and(|s| s.contains_key("latencyStats")) {
+    if let Some(Bson::Document(options)) = spec.and_then(|s| s.get("latencyStats")) {
+        let histograms = options.get_bool("histograms").unwrap_or(false);
         out.insert(
             "latencyStats",
-            doc! {
-                "reads": {"latency": 0_i64, "ops": 0_i64},
-                "writes": {"latency": 0_i64, "ops": 0_i64},
-                "commands": {"latency": 0_i64, "ops": 0_i64},
-            },
+            crate::topstats::latency_stats(&ns_text, histograms),
         );
     }
     if spec.is_some_and(|s| s.contains_key("count")) {
@@ -6205,6 +6211,18 @@ fn apply_out(
             )
             .map_err(command_error)?;
     }
+    // mongod reads its target and counts its insert into it before it puts
+    // the new collection in the target's place (8.2.11), which ends the
+    // record of one that was there.
+    let replaces = storage
+        .collection_exists(&out_db, &out_coll)
+        .map_err(command_error)?;
+    drop(crate::topstats::read(&out_db, &out_coll));
+    drop(crate::topstats::access(
+        &out_db,
+        &out_coll,
+        ("insert", Some("readLock")),
+    ));
     let (renamed, why) = storage
         .rename_collection(&out_db, &tmp, &out_db, &out_coll, true)
         .map_err(command_error)?;
@@ -6221,6 +6239,9 @@ fn apply_out(
                 why.unwrap_or_default()
             ),
         ));
+    }
+    if replaces {
+        crate::topstats::dropped(&out_db, &out_coll);
     }
     Ok(Vec::new())
 }
@@ -6493,6 +6514,7 @@ fn apply_merge(
             }
             let batch = encoded.len();
             let round = crate::lock_manager::write_rounds(&merge.db, &merge.coll, 1);
+            let _access = crate::topstats::access(&merge.db, &merge.coll, crate::topstats::INSERT);
             let (_, errors) = storage
                 .insert(&merge.db, &merge.coll, encoded, false)
                 .map_err(command_error)?;
@@ -7105,7 +7127,7 @@ fn merge_validate_on(
 }
 
 /// Whether the first pipeline stage has `key`.
-fn first_stage_has(pipeline: &[Bson], key: &str) -> bool {
+pub(crate) fn first_stage_has(pipeline: &[Bson], key: &str) -> bool {
     matches!(pipeline.first(), Some(Bson::Document(d)) if d.contains_key(key))
 }
 

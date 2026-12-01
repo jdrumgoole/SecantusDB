@@ -2690,6 +2690,7 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
             return reply;
         }
     }
+    let _running = topstats::enter(ctx.top_stats.as_ref(), command_name(doc));
     // A write of a view is refused here, after its session is checked out
     // (or under its transaction's locks), taking the rounds mongod takes
     // before it finds the view (RM-589).
@@ -2735,7 +2736,10 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
         Err(e) => return e.into_reply(),
     };
     let doc = planned.as_ref().unwrap_or(doc);
+    // The collections it reads and writes, for `top` and `latencyStats`.
+    let access = topstats::command(command_name(doc), doc, &ctx.db_name, ctx.storage.as_deref());
     let (result, read_at) = snapshot::run(doc, command_name(doc), ctx, |ctx| handler(doc, ctx));
+    drop(access);
     match result {
         Ok(mut reply) => {
             // A snapshot read reports the time it read at (a getMore's

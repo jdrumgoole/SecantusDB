@@ -209,6 +209,7 @@ pub fn convert_to_capped(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
             ),
         ));
     }
+    crate::topstats::dropped(&db, &coll);
     // mongod's line names the copy it built (measured 8.2.11, RM-596).
     ctx.worked_through = Some(format!("{db}.{tmp}"));
     Ok(doc! { "ok": 1.0 })

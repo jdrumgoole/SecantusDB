@@ -4,15 +4,26 @@
 //! each category of work took. Before this existed every `{time, count}` was a
 //! hard zero, so `mongotop` rendered an idle server no matter the load.
 //!
-//! The section mapping was **probed against real mongod 8.3.4**, not assumed --
-//! and the obvious assumptions are wrong in four places: `aggregate`, `count`,
-//! `distinct` and `findAndModify` all land in `commands`, NOT in
-//! `queries`/`update`. mongod's `queries` section is essentially just `find`.
-//! Counts are per COMMAND, not per document: a 3-document `insert` bumps the
-//! count by 1.
+//! mongod keeps one record per collection for `top` and for `$collStats`'
+//! `latencyStats`, and adds to it for each ACCESS an operation makes to a
+//! collection (`AutoStatsTracker`, `Top::record`), so neither counts
+//! commands. Measured on mongod 8.2.11 (2026-12-01):
+//!
+//! - an `insert` is one access whatever its documents; an `update` or
+//!   `delete` is one for each statement it reaches, in a `bulkWrite` too;
+//! - an `aggregate` is one for each collection it reads (a view and the
+//!   collection beneath it, a `$lookup`'s), over once it starts running, so
+//!   a `$collStats` counts itself and no pipeline's run is timed; a `find`,
+//!   `count` or `distinct` of a view is one more of the view;
+//! - `aggregate`, `count`, `distinct` and `findAndModify` are in `top`'s
+//!   `commands`; a `$merge` is an `update` (or `insert`) of its target;
+//! - a command that does not parse makes none, one that fails later does;
+//! - a collection's record ends with it: dropped, renamed, or replaced.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::status::OpKind;
 
 /// The nine sections mongod reports per namespace, in its own order.
 pub const TOP_SECTIONS: [&str; 9] = [
@@ -27,41 +38,44 @@ pub const TOP_SECTIONS: [&str; 9] = [
     "commands",
 ];
 
-/// Namespaced commands that take a write lock. Everything else falling through
-/// to `commands` is a read. Probed: `createIndexes` / `dropIndexes` /
-/// `findAndModify` are writeLock; `aggregate` / `count` / `distinct` /
-/// `listIndexes` / `explain` are readLock.
-const WRITE_COMMANDS: [&str; 11] = [
-    "createIndexes",
-    "dropIndexes",
-    "deleteIndexes",
-    "findAndModify",
-    "findandmodify",
-    "create",
-    "drop",
-    "renameCollection",
-    "collMod",
-    "convertToCapped",
-    "emptycapped",
-];
+/// What one access to a collection counts as: its section, and the lock it
+/// took (`compact` and `create` count neither kind).
+pub type Counted = (&'static str, Option<&'static str>);
 
-/// `(section, lock_kind)` for a command name.
-pub fn section_for(name: &str) -> (&'static str, &'static str) {
-    match name {
-        "find" => ("queries", "readLock"),
-        "getMore" => ("getmore", "readLock"),
-        "insert" => ("insert", "writeLock"),
-        "update" => ("update", "writeLock"),
-        "delete" => ("remove", "writeLock"),
-        _ => (
-            "commands",
-            if WRITE_COMMANDS.contains(&name) {
-                "writeLock"
-            } else {
-                "readLock"
-            },
-        ),
-    }
+pub const INSERT: Counted = ("insert", Some("writeLock"));
+pub const UPDATE: Counted = ("update", Some("writeLock"));
+pub const REMOVE: Counted = ("remove", Some("writeLock"));
+
+/// What a command's own access counts as, for the commands that make one
+/// access each, of the collection they name. `None` for the rest: `insert`,
+/// `update`, `delete` and `aggregate` (and the `bulkWrite` and `$merge` that
+/// run them) count where they make each access, and mongod counts none of
+/// `validate`, `dataSize`, `drop`, `renameCollection`, `convertToCapped`.
+fn command_access(name: &str) -> Option<Counted> {
+    Some(match name {
+        "find" => ("queries", Some("readLock")),
+        "getMore" => ("getmore", Some("readLock")),
+        "count"
+        | "distinct"
+        | "listIndexes"
+        | "collStats"
+        | "collstats"
+        | "explain"
+        | "mapReduce"
+        | "mapreduce"
+        | "planCacheClear"
+        | "planCacheListFilters"
+        | "planCacheSetFilter"
+        | "planCacheClearFilters" => ("commands", Some("readLock")),
+        "findAndModify" | "findandmodify" | "createIndexes" | "dropIndexes" | "deleteIndexes" => {
+            ("commands", Some("writeLock"))
+        }
+        // mongod counts `collMod` under neither lock; that this server counts
+        // it as a write is a scope decision (`tasks/backlog-rust-mongodb.md`).
+        "collMod" => ("commands", Some("writeLock")),
+        "compact" | "create" => ("commands", None),
+        _ => return None,
+    })
 }
 
 /// The collection a command acts on, or `None` when it isn't namespaced.
@@ -69,8 +83,6 @@ pub fn section_for(name: &str) -> (&'static str, &'static str) {
 /// For most commands the first key's value IS the collection name. `getMore` is
 /// the exception (its value is the cursor id, the namespace rides in
 /// `collection`), and `explain` nests the command it explains one level down.
-/// Commands with no collection -- `ping`, `hello`, `serverStatus`,
-/// `listCollections` -- are not attributed to any namespace, matching mongod.
 pub fn namespace_target<'a>(name: &str, doc: &'a bson::Document) -> Option<&'a str> {
     match name {
         "getMore" => doc.get_str("collection").ok(),
@@ -84,6 +96,204 @@ pub fn namespace_target<'a>(name: &str, doc: &'a bson::Document) -> Option<&'a s
     .filter(|s| !s.is_empty())
 }
 
+/// The command this thread is running, for the accesses it makes.
+#[derive(Clone)]
+struct Running {
+    stats: Arc<TopStats>,
+    /// Which latency histogram its accesses go to, whatever each one does:
+    /// the update a `$merge` makes is a read there (mongod's
+    /// `Command::ReadWriteType`).
+    kind: OpKind,
+    /// What its reads of collections count as.
+    reads: Counted,
+}
+
+thread_local! {
+    static RUNNING: std::cell::RefCell<Option<Running>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes a command the thread's running one until dropped.
+pub struct RunningScope(Option<Running>);
+
+impl Drop for RunningScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        RUNNING.with(|r| *r.borrow_mut() = previous);
+    }
+}
+
+/// Run `name`, counting its accesses in `stats`.
+pub fn enter(stats: Option<&Arc<TopStats>>, name: &str) -> RunningScope {
+    let running = stats.map(|stats| Running {
+        stats: stats.clone(),
+        kind: OpKind::of(name),
+        reads: match name {
+            "find" => ("queries", Some("readLock")),
+            _ => ("commands", Some("readLock")),
+        },
+    });
+    RunningScope(RUNNING.with(|r| r.replace(running)))
+}
+
+/// Count nothing until dropped: the server's own reads, not the command's.
+pub fn uncounted() -> RunningScope {
+    RunningScope(RUNNING.with(|r| r.take()))
+}
+
+/// An access to collections, counted against each when dropped, as mongod's
+/// `AutoStatsTracker` counts one (so an access that fails counts).
+#[must_use]
+pub struct Access(Option<(Running, Vec<String>, Counted, std::time::Instant)>);
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        if let Some((running, namespaces, counted, started)) = self.0.take() {
+            let micros = started.elapsed().as_micros().min(i64::MAX as u128) as i64;
+            for ns in &namespaces {
+                running.stats.record(ns, counted, running.kind, micros);
+            }
+        }
+    }
+}
+
+fn begin(
+    counted: impl Fn(&Running) -> Counted,
+    namespaces: impl FnOnce() -> Vec<String>,
+) -> Access {
+    Access(RUNNING.with(|r| r.borrow().clone()).map(|running| {
+        let counted = counted(&running);
+        (running, namespaces(), counted, std::time::Instant::now())
+    }))
+}
+
+/// One access to `db.coll`.
+pub fn access(db: &str, coll: &str, counted: Counted) -> Access {
+    begin(|_| counted, || vec![format!("{db}.{coll}")])
+}
+
+/// One read of `db.coll` by the running command.
+pub fn read(db: &str, coll: &str) -> Access {
+    begin(|r| r.reads, || vec![format!("{db}.{coll}")])
+}
+
+/// One read by the running command of each of the namespaces that
+/// `namespaces` gives (not called when nothing is counted).
+pub fn reads(namespaces: impl FnOnce() -> Vec<String>) -> Access {
+    begin(|r| r.reads, namespaces)
+}
+
+/// The running command's own access, if it is one that makes one
+/// ([`command_access`]).
+pub fn command(
+    name: &str,
+    doc: &bson::Document,
+    db: &str,
+    storage: Option<&dyn crate::storage::Storage>,
+) -> Option<Access> {
+    let counted = command_access(name)?;
+    let coll = namespace_target(name, doc)?;
+    let exists = || storage.is_some_and(|s| s.collection_exists(db, coll).unwrap_or(false));
+    match name {
+        // mongod's explain of a write, and a `create` of what is there
+        // already, count no access; `aggregate`'s explain counts its own.
+        "explain" => {
+            let inner = doc.get_document("explain").ok()?.keys().next()?;
+            if !matches!(inner.as_str(), "find" | "count" | "distinct") {
+                return None;
+            }
+        }
+        "create" if exists() => return None,
+        // mongod parses its query before it takes the collection, where
+        // `count` and `distinct` parse theirs after.
+        "findAndModify" | "findandmodify"
+            if doc
+                .get_document("query")
+                .is_ok_and(|q| crate::argtypes::unknown_operator_in_filter(q).is_some()) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    Some(access(db, coll, counted))
+}
+
+/// `db.coll` was dropped, or renamed away or over: its counts start again
+/// (mongod's `Top::collectionDropped`).
+pub fn dropped(db: &str, coll: &str) {
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow().as_ref() {
+            running.stats.forget(&format!("{db}.{coll}"));
+        }
+    });
+}
+
+/// mongod's `OperationLatencyHistogram` has 51 buckets. Their lower bounds in
+/// microseconds: 0, the powers of two from 2 to 2^40, and half-way between
+/// each from 2^11 to 2^21.
+const BUCKETS: usize = 51;
+
+fn bucket_bound(bucket: usize) -> i64 {
+    match bucket {
+        0 => 0,
+        1..=10 => 1 << bucket,
+        11..=30 => {
+            let (power, half) = (11 + (bucket - 11) / 2, (bucket - 11) % 2);
+            (1_i64 << power) + half as i64 * (1_i64 << (power - 1))
+        }
+        _ => 1 << (bucket - 10),
+    }
+}
+
+fn bucket_of(micros: i64) -> usize {
+    (1..BUCKETS)
+        .rev()
+        .find(|b| bucket_bound(*b) <= micros)
+        .unwrap_or(0)
+}
+
+/// One of a collection's latency histograms.
+#[derive(Debug, Clone, Copy)]
+struct Latency {
+    total: Slot,
+    buckets: [i64; BUCKETS],
+}
+
+impl Default for Latency {
+    fn default() -> Self {
+        Latency {
+            total: Slot::default(),
+            buckets: [0; BUCKETS],
+        }
+    }
+}
+
+impl Latency {
+    fn report(&self, histograms: bool) -> bson::Document {
+        let mut out = bson::Document::new();
+        if histograms {
+            let filled: Vec<bson::Document> = (0..BUCKETS)
+                .filter(|b| self.buckets[*b] > 0)
+                .map(|b| bson::doc! {"micros": bucket_bound(b), "count": self.buckets[b]})
+                .collect();
+            out.insert("histogram", filled);
+        }
+        out.insert("latency", self.total.micros);
+        out.insert("ops", self.total.count);
+        // Queryable encryption is an Enterprise feature: nothing is ever
+        // counted here on a Community mongod either.
+        out.insert("queryableEncryptionLatencyMicros", 0_i64);
+        out
+    }
+}
+
+/// What is counted of one namespace.
+#[derive(Debug, Default)]
+struct Usage {
+    sections: HashMap<&'static str, Slot>,
+    /// Reads, writes, commands.
+    latency: [Latency; 3],
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Slot {
     pub micros: i64,
@@ -94,7 +304,7 @@ pub struct Slot {
 /// serialises the writes, which is ample for a counter bump.
 #[derive(Debug, Default)]
 pub struct TopStats {
-    inner: Mutex<HashMap<String, HashMap<&'static str, Slot>>>,
+    inner: Mutex<HashMap<String, Usage>>,
     /// `serverStatus.opcounters`, in mongod's order: insert, query, update,
     /// delete, getmore, command.
     ops: [std::sync::atomic::AtomicI64; 6],
@@ -209,24 +419,28 @@ impl TopStats {
         std::array::from_fn(|i| self.ops[i].load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Accumulate one operation against `namespace` (`db.collection`).
-    pub fn record(&self, namespace: &str, name: &str, micros: i64) {
+    /// Accumulate one access to `namespace` (`db.collection`) by a command
+    /// of `kind`.
+    pub fn record(&self, namespace: &str, counted: Counted, kind: OpKind, micros: i64) {
         let micros = micros.max(0);
-        let (section, lock_kind) = section_for(name);
+        let (section, lock_kind) = counted;
         let Ok(mut map) = self.inner.lock() else {
             return; // a poisoned counter must never take the server down
         };
-        let entry = map.entry(namespace.to_string()).or_insert_with(|| {
-            TOP_SECTIONS
-                .iter()
-                .map(|s| (*s, Slot::default()))
-                .collect::<HashMap<_, _>>()
-        });
-        for key in ["total", lock_kind, section] {
-            let slot = entry.entry(key).or_default();
+        let usage = map.entry(namespace.to_string()).or_default();
+        for key in ["total", section].into_iter().chain(lock_kind) {
+            let slot = usage.sections.entry(key).or_default();
             slot.micros += micros;
             slot.count += 1;
         }
+        let latency = &mut usage.latency[match kind {
+            OpKind::Read => 0,
+            OpKind::Write => 1,
+            OpKind::Command => 2,
+        }];
+        latency.total.micros += micros;
+        latency.total.count += 1;
+        latency.buckets[bucket_of(micros)] += 1;
     }
 
     /// Drop a namespace's counters. Probed on mongod 8.3.4: dropping a
@@ -239,7 +453,30 @@ impl TopStats {
 
     /// Counters for one namespace, or `None` if it has seen no work.
     pub fn snapshot_ns(&self, namespace: &str) -> Option<HashMap<&'static str, Slot>> {
-        self.inner.lock().ok()?.get(namespace).cloned()
+        self.inner
+            .lock()
+            .ok()?
+            .get(namespace)
+            .map(|usage| usage.sections.clone())
+    }
+}
+
+/// `$collStats`' `latencyStats` of `namespace`, as the running command's
+/// server counts it. A transaction's statements are counted as the reads and
+/// writes they are, so `transactions` is always empty, as on mongod 8.2.11.
+pub fn latency_stats(namespace: &str, histograms: bool) -> bson::Document {
+    let latency = RUNNING
+        .with(|r| {
+            let running = r.borrow();
+            let map = running.as_ref()?.stats.inner.lock().ok()?;
+            map.get(namespace).map(|usage| usage.latency)
+        })
+        .unwrap_or_default();
+    bson::doc! {
+        "commands": latency[2].report(histograms),
+        "reads": latency[0].report(histograms),
+        "writes": latency[1].report(histograms),
+        "transactions": Latency::default().report(histograms),
     }
 }
 
@@ -279,28 +516,62 @@ mod tests {
     }
 
     #[test]
-    fn sections_match_the_mongod_probe() {
-        // The four the naive mapping got wrong.
-        assert_eq!(section_for("aggregate"), ("commands", "readLock"));
-        assert_eq!(section_for("count"), ("commands", "readLock"));
-        assert_eq!(section_for("distinct"), ("commands", "readLock"));
-        assert_eq!(section_for("findAndModify"), ("commands", "writeLock"));
-        // And the ones it got right.
-        assert_eq!(section_for("find"), ("queries", "readLock"));
-        assert_eq!(section_for("getMore"), ("getmore", "readLock"));
-        assert_eq!(section_for("insert"), ("insert", "writeLock"));
-        assert_eq!(section_for("update"), ("update", "writeLock"));
-        assert_eq!(section_for("delete"), ("remove", "writeLock"));
-        assert_eq!(section_for("createIndexes"), ("commands", "writeLock"));
-        assert_eq!(section_for("listIndexes"), ("commands", "readLock"));
+    fn commands_count_as_the_mongod_probe_found() {
+        let read = |section| Some((section, Some("readLock")));
+        let write = |section| Some((section, Some("writeLock")));
+        assert_eq!(command_access("find"), read("queries"));
+        assert_eq!(command_access("getMore"), read("getmore"));
+        assert_eq!(command_access("count"), read("commands"));
+        assert_eq!(command_access("distinct"), read("commands"));
+        assert_eq!(command_access("listIndexes"), read("commands"));
+        assert_eq!(command_access("findAndModify"), write("commands"));
+        assert_eq!(command_access("createIndexes"), write("commands"));
+        // A scope decision: mongod counts it under neither lock.
+        assert_eq!(command_access("collMod"), write("commands"));
+        assert_eq!(command_access("create"), Some(("commands", None)));
+        assert_eq!(command_access("validate"), None);
+    }
+
+    /// The bounds mongod 8.2.11 printed in a histogram, and the ends.
+    #[test]
+    fn histogram_buckets_are_mongods() {
+        for bound in [0, 16, 32, 12288, 32768, 98304, 262144, 1 << 40] {
+            assert_eq!(bucket_bound(bucket_of(bound)), bound);
+        }
+        assert_eq!(bucket_bound(bucket_of(1)), 0);
+        assert_eq!(bucket_bound(bucket_of(3071)), 2048);
+        assert_eq!(bucket_bound(bucket_of(3072)), 3072);
+        assert_eq!(bucket_bound(bucket_of(i64::MAX)), 1 << 40);
+        assert!((1..BUCKETS).all(|b| bucket_bound(b - 1) < bucket_bound(b)));
+    }
+
+    /// A `$merge`'s update is an update to `top`, and a read to
+    /// `latencyStats`, as its `aggregate` is (mongod 8.2.11).
+    #[test]
+    fn an_access_is_timed_as_its_command() {
+        let stats = Arc::new(TopStats::new());
+        let _running = enter(Some(&stats), "aggregate");
+        drop(access("db", "c", UPDATE));
+        {
+            let _none = uncounted();
+            drop(access("db", "c", UPDATE));
+        }
+        assert_eq!(stats.snapshot_ns("db.c").unwrap()["update"].count, 1);
+        let ops = |section: &str| {
+            let all = latency_stats("db.c", false);
+            all.get_document(section).unwrap().get_i64("ops").unwrap()
+        };
+        assert_eq!((ops("reads"), ops("writes")), (1, 0));
+        dropped("db", "c");
+        assert_eq!(ops("reads"), 0);
     }
 
     #[test]
     fn total_is_read_plus_write() {
         let t = TopStats::new();
-        t.record("db.c", "insert", 10);
-        t.record("db.c", "find", 5);
-        t.record("db.c", "update", 7);
+        t.record("db.c", INSERT, OpKind::Write, 10);
+        t.record("db.c", ("queries", Some("readLock")), OpKind::Read, 5);
+        t.record("db.c", UPDATE, OpKind::Write, 7);
         let ns = t.snapshot_ns("db.c").unwrap();
         assert_eq!(ns["total"].count, 3);
         assert_eq!(ns["readLock"].count, 1);
@@ -309,13 +580,13 @@ mod tests {
         assert_eq!(ns["insert"].count, 1);
         assert_eq!(ns["queries"].count, 1);
         assert_eq!(ns["update"].count, 1);
-        assert_eq!(ns["remove"].count, 0);
+        assert!(!ns.contains_key("remove"));
     }
 
     #[test]
     fn forget_resets_a_namespace() {
         let t = TopStats::new();
-        t.record("db.c", "insert", 10);
+        t.record("db.c", INSERT, OpKind::Write, 10);
         assert!(t.snapshot_ns("db.c").is_some());
         t.forget("db.c");
         assert!(t.snapshot_ns("db.c").is_none());
@@ -345,7 +616,7 @@ mod tests {
     #[test]
     fn negative_elapsed_is_clamped() {
         let t = TopStats::new();
-        t.record("db.c", "insert", -5);
+        t.record("db.c", INSERT, OpKind::Write, -5);
         assert_eq!(t.snapshot_ns("db.c").unwrap()["insert"].micros, 0);
     }
 }

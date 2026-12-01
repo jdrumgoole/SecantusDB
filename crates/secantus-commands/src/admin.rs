@@ -1410,10 +1410,12 @@ pub fn drop(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // Mirrors commands.py::_drop.
         return Ok(doc! { "ok": 1.0 });
     }
-    // A view had no indexes to count: mongod answers `{ns, ok}`.
+    // A view had no indexes to count: mongod answers `{ns, ok}`, and keeps
+    // its `top` record.
     if was_view {
         return Ok(doc! { "ns": ns, "ok": 1.0 });
     }
+    crate::topstats::dropped(&ctx.db_name, &coll);
     // mongod's field order: the count first, then the namespace.
     Ok(doc! { "nIndexesWas": n_indexes as i32, "ns": ns, "ok": 1.0 })
 }
@@ -5088,7 +5090,16 @@ pub fn drop_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             }
         }
     }
+    let collections: Vec<String> = storage
+        .list_collections(&ctx.db_name)
+        .map_err(command_error)?
+        .into_iter()
+        .filter(|coll| !crate::views::is_view(storage, &ctx.db_name, coll))
+        .collect();
     storage.drop_database(&ctx.db_name).map_err(command_error)?;
+    for coll in &collections {
+        crate::topstats::dropped(&ctx.db_name, coll);
+    }
     // A replica-set member answers `{ok: 1}` alone (measured 8.2.11,
     // 2026-10-11, for an empty database, one with a collection and one with
     // a view). `dropped` is the standalone reply.
@@ -5238,6 +5249,10 @@ pub fn rename_collection(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
             _ => m,
         };
         return Ok(CommandError::new(code, name, m).into_reply());
+    }
+    crate::topstats::dropped(&src_db, &src_coll);
+    if drop_target {
+        crate::topstats::dropped(&dst_db, &dst_coll);
     }
     // A rename invalidates cursors open on the source (and the dropped target),
     // same as a drop — a later getMore then fails with CursorNotFound. Mirrors

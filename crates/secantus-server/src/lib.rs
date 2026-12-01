@@ -1613,22 +1613,6 @@ fn run_dispatch(
                 d.insert("codeName", "InternalError");
                 d
             });
-    // `top` accounting. Only commands that name a collection are attributed to
-    // a namespace -- `ping` / `hello` / `serverStatus` / `listCollections`
-    // never appear in mongod's `top` output either.
-    if let Some(name) = request.keys().next() {
-        if let Some(coll) = secantus_commands::topstats::namespace_target(name, request) {
-            let ns = format!("{}.{}", ctx.db_name, coll);
-            let micros = started.elapsed().as_micros().min(i64::MAX as u128) as i64;
-            shared.top_stats.record(&ns, name, micros);
-            // A successful drop resets the namespace's counters -- probed on
-            // mongod 8.3.4, where a dropped-and-recreated collection restarts
-            // from zero rather than carrying its history forward.
-            if name == "drop" && reply_ok(&reply) {
-                shared.top_stats.forget(&ns);
-            }
-        }
-    }
     // The slow-operation log: mongod writes one `Slow query` line for every
     // operation that ran for `slowms` or longer, at any profiling level. It is
     // the only record of WHERE a stall was -- a client sees one slow call and

@@ -84,10 +84,10 @@ def test_build_info_names_the_macos_target_os(rust_mongo: Any, mongod: Any) -> N
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-924")
+@pytest.mark.backlog_fixed("RM-924")
 def test_latency_stats_count_operations(rust_mongo: Any, mongod: Any) -> None:
     """`latencyStats` counts a collection's reads and writes, and has a
-    `transactions` section."""
+    `transactions` section. This server's counted nothing."""
 
     def run(client: Any) -> tuple:
         db = _fresh(client, "rm040lat")
@@ -106,6 +106,185 @@ def test_latency_stats_count_operations(rust_mongo: Any, mongod: Any) -> None:
 
     want = run(mongod)
     assert want[1] == 1, want
+    assert run(rust_mongo) == want
+
+
+def _accesses(client: Any, op: Any, colls: tuple[str, ...]) -> list:
+    """What `op` adds to each collection's `latencyStats` and `top` counts,
+    and whether a histogram holds every operation counted."""
+    db = _fresh(client, "rm924")
+    db.c.insert_many([{"_id": i, "a": i} for i in range(10)])
+    db.o.insert_one({"_id": 1})
+    db.command("create", "v", viewOn="c", pipeline=[])
+
+    def latency(coll: str) -> dict:
+        stage = {"$collStats": {"latencyStats": {"histograms": True}}}
+        stats = next(db[coll].aggregate([stage]))["latencyStats"]
+        for section in stats.values():
+            assert sum(h["count"] for h in section["histogram"]) == section["ops"]
+        return {name: section["ops"] for name, section in stats.items()}
+
+    def top() -> dict:
+        totals = client.admin.command("top")["totals"]
+        return {coll: {k: v["count"] for k, v in totals[f"rm924.{coll}"].items()} for coll in colls}
+
+    before = [latency(coll) for coll in colls]
+    top_before = top()
+    try:
+        op(client, db)
+        code = None
+    except pymongo.errors.OperationFailure as exc:
+        code = exc.code
+    top_after = top()
+    after = [latency(coll) for coll in colls]
+    return [
+        code,
+        [{k: a[k] - b[k] for k in a if a[k] != b[k]} for a, b in zip(after, before, strict=True)],
+        [
+            {k: n - top_before[c][k] for k, n in top_after[c].items() if n != top_before[c][k]}
+            for c in colls
+        ],
+    ]
+
+
+_TWO_UPDATES = {"update": "c", "updates": [{"q": {}, "u": {"$set": {"x": 1}}}] * 2}
+_BAD_QUERY = {"a": {"$zz": 1}}
+
+
+def _transaction(client: Any, db: Any) -> None:
+    with client.start_session() as s, s.start_transaction():
+        db.c.insert_one({"_id": 100}, session=s)
+        db.c.find_one({}, session=s)
+
+
+def _bulk(client: Any, db: Any) -> None:
+    ops = [pymongo.InsertOne({}, namespace=f"rm924.{c}") for c in "co"]
+    client.bulk_write([*ops, pymongo.DeleteOne({}, namespace="rm924.c")])
+
+
+def _lookup(source: str) -> dict:
+    return {"$lookup": {"from": source, "localField": "a", "foreignField": "_id", "as": "x"}}
+
+
+@pytest.mark.backlog_fixed("RM-924")
+@pytest.mark.parametrize(
+    ("op", "colls"),
+    [
+        (lambda _, db: db.c.insert_many([{}, {}]), ("c",)),
+        (lambda _, db: db.command(_TWO_UPDATES), ("c",)),
+        (_bulk, ("c", "o")),
+        (_transaction, ("c",)),
+        (lambda _, db: list(db.c.find().batch_size(3)), ("c",)),
+        (lambda _, db: db.command({"find": "c", "zz": 1}), ("c",)),
+        (lambda _, db: list(db.c.find(_BAD_QUERY)), ("c",)),
+        (lambda _, db: db.c.find_one_and_delete(_BAD_QUERY), ("c",)),
+        (lambda _, db: list(db.v.find()), ("c", "v")),
+        (lambda _, db: list(db.v.aggregate([])), ("c", "v")),
+        (lambda _, db: db.v.insert_one({}), ("c", "v")),
+        (lambda _, db: list(db.c.aggregate([_lookup("o")])), ("c", "o")),
+        (lambda _, db: list(db.o.aggregate([_lookup("v")])), ("c", "v", "o")),
+        (lambda _, db: list(db.c.aggregate([{"$merge": "o"}])), ("c", "o")),
+        (lambda _, db: list(db.c.aggregate([{"$out": "o"}])), ("c",)),
+        (lambda _, db: db.command({"explain": {"find": "v"}}), ("c", "v")),
+        (lambda _, db: db.c.create_index("a"), ("c",)),
+        (lambda _, db: db.command({"validate": "c"}), ("c",)),
+    ],
+    ids=[
+        "insert",
+        "update-x2",
+        "bulkWrite",
+        "transaction",
+        "getMore",
+        "unparsed",
+        "bad-find",
+        "bad-findAndModify",
+        "find-view",
+        "aggregate-view",
+        "insert-view",
+        "lookup",
+        "lookup-view",
+        "merge",
+        "out",
+        "explain-view",
+        "createIndexes",
+        "validate",
+    ],
+)
+def test_latency_stats_and_top_count_accesses(
+    rust_mongo: Any, mongod_rs: Any, op: Any, colls: tuple[str, ...]
+) -> None:
+    """`latencyStats` and `top` count each access to a collection, one record
+    for both (8.2.11). `top` here counted commands, under the one collection
+    each names."""
+    assert _accesses(rust_mongo, op, colls) == _accesses(mongod_rs, op, colls)
+
+
+@pytest.mark.backlog_fixed("RM-924")
+@pytest.mark.parametrize("how", ["drop", "rename", "replace", "out", "capped", "dropDatabase"])
+def test_latency_stats_end_with_the_collection(rust_mongo: Any, mongod_rs: Any, how: str) -> None:
+    """A collection's counts start again once it is dropped or replaced."""
+
+    def run(client: Any) -> dict:
+        db = _fresh(client, "rm924end")
+        db.c.insert_one({})
+        db.o.insert_one({})
+        {
+            "drop": lambda: db.c.drop(),
+            "rename": lambda: db.c.rename("r"),
+            "replace": lambda: db.o.rename("c", dropTarget=True),
+            "out": lambda: list(db.o.aggregate([{"$out": "c"}])),
+            "capped": lambda: db.command({"convertToCapped": "c", "size": 4096}),
+            "dropDatabase": lambda: client.drop_database(db.name),
+        }[how]()
+        stats = next(db.c.aggregate([{"$collStats": {"latencyStats": {}}}]))["latencyStats"]
+        return {name: section["ops"] for name, section in stats.items()}
+
+    want = run(mongod_rs)
+    assert want == {"commands": 0, "reads": 1, "writes": 0, "transactions": 0}
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-961")
+def test_latency_stats_count_a_graph_lookups_searches(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 counts an access of a `$graphLookup`'s collection for
+    each search it makes."""
+
+    def run(client: Any) -> tuple:
+        db = _fresh(client, "rm924graph")
+        db.c.insert_many([{"_id": i} for i in range(10)])
+        db.o.insert_one({"_id": 1})
+        spec = {
+            "from": "o",
+            "startWith": "$_id",
+            "connectFromField": "_id",
+            "connectToField": "_id",
+            "as": "x",
+        }
+        list(db.c.aggregate([{"$graphLookup": spec}]))
+        stats = next(db.o.aggregate([{"$collStats": {"latencyStats": {}}}]))["latencyStats"]
+        return stats["reads"]["ops"], stats["writes"]["ops"]
+
+    want = run(mongod)
+    assert want == (11, 1)  # the ten searches and the `$collStats`; the insert
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-962")
+def test_top_lists_the_namespaces_it_has_counted(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's `top` lists each namespace it has a record of: one
+    that was read and never existed, and not a collection whose record
+    ended (`convertToCapped`) and has not been used since."""
+
+    def run(client: Any) -> list:
+        db = _fresh(client, "rm924top")
+        db.o.insert_one({})
+        db.command({"convertToCapped": "o", "size": 4096})
+        list(db.nosuch.find())
+        totals = client.admin.command("top")["totals"]
+        return sorted(ns for ns in totals if ns.startswith("rm924top."))
+
+    want = run(mongod)
+    assert want == ["rm924top.nosuch"]
     assert run(rust_mongo) == want
 
 

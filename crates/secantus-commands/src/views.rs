@@ -238,6 +238,17 @@ pub(crate) fn write_refusal(name: &str, doc: &Document, ctx: &CommandContext) ->
                     crate::profiler::refused_statement(db, coll, op, &spec, error, doc, !in_txn);
                 }
             }
+            for _ in 0..if name == "insert" { 1 } else { reported } {
+                drop(crate::topstats::access(
+                    db,
+                    coll,
+                    match name {
+                        "insert" => crate::topstats::INSERT,
+                        "update" => crate::topstats::UPDATE,
+                        _ => crate::topstats::REMOVE,
+                    },
+                ));
+            }
             let mut reply = doc! { "n": 0_i32 };
             if name == "update" {
                 reply.insert("nModified", 0_i32);
