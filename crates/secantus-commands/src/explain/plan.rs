@@ -498,6 +498,7 @@ impl Docs<'_> {
             multi: true,
             upsert: false,
             returns: false,
+            upsert_returns: false,
             known: self.known.as_deref(),
             query: None,
             clustered: self.clustered,
@@ -2826,7 +2827,14 @@ fn tried(
     // predicate's is decided without reading the documents when it can be.
     let shortcut = |found: &mut Vec<(Access, Option<Preference>)>| {
         if let [(scan, Some(_)), (walk, None)] = found.as_slice() {
-            if let Some(walk_wins) = counted(scan, walk, q, trial) {
+            let began = std::time::Instant::now();
+            if let Some((walk_wins, rounds, eof)) = counted(scan, walk, q, trial) {
+                // The trial it stands for, counted as mongod counts it.
+                let stopped = super::multi_planner::Stopped {
+                    eof,
+                    ..Default::default()
+                };
+                super::multi_planner::record(2, rounds, stopped, began.elapsed());
                 return Some(found.swap_remove(usize::from(walk_wins)).0);
             }
         }
@@ -2895,6 +2903,7 @@ fn tried_by(
     group: bool,
 ) -> Option<(usize, super::trial::Outcome)> {
     let all: Vec<&Node> = plans.iter().collect();
+    let began = std::time::Instant::now();
     // Counted where the plan hands documents over, past any skip (measured
     // 8.2.11: `skip: 1, limit: 2` ends the trial at two documents).
     let outcome = over_reach(trial.whole, &all, |docs| {
@@ -2903,6 +2912,7 @@ fn tried_by(
         let works = outcome.works;
         Some((outcome, works))
     })?;
+    super::multi_planner::record(plans.len(), outcome.works, outcome.stopped, began.elapsed());
     // The best score, mongod's tie-breaking bonuses included; between
     // plans those leave equal, the first.
     let at = outcome.order[0];
@@ -2930,8 +2940,9 @@ fn tried_by(
 /// work for each document it hands over and one to report it is done. A
 /// walk of such an index reads a key for each document of the collection,
 /// and one work more. The plan that runs out first is kept; the walk when
-/// both run out together, since it does not sort.
-fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<bool> {
+/// both run out together, since it does not sort. With the answer, the
+/// rounds the trial ran, and how many plans ran out in its last.
+fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<(bool, i64, i64)> {
     let need = q.skip + if q.limit > 0 { q.limit } else { 101 };
     let once = |a: &Access| matches!(&a.scan, Node::IxScan(ix) if !ix.index.is_multikey() && ix.filter.is_none());
     let one_run = matches!(&found.scan, Node::IxScan(ix) if {
@@ -2955,7 +2966,8 @@ fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<bo
         .map(|m| m as i64)
         .filter(|m| counted && *m < need)?;
     let (walk_works, sort_works) = (trial.total? as i64 + 1, 2 * matched + 2);
-    Some(walk_works <= sort_works)
+    let eof = if walk_works == sort_works { 2 } else { 1 };
+    Some((walk_works <= sort_works, walk_works.min(sort_works), eof))
 }
 
 fn truthy(v: &Bson) -> bool {

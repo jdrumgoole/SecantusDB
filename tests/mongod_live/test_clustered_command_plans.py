@@ -101,13 +101,6 @@ def _explained(db: Any, command: dict) -> dict:
         return {"command": command, "refused": getattr(err, "code", str(err))}
     plan, stats = e["queryPlanner"], e["executionStats"]
     contested = bool(plan["rejectedPlans"])
-    if contested and "count" in command:
-        # What a contested count reports beside its winner differs on any
-        # collection (RM-916).
-        return {"command": command, "winningPlan": _tree(plan["winningPlan"])}
-    # A count's and a write's stages carry no works on any collection
-    # (RM-917), so only a distinct's are compared.
-    no_works = contested or "distinct" not in command
     return {
         "command": command,
         "winningPlan": _tree(plan["winningPlan"]),
@@ -115,7 +108,7 @@ def _explained(db: Any, command: dict) -> dict:
         "nReturned": stats["nReturned"],
         "totalKeysExamined": stats["totalKeysExamined"],
         "totalDocsExamined": stats["totalDocsExamined"],
-        "stages": _counted(stats["executionStages"], no_works),
+        "stages": _counted(stats["executionStages"], contested),
     }
 
 

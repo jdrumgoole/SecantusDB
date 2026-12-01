@@ -29,6 +29,7 @@ pub(crate) mod geo;
 pub(crate) mod hoist;
 mod hybrid;
 mod json_schema;
+pub(crate) mod multi_planner;
 mod node;
 pub(crate) mod order;
 mod parsed;
@@ -2046,36 +2047,101 @@ fn at_least(run: &mut Stats, trial: &Stats) {
 }
 
 /// The plans mongod tried, as `explain` lists them (the winner first): each
-/// under the stage the command puts on top, with its score and what its
-/// stages counted during the trial.
+/// under the stages the command puts on top, with its score and what its
+/// stages counted during the trial, which never works the command's own.
 fn tried_plans(s: &Shape, plan: &Node, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
     ranked
         .iter()
         .map(|r| {
-            let on_top = |node: Node, extra: Document| {
-                let stats = Stats {
-                    extra,
-                    children: vec![r.stats.clone()],
-                    ..Stats::default()
-                };
-                (node, r.score, stats)
-            };
-            match &s.kind {
-                Kind::Update { .. } => on_top(
-                    Node::Update(Box::new(r.plan.clone())),
-                    doc! { "nMatched": 0_i32, "nWouldModify": 0_i32, "nWouldUpsert": 0_i32 },
-                ),
-                Kind::Delete { .. } => on_top(
-                    Node::Delete {
-                        batched: matches!(plan, Node::Delete { batched: true, .. }),
-                        input: Box::new(r.plan.clone()),
-                    },
-                    doc! { "nWouldDelete": 0_i32 },
-                ),
-                _ => (r.plan.clone(), r.score, r.stats.clone()),
-            }
+            let (node, stats) = under_command(s, plan, r);
+            (node, r.score, stats)
         })
         .collect()
+}
+
+/// `r` under the command's stages in `plan`: a COUNT, UPDATE or DELETE, and
+/// a findAndModify's projection over it. A plan without one is `r`'s alone.
+///
+/// No work has reached those stages, but each is asked whether it is at its
+/// end, which it is where the trial ended its read and left it nothing to
+/// hand over. An upsert still has its insert to do, and a BATCHED_DELETE
+/// does not ask its input (measured 8.2.11, 2026-12-01).
+fn under_command(s: &Shape, plan: &Node, r: &plan::Ranked) -> (Node, Stats) {
+    let ended = r.stats.n_returned == 0
+        && r.stats.work.is_some_and(|w| w.eof)
+        && !matches!(s.kind, Kind::Update { upsert: true, .. })
+        && !matches!(plan, Node::Delete { batched: true, .. });
+    let on_top = |extra: Document, input: Stats| Stats {
+        extra,
+        children: vec![input],
+        work: Some(node::WorkCounts {
+            eof: ended,
+            ..node::WorkCounts::default()
+        }),
+        ..Stats::default()
+    };
+    let read = || Box::new(r.plan.clone());
+    match plan {
+        Node::Projection { name, spec, input } if command_levels(plan) > 0 => {
+            let (inner, stats) = under_command(s, input, r);
+            let node = Node::Projection {
+                name,
+                spec: spec.clone(),
+                input: Box::new(inner),
+            };
+            (node, on_top(Document::new(), stats))
+        }
+        Node::Count(_) => (
+            Node::Count(read()),
+            on_top(
+                doc! { "nCounted": 0_i32, "nSkipped": 0_i32 },
+                r.stats.clone(),
+            ),
+        ),
+        Node::Update(_) => (
+            Node::Update(read()),
+            on_top(
+                doc! { "nMatched": 0_i32, "nWouldModify": 0_i32, "nWouldUpsert": 0_i32 },
+                r.stats.clone(),
+            ),
+        ),
+        Node::Delete { batched, .. } => (
+            Node::Delete {
+                batched: *batched,
+                input: read(),
+            },
+            on_top(doc! { "nWouldDelete": 0_i32 }, r.stats.clone()),
+        ),
+        _ => (r.plan.clone(), r.stats.clone()),
+    }
+}
+
+/// How many stages at the top of `plan` are the command's own.
+fn command_levels(plan: &Node) -> usize {
+    match plan {
+        Node::Count(_) | Node::Update(_) | Node::Delete { .. } => 1,
+        Node::Projection { input, .. } => match command_levels(input) {
+            0 => 0,
+            n => n + 1,
+        },
+        _ => 0,
+    }
+}
+
+/// What a plan the trial rejected reports, `st` being its trial's counts:
+/// its top `levels` stages are the command's, one object every plan shares,
+/// which show the counts of `run`; those below were saved once more when the
+/// plan was set aside.
+fn rejected_stats(st: &mut Stats, run: &Stats, levels: usize) {
+    if levels == 0 {
+        return set_aside(st);
+    }
+    st.n_returned = run.n_returned;
+    st.extra = run.extra.clone();
+    st.work = run.work;
+    if let (Some(s), Some(r)) = (st.children.first_mut(), run.children.first()) {
+        rejected_stats(s, r, levels - 1);
+    }
 }
 
 /// mongod builds an executed explain's `winningPlan` from the stages that
@@ -2182,7 +2248,7 @@ fn execution_stats(
 }
 
 /// `allPlansExecution`: each plan the trial ran, with the counts it had
-/// during the trial (`stats`: the winner's run, for a write stage).
+/// during the trial (`stats`: the winner's run, for a command's stages).
 fn all_plans_entries(
     tried: &[(Node, f64, Stats)],
     stats: &Stats,
@@ -2192,19 +2258,13 @@ fn all_plans_entries(
         .iter()
         .enumerate()
         .map(|(at, (node, score, st))| {
-            // mongod's write stage is one object, shared by every plan:
-            // the plans it rejected show the counts of the run that
-            // followed, the winner the counts it had during the trial.
+            // The winner shows the counts it had during the trial. A plan
+            // the trial rejected is saved once more when it is set aside
+            // (measured 8.2.11: `saveState` 1 on each of its stages, the
+            // winner's 0), but not the command's stages over it.
             let mut st = st.clone();
-            if at > 0 && matches!(node, Node::Update(_) | Node::Delete { .. }) {
-                st.extra = stats.extra.clone();
-                st.n_returned = stats.n_returned;
-            }
-            // A plan the trial rejected is saved once more when it is
-            // set aside (measured 8.2.11: `saveState` 1 on each of its
-            // stages, the winner's 0).
             if at > 0 {
-                set_aside(&mut st);
+                rejected_stats(&mut st, stats, command_levels(node));
             }
             let (keys, docs) = st.totals();
             let mut stages = doc! { "isCached": cached(node) };
@@ -2986,14 +3046,15 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     }
     let all = if wanted { Some(t.docs(storage)?) } else { None };
     let stats = all.map(|all| {
-        let (multi, upsert, returns) = match &s.kind {
+        let (multi, upsert, returns, new) = match &s.kind {
             Kind::Update {
                 multi,
                 upsert,
                 returns,
-            } => (*multi, *upsert, *returns),
-            Kind::Delete { multi, returns } => (*multi, false, *returns),
-            _ => (true, false, false),
+                new,
+            } => (*multi, *upsert, *returns, *new),
+            Kind::Delete { multi, returns } => (*multi, false, *returns, false),
+            _ => (true, false, false, false),
         };
         let env = exec::Env {
             vars: None,
@@ -3004,13 +3065,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             multi,
             upsert,
             returns,
+            upsert_returns: new,
             known: None,
             query: Some(&s.filter),
             clustered: exec::is_clustered(storage, &t.db, &t.coll),
         };
-        let tried_works = tried
+        let tried_works = ranked
             .first()
-            .and_then(|(_, _, trial)| trial.work)
+            .and_then(|r| r.stats.work)
             .map_or(0, |w| w.works);
         let mut run = exec::run(&plan, &env, tried_works);
         // The winner's stages are the ones the trial worked: what they

@@ -16,6 +16,8 @@ pub(crate) enum Kind {
         multi: bool,
         upsert: bool,
         returns: bool,
+        /// findAndModify's `new`.
+        new: bool,
     },
     Delete {
         multi: bool,
@@ -244,6 +246,7 @@ pub(crate) fn update(coll: &str, inner: &Document) -> Result<Shape, CommandError
         multi: flag(st, "multi"),
         upsert: flag(st, "upsert"),
         returns: false,
+        new: false,
     };
     check_update(u)?;
     let mut s = Shape::new(coll, kind, st);
@@ -311,6 +314,7 @@ pub(crate) fn find_and_modify(coll: &str, inner: &Document) -> Result<Shape, Com
                 multi: false,
                 upsert: flag(inner, "upsert"),
                 returns: true,
+                new: flag(inner, "new"),
             }
         }
     };
