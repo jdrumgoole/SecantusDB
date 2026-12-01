@@ -9,6 +9,7 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::{Column, TableDef};
 
+use crate::drop_kind::RelKind;
 use crate::PgHandler;
 
 thread_local! {
@@ -88,20 +89,48 @@ impl PgHandler {
         // `DefineRule` finds the relation first, by name (`RangeVarGetRelid`,
         // outside any expression): before the actions are analysed, and
         // with no position (RP-1217).
-        if !is_view && self.lookup(&rule.table).is_none() {
+        let Some(kind) = self.rule_relation_kind(&rule.table)? else {
             return Err(self.rule_relation_missing(&rule));
+        };
+        let bare = rule.table.rsplit('.').next().unwrap_or(&rule.table);
+        let system = self.system_relid(&rule.table)?;
+        // `public.pg_class` is not the catalog, whose key is also bare.
+        if system.is_some()
+            && self
+                .rule_relation_as_written(&rule)
+                .is_some_and(|(schema, _)| schema == "public")
+        {
+            return Err(self.rule_relation_missing(&rule));
+        }
+        // `transformRuleStmt` opens it with `table_openrv`, which takes
+        // neither of these.
+        let not_a_table = match kind {
+            RelKind::Index => Some("an index"),
+            RelKind::CompositeType => Some("a composite type"),
+            _ => None,
+        };
+        if let Some(what) = not_a_table {
+            secantus_pgplan::set_error_unpositioned();
+            return Err(Self::user_error("42809", format!("\"{bare}\" is {what}")));
         }
         // transformRuleStmt and DefineQueryRewrite's checks come before the
         // rule's name is looked up (RP-282).
         let relid = if is_view {
             Some(self.view_relid(&rule.table))
+        } else if kind == RelKind::Sequence {
+            Some(self.sequence_relid(&rule.table))
         } else {
-            self.relation_oid(&rule.table)
+            system.or_else(|| self.relation_oid(&rule.table))
         };
         if let Some(r) = relid {
-            let bare = rule.table.rsplit('.').next().unwrap_or(&rule.table);
             self.statement_rule_refusal('r', bare, &rule.name, r)?;
         }
+        Self::require_rule_relkind(
+            bare,
+            kind,
+            &[RelKind::Table, RelKind::MatView, RelKind::View],
+        )?;
+        self.refuse_system_catalog(&rule.table)?;
         if rule.event == "SELECT" && !is_view {
             return self.convert_table_to_view(&rule);
         }
@@ -136,19 +165,8 @@ impl PgHandler {
             doc.insert("where", w);
         }
         // Its trees, analysed now as `DefineRule` does (RP-203).
-        let relid = if is_view {
-            Some(self.view_relid(&rule.table))
-        } else {
-            self.relation_oid(&rule.table)
-        };
-        let bare = rule
-            .table
-            .rsplit('.')
-            .next()
-            .unwrap_or(&rule.table)
-            .to_string();
         let trees = match relid {
-            Some(r) => self.statement_rule_trees('r', &bare, &rule.name, r)?,
+            Some(r) => self.statement_rule_trees('r', bare, &rule.name, r)?,
             None => None,
         };
         if let Some((qual, action)) = trees {
@@ -157,6 +175,81 @@ impl PgHandler {
         }
         self.put(RULE_COLLECTION, &key, doc)?;
         Ok(vec![Response::Execution(Tag::new("CREATE RULE"))])
+    }
+
+    /// A rule's relation is one of the `allowed` kinds (`DefineQueryRewrite`
+    /// and `RangeVarCallbackForRenameRule` each list theirs), else 42809
+    /// with `errdetail_relkind_not_supported`'s detail.
+    pub(crate) fn require_rule_relkind(
+        bare: &str,
+        kind: RelKind,
+        allowed: &[RelKind],
+    ) -> PgWireResult<()> {
+        if allowed.contains(&kind) {
+            return Ok(());
+        }
+        let what = match kind {
+            RelKind::Table => "tables",
+            RelKind::View => "views",
+            RelKind::MatView => "materialized views",
+            RelKind::Sequence => "sequences",
+            RelKind::Index => "indexes",
+            RelKind::CompositeType => "composite types",
+            RelKind::ForeignTable => "foreign tables",
+        };
+        let mut info = ErrorInfo::new(
+            "ERROR".into(),
+            "42809".into(),
+            format!("relation \"{bare}\" cannot have rules"),
+        );
+        info.detail = Some(format!("This operation is not supported for {what}."));
+        Err(PgWireError::UserError(Box::new(info)))
+    }
+
+    /// The oid of PostgreSQL's own relation that catalog key `table` names;
+    /// `None` for a user's relation.
+    fn system_relid(&self, table: &str) -> PgWireResult<Option<i64>> {
+        if !self.is_system_catalog(table)? {
+            return Ok(None);
+        }
+        Ok(crate::catalog_meta::system_relation_oid(table))
+    }
+
+    /// The session's `allow_system_table_mods`.
+    pub(crate) fn allow_system_table_mods(&self) -> bool {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("allow_system_table_mods")
+            .is_some_and(|v| v == "on")
+    }
+
+    /// `IsSystemRelation` without `allow_system_table_mods`: 42501.
+    pub(crate) fn refuse_system_catalog(&self, table: &str) -> PgWireResult<()> {
+        let system = self
+            .system_relid(table)?
+            .and_then(|oid| u32::try_from(oid).ok())
+            .is_some_and(secantus_pgplan::nodetostring::is_system_relation);
+        if !system || self.allow_system_table_mods() {
+            return Ok(());
+        }
+        Err(Self::user_error(
+            "42501",
+            format!("permission denied: \"{table}\" is a system catalog"),
+        ))
+    }
+
+    /// [`Self::relation_kind`], with the indexes constraints make, which
+    /// are not stored by name.
+    pub(crate) fn rule_relation_kind(&self, key: &str) -> PgWireResult<Option<RelKind>> {
+        if let Some(kind) = self.relation_kind(key)? {
+            return Ok(Some(kind));
+        }
+        let (schema, bare) = secantus_pgplan::schemas::split_key(key);
+        let index = self.index_relations().iter().any(|ix| {
+            ix.name == bare && secantus_pgplan::schemas::split_key(&ix.table.name).0 == schema
+        });
+        Ok(index.then_some(RelKind::Index))
     }
 
     /// `DefineQueryRewrite`: an ON SELECT rule is named `_RETURN`, checked

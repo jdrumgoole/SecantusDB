@@ -3816,13 +3816,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 `tests/backlog/test_rp_found_rp1217.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **A rule on a system catalog is accepted.** `create rule r as on
-      insert to pg_class do instead nothing` is 42501 `permission denied:
-      "pg_class" is a system catalog` on PostgreSQL 15.20
-      (`DefineQueryRewrite`, `IsSystemRelation` without
-      `allow_system_table_mods`); here it answers `CREATE RULE`.
-      Verify: tests/backlog/test_rp_found_rp1217.py::test_rule_on_system_catalog_refused
-      Backlog-ID: RP-1362
 - [ ] **A `public.`-qualified missing relation loses its schema in the
       42P01.** `select * from public.nosuch1217` (and `insert into`,
       `alter table`, `create index on`, `comment on table`) is `relation
@@ -3833,6 +3826,65 @@ rolls back.
       `CREATE RULE` already reads the name back from the statement's text.
       Verify: tests/backlog/test_rp_found_rp1217.py::test_public_qualified_missing_relation_named_as_written
       Backlog-ID: RP-1363
+
+## Found while working RP-1362 (2026-12-01)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1362.py`; each runs in a transaction it
+rolls back.
+
+- [ ] **Any role may change or drop a table it does not own.** As a role
+      that neither owns `t` nor is a superuser, `drop table t`, `alter table
+      t ...`, `create index on t`, `create policy`, `comment on table t`,
+      and `create` / `alter` / `drop rule` on it all succeed. PostgreSQL
+      15.20 answers each with 42501 `must be owner of table t` (`view v`
+      for a view, `relation t` for `DROP RULE`). This is a security gap:
+      `TRUNCATE` is refused, by its privilege, but `DROP TABLE` is not.
+      Each statement's check sits at its own point in PostgreSQL's order
+      (`RangeVarCallbackForAlterRelation`, `RangeVarCallbackForDropRelation`,
+      `DefineQueryRewrite`), so one helper is called from each place.
+      `ALTER VIEW` has one to start from (`must be owner of view`).
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_needs_the_tables_owner
+      Backlog-ID: RP-1655
+- [ ] **The other DDL on a system catalog is accepted.** `ALTER TABLE` (add
+      a column, rename, enable a rule or row level security), `DROP TABLE`,
+      `TRUNCATE`, `CREATE INDEX`, `CREATE POLICY` and `CREATE STATISTICS` on
+      `pg_class` are 42501 `permission denied: "pg_class" is a system
+      catalog` on PostgreSQL 15.20, with no position; here each answers its
+      command tag (`ENABLE RULE` is the rule's 42704).
+      `refuse_system_catalog` (`rules.rs`), which `CREATE RULE` and `ALTER
+      RULE` use, is the check; each statement needs it at its own place in
+      PostgreSQL's order. `CREATE TRIGGER` is refused there too, but was
+      not compared: the built-in trigger function the probe named,
+      `suppress_redundant_updates_trigger`, is 42883 here.
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_on_a_system_catalog_refused
+      Backlog-ID: RP-1656
+- [ ] **`public.pg_class` is read as the catalog.** `select 1 from
+      public.pg_class` is 42P01 `relation "public.pg_class" does not exist`
+      at 15 on PostgreSQL 15.20, and `create table public.pg_class (x int)`
+      makes a table; here the first reads the catalog and the second is
+      42P07, as `public`'s names and the catalogs' are both stored bare.
+      `CREATE RULE` reads the schema back from the statement's text;
+      `alter rule r on public.pg_class` is 42501 here and 42P01 there.
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_does_not_hold_the_catalogs
+      Backlog-ID: RP-1657
+- [ ] **`CREATE RULE` does not find some of PostgreSQL's own relations, or their rules.**
+      A rule on `information_schema.tables` is `CREATE RULE` on PostgreSQL
+      15.20, on `pg_class_oid_index` 42809 `"pg_class_oid_index" is an
+      index`, and on `pg_toast.pg_toast_1255` 42809 `relation
+      "pg_toast_1255" cannot have rules`; here each is 42P01
+      (`plan_create_rule` keeps only the relation's `relname`). The rules
+      `initdb` makes, which `pg_rewrite` lists, are not found by name
+      either: `create rule pg_settings_u ... to pg_settings` is 42710 there
+      and `CREATE RULE` here, and `drop rule pg_settings_u on pg_settings`
+      is `DROP RULE` there and 42704 here.
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_rule_on_postgresqls_own_relation
+      Backlog-ID: RP-1658
+- [ ] **`COMMENT ON TABLE` of a system catalog is 42P01.** `comment on table
+      pg_class is 'x'` is `COMMENT` on PostgreSQL 15.20; here it is
+      `relation "pg_class" does not exist` at 18.
+      Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
+      Backlog-ID: RP-1659
 
 ## Found while working RP-1219 (2026-11-29)
 
