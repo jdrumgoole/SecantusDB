@@ -1,0 +1,42 @@
+name: Weekly alert
+
+# Opens (or comments on) an issue when the weekly scheduled Tests run does
+# not pass (RM-014; Joe, 2026-11-16: make the weekly run's failure loud).
+#
+# A workflow of its own, started by the run's END, because a step or job
+# inside Tests cannot report a run that was cancelled before any job
+# started: the 2026-11-30 weekly run was, by a push to main that queued
+# behind it. GitHub starts a `workflow_run` workflow only from the default
+# branch's copy of this file, so a change here takes effect once merged.
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+# Only what reading the script and writing the issue need. No code of the
+# run that ended is checked out: this is the default branch's copy.
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  alert:
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: scripts/weekly_alert.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Report the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_DATE: ${{ github.event.workflow_run.created_at }}
+        run: bash scripts/weekly_alert.sh "$CONCLUSION" "$RUN_URL" "$RUN_DATE"
