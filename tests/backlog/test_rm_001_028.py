@@ -222,6 +222,15 @@ def _turn_limiter_off(host: str, port: int, control: Any) -> None:
             time.sleep(1.1)
 
 
+def _establishment_counts(control: Any) -> tuple[int, int]:
+    """The connections the establishment limiter has admitted and has put in
+    its queue so far (`serverStatus.queues.ingressSessionEstablishment`), read
+    on the test's own control connection."""
+    status = _raw_command(control, {"serverStatus": 1, "$db": "admin"})
+    stats = status["queues"]["ingressSessionEstablishment"]
+    return int(stats["successfulAdmissions"]), int(stats["addedToQueue"])
+
+
 def _admitted(client: Any, queue: int) -> list:
     """Six connections arriving at the server at once with the limiter at one
     connection a second, a burst of one and `queue` allowed to wait: which
@@ -229,10 +238,22 @@ def _admitted(client: Any, queue: int) -> list:
 
     The six must reach the server within a second of each other, and six
     client threads connecting under load do not (RM-372). So the server is
-    stopped (SIGSTOP) while all six connect and send their `hello`: the kernel
-    completes the handshakes in its listen backlog, and on SIGCONT the server
-    accepts all six together, whatever the client's load. Every wait is
-    measured from the SIGCONT, in one thread.
+    stopped (SIGSTOP) while the first `1 + queue` connect and send their
+    `hello`: the kernel completes the handshakes in its listen backlog, and on
+    SIGCONT the server accepts them together, whatever the client's load.
+    Every wait is measured from the SIGCONT, in one thread.
+
+    The rest connect only once those are admitted or queued, which the
+    server's own `queues.ingressSessionEstablishment` counts say. mongod
+    8.2.11's `RateLimiter::acquireToken` borrows its token and only then
+    joins the queue, so two connections borrowing at once can join in the
+    other order: the later borrower is queued, the earlier is refused and
+    returns its token, and the queued waits are 1 s and 3 s, not 1 s and 2 s.
+    Both servers have that window (this one is a port of the same code); the
+    slower debug build hit it on CI, `('answered', 3)` against mongod's
+    `('answered', 2)` (PR #3357). Sent apart, the refused connections borrow
+    after the queue is full, and the answer is the one order mongod's code
+    allows.
 
     The limiter closes any NEW connection past its queue, so none of this
     test's own traffic may open one while it is on: the parameters are set
@@ -262,15 +283,32 @@ def _admitted(client: Any, queue: int) -> list:
             reply = _raw_command(control, {**command, "$db": "admin"})
             assert reply.get("ok") == 1, reply
         time.sleep(1.2)  # a full bucket
+        before = _establishment_counts(control)
         os.kill(pid, signal.SIGSTOP)
         stopped = True
-        for _ in range(6):
+        for _ in range(1 + queue):
             s = socket.create_connection((host, port), timeout=10)
             s.sendall(request)
             socks.append(s)
         started = time.monotonic()
         os.kill(pid, signal.SIGCONT)
         stopped = False
+        # The first admitted and the next `queue` asleep in the queue, before
+        # any of the rest borrows a token.
+        while True:
+            admitted, queued = (
+                a - b for a, b in zip(_establishment_counts(control), before, strict=True)
+            )
+            if admitted >= 1 and queued == queue:
+                break
+            # The rest must borrow well before the first queued leaves the
+            # queue, a second after the first was admitted.
+            assert time.monotonic() - started < 0.5, ("not yet queued", admitted, queued)
+            time.sleep(0.01)
+        for _ in range(5 - queue):
+            s = socket.create_connection((host, port), timeout=10)
+            s.sendall(request)
+            socks.append(s)
         sel = selectors.DefaultSelector()
         for s in socks:
             sel.register(s, selectors.EVENT_READ)
