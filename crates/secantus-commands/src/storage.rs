@@ -284,6 +284,10 @@ pub enum StorageError {
         /// handlers apply the wrapper because only they know the command name.
         exec: bool,
     },
+    /// The query failed as mongod chose its plan, before the command's
+    /// executor ran: no wrapper of the executor's goes on it, and a write
+    /// wrote nothing. `errmsg` is the whole message (RM-937).
+    Planner { code: i32, errmsg: String },
     /// A write left a document failing the collection validator: mongod's
     /// `DocumentValidationFailure` (121). It is raised by the update executor,
     /// so an update or findAndModify reports it under `Plan executor error

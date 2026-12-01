@@ -465,6 +465,7 @@ pub(crate) fn find_examined_marks(
         .ok()?;
     let docs = crate::util::decode_docs(raw).ok()?;
     let env = super::exec::Env {
+        failed: None,
         vars: None,
         docs: &docs,
         collation: collation.as_ref(),

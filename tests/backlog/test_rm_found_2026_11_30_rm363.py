@@ -177,10 +177,10 @@ def test_an_expr_is_run_in_the_plans_order_not_the_filters(
     assert answers(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-937")
+@pytest.mark.backlog_fixed("RM-937")
 def test_an_expr_that_fails_in_the_trial_fails_a_write_of_one(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's trial reads document 5, whose `$expr` fails, and the
-    update writes nothing (measured 2026-11-30). This server updates
+    update writes nothing (measured 2026-11-30). This server updated
     document 3."""
     want = _failing_expr_write(mongod, 5, False)
     assert want == ([14], 0)

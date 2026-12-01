@@ -928,20 +928,24 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A trial does not fail when its `$expr` does.** mongod 8.2.11's trial
-      reads on past the first match, and fails the command when every plan
-      fails (`error while multiplanner was selecting best plan :: caused by
-      :: ...`), before a write. This server's trial takes a filter that
-      fails for no match (`exec::Env::evaluate`): a write of one updates
-      document 3, a write of many over an `$or` writes a document first,
-      and a read's error has its executor's prefix. Measured 2026-11-30.
-      Over `a_1` and `b_1`, a find sorted by `b` answers too, and over
-      `{a: 1, b: 1}` so do reads and writes of `{a: 1, $or: [{b: {$gt: 2},
-      $expr}, {b: 77}]}`, where mongod's trial fails (measured 2026-12-01,
-      RM-936: the 39 of 1,062 replies compared that still differ are all ones
-      whose trial fails on mongod).
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_that_fails_in_the_trial_fails_a_write_of_one
-      Backlog-ID: RM-937
+- [ ] **An upsert with an `$expr` updates a document that matches.** mongod
+      8.2.11 refuses `{a: 1, $expr: ...}` in an upsert (224, `$expr is not
+      allowed in the query predicate for an upsert`) before it reads; this
+      server refuses it only when nothing matches, as it seeds the new
+      document (`collect_upsert_seed`), and otherwise updates the match, or
+      fails as its `$expr` does. Found 2026-12-01 (RM-937).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_an_upsert_with_an_expr_is_refused_whatever_matches
+      Backlog-ID: RM-1030
+- [ ] **A rooted `$or` whose branches share a predicate and an index is an OR.**
+      For `{$or: [{a: 1, b: {$gt: 2}, $expr}, {b: 3, a: 1}]}` over `a_1`
+      alone, mongod 8.2.11 reads one scan of `a_1` under a FETCH that tests
+      the `$or` of what is left (still under a SUBPLAN); this server plans
+      an OR of two scans. Where the `$expr` fails on a document, they run it
+      on different ones: a `find` with a `batchSize` of 2 answers here and
+      fails there, and a delete of many deletes 400 where mongod deletes
+      none. Found 2026-12-01 (RM-937).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_rooted_or_of_one_index_with_an_expr_is_one_scan
+      Backlog-ID: RM-1031
 - [ ] **A time-series read beside an index of its own names that index.** For
       `{v: {$gt: 3}}` beside `v_1`, mongod 8.2.11's line and profile entry
       say `COLLSCAN` (its planner sees the bucket-level filter), and
@@ -989,7 +993,9 @@ These are explicit non-goals. Don't add them without a reason.
       `plan::distinct_plan` tries only single indexes (`candidate_uses`),
       and `plan::candidates` offers nothing for a query with `wanted` set.
       Found 2026-12-01 (RM-939).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr
+      So one whose `$expr` fails in mongod's trial fails here as it runs,
+      under its executor's prefix (measured 2026-12-01, RM-937).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
 - [ ] **A time-series read ignores the direction of a `$natural` hint.**
       mongod 8.2.11 reads the buckets backward under `{$natural: -1}`

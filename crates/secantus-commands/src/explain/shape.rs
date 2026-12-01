@@ -81,6 +81,10 @@ impl Shape {
         if let Some(c) = inner.get("collation") {
             options.insert("collation", c.clone());
         }
+        // What an `$expr` in the filter reads, in a trial (RM-937).
+        if let Some(vars) = inner.get("let") {
+            options.insert("let", vars.clone());
+        }
         Shape {
             coll: coll.to_string(),
             kind,

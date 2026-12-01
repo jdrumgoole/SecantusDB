@@ -57,6 +57,28 @@ use crate::argtypes;
 use crate::util::{as_i64, bool_field, coll_arg, command_error, doc_field, write_error};
 use crate::{CommandContext, CommandError, HandlerResult, StorageError};
 
+/// `$read`'s result, unless it failed as its plan was chosen or run: that is
+/// the statement's write error, and nothing is written (RM-937). The write's
+/// own read may not fail in its turn: it runs an `$expr` after the filter's
+/// other clauses, and so on fewer documents than the plan does. Used in the
+/// loop over a command's statements.
+macro_rules! unless_read_fails {
+    ($read:expr, $index:expr, $command:expr, $errors:expr, $ordered:expr $(,)?) => {
+        match $read {
+            Err(
+                e @ (StorageError::Planner { .. } | StorageError::WriteError { exec: true, .. }),
+            ) => {
+                $errors.push(Bson::Document(write_error($index, e, $command)));
+                if $ordered {
+                    break;
+                }
+                continue;
+            }
+            other => other,
+        }
+    };
+}
+
 /// The lock rounds mongod's `insertBatchAndHandleErrors` takes after a
 /// batch of several documents failed as one: it inserts them again a
 /// document at a time, in a round that holds its locks while documents
@@ -1497,25 +1519,31 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         storage.set_statement_position(Some(index));
         // The statement's read of its documents, run as mongod's plan for
         // it runs, counting what it examines (RM-023).
-        let selection = crate::explain::order::write_selection(
-            storage,
-            &crate::explain::order::Ask {
-                db: &ctx.db_name,
-                coll: &coll,
-                filter: &filter,
-                sort: None,
-                hint: argtypes::given_hint(spec),
-                collation: collation.as_ref(),
-                vars: &let_vars,
-                limit: 0,
-                asked: Default::default(),
-            },
-            crate::explain::order::Planned::Write {
-                delete: true,
-                multi: limit != 1,
-                upsert: false,
-                returns: false,
-            },
+        let selection = unless_read_fails!(
+            crate::explain::order::write_selection(
+                storage,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: &coll,
+                    filter: &filter,
+                    sort: None,
+                    hint: argtypes::given_hint(spec),
+                    collation: collation.as_ref(),
+                    vars: &let_vars,
+                    limit: 0,
+                    asked: Default::default(),
+                },
+                crate::explain::order::Planned::Write {
+                    delete: true,
+                    multi: limit != 1,
+                    upsert: false,
+                    returns: false,
+                },
+            ),
+            index,
+            "delete",
+            write_errors,
+            ordered
         )
         .unwrap_or(None);
         if let Some(sel) = selection.as_ref().filter(|s| s.pending.is_none()) {
@@ -1533,22 +1561,28 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Pin::of(sel)
         } else if limit == 1 {
             Pin::rows(
-                crate::explain::order::write_candidates(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: &ctx.db_name,
-                        coll: &coll,
-                        filter: &filter,
-                        sort: None,
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &let_vars,
-                        limit: 0,
-                        asked: crate::near::Asked {
-                            cached: true,
-                            ..Default::default()
+                unless_read_fails!(
+                    crate::explain::order::write_candidates(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: &ctx.db_name,
+                            coll: &coll,
+                            filter: &filter,
+                            sort: None,
+                            hint: argtypes::given_hint(spec),
+                            collation: collation.as_ref(),
+                            vars: &let_vars,
+                            limit: 0,
+                            asked: crate::near::Asked {
+                                cached: true,
+                                ..Default::default()
+                            },
                         },
-                    },
+                    ),
+                    index,
+                    "delete",
+                    write_errors,
+                    ordered
                 )
                 .unwrap_or(None),
             )
@@ -1557,22 +1591,28 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // batches it deletes them in. Only the oplog shows that order, so
             // a standalone does not pay for the extra read.
             Pin::rows(
-                crate::explain::order::delete_order(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: &ctx.db_name,
-                        coll: &coll,
-                        filter: &filter,
-                        sort: None,
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &let_vars,
-                        limit: 0,
-                        asked: crate::near::Asked {
-                            cached: true,
-                            ..Default::default()
+                unless_read_fails!(
+                    crate::explain::order::delete_order(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: &ctx.db_name,
+                            coll: &coll,
+                            filter: &filter,
+                            sort: None,
+                            hint: argtypes::given_hint(spec),
+                            collation: collation.as_ref(),
+                            vars: &let_vars,
+                            limit: 0,
+                            asked: crate::near::Asked {
+                                cached: true,
+                                ..Default::default()
+                            },
                         },
-                    },
+                    ),
+                    index,
+                    "delete",
+                    write_errors,
+                    ordered
                 )
                 .unwrap_or(None),
             )
@@ -1597,7 +1637,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 },
                 false,
             );
-            if let Err(e) = planned {
+            if let Err(e) = unless_read_fails!(planned, index, "delete", write_errors, ordered) {
                 log::warn!("planning a delete of many documents: {e:?}");
             }
             Pin::Store(Vec::new())
@@ -2746,27 +2786,33 @@ pub(crate) fn update_in(
         let selection = if absent {
             None
         } else {
-            crate::explain::order::write_selection(
-                storage,
-                &crate::explain::order::Ask {
-                    db: db_name,
-                    coll: &coll,
-                    filter: &q,
-                    sort: sort_spec.as_ref(),
-                    hint: argtypes::given_hint(spec),
-                    collation: collation.as_ref(),
-                    vars: &stmt_vars,
-                    limit: 0,
-                    asked: Default::default(),
-                },
-                crate::explain::order::Planned::Write {
-                    delete: false,
-                    multi,
-                    upsert,
-                    returns: false,
-                },
+            unless_read_fails!(
+                crate::explain::order::write_selection(
+                    storage,
+                    &crate::explain::order::Ask {
+                        db: db_name,
+                        coll: &coll,
+                        filter: &q,
+                        sort: sort_spec.as_ref(),
+                        hint: argtypes::given_hint(spec),
+                        collation: collation.as_ref(),
+                        vars: &stmt_vars,
+                        limit: 0,
+                        asked: Default::default(),
+                    },
+                    crate::explain::order::Planned::Write {
+                        delete: false,
+                        multi,
+                        upsert,
+                        returns: false,
+                    },
+                ),
+                index,
+                "update",
+                write_errors,
+                ordered
             )
-            // A read that fails here fails the update's own read too.
+            // Any other error fails the update's own read too.
             .unwrap_or(None)
         };
         // An update under a sort (8.0) takes the document that sorts first,
@@ -2865,29 +2911,36 @@ pub(crate) fn update_in(
                     },
                     false,
                 );
-                if let Err(e) = planned {
+                if let Err(e) = unless_read_fails!(planned, index, "update", write_errors, ordered)
+                {
                     log::warn!("planning an update of many documents: {e:?}");
                 }
             }
             Pin::Store(Vec::new())
         } else {
             Pin::rows(
-                crate::explain::order::write_candidates(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: db_name,
-                        coll: &coll,
-                        filter: &q,
-                        sort: None,
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &stmt_vars,
-                        limit: 0,
-                        asked: crate::near::Asked {
-                            cached: true,
-                            ..Default::default()
+                unless_read_fails!(
+                    crate::explain::order::write_candidates(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: db_name,
+                            coll: &coll,
+                            filter: &q,
+                            sort: None,
+                            hint: argtypes::given_hint(spec),
+                            collation: collation.as_ref(),
+                            vars: &stmt_vars,
+                            limit: 0,
+                            asked: crate::near::Asked {
+                                cached: true,
+                                ..Default::default()
+                            },
                         },
-                    },
+                    ),
+                    index,
+                    "update",
+                    write_errors,
+                    ordered
                 )
                 .unwrap_or(None),
             )

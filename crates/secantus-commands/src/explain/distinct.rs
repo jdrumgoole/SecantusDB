@@ -92,6 +92,7 @@ pub(crate) fn scan_values(
         );
     }
     let env = Env {
+        failed: None,
         vars: None,
         docs: &docs,
         collation: ask.collation,

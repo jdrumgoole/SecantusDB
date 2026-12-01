@@ -293,6 +293,7 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        failed: None,
         vars: Some(ask.vars),
         docs: &docs,
         collation: ask.collation,
@@ -628,7 +629,7 @@ impl<'a> Reaching<'a> {
         canonical: &Document,
         fallback: &'a dyn plan::Whole,
     ) -> Option<Reaching<'a>> {
-        trial_runs_filters(ask, query, catalog).then(|| Reaching {
+        (can_fail(ask.filter) || trial_runs_filters(ask, query, catalog)).then(|| Reaching {
             lazy: Lazy::new(storage, ask, None, catalog, canonical),
             fallback,
         })
@@ -738,12 +739,13 @@ impl<'a> ReadCache<'a> {
 /// A read's consultation of mongod's plan cache: the query mongod plans --
 /// its skip, limit and projection as the command gave them -- through the
 /// cache, as mongod plans it before reading anything, whatever the read
-/// then finds. `rows`: what the query matches. The hook it hands back reads
+/// then finds. `rows`: what the query matches, `None` when it is not read
+/// yet, for a filter that can fail as it is read ([`can_fail`]). The hook it hands back reads
 /// the plans it chose: the order is then worked out with them.
 fn consult<'a>(
     storage: &'a dyn Storage,
     ask: &'a Ask<'a>,
-    rows: &Rows,
+    rows: Option<&Rows>,
 ) -> Result<Option<ReadCache<'a>>, StorageError> {
     if !ask.asked.cached || ask.hint.is_some() {
         return Ok(None);
@@ -779,16 +781,18 @@ fn consult<'a>(
     let Some(hook) = ReadCache::new(storage, ask, canonical.clone(), full)? else {
         return Ok(None);
     };
-    let whole = Lazy::new(storage, ask, Some(rows), &catalog, &canonical);
+    let whole = Lazy::new(storage, ask, rows, &catalog, &canonical);
     let trial = plan::Trial {
         total: None,
-        matched: Some(rows.len()),
+        matched: rows.map(Vec::len),
         whole: &whole,
         ranked: Default::default(),
         cache: Some(&hook),
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(rows.is_none()),
     };
     let chosen = plan::plan(&query(Some(&trial)), &catalog);
+    trial.failure.check()?;
     note_ran(ask, &chosen);
     // A contested read ran the cache's active plan, or a trial's winner.
     let from_plan_cache = trial.cached_ran.get();
@@ -1356,7 +1360,8 @@ pub(super) fn tried(
     // reach, as mongod's does (RM-610); otherwise it is given every match.
     // (`lazy`: the collection offers no matched set, as a time-series
     // collection's buckets, and its trial runs the filters itself.)
-    let lazy = lazy || trial_runs_filters(ask, query, catalog);
+    let fails = can_fail(ask.filter);
+    let lazy = lazy || fails || trial_runs_filters(ask, query, catalog);
     let rows = if lazy {
         None
     } else {
@@ -1386,6 +1391,7 @@ pub(super) fn tried(
         ranked: Default::default(),
         cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(fails),
     };
     let plan = plan::plan(
         &Query {
@@ -1394,6 +1400,7 @@ pub(super) fn tried(
         },
         catalog,
     );
+    trial.failure.check()?;
     note_ran(ask, &plan);
     if subplanned(&plan) {
         return Ok(Some((plan, None)));
@@ -1540,6 +1547,15 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     } else {
         ask.hint
     };
+    // mongod plans the query, through its plan cache, before it reads: a
+    // filter that can fail as it is read is planned before its matches are
+    // found, and fails as its plans meet the document (RM-937).
+    let first = can_fail(ask.filter);
+    let planned_first = if first {
+        consult(storage, ask, None)?
+    } else {
+        None
+    };
     let Some(matched) = storage.matching_rows(
         ask.db,
         ask.coll,
@@ -1552,8 +1568,11 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         return Ok(None);
     };
     let (mut rows, mut via) = (matched.rows, matched.via);
-    // mongod plans the query, through its plan cache, before it reads.
-    let hook = consult(storage, ask, &rows)?;
+    let hook = if first {
+        planned_first
+    } else {
+        consult(storage, ask, Some(&rows))?
+    };
     // A `$near` is the order: mongod's ring search, nearest first, and a
     // sort over what it returns.
     if let Some(near) = &near {
@@ -1698,6 +1717,8 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             ranked: Default::default(),
             cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
             cached_ran: Default::default(),
+            // The read is made: this only says in what order.
+            failure: Default::default(),
         };
         plan = plan::plan(&query(Some(&trial)), &catalog);
     }
@@ -1791,6 +1812,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            failed: None,
             vars: Some(ask.vars),
             docs: &docs,
             collation: ask.collation,
@@ -2852,6 +2874,15 @@ fn tries_write(ask: &Ask, planned: Planned) -> bool {
     }
 }
 
+/// Whether `filter` can fail on a document it is run on (it holds an
+/// `$expr`): its trial then runs the filters itself, over only what its
+/// plans reach, whatever its candidates and its sort, since mongod's fails
+/// with what it meets there and with nothing past it (RM-937). Not beside a
+/// geo predicate, which is read with its own scan.
+pub(super) fn can_fail(filter: &Document) -> bool {
+    super::stream::runs_expr(filter) && !mentions_geo(filter)
+}
+
 /// Whether mongod's trial of a contested read can be run here over only
 /// what its candidates' scans reach, the filters run by the trial itself
 /// (RM-390, RM-610), rather than over every match read first: no hint, no
@@ -2928,7 +2959,8 @@ fn tried_by_cache(
     // `find`'s is ([`tried`]); a write's runs them, an intersection
     // included, but for one under a sort ([`tries_write`]).
     let runs_filters = write && trial_can_run_filters(&ask);
-    let rows = if runs_filters || trial_runs_filters(&ask, query, catalog) {
+    let fails = can_fail(ask.filter);
+    let rows = if runs_filters || fails || trial_runs_filters(&ask, query, catalog) {
         None
     } else {
         match storage.matching_rows(
@@ -2952,11 +2984,13 @@ fn tried_by_cache(
         ranked: Default::default(),
         cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(fails),
     };
     let plan = build(&Query {
         trial: Some(&trial),
         ..query.clone()
     });
+    trial.failure.check()?;
     note_ran(&ask, &plan);
     // The write ran the plan cache's active plan, or a trial's winner.
     if hook.is_some() {
@@ -3236,9 +3270,16 @@ pub(crate) fn write_selection(
         // Should the first no longer match when the write runs, the write
         // takes the next: read, and not counted, as the store's own read
         // of its candidates was.
-        let more = stream.next_batch(storage, WRITE_CANDIDATES - 1, usize::MAX)?;
-        rids.extend(more.rids.iter().cloned());
-        matched.extend(more.rids.into_iter().zip(more.docs));
+        // mongod reads none of them, so a filter that fails on one ends the
+        // candidates there and is no error of the write's (RM-937).
+        match stream.next_batch(storage, WRITE_CANDIDATES - 1, usize::MAX) {
+            Ok(more) => {
+                rids.extend(more.rids.iter().cloned());
+                matched.extend(more.rids.into_iter().zip(more.docs));
+            }
+            Err(StorageError::WriteError { exec: true, .. }) if can_fail(ask.filter) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(Some(Selection {
         rids,
