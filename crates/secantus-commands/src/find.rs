@@ -245,7 +245,7 @@ fn unknown_expr_operator_in_filter(filter: &Document) -> Option<String> {
 /// (`asAggregationCommand`): 168 for the first, checked in mongod's order
 /// (measured 8.2.11, 2026-11-10). `singleBatch` passes with `limit: 1`, a
 /// `findOne`.
-fn aggregation_refusal(doc: &Document) -> Option<CommandError> {
+pub(crate) fn aggregation_refusal(doc: &Document) -> Option<CommandError> {
     let given = |f: &str| matches!(doc.get(f), Some(Bson::Boolean(true)));
     let message = ["min", "max"]
         .into_iter()
@@ -300,6 +300,19 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     // an empty collection — the per-doc path would silently ignore it.
     if let Some((code, name, msg)) = json_schema_error_in_filter(&filter) {
         return Ok(Some(CommandError::new(code, name, msg).into_reply()));
+    }
+    // Before the projection is parsed, and whatever the collection is: a
+    // view, one that is not capped, or none (measured 8.2.11, 2026-12-01).
+    if bool_field(doc, "tailable", false) && matches!(crate::near::find_near(&filter), Ok(Some(_)))
+    {
+        return Ok(Some(
+            CommandError::new(
+                2,
+                "BadValue",
+                "Tailable cursors and geo $near cannot be used together",
+            )
+            .into_reply(),
+        ));
     }
     // An empty projection means "no projection".
     let Some(spec) = doc

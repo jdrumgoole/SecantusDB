@@ -3334,17 +3334,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
       Backlog-ID: RM-854
 
-- [ ] **A `tailable` find of an `_id` point on an uncapped clustered
-      collection is planned as `EXPRESS`, where mongod refuses it
-      (2026-11-26).** mongod 8.2.11 refuses a tailable cursor on a
-      collection that is not capped. This server picks the express plan
-      first, and its explain shows `EXPRESS_CLUSTERED_IXSCAN`. Measured
-      2026-11-28: the `find` itself is refused here as on mongod (code 2);
-      it is the `explain` of the find (an `_id` point, `{}`, a range) that
-      answers a plan here and code 2 on mongod. Found by the RM-739 fix.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_tailable_read_of_an_uncapped_clustered_collection_is_refused
-      Backlog-ID: RM-823
-
 - [ ] **The winning plan of a multi-plan trial reports one `works` fewer
       than mongod (2026-11-26).** On a plain collection with two
       competing indexes, the winner's own `executionStages.works` is one
@@ -3506,3 +3495,25 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       collation. Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
       Backlog-ID: RM-949
+
+## Found working RM-823, explain of a tailable find (2026-12-01)
+
+- [ ] **A tailable find of a capped collection is planned as any other
+      find.** mongod 8.2.11 reads it with a forward COLLSCAN whatever the
+      query: an `_id` point or range is a COLLSCAN, and a hint naming no
+      index, and `min` / `max` (with or without a hint), are ignored. This
+      server explains `EXPRESS_IXSCAN` or FETCH <- IXSCAN, and refuses the
+      hint (2) and the `min` without one (291) in the `find` as in its
+      explain (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm823.py::test_a_tailable_read_of_a_capped_collection_scans_it
+      Backlog-ID: RM-950
+
+- [ ] **Explain of a `$text` find names the dry run's collection.** On a
+      collection with no text index, mongod 8.2.11 answers 27 "text index
+      required for $text query", and for one that does not exist adds
+      "(no such collection '<db>.<coll>')"; this server's explain always
+      adds "(no such collection '<db>.explain.dry.run')". A tailable
+      `$text` find of a view or a time-series collection is mongod's 27
+      naming it, and this server's 168 (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm823.py::test_explain_of_a_text_find_names_its_own_collection
+      Backlog-ID: RM-951
