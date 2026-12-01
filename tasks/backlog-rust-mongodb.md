@@ -1503,26 +1503,21 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
       Backlog-ID: RM-688
-- [ ] **FTDC has no `tcmalloc` section, which Linux mongod's has.** Linux
-      mongod's FTDC `serverStatus` has a `tcmalloc` section, its own
-      allocator's counters, and this server's has none, on any platform:
-      mongod 8.2.11 says `allocator: "tcmalloc-google"` (Linux arm64, the
-      `mongo:8.2.11` image, 2026-11-30) and this server's `buildInfo` says
-      `mimalloc`. With `diagnosticDataCollectionVerboseTCMalloc` on mongod
-      is said to add a per-CPU `tcmalloc.cpuCache`, as `serverStatus` with
-      `tcmalloc: 2` gives (`3` adds `formattedString`); but a probe of that
-      image with `tcmalloc: 2` gave none (`usingPerCPUCaches: true`,
-      `maxPerCPUCacheSizeBytes: 0` in its default reply). Why is not
-      established, so re-probe before building it.
-      **Decided (Joe, 2026-12-01): measure first.** Build a Linux test
-      server with Google's tcmalloc, compare it with mimalloc (speed,
-      memory, program size, build time) and bring Joe the numbers; the
-      released server's allocator does not change before that. The choice
-      is then to link tcmalloc on Linux and report its counters, or to keep
-      mimalloc and leave the section out as a scope decision. Filling it
-      from mimalloc's numbers would be a stand-in.
-      Verify: none -- tcmalloc waits on a measurement, then on a decision for Joe
-      Backlog-ID: RM-690
+- **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
+  has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
+  the counters of the allocator mongod links (`allocator:
+  "tcmalloc-google"`, 8.2.11, Linux arm64). This server runs mimalloc, as
+  its `buildInfo` says, so it has none of them to report, and filling the
+  section from mimalloc's numbers would be a stand-in. Linking Google's
+  tcmalloc was measured first, at `d15d85668` with `tcmalloc-better`
+  0.1.19: 9 counted trials of each allocator, 100,000 documents, on a WSL2
+  laptop. The median of each trial's ratio to mimalloc in server CPU was
+  1.29 for an index build, 1.24 for `$group`, 1.23 for filtered scans, 1.22
+  for updates, 1.10 for plain scans and 1.09 for bulk inserts. Eight
+  clients' reads and writes showed no clear difference, and peak memory was
+  1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
+  tcmalloc version and settings, and tcmalloc's background memory release,
+  so its higher memory after the work (2.8 times) says nothing.
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
       mongod's settings, a read of their shape is refused (411) or planned

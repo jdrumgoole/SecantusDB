@@ -204,9 +204,9 @@ fn coll_stats(ctx: &mut CommandContext, host: &Bson, db: &str, coll: &str) -> Ha
 
 /// The transport layer's FTDC counters (mongod's `appendStatsForFTDC`):
 /// each listener's socket backlog queue depth, then the connections it
-/// discarded because their client had already disconnected. This server
-/// lists one listener, its TCP socket (RM-690 keeps mongod's Unix domain
-/// socket). `crate::accepted` has the depth and the discarding.
+/// discarded because their client had already disconnected. The Unix
+/// domain socket, when there is one, is listed before TCP.
+/// `crate::accepted` has the depth and the discarding.
 fn transport_layer_stats(ctx: &CommandContext) -> Document {
     let depth = ctx.server_params.as_ref().map_or(0, |p| p.backlog_depth());
     // The Unix socket is first; its depth, which only TCP reports, is 0.

@@ -17,8 +17,9 @@ the next one on that port replaces it.
 - `secantus-server`: the socket, `ServerConfig::unix_socket` and the three
   options, which `getCmdLineOpts` reports. It is first, as on mongod, in the
   new `Listening on` log lines (23015) and in FTDC's `transportLayerStats`. A
-  socket that cannot be made stops the start with mongod's exit code. RM-690 in
-  part (`tests/backlog/test_rm_690_unix_socket.py::test_the_socket_serves_and_names_its_client`
+  socket that cannot be made stops the start with mongod's exit code. Closes
+  RM-690 (`tests/backlog/test_rm_690_unix_socket.py::test_the_socket_serves_and_names_its_client`
   and the rest of that file; `crates/secantus-server/tests/tls.rs`). FTDC's
-  `tcmalloc` section is still missing. The log lines close part of RM-305
+  `tcmalloc` section is left out by decision: the server runs mimalloc. The
+  log lines close part of RM-305
   (`tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on`).
