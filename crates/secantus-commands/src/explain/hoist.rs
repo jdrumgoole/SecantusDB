@@ -1324,6 +1324,41 @@ fn redact_safe_op(op: &str, v: &Bson) -> bool {
     }
 }
 
+/// Each run of `$match`es side by side, as one: those at the front, and
+/// those left behind another stage (mongod's `DocumentSourceMatch` takes in
+/// the `$match` after it; measured 8.2.11 2026-11-30: `[{$addFields},
+/// {$match: a}, {$match: b}]` lists one `$match` of `{$and: [a, b]}`).
+fn join_matches(stages: &mut Vec<Bson>) {
+    let mut at = 0;
+    while at < stages.len() {
+        let run = stages[at..]
+            .iter()
+            .take_while(|s| as_match(s).is_some())
+            .count();
+        if run > 1 {
+            let matches = &stages[at..at + run];
+            let key = if matches.iter().any(is_pushed) {
+                PUSHED_MATCH
+            } else {
+                "$match"
+            };
+            let mut parts: Vec<Document> = matches
+                .iter()
+                .filter_map(as_match)
+                .filter(|m| !m.is_empty())
+                .cloned()
+                .collect();
+            let joined = match parts.len() {
+                0 => Document::new(),
+                1 => parts.remove(0),
+                _ => doc! { "$and": parts.into_iter().map(Bson::Document).collect::<Vec<_>>() },
+            };
+            stages.splice(at..at + run, [Bson::Document(doc! { key: joined })]);
+        }
+        at += 1;
+    }
+}
+
 fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     let mut out: Vec<Bson> = drop_overridden_sorts(pipeline)
         .into_iter()
@@ -1407,19 +1442,9 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             // A `$sort` on fields an `$unwind` leaves alone goes ahead of
             // it (measured 8.2.11: `[{$unwind: "$t"}, {$sort: {a: 1}}]`
             // reads `a_1` and lists only the `$unwind`).
-            let unwound = out[at - 1]
-                .as_document()
-                .filter(|d| d.len() == 1)
-                .and_then(|d| d.get("$unwind"))
-                .and_then(unwind_paths);
-            if let (Some(unwound), Some(sort)) = (unwound, as_sort(&out[at])) {
-                let free = sort
-                    .keys()
-                    .all(|k| !unwound.iter().any(|w| paths_overlap(k, w)));
-                if free {
-                    out.swap(at - 1, at);
-                    continue 'again;
-                }
+            if sort_passes_unwind(&out[at - 1], &out[at]) {
+                out.swap(at - 1, at);
+                continue 'again;
             }
             if is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) {
                 out.swap(at - 1, at);
@@ -1516,30 +1541,26 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
         }
         break;
     }
-    // The `$match`es at the front, as one.
-    let lead = out.iter().take_while(|s| as_match(s).is_some()).count();
-    if lead > 1 {
-        let key = if out[..lead].iter().any(is_pushed) {
-            PUSHED_MATCH
-        } else {
-            "$match"
-        };
-        let parts: Vec<Document> = out[..lead]
-            .iter()
-            .filter_map(as_match)
-            .filter(|m| !m.is_empty())
-            .cloned()
-            .collect();
-        let joined = match parts.len() {
-            0 => Document::new(),
-            1 => parts.into_iter().next().unwrap_or_default(),
-            _ => doc! { "$and": parts.into_iter().map(Bson::Document).collect::<Vec<_>>() },
-        };
-        out.splice(..lead, [Bson::Document(doc! { key: joined })]);
-    }
+    join_matches(&mut out);
     list_matches_ahead_of_redacts(&mut out);
     sorts_take_limits(&mut out);
     out
+}
+
+/// Whether `stage` is a `$sort` that goes ahead of the `$unwind` `before`
+/// it: one on fields the `$unwind` leaves alone.
+pub(crate) fn sort_passes_unwind(before: &Bson, stage: &Bson) -> bool {
+    let unwound = before
+        .as_document()
+        .filter(|d| d.len() == 1)
+        .and_then(|d| d.get("$unwind"))
+        .and_then(unwind_paths);
+    match (unwound, as_sort(stage)) {
+        (Some(unwound), Some(sort)) => sort
+            .keys()
+            .all(|k| !unwound.iter().any(|w| paths_overlap(k, w))),
+        _ => false,
+    }
 }
 
 /// The paths an `$unwind` writes: its array, and the index field it names.

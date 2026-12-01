@@ -187,23 +187,24 @@ pub(crate) enum Stage {
         binds: Vec<(Slot, Expr)>,
         input: Box<Stage>,
     },
-    /// `SimpleIndexScanStage` (`ixseek`) over one interval of a
-    /// single-field index, as a `COUNT_SCAN` builds it: it reads no key into
-    /// a slot, only each entry's record id. `low` / `high` are the seek
-    /// KeyStrings with their discriminators; `path` and `descending` are the
-    /// index's key field, a top-level one.
+    /// `SimpleIndexScanStage` (`ixseek`) over one interval of an index, as
+    /// a `COUNT_SCAN` builds it: it reads no key into a slot, only each
+    /// entry's record id. `low` / `high` are the seek KeyStrings with their
+    /// discriminators, in the order the scan (`keys.backward`) meets them.
     IxSeek {
         node: u32,
         record_id: Slot,
         low: Vec<u8>,
         high: Vec<u8>,
-        path: String,
-        descending: bool,
+        keys: IndexKeys,
         index: String,
         uuid: String,
         /// Under a fetch (RM-695): the key, snapshot id and index ident
         /// slots it also reads each entry into.
         fetch: Option<(Slot, Slot, Slot)>,
+        /// Under a covered projection (RM-543): the key fields it reads,
+        /// each one's place in the key and its slot.
+        columns: Vec<(usize, Slot)>,
     },
     /// `ScanStage` as a `seek` of the record whose id is in
     /// `seek_record_id`, checked against the index entry (snapshot, ident,
@@ -229,9 +230,9 @@ pub(crate) enum Stage {
         low: Slot,
         high: Slot,
         record_id: Slot,
-        ident: Slot,
-        key: Slot,
-        snapshot: Slot,
+        /// As `IxSeek`'s.
+        fetch: Option<(Slot, Slot, Slot)>,
+        columns: Vec<(usize, Slot)>,
         index: String,
         uuid: String,
         /// The intervals of an index scan of the collection itself
@@ -496,30 +497,18 @@ impl Stage {
                 record_id,
                 low,
                 high,
-                path,
-                descending,
+                keys,
+                columns,
                 ..
             } => {
-                // The index holds one entry per document, its key the
-                // KeyString of the field's value (null when missing), in
-                // key and then record id order. The seek lands on the
-                // first entry after `low` and reads on until one is past
-                // `high` or the index ends: one read more than it returns.
-                let mut entries: Vec<(Vec<u8>, i64)> = Vec::new();
-                for (i, d) in docs.iter().enumerate() {
-                    let v = d.get(path).cloned().unwrap_or(Bson::Null);
-                    let Ok(key) = crate::key_string::encode_key(&[(&v, *descending)], None) else {
-                        continue;
-                    };
-                    entries.push((key, i as i64 + 1));
-                }
-                entries.sort();
+                // The seek lands on the first entry past `low` and reads on
+                // until one is past `high` or the index ends: one read more
+                // than it returns.
+                let entries = keys.entries(docs);
                 let found: Vec<i64> = entries
-                    .into_iter()
-                    .filter(|(k, _)| {
-                        k.as_slice() > low.as_slice() && k.as_slice() < high.as_slice()
-                    })
-                    .map(|(_, id)| id)
+                    .iter()
+                    .filter(|(k, _)| keys.between(k, low, high))
+                    .map(|(_, id)| *id)
                     .collect();
                 let take = demand.map_or(found.len(), |d| d.min(found.len()));
                 let eof = demand.is_none_or(|d| found.len() < d);
@@ -528,6 +517,7 @@ impl Stage {
                     .map(|id| {
                         let mut row = Row::new();
                         row.insert(*record_id, Some(Bson::Int64(*id)));
+                        keys.read(columns, *id, docs, &mut row);
                         row
                     })
                     .collect();
@@ -563,12 +553,13 @@ impl Stage {
                 }
                 let exhausted = tested == below.returned;
                 let eof = exhausted && demand.is_none_or(|d| out.len() < d);
-                if exhausted {
+                if eof {
                     below.trim(tested, eof);
                 } else {
-                    // Stopped part-way: what is under it counts only the
-                    // rows it was asked for, down to its own inputs (an
-                    // index seek under a fetch, RM-543).
+                    // Stopped by its consumer, be it at the last row under
+                    // it: what is under it counts only the rows it was
+                    // asked for, down to its own inputs (an index seek
+                    // under a fetch, RM-543).
                     below = input.run(docs, Some(tested as usize)).1;
                 }
                 let n = out.len() as i64;
@@ -713,7 +704,8 @@ impl Stage {
                 fetch_join(outer, inner, docs, demand)
             }
             Stage::IndexJoin { .. } => super::index_join::run(self, docs, demand),
-            Stage::Seek { .. } | Stage::IxSeekBounds { .. } | Stage::UniqueRoaring { .. } => {
+            Stage::UniqueRoaring { slot, input, .. } => unique(*slot, input, docs, demand),
+            Stage::Seek { .. } | Stage::IxSeekBounds { .. } => {
                 unreachable!("a seek runs under its join")
             }
             Stage::Coscan { .. }
@@ -731,13 +723,136 @@ impl Stage {
     }
 }
 
+/// A collection's own index as an `ixseek` reads it: its (top-level) key
+/// fields, each `true` when descending, whether it is read backward, and
+/// whether it is multikey.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeys {
+    pub fields: Vec<(String, bool)>,
+    pub backward: bool,
+    pub multikey: bool,
+}
+
+impl IndexKeys {
+    /// The index's entries (a key's KeyString and its record id) in the
+    /// order the scan meets them: by key and then record id, all of it
+    /// reversed for a backward scan. A document has an entry for each
+    /// distinct key its arrays give it, null for a missing field.
+    fn entries(&self, docs: &[Document]) -> Vec<(Vec<u8>, i64)> {
+        let mut out: Vec<(Vec<u8>, i64)> = Vec::new();
+        for (i, d) in docs.iter().enumerate() {
+            let mut keys: Vec<Vec<Bson>> = vec![vec![]];
+            for (field, _) in &self.fields {
+                let mut values = crate::explain::exec::values_at(d, field).0;
+                if values.is_empty() {
+                    values.push(Bson::Null);
+                }
+                keys = keys
+                    .iter()
+                    .flat_map(|k| {
+                        values.iter().map(move |v| {
+                            let mut next = k.clone();
+                            next.push(v.clone());
+                            next
+                        })
+                    })
+                    .collect();
+            }
+            let mut encoded: Vec<Vec<u8>> = keys
+                .iter()
+                .filter_map(|key| {
+                    let parts: Vec<(&Bson, bool)> = key
+                        .iter()
+                        .zip(&self.fields)
+                        .map(|(v, (_, descending))| (v, *descending))
+                        .collect();
+                    crate::key_string::encode_key(&parts, None).ok()
+                })
+                .collect();
+            encoded.sort();
+            encoded.dedup();
+            out.extend(encoded.into_iter().map(|k| (k, i as i64 + 1)));
+        }
+        out.sort();
+        if self.backward {
+            out.reverse();
+        }
+        out
+    }
+
+    /// Puts the key fields `columns` of the entry of document `id` into
+    /// their slots, null for a missing field. Only a covered projection
+    /// reads any, over an index on top-level fields that is not multikey,
+    /// so each is the document's own value.
+    fn read(&self, columns: &[(usize, Slot)], id: i64, docs: &[Document], row: &mut Row) {
+        for (at, slot) in columns {
+            let value = docs[id as usize - 1].get(&self.fields[*at].0);
+            row.insert(*slot, Some(value.cloned().unwrap_or(Bson::Null)));
+        }
+    }
+
+    /// Whether a scan from the seek key `low` to `high` returns an entry:
+    /// a backward scan starts at the greater of the two.
+    fn between(&self, key: &[u8], low: &[u8], high: &[u8]) -> bool {
+        if self.backward {
+            key < low && key > high
+        } else {
+            key > low && key < high
+        }
+    }
+}
+
+/// `UniqueRoaringStage` over an index scan of the collection itself
+/// (RM-827): it asks for rows until it has as many record ids not yet
+/// seen as its consumer asked for.
+fn unique(
+    slot: Slot,
+    input: &Stage,
+    docs: &[Document],
+    demand: Option<usize>,
+) -> (Vec<Row>, Counted) {
+    let (rows, mut below) = input.run(docs, None);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut tested = 0_usize;
+    for row in rows {
+        if demand.is_some_and(|d| out.len() >= d) {
+            break;
+        }
+        tested += 1;
+        // An `ixseek` puts each entry's record id in the slot.
+        let Some(Some(Bson::Int64(id))) = row.get(&slot) else {
+            unreachable!("an index scan's record id")
+        };
+        if seen.insert(*id) {
+            out.push(row);
+        }
+    }
+    let stopped = demand.is_some_and(|d| out.len() >= d);
+    if stopped {
+        // It was never asked past its last row, nor what is under it.
+        below = input.run(docs, Some(tested)).1;
+    }
+    let n = out.len() as i64;
+    (
+        out,
+        Counted {
+            returned: n,
+            dups_tested: tested as i64,
+            dups_dropped: tested as i64 - n,
+            eof: !stopped,
+            input: Some(Box::new(below)),
+            ..Counted::default()
+        },
+    )
+}
+
 /// The seeks of an index scan of several intervals of the collection
 /// (RM-831).
 #[derive(Debug, PartialEq)]
 pub struct LocalSeeks {
-    /// The index's (top-level) key field and its direction.
-    pub path: String,
-    pub descending: bool,
+    /// The index's keys and the direction it is read in.
+    pub keys: IndexKeys,
     /// Each interval's low and high seek key, in the index's order.
     pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -763,6 +878,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
             low: low_slot,
             high: high_slot,
             record_id,
+            columns,
             ..
         },
         local,
@@ -770,15 +886,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
     else {
         unreachable!("checked by the caller")
     };
-    let mut entries: Vec<(Vec<u8>, i64)> = Vec::new();
-    for (i, d) in docs.iter().enumerate() {
-        let v = d.get(&local.path).cloned().unwrap_or(Bson::Null);
-        let Ok(key) = crate::key_string::encode_key(&[(&v, local.descending)], None) else {
-            continue;
-        };
-        entries.push((key, i as i64 + 1));
-    }
-    entries.sort();
+    let entries = local.keys.entries(docs);
     let mut out = Vec::new();
     let (mut opened, mut reads) = (0_i64, 0_i64);
     let mut stopped = false;
@@ -793,7 +901,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
         let mut ended = true;
         for (_, id) in entries
             .iter()
-            .filter(|(k, _)| k.as_slice() > low.as_slice() && k.as_slice() < high.as_slice())
+            .filter(|(k, _)| local.keys.between(k, low, high))
         {
             if demand.is_some_and(|d| out.len() >= d) {
                 ended = false;
@@ -815,6 +923,7 @@ fn interval_seeks(nlj: &Stage, docs: &[Document], demand: Option<usize>) -> (Vec
                 })),
             );
             row.insert(*record_id, Some(Bson::Int64(*id)));
+            local.keys.read(columns, *id, docs, &mut row);
             out.push(row);
             reads += 1;
             // A consumer that has its rows asks the seek no further: it

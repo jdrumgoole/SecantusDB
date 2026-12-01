@@ -1,6 +1,5 @@
-"""The plan cache against mongod 8.2.11 live: what it reproduces (RM-340,
-RM-341 on macOS arm64, RM-342) and what it does not yet (RM-341's figure on
-Linux x86_64, RM-442)."""
+"""The plan cache against mongod 8.2.11 live: RM-340, RM-341 (entry sizes on
+macOS arm64), RM-342 and RM-442 (entry sizes on Linux x86_64)."""
 
 from __future__ import annotations
 
@@ -166,14 +165,18 @@ def test_an_entry_reports_its_estimated_size(rust_mongo: Any, mongod: Any) -> No
     assert _sizes(rust_mongo) == _sizes(mongod)
 
 
-@pytest.mark.backlog("RM-442")
+_LINUX_X86_64 = "the figure is mongod's C++ layout; this is Linux x86_64's (libstdc++)"
+
+
+@pytest.mark.backlog_fixed("RM-442")
 def test_an_entry_reports_its_estimated_size_on_linux(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 on Linux x86_64 is built against libstdc++, whose
-    `std::string` is 32 bytes with 15 characters inline: its
-    `estimatedSizeBytes` differ from macOS's throughout, and this server
-    leaves the field out on Linux until that layout is measured."""
-    only_on("linux", why="the libstdc++ x86_64 layout is Linux mongod's")
-    only_on("x86_64", why="the libstdc++ x86_64 layout is Linux mongod's")
+    `std::string` is 32 bytes with 15 characters inline: this entry is 3096
+    bytes there. This server left `estimatedSizeBytes` out on Linux; it now
+    sizes entries with that build's layout."""
+    only_on("linux", why=_LINUX_X86_64)
+    only_on("x86_64", why=_LINUX_X86_64)
+    assert _sizes(mongod) == [3096]
     assert _sizes(rust_mongo) == _sizes(mongod)
 
 
@@ -233,6 +236,48 @@ def test_entries_of_many_shapes_report_mongods_size(rust_mongo: Any, mongod: Any
     information -- the query it came from and every candidate's stats."""
     only_on("darwin", why=_MACOS_ARM64)
     only_on("arm64", why=_MACOS_ARM64)
+    expected = _shape_sizes(mongod)
+    assert all(expected), "every shape caches an entry on mongod"
+    assert _shape_sizes(rust_mongo) == expected
+
+
+def _layout_sizes(client: Any) -> list:
+    """The entries whose size rests on the terms libstdc++ changes: an index
+    name either side of 15 characters, the tagged nodes and the `OR` of an
+    `$or` beside another predicate, and an `OrPushdown`."""
+    ac = [("a", 1), ("c", 1)]
+    bc = [("b", 1), ("c", 1)]
+    both = {"a": {"$lt": 5}, "b": {"$lt": 90}}
+    an_or = {"$or": [{"a": 3}, {"b": 5}], "c": {"$lt": 3}}
+    cases: list = [
+        *(([([("a", 1)], "x" * n), ("b", "b_1")], both) for n in (15, 16, 17, 40)),
+        ([("a", "a_1"), ("b", "b_1"), ("c", "c_1")], an_or),
+        ([("a", "a_1"), ("b", "b_1"), (ac, "a_1_c_1"), (bc, "b_1_c_1")], an_or),
+    ]
+    out = []
+    for indexes, q in cases:
+        client.drop_database("rm442")
+        col = client.rm442.c
+        col.insert_many(
+            [{"_id": i, "a": i % 100, "b": (i // 20) % 100, "c": i % 7} for i in range(2000)]
+        )
+        for keys, name in indexes:
+            col.create_index(keys, name=name)
+        for _ in range(2):
+            list(col.find(q))
+        out.append([e.get("estimatedSizeBytes") for e in _listed(col)])
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-442")
+def test_entries_of_many_shapes_report_mongods_size_on_linux(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's `estimatedSizeBytes` on Linux x86_64 over the shapes
+    measured on macOS arm64, and over those whose terms libstdc++ changes
+    (measured 2026-11-30). This server left the field out there."""
+    only_on("linux", why=_LINUX_X86_64)
+    only_on("x86_64", why=_LINUX_X86_64)
+    assert _layout_sizes(mongod) == [[3096], [3099], [3102], [3171], [5022], [9917]]
+    assert _layout_sizes(rust_mongo) == _layout_sizes(mongod)
     expected = _shape_sizes(mongod)
     assert all(expected), "every shape caches an entry on mongod"
     assert _shape_sizes(rust_mongo) == expected

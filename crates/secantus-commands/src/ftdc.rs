@@ -99,7 +99,11 @@ impl Ftdc {
         }
         let Some(w) = writer.as_mut() else { return };
         let limits = crate::ftdc_file::Limits::from_params(ctx.server_params.as_deref());
-        if let Err(e) = w.write(sample, limits, || (metadata(ctx), periodic_metadata(ctx))) {
+        let collect = |what| match what {
+            crate::ftdc_file::Metadata::File => metadata(ctx),
+            crate::ftdc_file::Metadata::Periodic => periodic_metadata(ctx),
+        };
+        if let Err(e) = w.write(sample, limits, collect) {
             log::error!(
                 "FTDC: writing diagnostic.data failed, no further samples are written: {e}"
             );
@@ -136,7 +140,7 @@ fn metadata(ctx: &mut CommandContext) -> Document {
     out
 }
 
-/// The periodic metadata after every archive file's metadata (mongod's
+/// One capture of the periodic metadata (mongod's
 /// `registerServerParameterCollectors`, 8.2.11): `getParameter` of every
 /// parameter settable at runtime, and every cluster parameter.
 fn periodic_metadata(ctx: &mut CommandContext) -> Document {
@@ -201,10 +205,10 @@ fn coll_stats(ctx: &mut CommandContext, host: &Bson, db: &str, coll: &str) -> Ha
 /// The transport layer's FTDC counters (mongod's `appendStatsForFTDC`):
 /// each listener's socket backlog queue depth, then the connections it
 /// discarded because their client had already disconnected. This server
-/// has one listener, its TCP socket, and neither measures the depth nor
-/// discards a connection, as mongod on macOS does not (RM-417 keeps
-/// mongod's Linux measurement and its Unix domain socket listener).
+/// lists one listener, its TCP socket (RM-690 keeps mongod's Unix domain
+/// socket). `crate::accepted` has the depth and the discarding.
 fn transport_layer_stats(ctx: &CommandContext) -> Document {
+    let depth = ctx.server_params.as_ref().map_or(0, |p| p.backlog_depth());
     let listeners: Vec<Bson> = ctx
         .server_address
         .iter()
@@ -213,12 +217,15 @@ fn transport_layer_stats(ctx: &CommandContext) -> Document {
                 true => format!("[{host}]:{port}"),
                 false => format!("{host}:{port}"),
             };
-            Bson::Document(doc! {address: 0_i32})
+            Bson::Document(doc! {address: depth})
         })
         .collect();
     doc! {
         "listenerSocketBacklogQueueDepths": listeners,
-        "connsDiscardedDueToClientDisconnect": 0_i64,
+        "connsDiscardedDueToClientDisconnect": ctx
+            .server_params
+            .as_ref()
+            .map_or(0, |p| p.discarded_connections()),
     }
 }
 
@@ -345,10 +352,15 @@ mod tests {
                 "connsDiscardedDueToClientDisconnect": 0_i64,
             }
         );
+        let params = std::sync::Arc::new(crate::params::ServerParams::new());
+        params.count_discarded_connection();
+        params.set_backlog_depth(7);
+        ctx.server_params = Some(params);
         ctx.server_address = Some(("::1".to_string(), 27017));
         let stats = transport_layer_stats(&ctx);
         let depths = stats.get_array("listenerSocketBacklogQueueDepths").unwrap();
-        assert_eq!(depths[0], Bson::Document(doc! {"[::1]:27017": 0_i32}));
+        assert_eq!(depths[0], Bson::Document(doc! {"[::1]:27017": 7_i32}));
+        assert_eq!(stats.get_i64("connsDiscardedDueToClientDisconnect"), Ok(1));
     }
 
     #[test]

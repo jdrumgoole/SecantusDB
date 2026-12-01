@@ -39,7 +39,9 @@ pub(crate) struct Shape {
     pub min_max: Option<&'static str>,
     pub return_key: bool,
     pub show_record_id: bool,
-    pub batch_size: bool,
+    pub batch_size: Option<i64>,
+    /// A `find` that asked for a tailable cursor.
+    pub tailable: bool,
     /// An aggregate the planner took whole.
     pub optimized_pipeline: bool,
     /// The aggregate stages the planner did not take.
@@ -90,7 +92,8 @@ impl Shape {
             min_max: None,
             return_key: false,
             show_record_id: false,
-            batch_size: false,
+            batch_size: None,
+            tailable: false,
             optimized_pipeline: false,
             rest: vec![],
             projection_stage: None,
@@ -171,7 +174,8 @@ pub(crate) fn find(coll: &str, inner: &Document) -> Result<Shape, CommandError> 
     }
     s.return_key = flag(inner, "returnKey");
     s.show_record_id = flag(inner, "showRecordId");
-    s.batch_size = inner.contains_key("batchSize");
+    s.batch_size = inner.get("batchSize").and_then(as_i64);
+    s.tailable = flag(inner, "tailable");
     Ok(s)
 }
 
@@ -317,6 +321,15 @@ pub(crate) fn find_and_modify(coll: &str, inner: &Document) -> Result<Shape, Com
     Ok(s)
 }
 
+/// Whether `stage` drops fields and keeps the rest: an exclusion `$project`
+/// or an `$unset`, which mongod parses as one.
+pub(super) fn is_exclusion_stage(stage: &Document) -> bool {
+    stage.contains_key("$unset")
+        || stage
+            .get_document("$project")
+            .is_ok_and(secantus_core::sbe::is_exclusion)
+}
+
 fn is_paging(stage: &Document) -> bool {
     stage.contains_key("$skip") || stage.contains_key("$limit")
 }
@@ -456,9 +469,21 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 else {
                     break;
                 };
-                let general = p
-                    .iter()
-                    .any(|(k, v)| k.contains('.') || !matches!(v, Bson::Boolean(_)));
+                // An exclusion is taken, a path's behind a sort too, unless
+                // the stages after it read only some fields: the query then
+                // projects those (measured 8.2.11, RM-827). Under
+                // `queryFramework: "sbe"` it is always taken.
+                let exclusion = is_exclusion_stage(stage);
+                if exclusion
+                    && super::deps::takes_exclusion(&pipeline[i + 1..]) == Some(false)
+                    && crate::query_settings::framework()
+                        != Some(crate::query_settings::Framework::Sbe)
+                {
+                    break;
+                }
+                let general = !exclusion
+                    && p.iter()
+                        .any(|(k, v)| k.contains('.') || !matches!(v, Bson::Boolean(_)));
                 if general && shape.sort.is_some() {
                     break;
                 }
@@ -983,6 +1008,10 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
             Some(p) => one(doc! { "$project": p }),
             None => one(stage.clone()),
         },
+        ("$bucketAuto", Bson::Document(spec)) => match listed_bucket_auto(spec) {
+            Some(d) => one(doc! { "$bucketAuto": d }),
+            None => one(stage.clone()),
+        },
         ("$unset", spec) => {
             let names: Vec<String> = match spec {
                 Bson::String(f) => vec![f.clone()],
@@ -996,7 +1025,10 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
             for n in names {
                 out.insert(n, false);
             }
-            out.insert("_id", true);
+            let mut out = nested_fields(&out, &Bson::clone);
+            if !out.contains_key("_id") {
+                out.insert("_id", true);
+            }
             one(doc! { "$project": out })
         }
         // A collection-less source, as the stages mongod turns it into.
@@ -1187,7 +1219,21 @@ fn listed_projection(spec: &Document) -> Option<Document> {
     let id = spec.get("_id");
     let id_on = id.map(on);
     let rest: Vec<(&String, &Bson)> = spec.iter().filter(|(k, _)| *k != "_id").collect();
-    let exclusion = !rest.is_empty() && rest.iter().all(|(_, v)| on(v) == Some(false));
+    // A nested exclusion (`{d: {e: 0}}`) is one of its path's.
+    fn dropped(v: &Bson) -> Option<Bson> {
+        match v {
+            Bson::Document(d) if d.keys().next().is_some_and(|k| !k.starts_with('$')) => d
+                .iter()
+                .map(|(k, v)| Some((k.clone(), dropped(v)?)))
+                .collect::<Option<Document>>()
+                .map(Bson::Document),
+            Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => {
+                (!crate::util::truthy(v)).then_some(Bson::Boolean(false))
+            }
+            _ => None,
+        }
+    }
+    let exclusion = !rest.is_empty() && rest.iter().all(|(_, v)| dropped(v).is_some());
     let nested = |plain: &[(&String, &Bson)], value: &dyn Fn(&Bson) -> Bson| {
         let d: Document = plain
             .iter()
@@ -1200,7 +1246,9 @@ fn listed_projection(spec: &Document) -> Option<Document> {
         if id_on == Some(Some(false)) {
             out.insert("_id", false);
         }
-        out.extend(nested(&rest, &|_| Bson::Boolean(false)));
+        out.extend(nested(&rest, &|v| {
+            dropped(v).unwrap_or(Bson::Boolean(false))
+        }));
         if id_on != Some(Some(false)) {
             out.insert("_id", true);
         }
@@ -1272,6 +1320,31 @@ fn listed_group(spec: &Document) -> Option<Document> {
         out.insert(k.clone(), listed);
     }
     out.insert("$willBeMerged", false);
+    Some(out)
+}
+
+/// A `$bucketAuto` as mongod prints it back: its default `output` filled in
+/// (measured 8.2.11, 2026-11-30).
+fn listed_bucket_auto(spec: &Document) -> Option<Document> {
+    let buckets = spec.get("buckets")?;
+    let mut out = doc! {
+        "groupBy": constified(spec.get("groupBy")?),
+        "buckets": as_i64(buckets)
+            .and_then(|n| i32::try_from(n).ok())
+            .map_or_else(|| buckets.clone(), Bson::Int32),
+    };
+    if let Some(g) = spec.get("granularity") {
+        out.insert("granularity", g.clone());
+    }
+    let output = match spec.get_document("output") {
+        Ok(output) => {
+            let mut listed = listed_group(output)?;
+            listed.remove("$willBeMerged");
+            listed
+        }
+        Err(_) => doc! { "count": { "$sum": { "$const": 1 } } },
+    };
+    out.insert("output", output);
     Some(out)
 }
 

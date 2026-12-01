@@ -3,7 +3,8 @@ mongod 8.2.11 sizes a batched delete's batches by the server parameters
 `batchedDeletesTargetBatchDocs` (10) and `batchedDeletesTargetBatchTimeMS`
 (5), which `getParameter` and `setParameter` take, and writes each batch it
 commits as one oplog entry: an `applyOps` of its deletes, or, for a batch
-of one, a plain `d` entry. This server knows neither parameter.
+of one, a plain `d` entry. This server knew neither parameter. Fixed with
+RM-896, whose tests (`test_rm_found_rm740.py`) cover the targets in full.
 
 The reference is mongod, asked live (`mongod_rs`, a single-node replica
 set, for its oplog); the Rust server is `secantusd-mdb` (`rust_mongo`).
@@ -40,6 +41,7 @@ def _oplog_of_a_delete_in_batches_of_three(client: Any) -> dict:
         }
     }
     since = next(client["local"]["oplog.rs"].find().sort("$natural", -1).limit(1))["ts"]
+    _admin(client, {"setParameter": 1, "batchedDeletesTargetBatchTimeMS": 0})
     out["set"] = _admin(client, {"setParameter": 1, "batchedDeletesTargetBatchDocs": 3})
     try:
         out["n"] = db.command({"delete": "c", "deletes": [{"q": {"a": {"$gte": 6}}, "limit": 0}]})[
@@ -47,6 +49,7 @@ def _oplog_of_a_delete_in_batches_of_three(client: Any) -> dict:
         ]
     finally:
         _admin(client, {"setParameter": 1, "batchedDeletesTargetBatchDocs": 10})
+        _admin(client, {"setParameter": 1, "batchedDeletesTargetBatchTimeMS": 5})
         client.drop_database(DB)
     entries = client["local"]["oplog.rs"].find(
         {
@@ -63,14 +66,15 @@ def _oplog_of_a_delete_in_batches_of_three(client: Any) -> dict:
     return out
 
 
-@pytest.mark.backlog("RM-848")
+@pytest.mark.backlog_fixed("RM-848")
 def test_a_batched_delete_commits_batches_of_its_target_size(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """mongod 8.2.11 (measured 2026-11-28): with
     `batchedDeletesTargetBatchDocs` set to 3, a deleteMany of `_id` 6 to 9
     writes `applyOps` of 8, 7, 6 and then a plain `d` of 9. This server
-    answers `getParameter` of either parameter with InvalidOptions."""
+    answered `getParameter` of either parameter with InvalidOptions. The time
+    target is off, so a loaded machine cannot cut a batch short."""
     theirs = _oplog_of_a_delete_in_batches_of_three(mongod_rs)
     assert theirs["entries"] == [["applyOps", [8, 7, 6]], ["d", 9]], theirs
     assert _oplog_of_a_delete_in_batches_of_three(rust_mongo) == theirs

@@ -77,6 +77,8 @@ fn sort_options(doc: bson::Document) -> bson::Document {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
     pub host: String,
+    /// Whether `host` was given (a flag or the file), not defaulted.
+    pub host_given: bool,
     pub port: u16,
     pub storage_path: String,
     pub replica_set_name: Option<String>,
@@ -153,6 +155,7 @@ impl CliArgs {
         )?;
         Ok(CliArgs {
             host: cfg.host.clone(),
+            host_given: cfg.host_given,
             port: cfg.port,
             storage_path: cfg.storage_path.clone(),
             replica_set_name: if cfg.standalone {
@@ -185,6 +188,7 @@ impl CliArgs {
     pub fn server_config(&self) -> ServerConfig {
         ServerConfig {
             db_path: Some(self.storage_path.clone()),
+            default_bind: !self.host_given,
             replica_set_name: self.replica_set_name.clone(),
             require_auth: self.require_auth,
             enable_test_commands: self.enable_test_commands,
@@ -302,6 +306,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut tls_ca_file: Option<String> = None;
     let mut tls_require_client_cert = false;
     let mut repair = false;
+    let mut bind_ip_all = false;
     let mut cmd_line = bson::Document::new();
 
     let mut iter = args.iter();
@@ -337,6 +342,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 set_option(&mut cmd_line, &["net", "bindIp"], v.clone().into());
                 o.host = Some(v);
             }
+            "--bind_ip_all" => bind_ip_all = true,
             "--port" => {
                 let raw = take_value("--port")?;
                 o.port =
@@ -452,6 +458,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             && matches!(
                 flag,
                 "--auth"
+                    | "--bind_ip_all"
                     | "--standalone"
                     | "--repair"
                     | "--enable-test-commands"
@@ -466,6 +473,13 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         {
             return Err(format!("{flag} does not take a value"));
         }
+    }
+
+    // mongod's `--bind_ip_all` is `--bind_ip "*"`, whatever `--bind_ip` says
+    // and wherever it stands (measured 8.2.11, 2026-11-30).
+    if bind_ip_all {
+        set_option(&mut cmd_line, &["net", "bindIp"], "*".into());
+        o.host = Some("*".to_string());
     }
 
     // Validate the CLI-only TLS combination up front (a bad command line fails
@@ -521,6 +535,8 @@ OPTIONS:
                                  disables auto-discovery.
     --host HOST                  Bind address (default: 127.0.0.1); also
                                  --bind_ip, mongod's spelling (a comma list)
+    --bind_ip_all                Bind every IPv4 address, whatever --bind_ip
+                                 says; the same as --bind_ip '*'
     --port PORT                  Bind port; 0 picks an ephemeral port and
                                  prints it on startup (default: 27017)
     --storage-path PATH          WiredTiger home directory; created if missing,
@@ -675,6 +691,40 @@ mod tests {
         assert!(parse(&["--dbpath"])
             .unwrap_err()
             .contains("--dbpath requires a value"));
+    }
+
+    /// mongod 8.2.11 (measured 2026-11-30): `--bind_ip_all` is `bindIp: "*"`
+    /// on either side of a `--bind_ip`, and takes no value.
+    #[test]
+    fn bind_ip_all_wins_over_bind_ip() {
+        for words in [
+            &["--bind_ip_all"][..],
+            &["--bind_ip_all", "--bind_ip", "127.0.0.1"],
+            &["--bind_ip", "127.0.0.1", "--bind_ip_all"],
+        ] {
+            assert_eq!(run(words).host, "*");
+            match parse(words).unwrap() {
+                Parsed::Run(pr) => assert_eq!(pr.cmd_line, bson::doc! {"net": {"bindIp": "*"}}),
+                other => panic!("expected Run, got {other:?}"),
+            }
+        }
+        assert!(parse(&["--bind_ip_all=true"])
+            .unwrap_err()
+            .contains("does not take a value"));
+    }
+
+    /// Any bind option, the default address included, turns mongod's
+    /// bound-to-localhost warning off.
+    #[test]
+    fn a_bind_option_is_not_the_default_bind() {
+        assert!(run(&[]).server_config().default_bind);
+        for words in [
+            &["--bind_ip_all"][..],
+            &["--bind_ip", "127.0.0.1"],
+            &["--host", "localhost"],
+        ] {
+            assert!(!run(words).server_config().default_bind, "{words:?}");
+        }
     }
 
     /// Parse into a [`ParsedRun`], then resolve with no TOML file so the result

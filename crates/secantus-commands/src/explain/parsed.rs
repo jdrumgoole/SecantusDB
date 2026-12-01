@@ -60,6 +60,15 @@ struct Style {
     keep_one_in: bool,
 }
 
+/// The clause a regex given as a value is.
+fn regex_clause(pattern: &str, options: &str) -> Document {
+    let mut clause = doc! { "$regex": pattern };
+    if !options.is_empty() {
+        clause.insert("$options", options);
+    }
+    clause
+}
+
 /// One operator document, rewritten as mongod prints it.
 fn operator(mut d: Document, style: Style) -> Document {
     // `{$exists: false}` is `{$not: {$exists: true}}`.
@@ -75,21 +84,29 @@ fn operator(mut d: Document, style: Style) -> Document {
     // `{$in: [x]}` is `{$eq: x}`, under a `$not` as at the top.
     if let (1, Some(Bson::Array(items)), false) = (d.len(), d.get("$in"), style.keep_one_in) {
         if let [one] = items.as_slice() {
-            if !matches!(one, Bson::RegularExpression(_)) {
-                return doc! { "$eq": one.clone() };
-            }
+            return match one {
+                Bson::RegularExpression(re) => regex_clause(&re.pattern, &re.options),
+                one => doc! { "$eq": one.clone() },
+            };
         }
+    }
+    // A `$regex` given a regex takes its pattern and options apart, and one
+    // with no options lists none (measured 8.2.11, 2026-11-30).
+    if let Some(Bson::RegularExpression(re)) = d.get("$regex").cloned() {
+        d.insert("$regex", re.pattern);
+        if !re.options.is_empty() {
+            d.insert("$options", re.options);
+        }
+    }
+    if d.contains_key("$regex") && d.get_str("$options") == Ok("") {
+        d.remove("$options");
     }
     let mut out = Document::new();
     for (k, v) in d {
         let v = match (k.as_str(), v) {
             // `$not` of a regex is the regex's own clause.
             ("$not", Bson::RegularExpression(re)) => {
-                let mut clause = doc! { "$regex": re.pattern.clone() };
-                if !re.options.is_empty() {
-                    clause.insert("$options", re.options.clone());
-                }
-                Bson::Document(clause)
+                Bson::Document(regex_clause(&re.pattern, &re.options))
             }
             // A BinData bit mask is the positions of its set bits, byte by
             // byte from the first, as a number's is.
@@ -107,23 +124,25 @@ fn operator(mut d: Document, style: Style) -> Document {
                     })
                     .collect(),
             ),
-            // `$type`'s codes are whole numbers, however they were written.
-            ("$type", Bson::Array(items)) => Bson::Array(
-                items
-                    .into_iter()
-                    .map(|c| match c {
-                        Bson::Double(d) if d.fract() == 0.0 => Bson::Int32(d as i32),
-                        Bson::Int64(n) => i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32),
-                        other => other,
-                    })
-                    .collect(),
-            ),
+            // `$type`'s codes, under a `$not` as at the top.
+            ("$type", spec) => secantus_core::type_codes(&spec),
+            // `$size` is an int32, however it was written.
+            ("$size", Bson::Double(d))
+                if d.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&d) =>
+            {
+                Bson::Int32(d as i32)
+            }
+            ("$size", Bson::Int64(n)) => i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32),
             ("$in", Bson::Array(items)) => Bson::Array(items),
-            // `$mod`'s divisor and remainder are 64-bit.
+            // `$mod`'s divisor and remainder are 64-bit, truncated exactly as
+            // the matcher truncates them (a decimal not through a double).
             ("$mod", Bson::Array(items)) => Bson::Array(
                 items
                     .into_iter()
-                    .map(|n| crate::util::as_i64(&n).map_or(n, Bson::Int64))
+                    .map(|n| match secantus_core::query::mod_int(&n) {
+                        Ok(Some(i)) => Bson::Int64(i),
+                        _ => n,
+                    })
                     .collect(),
             ),
             // The value form of `$elemMatch` sorts its operators.

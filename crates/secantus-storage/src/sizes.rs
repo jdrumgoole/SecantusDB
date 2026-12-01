@@ -41,7 +41,7 @@
 //! What mongod's size storer does not hold lives in this server's own
 //! [`PRIVATE_TABLE`], keyed the same way: each index's entry bytes, by the
 //! index's ident (mongod reports an index's size from its file instead,
-//! RM-040), and a clean-close marker. Both are written at a clean close, in
+//! RM-922), and a clean-close marker. Both are written at a clean close, in
 //! one transaction. Opening a store takes the marker away before any write,
 //! so a store that did not close cleanly has none, and its counts are made
 //! again by one walk of its tables. That is the answer a mongod replica-set

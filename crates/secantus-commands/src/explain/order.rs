@@ -293,6 +293,7 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        vars: Some(ask.vars),
         docs: &docs,
         collation: ask.collation,
         skip: 0,
@@ -451,6 +452,7 @@ impl Lazy<'_> {
 
     fn all<'s>(&'s self, loaded: &'s Loaded) -> plan::Docs<'s> {
         plan::Docs {
+            vars: Some(self.ask.vars),
             docs: Cow::Borrowed(loaded.0.as_slice()),
             known: loaded.1.as_deref().map(Cow::Borrowed),
             collation: self.ask.collation,
@@ -537,6 +539,7 @@ impl Lazy<'_> {
             None
         };
         Ok(Some(plan::Docs {
+            vars: Some(self.ask.vars),
             docs: Cow::Owned(docs),
             known: known.map(Cow::Owned),
             collation: self.ask.collation,
@@ -586,6 +589,7 @@ impl plan::Whole for Lazy<'_> {
                     let docs = loaded.0.len();
                     let known = loaded.1.map(Cow::Owned);
                     Some(plan::Docs {
+                        vars: Some(self.ask.vars),
                         docs: Cow::Owned(loaded.0),
                         known,
                         collation: self.ask.collation,
@@ -1046,7 +1050,7 @@ fn estimated_size(
         let branches = or
             .branches
             .iter()
-            .map(|ix| copy(ix))
+            .map(|(ix, tagged)| Some((copy(ix)?, tagged.clone())))
             .collect::<Option<Vec<_>>>()?;
         *tags.get_mut(or.at)? = ClauseTag::Or(branches);
         for (clause, dests) in &or.pushdowns {
@@ -1397,22 +1401,27 @@ pub(super) fn tried(
             from_plan_cache,
         });
     }
-    // The winner's trial, or none: the plan cache's plan ran in its place
-    // (`CachedPlanStage`), or the winner was decided by counting, and
-    // either ran until it had what a trial asks for or ran out.
-    let buffer = match trial.ranked.borrow().first() {
+    let buffer = trial_buffer(&trial, plan::trial_need(query));
+    Ok(Some((plan, Some(buffer))))
+}
+
+/// What `trial`, which asks a plan for `need` results, left buffered: what
+/// the winner returned in it, or, with no trial run (the plan cache's plan
+/// ran in its place, `CachedPlanStage`, or the winner was decided by
+/// counting), what a plan run until it had `need` results or ran out did.
+fn trial_buffer(trial: &plan::Trial, need: i64) -> TrialBuffer {
+    match trial.ranked.borrow().first() {
         Some(winner) => TrialBuffer {
             results: winner.stats.n_returned.max(0) as usize,
             ended: winner.stats.work.is_some_and(|w| w.eof),
             cached: false,
         },
         None => TrialBuffer {
-            results: plan::trial_need(query) as usize,
+            results: need as usize,
             ended: false,
             cached: trial.cached_ran.get(),
         },
-    };
-    Ok(Some((plan, Some(buffer))))
+    }
 }
 
 /// A plan the subplanner made of a rooted `$or`, under the stages that
@@ -1775,6 +1784,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            vars: Some(ask.vars),
             docs: &docs,
             collation: ask.collation,
             skip: 0,
@@ -2360,8 +2370,13 @@ fn streamed<T>(
     let mut failed: Option<StorageError> = None;
     let (mut keys_examined, mut docs_examined) = (0i64, 0i64);
     let mut out = None;
+    let mut untried = read.buffer;
+    let mut tried_at = None;
+    let mut pulled = 0usize;
     {
         let stream = &mut read.stream;
+        let (plan, upsert, profiled) = (write_read(&read.plan), read.upsert, read.profiled);
+        let batched = matches!(read.plan, Node::Delete { batched: true, .. });
         let mut source = |want: usize, max_bytes: usize, boundaries: bool| {
             if failed.is_some() {
                 return Pulled {
@@ -2371,11 +2386,26 @@ fn streamed<T>(
                     stopped: true,
                 };
             }
+            // The trial ran before the write took its first document: one
+            // that fails has written nothing.
+            if let Some(buffer) = untried.take() {
+                if let Err(e) = buffer_write_trial(stream, storage, plan, buffer, upsert, batched) {
+                    failed = Some(e);
+                    return Pulled {
+                        rows: Vec::new(),
+                        yields: Vec::new(),
+                        exhausted: true,
+                        stopped: true,
+                    };
+                }
+                tried_at = profiled.then(|| stream.works(plan));
+            }
             let (batch, error) = stream.pull_for_write(storage, want, max_bytes, boundaries);
             let (rows, yields, exhausted) = match batch {
                 Ok(batch) => {
                     keys_examined += batch.keys_examined;
                     docs_examined += batch.docs_examined;
+                    pulled += batch.docs.len();
                     (
                         batch.rids.into_iter().zip(batch.docs).collect(),
                         batch.yields,
@@ -2408,17 +2438,23 @@ fn streamed<T>(
             out = f.take().map(|run| run());
         }
     }
+    let tried = tried_at.zip(read.buffer).map(|(at, buffer)| {
+        let handed = pulled.min(buffer.results) as i64;
+        read.stream.tried_run(write_read(&read.plan), at, handed)
+    });
     crate::profiler::note_statement_exec(crate::profiler::StatementExec {
         summary: Some(read.summary.clone()),
         keys_examined,
         docs_examined,
         run: read.profiled.then(|| super::stream::WriteRun {
+            delete_batch_docs: storage.batched_delete_targets().batch_docs,
             read: read
                 .stream
                 .report_with(write_read(&read.plan), Default::default()),
             plan: read.plan.clone(),
             examined: 0,
             started_ms: read.started_ms,
+            tried,
         }),
     });
     match (failed, out) {
@@ -2428,16 +2464,12 @@ fn streamed<T>(
     }
 }
 
-/// How many documents mongod's batched multi-delete collects before it
-/// writes them, last-read first, as one `applyOps` (measured 8.2.11).
-pub(crate) const DELETE_BATCH: usize = 10;
-
 /// Run `f`, an unbounded delete through `storage`, removing its matches in
-/// mongod's batches: [`DELETE_BATCH`] at a time, each in reverse.
+/// mongod's batches (`Storage::batched_delete_targets`), each in reverse.
 pub(crate) fn in_delete_batches<T>(storage: &dyn Storage, f: impl FnOnce() -> T) -> T {
     let mut f = Some(f);
     let mut out = None;
-    storage.with_reversed_delete_batches(DELETE_BATCH, &mut || {
+    storage.with_reversed_delete_batches(&mut || {
         if let Some(run) = f.take() {
             out = Some(run());
         }
@@ -2587,6 +2619,15 @@ pub(crate) fn counted_plan(
     ask: &Ask,
     planned: Planned,
 ) -> Result<Option<Node>, StorageError> {
+    Ok(counted_tried(storage, ask, planned)?.map(|(plan, _)| plan))
+}
+
+/// [`counted_plan`], with what the trial of a contested plan left buffered.
+fn counted_tried(
+    storage: &dyn Storage,
+    ask: &Ask,
+    planned: Planned,
+) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     if !storage.can_stream(ask.db, ask.coll)? {
         return Ok(None);
     }
@@ -2606,6 +2647,9 @@ pub(crate) fn counted_plan(
     };
     let (skip, limit) = match planned {
         Planned::Count { skip, limit } => (skip, limit),
+        // A write under a sort is of one document, its query's limit; one
+        // under none has no limit, a `findAndModify`'s included.
+        Planned::Write { .. } => (0, i64::from(ask.sort.is_some_and(|s| !s.is_empty()))),
         _ => (0, ask.limit),
     };
     let query = Query {
@@ -2631,14 +2675,14 @@ pub(crate) fn counted_plan(
     if contested && !tries_write(ask, planned) {
         return Ok(None);
     }
-    let plan = match planned {
+    let (plan, buffer) = match planned {
         Planned::Write {
             delete,
             multi,
             upsert,
             returns,
         } if contested => {
-            let Some(plan) = tried_write(
+            let Some(tried) = tried_write(
                 storage,
                 ask,
                 &query,
@@ -2649,37 +2693,43 @@ pub(crate) fn counted_plan(
             else {
                 return Ok(None);
             };
-            plan
+            tried
         }
         Planned::Count { .. } if contested => {
-            let Some(plan) =
+            let Some(tried) =
                 tried_by_cache(storage, ask, &query, &catalog, &canonical, false, |q| {
                     plan::count(q, &catalog)
                 })?
             else {
                 return Ok(None);
             };
-            plan
+            tried
         }
-        Planned::Count { .. } => plan::count(&query, &catalog),
+        Planned::Count { .. } => (plan::count(&query, &catalog), None),
         Planned::Distinct(key) if contested => {
             let asked = !ask.filter.is_empty();
-            let Some(plan) =
+            let Some(tried) =
                 tried_by_cache(storage, ask, &query, &catalog, &canonical, false, |q| {
                     plan::distinct(q, &catalog, key, asked)
                 })?
             else {
                 return Ok(None);
             };
-            plan
+            tried
         }
-        Planned::Distinct(key) => plan::distinct(&query, &catalog, key, !ask.filter.is_empty()),
+        Planned::Distinct(key) => (
+            plan::distinct(&query, &catalog, key, !ask.filter.is_empty()),
+            None,
+        ),
         Planned::Write {
             delete,
             multi,
             upsert,
             returns,
-        } => plan::write(&query, &catalog, delete, multi, upsert, returns),
+        } => (
+            plan::write(&query, &catalog, delete, multi, upsert, returns),
+            None,
+        ),
     };
     // What the plan reads, below the stage that counts, updates or deletes.
     let read = match &plan {
@@ -2696,21 +2746,25 @@ pub(crate) fn counted_plan(
     if geo::scan(storage, ask.db, ask.coll, ask.filter, None, elsewhere)?.is_some() {
         return Ok(None);
     }
-    Ok(Some(plan))
+    Ok(Some((plan, buffer)))
 }
 
 /// Whether a contested `planned` read is tried here, before anything is
 /// read: a write, which mongod tries over what its candidate plans reach
 /// and then writes each document the winner returns, so that a write of
 /// many out of time part-way has written some (RM-390) and a write of one
-/// reads only as far as its document (RM-610); or a `distinct` or a
+/// reads only as far as its trial (RM-610); or a `distinct` or a
 /// `count`, whose line
 /// counts what the winner examined (RM-363). A write's trial runs the
 /// filters itself ([`trial_can_run_filters`]), an index intersection among
 /// its candidates included (RM-363): it is not given every match first,
-/// which would read them all before the first write.
+/// which would read them all before the first write. A write under a sort
+/// is of one document, and is tried over every match, as a sorted `find` is.
 fn tries_write(ask: &Ask, planned: Planned) -> bool {
     match planned {
+        Planned::Write { .. } if ask.sort.is_some_and(|s| !s.is_empty()) => {
+            ask.hint.is_none() && !mentions_geo(ask.filter)
+        }
         Planned::Write { .. } => trial_can_run_filters(ask),
         Planned::Distinct(_) | Planned::Count { .. } => !mentions_geo(ask.filter),
     }
@@ -2719,32 +2773,17 @@ fn tries_write(ask: &Ask, planned: Planned) -> bool {
 /// Whether mongod's trial of a contested read can be run here over only
 /// what its candidates' scans reach, the filters run by the trial itself
 /// (RM-390, RM-610), rather than over every match read first: no hint, no
-/// sort, no geo predicate (read with its own scan), no `$expr`, whose
-/// variables the trial's filters are not given, and candidates that each
+/// sort, no geo predicate (read with its own scan), and candidates that each
 /// read through one index (no index intersection, no rooted `$or`).
 fn trial_runs_filters(ask: &Ask, query: &Query, catalog: &[Arc<super::IndexInfo>]) -> bool {
     trial_can_run_filters(ask) && plan::single_index_candidates(query, catalog)
 }
 
 /// Whether a trial can run `ask`'s filters itself, whatever its candidates:
-/// no hint, no sort, no geo predicate, no `$expr`.
+/// no hint, no sort, no geo predicate. An `$expr` reads the command's
+/// variables, which the trial's documents carry (`plan::Docs::vars`).
 fn trial_can_run_filters(ask: &Ask) -> bool {
-    ask.hint.is_none()
-        && ask.sort.is_none_or(|s| s.is_empty())
-        && !mentions_geo(ask.filter)
-        && !mentions_expr(ask.filter)
-}
-
-/// Whether `filter` holds an `$expr` anywhere.
-fn mentions_expr(filter: &Document) -> bool {
-    fn walk(v: &Bson) -> bool {
-        match v {
-            Bson::Document(d) => d.iter().any(|(k, v)| k == "$expr" || walk(v)),
-            Bson::Array(items) => items.iter().any(walk),
-            _ => false,
-        }
-    }
-    filter.iter().any(|(k, v)| k == "$expr" || walk(v))
+    ask.hint.is_none() && ask.sort.is_none_or(|s| s.is_empty()) && !mentions_geo(ask.filter)
 }
 
 /// The plan mongod runs for a contested write of many ([`tries_write`]):
@@ -2759,7 +2798,7 @@ fn tried_write(
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
     (delete, multi, upsert, returns): (bool, bool, bool, bool),
-) -> Result<Option<Node>, StorageError> {
+) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     tried_by_cache(storage, ask, query, catalog, canonical, true, |q| {
         plan::write(q, catalog, delete, multi, upsert, returns)
     })
@@ -2777,7 +2816,7 @@ fn tried_by_cache(
     canonical: &Document,
     write: bool,
     build: impl FnOnce(&Query) -> Node,
-) -> Result<Option<Node>, StorageError> {
+) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     let ask = Ask {
         db: ask.db,
         coll: ask.coll,
@@ -2793,10 +2832,11 @@ fn tried_by_cache(
         },
     };
     // A trial that cannot run the filters itself (an index intersection
-    // among the candidates, an `$expr`) is given every match, as a
+    // among the candidates) is given every match, as a
     // `find`'s is ([`tried`]); a write's runs them, an intersection
-    // included ([`tries_write`]).
-    let rows = if trial_runs_filters(&ask, query, catalog) || write {
+    // included, but for one under a sort ([`tries_write`]).
+    let runs_filters = write && trial_can_run_filters(&ask);
+    let rows = if runs_filters || trial_runs_filters(&ask, query, catalog) {
         None
     } else {
         match storage.matching_rows(
@@ -2833,7 +2873,11 @@ fn tried_by_cache(
             from_plan_cache,
         });
     }
-    Ok(Some(plan))
+    // A rooted `$or`'s branches are tried one by one and their results
+    // dropped.
+    let buffer =
+        (!subplanned(write_read(&plan))).then(|| trial_buffer(&trial, plan::trial_need(query)));
+    Ok(Some((plan, buffer)))
 }
 
 /// What a write's read of its documents found, run as mongod's plan runs
@@ -2870,6 +2914,10 @@ pub(crate) struct PendingRead {
     summary: String,
     started_ms: i64,
     profiled: bool,
+    /// What the trial of a contested plan left buffered, read by the first
+    /// pull, before the first write; and whether the write upserts.
+    buffer: Option<TrialBuffer>,
+    upsert: bool,
 }
 
 /// The read below a write's UPDATE or DELETE stage.
@@ -2878,6 +2926,30 @@ fn write_read(plan: &Node) -> &Node {
         Node::Update(input) | Node::Delete { input, .. } => input.as_ref(),
         other => other,
     }
+}
+
+/// Read what the trial of a write's contested plan, whose read is `read`,
+/// left buffered, before the write takes its first document.
+fn buffer_write_trial(
+    stream: &mut super::stream::Stream,
+    storage: &dyn Storage,
+    read: &Node,
+    buffer: TrialBuffer,
+    upsert: bool,
+    batched: bool,
+) -> Result<(), StorageError> {
+    stream.buffer_trial(
+        storage,
+        buffer.results,
+        buffer.ended,
+        buffer.cached.then_some(read),
+    )?;
+    if batched {
+        stream.works_to_end();
+    } else {
+        stream.ends_with_trial(upsert);
+    }
+    Ok(())
 }
 
 /// The documents a write takes ([`pinned`]).
@@ -2929,19 +3001,25 @@ impl Pin {
 
 /// The read of a write's documents, run as mongod's plan for it runs
 /// (RM-023): its keys and documents examined as the plan examines them --
-/// up to the first match for a write of one, every match for a write of
-/// many. `None`: the plan is not one a stream runs, and the write reads as
+/// up to the first match for a write of one (to the end of its trial, when
+/// its plan was contested), every match for a write of many. `None`: the plan is not one a stream runs, and the write reads as
 /// before.
 pub(crate) fn write_selection(
     storage: &dyn Storage,
     ask: &Ask,
     planned: Planned,
 ) -> Result<Option<Selection>, StorageError> {
-    let Planned::Write { multi, delete, .. } = planned else {
+    let Planned::Write {
+        multi,
+        delete,
+        upsert,
+        ..
+    } = planned
+    else {
         return Ok(None);
     };
     let started_ms = super::stream::clock_ms();
-    let Some(plan) = counted_plan(storage, ask, planned)? else {
+    let Some((plan, buffer)) = counted_tried(storage, ask, planned)? else {
         return Ok(None);
     };
     let mut leaves_of = Vec::new();
@@ -2983,10 +3061,12 @@ pub(crate) fn write_selection(
             docs_examined: n,
             summary,
             run: crate::profiler::profiled().then(|| super::stream::WriteRun {
+                delete_batch_docs: storage.batched_delete_targets().batch_docs,
                 plan: plan.clone(),
                 read: None,
                 examined: n,
                 started_ms,
+                tried: None,
             }),
             pending: None,
         }));
@@ -3007,10 +3087,12 @@ pub(crate) fn write_selection(
     let profiled = crate::profiler::profiled();
     let run = |stream: &super::stream::Stream| {
         profiled.then(|| super::stream::WriteRun {
+            delete_batch_docs: storage.batched_delete_targets().batch_docs,
             plan: plan.clone(),
             read: stream.report_with(read, Default::default()),
             examined: 0,
             started_ms,
+            tried: None,
         })
     };
     if multi {
@@ -3028,13 +3110,26 @@ pub(crate) fn write_selection(
                 summary,
                 started_ms,
                 profiled,
+                buffer,
+                upsert,
             })),
         }));
     }
-    // A write of one stops at the first match, and counts to there.
+    // A write of one stops at the first match, and counts to there; past a
+    // trial, whose results the winner returned before the write took its
+    // first, it counts what the winner examined in it (RM-363).
+    if let Some(buffer) = buffer {
+        let _active = secantus_core::collation::activate(ask.collation);
+        buffer_write_trial(&mut stream, storage, read, buffer, upsert, false)?;
+    }
+    let tried_at = (profiled && buffer.is_some()).then(|| stream.works(read));
     let batch = stream.next_batch(storage, 1, usize::MAX)?;
     let (keys_examined, docs_examined) = (batch.keys_examined, batch.docs_examined);
-    let counted = run(&stream);
+    let mut counted = run(&stream);
+    if let (Some(run), Some(at), Some(buffer)) = (&mut counted, tried_at, buffer) {
+        let handed = batch.docs.len().min(buffer.results) as i64;
+        run.tried = Some(stream.tried_run(read, at, handed));
+    }
     let first = batch.docs.first().cloned();
     let mut rids = batch.rids.clone();
     // What the read matched, so that the write does not test it again: mongod

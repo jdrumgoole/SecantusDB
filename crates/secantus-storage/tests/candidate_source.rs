@@ -130,7 +130,7 @@ fn a_delete_many_keeps_the_batches_staged_before_its_read_stopped() {
     let asked = RefCell::new(Vec::new());
     // Two whole batches, then the third pull stops: the staged batch is lost.
     let mut src = source(rows, 2, &asked);
-    let out = secantus_storage::with_reversed_delete_batches(10, || {
+    let out = secantus_storage::with_reversed_delete_batches(|| {
         secantus_storage::with_candidate_source(&mut src, || {
             st.delete_matching(
                 "app",

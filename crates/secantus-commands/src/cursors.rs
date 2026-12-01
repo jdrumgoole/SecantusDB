@@ -289,9 +289,15 @@ pub enum TailStage {
     Skip(usize),
     /// Passes on this many more, then answers the end without asking.
     Limit(usize),
-    /// A `$match`: pulls until a document passes, the document it takes
-    /// passing as the front of [`TickTail::masks`]'s entry says.
-    Match(usize),
+    /// A `$match`, `$redact` or `$unwind`: passes on as many documents for
+    /// each it takes as `each` (a place in [`TickTail::each`]) says, pulling
+    /// again when it has none `pending`. `keeps`: at least one for each, as
+    /// a `$unwind` with `preserveNullAndEmptyArrays` does.
+    Many {
+        each: usize,
+        pending: usize,
+        keeps: bool,
+    },
 }
 
 /// The stages after the blocking stage, and the documents it has still to
@@ -301,9 +307,9 @@ pub enum TailStage {
 pub struct TickTail {
     pub stages: Vec<TailStage>,
     pub left: usize,
-    /// For each `$match` among the stages, whether each document it has
-    /// still to take passes, in the order it takes them.
-    pub masks: Vec<std::collections::VecDeque<bool>>,
+    /// For each [`TailStage::Many`], how many documents it passes on for
+    /// each it takes, in order, and how many it has taken.
+    pub each: Vec<(std::sync::Arc<[usize]>, usize)>,
 }
 
 impl TickTail {
@@ -329,14 +335,26 @@ impl TickTail {
                     _ => return true,
                 }
             },
-            TailStage::Match(m) => loop {
-                if !self.pull(i - 1, ticks) {
-                    return false;
+            TailStage::Many {
+                each,
+                mut pending,
+                keeps,
+            } => {
+                while pending == 0 {
+                    if !self.pull(i - 1, ticks) {
+                        return false;
+                    }
+                    let (counts, taken) = &mut self.each[each];
+                    pending = counts.get(*taken).copied().unwrap_or(0);
+                    *taken += 1;
                 }
-                if self.masks[m].pop_front().unwrap_or(false) {
-                    return true;
-                }
-            },
+                self.stages[i - 1] = TailStage::Many {
+                    each,
+                    pending: pending - 1,
+                    keeps,
+                };
+                true
+            }
             TailStage::Limit(0) => false,
             TailStage::Limit(n) => {
                 let got = self.pull(i - 1, ticks);
@@ -2547,7 +2565,7 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Skip(7)],
             left: 300,
-            masks: Vec::new(),
+            each: Vec::new(),
         };
         assert_eq!(t.batch(None), (294 + 301, 293));
         // `[{$group}, {$limit: 2}]` of 3 groups: the limit is asked 3
@@ -2555,14 +2573,14 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Limit(2)],
             left: 3,
-            masks: Vec::new(),
+            each: Vec::new(),
         };
         assert_eq!(t.batch(None), (5, 2));
         // Batches go on where the last stopped.
         let mut t = TickTail {
             stages: vec![TailStage::Limit(5)],
             left: 10,
-            masks: Vec::new(),
+            each: Vec::new(),
         };
         assert_eq!(t.batch(Some(3)), (6, 3));
         assert_eq!(t.batch(None), (5, 2));
@@ -2574,10 +2592,32 @@ mod tick_tail_tests {
         // passing: the `$match` is asked 3 times (twice to pass one on,
         // once for the end) and asks the group 5 times.
         let mut t = TickTail {
-            stages: vec![TailStage::Match(0)],
+            stages: vec![TailStage::Many {
+                each: 0,
+                pending: 0,
+                keeps: false,
+            }],
             left: 4,
-            masks: vec![[false, true, false, true].into()],
+            each: vec![([0, 1, 0, 1].into(), 0)],
         };
         assert_eq!(t.batch(None), (3 + 5, 2));
+    }
+
+    #[test]
+    fn an_unwind_pulls_once_its_array_is_passed_on() {
+        // Three groups of arrays of 2, 0 and 3: 5 documents and the end ask
+        // the `$unwind` 6 times, and it asks the group 4; a batch that ends
+        // inside an array goes on with it.
+        let mut t = TickTail {
+            stages: vec![TailStage::Many {
+                each: 0,
+                pending: 0,
+                keeps: false,
+            }],
+            left: 3,
+            each: vec![([2, 0, 3].into(), 0)],
+        };
+        assert_eq!(t.batch(Some(3)), (3 + 3, 3));
+        assert_eq!(t.batch(None), (3 + 1, 2));
     }
 }

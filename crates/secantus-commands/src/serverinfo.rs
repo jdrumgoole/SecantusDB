@@ -603,8 +603,8 @@ pub fn kill_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// mirror that format so tooling that grep-parses the response keeps working.
 /// Without a buffer wired in (unit tests), reports an empty log.
 ///
-/// `"*"` lists the logs there are; `startupWarnings` is the warnings among
-/// the lines kept; any other name is refused.
+/// `"*"` lists the logs there are; `startupWarnings` is the startup
+/// warnings, kept apart from the global log; any other name is refused.
 pub fn get_log(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let which = match doc.get("getLog") {
         Some(Bson::String(name)) => name.as_str(),
@@ -632,12 +632,13 @@ pub fn get_log(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     };
     // mongod's structured log, its latest lines: `startupWarnings` is the
-    // lines tagged for it (measured 8.2.11, 2026-10-24).
-    let entries = ctx.logs.as_ref().map(|l| l.tail(None)).unwrap_or_default();
-    let selected: Vec<&crate::logbuf::LogEntry> = entries
-        .iter()
-        .filter(|e| !warnings_only || e.tags.contains(&"startupWarnings"))
-        .collect();
+    // lines tagged for it (measured 8.2.11, 2026-10-24), which it keeps in a
+    // log of their own (2026-11-30).
+    let selected: Vec<crate::logbuf::LogEntry> = match &ctx.logs {
+        Some(logs) if warnings_only => logs.startup_warnings(),
+        Some(logs) => logs.tail(None),
+        None => Vec::new(),
+    };
     let total = if warnings_only {
         selected.len() as u64
     } else {
@@ -700,6 +701,20 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int64((crate::cursors::DEFAULT_IDLE_TTL_SECONDS * 1000.0) as i64),
         ),
+        // `dbCheck`'s (RM-688), with mongod 8.2.11's defaults.
+        ("dbCheckHealthLogEveryNBatches", true, Bson::Int32(25)),
+        (
+            "dbCheckMaxConsecutiveIdenticalIndexKeysPerSnapshot",
+            true,
+            Bson::Int32(1000),
+        ),
+        ("dbCheckMaxRunsOnQueue", true, Bson::Int32(5)),
+        (
+            "dbCheckMaxTotalIndexKeysPerSnapshot",
+            true,
+            Bson::Int32(1000),
+        ),
+        ("maxDbCheckMBperSec", true, Bson::Int32(1)),
         // mongod's FTDC sampling, honoured by the collector (`crate::ftdc`).
         ("diagnosticDataCollectionEnabled", true, Bson::Boolean(true)),
         (
@@ -718,6 +733,15 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             "diagnosticDataCollectionVerboseTCMalloc",
             true,
             Bson::Boolean(false),
+        ),
+        // The check of accepted connections (RM-690), off as on mongod
+        // 8.2.11.
+        (crate::accepted::PARAMETER, true, Bson::Boolean(false)),
+        // How many FTDC samples apart the periodic metadata is captured.
+        (
+            "diagnosticDataCollectionMetadataCaptureFrequency",
+            true,
+            Bson::Int32(300),
         ),
         // The FTDC archive (`crate::ftdc_file`, RM-417); the directory is
         // the dbpath's, answered by `ftdc_directory`.
@@ -849,6 +873,14 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             "internalQueryMaxBlockingSortMemoryUsageBytes",
             true,
             Bson::Int32(104_857_600),
+        ),
+        // What ends a batch of a batched delete (RM-896).
+        ("batchedDeletesTargetBatchDocs", true, Bson::Int64(10)),
+        ("batchedDeletesTargetBatchTimeMS", true, Bson::Int64(5)),
+        (
+            "batchedDeletesTargetStagedDocBytes",
+            true,
+            Bson::Int64(2 * 1024 * 1024),
         ),
         // mongod's yield period, which this server's plan executors keep
         // (RM-360).

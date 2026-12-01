@@ -157,7 +157,7 @@ impl StorageAdapter {
     }
 
     pub fn new(inner: Arc<WtStorage>) -> Self {
-        let cache_mb = secantus_storage::spill::cache_mb(secantus_commands::mem_size_mb());
+        let cache_mb = secantus_storage::spill::cache_mb(secantus_commands::mem_limit_mb());
         let spill = Arc::new(if inner.in_memory() || inner.home().is_empty() {
             secantus_storage::spill::SpillEngine::temporary(cache_mb)
         } else {
@@ -557,6 +557,12 @@ impl CmdStorage for StorageAdapter {
 
     fn take_last_logged_seq(&self) -> Option<i64> {
         secantus_storage::take_last_logged_seq()
+    }
+
+    fn finish_time_series_create(&self, db: &str, coll: &str) -> Result<(), StorageError> {
+        self.inner
+            .finish_time_series_create(db, coll)
+            .map_err(map_err)
     }
 
     fn unreplicated(&self) -> Option<Box<dyn std::any::Any>> {
@@ -1000,6 +1006,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.table_creation_string(uri).ok()?
     }
 
+    fn table_statistics(&self, uri: &str) -> Option<Result<Vec<(String, i64)>, StorageError>> {
+        Some(self.inner.table_statistics(uri).map_err(map_err))
+    }
+
     fn collection_count_at_most(
         &self,
         db: &str,
@@ -1128,8 +1138,8 @@ impl CmdStorage for StorageAdapter {
         })
     }
 
-    fn with_reversed_delete_batches(&self, batch: usize, f: &mut dyn FnMut()) {
-        secantus_storage::with_reversed_delete_batches(batch, f)
+    fn with_reversed_delete_batches(&self, f: &mut dyn FnMut()) {
+        secantus_storage::with_reversed_delete_batches(f)
     }
 
     fn query_implies_partial(&self, query: &Document, partial: &Document) -> bool {
@@ -1516,11 +1526,17 @@ impl CmdStorage for StorageAdapter {
         self.inner.prune_oplog(None).map_err(map_err)
     }
 
-    fn append_command_entry(&self, ns: &str, o: bson::Document) -> Result<(), StorageError> {
-        self.inner
-            .append_command_entry(ns, o)
-            .map(|_| ())
-            .map_err(map_err)
+    fn append_command_entry(
+        &self,
+        ns: &str,
+        o: bson::Document,
+    ) -> Result<bson::Timestamp, StorageError> {
+        let seq = self.inner.append_command_entry(ns, o).map_err(map_err)?;
+        // An oplog entry's position is its timestamp (store format 10).
+        Ok(bson::Timestamp {
+            time: (seq as u64 >> 32) as u32,
+            increment: seq as u32,
+        })
     }
 
     fn current_term(&self) -> i64 {
@@ -1565,6 +1581,24 @@ impl CmdStorage for StorageAdapter {
             s.time_in_batch_millis,
             s.refetches_due_to_yield,
         ])
+    }
+
+    fn batched_delete_targets(&self) -> secantus_commands::storage::BatchedDeleteTargets {
+        let t = self.inner.batched_delete_targets();
+        secantus_commands::storage::BatchedDeleteTargets {
+            batch_time_ms: t.batch_time_ms,
+            batch_docs: t.batch_docs,
+            staged_doc_bytes: t.staged_doc_bytes,
+        }
+    }
+
+    fn set_batched_delete_targets(&self, t: secantus_commands::storage::BatchedDeleteTargets) {
+        self.inner
+            .set_batched_delete_targets(secantus_storage::BatchedDeleteTargets {
+                batch_time_ms: t.batch_time_ms,
+                batch_docs: t.batch_docs,
+                staged_doc_bytes: t.staged_doc_bytes,
+            });
     }
 
     fn spill_engine_status(
@@ -1803,6 +1837,49 @@ impl CmdStorage for StorageAdapter {
                         .collect(),
                 )
             })
+            .map_err(map_err)
+    }
+
+    fn index_keys_page(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        from: &[u8],
+        past: bool,
+        max: usize,
+    ) -> Result<Option<secantus_commands::storage::IndexKeysPage>, StorageError> {
+        use secantus_commands::storage::{IndexKeyRow, IndexKeysPage};
+        let page = self
+            .inner
+            .index_keys_page(db, coll, name, from, past, max)
+            .map_err(map_err)?;
+        Ok(page.map(|p| IndexKeysPage {
+            table: p.table,
+            keys: p
+                .keys
+                .into_iter()
+                .map(|k| IndexKeyRow {
+                    key: k.key,
+                    values: k.values,
+                    rid: k.rid,
+                    entry: k.entry,
+                })
+                .collect(),
+        }))
+    }
+
+    fn record_gives_index_key(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        rid: &RecordId,
+        blob: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<bool>, StorageError> {
+        self.inner
+            .record_gives_index_key(db, coll, name, rid, blob, entry)
             .map_err(map_err)
     }
 

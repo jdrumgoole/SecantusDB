@@ -676,6 +676,12 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .map_err(command_error)?;
         }
     }
+    // Its view document last, as mongod logs it (RM-740).
+    if ts_def.is_some() {
+        storage
+            .finish_time_series_create(&ctx.db_name, &coll)
+            .map_err(command_error)?;
+    }
     Ok(doc! { "ok": 1.0 })
 }
 
@@ -1177,7 +1183,17 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     opts.extend(ts_changes);
     // What the command said, for the change event; the defaults written out
     // below are not part of it (mongod 8.2.11).
-    let given = opts.clone();
+    let mut given = opts.clone();
+    // Of a time-series collection, the change itself and `"off"`, not what
+    // they are stored as (RM-740).
+    if ts_now.is_some() {
+        if let Some(Bson::Document(change)) = doc.get("timeseries") {
+            given.insert("timeseries", crate::timeseries::logged_change(change)?);
+        }
+        if let Some(Bson::String(off)) = doc.get("expireAfterSeconds") {
+            given.insert("expireAfterSeconds", off.clone());
+        }
+    }
     // A `collMod` that touches validation leaves the collection with BOTH
     // `validationLevel` and `validationAction` written out (the defaults
     // where neither was ever given). An empty validator removes the
@@ -1377,9 +1393,10 @@ pub fn drop(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         n_indexes
     };
     let was_view = crate::views::is_view(storage, &ctx.db_name, &coll);
-    // A time-series collection's buckets go with it.
+    // A time-series collection's buckets go with it, in the storage's drop
+    // (one entry, as mongod logs it; RM-740).
     if crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some() {
-        crate::ts_store::drop_buckets(storage, &ctx.db_name, &coll)?;
+        crate::ts_store::forget_buckets(storage, &ctx.db_name, &coll)?;
     }
     let existed = storage
         .drop_collection(&ctx.db_name, &coll)
@@ -5505,16 +5522,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             reply.insert("wiredTiger", wired_tiger_section(&version, stats));
         }
         Some(Err(e)) => {
-            let errmsg = crate::util::command_error(e).errmsg;
-            let reason = wired_tiger_reason(&errmsg);
-            reply.insert(
-                "wiredTiger",
-                doc! {
-                    "error": "unable to retrieve statistics",
-                    "code": 43_i32,
-                    "reason": format!("unable to open cursor at URI statistics:. reason: {reason}"),
-                },
-            );
+            reply.insert("wiredTiger", statistics_error("statistics:", e));
         }
         None => {}
     }
@@ -5622,9 +5630,18 @@ fn logical_session_record_cache(ctx: &CommandContext) -> Document {
     }
 }
 
-/// `serverStatus.wiredTiger`, as mongod builds it from the same cursor: the
-/// statistics grouped by the category their description begins with
-/// (`"cache: bytes currently in the cache"`), in the engine's order.
+/// What mongod reports in place of the statistics `uri`'s cursor could not
+/// give.
+pub(crate) fn statistics_error(uri: &str, e: crate::storage::StorageError) -> Document {
+    let errmsg = crate::util::command_error(e).errmsg;
+    let reason = wired_tiger_reason(&errmsg);
+    doc! {
+        "error": "unable to retrieve statistics",
+        "code": 43_i32,
+        "reason": format!("unable to open cursor at URI {uri}. reason: {reason}"),
+    }
+}
+
 /// WiredTiger's own words for a failure, out of this server's rendering
 /// of it (`WtError { code: 22, message: "Invalid argument" }`).
 fn wired_tiger_reason(errmsg: &str) -> &str {
@@ -5634,8 +5651,18 @@ fn wired_tiger_reason(errmsg: &str) -> &str {
         .map_or(errmsg, |(message, _)| message)
 }
 
+/// `serverStatus.wiredTiger`, as mongod builds it from the same cursor.
 fn wired_tiger_section(version: &str, stats: Vec<(String, i64)>) -> Document {
     let mut out = doc! { "uri": "statistics:", "version": version };
+    append_statistics(&mut out, stats);
+    out
+}
+
+/// Add a statistics cursor's entries to `out`, grouped by the category their
+/// description begins with (`"cache: bytes currently in the cache"`), in the
+/// engine's order: the connection's in `serverStatus`, a table's in
+/// `collStats`.
+pub(crate) fn append_statistics(out: &mut Document, stats: Vec<(String, i64)>) {
     for (description, value) in stats {
         let (category, name) = description
             .split_once(": ")
@@ -5650,7 +5677,6 @@ fn wired_tiger_section(version: &str, stats: Vec<(String, i64)>) -> Document {
             }
         }
     }
-    out
 }
 
 /// `currentOp` — mongod's in-flight-operation introspection. SecantusDB runs
@@ -5676,9 +5702,11 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 Some((h, p)) => format!("{h}:{p}"),
                 None => "secantus".to_string(),
             };
+            let all = doc.get("$all").is_some_and(crate::util::truthy);
             registry
                 .snapshot()
                 .iter()
+                .filter(|op| all || op.active())
                 .map(|op| op.describe(&host))
                 .collect()
         }

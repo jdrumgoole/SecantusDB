@@ -23,7 +23,8 @@
 //! `planner_analysis.cpp`; `lookup_joins`, `explain/mod.rs`). The slots are
 //! taken in the order the builder takes them: the key set, the unwound
 //! value and its position, the array branch, the value branch, the union's
-//! output, (a hashed index's `shardHash`,) the two KeyStrings, the
+//! output, (a hashed index's `collComparisonKey` under a collation and its
+//! `shardHash`,) the two KeyStrings, the
 //! `ixseek`'s record id, index ident, key and snapshot id and the key
 //! pattern's slot of the environment, the `seek`'s record and record id,
 //! then the group's spill, its output, the array, the constant, the
@@ -156,7 +157,7 @@ fn index_entries(
                 .zip(key.values())
                 .map(|(k, spec)| (*k, is_desc(spec)))
                 .collect();
-            // A key the KeyString encoder cannot write (a decimal) is not
+            // A key the KeyString encoder cannot write (a regex that is not UTF-8) is not
             // one this plan can seek.
             let bytes = crate::key_string::encode_key(&values, collation).ok()?;
             if !seen.contains(&bytes) {
@@ -346,10 +347,27 @@ pub(super) fn build(
     };
     let mut bound = union_out;
     if first_hashed {
+        // Under a collation the hash is of the value's comparison key, a
+        // projection of its own (measured on mongod 8.2.11, 2026-11-30).
+        if let Some((slot, _)) = collator {
+            let compared = slots.next();
+            values = Stage::Project {
+                node,
+                binds: vec![(
+                    compared,
+                    Expr::func(
+                        "collComparisonKey",
+                        vec![Expr::Slot(bound), Expr::Slot(slot)],
+                    ),
+                )],
+                input: Box::new(values),
+            };
+            bound = compared;
+        }
         let hashed = slots.next();
         values = Stage::Project {
             node,
-            binds: vec![(hashed, Expr::func("shardHash", vec![Expr::Slot(union_out)]))],
+            binds: vec![(hashed, Expr::func("shardHash", vec![Expr::Slot(bound)]))],
             input: Box::new(values),
         };
         bound = hashed;
@@ -411,9 +429,8 @@ pub(super) fn build(
         low,
         high,
         record_id,
-        ident,
-        key: index_key,
-        snapshot,
+        fetch: Some((index_key, snapshot, ident)),
+        columns: vec![],
         index: index.name.clone(),
         uuid: uuid.to_string(),
         local: None,
@@ -776,7 +793,7 @@ fn limit_coscan(opens: i64, closes: i64, eof: bool) -> Counted {
 
 /// The statistics of the inner side's stages, in the shape the stage tree
 /// is built in (`build`).
-fn inner_counts(inner: &Stage, t: &Tally, shape: (bool, bool, bool), cut: bool) -> Counted {
+fn inner_counts(inner: &Stage, t: &Tally, shape: (bool, usize, bool), cut: bool) -> Counted {
     if t.rows == 0 {
         return Counted::blank(inner);
     }
@@ -791,7 +808,7 @@ fn dynamic_counts(
     inner: &Stage,
     t: &Tally,
     seeking: &Tally,
-    shape: (bool, bool, bool),
+    shape: (bool, usize, bool),
     scanned: i64,
     cut: bool,
 ) -> Counted {
@@ -832,8 +849,8 @@ fn first_branch(stage: &Stage) -> Option<&Stage> {
 
 /// The statistics of the seeks and fetches of the rows `t` counted, in the
 /// shape `build` builds them.
-fn fetch_counts(t: &Tally, shape: (bool, bool, bool)) -> Counted {
-    let (multikey, hashed, unique_point) = shape;
+fn fetch_counts(t: &Tally, shape: (bool, usize, bool)) -> Counted {
+    let (multikey, hash_projects, unique_point) = shape;
     let l = t.rows;
     let with_record = t.fetching;
     let more = t.unique;
@@ -859,7 +876,7 @@ fn fetch_counts(t: &Tally, shape: (bool, bool, bool)) -> Counted {
         ..counts(bounds, t.values, l, true, None)
     };
     let mut intervals = counts(bounds, t.values, l, true, Some(union));
-    if hashed {
+    for _ in 0..hash_projects {
         intervals = counts(bounds, t.values, l, true, Some(intervals));
     }
     let _ = &intervals;
@@ -1077,7 +1094,14 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
         out.push(row);
     }
     let cut = demand.is_some_and(|d| out.len() >= d);
-    let shape = (f.multikey, f.first_hashed, f.unique_point);
+    // The projections under the intervals': a hash, and under a collation
+    // the comparison key it is of.
+    let hash_projects = if f.first_hashed {
+        1 + usize::from(f.collation.is_some())
+    } else {
+        0
+    };
+    let shape = (f.multikey, hash_projects, f.unique_point);
     let below = if f.scan {
         nested_counts(inner, &t, scanned, cut)
     } else if f.dynamic.is_some() {

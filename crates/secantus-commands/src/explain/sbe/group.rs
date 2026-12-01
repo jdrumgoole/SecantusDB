@@ -26,7 +26,7 @@
 
 use super::expr::{BinOp, Expr, Slot, NULLISH_MASK};
 use super::filter::Filter;
-use super::stage::{Agg, AggFn, Stage};
+use super::stage::{Agg, AggFn, IndexKeys, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
 use std::collections::BTreeSet;
@@ -225,13 +225,13 @@ pub(crate) struct Front {
 
 /// A `COUNT_SCAN` as `buildCountScan` builds it: an `ixseek` between two
 /// KeyStrings of a single-field index.
+#[derive(Clone)]
 pub(crate) struct Seek {
     /// The seek keys, with their discriminators.
     pub low: Vec<u8>,
     pub high: Vec<u8>,
-    /// The index's (top-level) key field and its direction.
-    pub path: String,
-    pub descending: bool,
+    /// The index's keys and the direction it is read in.
+    pub keys: IndexKeys,
     pub index: String,
     /// The index's key pattern, as the plan's environment prints it.
     pub key_pattern: String,
@@ -246,7 +246,8 @@ pub(crate) struct Seek {
     pub fetched: bool,
     /// For a `find` (RM-543), whether its skip is planned under the
     /// `FETCH`, over the `IXSCAN` (a `FETCH` with no filter); `None` for
-    /// a group's query, whose paging is not built over a fetch.
+    /// a group's query, whose paging is not built over a fetch. A covered
+    /// `find`'s, which fetches nothing, is always under its projection.
     pub skip_under: Option<bool>,
     /// Every interval's low and high seek keys, in the index's order:
     /// `low` / `high` alone, or more than one under a fetch (RM-831).
@@ -305,11 +306,11 @@ pub(super) fn scan(
                 record_id,
                 low: seek.low.clone(),
                 high: seek.high.clone(),
-                path: seek.path.clone(),
-                descending: seek.descending,
+                keys: seek.keys.clone(),
                 index: seek.index.clone(),
                 uuid: uuid.to_string(),
                 fetch: None,
+                columns: vec![],
             },
             // No record is read: nothing may ask for `$$ROOT`.
             record: 0,
@@ -420,89 +421,47 @@ pub(super) fn scan(
     })
 }
 
-/// A `FETCH` with a filter over an `IXSCAN`, as `buildFetch` over
-/// `buildIndexScan` builds it for a group that reads no field (RM-695):
-/// an `nlj` whose outer `ixseek` reads each entry's record id, key,
-/// snapshot id and index ident into slots, correlated into a `limit 1`
-/// `seek` of the document that reads the filter's fields, under the
-/// `filter`. Slots in the builder's order: record id, index ident, key,
-/// snapshot id, the key pattern (an environment constant), then the
-/// seek's record and record id and its fields.
-fn fetch_scan(
-    front: &Front,
-    seek: &Seek,
-    uuid: &str,
-    fields: BTreeSet<String>,
-    slots: &mut Slots,
-) -> Option<Scanned> {
-    // A `FETCH` with no filter of its own (an index-served `find`,
-    // RM-543) has no `filter` stage over its `nlj`.
-    let f = front.filter.as_ref();
-    if f.is_none() && seek.fetch_filter.is_some() {
-        return None;
-    }
-    if !fields.is_empty() {
-        return None;
-    }
-    // A skip and a limit (RM-543), as `buildLimitSkip` builds them: a skip
-    // under the `FETCH` is a `limitskip none` over the index scan, its
-    // constant taken after the key pattern's; over it, a skip with a limit
-    // directly over it takes the first slot, and a limit or a lone skip the
-    // last (measured 8.2.11, 2026-11-29).
-    let (skip, limit) = (front.skip.max(0), front.limit.max(0));
-    if (skip > 0 || limit > 0) && seek.skip_under.is_none() {
-        return None;
-    }
-    let under = seek.skip_under == Some(true) && skip > 0;
-    let merged = !under && skip > 0 && limit > 0;
-    if merged && seek.intervals.len() > 1 {
-        // Not measured.
-        return None;
-    }
-    let merged_skip = merged.then(|| slots.next());
-    // Several intervals (RM-831): `buildIndexScan` puts their seek keys in
-    // an environment array that an `unwind` of a `limit 1` `coscan` reads
-    // one at a time, the `ixseek` taking each one's ends from slots. The
-    // array and the unwind's slots come first.
-    let several = (seek.intervals.len() > 1).then(|| {
+/// The slots of several intervals: the array's, the `unwind`'s two and
+/// the two ends'.
+pub(super) type IntervalSlots = (Slot, Slot, Slot, Slot, Slot);
+
+/// Several intervals (RM-831): `buildIndexScan` puts their seek keys in an
+/// environment array that an `unwind` of a `limit 1` `coscan` reads one at
+/// a time, the `ixseek` taking each one's ends from slots. The array and
+/// the unwind's slots come first; one interval takes none.
+pub(super) fn interval_slots(seek: &Seek, slots: &mut Slots) -> Option<IntervalSlots> {
+    (seek.intervals.len() > 1).then(|| {
         let (array, out, index) = (slots.next(), slots.next(), slots.next());
         let (low, high) = (slots.next(), slots.next());
         (array, out, index, low, high)
-    });
-    let record_id = slots.next();
-    let ident = slots.next();
-    let key = slots.next();
-    let snapshot = slots.next();
-    let key_pattern = slots.next();
-    let under_skip = under.then(|| slots.next());
-    let record = slots.next();
-    let fetched_id = slots.next();
-    let scan_fields: Vec<(String, Slot)> = f
-        .map(|f| f.fields())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| (n, slots.next()))
-        .collect();
-    let field_slot = |n: &str| scan_fields.iter().find(|(m, _)| m == n).map(|(_, s)| *s);
-    let predicate = match f {
-        Some(f) => Some(f.program(None, &field_slot, &mut || slots.next())?),
-        None => None,
-    };
-    let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
-    for (slot, values) in predicate.iter().flat_map(|p| p.in_lists()) {
-        env.push((slot, super::print::in_list(&values)?));
-    }
-    let outer = match several {
+    })
+}
+
+/// The index scan of `seek`, node 1: an `ixseek` of its one interval, or
+/// an `nlj` of one over each of `several`, whose array goes in `env`. It
+/// reads each entry into `record_id`, `fetch` (its key, snapshot id and
+/// index ident, under a fetch) and `columns` (its key's fields, under a
+/// covered projection).
+pub(super) fn index_seeks(
+    seek: &Seek,
+    uuid: &str,
+    several: Option<IntervalSlots>,
+    record_id: Slot,
+    fetch: Option<(Slot, Slot, Slot)>,
+    columns: Vec<(usize, Slot)>,
+    env: &mut Vec<(Slot, String)>,
+) -> Stage {
+    match several {
         None => Stage::IxSeek {
             node: 1,
             record_id,
             low: seek.low.clone(),
             high: seek.high.clone(),
-            path: seek.path.clone(),
-            descending: seek.descending,
+            keys: seek.keys.clone(),
             index: seek.index.clone(),
             uuid: uuid.to_string(),
-            fetch: Some((key, snapshot, ident)),
+            fetch,
+            columns,
         },
         Some((array, out, index, low, high)) => {
             env.push((array, super::print::seek_intervals(&seek.intervals)));
@@ -541,19 +500,100 @@ fn fetch_scan(
                     low,
                     high,
                     record_id,
-                    ident,
-                    key,
-                    snapshot,
+                    fetch,
+                    columns,
                     index: seek.index.clone(),
                     uuid: uuid.to_string(),
                     local: Some(std::sync::Arc::new(super::stage::LocalSeeks {
-                        path: seek.path.clone(),
-                        descending: seek.descending,
+                        keys: seek.keys.clone(),
                         intervals: seek.intervals.clone(),
                     })),
                 }),
             }
         }
+    }
+}
+
+/// A `FETCH` with a filter over an `IXSCAN`, as `buildFetch` over
+/// `buildIndexScan` builds it for a group that reads no field (RM-695):
+/// an `nlj` whose outer `ixseek` reads each entry's record id, key,
+/// snapshot id and index ident into slots, correlated into a `limit 1`
+/// `seek` of the document that reads the filter's fields, under the
+/// `filter`. Slots in the builder's order: record id, index ident, key,
+/// snapshot id, the key pattern (an environment constant), then the
+/// seek's record and record id and its fields.
+fn fetch_scan(
+    front: &Front,
+    seek: &Seek,
+    uuid: &str,
+    fields: BTreeSet<String>,
+    slots: &mut Slots,
+) -> Option<Scanned> {
+    // A `FETCH` with no filter of its own (an index-served `find`,
+    // RM-543) has no `filter` stage over its `nlj`.
+    let f = front.filter.as_ref();
+    if f.is_none() && seek.fetch_filter.is_some() {
+        return None;
+    }
+    // Only a `find`'s projection or sort has the seek read fields (RM-543):
+    // theirs, in name order, then the filter's (measured 8.2.11,
+    // 2026-11-30).
+    if !fields.is_empty() && seek.skip_under.is_none() {
+        return None;
+    }
+    // A skip and a limit (RM-543), as `buildLimitSkip` builds them: a skip
+    // under the `FETCH` is a `limitskip none` over the index scan, its
+    // constant taken after the key pattern's; over it, a skip with a limit
+    // directly over it takes the first slot, and a limit or a lone skip the
+    // last (measured 8.2.11, 2026-11-29).
+    let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    if (skip > 0 || limit > 0) && seek.skip_under.is_none() {
+        return None;
+    }
+    let under = seek.skip_under == Some(true) && skip > 0;
+    let merged = !under && skip > 0 && limit > 0;
+    if merged && seek.intervals.len() > 1 {
+        // Not measured.
+        return None;
+    }
+    let merged_skip = merged.then(|| slots.next());
+    let several = interval_slots(seek, slots);
+    let record_id = slots.next();
+    let ident = slots.next();
+    let key = slots.next();
+    let snapshot = slots.next();
+    let key_pattern = slots.next();
+    let under_skip = under.then(|| slots.next());
+    let record = slots.next();
+    let fetched_id = slots.next();
+    let mut names: Vec<String> = fields.into_iter().collect();
+    for name in f.map(|f| f.fields()).unwrap_or_default() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let scan_fields: Vec<(String, Slot)> = names.into_iter().map(|n| (n, slots.next())).collect();
+    let field_slot = |n: &str| scan_fields.iter().find(|(m, _)| m == n).map(|(_, s)| *s);
+    let predicate = match f {
+        Some(f) => Some(f.program(None, &field_slot, &mut || slots.next())?),
+        None => None,
+    };
+    let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
+    for (slot, values) in predicate.iter().flat_map(|p| p.in_lists()) {
+        env.push((slot, super::print::in_list(&values)?));
+    }
+    let fetch = Some((key, snapshot, ident));
+    let outer = index_seeks(seek, uuid, several, record_id, fetch, vec![], &mut env);
+    // A multikey index returns a document once for each of its keys
+    // between the ends (measured 8.2.11, RM-827).
+    let outer = if seek.keys.multikey {
+        Stage::UniqueRoaring {
+            node: 1,
+            slot: record_id,
+            input: Box::new(outer),
+        }
+    } else {
+        outer
     };
     let outer = match under_skip {
         Some(slot) => {

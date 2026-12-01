@@ -24,14 +24,14 @@ def _explained(
     client: Any,
     cmd: dict,
     settings: dict | None,
-    index: bool = False,
+    index: bool | list = False,
     verbosity: str = "queryPlanner",
 ) -> dict:
     client.drop_database(DB)
     db = client[DB]
     db.a.insert_many([{"x": i, "y": i % 2} for i in range(5)])
     if index:
-        db.a.create_index("x")
+        db.a.create_index("x" if index is True else index)
     _clear(client)
     if settings is not None:
         client.admin.command({"setQuerySettings": dict(cmd, **{"$db": DB}), "settings": settings})
@@ -67,12 +67,20 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 
 FINDS = [
-    ({"find": "a", "filter": {}, "projection": {"z": {"$add": ["$x", 1]}}}, False),
+    ({"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x"}}, True),
+    ({"find": "a", "filter": {}, "projection": {"z": {"$multiply": ["$x", 2]}}}, False),
 ]
 
 
 @pytest.mark.backlog("RM-543")
-@pytest.mark.parametrize("cmd,index", FINDS, ids=["computed projection"])
+@pytest.mark.parametrize(
+    "cmd,index",
+    FINDS,
+    ids=[
+        "computed field of a key",
+        "$multiply projection",
+    ],
+)
 def test_sbe_find_shapes_are_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
@@ -123,7 +131,7 @@ BUILT_FINDS = [
 ]
 
 
-def _built(client: Any, cmd: dict, index: bool = False) -> tuple:
+def _built(client: Any, cmd: dict, index: bool | list = False) -> tuple:
     """The plan and its run, the collection's UUID taken out."""
     e = _explained(client, cmd, {"queryFramework": "sbe"}, index, verbosity="executionStats")
     wp = e["queryPlanner"]["winningPlan"]
@@ -153,6 +161,188 @@ def test_sbe_find_in_and_projection_are_mongods(
     explained in the classic shape; they now print and run as mongod's
     slot programs (`isMember` over an `InList`, `makeBsonObj`, `newBsonObj`)."""
     assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
+
+
+def _add(*args: Any) -> dict:
+    return {"$add": list(args)}
+
+
+COMPUTED_FINDS = [
+    _find(filter={}, projection={"z": _add("$x", 1)}),
+    _find(filter={}, projection={"z": _add(1, "$x", 2)}),
+    _find(filter={}, projection={"z": _add("$x", 1, "$y")}),
+    _find(filter={}, projection={"z": _add("$x", 1, 2, 3)}),
+    _find(filter={}, projection={"z": _add("$x")}),
+    _find(filter={}, projection={"z": _add("$x", "$x")}),
+    _find(filter={}, projection={"z": _add("$b", "$a")}),
+    _find(filter={}, projection={"z": _add("$x", "$y", "$w")}),
+    _find(filter={}, projection={"z": _add("$x", "$y", "$w", "$v")}),
+    _find(filter={}, projection={"z": _add("$x", "$y", "$w", "$v", "$u")}),
+    _find(filter={}, projection={"z": _add("$x", "$y", "$w", "$v", "$u", "$t", "$s")}),
+    _find(filter={}, projection={"z": _add("$x", 1.5)}),
+    _find(filter={}, projection={"z": _add("$x", Int64(5))}),
+    _find(filter={}, projection={"_id": 1, "z": _add("$x", 1)}),
+    _find(filter={}, projection={"z": _add("$x", 1), "_id": 1}),
+    _find(filter={}, projection={"z": _add("$x", 1), "_id": 0}),
+    _find(filter={}, projection={"x": _add("$x", 1)}),
+    _find(filter={}, projection={"z": _add("$x", 1), "w": _add("$y", 2)}),
+    _find(filter={}, projection={"Z": _add("$X", "$x")}),
+    _find(filter={}, projection={"z": "$x"}),
+    _find(filter={}, projection={"_id": 0, "z": "$x"}),
+    _find(filter={"x": 1}, projection={"y": "$x"}),
+    _find(filter={}, projection={"b": "$a", "a": "$b"}),
+    _find(filter={}, projection={"z": "$x", "w": _add("$x", 1)}),
+    _find(filter={}, projection={"z": {"$literal": 1}, "w": {"$literal": "a"}}),
+    _find(filter={}, projection={"z": {"$literal": 1}, "w": _add("$x", 1)}),
+    _find(filter={}, projection={"z": {"$literal": None}, "w": {"$literal": 1.5}}),
+    _find(filter={}, projection={"z": {"$literal": Int64(5)}, "w": {"$literal": True}}),
+    _find(filter={}, projection={"_id": 0, "z": {"$literal": 1}}),
+    _find(filter={}, projection={"z": "s"}),
+    _find(filter={"x": {"$gt": 1}}, projection={"z": _add("$x", 1)}),
+    _find(filter={"y": 1}, projection={"z": _add("$x", 1)}),
+    _find(filter={"k": 1}, projection={"z": _add("$m", "$a")}),
+    _find(filter={"d.e": 1}, projection={"z": _add("$x", 1)}),
+    _find(filter={"x": {"$in": [1, 2]}}, projection={"z": _add("$x", 1)}),
+    _find(filter={}, projection={"z": _add("$x", 1)}, limit=2),
+    _find(filter={}, projection={"z": _add("$x", 1)}, skip=1),
+    _find(filter={"y": 1}, projection={"z": _add("$x", 1)}, skip=1, limit=2),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd", COMPUTED_FINDS, ids=lambda c: str({k: v for k, v in c.items() if k != "find"})
+)
+def test_sbe_computed_projection_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+) -> None:
+    """A projection whose fields are all computed, under `queryFramework:
+    "sbe"`, was explained in the classic shape; one of top-level fields,
+    constants and `$add`s of fields and numbers now prints and runs as
+    mongod's `newBsonObj` over a `project` of the computed values."""
+    assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
+
+
+KEPT_AND_COMPUTED = [
+    {"y": 1, "z": _add("$x", 1)},
+    {"z": _add("$x", 1), "y": 1},
+    {"_id": 0, "y": 1, "z": _add("$x", 1)},
+    {"_id": 1, "y": 1, "z": _add("$x", 1)},
+    {"y": 1, "_id": 1, "z": _add("$x", 1)},
+    {"y": 1, "z": _add("$x", 1), "_id": 1},
+    {"y": 1, "z": "$x"},
+    {"z": "$x", "y": 1},
+    {"y": 1, "z": {"$literal": 1}},
+    {"_id": 0, "z": {"$literal": 1}, "y": 1},
+    {"y": 1, "z": _add("$x", 1), "w": _add("$y", 2)},
+    {"z": _add("$x", 1), "y": 1, "w": _add("$y", 2)},
+    {"w": 1, "z": "$x", "v": {"$literal": 2}, "y": 1, "u": _add("$x", 1)},
+    {"y": 1, "z": "$x", "w": "$y"},
+    {"y": 1, "z": "$y"},
+    {"b": 1, "a": "$b", "c": "$a"},
+    {"z": "$_id", "y": 1},
+    {"_id": 0, "z": "$_id", "y": 1},
+    {"x": _add("$x", 1), "y": 1},
+    {"y": 1, "z": _add("$x", "$w", "$v")},
+    {"d.e": 1, "z": "$x"},
+    {"z": "$x", "d.e": 1, "y": 1},
+    {"d.e": 1, "z": _add("$x", 1)},
+    {"y": True, "z": "s"},
+    {"_id": 0, "y": 1, "w": 1, "z": "$x"},
+    {"_id": 0, "w": 1, "z": "$x", "y": 1},
+    {"_id": 0, "y": 1, "z": "$y"},
+    {"_id": 0, "y": 1, "z": "$x", "w": "$v"},
+    {"z": "$x", "_id": 0, "y": 1},
+    {"z": "$x", "_id": 1, "y": 1},
+    {"y": 1, "z": "$x", "_id": 0},
+    {"_id": 0, "d.e": 1, "z": "$x"},
+    {"_id": 0, "z": "$x", "d.e": 1},
+    {"_id": 0, "d.e": 1, "z": {"$literal": 1}},
+    {"_id": 0, "d.e": 1, "z": "$x", "w": {"$literal": 1}},
+    {"_id": 0, "d.e": 1, "d.f": 1, "z": "$x"},
+    {"_id": 0, "d.e": 1, "y": 1, "z": "$x"},
+    {"_id": 0, "d.e.f": 1, "z": "$x"},
+    {"_id": 0, "d.e": 1, "z": "$d"},
+    {"_id.a": 1, "z": "$x"},
+    {"_id.a": 1, "y": 1, "z": "$x"},
+    {"_id": 0, "y": 1, "b": 1, "c": 1, "z": "$x", "w": "$y", "v": {"$literal": 1}},
+    {"y": 1.0, "z": "$x"},
+    {"_id": 0, "a": {"$literal": 1}, "y": 1, "b": {"$literal": 2}},
+    {"d.e": 1, "z": "$x", "d.f": 1},
+    {"z": "$x"},
+    {"_id": 1, "z": "$x"},
+]
+_KEPT = {"y": 1, "z": _add("$x", 1)}
+_ONE_KEPT = {"_id": 0, "y": 1, "z": "$x"}
+KEPT_AND_COMPUTED_FINDS = [
+    *(_find(filter={}, projection=p) for p in KEPT_AND_COMPUTED),
+    _find(filter={"x": {"$gt": 1}}, projection=_KEPT),
+    _find(filter={"y": 1}, projection=_KEPT),
+    _find(filter={"k": 1}, projection=_KEPT),
+    _find(filter={"x": {"$in": [1, 2]}}, projection=_KEPT),
+    _find(filter={}, projection=_KEPT, limit=2),
+    _find(filter={}, projection=_KEPT, skip=1),
+    _find(filter={"y": 1}, projection=_KEPT, skip=1, limit=2),
+    _find(filter={"y": 1}, projection=_ONE_KEPT, skip=1),
+    _find(filter={"k": 1}, projection={"_id": 0, "y": 1, "z": {"$literal": 1}}, limit=2),
+    _find(filter={"y": 1, "x": {"$gt": 0}}, projection=_ONE_KEPT, skip=1, limit=2),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd",
+    KEPT_AND_COMPUTED_FINDS,
+    ids=lambda c: str({k: v for k, v in c.items() if k != "find"}),
+)
+def test_sbe_computed_beside_kept_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+) -> None:
+    """A computed field beside a kept one, under `queryFramework: "sbe"`,
+    was explained in the classic shape; it now prints and runs as mongod's
+    `makeBsonObj` with an `Add` per computed field, or as a `newBsonObj`
+    when one field is kept."""
+    assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize("keep_id", [True, False])
+def test_sbe_computed_projection_of_the_id_plans_as_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    keep_id: bool,
+) -> None:
+    """A computed field that reads `_id` plans as mongod's. The plan alone
+    is compared: its `_id`s are ObjectIds, so the `$add` fails as it runs
+    (`test_explain_reports_a_projection_that_fails`)."""
+    cmd = _find(filter={}, projection={"_id": keep_id, "z": _add("$_id", 1)})
+    assert _built(rust_mongo, cmd)[:3] == _built(mongod_rs_no_yield, cmd)[:3]
+
+
+def _failed_run(client: Any, settings: dict | None) -> tuple:
+    cmd = _find(filter={}, projection={"z": {"$add": ["$_id", 1]}})
+    stats = _explained(client, cmd, settings, verbosity="executionStats")["executionStats"]
+    return tuple(
+        stats.get(k)
+        for k in ("executionSuccess", "errorCode", "errorMessage", "nReturned", "totalDocsExamined")
+    )
+
+
+@pytest.mark.backlog("RM-898")
+@pytest.mark.parametrize("settings", [None, {"queryFramework": "sbe"}], ids=["classic", "sbe"])
+def test_explain_reports_a_projection_that_fails(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    settings: dict | None,
+) -> None:
+    """mongod 8.2.11 explains a run whose projection fails as
+    `executionSuccess: false` with its error, stopped at the document that
+    failed, in both engines."""
+    assert _failed_run(rust_mongo, settings) == _failed_run(mongod_rs_no_yield, settings)
 
 
 SORTED_FINDS = [
@@ -229,9 +419,9 @@ def test_sbe_sorted_find_is_mongods(
     `getNonLeafSortKeyDesc` over an array."""
     if cmd.get("skip") and cmd.get("limit"):
         only_on(
-            "linux",
-            why="mongod numbers the skip's slot before the limit's on Linux (8.2.11, 8.2.12), "
-            "the limit's first on macOS arm64 (8.2.11); Linux is the exemplar",
+            "x86_64",
+            why="mongod numbers the skip's slot before the limit's on x86_64 (Linux 8.2.12), "
+            "the limit's first on arm64 (Linux and macOS 8.2.11); Linux x86_64 is the exemplar",
         )
     assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
 
@@ -251,6 +441,30 @@ INDEXED_FINDS = [
     _find(filter={"x": {"$in": [1, 3]}}, limit=1),
     _find(filter={"x": {"$in": [1, 3]}}, skip=1),
     _find(filter={"x": {"$in": [1, 3]}}, skip=1, limit=1),
+    # What the index left keeps its order in the filter.
+    _find(filter={"x": {"$gte": 1}, "y": {"$gte": 0}, "z": None}),
+    # A limit met at the index's last entry.
+    _find(filter={"x": {"$gte": 0, "$lte": 3}, "y": 1}, limit=2),
+    _find(filter={"x": 1}, projection={"y": 1}),
+    _find(filter={"x": 1}, projection={"_id": 0, "y": 1}),
+    _find(filter={"x": 1}, projection={"y": 0}),
+    _find(filter={"x": 1}, projection={"_id": 0, "d.e": 1}),
+    _find(filter={"x": 1}, projection={"y": 1, "z": "$x"}),
+    _find(filter={"x": 1}, projection={"z": {"$add": ["$y", 1]}}),
+    _find(filter={"x": {"$gte": 1}}, projection={"_id": 0, "y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, projection={"y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$in": [1, 3]}, "y": 0}, projection={"_id": 0, "y": 1}),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}),
+    _find(filter={"x": {"$gte": 1}}, sort={"d.e": 1}),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, sort={"y": -1, "z": 1}),
+    _find(filter={"x": {"$in": [1, 3]}}, sort={"y": 1}, limit=2),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, skip=1),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, skip=1, limit=2),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, projection={"y": 1}),
+    _find(filter={"x": {"$gte": 1}}, sort={"y": 1}, projection={"_id": 0, "z": 1}, limit=2),
+    _find(filter={"x": {"$gte": 1}}, sort={"x": 1}),
+    _find(filter={"x": {"$gte": 1}, "y": 1}, sort={"x": -1}, limit=2),
+    _find(filter={"x": {"$in": [1, 3]}}, sort={"x": -1}, projection={"y": 1}, skip=1),
 ]
 
 
@@ -267,8 +481,76 @@ def test_sbe_indexed_find_is_mongods(
     in the classic shape; it now prints and runs as mongod's `nlj` of an
     `ixseek` and a `limit 1` `seek` of each document, under a `filter` of
     what the index left of the query, and under its skip and limit (a skip
-    with no filter over it planned over the `ixseek`)."""
+    with no filter over it planned over the `ixseek`). One with a
+    projection or a sort was explained classic until 2026-11-30; the
+    `seek` now reads the fields those need, and a sort the index gives
+    builds no `sort`. Until then too the filter was printed in another
+    order than mongod's, and a limit met at the last entry said the
+    `ixseek` was at its end."""
+    if cmd.get("sort") == {"y": 1} and cmd.get("skip") and cmd.get("limit"):
+        only_on(
+            "x86_64",
+            why="mongod numbers the skip's slot before the limit's on x86_64 (Linux 8.2.12), "
+            "the limit's first on arm64 (Linux and macOS 8.2.11); Linux x86_64 is the exemplar",
+        )
     assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)
+
+
+COVERED = {"_id": 0, "x": 1}
+
+COVERED_FINDS = [
+    ([("x", 1)], _find(filter={"x": 1}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, limit=2)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, skip=1)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, skip=1, limit=2)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED, limit=1)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED, skip=1)),
+    ([("x", 1)], _find(filter={"x": {"$in": [1, 3]}}, projection=COVERED, skip=1, limit=1)),
+    ([("x", 1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED, sort={"x": -1})),
+    ([("x", 1)], _find(filter={}, projection=COVERED, sort={"x": 1})),
+    ([("x", -1)], _find(filter={"x": {"$gte": 1}}, projection=COVERED)),
+    # The key's order, whatever the projection's.
+    ([("x", 1), ("y", 1)], _find(filter={"x": 1}, projection={"_id": 0, "y": 1, "x": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 0, "y": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": 1, "y": 1}, projection={"y": 1, "_id": 0})),
+    (
+        [("x", 1), ("y", 1)],
+        _find(filter={"x": {"$in": [1, 3]}}, projection={"_id": 0, "y": 1, "x": 1}),
+    ),
+    # A key field no document has, and one left out between two.
+    (
+        [("x", 1), ("y", -1), ("z", 1)],
+        _find(filter={"x": {"$gte": 1}}, projection={"_id": 0, "z": 1, "x": 1}),
+    ),
+    (
+        [("x", -1), ("y", 1)],
+        _find(filter={"x": {"$gte": 1}}, sort={"x": 1}, projection={"_id": 0, "x": 1, "y": 1}),
+    ),
+    ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"x": 1})),
+    ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 1})),
+    ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 1, "x": 1})),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "keys,cmd", COVERED_FINDS, ids=lambda c: str(c if isinstance(c, list) else list(c.items())[1:])
+)
+def test_sbe_covered_find_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    keys: list,
+    cmd: dict,
+) -> None:
+    """A `find` whose projection an index covers was explained in the
+    classic shape under `queryFramework: "sbe"` until 2026-11-30; it now
+    prints and runs as mongod's `makeBsonObj` of the key fields the
+    `ixseek` reads into slots, with no `seek`, the skip under it and the
+    limit over it."""
+    ours = _built(rust_mongo, cmd, keys)
+    assert ours == _built(mongod_rs_no_yield, cmd, keys)
+    assert ours[3]["totalDocsExamined"] == 0
 
 
 def _hinted_key(client: Any, hints: Any = None) -> str:

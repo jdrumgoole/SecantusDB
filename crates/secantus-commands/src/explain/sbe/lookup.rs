@@ -28,13 +28,13 @@
 //! the other strategies are not built here (`None`).
 
 use super::expr::{BinOp, Expr, Slot};
-use super::group::{scan, Front, Scanned, Slots};
+use super::find::Under;
+use super::group::{Front, Slots};
 use super::index_join::{self, ForeignIndex};
 use super::stage::{Agg, AggFn, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
-use std::collections::BTreeSet;
 
 /// One `$lookup` stage of the pushed pipeline.
 pub(crate) struct Join {
@@ -224,6 +224,10 @@ pub(super) fn frames_taken(n: usize) -> u32 {
 /// Under `collation` (the query's) the plan's environment holds its
 /// collator, in the slot taken after the scan's, and every key set and
 /// seek is the collator's; measured over a plain collection scan only.
+///
+/// `projection`, a `$project` in front, is built as a `find`'s is, its
+/// paging and sort with it: the first join reads the projected object
+/// (measured 8.2.11, RM-827).
 pub(super) fn build(
     uuid: &str,
     front: &Front,
@@ -231,46 +235,54 @@ pub(super) fn build(
     last: bool,
     collation: Option<&Collation>,
     sort: Option<&[(String, bool)]>,
+    projection: Option<&Document>,
 ) -> Option<Plan> {
-    if joins.is_empty() || front.seek.is_some() {
+    // A query an index serves is fetched under the first join as a `find`'s
+    // is (measured 8.2.11, RM-827); a `COUNT_SCAN` has no record to join.
+    if joins.is_empty() || front.seek.as_ref().is_some_and(|s| !s.fetched) {
         return None;
     }
     if collation.is_some()
-        && (front.filter.is_some() || front.skip != 0 || front.limit != 0 || sort.is_some())
+        && (front.seek.is_some()
+            || front.filter.is_some()
+            || front.skip != 0
+            || front.limit != 0
+            || sort.is_some()
+            || projection.is_some())
     {
         return None;
     }
     let mut slots = Slots(0);
     // A sort in the query is `buildSort`'s, as a `find` sorts, under the
     // first join (measured 8.2.11, RM-827).
-    let (mut root, record, mut env, mut query_plan, mut node) = match sort {
-        Some(keys) => {
-            let (plan, top) = super::find::sorted(uuid, front, keys, None, &mut slots)?;
-            (plan.root, plan.result, plan.env, plan.query_plan, top)
-        }
-        None => {
-            let Scanned {
-                root,
-                record,
-                env,
-                query_plan,
+    let Under {
+        plan:
+            Plan {
+                mut root,
+                result: record,
+                mut env,
+                mut query_plan,
                 ..
-            } = scan(front, uuid, BTreeSet::new(), &mut slots)?;
-            (root, record, env, query_plan, front.nodes())
-        }
+            },
+        mut node,
+        frames: mut frame_base,
+    } = match sort {
+        Some(keys) => super::find::sorted(uuid, front, keys, projection, &mut slots)?,
+        None => super::find::unsorted(uuid, front, projection, &mut slots)?,
     };
     let collator = collation.map(|c| {
         let slot = slots.next();
         env.push((slot, collator_text(c)));
         (slot, c)
     });
-    let mut frame_base = front.filter.as_ref().map_or(0, |f| f.frames());
     let mut current = record;
     for (i, join) in joins.iter().enumerate() {
         node += 1;
         let local: Vec<String> = join.local_field.split('.').map(str::to_string).collect();
         let foreign: Vec<String> = join.foreign_field.split('.').map(str::to_string).collect();
-        if local.iter().chain(&foreign).any(String::is_empty) || join.as_field.contains('.') {
+        if local.iter().chain(&foreign).any(String::is_empty)
+            || join.as_field.split('.').any(str::is_empty)
+        {
             return None;
         }
         let object = if last && i + 1 == joins.len() {
@@ -570,8 +582,29 @@ pub(super) fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::{frames_taken, outer_keys};
+    use super::{frames_taken, outer_keys, Expr};
+    use crate::explain::sbe::expr::set_path;
     use crate::explain::sbe::print::listed;
+    use bson::{doc, Bson};
+
+    /// A dotted `as` keeps an object's other fields and replaces an array
+    /// (mongod 8.2.11, RM-827), and its spec nests a `MakeObj` a level.
+    #[test]
+    fn a_dotted_as_is_set_level_by_level() {
+        let mut d = doc! { "z": { "w": 1 }, "arr": [{ "p": 1 }] };
+        for path in ["z.y", "arr.y", "n.y.x"] {
+            set_path(&mut d, path, Bson::Int32(7));
+        }
+        assert_eq!(
+            d,
+            doc! { "z": { "w": 1, "y": 7 }, "arr": { "y": 7 }, "n": { "y": { "x": 7 } } }
+        );
+        assert_eq!(
+            listed(&Expr::SetSpec(vec!["z.y.x".to_string()])).trim(),
+            "MakeObjSpec([z = MakeObj([y = MakeObj([x = Set(0)], Open, NewObj, 0)], Open, \
+             NewObj, 0)], Open, NewObj, 0)"
+        );
+    }
 
     /// The `projections` text of the outer key of a `$lookup` on `a`
     /// (mongod 8.2.11, measured 2026-11-26).

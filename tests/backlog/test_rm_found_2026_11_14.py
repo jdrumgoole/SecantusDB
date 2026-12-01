@@ -39,8 +39,8 @@ def test_parsed_query_parses_these_leaves_as_mongod(rust_mongo: Any, mongod: Any
     path as a query (`{$and: [b, q, a]}`) and drops a `$nin: []` beside
     another clause. This server echoed the `$elemMatch` document as written
     and kept `{a: {$not: {$in: []}}}`. (The third leaf, a `$not` of two
-    operators, now parses to mongod's tree but is rewritten by the Boolean
-    simplifier: RM-778's `not-of-two`.)"""
+    operators, is in RM-778's `not-of-two`: the Boolean simplifier rewrote
+    it.)"""
     want = _parsed(mongod)
     assert want["nin_empty_beside_a_clause"] == ("ok", {"c": {"$eq": 1}})
     assert _parsed(rust_mongo) == want

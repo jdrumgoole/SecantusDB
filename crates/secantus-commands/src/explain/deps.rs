@@ -130,80 +130,188 @@ fn project_reads(spec: &Document, deps: &mut Deps) -> Option<()> {
     Some(())
 }
 
+/// What a run of stages reads of each document.
+enum Reads {
+    /// These fields, and no others.
+    Fields(Deps),
+    /// The whole document.
+    Whole,
+    /// A stage whose reads are not modelled here.
+    Unknown,
+}
+
 /// The projection mongod adds to the query for `rest`, the stages it did
 /// not take into it.
 pub(crate) fn projection(rest: &[Document]) -> Option<Document> {
+    match reads(rest) {
+        Reads::Fields(deps) => deps.projection(),
+        Reads::Whole | Reads::Unknown => None,
+    }
+}
+
+/// Whether mongod takes an exclusion (`$project` or `$unset`) into the query
+/// when `after` follows it. It does when `after` needs the whole document;
+/// when it needs only some fields, the query projects those and the
+/// exclusion stays in the pipeline (measured 8.2.11, 2026-11-30, RM-827).
+/// `None`: `after` has a stage whose reads are not modelled.
+pub(crate) fn takes_exclusion(after: &[Document]) -> Option<bool> {
+    match reads(after) {
+        Reads::Fields(_) => Some(false),
+        Reads::Whole => Some(true),
+        Reads::Unknown => None,
+    }
+}
+
+fn reads(rest: &[Document]) -> Reads {
     let mut deps = Deps::default();
     for stage in rest {
-        let (name, arg) = stage.iter().next()?;
-        match (name.as_str(), arg) {
-            // A `$match` moved ahead of a `$replaceRoot` reads as any other
-            // (measured 8.2.11, RM-536).
-            (
-                "$match" | super::hoist::PUSHED_MATCH | super::hoist::REDACT_MATCH,
-                Bson::Document(filter),
-            ) => {
-                let mut paths = Vec::new();
-                filter_paths(filter, &mut paths)?;
-                deps.read(paths);
-            }
-            ("$unwind", spec) => {
-                let paths = unwind_paths(spec)?;
-                deps.read(vec![paths[0].clone()]);
-                deps.written.extend(paths.into_iter().skip(1));
-            }
-            ("$sort" | super::shape::WINDOW_SORT, Bson::Document(spec)) => {
-                deps.read(spec.keys().cloned().collect());
-            }
-            ("$limit" | "$skip", _) => {}
-            ("$addFields" | "$set", Bson::Document(fields)) => {
-                for (_, v) in fields {
-                    deps.expr(v)?;
-                }
-                deps.written.extend(fields.keys().cloned());
-            }
-            ("$unset", spec) => {
-                let names: Vec<String> = match spec {
-                    Bson::String(f) => vec![f.clone()],
-                    Bson::Array(items) => items
-                        .iter()
-                        .map(|i| i.as_str().map(str::to_string))
-                        .collect::<Option<_>>()?,
-                    _ => return None,
-                };
-                deps.written.extend(names);
-            }
-            ("$project", Bson::Document(spec)) => {
-                project_reads(spec, &mut deps)?;
-                return deps.projection();
-            }
-            ("$replaceRoot", Bson::Document(spec)) => {
-                deps.expr(spec.get("newRoot")?)?;
-                return deps.projection();
-            }
-            ("$replaceWith", v) => {
-                deps.expr(v)?;
-                return deps.projection();
-            }
-            ("$group", Bson::Document(spec)) => {
-                for (k, v) in spec {
-                    match (k.as_str(), v) {
-                        ("_id", v) => deps.expr(v)?,
-                        (_, Bson::Document(acc)) => {
-                            for (_, arg) in acc {
-                                deps.expr(arg)?;
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                return deps.projection();
-            }
-            ("$count", _) => return deps.projection(),
-            _ => return None,
+        match stage_reads(stage, &mut deps) {
+            Step::On => {}
+            Step::Ends => return Reads::Fields(deps),
+            Step::Whole => return Reads::Whole,
+            Step::Unknown => return Reads::Unknown,
         }
     }
-    None
+    Reads::Whole
+}
+
+/// What one stage's reads say of the stages after it.
+enum Step {
+    /// It hands on its input's other fields.
+    On,
+    /// It says exactly what it outputs.
+    Ends,
+    Whole,
+    Unknown,
+}
+
+/// The reads of a stage that says exactly what it outputs: an expression
+/// reads fields, or the whole document (`$$ROOT`).
+fn ends(read: Option<()>) -> Step {
+    read.map_or(Step::Whole, |()| Step::Ends)
+}
+
+fn accumulators(outputs: &Document, deps: &mut Deps) -> Option<()> {
+    outputs
+        .values()
+        .filter_map(Bson::as_document)
+        .flat_map(Document::values)
+        .try_for_each(|arg| deps.expr(arg))
+}
+
+fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
+    let Some((name, arg)) = stage.iter().next() else {
+        return Step::Unknown;
+    };
+    match (name.as_str(), arg) {
+        // A `$match` moved ahead of a `$replaceRoot` reads as any other
+        // (measured 8.2.11, RM-536).
+        (
+            "$match" | super::hoist::PUSHED_MATCH | super::hoist::REDACT_MATCH,
+            Bson::Document(filter),
+        ) => {
+            let mut paths = Vec::new();
+            if filter_paths(filter, &mut paths).is_none() {
+                return Step::Unknown;
+            }
+            deps.read(paths);
+            Step::On
+        }
+        ("$unwind", spec) => {
+            let Some(paths) = unwind_paths(spec) else {
+                return Step::Unknown;
+            };
+            deps.read(vec![paths[0].clone()]);
+            deps.written.extend(paths.into_iter().skip(1));
+            Step::On
+        }
+        ("$sort" | super::shape::WINDOW_SORT, Bson::Document(spec)) => {
+            deps.read(spec.keys().cloned().collect());
+            Step::On
+        }
+        ("$limit" | "$skip" | "$unionWith" | "$out" | "$merge", _) => Step::On,
+        ("$addFields" | "$set", Bson::Document(fields)) => {
+            for (_, v) in fields {
+                if deps.expr(v).is_none() {
+                    return Step::Whole;
+                }
+            }
+            deps.written.extend(fields.keys().cloned());
+            Step::On
+        }
+        // A join on fields reads the local one and writes `as`.
+        ("$lookup", Bson::Document(spec)) if !spec.contains_key("pipeline") => {
+            match (spec.get_str("localField"), spec.get_str("as")) {
+                (Ok(local), Ok(joined)) => {
+                    deps.read(vec![local.to_string()]);
+                    deps.written.push(joined.to_string());
+                    Step::On
+                }
+                _ => Step::Unknown,
+            }
+        }
+        // An exclusion hides no later read: `[{$unset: "d"}, {$group: {_id:
+        // "$d"}}]` reads `d` (measured 8.2.11, RM-827).
+        ("$unset", _) => Step::On,
+        ("$project", Bson::Document(spec)) if secantus_core::sbe::is_exclusion(spec) => Step::On,
+        ("$project", Bson::Document(spec)) => ends(project_reads(spec, deps)),
+        ("$replaceRoot", Bson::Document(spec)) => match spec.get("newRoot") {
+            Some(v) => ends(deps.expr(v)),
+            None => Step::Unknown,
+        },
+        ("$replaceWith", v) | ("$sortByCount", v) => ends(deps.expr(v)),
+        ("$group", Bson::Document(spec)) => {
+            for (k, v) in spec {
+                let read = match (k.as_str(), v) {
+                    ("_id", v) => deps.expr(v),
+                    (_, Bson::Document(acc)) => acc.values().try_for_each(|a| deps.expr(a)),
+                    _ => return Step::Unknown,
+                };
+                if read.is_none() {
+                    return Step::Whole;
+                }
+            }
+            Step::Ends
+        }
+        ("$bucket" | "$bucketAuto", Bson::Document(spec)) => {
+            let Some(by) = spec.get("groupBy") else {
+                return Step::Unknown;
+            };
+            let outputs = spec.get_document("output").cloned().unwrap_or_default();
+            ends(deps.expr(by).and_then(|()| accumulators(&outputs, deps)))
+        }
+        ("$count", _) => Step::Ends,
+        ("$redact", _) => Step::Whole,
+        // Its pipelines' reads together: the whole document if one needs it.
+        ("$facet", Bson::Document(facets)) => {
+            let mut whole = false;
+            for sub in facets.values() {
+                let Some(stages) = sub.as_array() else {
+                    return Step::Unknown;
+                };
+                let stages: Vec<Document> = stages
+                    .iter()
+                    .filter_map(|s| s.as_document().cloned())
+                    .collect();
+                match reads(&stages) {
+                    Reads::Fields(inner) => {
+                        deps.read(inner.fields.into_iter().collect());
+                        if inner.id {
+                            deps.read(vec!["_id".to_string()]);
+                        }
+                    }
+                    Reads::Whole => whole = true,
+                    Reads::Unknown => return Step::Unknown,
+                }
+            }
+            if whole {
+                Step::Whole
+            } else {
+                Step::Ends
+            }
+        }
+        _ => Step::Unknown,
+    }
 }
 
 /// Whether `rest`, the stages mongod did not take into the query, read each
@@ -332,6 +440,59 @@ mod tests {
             ]),
             None
         );
+    }
+
+    /// Each answer is mongod 8.2.11's, measured 2026-11-30 (RM-827).
+    #[test]
+    fn an_exclusion_is_taken_when_the_whole_document_is_read() {
+        let join = doc! { "$lookup": {
+        "from": "f", "localField": "a", "foreignField": "k", "as": "z" } };
+        let after = |stage: Document| takes_exclusion(&[join.clone(), stage]);
+        assert_eq!(takes_exclusion(std::slice::from_ref(&join)), Some(true));
+        for stage in [
+            doc! { "$unset": "z" },
+            doc! { "$redact": "$$KEEP" },
+            doc! { "$unionWith": "f" },
+            doc! { "$addFields": { "q": "$$ROOT" } },
+            doc! { "$replaceWith": { "x": "$$CURRENT" } },
+            doc! { "$facet": { "x": [{ "$group": { "_id": "$b" } }], "y": [{ "$limit": 1 }] } },
+            doc! { "$group": { "_id": null, "x": { "$push": "$$ROOT" } } },
+        ] {
+            assert_eq!(after(stage.clone()), Some(true), "{stage}");
+        }
+        for stage in [
+            doc! { "$group": { "_id": "$z" } },
+            doc! { "$count": "n" },
+            doc! { "$sortByCount": "$a" },
+            doc! { "$bucketAuto": { "groupBy": "$a", "buckets": 2 } },
+            doc! { "$facet": { "x": [{ "$count": "n" }] } },
+            doc! { "$project": { "_id": 0, "k": { "$add": ["$b", 1] } } },
+        ] {
+            assert_eq!(after(stage.clone()), Some(false), "{stage}");
+        }
+        assert_eq!(after(doc! { "$sample": { "size": 1 } }), None);
+    }
+
+    /// A `$lookup` reads its local field and writes its `as`, and an
+    /// exclusion hides no later read (measured 8.2.11, RM-827).
+    #[test]
+    fn a_lookup_writes_its_as_and_an_exclusion_hides_nothing() {
+        let join = doc! { "$lookup": {
+        "from": "f", "localField": "a", "foreignField": "k", "as": "d.z" } };
+        assert_eq!(
+            p(vec![join.clone(), doc! { "$group": { "_id": "$d" } }]),
+            Some(doc! { "a": 1, "d": 1, "_id": 0 })
+        );
+        assert_eq!(
+            p(vec![join, doc! { "$group": { "_id": "$d.z.k" } }]),
+            Some(doc! { "a": 1, "_id": 0 })
+        );
+        for hidden in [doc! { "$unset": "d" }, doc! { "$project": { "d": 0 } }] {
+            assert_eq!(
+                p(vec![hidden, doc! { "$group": { "_id": "$d" } }]),
+                Some(doc! { "d": 1, "_id": 0 })
+            );
+        }
     }
 
     #[test]

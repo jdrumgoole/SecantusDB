@@ -18,18 +18,9 @@ from tests.backlog.conftest import mongo_answer, mongod, rust_mongo  # noqa: F40
 from tests.backlog.test_rm_index_config_string import _config, _normal, _se
 
 
-@pytest.mark.backlog("RM-802")
-def test_a_collection_table_is_made_from_its_config_string(rust_mongo: Any, mongod: Any) -> None:  # noqa: F811
+def _differences(rust_mongo: Any, mongod: Any, configs: tuple[str, ...]) -> dict:  # noqa: F811
     differences = {}
-    for config in (
-        "block_compressor=zlib,leaf_page_max=8KB",
-        "block_compressor=none",
-        "value_format=S",
-        "key_format=S",
-        "app_metadata=(formatVersion=9)",
-        "log=(enabled=false)",
-        "==",
-    ):
+    for config in configs:
         answers = []
         for client in (mongod, rust_mongo):
             db = client["cfg"]
@@ -49,4 +40,32 @@ def test_a_collection_table_is_made_from_its_config_string(rust_mongo: Any, mong
             )
         if answers[0] != answers[1]:
             differences[config] = {"mongod": answers[0], "secantusd-mdb": answers[1]}
+    return differences
+
+
+@pytest.mark.backlog_fixed("RM-802")
+def test_a_collection_table_is_made_from_its_config_string(rust_mongo: Any, mongod: Any) -> None:  # noqa: F811
+    """Fixed by RM-802's first slice: the string overrides the defaults and
+    cannot change what follows it, and `==` is refused as mongod refuses it."""
+    differences = _differences(
+        rust_mongo,
+        mongod,
+        (
+            "block_compressor=zlib,leaf_page_max=8KB",
+            "block_compressor=none",
+            "key_format=S",
+            "app_metadata=(formatVersion=9)",
+            "log=(enabled=false)",
+            "==",
+        ),
+    )
+    assert not differences, pprint.pformat(differences, width=120)
+
+
+@pytest.mark.backlog("RM-802")
+def test_a_collection_config_string_sets_its_value_format(rust_mongo: Any, mongod: Any) -> None:  # noqa: F811
+    """mongod makes the table with `value_format=S` when the string says so
+    (and then reads an inserted document back as `{}`); `secantusd-mdb` keeps
+    `value_format=u`."""
+    differences = _differences(rust_mongo, mongod, ("value_format=S",))
     assert not differences, pprint.pformat(differences, width=120)

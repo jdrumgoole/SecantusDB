@@ -8,6 +8,7 @@
 
 use bson::{Bson, Document};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// One SBE value; `None` is `Nothing`.
 pub(crate) type Value = Option<Bson>;
@@ -33,6 +34,36 @@ pub(crate) enum BinOp {
     Add,
 }
 
+/// A compiled regex constant and what it prints.
+#[derive(Clone)]
+pub(crate) struct PcreRegex {
+    pub pattern: String,
+    /// The compile flags, sorted and once each; `u` is not one.
+    pub options: String,
+    compiled: Arc<secantus_core::query::Pcre>,
+}
+
+impl PcreRegex {
+    /// `None` for a pattern that does not compile.
+    pub fn new(pattern: &str, options: &str) -> Option<PcreRegex> {
+        let flags: String = ['i', 'm', 's', 'x']
+            .into_iter()
+            .filter(|f| options.contains(*f))
+            .collect();
+        Some(PcreRegex {
+            compiled: Arc::new(secantus_core::query::Pcre::new(pattern, &flags)?),
+            pattern: pattern.to_string(),
+            options: flags,
+        })
+    }
+}
+
+impl std::fmt::Debug for PcreRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PcreRegex(/{}/{})", self.pattern, self.options)
+    }
+}
+
 /// An SBE expression.
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
@@ -44,6 +75,9 @@ pub(crate) enum Expr {
     Const(Value),
     /// A 64-bit integer constant, which prints with mongod's `ll` suffix.
     Int64(i64),
+    /// A compiled regex: `PcreRegex(/pattern/flags)`, read only by the
+    /// `regexMatch` it is an argument of.
+    Pcre(PcreRegex),
     /// `EFunction`: `name(args, ...)`.
     Func(&'static str, Vec<Expr>),
     /// `EPrimBinary`.
@@ -58,6 +92,8 @@ pub(crate) enum Expr {
     TypeMatch(Box<Expr>, u32),
     /// `ENumericConvert` to int32: `convert ( e, int32)`.
     ConvertInt32(Box<Expr>),
+    /// `ENumericConvert` to int64: `convert ( e, int64)`.
+    ConvertInt64(Box<Expr>),
     /// A slot the plan's environment binds to an `InList` (an `$in`'s
     /// values, in the order the command gave them): prints `sN`.
     InList(Slot, Vec<Bson>),
@@ -76,6 +112,14 @@ pub(crate) enum Expr {
     /// from the value argument of its position, over the input object
     /// (`Open`, `NewObj`; RM-542).
     SetSpec(Vec<String>),
+    /// `makeBsonObj`'s spec for a projection that keeps fields and computes
+    /// others (`Closed`, `NewObj`): its fields in the projection's order,
+    /// and the names of the computed ones (`z = Add(0)`), each from the
+    /// value argument of its position (RM-543).
+    AddSpec {
+        fields: Vec<SpecField>,
+        added: Vec<String>,
+    },
     /// `ELocalBind`: `let [lF.0 = bind] in body`.
     Let {
         frame: u32,
@@ -113,14 +157,19 @@ impl Expr {
                 bind.collect_lists(out);
                 body.collect_lists(out);
             }
-            Expr::Not(e) | Expr::TypeMatch(e, _) | Expr::ConvertInt32(e) => e.collect_lists(out),
+            Expr::Not(e)
+            | Expr::TypeMatch(e, _)
+            | Expr::ConvertInt32(e)
+            | Expr::ConvertInt64(e) => e.collect_lists(out),
             Expr::Lambda { body, .. } => body.collect_lists(out),
             Expr::Slot(_)
             | Expr::Local { .. }
             | Expr::Const(_)
             | Expr::Int64(_)
+            | Expr::Pcre(_)
             | Expr::ObjSpec { .. }
-            | Expr::SetSpec(_) => {}
+            | Expr::SetSpec(_)
+            | Expr::AddSpec { .. } => {}
         }
     }
 
@@ -184,8 +233,23 @@ fn is_number(v: &Bson) -> bool {
     )
 }
 
+/// `getBSONTypeMask` of a value's type.
 fn type_mask(v: &Bson) -> u32 {
-    1u32 << (v.element_type() as u8 as u32 & 31)
+    code_mask(match v {
+        Bson::MinKey => -1,
+        other => other.element_type() as i32,
+    })
+}
+
+/// `getBSONTypeMask` of a BSON type code: MinKey (-1) is the lowest bit and
+/// MaxKey (127) the highest (measured 8.2.11, 2026-11-30: 1 and
+/// -2147483648).
+pub(super) fn code_mask(code: i32) -> u32 {
+    match code {
+        -1 => 1,
+        127 => 1 << 31,
+        n => 1 << (n as u32 & 31),
+    }
 }
 
 fn truthy(v: &Value) -> Option<bool> {
@@ -211,19 +275,33 @@ pub(crate) fn add(a: &Bson, b: &Bson) -> Value {
                 None => Double(x as f64 + y as f64),
             }
         }
-        (Decimal128(_), _) | (_, Decimal128(_)) => {
-            return secantus_core::expressions::evaluate(
-                &Document::new(),
-                &Bson::Document(bson::doc! { "$add": [
-                    { "$literal": a.clone() }, { "$literal": b.clone() }
-                ] }),
-                &secantus_core::vars::Vars::new(),
-            )
-            .ok()
-        }
+        (Decimal128(_), _) | (_, Decimal128(_)) => return core_add(a, b),
         _ if is_number(a) && is_number(b) => Double(as_f64(a)? + as_f64(b)?),
         _ => return None,
     })
+}
+
+/// `$add` of two values as the expression engine adds them: a decimal, or
+/// a date and a number.
+fn core_add(a: &Bson, b: &Bson) -> Value {
+    secantus_core::expressions::evaluate(
+        &Document::new(),
+        &Bson::Document(bson::doc! { "$add": [
+            { "$literal": a.clone() }, { "$literal": b.clone() }
+        ] }),
+        &secantus_core::vars::Vars::new(),
+    )
+    .ok()
+}
+
+/// `$trunc` of a decimal, as the expression engine truncates it.
+fn core_trunc(v: &Bson) -> Value {
+    secantus_core::expressions::evaluate(
+        &Document::new(),
+        &Bson::Document(bson::doc! { "$trunc": { "$literal": v.clone() } }),
+        &secantus_core::vars::Vars::new(),
+    )
+    .ok()
 }
 
 fn as_i64(v: &Bson) -> Option<i64> {
@@ -344,15 +422,51 @@ fn set_fields(names: &[String], args: &[Expr], env: &mut Env<'_>) -> Value {
     };
     for (name, value) in names.iter().zip(&args[2..]) {
         match value.eval(env) {
-            Some(v) => {
-                out.insert(name.clone(), v);
-            }
+            Some(v) => set_path(&mut out, name, v),
             None => {
                 out.remove(name);
             }
         }
     }
     Some(Bson::Document(out))
+}
+
+/// `makeBsonObj(AddSpec, root, values...)`: the fields of the root the spec
+/// keeps, then each computed one, a Nothing value left out (RM-543).
+fn add_fields(fields: &[SpecField], added: &[String], args: &[Expr], env: &mut Env<'_>) -> Value {
+    let mut out = match args.get(1).map(|a| a.eval(env)) {
+        Some(Some(Bson::Document(mut d))) => {
+            // A computed field replaces the root's own of its name.
+            for name in added {
+                d.remove(name);
+            }
+            make_obj(fields, false, d)
+        }
+        _ => Document::new(),
+    };
+    for (name, value) in added.iter().zip(args.iter().skip(2)) {
+        if let Some(v) = value.eval(env) {
+            out.insert(name.clone(), v);
+        }
+    }
+    Some(Bson::Document(out))
+}
+
+/// Sets the dotted `path` of `out` to `v`: each level under the first is a
+/// `MakeObj(..., Open, NewObj, 0)`, which keeps an object's other fields
+/// and replaces anything else, an array too (measured 8.2.11, RM-827).
+pub(super) fn set_path(out: &mut Document, path: &str, v: Bson) {
+    let Some((head, rest)) = path.split_once('.') else {
+        out.insert(path, v);
+        return;
+    };
+    if let Some(Bson::Document(inner)) = out.get_mut(head) {
+        set_path(inner, rest, v);
+    } else {
+        let mut inner = Document::new();
+        set_path(&mut inner, rest, v);
+        out.insert(head, inner);
+    }
 }
 
 /// `newObj` / `newBsonObj`: the named values, `Nothing` ones left out.
@@ -413,7 +527,8 @@ impl Expr {
                                     p.checked_add(*q)
                                         .map_or(Bson::Int64(*p as i64 + *q as i64), Bson::Int32),
                                 ),
-                                _ => Some(Bson::Double(as_f64(&x)? + as_f64(&y)?)),
+                                (Bson::DateTime(_), _) | (_, Bson::DateTime(_)) => core_add(&x, &y),
+                                _ => add(&x, &y),
                             },
                             BinOp::Div => {
                                 let (p, q) = (as_f64(&x)?, as_f64(&y)?);
@@ -442,9 +557,20 @@ impl Expr {
                 }
                 _ => None,
             },
+            // Lossless: Nothing for a fraction, a NaN or a value outside
+            // the int64 range.
+            Expr::ConvertInt64(e) => match e.eval(env)? {
+                Bson::Double(d) if d.fract() != 0.0 => None,
+                d @ Bson::Decimal128(_) => secantus_core::decimal_to_i64_exact(&d).map(Bson::Int64),
+                v => secantus_core::query::mod_int(&v)
+                    .ok()
+                    .flatten()
+                    .map(Bson::Int64),
+            },
             Expr::InList(_, values) => Some(Bson::Array(values.clone())),
+            Expr::Pcre(_) => None,
             // Read only by the `makeBsonObj` it is the spec of.
-            Expr::ObjSpec { .. } | Expr::SetSpec(_) => None,
+            Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::AddSpec { .. } => None,
             Expr::Func(name, args) => self.call(name, args, env),
         }
     }
@@ -496,6 +622,27 @@ impl Expr {
             }
             // `exists(v)`: whether `v` is not Nothing.
             "exists" => Some(Bson::Boolean(args[0].eval(env).is_some())),
+            // `getArraySize(v)`: Nothing for a value that is not an array.
+            "getArraySize" => match args[0].eval(env)? {
+                Bson::Array(items) => i32::try_from(items.len()).ok().map(Bson::Int32),
+                _ => None,
+            },
+            // `trunc(v)`: a number toward zero in its own type, Nothing for
+            // anything else.
+            "trunc" => match args[0].eval(env)? {
+                n @ (Bson::Int32(_) | Bson::Int64(_)) => Some(n),
+                Bson::Double(d) => Some(Bson::Double(d.trunc())),
+                d @ Bson::Decimal128(_) => core_trunc(&d),
+                _ => None,
+            },
+            // `regexMatch(PcreRegex, v)`: Nothing for a value that is not a
+            // string (a symbol is one; measured 8.2.11, 2026-11-30).
+            "regexMatch" => match (&args[0], args[1].eval(env)?) {
+                (Expr::Pcre(re), Bson::String(s) | Bson::Symbol(s)) => {
+                    Some(Bson::Boolean(re.compiled.is_match(&s)))
+                }
+                _ => None,
+            },
             // `isMember(v, inList)`: `v` equals one of the list's values
             // under BSON comparison; Nothing is a member of nothing.
             "isMember" => {
@@ -518,6 +665,9 @@ impl Expr {
             "makeBsonObj" | "makeObj" => {
                 if let Expr::SetSpec(names) = &args[0] {
                     return set_fields(names, args, env);
+                }
+                if let Expr::AddSpec { fields, added } = &args[0] {
+                    return add_fields(fields, added, args, env);
                 }
                 let Expr::ObjSpec { fields, open, .. } = &args[0] else {
                     return None;
@@ -565,6 +715,9 @@ impl Expr {
             // mongod 8.2.11 too (measured 2026-11-28), so it is Nothing.
             "fail" => None,
             "isNumber" => args[0].eval(env).map(|v| Bson::Boolean(is_number(&v))),
+            "isDate" => args[0]
+                .eval(env)
+                .map(|v| Bson::Boolean(matches!(v, Bson::DateTime(_)))),
             // `mod(x, y)` (`genericMod`): the remainder with the dividend's
             // sign, in the wider of the two integer types, or `fmod` when
             // either is a double; a zero integer divisor is the command's

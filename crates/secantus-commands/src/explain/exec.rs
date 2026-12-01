@@ -43,6 +43,9 @@ pub(crate) struct Env<'a> {
     /// The collection is clustered: a row's RecordId is the KeyString of its
     /// `_id`, whose length a sort that spills its members reports.
     pub clustered: bool,
+    /// The command's variables, which an `$expr` in a filter reads; `None`
+    /// where the filters are known or the caller has none to give.
+    pub vars: Option<&'a secantus_core::vars::Vars>,
 }
 
 impl Env<'_> {
@@ -63,13 +66,12 @@ impl Env<'_> {
     fn evaluate(&self, row: usize, filter: &Option<Document>) -> bool {
         match filter {
             None => true,
-            Some(f) => secantus_core::query::matches(
-                &self.docs[row],
-                f,
-                &secantus_core::vars::Vars::new(),
-                self.collation,
-            )
-            .unwrap_or(false),
+            Some(f) => {
+                let none = secantus_core::vars::Vars::new();
+                let vars = self.vars.unwrap_or(&none);
+                secantus_core::query::matches(&self.docs[row], f, vars, self.collation)
+                    .unwrap_or(false)
+            }
         }
     }
 }
@@ -1994,6 +1996,7 @@ mod clustered_tests {
             known: None,
             query: None,
             clustered: true,
+            vars: None,
         }
     }
 

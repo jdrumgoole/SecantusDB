@@ -927,6 +927,27 @@ fn field_matches_descend(
     }
 }
 
+/// A compiled `$regex`, for a caller that runs the pattern itself: the SBE
+/// program's `PcreRegex` (RM-071).
+pub struct Pcre(regexutil::CompiledRegex);
+
+impl Pcre {
+    /// `None` for a pattern that does not compile.
+    pub fn new(pattern: &str, options: &str) -> Option<Pcre> {
+        regexutil::compile(
+            &Bson::String(pattern.to_string()),
+            Some(&Bson::String(options.to_string())),
+        )
+        .ok()
+        .map(Pcre)
+    }
+
+    /// Whether the pattern matches anywhere in `s`.
+    pub fn is_match(&self, s: &str) -> bool {
+        self.0.is_match(s)
+    }
+}
+
 /// `$regex` / bare-regex matching, mirroring `secantus.query._op_regex`:
 /// `re.search` over each string value (and over string elements of array
 /// values). `pattern` is a `String` or a BSON `RegularExpression`; `options`
@@ -2482,7 +2503,7 @@ fn op_elem_match(values: &[Cand], cond: &Bson, field: &str) -> R {
 /// Decimal128 defers to Python — `int(Decimal(...))` is exact to 34 digits,
 /// which an `f64` truncation can't reproduce (the project's standing
 /// Decimal128 precision-parity deferral).
-fn mod_int(val: &Bson) -> Result<Option<i64>, Fallback> {
+pub fn mod_int(val: &Bson) -> Result<Option<i64>, Fallback> {
     Ok(match val {
         Bson::Int32(n) => Some(*n as i64),
         Bson::Int64(n) => Some(*n),

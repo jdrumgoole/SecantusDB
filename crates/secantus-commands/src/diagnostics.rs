@@ -297,12 +297,48 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
     ]
 }
 
+/// `Access control is not enabled for the database. ...` (22120), the
+/// startup warning mongod 8.2.11 writes on `initandlisten` between the
+/// durable catalog's lines and FCV's when authorization is off (measured
+/// 2026-11-30, a standalone, a new set and a restarted one; not with
+/// `--auth`).
+pub fn access_control_off_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "W",
+        "CONTROL",
+        22120,
+        "initandlisten",
+        "Access control is not enabled for the database. Read and write access to data and \
+         configuration is unrestricted",
+    )
+    .startup_warning()
+}
+
+/// `This server is bound to localhost. ...` (22140), the startup warning
+/// mongod 8.2.11 writes after 22120 (with or without it) when it is given
+/// no bind option, on the command line or in its configuration file
+/// (measured 2026-11-30).
+pub fn bound_to_localhost_line() -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "W",
+        "CONTROL",
+        22140,
+        "initandlisten",
+        "This server is bound to localhost. Remote systems will be unable to connect to this \
+         server. Start the server with --bind_ip <address> to specify which IP addresses it \
+         should serve responses from, or with --bind_ip_all to bind to all interfaces. If this \
+         behavior is desired, start the server with --bind_ip 127.0.0.1 to disable this warning",
+    )
+    .startup_warning()
+}
+
 /// FCV's `current featureCompatibilityVersion value` (5853300), which mongod
 /// 8.2.11 writes on `initandlisten` between `Initializing all collections in
 /// durable catalog` and `Clearing temp directory`, under `REPL`, with the
-/// version its `admin.system.version` held as it started: `"unset"` on a
-/// new store, whose version is written only after the line, and `"8.2"` on
-/// a restart (measured 2026-11-29, `--replSet`).
+/// version its `admin.system.version` held: `"unset"` on a new `--replSet`
+/// store, whose version is written only after the line, and `"8.2"` on a
+/// restart (measured 2026-11-29) and on a new standalone, which writes its
+/// version before the line (measured 2026-11-30).
 pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
     crate::logbuf::LogEntry::new(
         "I",
@@ -312,6 +348,64 @@ pub fn fcv_startup_line(version: &str) -> crate::logbuf::LogEntry {
         "current featureCompatibilityVersion value",
     )
     .attr(doc! {"featureCompatibilityVersion": version, "context": "startup"})
+}
+
+/// `Updated wire specification` (4915702), which mongod 8.2.11 writes on
+/// `initandlisten` just before [`fcv_startup_line`] when the store already
+/// holds an FCV: at its own version, mongod stops speaking older wire
+/// versions to other members. A new `--replSet` store has no FCV, so nothing
+/// is updated and no line is written there (measured 2026-11-30, a new set,
+/// an initiated one restarted cleanly and killed, and a standalone).
+///
+/// mongod writes it whenever it applies its FCV, so `ctx` is the thread that
+/// did, and once the FCV was already applied (`updated`) the old
+/// specification is the new one.
+pub fn wire_specification_line(ctx: &str, updated: bool) -> crate::logbuf::LogEntry {
+    let latest = crate::WIRE_VERSION;
+    let spec = |internal_min: i32, outgoing_min: i32| {
+        doc! {
+            "incomingExternalClient": {"minWireVersion": 0, "maxWireVersion": latest},
+            "incomingInternalClient": {"minWireVersion": internal_min, "maxWireVersion": latest},
+            "outgoing": {"minWireVersion": outgoing_min, "maxWireVersion": latest},
+            "isInternalClient": true,
+        }
+    };
+    crate::logbuf::LogEntry::new("I", "NETWORK", 4915702, ctx, "Updated wire specification").attr(
+        doc! {
+            "oldSpec": if updated { spec(latest, latest) } else { spec(0, 6) },
+            "newSpec": spec(latest, latest),
+        },
+    )
+}
+
+/// The lines mongod 8.2.11 writes as it gives a new store its first FCV
+/// (measured 2026-11-30): `Setting featureCompatibilityVersion` (20459),
+/// `current featureCompatibilityVersion value` (5853300) with `context`
+/// `"setFCV"`, and [`wire_specification_line`]. `ctx` is `ReplCoord-0` for
+/// a set, which writes its FCV as it is initiated, after `mongod startup
+/// complete`, and `initandlisten` for a standalone, which writes it before
+/// [`fcv_startup_line`].
+pub fn initial_fcv_lines(ctx: &str, version: &str) -> [crate::logbuf::LogEntry; 3] {
+    use crate::logbuf::LogEntry;
+    [
+        LogEntry::new(
+            "I",
+            "REPL",
+            20459,
+            ctx,
+            "Setting featureCompatibilityVersion",
+        )
+        .attr(doc! {"newVersion": version}),
+        LogEntry::new(
+            "I",
+            "REPL",
+            5853300,
+            ctx,
+            "current featureCompatibilityVersion value",
+        )
+        .attr(doc! {"featureCompatibilityVersion": version, "context": "setFCV"}),
+        wire_specification_line(ctx, false),
+    ]
 }
 
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
@@ -734,8 +828,8 @@ pub fn host_info(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         system.insert("numCpuSockets", n);
     }
     system.insert("cpuArch", host.machine.clone());
-    system.insert("numaEnabled", false);
-    system.insert("numNumaNodes", 1_i32);
+    system.insert("numaEnabled", host.numa_nodes > 0);
+    system.insert("numNumaNodes", host.numa_nodes.max(1));
     Ok(doc! {
         "system": system,
         "os": {"type": host.os_type, "name": host.os_name, "version": host.os_version},

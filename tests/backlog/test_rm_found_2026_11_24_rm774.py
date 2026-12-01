@@ -1,12 +1,11 @@
-"""Gap tests found working RM-774 (mongod's Boolean simplifier over a
+"""Regression tests (RM-778) found working RM-774 (mongod's Boolean simplifier over a
 `find`'s filter) on 2026-11-24, comparing with mongod 8.2.11.
 
-`crates/secantus-commands/src/explain/simplify.rs` follows what the
-simplifier measurably does (DNF per node, Quine-McCluskey, no Petrick, the
-common predicates of an `$and` taken out, the result kept when smaller).
-A seeded fuzz of random `$and` / `$or` trees over nine predicates agrees
-with mongod on all but ~0.3 percent of them (and ~0.7 percent with nested
-`$nor`); these are the smallest that do not.
+`crates/secantus-commands/src/explain/simplify.rs` followed
+what the simplifier was measured to do, simplifying at every node, and
+differed on ~0.3 percent of random trees (~0.7 percent with nested `$nor`);
+these were the smallest. It now follows mongod's own steps: one expansion,
+absorption once, then Quine-McCluskey and Petrick's method once.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ def _parsed(client: Any, filt: dict) -> Any:
 
 GAPS = [
     # mongod keeps the `b` of a merge that makes an always-true `$or` term
-    # beside `a: 2` and `d`; this server's merge drops it.
+    # beside `a: 2` and `d`; this server's merge dropped it.
     {
         "$and": [
             {"d": {"$gt": 1}},
@@ -74,14 +73,14 @@ GAPS = [
         ]
     },
     # mongod keeps the `$not` of an `$and` beside a leaf (no gain); this
-    # server's simplifier turns it into an `$or` of `$not`s (found working
+    # server's simplifier turned it into an `$or` of `$not`s (found working
     # RM-660: `{a: {$not: {$lt: 9, $gt: 3}}, b: 1}` parses to this tree).
     {"$nor": [{"$and": [{"a": 1}, {"b": 1}]}], "c": 1},
     {"a": {"$not": {"$lt": 9, "$gt": 3}}, "b": 1},
 ]
 
 
-@pytest.mark.backlog("RM-778")
+@pytest.mark.backlog_fixed("RM-778")
 @pytest.mark.parametrize(
     "filt", GAPS, ids=["merge-keeps-b", "or-in-context", "in-beside-eq", "nor-of-and", "not-of-two"]
 )

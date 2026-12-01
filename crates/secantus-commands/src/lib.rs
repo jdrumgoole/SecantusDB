@@ -35,6 +35,7 @@
 pub use secantus_core::bsondoc;
 pub use secantus_core::vars;
 
+pub mod accepted;
 pub mod admin;
 pub mod admission;
 mod agg_executor;
@@ -54,7 +55,7 @@ pub mod cluster_admin;
 pub mod cluster_params;
 pub mod crud;
 pub mod cursors;
-mod db_check;
+pub mod db_check;
 pub mod dbhash;
 mod ddl_checks;
 pub mod diagnostics;
@@ -78,7 +79,7 @@ pub mod ftdc;
 pub mod ftdc_file;
 pub mod handshake;
 mod hostinfo;
-pub use hostinfo::mem_size_mb;
+pub use hostinfo::mem_limit_mb;
 mod interrupt;
 mod lastop;
 mod list_catalog;

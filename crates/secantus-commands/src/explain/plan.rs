@@ -484,6 +484,8 @@ pub(crate) struct Docs<'a> {
     pub total: Option<usize>,
     /// The collection is clustered (`Env::clustered`).
     pub clustered: bool,
+    /// The command's variables (`Env::vars`).
+    pub vars: Option<&'a secantus_core::vars::Vars>,
 }
 
 impl Docs<'_> {
@@ -499,6 +501,7 @@ impl Docs<'_> {
             known: self.known.as_deref(),
             query: None,
             clustered: self.clustered,
+            vars: self.vars,
         }
     }
 }
@@ -887,11 +890,11 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// clause of `q.canonical` is the `$or`, and the index each of its branches
 /// was assigned -- mongod's index tags under the `OR`. `None` unless the
 /// query is a conjunction holding one `$or`, every branch is one predicate
-/// (or a conjunction of them, exactly one of its paths in the index it reads)
+/// (or a conjunction of them), one of them
 /// on the leading field of exactly one scanned index. Another clause whose
 /// path a branch's index holds is pushed into that branch (mongod's
-/// `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when such a clause is
-/// not one plain predicate.
+/// `OrPushdownTag`, [`OrTags::pushdowns`]). `None` when several
+/// predicates of one such clause are on the index.
 pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
     let inputs = loop {
@@ -905,14 +908,14 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
             _ => return None,
         }
     };
-    let mut scanned: Vec<Arc<IndexInfo>> = Vec::new();
+    let mut scanned: Vec<&IxScan> = Vec::new();
     for input in inputs {
         let scan = match input {
             Node::Fetch { input, .. } => input.as_ref(),
             other => other,
         };
         let Node::IxScan(ix) = scan else { return None };
-        scanned.push(ix.index.clone());
+        scanned.push(ix);
     }
     let parts = clauses(q.canonical);
     if parts.len() < 2 {
@@ -927,32 +930,47 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
         return None;
     }
     let mut tags = Vec::new();
-    for branch in or.get_array("$or").ok()? {
+    let branches = or.get_array("$or").ok()?;
+    for branch in branches {
         // A branch of several predicates is an `AND`: the scanned index
-        // reads the one on its leading field, and holds no other of them.
+        // is assigned those that set its bounds, as `index_tags` has it.
         let preds = clauses(branch.as_document()?);
         let paths: Vec<&str> = preds
             .iter()
             .map(|p| p.keys().next().map(String::as_str).filter(|_| p.len() == 1))
             .collect::<Option<_>>()?;
-        if paths.iter().any(|p| p.starts_with('$')) {
-            return None;
-        }
-        let mut by = scanned
+        let mut by: Vec<&IxScan> = scanned
             .iter()
-            .filter(|ix| paths.contains(&ix.fields()[0].0));
-        let one = by.next()?;
-        if by.any(|ix| ix.name != one.name) {
+            .copied()
+            .filter(|ix| paths.contains(&ix.index.fields()[0].0))
+            .collect();
+        // Indexes of several scans could have answered it: its own scan is
+        // the one with its bounds, when each branch has a scan of its own
+        // (scans of one index over several branches are merged).
+        if by.iter().any(|ix| ix.index.name != by[0].index.name) {
+            if scanned.len() != branches.len() {
+                return None;
+            }
+            let mut all = preds.clone();
+            all.extend(
+                parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != at)
+                    .map(|(_, p)| p.clone()),
+            );
+            let leaves = leaves_of(&all);
+            by.retain(|ix| use_index(&ix.index, &leaves, &all, q).bounds == ix.bounds);
+        }
+        let one = &by.first()?.index;
+        if by.iter().any(|ix| ix.index.name != one.name) {
             return None;
         }
-        let held = paths
-            .iter()
-            .filter(|p| one.fields().iter().any(|(f, _)| f == *p))
-            .count();
-        if held != 1 {
+        let tagged = use_index(one, &leaves_of(&preds), &preds, q).tagged;
+        if tagged.is_empty() {
             return None;
         }
-        tags.push(one.clone());
+        tags.push((one.clone(), tagged));
     }
     // A clause outside the `$or` on a path a branch's index holds after
     // its leading field is pushed into that branch; any other overlap is a
@@ -963,17 +981,25 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
             continue;
         }
         let mut dests = Vec::new();
-        for ix in &tags {
+        for (ix, _) in &tags {
+            // The paths under an object-form `$elemMatch` count: its inner
+            // predicate is the one pushed in (measured 8.2.11: 10728 for
+            // `{$or: [{a: 3}, {b: 5}], d: {$elemMatch: {e: {$lt: 3}}}}`
+            // read from `b_1_d.e_1` and `a_1` on macOS arm64). Several of
+            // them in one index are not measured.
             let fields = ix.fields();
-            if !fields.iter().any(|(f, _)| p.contains_key(*f)) {
+            let pushed = leaves_of(std::slice::from_ref(p))
+                .iter()
+                .filter(|l| fields.iter().any(|(f, _)| *f == l.path))
+                .count();
+            if pushed == 0 {
                 continue;
             }
-            let simple = p.len() == 1 && !p.keys().any(|k| k.starts_with('$'));
             // On a branch's leading field too: mongod still pushes the
             // clause in, its bounds combined with the branch's own
             // (measured 8.2.11: 7061 for `{$or: [{a: 3}, {c: 5}], c: {$lt:
             // 3}}` over `a_1`, `a_1_c_1` and `c_1` on macOS arm64).
-            if !simple {
+            if pushed > 1 {
                 return None;
             }
             dests.push(ix.clone());
@@ -993,8 +1019,9 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
 pub(crate) struct OrTags {
     /// The clause of `q.canonical` that is the `$or`.
     pub at: usize,
-    /// The index each branch reads, in branch order.
-    pub branches: Vec<Arc<IndexInfo>>,
+    /// The index each branch reads and which of the branch's predicates it
+    /// was assigned, in branch order.
+    pub branches: Vec<(Arc<IndexInfo>, BTreeSet<usize>)>,
     /// Per clause pushed into the branches: the index of each branch it is
     /// pushed into.
     pub pushdowns: Vec<(usize, Vec<Arc<IndexInfo>>)>,
@@ -2433,11 +2460,7 @@ fn candidates(
     // bounded by an `_id` the query names, or where it returns the sort
     // (`collscanIsBounded`; measured 8.2.11, 2026-11-26).
     if let Some(c) = cluster.filter(|_| {
-        q.hint == Hint::None
-            && !q.min_max
-            && !q.keys_only
-            && q.wanted.is_none()
-            && !parts.iter().any(|p| p.contains_key("$or"))
+        q.hint == Hint::None && !q.min_max && !parts.iter().any(|p| p.contains_key("$or"))
     }) {
         if let Some(scan) = clustered_scan(parts, q, c, None) {
             if bounded(&scan) || (scan.sorted && !out.is_empty()) {
@@ -3089,7 +3112,13 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     if never(q) {
         return Node::Count(Box::new(Node::Eof("predicateEvalsToFalse")));
     }
-    if let (Hint::None, Some(("_id", value))) = (&q.hint, point_lookup(q.canonical)) {
+    // A clustered collection's `_id` is its table's key, not an index: one
+    // `_id` is counted by its bounded scan, not an IDHACK (measured 8.2.11,
+    // 2026-11-30, RM-816).
+    let (cluster, indexes) = split_cluster(catalog);
+    let catalog: &[Arc<IndexInfo>] = &indexes;
+    if let (None, Hint::None, Some(("_id", value))) = (&cluster, &q.hint, point_lookup(q.canonical))
+    {
         return Node::Count(Box::new(Node::IdHack(value.clone())));
     }
     let bare = Query {
@@ -3100,7 +3129,7 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         keys_only: true,
         ..q.clone()
     };
-    let node = match unfetched(wrap(access(&bare, catalog, None), &bare)) {
+    let node = match unfetched(wrap(access(&bare, catalog, cluster.as_ref()), &bare)) {
         Node::IxScan(ix) if ix.filter.is_none() && ix.single_range().is_some() => {
             Node::CountScan(ix)
         }
@@ -3144,6 +3173,10 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     if matches!(express, Node::Express { .. }) || matches!(q.hint, Hint::Natural(_)) {
         return express;
     }
+    // A clustered collection's key serves no DISTINCT_SCAN (RM-816).
+    let (cluster, indexes) = split_cluster(catalog);
+    let cluster = cluster.as_ref();
+    let catalog: &[Arc<IndexInfo>] = &indexes;
     let scan_of_key = |ix: IxScan, width: usize| {
         if ix.index.collation.is_some() {
             return Node::DistinctScan(ix, width, true);
@@ -3164,7 +3197,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     };
     let parts = clauses(q.canonical);
     if parts.is_empty() && asked {
-        return wrap(access(&bare, catalog, None), &bare);
+        return wrap(access(&bare, catalog, cluster), &bare);
     }
     if parts.is_empty() {
         let hinted = |ix: &&Arc<IndexInfo>| match &q.hint {
@@ -3179,7 +3212,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
         });
         return match led {
             Some(ix) => scan_of_key(IxScan::full(ix.clone()), 1),
-            None => wrap(access(&bare, catalog, None), &bare),
+            None => wrap(access(&bare, catalog, cluster), &bare),
         };
     }
     let distinct_of = |found: Access| {
@@ -3200,17 +3233,23 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     if let (Hint::None, Some(trial)) = (&q.hint, q.trial) {
         let leaves = leaves_of(&parts);
         let uses = candidate_uses(&leaves, &parts, &bare, catalog);
-        if uses.len() > 1 {
+        // The clustered collection's own scan is tried beside them.
+        let scan = cluster
+            .filter(|_| !parts.iter().any(|p| p.contains_key("$or")))
+            .and_then(|c| clustered_scan(&parts, &bare, c, None))
+            .filter(bounded);
+        if uses.len() + usize::from(scan.is_some()) > 1 {
             let mut plans: Vec<Node> = uses
                 .into_iter()
                 .map(|u| distinct_of(access_of(u, &parts, &bare)))
+                .chain(scan.map(|s| wrap(s, &bare)))
                 .collect();
             if let Some((at, _)) = pick(plans.clone(), &bare, trial) {
                 return plans.swap_remove(at);
             }
         }
     }
-    distinct_of(access(&bare, catalog, None))
+    distinct_of(access(&bare, catalog, cluster))
 }
 
 /// The plan for an update or a delete. `returns`: findAndModify, which hands
@@ -3245,7 +3284,11 @@ fn write_plan(
         let id_index = catalog
             .iter()
             .find(|ix| ix.name == "_id_" && !collation_differs(ix, q.collation));
+        // A clustered `_id` is no IDHACK: an upsert, or a findAndModify with
+        // a projection, scans the one `_id` (measured 8.2.11, RM-816).
+        let projects = returns && q.projection.is_some_and(|p| !p.is_empty());
         match id_index {
+            Some(index) if index.clustered.is_some() && (upsert || projects) => {}
             Some(_) if upsert => {
                 return Node::Update(Box::new(Node::IdHack(value.clone())));
             }
@@ -3273,23 +3316,10 @@ fn write_plan(
     let input = if never(q) {
         Node::Eof("predicateEvalsToFalse")
     } else {
-        match wrap(access(&read, catalog, None), &read) {
-            // The one document a write sorts for: mongod labels it so.
-            Node::Sort {
-                pattern,
-                limit,
-                keeps_metadata,
-                input,
-                ..
-            } => Node::Sort {
-                pattern,
-                limit,
-                on_keys: true,
-                keeps_metadata,
-                input,
-            },
-            other => other,
-        }
+        // The point writes above look a clustered `_id` up by its key; any
+        // other write scans the table between two `_id`s (RM-816).
+        let (cluster, indexes) = split_cluster(catalog);
+        sorts_for_write(wrap(access(&read, &indexes, cluster.as_ref()), &read))
     };
     let node = if delete {
         Node::Delete {
@@ -3306,6 +3336,29 @@ fn write_plan(
             input: Box::new(node),
         },
         None => node,
+    }
+}
+
+/// The plan of a write's read, its SORT labelled as mongod labels the sort
+/// of the one document a write takes (`default`), a rooted `$or`'s under
+/// its SUBPLAN included (measured 8.2.11).
+fn sorts_for_write(read: Node) -> Node {
+    match read {
+        Node::Sort {
+            pattern,
+            limit,
+            keeps_metadata,
+            input,
+            ..
+        } => Node::Sort {
+            pattern,
+            limit,
+            on_keys: true,
+            keeps_metadata,
+            input,
+        },
+        Node::Subplan(input) => Node::Subplan(Box::new(sorts_for_write(*input))),
+        other => other,
     }
 }
 
@@ -3426,6 +3479,7 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
     let mut range: Option<RidRange> = None;
     let mut decided = true;
     for (op, v) in pred {
+        let across_types = op.starts_with("$_internalExpr");
         let op = match op.as_str() {
             "$_internalExprEq" => "$eq",
             "$_internalExprGt" => "$gt",
@@ -3442,25 +3496,52 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
                 max: v.clone(),
                 max_incl: true,
             },
-            ("$gt" | "$gte" | "$lt" | "$lte", Bson::Null) => RidRange {
+            ("$gt" | "$gte" | "$lt" | "$lte", Bson::Null) if !across_types => RidRange {
                 min: Bson::Null,
                 min_incl: true,
                 max: Bson::Null,
                 max_incl: true,
             },
             ("$gt" | "$gte" | "$lt" | "$lte", v) if !matches!(v, Bson::Array(_)) && !stringy(v) => {
-                let one = doc! { op: v.clone() };
-                let (list, _) = leaf_bounds(&one, Ctx::default())?;
-                let (first, last) = (list.first()?, list.last()?);
-                let (lo, hi) = (first.lo.clone(), last.hi.clone());
-                // Numbers start at NaN, below minus infinity.
-                let below = matches!(&lo, Bson::Double(d) if *d == f64::NEG_INFINITY)
-                    && matches!(op, "$lt" | "$lte");
-                RidRange {
-                    min: if below { Bson::Double(f64::NAN) } else { lo },
-                    min_incl: first.lo_incl,
-                    max: hi,
-                    max_incl: last.hi_incl,
+                let incl = matches!(op, "$gte" | "$lte");
+                let own = if matches!(op, "$gt" | "$gte") {
+                    RidRange {
+                        min: v.clone(),
+                        min_incl: incl,
+                        max: Bson::MaxKey,
+                        max_incl: true,
+                    }
+                } else {
+                    RidRange {
+                        min: Bson::MinKey,
+                        min_incl: true,
+                        max: v.clone(),
+                        max_incl: incl,
+                    }
+                };
+                // An `$expr` comparison holds across types: its other end is
+                // open (measured 8.2.11; bounding it by the operand's type
+                // lost the rows of every other). A query's is held to its
+                // type bracket, and kept when that leaves nothing (`$gt:
+                // Infinity`), which an index's intervals drop. NaN is a
+                // number like any other here (RM-822, RM-853).
+                if across_types || matches!(v, Bson::MinKey | Bson::MaxKey) {
+                    own
+                } else {
+                    let (lo, min_incl, max, max_incl) = super::bounds::bracket(v)?;
+                    // Numbers start at NaN, below minus infinity.
+                    let min = match lo {
+                        Bson::Double(f64::NEG_INFINITY) => Bson::Double(f64::NAN),
+                        lo => lo,
+                    };
+                    let bracket = RidRange {
+                        min,
+                        min_incl,
+                        max,
+                        max_incl,
+                    };
+                    // Where they meet, mongod prints the bracket's end.
+                    tighten(bracket, own)
                 }
             }
             ("$in", Bson::Array(items)) => {

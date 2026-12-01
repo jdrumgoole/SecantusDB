@@ -116,6 +116,39 @@ def test_sbe_find_explain_matches_mongod(
     )
 
 
+ARRAY_DOCS = [{"_id": 1, "a": [1, 2]}, {"_id": 2, "a": 3}, {"_id": 3, "a": [2, 5]}]
+PAIR_DOCS = [{"_id": n, "a": n, "b": n} for n in range(1, 4)]
+# A collection, its documents and index, and a `find` the index serves.
+FETCHED = [
+    ("pair", PAIR_DOCS, [("a", 1), ("b", 1)], {"filter": {"a": {"$gt": 1}}}),
+    ("pair", PAIR_DOCS, [("a", 1), ("b", 1)], {"filter": {"a": {"$in": [1, 3]}}}),
+    ("pair", PAIR_DOCS, [("a", 1), ("b", 1)], {"filter": {"a": 2, "b": {"$gt": 1}}}),
+    ("arrays", ARRAY_DOCS, [("a", 1)], {"filter": {"a": {"$gt": 1}}}),
+    ("arrays", ARRAY_DOCS, [("a", 1)], {"filter": {"a": {"$gt": 1}}, "skip": 1}),
+    ("arrays", ARRAY_DOCS, [("a", 1)], {"filter": {"a": {"$in": [1, 2]}}, "limit": 1}),
+]
+
+
+@pytest.mark.parametrize(
+    ("coll", "docs", "index", "find"), FETCHED, ids=[f"{f[0]}-{f[3]}" for f in FETCHED]
+)
+def test_sbe_find_over_a_compound_or_multikey_index_matches_mongod(
+    rust_mongo: Any, mongod_rs_no_yield: Any, coll: str, docs: list, index: list, find: dict
+) -> None:
+    """A `find` fetches through the index scan a `$lookup` does (RM-827):
+    a compound index's seek keys, a multikey one's `unique_roaring`."""
+    cmd = dict({"find": coll}, **find)
+    answers = []
+    for client in (rust_mongo, mongod_rs_no_yield):
+        db = client[DB]
+        if coll not in db.list_collection_names():
+            db[coll].insert_many([dict(d) for d in docs])
+        db[coll].create_index(index)
+        answers.append(_explain(client, coll, docs, cmd, "sbe", "executionStats"))
+    assert answers[1]["explainVersion"] == "2"
+    same(*answers)
+
+
 def test_sbe_find_of_a_missing_collection(rust_mongo: Any, mongod_rs_no_yield: Any) -> None:
     """The `limit 0` / `coscan` plan mongod builds over no collection."""
     cmd = {"find": "missing", "filter": {"x": 1}}

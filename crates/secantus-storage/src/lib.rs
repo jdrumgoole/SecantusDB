@@ -1043,6 +1043,7 @@ fn place_new_collection(
     data_nonlogged: bool,
     clustered: bool,
     index_defaults: &str,
+    coll_config: &str,
 ) -> Result<mdb_catalog::Placement> {
     let mut placement = mdb_catalog::Placement {
         ident: mdb_catalog::new_collection_ident(),
@@ -1050,14 +1051,32 @@ fn place_new_collection(
         indexes: BTreeMap::new(),
         clustered,
     };
-    let cfg = if clustered {
-        // Keyed by the KeyString of `_id`, zstd for a time-series
-        // collection's buckets (measured, mongod 8.2.11).
-        mdb_catalog::clustered_collection_table_cfg(mdb_catalog::is_buckets_collection(coll))
+    if coll_config.is_empty() {
+        let cfg = if clustered {
+            // Keyed by the KeyString of `_id`, zstd for a time-series
+            // collection's buckets (measured, mongod 8.2.11).
+            mdb_catalog::clustered_collection_table_cfg(mdb_catalog::is_buckets_collection(coll))
+        } else {
+            mdb_catalog::COLLECTION_TABLE_CFG.to_string()
+        };
+        session.create(&placement.table(), &data_table_cfg(&cfg, data_nonlogged))?;
     } else {
-        mdb_catalog::COLLECTION_TABLE_CFG.to_string()
-    };
-    session.create(&placement.table(), &data_table_cfg(&cfg, data_nonlogged))?;
+        // The collection's own `storageEngine.wiredTiger.configString`,
+        // which overrides the defaults (measured 8.2.11; RM-802).
+        let cfg = mdb_catalog::user_collection_table_cfg(
+            clustered,
+            mdb_catalog::is_buckets_collection(coll),
+            coll_config,
+            !data_nonlogged,
+        );
+        create_user_configured_table(
+            session,
+            &placement.table(),
+            &data_table_cfg(&cfg, data_nonlogged),
+            Some(data_nonlogged),
+            "",
+        )?;
+    }
     // The `_id_` index's table, made with the collection as mongod makes it
     // (`formatVersion=8`: the RecordId is the value). `system.profile` has
     // no `_id` index, and a clustered collection's `_id` is its RecordId.
@@ -1410,6 +1429,27 @@ pub struct IndexRow {
     pub rid: RecordId,
     /// Where a read resumes after this entry.
     pub resume: Vec<u8>,
+}
+
+/// One entry as [`Storage::index_keys_page`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeyRow {
+    /// The KeyString of the entry's values with its end byte, no RecordId.
+    pub key: Vec<u8>,
+    /// The values, as the KeyString and its TypeBits hold them (a collated
+    /// index's strings are the collation's sort keys).
+    pub values: Vec<Bson>,
+    pub rid: RecordId,
+    /// The whole table key: where a read goes on from.
+    pub entry: Vec<u8>,
+}
+
+/// A page of an index's entries and the table they were read from, which
+/// tells an index from a later one of its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeysPage {
+    pub table: String,
+    pub keys: Vec<IndexKeyRow>,
 }
 
 /// A scanned document row: `(RecordId, blob)`. The RecordId is the doc-table
@@ -4478,13 +4518,10 @@ thread_local! {
     /// The rows the next write on this thread is known to match, each with
     /// the bytes it matched as (`with_matched_rows`).
     static MATCHED_ROWS: RefCell<HashMap<RecordId, Vec<u8>>> = RefCell::new(HashMap::new());
-    /// The batch size a multi-document delete on this thread removes its
-    /// documents in, each batch in reverse (`with_reversed_delete_batches`).
-    /// 0: in the order they were read.
-    static DELETE_BATCH: Cell<usize> = const { Cell::new(0) };
-    /// The `applyOps` group each document of a batched multi-delete belongs
-    /// to, by RecordId (only batches of two or more), for `local.oplog.rs`.
-    static DELETE_GROUPS: RefCell<HashMap<RecordId, i64>> = RefCell::new(HashMap::new());
+    /// Whether a multi-document delete on this thread removes each batch of
+    /// its documents in reverse (`with_reversed_delete_batches`), or in the
+    /// order they were read.
+    static REVERSED_DELETES: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -4709,20 +4746,20 @@ fn note_index_keys(inserted: Option<i64>, deleted: Option<i64>) {
     });
 }
 
-/// Run `f` with an unbounded delete outside a transaction removing its
-/// matches in batches of `batch`, each batch in reverse: mongod's batched
-/// multi-delete. It reads the documents in its plan's order, collects ten at
-/// a time and writes each batch as one `applyOps` holding them last-read
+/// Run `f` with an unbounded delete outside a transaction removing each
+/// batch of its matches in reverse: mongod's batched multi-delete. It reads
+/// the documents in its plan's order, collects them up to its targets
+/// ([`Storage::batched_delete_targets`]) and writes each batch as one `applyOps` holding them last-read
 /// first, so its oplog and change streams see `3, 2, 1` for a delete that
 /// read `1, 2, 3` (measured 8.2.11, RM-077). Restored on return.
-pub fn with_reversed_delete_batches<T>(batch: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(usize);
+pub fn with_reversed_delete_batches<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            DELETE_BATCH.with(|b| b.set(self.0));
+            REVERSED_DELETES.with(|b| b.set(self.0));
         }
     }
-    let _r = Restore(DELETE_BATCH.with(|b| b.replace(batch)));
+    let _r = Restore(REVERSED_DELETES.with(|b| b.replace(true)));
     f()
 }
 
@@ -5808,6 +5845,37 @@ struct BatchedDeletes {
     refetches_due_to_yield: AtomicI64,
 }
 
+/// mongod's `BatchedDeleteStageParams`: what ends a batch of a batched
+/// delete, each 0 for no limit. A statement reads them once, as it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedDeleteTargets {
+    /// `batchedDeletesTargetBatchTimeMS`: how long a batch deletes for
+    /// before it commits, the rest of it following in its own batch.
+    pub batch_time_ms: i64,
+    /// `batchedDeletesTargetBatchDocs`: the documents a batch stages.
+    pub batch_docs: i64,
+    /// `batchedDeletesTargetStagedDocBytes`: what the staged documents
+    /// hold in memory, [`STAGED_DOC_OVERHEAD_BYTES`] each included.
+    pub staged_doc_bytes: i64,
+}
+
+impl Default for BatchedDeleteTargets {
+    fn default() -> Self {
+        Self {
+            batch_time_ms: 5,
+            batch_docs: 10,
+            staged_doc_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
+/// What mongod's batched delete takes each delete, and the entry around
+/// them, to add to its `applyOps` beyond the `_id` elements: a batch stops
+/// before the delete that takes that estimate past 16 MiB. Measured on
+/// 8.2.11 to the byte (2026-11-30): two `_id` elements of 16776448 bytes
+/// together are one batch, of 16776449 two.
+const BATCHED_DELETE_OP_PADDING: usize = 256;
+
 /// `serverStatus.batchedDeletes`, as [`Storage::batched_deletes`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchedDeletesStatus {
@@ -6098,6 +6166,8 @@ pub struct Storage {
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
+    /// What ends its batches, as `setParameter` left it (RM-896).
+    batched_delete_targets: Mutex<BatchedDeleteTargets>,
     /// The replica set's election term (`local.replset.election`'s `term`),
     /// which every oplog entry carries as its `t`. mongod raises it at each
     /// election, one at every start of a one-member set (RM-735).
@@ -9206,6 +9276,7 @@ impl Storage {
             user_write_block: std::sync::RwLock::new(None),
             insert_groups: AtomicI64::new(0),
             batched_deletes: BatchedDeletes::default(),
+            batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
             initiated_now: AtomicBool::new(false),
             stepped_up: AtomicBool::new(false),
@@ -11651,6 +11722,20 @@ impl Storage {
 
     /// `plain`: `coll` is (or was) a plain view, whose document's write is
     /// logged as its DDL (RM-745).
+    /// Finish creating time-series collection `db.coll`, once its buckets
+    /// and their default index exist: write its `system.views` document,
+    /// logged (with `system.views`' own create when it makes it), as mongod
+    /// 8.2.11 logs a time-series create last (RM-740).
+    pub fn finish_time_series_create(&self, db: &str, coll: &str) -> Result<()> {
+        let _op = self.ddl_scope();
+        self.sync_system_views_logging(db, Some(coll))?;
+        let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
+        if self.collection_exists(db, &buckets)? {
+            self.catalog_write(|session| sync_catalog_entry(session, db, &buckets))?;
+        }
+        Ok(())
+    }
+
     fn after_view_ddl(&self, db: &str, coll: &str, plain: bool) -> Result<()> {
         self.sync_system_views_logging(db, plain.then_some(coll))?;
         let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
@@ -11675,9 +11760,9 @@ impl Storage {
 
     /// [`Self::sync_system_views`], logging the write of the plain view
     /// `logged`'s document (and the collection's create, when that write
-    /// makes it), as mongod logs a view's DDL (RM-745). Every other write
-    /// -- a time-series collection's document, a mend at open -- stays
-    /// unreplicated.
+    /// makes it), as mongod logs a view's DDL (RM-745) and a time-series
+    /// collection's create (RM-740). Every other write -- a mend at open --
+    /// stays unreplicated.
     fn sync_system_views_logging(&self, db: &str, logged: Option<&str>) -> Result<()> {
         let logged_id = logged.map(|name| Bson::String(format!("{db}.{name}")));
         let guard = |id: &Bson| (logged_id.as_ref() != Some(id)).then(unreplicated);
@@ -12560,6 +12645,7 @@ impl Storage {
         if plain_before {
             self.refuse_blocked_view_ddl(db)?;
         }
+        self.log_time_series_view_change(db, coll, opts)?;
         self.coll_mod_recording_inner(db, coll, opts, given)?;
         let options = {
             let session = self.conn.open_session()?;
@@ -12568,6 +12654,46 @@ impl Storage {
         if let Some(o) = options.filter(defines_view) {
             self.after_view_ddl(db, coll, is_plain_view(&o))?;
         }
+        Ok(())
+    }
+
+    /// A `collMod` that changes what a time-series collection's view
+    /// unpacks replaces its `system.views` document, logged before the
+    /// command, as on mongod 8.2.11 (RM-740). The registry follows with the
+    /// command; a crash between the two is mended at the next open.
+    fn log_time_series_view_change(&self, db: &str, coll: &str, opts: &Document) -> Result<()> {
+        use secantus_core::viewdefs::{view_definition, SYSTEM_VIEWS};
+        let before = {
+            let session = self.conn.open_session()?;
+            coll_options(&session, db, coll)?
+        };
+        let Some(before) = before.filter(|o| o.contains_key("timeseries")) else {
+            return Ok(());
+        };
+        let mut after = before.clone();
+        after.extend(opts.clone());
+        let Some(def) = view_definition(db, coll, &after) else {
+            return Ok(());
+        };
+        if view_definition(db, coll, &before).as_ref() == Some(&def)
+            || !self.collection_exists(db, SYSTEM_VIEWS)?
+        {
+            return Ok(());
+        }
+        self.refuse_blocked_view_ddl(db)?;
+        self.update_matching(
+            db,
+            SYSTEM_VIEWS,
+            &bson::doc! {"_id": format!("{db}.{coll}")},
+            &def,
+            false,
+            false,
+            &[],
+            &Vars::new(),
+            None,
+            None,
+            false,
+        )?;
         Ok(())
     }
 
@@ -12604,9 +12730,23 @@ impl Storage {
             // A view's `collMod` is logged as the update replacing its
             // `system.views` document (`after_view_ddl`; RM-745).
             if self.enable_oplog && !is_plain_view(&state_before) {
-                let ui = collection_uuid(session, db, coll)?;
+                // A time-series collection's is logged on its buckets, with
+                // the options mongod keeps for them (RM-740).
+                let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
+                let on_buckets = if state_before.contains_key("timeseries") {
+                    coll_options(session, db, &buckets)?.and_then(|own| {
+                        secantus_core::viewdefs::buckets_catalog_options(&own, &state_before)
+                    })
+                } else {
+                    None
+                };
+                let (logged, state_before) = match on_buckets {
+                    Some(options) => (buckets.as_str(), options),
+                    None => (coll, state_before),
+                };
+                let ui = collection_uuid(session, db, logged)?;
                 let mut o = Document::new();
-                o.insert("collMod", coll);
+                o.insert("collMod", logged);
                 // `indexOptions_old` is not part of the command: it is what an
                 // index's changed options were, kept in `o2` (mongod 8.2.11).
                 let mut index_old = None;
@@ -12765,7 +12905,7 @@ impl Storage {
         }
         let (db, coll) = (PRE_IMAGES_DB, PRE_IMAGES_COLL);
         if !collection_registered(session, db, coll)? {
-            ensure_collection_as(self, session, db, coll, true, "")?;
+            ensure_collection_as(self, session, db, coll, true, "", "")?;
             write_coll_options(session, db, coll, &bson::doc! {"clusteredIndex": true})?;
         }
         let doc_cur = open_doc_cursor(session, db, coll, Some("overwrite=false"))?;
@@ -16246,6 +16386,22 @@ impl Storage {
         }
     }
 
+    /// What ends a batch of a batched delete (RM-896).
+    pub fn batched_delete_targets(&self) -> BatchedDeleteTargets {
+        *self
+            .batched_delete_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Change what ends a batch of the batched deletes that start from now.
+    pub fn set_batched_delete_targets(&self, targets: BatchedDeleteTargets) {
+        *self
+            .batched_delete_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = targets;
+    }
+
     /// The TTL monitor's settings and counters, as `serverStatus` and
     /// `getParameter` report them.
     pub fn ttl_monitor(&self) -> TtlMonitorState {
@@ -16398,8 +16554,11 @@ impl Storage {
             self.refuse_blocked_view_ddl(db)?;
         }
         let created = self.create_collection_with_options_inner(db, coll, options)?;
-        if created && defines_view(options) {
-            self.after_view_ddl(db, coll, is_plain_view(options))?;
+        // A time-series collection's `system.views` document is written once
+        // its buckets and their index are (`finish_time_series_create`), as
+        // mongod logs it last (RM-740).
+        if created && is_plain_view(options) {
+            self.after_view_ddl(db, coll, true)?;
         }
         Ok(created)
     }
@@ -16440,6 +16599,8 @@ impl Storage {
                         .get_document("indexOptionDefaults")
                         .map(|d| mdb_catalog::wired_tiger_config_string(d.get("storageEngine")))
                         .unwrap_or_default(),
+                    // Its table is made from its own `configString` (RM-802).
+                    &mdb_catalog::wired_tiger_config_string(options.get("storageEngine")),
                 )?;
                 if !options.is_empty() {
                     // Persist before minting the UUID below — collection_uuid re-reads and
@@ -16459,19 +16620,23 @@ impl Storage {
                     }
                 }
                 // A view's create is logged as its `system.views` insert
-                // (`after_view_ddl`; RM-745).
-                if self.enable_oplog && !is_plain_view(options) {
-                    self.emit_create_oplog(&session, db, coll, options)?;
+                // (`after_view_ddl`; RM-745), and a time-series collection's
+                // as its buckets' `create`, with the options mongod keeps for
+                // them, and its view document's insert (mongod 8.2.11 logs
+                // nothing naming the collection itself; RM-740).
+                if self.enable_oplog && !defines_view(options) {
+                    let ts_options =
+                        match coll.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX) {
+                            Some(name) => coll_options(&session, db, name)?,
+                            None => None,
+                        };
+                    let logged = ts_options.as_ref().and_then(|ts| {
+                        secantus_core::viewdefs::buckets_catalog_options(options, ts)
+                    });
+                    self.emit_create_oplog(&session, db, coll, logged.as_ref().unwrap_or(options))?;
                 }
                 Ok(true)
             })
-        })
-        .inspect(|&created| {
-            // A plain view's logged `system.views` insert counts its own
-            // key (RM-745); a time-series definition's is unreplicated.
-            if created && defines_view(options) && !is_plain_view(options) {
-                note_index_keys(Some(1), None);
-            }
         })
     }
 
@@ -16487,44 +16652,98 @@ impl Storage {
             let session = self.conn.open_session()?;
             coll_options(&session, db, coll)?.filter(defines_view)
         };
-        if options.as_ref().is_some_and(is_plain_view) {
+        if options.is_some() {
             self.refuse_blocked_view_ddl(db)?;
         }
-        let existed = self.drop_collection_inner(db, coll)?;
+        let existed = match &options {
+            Some(o) if !is_plain_view(o) => self.drop_time_series(db, coll)?,
+            _ => self.drop_collection_inner(db, coll, None)?,
+        };
         if let (true, Some(o)) = (existed, options) {
             self.after_view_ddl(db, coll, is_plain_view(&o))?;
         }
         Ok(existed)
     }
 
-    fn drop_collection_inner(&self, db: &str, coll: &str) -> Result<bool> {
+    /// Drop time-series collection `db.coll` as mongod 8.2.11 logs it
+    /// (RM-740): its `system.views` document's delete, then its buckets'
+    /// drop, whose transaction also removes the collection's registry rows
+    /// (which mongod has none of). A crash between the two leaves the
+    /// collection whole, its document written again at the next open.
+    fn drop_time_series(&self, db: &str, coll: &str) -> Result<bool> {
+        let views = secantus_core::viewdefs::SYSTEM_VIEWS;
+        if self.collection_exists(db, views)? {
+            let id = bson::doc! {"_id": format!("{db}.{coll}")};
+            self.delete_matching(db, views, &id, 1, &Vars::new(), None)?;
+        }
+        let buckets = format!("{}{coll}", secantus_core::viewdefs::BUCKETS_PREFIX);
+        if self.collection_exists(db, &buckets)? {
+            // The delete above counted the definition's key (RM-363).
+            if self.drop_collection_inner(db, &buckets, Some(coll))? {
+                return Ok(true);
+            }
+        }
+        self.drop_collection_inner(db, coll, None)
+    }
+
+    /// Remove the registry rows of time-series collection `db.coll`, in its
+    /// buckets' drop.
+    fn remove_time_series_rows(&self, session: &Session, db: &str, coll: &str) -> Result<()> {
+        let c = session.open_cursor(COLL_TABLE, None)?;
+        c.set_key_ss(db, coll);
+        match c.search() {
+            Ok(()) => {
+                c.remove()?;
+                if self.in_user_txn() {
+                    undo_note_collection(db, coll, true);
+                }
+                note_coll_table_write(db, coll);
+            }
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.remove_index_registry_rows(session, db, coll)?;
+        self.unplace_collection(session, db, coll)
+    }
+
+    /// Drop `db.coll` and, with it, the registry rows of the time-series
+    /// collection `owner` whose buckets it is.
+    fn drop_collection_inner(&self, db: &str, coll: &str, owner: Option<&str>) -> Result<bool> {
         // An index build over it is aborted first, as mongod's drop does
         // (RM-187); the command layer asks before taking its locks, with
         // the same cause, so this only finds builds a caller below it left.
-        if !self.index_builds(Some(db), Some(coll)).is_empty() {
-            let uuid = self
-                .collection_uuid(db, coll)
-                .ok()
-                .and_then(|u| <[u8; 16]>::try_from(u.as_slice()).ok())
-                .map(|u| bson::uuid::Uuid::from_bytes(u).to_string())
-                .unwrap_or_default();
-            self.abort_index_builds_and_wait(
-                db,
-                Some(coll),
-                &IndexBuildAbort::new(
-                    276,
-                    "IndexBuildAborted",
-                    format!("Collection {db}.{coll}({uuid}) is being dropped"),
-                ),
-            );
+        for name in std::iter::once(coll).chain(owner) {
+            if !self.index_builds(Some(db), Some(name)).is_empty() {
+                let uuid = self
+                    .collection_uuid(db, name)
+                    .ok()
+                    .and_then(|u| <[u8; 16]>::try_from(u.as_slice()).ok())
+                    .map(|u| bson::uuid::Uuid::from_bytes(u).to_string())
+                    .unwrap_or_default();
+                self.abort_index_builds_and_wait(
+                    db,
+                    Some(name),
+                    &IndexBuildAbort::new(
+                        276,
+                        "IndexBuildAborted",
+                        format!("Collection {db}.{name}({uuid}) is being dropped"),
+                    ),
+                );
+            }
         }
         // Planner writes made here are released once they are visible.
         let _planner = PlannerScope::new();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // DDL excludes in-flight CRUD on this namespace (global first,
         // then the collection lock — see `lock`'s ordering rules).
-        let ns_lock = self.coll_lock(db, coll);
-        let _c = ns_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Both namespaces' locks in sorted order, as a rename takes them.
+        let mut names: Vec<&str> = std::iter::once(coll).chain(owner).collect();
+        names.sort_unstable();
+        let ns_locks: Vec<_> = names.iter().map(|c| self.coll_lock(db, c)).collect();
+        let _ns_guards: Vec<_> = ns_locks
+            .iter()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let _gen = self.ddl_generation_scope();
         if self.in_user_txn() {
             // Inside a user transaction the drop must join it atomically; the
@@ -16537,7 +16756,7 @@ impl Storage {
                     let options = coll_options(&session, db, coll)?;
                     defined.set(options.as_ref().is_some_and(defines_view));
                     let existed = options.is_some();
-                    let ui = if existed && self.enable_oplog {
+                    let ui = if existed && self.enable_oplog && !defined.get() {
                         Some(collection_uuid(&session, db, coll)?)
                     } else {
                         None
@@ -16556,6 +16775,9 @@ impl Storage {
                         Err(e) => return Err(e.into()),
                     }
                     self.unplace_collection(&session, db, coll)?;
+                    if let Some(owner) = owner {
+                        self.remove_time_series_rows(&session, db, owner)?;
+                    }
                     if let Some(ui) = ui {
                         self.emit_drop_oplog(&session, db, coll, &ui, records)?;
                     }
@@ -16578,18 +16800,20 @@ impl Storage {
         // leaves tables no placement names, which the next open drops
         // (`reconcile_idents`); a crash before it leaves the collection.
         // It writes the index catalog.
-        note_planner_write_of(db, coll);
-        let defined = Cell::new(false);
+        for name in &names {
+            note_planner_write_of(db, name);
+        }
         let existed = self.retry_write_conflicts("drop_collection", || {
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 let Some(options) = coll_options(&session, db, coll)? else {
                     return Ok(false);
                 };
-                defined.set(defines_view(&options) && !is_plain_view(&options));
                 // A view's drop is logged as its `system.views` delete
-                // (`after_view_ddl`), not as a command (RM-745).
-                let ui = if self.enable_oplog && !is_plain_view(&options) {
+                // (`after_view_ddl`), not as a command (RM-745), and a
+                // time-series collection's as that and its buckets' drop
+                // (`drop_time_series`; RM-740).
+                let ui = if self.enable_oplog && !defines_view(&options) {
                     Some(collection_uuid(&session, db, coll)?)
                 } else {
                     None
@@ -16611,6 +16835,9 @@ impl Storage {
                     0
                 };
                 self.unplace_collection(&session, db, coll)?;
+                if let Some(owner) = owner {
+                    self.remove_time_series_rows(&session, db, owner)?;
+                }
                 if let Some(ui) = ui {
                     self.emit_drop_oplog(&session, db, coll, &ui, records)?;
                 }
@@ -16620,10 +16847,9 @@ impl Storage {
         if !existed {
             return Ok(false);
         }
-        if defined.get() {
-            note_index_keys(None, Some(1));
+        for name in &names {
+            self.forget_record_ids(db, name);
         }
-        self.forget_record_ids(db, coll);
         Ok(true)
     }
 
@@ -16687,9 +16913,19 @@ impl Storage {
         // Planner writes made here are released once they are visible.
         let _planner = PlannerScope::new();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let colls = {
+        let (colls, order) = {
             let session = self.conn.open_session()?;
-            self.colls_of(&session, db)?
+            let colls = self.colls_of(&session, db)?;
+            // Views and time-series collections go last: they log no drop,
+            // and a crash part-way must not leave a time-series collection's
+            // buckets without its definition (RM-740).
+            let mut order = Vec::with_capacity(colls.len());
+            for c in &colls {
+                let defined = coll_options(&session, db, c)?.is_some_and(|o| defines_view(&o));
+                order.push((defined, c.clone()));
+            }
+            order.sort_by_key(|(defined, _)| *defined);
+            (colls, order)
         };
         // Every existing collection's write lock (sorted registry order), so
         // in-flight CRUD on the db drains before the purge. A collection
@@ -16710,14 +16946,18 @@ impl Storage {
         // and drop oplog entry commit or vanish together, so a crash
         // mid-dropDatabase leaves whole collections, never orphan rows.
         let in_user_txn = self.in_user_txn();
-        for c in &colls {
+        for (_, c) in &order {
             if in_user_txn {
                 // Joins the user transaction atomically; its dirty-budget
                 // guard bounds the size (same reasoning as drop_collection).
                 self.retry_write_conflicts("drop_database", || {
                     let session = self.op_session()?;
                     self.with_statement_txn(&session, || {
-                        let ui = if self.enable_oplog {
+                        // A view or time-series collection has no drop entry of its
+                        // own on mongod 8.2.11 (RM-740).
+                        let defined =
+                            coll_options(&session, db, c)?.is_some_and(|o| defines_view(&o));
+                        let ui = if self.enable_oplog && !defined {
                             Some(collection_uuid(&session, db, c)?)
                         } else {
                             None
@@ -16751,7 +16991,10 @@ impl Storage {
             self.retry_write_conflicts("drop_database", || {
                 let session = self.op_session()?;
                 self.with_statement_txn(&session, || {
-                    let ui = if self.enable_oplog {
+                    // A view or time-series collection has no drop entry of its
+                    // own on mongod 8.2.11 (RM-740).
+                    let defined = coll_options(&session, db, c)?.is_some_and(|o| defines_view(&o));
+                    let ui = if self.enable_oplog && !defined {
                         Some(collection_uuid(&session, db, c)?)
                     } else {
                         None
@@ -18271,7 +18514,11 @@ impl Storage {
         // Oplog: a DDL `op: "c"` `createIndexes` entry so a `showExpandedEvents`
         // change stream surfaces a `createIndexes` event (the projector reads
         // `o.createIndexes` + `o.indexes[].{v,key,name}`).
-        if self.enable_oplog && logged {
+        // A time-series collection's own index is logged as its buckets'
+        // (mongod 8.2.11 logs nothing naming the collection; RM-740).
+        let time_series =
+            coll_options(session, db, coll)?.is_some_and(|o| o.contains_key("timeseries"));
+        if self.enable_oplog && logged && !time_series {
             let ui = collection_uuid(session, db, coll)?;
             // The spec as the catalog lists it: `v`, `unique`, `hidden`,
             // `prepareUnique`, `key`, `name`, then the rest (RM-734).
@@ -21382,6 +21629,92 @@ impl Storage {
         Ok(out)
     }
 
+    /// Up to `max` entries of index `name` (`_id_` too) as its table holds
+    /// them, from the first at or after the table key `from`, or the first
+    /// after it when `past`: what `dbCheck`'s `extraIndexKeysCheck` reads.
+    /// `None` when there is no such index, which a scan's end is not.
+    pub fn index_keys_page(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        from: &[u8],
+        past: bool,
+        max: usize,
+    ) -> Result<Option<IndexKeysPage>> {
+        let session = self.op_session()?;
+        let read = || -> Result<IndexKeysPage> {
+            let table = index_ident(&session, db, coll, name)?.ok_or_else(index_gone)?;
+            let cur = open_index_cursor(&session, db, coll, name, None)?;
+            let is_id = name == ID_INDEX_NAME;
+            let shape = if is_id {
+                self.id_shape(&session, db, coll)?
+            } else {
+                self.index_shape(&session, db, coll, name)?
+            };
+            let mut keys = Vec::with_capacity(max.min(1024));
+            let mut more = max > 0 && seek_ge(&cur, from)?;
+            if more && past && cur.with_key_u(|k| k == from)? {
+                more = cur.next()?;
+            }
+            while more && keys.len() < max {
+                let entry = cur.get_key_u()?;
+                let value = cur.get_value_u()?;
+                let (key, values, rid) = if is_id {
+                    let (id, rid) = shape.decode_id(&entry, &value)?;
+                    (entry.clone(), vec![id], RecordId::Long(rid))
+                } else {
+                    let (values, rid) = shape.decode(&entry, &value)?;
+                    let clustered = matches!(rid, RecordId::Bytes(_));
+                    let key = ixkeys::entry_prefix(&entry, clustered).ok_or_else(|| {
+                        StorageError::Internal("an index entry has no RecordId".into())
+                    })?;
+                    (key.to_vec(), values, rid)
+                };
+                keys.push(IndexKeyRow {
+                    key,
+                    values,
+                    rid,
+                    entry,
+                });
+                more = cur.next()?;
+            }
+            Ok(IndexKeysPage { table, keys })
+        };
+        match read() {
+            Ok(page) => Ok(Some(page)),
+            Err(StorageError::Wt(e)) if e.code == SNAPSHOT_UNAVAILABLE => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the document `blob` at `rid` gives index `name` the table key
+    /// `entry`, by the enumeration every write makes
+    /// ([`Self::packed_entry_keys`]). `None` when there is no such index.
+    pub fn record_gives_index_key(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        rid: &RecordId,
+        blob: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<bool>> {
+        let session = self.op_session()?;
+        let doc = decode_doc(blob)?;
+        if name == ID_INDEX_NAME {
+            let id = doc.get("_id").cloned().unwrap_or(Bson::Null);
+            let key = self.id_shape(&session, db, coll)?.id_key(&id)?;
+            return Ok(Some(key == entry));
+        }
+        let descs = self.index_descs_cached(&session, db, coll)?;
+        let Some(desc) = descs.iter().find(|d| d.name == name) else {
+            return Ok(None);
+        };
+        let keys = self.packed_entry_keys(&doc, desc, rid)?;
+        Ok(Some(keys.iter().any(|k| k.key == entry)))
+    }
+
     /// Position `cur` (on an index table) at the last entry whose key is at
     /// or before `seed`; whether there is one.
     fn seek_le(cur: &Cursor, seed: &[u8]) -> Result<bool> {
@@ -22417,6 +22750,33 @@ impl Storage {
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// A table's statistics as WiredTiger's `statistics:<uri>` cursor lists
+    /// them, opened with `statistics=(fast)` as mongod's `collStats` opens
+    /// it: each one's description and value, in the engine's order.
+    pub fn table_statistics(&self, uri: &str) -> Result<Vec<(String, i64)>> {
+        let session = self.conn.open_session()?;
+        let cursor =
+            session.open_cursor(&format!("statistics:{uri}"), Some("statistics=(fast)"))?;
+        let mut stats = Vec::new();
+        while cursor.next()? {
+            stats.push(cursor.get_value_stat()?);
+        }
+        // The same counter under the category mongod 8.2's WiredTiger lists
+        // it in: 7.0 files it under "transaction", 12.0 under "checkpoint".
+        // The entries are in description order, so it moves with its name.
+        const OLD: &str = "transaction: checkpoint has acquired a snapshot for its transaction";
+        const NEW: &str = "checkpoint: checkpoint has acquired a snapshot for its transaction";
+        if let Some(from) = stats.iter().position(|(d, _)| d == OLD) {
+            let (_, value) = stats.remove(from);
+            let at = stats
+                .iter()
+                .position(|(d, _)| d.as_str() > NEW)
+                .unwrap_or(stats.len());
+            stats.insert(at, (NEW.to_string(), value));
+        }
+        Ok(stats)
     }
 
     /// How many documents the collection holds, when no more than `cap`;
@@ -24223,7 +24583,19 @@ impl Storage {
             let session = self.op_session()?;
             pre_post_images_enabled(&session, db, coll)?
         };
-        let batch_docs: usize = if per_document { 1 } else { 10 };
+        let targets = self.batched_delete_targets();
+        // As a read takes them: no document limit is 0, no byte limit the
+        // largest there is.
+        let (batch_docs, batch_bytes) = if per_document {
+            (1, usize::MAX)
+        } else {
+            let limit = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
+            let bytes = match limit(targets.staged_doc_bytes) {
+                0 => usize::MAX,
+                n => n,
+            };
+            (limit(targets.batch_docs), bytes)
+        };
         // mongod's batched delete stages a document in one `work()` call and
         // deletes the batch in a later one, unless the document fills it.
         // Its executor may yield before each call, which abandons the
@@ -24235,16 +24607,9 @@ impl Storage {
         // records pre-images deletes each document in the call that staged
         // it, and tests it once.
         let batched = !per_document;
-        const BATCH_BYTES: usize = 2 * 1024 * 1024;
-        // Each batch of two or more is one `applyOps` entry on mongod.
-        struct ClearGroups;
-        impl Drop for ClearGroups {
-            fn drop(&mut self) {
-                DELETE_GROUPS.with(|g| g.borrow_mut().clear());
-            }
-        }
-        let _clear = ClearGroups;
-        let reversed = DELETE_BATCH.with(Cell::get) > 0;
+        let batch_time = (batched && targets.batch_time_ms > 0)
+            .then(|| Duration::from_millis(targets.batch_time_ms as u64));
+        let reversed = REVERSED_DELETES.with(Cell::get);
         let mut deleted = 0usize;
         // Delete one staged batch, in bounded chunks: last-read first when
         // the caller asked for mongod's order. A chunk commits what it did
@@ -24270,20 +24635,11 @@ impl Storage {
                 .collect();
             if reversed {
                 batch.reverse();
-                if batch.len() > 1 {
-                    let id = self.insert_groups.fetch_add(1, Ordering::Relaxed);
-                    DELETE_GROUPS.with(|g| {
-                        let mut g = g.borrow_mut();
-                        for (rid, _, _) in &batch {
-                            g.insert(rid.clone(), id);
-                        }
-                    });
-                }
             }
             let mut idx = 0usize;
             while idx < batch.len() {
-                // A batch split by its time target resumes in a later
-                // `work()` call, before which the executor may yield.
+                // A batch split by its time target or its entry's size
+                // resumes in a later `work()` call, before which the executor may yield.
                 if idx > 0 && batched {
                     deadline::yield_point().map_err(|_| StorageError::MaxTimeExpired)?;
                 }
@@ -24301,6 +24657,8 @@ impl Storage {
                                 let_vars,
                                 coll_opt,
                                 batched,
+                                batch_time,
+                                reversed,
                             )
                         })
                     })?;
@@ -24325,7 +24683,7 @@ impl Storage {
             // The plan's read, a staged batch at a time, each deleted before
             // the next is read.
             Some(mut source) => loop {
-                let pulled = source.pull(batch_docs, BATCH_BYTES, batched);
+                let pulled = source.pull(batch_docs, batch_bytes, batched);
                 if pulled.stopped {
                     scan_error = Some(StorageError::MaxTimeExpired);
                     break;
@@ -24396,9 +24754,11 @@ impl Storage {
                         }
                         match write_matches(&recordid, &blob, filter, let_vars, coll_opt) {
                             Ok(true) => {
-                                staged_bytes += blob.len();
+                                staged_bytes += blob.len() + STAGED_DOC_OVERHEAD_BYTES as usize;
                                 staged.push((recordid, blob, deadline::yields()));
-                                if staged.len() >= batch_docs || staged_bytes >= BATCH_BYTES {
+                                if (batch_docs > 0 && staged.len() >= batch_docs)
+                                    || staged_bytes >= batch_bytes
+                                {
                                     delete_batch(std::mem::take(&mut staged))?;
                                     staged_bytes = 0;
                                 }
@@ -24434,6 +24794,10 @@ impl Storage {
     /// staged each (it is tested again). Returns `(consumed, deleted, stopped)`:
     /// `stopped` is the error a document another writer changed met when
     /// it was tested again, which ends the delete after this chunk commits.
+    ///
+    /// A `batched` chunk ends where mongod's `_deleteBatch` does: after
+    /// `batch_time`, or before its `applyOps` would be too big. `grouped`:
+    /// what it deleted is logged as one `applyOps`, unless `rids` is one.
     #[allow(clippy::too_many_arguments)]
     fn delete_chunk_txn(
         &self,
@@ -24445,11 +24809,9 @@ impl Storage {
         let_vars: &Vars,
         coll_opt: Option<&Collation>,
         batched: bool,
+        batch_time: Option<Duration>,
+        grouped: bool,
     ) -> Result<(usize, usize, Option<StorageError>)> {
-        // mongod's `BatchedDeleteStage::_deleteBatch` stops a batch once it
-        // has run `batchedDeletesTargetBatchTimeMS` (5 ms), commits what it
-        // deleted and finishes the rest in its next `work()` call (RM-609).
-        const TARGET_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(5);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -24473,16 +24835,23 @@ impl Storage {
         let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
         let mut stopped = None;
         let cur = open_doc_cursor(session, db, coll, None)?;
+        // The estimated size of the batch's `applyOps`.
+        let mut apply_ops_bytes = BATCHED_DELETE_OP_PADDING;
         // The batch's clock starts at its first delete, as mongod's
         // `batchTimer` does: what is looked up above, mongod looks up once
         // as it builds the stage, not in each batch's time.
         let started = std::time::Instant::now();
         for (recordid, scanned, yielded) in rids {
             let recordid = recordid.clone();
-            if deleted >= WRITE_CHUNK_MAX_DOCS || chunk_bytes >= WRITE_CHUNK_MAX_BYTES {
+            // mongod bounds a batch by its targets alone.
+            if !batched && (deleted >= WRITE_CHUNK_MAX_DOCS || chunk_bytes >= WRITE_CHUNK_MAX_BYTES)
+            {
                 break;
             }
-            if batched && consumed > 0 && started.elapsed() >= TARGET_BATCH_TIME {
+            // mongod's `BatchedDeleteStage::_deleteBatch` stops a batch once
+            // it has run its target time, commits what it deleted and
+            // finishes the rest in its next `work()` call (RM-609).
+            if consumed > 0 && batch_time.is_some_and(|t| started.elapsed() >= t) {
                 break;
             }
             consumed += 1;
@@ -24517,6 +24886,16 @@ impl Storage {
                 }
             }
             let doc = decode_doc(&blob)?;
+            let id_doc = encode_id_doc(&doc.get("_id").cloned().unwrap_or(Bson::Null))?;
+            if batched {
+                // The `_id` element: its document less the length and the
+                // terminator.
+                apply_ops_bytes += BATCHED_DELETE_OP_PADDING + id_doc.len().saturating_sub(5);
+                if deleted > 0 && apply_ops_bytes > MAX_BSON_OBJECT_SIZE {
+                    consumed -= 1;
+                    break;
+                }
+            }
             // Doc row first, entries after — see prune_ttl for the lock-free
             // reader ordering rationale.
             cur.reset()?;
@@ -24542,13 +24921,7 @@ impl Storage {
             // with the doc size (each removal dirties an entry page).
             chunk_bytes += blob.len();
             if oplog_on {
-                let id_doc = encode_id_doc(&doc.get("_id").cloned().unwrap_or(Bson::Null))?;
-                let mut entry = Self::oplog_entry_crud("d", &ns, ui.as_deref(), &id_doc, &id_doc)?;
-                if let Some(g) = DELETE_GROUPS.with(|g| g.borrow().get(&recordid).copied()) {
-                    let mut bg = bson::RawDocumentBuf::new();
-                    bg.append("g", g);
-                    entry.append("bg", bg);
-                }
+                let entry = Self::oplog_entry_crud("d", &ns, ui.as_deref(), &id_doc, &id_doc)?;
                 oplog_entries.push(OplogEntry::Raw(entry));
                 pre_images.push(if preimages_on {
                     chunk_bytes += blob.len();
@@ -24556,6 +24929,19 @@ impl Storage {
                 } else {
                     None
                 });
+            }
+        }
+        // mongod groups a batch's deletes into one `applyOps` when it starts
+        // with more than one document staged, even if it is then cut after
+        // one; a document staged alone is a plain delete (8.2.11, 2026-11-30).
+        if grouped && rids.len() > 1 {
+            let id = self.insert_groups.fetch_add(1, Ordering::Relaxed);
+            for entry in &mut oplog_entries {
+                if let OplogEntry::Raw(entry) = entry {
+                    let mut bg = bson::RawDocumentBuf::new();
+                    bg.append("g", id);
+                    entry.append("bg", bg);
+                }
             }
         }
         if oplog_on && !oplog_entries.is_empty() {
@@ -27335,7 +27721,7 @@ fn spec_order_of(payload: &Document, name: &str) -> Vec<Bson> {
 /// Register the collection if it is not registered, answering whether it was
 /// created here.
 fn ensure_collection(store: &Storage, session: &Session, db: &str, coll: &str) -> Result<bool> {
-    ensure_collection_as(store, session, db, coll, false, "")
+    ensure_collection_as(store, session, db, coll, false, "", "")
 }
 
 /// [`ensure_collection`] for a collection that is `clustered` when it has to
@@ -27348,6 +27734,7 @@ fn ensure_collection_as(
     coll: &str,
     clustered: bool,
     index_defaults: &str,
+    coll_config: &str,
 ) -> Result<bool> {
     // mongod logs the tables of its unreplicated `local` collections whatever
     // the rest are (measured 8.2.11), `local.replset.minvalid` excepted.
@@ -27372,8 +27759,14 @@ fn ensure_collection_as(
             handle.wrote_registry = true;
             // Its documents' table is made now (a table is not part of any
             // transaction); the commit records where it is.
-            let placement =
-                place_new_collection(session, coll, data_nonlogged, clustered, index_defaults)?;
+            let placement = place_new_collection(
+                session,
+                coll,
+                data_nonlogged,
+                clustered,
+                index_defaults,
+                coll_config,
+            )?;
             handle
                 .deferred_placements
                 .insert((db.to_string(), coll.to_string()), placement);
@@ -27392,8 +27785,14 @@ fn ensure_collection_as(
             note_coll_table_write(db, coll);
             // The collection's own documents table, as mongod makes it, and
             // its `_mdb_catalog` row, in this transaction.
-            let placement =
-                place_new_collection(session, coll, data_nonlogged, clustered, index_defaults)?;
+            let placement = place_new_collection(
+                session,
+                coll,
+                data_nonlogged,
+                clustered,
+                index_defaults,
+                coll_config,
+            )?;
             mdb_catalog::write_placement(session, db, coll, &placement)?;
             // Its tables are not part of the transaction: one that rolls back
             // leaves them unlisted, and they go once nothing reads them.

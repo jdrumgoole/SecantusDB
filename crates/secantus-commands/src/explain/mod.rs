@@ -196,6 +196,11 @@ fn hint_refusal(ns: &str, s: &Shape) -> CommandError {
 
 /// mongod's planner error for `s`, as it prints the query it was asked.
 fn planner_error(ns: &str, s: &Shape, reason: &str) -> String {
+    with_canonical(ns, s, |query| query.planner_error(reason))
+}
+
+/// What `print` makes of the query `s` asks of `ns`, as mongod prints it.
+fn with_canonical(ns: &str, s: &Shape, print: impl Fn(&CanonicalQuery) -> String) -> String {
     let simple = doc! {"locale": "simple"};
     let named = s.options.get_document("collation").ok();
     let query = CanonicalQuery {
@@ -210,11 +215,9 @@ fn planner_error(ns: &str, s: &Shape, reason: &str) -> String {
         } else {
             named
         },
-        batch_size: (!s.pipeline)
-            .then(|| s.options.get("batchSize").and_then(crate::util::as_i64))
-            .flatten(),
+        batch_size: s.batch_size,
     };
-    query.planner_error(reason)
+    print(&query)
 }
 
 fn resolve_hint(hint: Option<&Bson>, catalog: &[Arc<IndexInfo>]) -> Result<Hint, CommandError> {
@@ -528,11 +531,29 @@ fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets
     Some(UnionScan {
         index: index.name.clone(),
         bounds,
-        filters: [ix.filter.clone(), own, top]
-            .into_iter()
-            .flatten()
-            .collect(),
+        contiguous: exec::contiguous(&ix.bounds),
+        seeks: seeked_apart(&ix.bounds),
+        key_filter: ix.filter.clone(),
+        filters: [own, top].into_iter().flatten().collect(),
     })
+}
+
+/// Whether mongod's slot-based engine seeks each interval of `bounds` on
+/// its own, examining no key between them: points, then at most one range,
+/// then fields with no bounds, at most [`MAX_SEEKS`] in all.
+fn seeked_apart(bounds: &[Vec<bounds::Interval>]) -> bool {
+    let points = bounds
+        .iter()
+        .take_while(|list| list.iter().all(bounds::Interval::is_point))
+        .count();
+    let ranged = bounds[points..].split_first().is_none_or(|(one, rest)| {
+        one.len() == 1 && rest.iter().all(|l| matches!(&l[..], [i] if i.is_all()))
+    });
+    ranged
+        && bounds[..points]
+            .iter()
+            .try_fold(1_usize, |n, list| n.checked_mul(list.len()))
+            .is_some_and(|n| n <= MAX_SEEKS)
 }
 
 /// How a bucket read goes through the plan `node`.
@@ -665,7 +686,15 @@ pub(crate) fn sbe_pushdown(
     // with nothing pushed after it (RM-542).
     let try_sbe_engine =
         crate::query_settings::framework() == Some(crate::query_settings::Framework::Sbe);
-    secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine)
+    let stages: Vec<Document> = hoisted
+        .iter()
+        .filter_map(|s| s.as_document().cloned())
+        .collect();
+    let takes_exclusion = stages
+        .iter()
+        .position(shape::is_exclusion_stage)
+        .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
+    secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
 }
 
 /// Whether the read uses the collection's own collation.
@@ -1025,6 +1054,7 @@ impl plan::Whole for Held<'_> {
             }
         };
         Some(plan::Docs {
+            vars: None,
             docs: std::borrow::Cow::Borrowed(docs),
             known: None,
             collation: self.collation,
@@ -1057,6 +1087,21 @@ fn plan_for(
         ));
     }
     let storage = ctx.storage()?;
+    // Refused before any plan, the express ones included, and before the
+    // hint is looked up, as the `find` itself is (RM-823).
+    if s.tailable
+        && !storage
+            .collection_is_capped(&ctx.db_name, &s.coll)
+            .map_err(command_error)?
+    {
+        return Err(err(
+            2,
+            "BadValue",
+            with_canonical(&ns, s, |query| {
+                query.query_error("tailable cursor requested on non capped collection")
+            }),
+        ));
+    }
     let implies = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
     let hint = resolve_hint(s.hint.as_ref(), &t.catalog).map_err(|e| {
         if e.code == 2 {
@@ -1165,7 +1210,7 @@ fn plan_for(
         }),
         return_key: s.return_key,
         show_record_id: s.show_record_id,
-        batch_size: s.batch_size,
+        batch_size: s.batch_size.is_some(),
         keys_only: false,
         wanted: None,
         sbe,
@@ -2674,20 +2719,26 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // a group that reads no field counts its keys (RM-072).
             // A fetch with a filter of its own is planned the same way
             // whether or not other plans were tried (RM-695).
-            let seek = (front.lookups.is_empty() && s.skip == 0 && s.limit == 0)
-                .then(|| {
-                    (tried.len() <= 1)
-                        .then(|| count_seek(&plan))
-                        .flatten()
-                        .or_else(|| fetch_seek(&plan))
-                })
-                .flatten();
+            // Under a `$lookup` the query is fetched as a `find`'s is, its
+            // paging with it (RM-827).
+            let seek = if !front.lookups.is_empty() {
+                // So is one an index sorts; a blocking sort is no `FETCH`.
+                find_fetch_seek(&plan)
+            } else if s.skip == 0 && s.limit == 0 {
+                (tried.len() <= 1)
+                    .then(|| count_seek(&plan))
+                    .flatten()
+                    .or_else(|| fetch_seek(&plan))
+            } else {
+                None
+            };
             // A fetch's filter is what the index left of the query (RM-695).
+            // It is parsed already: parsing it again would reorder its clauses.
             let filter = match &seek {
                 Some(sk) => sk
                     .fetch_filter
                     .as_ref()
-                    .and_then(|f| sbe::Filter::parse_find(&parsed::parsed_query(f), f)),
+                    .and_then(|f| sbe::Filter::parse_find(f, f)),
                 None => match &range {
                     Some((_, None)) => None,
                     Some((_, Some(left))) => sbe::Filter::parse_find(&parsed, left),
@@ -2705,6 +2756,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 range: range.map(|(r, _)| r),
             };
             let filtered = s.filter.is_empty() || left_empty || on.filter.is_some();
+            // `fetch_scan` declines a fetch's filter it has no program for.
+            let sought = on.seek.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             let last = front.tail.is_empty() && s.rest.len() == front.pushed;
             if front.lookups.is_empty() {
@@ -2715,25 +2768,53 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         ((forward_scan || on.range.is_some()) && filtered) || on.seek.is_some()
                     })
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
-            } else if (forward_scan || sorted_scan(s, &plan).is_some()) && filtered {
+            } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
                 let sort = sorted_scan(s, &plan);
-                t.docs(storage)
-                    .ok()
-                    .and_then(|local| {
+                // A `$project` in front, not the fields later stages read.
+                let projection = s
+                    .projection
+                    .as_ref()
+                    .filter(|p| s.projection_stage.is_some() && !p.is_empty())
+                    .map(dotted_projection)
+                    .map(|mut p| {
+                        // SBE names only the fields an exclusion drops.
+                        if secantus_core::sbe::is_exclusion(&p) && p.get_bool("_id") == Ok(true) {
+                            p.remove("_id");
+                        }
+                        p
+                    });
+                let projection = projection.as_ref();
+                // mongod leaves one that computes a field to the pipeline
+                // behind a skip or limit, and the `$lookup` with it.
+                let computes =
+                    projection.is_some_and(|p| p.values().any(|v| !matches!(v, Bson::Boolean(_))));
+                if computes && (s.skip > 0 || s.limit > 0) {
+                    None
+                } else {
+                    t.docs(storage).ok().and_then(|local| {
                         let disk =
                             !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
-                        lookup_joins(ctx, &front.lookups, local, disk, collation.as_ref())
-                    })
-                    .and_then(|joins| {
-                        sbe::lookup_plan(
-                            &uuid,
-                            &on,
-                            &joins,
-                            last,
+                        lookup_joins(
+                            ctx,
+                            &front.lookups,
+                            local,
+                            disk,
                             collation.as_ref(),
-                            sort.as_deref(),
+                            projection,
                         )
                     })
+                }
+                .and_then(|joins| {
+                    sbe::lookup_plan(
+                        &uuid,
+                        &on,
+                        &joins,
+                        last,
+                        collation.as_ref(),
+                        sort.as_deref(),
+                        projection,
+                    )
+                })
             } else {
                 None
             }
@@ -2807,28 +2888,45 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     )
                 );
             let scan = scan || sort_scan;
-            let simple = (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan)
-                && s.hint.is_none()
-                && collation.is_none()
-                && s.min_max.is_none()
-                && !s.return_key
-                && !s.show_record_id;
-            // An index-served `find` with no sort or projection (RM-543):
-            // the `nlj` of a `FETCH` over an `IXSCAN`, its filter what the
-            // index left of the query, under its skip and limit.
-            let seek = (own_read
-                && sorted.is_none()
-                && s.projection.as_ref().is_none_or(Document::is_empty))
-            .then(|| find_fetch_seek(&plan))
-            .flatten();
+            // An index-served `find` (RM-543): the `nlj` of a `FETCH` over
+            // an `IXSCAN`, its filter what the index left of the query,
+            // under its skip and limit, its projection, and its sort when
+            // the index does not give one (a blocking `SORT`).
+            let sort_seek = sorted.as_ref().and_then(|_| match plan.without_paging() {
+                Node::Sort {
+                    on_keys: false,
+                    keeps_metadata: false,
+                    input,
+                    ..
+                } => find_fetch_seek(input),
+                _ => None,
+            });
+            let sort_scan = sort_scan || sort_seek.is_some();
+            // One whose projection the index covers fetches nothing.
+            let covered = own_read.then(|| find_covered_seek(&plan)).flatten();
+            let is_covered = covered.is_some();
+            let seek = covered.or_else(|| {
+                own_read
+                    .then(|| sort_seek.or_else(|| find_fetch_seek(&plan)))
+                    .flatten()
+            });
+            let simple =
+                (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan || seek.is_some())
+                    && s.hint.is_none()
+                    && collation.is_none()
+                    && s.min_max.is_none()
+                    && !s.return_key
+                    && !s.show_record_id;
             let scan = scan || seek.is_some();
             let parsed = parsed::parsed_query(&s.filter);
+            // What the index left is parsed already: parsing it again would
+            // reorder its clauses (measured 8.2.11, 2026-11-30).
             let left = match &seek {
                 Some(sk) => sk.fetch_filter.clone(),
                 None => Some(s.filter.clone()),
             };
             let filter = match &left {
-                Some(f) if seek.is_some() => sbe::Filter::parse_find(&parsed::parsed_query(f), f),
+                Some(f) if seek.is_some() => sbe::Filter::parse_find(f, f),
                 Some(f) => sbe::Filter::parse_find(&parsed, f),
                 None => None,
             };
@@ -2848,6 +2946,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 [] if sort_scan => {
                     sbe::sorted_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
                 }
+                [] if is_covered => sbe::covered_plan(&uuid, &on, s.projection.as_ref()?),
                 [] if own_read => sbe::find_plan(&uuid, &on, s.projection.as_ref()),
                 _ if projected => None,
                 [] => sbe::find_plan(&uuid, &on, None),
@@ -2883,6 +2982,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             _ => (true, false, false),
         };
         let env = exec::Env {
+            vars: None,
             docs: all,
             collation: collation.as_ref(),
             skip: s.skip,
@@ -3069,22 +3169,30 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     index_seek(ix, described, None, false)
 }
 
-/// A single-field index's eligibility for an `ixseek`: a forward scan of
-/// one interval of a plain index on a top-level field that is not
-/// multikey, sparse or partial and has no collation or index filter.
+/// A single-field index's eligibility for an `ixseek` that nothing is
+/// fetched by or a group reads: [`fetchable`], a forward scan, and an
+/// index that is not multikey.
 fn seekable(ix: &node::IxScan) -> bool {
+    fetchable(ix) && !ix.backward && !ix.index.is_multikey() && ix.index.fields().len() == 1
+}
+
+/// An index scan's eligibility for an `ixseek` under a `FETCH`: a scan by
+/// bounds of a plain index on top-level fields that is not sparse or
+/// partial and has no collation or index filter.
+fn fetchable(ix: &node::IxScan) -> bool {
     let index = &ix.index;
     !(ix.filter.is_some()
-        || ix.backward
         || ix.no_bounds
         || !index.plain
-        || index.is_multikey()
         || index.sparse
         || index.partial.is_some()
         || index.collation.is_some()
-        || index.fields().len() != 1
-        || index.fields()[0].0.contains('.'))
+        || index.fields().iter().any(|(f, _)| f.contains('.')))
 }
+
+/// The most intervals mongod 8.2.11 seeks one by one; past it, the scan
+/// is an `ixscan_generic` (measured: 1,000 points and 1,001).
+const MAX_SEEKS: usize = 1000;
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a group that
 /// reads no field when the fetch has a filter of its own (RM-695): an
@@ -3112,7 +3220,8 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
 /// `queryFramework: "sbe"` (RM-543), with or without a filter of its own:
-/// the `nlj` of [`fetch_seek`], over the indexes [`count_seek`] serves.
+/// the `nlj` of [`fetch_seek`]; also over a compound or multikey index,
+/// and read backward (RM-827).
 ///
 /// A skip with no filter over it is planned under the `FETCH`, over the
 /// `IXSCAN` (`skip_under`); a limit, and a skip under a filtered `FETCH`,
@@ -3129,13 +3238,47 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         },
         _ => return None,
     };
-    if !seekable(ix) {
+    if !fetchable(ix) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
     let mut seek = index_seek(ix, described, filter.clone(), true)?;
     seek.skip_under = Some(skip_under);
+    Some(seek)
+}
+
+/// The `IXSCAN` of a `find` whose projection it covers (RM-543), with no
+/// filter of its own: the projection directly over it, or over the skip
+/// over it, under the limit. A blocking sort is not built here.
+fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
+    let plan = match plan {
+        Node::Limit(_, input) => input,
+        plan => plan,
+    };
+    let Node::Projection {
+        name: "PROJECTION_COVERED",
+        input,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let input = match &**input {
+        Node::Skip(_, input) => input,
+        _ => input,
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !fetchable(ix) || ix.index.is_multikey() {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    // As under a fetch, the intervals may be several.
+    let mut seek = index_seek(ix, described, None, true)?;
+    seek.fetched = false;
     Some(seek)
 }
 
@@ -3148,57 +3291,120 @@ fn index_seek(
     fetched: bool,
 ) -> Option<sbe::Seek> {
     let index = &ix.index;
-    let [(field, dir)] = index.fields()[..] else {
-        return None;
-    };
-    let [list] = &ix.bounds[..] else {
-        return None;
-    };
-    if list.is_empty() || (!fetched && list.len() != 1) {
+    let fields = index.fields();
+    if fields.len() != ix.bounds.len() || ix.bounds.iter().any(Vec::is_empty) {
         return None;
     }
-    // Several intervals are seeked one by one only when each is a point
-    // (`{$in: [1, 2]}`); one that is a range (`$ne`, `$nin`, an `$or` of
-    // `$gt` and an equality) makes mongod 8.2.11 build an
-    // `ixscan_generic` over the bounds instead, not built here (RM-831).
-    if list.len() > 1 && !list.iter().all(|i| i.lo_incl && i.hi_incl && i.lo == i.hi) {
+    // Several intervals are seeked one by one only when the bounds are
+    // points, then at most one range, then fields with no bounds
+    // (`{$in: [1, 2]}`, and `{a: 1, b: {$gt: 1}}`); any others (`$ne`,
+    // `$nin`, a range on two fields) make mongod 8.2.11 build an
+    // `ixscan_generic` over them, not built here (RM-831).
+    let points = ix
+        .bounds
+        .iter()
+        .take_while(|list| list.iter().all(bounds::Interval::is_point))
+        .count();
+    let range = match ix.bounds[points..].split_first() {
+        None => None,
+        Some((list, rest)) => {
+            let [one] = &list[..] else { return None };
+            if !rest.iter().all(|l| matches!(&l[..], [i] if i.is_all())) {
+                return None;
+            }
+            Some(one)
+        }
+    };
+    let seeks = ix.bounds[..points]
+        .iter()
+        .try_fold(1_usize, |n, list| n.checked_mul(list.len()))?;
+    if seeks > MAX_SEEKS || (!fetched && seeks != 1) {
         return None;
     }
-    let descending = dir < 0;
-    // A seek key is the bound's KeyString with a discriminator for its
-    // `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with that
-    // key, `kExclusiveAfter` (254) behind them.
-    let seek_key = |v: &Bson, before: bool| -> Option<Vec<u8>> {
-        let mut key = crate::key_string::encode_key(&[(v, descending)], None).ok()?;
+    // The bounds are ascending whatever the direction: a descending field
+    // reads them last first, each from its high end.
+    let mut prefixes: Vec<Vec<&Bson>> = vec![vec![]];
+    for (list, (_, dir)) in ix.bounds[..points].iter().zip(&fields) {
+        let mut values: Vec<&Bson> = list.iter().map(|i| &i.lo).collect();
+        if *dir < 0 {
+            values.reverse();
+        }
+        prefixes = prefixes
+            .iter()
+            .flat_map(|p| {
+                values.iter().map(move |v| {
+                    let mut next = p.clone();
+                    next.push(*v);
+                    next
+                })
+            })
+            .collect();
+    }
+    // A seek key is the KeyString of its values with a discriminator for
+    // its `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with
+    // that key, `kExclusiveAfter` (254) behind them. A field with no
+    // bounds takes its end on the same side (measured 8.2.11, RM-827:
+    // `(1, inf]` over `{a: 1, b: 1}` starts at 1 and MaxKey).
+    let seek_key = |values: &[&Bson], before: bool| -> Option<Vec<u8>> {
+        let mut parts: Vec<(&Bson, bool)> = Vec::with_capacity(fields.len());
+        for (at, (_, dir)) in fields.iter().enumerate() {
+            let descending = *dir < 0;
+            let value = match values.get(at) {
+                Some(v) => *v,
+                None if before != descending => &Bson::MinKey,
+                None => &Bson::MaxKey,
+            };
+            parts.push((value, descending));
+        }
+        let mut key = crate::key_string::encode_key(&parts, None).ok()?;
         key.pop();
         key.push(if before { 1 } else { 254 });
         Some(key)
     };
-    // The bounds are ascending whatever the direction: a descending
-    // index reads them last first, each from its high end.
-    let mut intervals = Vec::with_capacity(list.len());
-    let ordered: Vec<_> = if descending {
-        list.iter().rev().collect()
-    } else {
-        list.iter().collect()
-    };
-    for one in ordered {
-        let (lo, lo_incl, hi, hi_incl) = if descending {
-            (&one.hi, one.hi_incl, &one.lo, one.lo_incl)
-        } else {
-            (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
-        };
-        intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
+    let mut intervals = Vec::with_capacity(prefixes.len());
+    for prefix in &prefixes {
+        let (mut low, mut high) = (prefix.clone(), prefix.clone());
+        let (mut low_incl, mut high_incl) = (true, true);
+        if let Some(one) = range {
+            if fields[points].1 < 0 {
+                low.push(&one.hi);
+                high.push(&one.lo);
+                (low_incl, high_incl) = (one.hi_incl, one.lo_incl);
+            } else {
+                low.push(&one.lo);
+                high.push(&one.hi);
+                (low_incl, high_incl) = (one.lo_incl, one.hi_incl);
+            }
+        }
+        intervals.push((seek_key(&low, low_incl)?, seek_key(&high, !high_incl)?));
     }
+    // A backward scan reads the same intervals last first, each from its
+    // far end.
+    if ix.backward {
+        intervals.reverse();
+        for (low, high) in &mut intervals {
+            std::mem::swap(low, high);
+        }
+    }
+    let pattern: Vec<String> = fields
+        .iter()
+        .map(|(field, dir)| format!("\"{field}\" : {dir}"))
+        .collect();
     let (low, high) = intervals[0].clone();
     Some(sbe::Seek {
         low,
         high,
-        path: field.to_string(),
-        descending,
+        keys: sbe::IndexKeys {
+            fields: fields
+                .iter()
+                .map(|(field, dir)| (field.to_string(), *dir < 0))
+                .collect(),
+            backward: ix.backward,
+            multikey: index.is_multikey(),
+        },
         index: index.name.clone(),
         // The key pattern as the environment prints it.
-        key_pattern: format!("{{\"{field}\" : {dir}}}"),
+        key_pattern: format!("{{{}}}", pattern.join(", ")),
         described,
         fetch_filter,
         fetched,
@@ -3278,13 +3484,16 @@ fn sbe_front(
                     .any(|j| k == j || k.strip_prefix(j).is_some_and(|r| r.starts_with('.')))
             })
     };
-    let whole = s.rest[pushed..]
-        .iter()
-        .all(|st| match st.keys().next().map(String::as_str) {
-            Some("$addFields" | "$set") => true,
-            Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
-            _ => false,
-        });
+    let after = &s.rest[pushed..];
+    let whole = deps::takes_exclusion(after) == Some(true)
+        && after
+            .iter()
+            .all(|st| match st.keys().next().map(String::as_str) {
+                Some("$addFields" | "$set" | "$facet" | "$redact" | "$unionWith") => true,
+                Some("$project" | "$unset") => shape::is_exclusion_stage(st),
+                Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
+                _ => false,
+            });
     let lookups = if lookups.len() == pushed && whole {
         lookups
     } else {
@@ -3292,9 +3501,13 @@ fn sbe_front(
     };
     // A `$lookup` is built under a collation (RM-839); a `$group` is not.
     // A `$lookup` sorts under it as a `find` does (RM-827).
-    let plain = ((group.is_some() && pushed == 1 && collation.is_none() && s.sort.is_none())
+    // It is built over a `$project` too (RM-827).
+    let plain = ((group.is_some()
+        && pushed == 1
+        && collation.is_none()
+        && s.sort.is_none()
+        && s.projection_stage.is_none())
         || !lookups.is_empty())
-        && s.projection_stage.is_none()
         && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
         pushed,
@@ -3311,16 +3524,16 @@ fn sbe_front(
 /// and `...MaxDataSizeBytesToChooseHashJoin`, or a command with
 /// `allowDiskUse: false`), or by a dynamic indexed loop join when the only
 /// index is collated otherwise than the query (RM-840); `None` for one this
-/// server has not built: a dynamic join under a query collation, or a spec
-/// whose names are not plain strings.
+/// server has not built, such as a spec whose names are not plain strings.
 /// `collation` is the query's: an index is seeked only when its collation
-/// is the query's (RM-839).
+/// is the query's (RM-839). `projection` is the `$project` in front.
 fn lookup_joins(
     ctx: &CommandContext,
     specs: &[Document],
     local_docs: &[Document],
     allow_disk_use: bool,
     collation: Option<&Collation>,
+    projection: Option<&Document>,
 ) -> Option<Vec<sbe::Join>> {
     let storage = ctx.storage().ok()?;
     let db = &ctx.db_name;
@@ -3372,13 +3585,25 @@ fn lookup_joins(
         }
         let index = lookup_index(&t.catalog, foreign, collation);
         // The seeks are made of KeyStrings: a local key the encoder cannot
-        // write (a decimal) is out of what is built here, as is a local
+        // write (a regex that is not UTF-8) is out of what is built here, as is a local
         // field an earlier join's `as` has written.
+        // A field the `$project` renames is read from the one it names.
+        let (root, below) = match local.split_once('.') {
+            Some((root, below)) => (root, Some(below)),
+            None => (local, None),
+        };
+        let source = match projection.and_then(|p| p.get_str(root).ok()) {
+            Some(from) => {
+                let from = from.trim_start_matches('$');
+                below.map_or(from.to_string(), |b| format!("{from}.{b}"))
+            }
+            None => local.to_string(),
+        };
         let hashed = index
             .as_ref()
             .is_some_and(|ix| ix.key.values().next().and_then(Bson::as_str) == Some("hashed"));
         if index.as_ref().is_some_and(|ix| ix.seekable)
-            && (!hashed && !sbe::seekable_keys(local_docs, local)
+            && (!hashed && !sbe::seekable_keys(local_docs, &source)
                 || specs.iter().take_while(|s| *s != spec).any(|s| {
                     s.get_str("as").is_ok_and(|a| {
                         local == a || local.strip_prefix(a).is_some_and(|r| r.starts_with('.'))
@@ -3402,14 +3627,11 @@ fn lookup_joins(
             if !allow_disk_use || docs.len() > 10_000 || bytes >= 100 * 1024 * 1024 {
                 // The dynamic join's seeks are uncollated KeyStrings, under
                 // a query collation too: its branch seeks only a key set no
-                // collation changes. A hashed index, and local keys the
-                // encoder cannot write (a decimal), were not measured.
-                let hashed_ix = index
-                    .as_ref()
-                    .is_some_and(|ix| ix.key.values().any(|v| v.as_str() == Some("hashed")));
+                // collation changes. A hashed index's are of its hash, so
+                // any local key can be written.
                 match &index {
-                    Some(_) if hashed_ix => return None,
-                    Some(_) if !sbe::seekable_keys(local_docs, local) => return None,
+                    Some(_) if hashed => dynamic = true,
+                    Some(_) if !sbe::seekable_keys(local_docs, &source) => return None,
                     Some(_) => dynamic = true,
                     None => nested = true,
                 }
@@ -4049,6 +4271,17 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         other => return Err(unexplainable(other)),
     };
     let storage = ctx.storage()?;
+    // A `find` of a view or a time-series collection becomes an aggregation,
+    // and what that does not take is refused as the `find` itself is.
+    if matches!(shape.kind, Kind::Find)
+        && storage
+            .get_collection_options(&db, &shape.coll)
+            .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"))
+    {
+        if let Some(refused) = crate::find::aggregation_refusal(&inner) {
+            return Err(refused);
+        }
+    }
     let request = if crate::views::is_view(storage, &db, &shape.coll) {
         let mut own = shape::find_as_pipeline(&shape);
         own.extend(view_tail(&shape.kind));
@@ -4496,6 +4729,25 @@ fn sort_keys(d: &Document) -> Option<Vec<(String, bool)>> {
             _ => None,
         })
         .collect()
+}
+
+/// `spec`, a projection as a pipeline lists it (`{a: {b: true}}`), with
+/// each path named by its dots (`{"a.b": true}`), as a `find` names it.
+fn dotted_projection(spec: &Document) -> Document {
+    let mut out = Document::new();
+    for (name, value) in spec {
+        match value {
+            Bson::Document(d) if d.keys().next().is_some_and(|k| !k.starts_with('$')) => {
+                for (below, v) in dotted_projection(d) {
+                    out.insert(format!("{name}.{below}"), v);
+                }
+            }
+            _ => {
+                out.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    out
 }
 
 /// The keys of the query's sort when the plan is a blocking `SORT` over a

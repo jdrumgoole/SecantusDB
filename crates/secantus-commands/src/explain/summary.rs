@@ -402,7 +402,7 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         clustered_ends: None,
         return_key: s.return_key,
         show_record_id: s.show_record_id,
-        batch_size: s.batch_size,
+        batch_size: s.batch_size.is_some(),
         keys_only: false,
         wanted: None,
         sbe: false,
@@ -451,6 +451,7 @@ pub(crate) fn find_examined_marks(
         .ok()?;
     let docs = crate::util::decode_docs(raw).ok()?;
     let env = super::exec::Env {
+        vars: None,
         docs: &docs,
         collation: collation.as_ref(),
         skip: s.skip,

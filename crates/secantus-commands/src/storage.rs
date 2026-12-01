@@ -27,6 +27,32 @@ pub use secantus_core::collation::Collation;
 /// `secantus-commands` stay decoupled from the storage crate's `Hint` type.
 pub type RawHint<'a> = &'a Bson;
 
+/// What a batched delete's staged document takes beyond its BSON, as
+/// mongod's working set member does (`secantus_storage`'s constant of the
+/// same name, which says how it was measured).
+pub const STAGED_DOC_OVERHEAD_BYTES: usize = 136;
+
+/// What ends a batch of a batched delete, each 0 for no limit: the server
+/// parameters `batchedDeletesTargetBatchTimeMS`,
+/// `batchedDeletesTargetBatchDocs` and `batchedDeletesTargetStagedDocBytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedDeleteTargets {
+    pub batch_time_ms: i64,
+    pub batch_docs: i64,
+    pub staged_doc_bytes: i64,
+}
+
+/// mongod 8.2.11's defaults.
+impl Default for BatchedDeleteTargets {
+    fn default() -> Self {
+        Self {
+            batch_time_ms: 5,
+            batch_docs: 10,
+            staged_doc_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
 /// One pull from a write's candidate source
 /// ([`Storage::with_candidate_source`]).
 pub struct Pulled {
@@ -118,6 +144,26 @@ pub struct IndexEntry {
     pub raw: Vec<u8>,
     pub rid: RecordId,
     pub resume: Vec<u8>,
+}
+
+/// One entry as an index's table holds it ([`Storage::index_keys_page`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeyRow {
+    /// The KeyString of the entry's values with its end byte, no RecordId.
+    pub key: Vec<u8>,
+    /// The values; a collated index's strings are the collation's sort keys.
+    pub values: Vec<Bson>,
+    pub rid: RecordId,
+    /// The whole table key: where a read goes on from.
+    pub entry: Vec<u8>,
+}
+
+/// A page of an index's entries and the table they were read from, which
+/// tells an index from a later one of its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexKeysPage {
+    pub table: String,
+    pub keys: Vec<IndexKeyRow>,
 }
 
 /// An index's entries, in the index's order.
@@ -596,6 +642,13 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// Finish creating time-series collection `db.coll`, once its buckets
+    /// and their default index exist: write its `system.views` document,
+    /// logged as mongod 8.2.11 logs it, last (RM-740). Default: nothing.
+    fn finish_time_series_create(&self, _db: &str, _coll: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Write this thread's writes without oplog entries while the returned
     /// guard lives: what mongod keeps beside the oplog rather than in it (a
     /// `findAndModify`'s retry image, a session's `config.transactions`
@@ -915,6 +968,14 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// The engine's statistics of one table, `(description, value)` in its
+    /// order, for the same `table:<ident>`. Default: `None`, a backend that
+    /// is not WiredTiger.
+    #[allow(clippy::type_complexity)]
+    fn table_statistics(&self, _uri: &str) -> Option<Result<Vec<(String, i64)>, StorageError>> {
+        None
+    }
+
     /// How many documents the collection holds, when no more than `cap`.
     fn collection_count_at_most(
         &self,
@@ -1014,9 +1075,9 @@ pub trait Storage: Send + Sync {
     }
 
     /// Run `f` with an unbounded delete outside a transaction removing its
-    /// matches in batches of `batch`, each in reverse, as mongod's batched
+    /// matches in batches, each in reverse, as mongod's batched
     /// multi-delete does. Default: in the order they were read.
-    fn with_reversed_delete_batches(&self, _batch: usize, f: &mut dyn FnMut()) {
+    fn with_reversed_delete_batches(&self, f: &mut dyn FnMut()) {
         f()
     }
 
@@ -1325,8 +1386,12 @@ pub trait Storage: Send + Sync {
     /// Append `appendOplogNote`'s no-op oplog entry carrying `data`.
     /// Default: unsupported, a backend with no oplog.
     /// Append a command entry `{op: "c", ns, o}` that changes no data
-    /// (`dbCheck`'s). Default: nowhere to write it.
-    fn append_command_entry(&self, _ns: &str, _o: Document) -> Result<(), StorageError> {
+    /// (`dbCheck`'s), and return its `ts`. Default: nowhere to write it.
+    fn append_command_entry(
+        &self,
+        _ns: &str,
+        _o: Document,
+    ) -> Result<bson::Timestamp, StorageError> {
         Err(StorageError::Internal(
             "this storage backend has no oplog".into(),
         ))
@@ -1421,6 +1486,15 @@ pub trait Storage: Send + Sync {
     fn batched_deletes(&self) -> Option<[i64; 5]> {
         None
     }
+
+    /// What ends a batch of a batched delete. Default: mongod's defaults.
+    fn batched_delete_targets(&self) -> BatchedDeleteTargets {
+        BatchedDeleteTargets::default()
+    }
+
+    /// Change what ends a batch of the batched deletes that start from now.
+    /// Default: nothing to set, a backend with no batched delete.
+    fn set_batched_delete_targets(&self, _targets: BatchedDeleteTargets) {}
 
     /// The spill engine's `serverStatus.spillWiredTiger` numbers: the bytes
     /// its tables hold on disk, its version and its statistics,
@@ -1630,6 +1704,40 @@ pub trait Storage: Send + Sync {
         _backward: bool,
     ) -> Result<Option<IndexEntries>, StorageError> {
         Ok(None)
+    }
+
+    /// Up to `max` entries of index `name` as its table holds them, from
+    /// the first at or after (after, when `past`) the table key `from`.
+    /// `None` when there is no such index.
+    fn index_keys_page(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _name: &str,
+        _from: &[u8],
+        _past: bool,
+        _max: usize,
+    ) -> Result<Option<IndexKeysPage>, StorageError> {
+        Err(StorageError::Internal(
+            "this storage backend cannot read an index's keys".into(),
+        ))
+    }
+
+    /// Whether the document `blob` at `rid` gives index `name` the table
+    /// key `entry`, as a write would make it; `None` when there is no such
+    /// index.
+    fn record_gives_index_key(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _name: &str,
+        _rid: &RecordId,
+        _blob: &[u8],
+        _entry: &[u8],
+    ) -> Result<Option<bool>, StorageError> {
+        Err(StorageError::Internal(
+            "this storage backend cannot make an index's keys".into(),
+        ))
     }
 
     /// The smallest **RecordId** currently in the collection (`None` if empty) —

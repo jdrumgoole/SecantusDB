@@ -119,6 +119,29 @@ runs:
             echo "http://archive.ubuntu.com/ubuntu/	priority:1" \
               | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
+          # A runner can come up with no Ubuntu archive configured at all:
+          # on 2026-11-30 (run 46361486153, storage-engine) an AWS-provisioned
+          # ubuntu-26.04 runner had no apt-mirrors.txt, its update fetched only
+          # packages.microsoft.com, and all three attempts failed "Unable to
+          # locate package ninja-build". If no Ubuntu-origin universe index is
+          # loaded after the update, add the canonical archive for this release
+          # so the retry can find the packages.
+          if ! apt-cache policy 2>/dev/null | grep -q 'o=Ubuntu,.*c=universe'; then
+            . /etc/os-release
+            case "$(dpkg --print-architecture)" in
+              amd64 | i386) uri=http://archive.ubuntu.com/ubuntu/ ;;
+              *) uri=http://ports.ubuntu.com/ubuntu-ports/ ;;
+            esac
+            echo "no Ubuntu archive index loaded — adding ${uri} (${VERSION_CODENAME})"
+            {
+              echo "Types: deb"
+              echo "URIs: ${uri}"
+              echo "Suites: ${VERSION_CODENAME} ${VERSION_CODENAME}-updates ${VERSION_CODENAME}-security"
+              echo "Components: main universe"
+              key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+              if [ -f "${key}" ]; then echo "Signed-By: ${key}"; fi
+            } | sudo tee /etc/apt/sources.list.d/secantus-ubuntu-archive.sources >/dev/null
+          fi
           sleep "${backoff}"
           attempt=$((attempt + 1))
         done

@@ -553,7 +553,10 @@ fn rewrite_facet_metadata(stage: &mut Bson, sort_live: bool, geo_live: bool) {
             if keeps || n == "$group" {
                 if sort_on {
                     replace_with(&mut s, "sortKey", &sort_key_read());
-                } else if matches!(n.as_str(), "$addFields" | "$set" | "$group") {
+                } else if matches!(
+                    n.as_str(),
+                    "$addFields" | "$set" | "$group" | "$project" | "$replaceRoot" | "$replaceWith"
+                ) {
                     replace_with(
                         &mut s,
                         "sortKey",
@@ -702,7 +705,10 @@ pub(crate) fn rewrite_sort_metadata(
                 // Left as it is.
             } else if key_here {
                 replace_with(&mut stage, "sortKey", &sort_key_read());
-            } else if matches!(name.as_str(), "$addFields" | "$set" | "$group") {
+            } else if matches!(
+                name.as_str(),
+                "$addFields" | "$set" | "$group" | "$project" | "$replaceRoot" | "$replaceWith"
+            ) {
                 replace_with(
                     &mut stage,
                     "sortKey",

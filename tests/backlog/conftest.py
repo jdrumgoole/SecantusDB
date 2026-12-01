@@ -201,6 +201,14 @@ def rust_mongo_server(store: Any, *extra_args: str) -> Iterator[Any]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    # The `finally` below never runs when this process is SIGKILLed or
+    # abandoned; the server was then reparented to launchd and panicked when
+    # a later pytest run removed the store it still served (RM-897: 14 of
+    # this Mac's 20 crash reports, 2026-11-24 to 29). The reference mongods'
+    # watchdog (RM-804) stops it, and removes the store, if we go first.
+    from tests.mongod_reference import _start_watchdog
+
+    _start_watchdog(proc, str(store))
     try:
         assert proc.stdout is not None
         # A store that recovers says what it replayed before it listens.
@@ -265,6 +273,13 @@ def mongod_rs_no_yield() -> Iterator[Any]:
     exemplar build) a short operation makes no such yield, while macOS
     arm64 makes one, a global IS more (`test_rm_185_locks`'s `mongod`)."""
     yield from _replica_set("internalQueryExecYieldPeriodMS=86400000")
+
+
+@pytest.fixture
+def mongod_rs_failpoints() -> Iterator[Any]:
+    """`mongod_rs` with test commands on, for `configureFailPoint`; not
+    shared, as a failpoint left on would reach another test."""
+    yield from _replica_set("enableTestCommands=1")
 
 
 def _replica_set(*parameters: str) -> Iterator[Any]:

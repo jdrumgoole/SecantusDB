@@ -224,6 +224,11 @@ set_target_properties(secantus_snappy PROPERTIES
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(secantus_snappy PRIVATE -msse4.2)
 endif()
+# mongo's Linux arm64 config.h turns on the NEON CRC32 path, whose
+# instructions GCC's default armv8-a leaves off (RM-921).
+if(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    target_compile_options(secantus_snappy PRIVATE -march=armv8-a+crc)
+endif()
 file(GLOB _zstd_sources
     ${ZSTD_LIB_DIR}/common/*.c ${ZSTD_LIB_DIR}/compress/*.c
     ${ZSTD_LIB_DIR}/decompress/*.c ${ZSTD_LIB_DIR}/deprecated/*.c

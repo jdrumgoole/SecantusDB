@@ -11,7 +11,7 @@ use secantus_core::sortkey::encode_value;
 use std::cmp::Ordering;
 
 /// One interval of index keys.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Interval {
     pub lo: Bson,
     pub lo_incl: bool,
@@ -210,7 +210,7 @@ fn eq_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
 }
 
 /// The lowest and highest value of the operand's type bracket.
-fn bracket(v: &Bson) -> Option<(Bson, bool, Bson, bool)> {
+pub(super) fn bracket(v: &Bson) -> Option<(Bson, bool, Bson, bool)> {
     Some(match v {
         Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_) => (
             Bson::Double(f64::NEG_INFINITY),

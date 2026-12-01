@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import os
 import re
+import signal
+import socket
 import time
+from pathlib import Path
 from typing import Any
 
 import bson
@@ -584,6 +587,124 @@ def test_the_archive_records_the_parameters(
     assert _archive_types(store)[:2] == _archive_types(dbpath)[:2] == [0, 2]
 
 
+def _periodic_deltas(client: Any, dbpath: str) -> list:
+    """The `type: 2` documents a run of parameter changes adds to the
+    archive, each change made once the one before it is archived: `count`,
+    the field order, and each collector's fields, the stamps' values left
+    out (a cluster parameter list is cut to the parameter changed)."""
+    directory = os.path.join(dbpath, "diagnostic.data")
+
+    def periodic() -> list:
+        out = []
+        for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+            if name.startswith("metrics.2"):
+                with open(os.path.join(directory, name), "rb") as f:
+                    data = f.read()
+                # A document still being appended is read on the next pass.
+                while len(data) >= 4 and len(data) >= (n := int.from_bytes(data[:4], "little")):
+                    document = bson.decode(data[:n])
+                    data = data[n:]
+                    if document["type"] == 2:
+                        out.append(document)
+        return out
+
+    def wait_for(count: int) -> None:
+        deadline = time.monotonic() + 15
+        while len(periodic()) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def collector(fields: dict) -> list:
+        shown = []
+        for name, value in fields.items():
+            if name in ("start", "end"):
+                value = type(value).__name__
+            elif name == "clusterParameters":
+                value = [p for p in value if p["_id"] == "changeStreamOptions"]
+            shown.append((name, value))
+        return shown
+
+    wait_for(1)
+    changes = [
+        {"setParameter": 1, "notablescan": True},
+        {"setParameter": 1, "notablescan": False, "cursorTimeoutMillis": 1234},
+        {"setParameter": 1, "cursorTimeoutMillis": 600000},
+        {
+            "setClusterParameter": {
+                "changeStreamOptions": {"preAndPostImages": {"expireAfterSeconds": 100}}
+            }
+        },
+    ]
+    for i, change in enumerate(changes):
+        client.admin.command(change)
+        wait_for(i + 2)
+        # Captures that find nothing changed write nothing.
+        time.sleep(0.5)
+    return [
+        (
+            list(document),
+            document["count"],
+            [
+                (name, collector(value) if isinstance(value, dict) else type(value).__name__)
+                for name, value in document["doc"].items()
+            ],
+        )
+        for document in periodic()[1:]
+    ]
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
+    """mongod 8.2.11 wrote a `type: 2` document for each change of a
+    parameter, counting up, holding only the changed fields of the
+    collectors that changed; this server wrote none until 2026-11-30."""
+    from tests.mongod_reference import MONGOD, _start_mongod, _stop_mongod
+
+    assert MONGOD, "no mongod on PATH: the reference server is required"
+    parameters = (
+        "--setParameter",
+        "diagnosticDataCollectionMetadataCaptureFrequency=1",
+        "--setParameter",
+        "diagnosticDataCollectionPeriodMillis=100",
+    )
+    proc, uri, dbpath = _start_mongod(extra_args=parameters)
+    try:
+        with pymongo.MongoClient(uri, directConnection=True) as client:
+            reference = _periodic_deltas(client, str(dbpath))
+    finally:
+        _stop_mongod(proc, dbpath)
+    assert [count for _, count, _ in reference] == [1, 2, 3, 4], "the probe's own check"
+    store = str(tmp_path / "store")
+    with rust_mongo_server(store, "--standalone", *parameters) as rust:
+        ours = _periodic_deltas(rust, store)
+    assert ours == reference
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_capture_frequency_is_a_parameter(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's `diagnosticDataCollectionMetadataCaptureFrequency` is
+    300 by default, at least 1, and settable at startup and at runtime; this
+    server answered 72 until 2026-11-30."""
+    name = "diagnosticDataCollectionMetadataCaptureFrequency"
+
+    def ask(client: Any) -> list:
+        def run(command: dict) -> Any:
+            try:
+                reply = client.admin.command(command)
+                return reply.get(name, reply.get("was"))
+            except pymongo.errors.OperationFailure as e:
+                return (e.code, e.details["errmsg"])
+
+        out = [run({"getParameter": {"showDetails": True}, name: 1})]
+        for value in (0, -1, 1.5, "x", None, True, 2**40, 300):
+            out.append(run({"setParameter": 1, name: value}))
+        return out
+
+    assert ask(rust_mongo) == ask(mongod_rs)
+
+
 @pytest.mark.backlog_fixed("RM-690")
 def test_the_sample_switches_are_parameters(
     rust_mongo: Any,
@@ -608,6 +729,151 @@ def test_the_sample_switches_are_parameters(
         return out
 
     assert ask(rust_mongo) == ask(mongod_rs)
+
+
+PESSIMISTIC = "pessimisticConnectivityCheckForAcceptedConnections"
+
+
+def _stop(pid: int) -> None:
+    """SIGSTOP `pid`, and on Linux wait until each of its threads is stopped:
+    `kill` returns before they are, and a listener still running accepts a
+    client before it leaves. Linux mongod 8.2.11 discarded 592 of 600 such
+    clients without the wait and 600 of 600 with it (2026-11-30)."""
+    os.kill(pid, signal.SIGSTOP)
+    if OS != "linux":
+        return
+
+    def running() -> list:
+        out = []
+        for stat in Path(f"/proc/{pid}/task").glob("*/stat"):
+            # The state follows the parenthesised thread name.
+            state = stat.read_text().rpartition(") ")[2][0]
+            if state != "T":
+                out.append((stat.parent.name, state))
+        return out
+
+    deadline = time.monotonic() + 10
+    while left := running():
+        assert time.monotonic() < deadline, f"threads not stopped: {left}"
+        time.sleep(0.001)
+
+
+def _departed_clients(client: Any) -> tuple:
+    """What the server makes of clients that left before it accepted them,
+    with the pessimistic check off and then on: how many more it says it
+    discarded for a client that only connected, and for one that also sent
+    bytes. They queue, and leave, while the server is stopped."""
+    admin = client.admin
+    address, pid = client.address, int(admin.command("serverStatus")["pid"])
+
+    def discarded() -> int:
+        return _latest_sample(client)["transportLayerStats"]["connsDiscardedDueToClientDisconnect"]
+
+    def leave(sent: bytes) -> int:
+        before = discarded()
+        try:
+            _stop(pid)
+            for _ in range(3):
+                with socket.create_connection(address, timeout=5) as s:
+                    if sent:
+                        s.sendall(sent)
+            time.sleep(0.2)
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        # A connection made after them is accepted after them.
+        with pymongo.MongoClient(*address, directConnection=True) as later:
+            later.admin.command("ping")
+        return discarded() - before
+
+    default = admin.command("getParameter", 1, **{PESSIMISTIC: 1})[PESSIMISTIC]
+    off = leave(b"")
+    was = admin.command("setParameter", 1, **{PESSIMISTIC: True})["was"]
+    try:
+        on = [leave(b""), leave(b"hello")]
+    finally:
+        admin.command("setParameter", 1, **{PESSIMISTIC: False})
+    return (default, off, was, on)
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_pessimistic_check_discards_departed_clients(
+    tmp_path: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """With `pessimisticConnectivityCheckForAcceptedConnections` on (off by
+    default), Linux mongod 8.2.11 discards and counts each connection whose
+    client left before it was accepted, bytes sent or not; macOS mongod has
+    the parameter and discards none. This server answered 72 for it."""
+    theirs = _departed_clients(mongod_rs)
+    n = 3 if OS == "linux" else 0
+    assert theirs == (False, 0, False, [n, n])
+    with rust_mongo_server(tmp_path / "store") as rust:
+        try:
+            ours: Any = _departed_clients(rust)
+        except pymongo.errors.OperationFailure as e:
+            ours = ("err", e.code)
+    assert ours == theirs
+
+
+def _backlog_depths(address: tuple) -> list:
+    """The TCP listener's backlog depth in FTDC as seven clients queue behind
+    an accept: held during the first, then before the second, then during
+    the second, and once they have drained. The client polls, so that it
+    opens no connection of its own while accepts are held."""
+    during = "asioTransportLayerHangDuringAcceptCallback"
+    before = "asioTransportLayerHangBeforeAcceptCallback"
+    out, clients = [], []
+    with pymongo.MongoClient(
+        *address, directConnection=True, maxPoolSize=1, serverMonitoringMode="poll"
+    ) as client:
+        admin = client.admin
+
+        def hold(name: str, mode: str) -> None:
+            admin.command("configureFailPoint", name, mode=mode)
+
+        def depth() -> None:
+            time.sleep(1)
+            stats = _latest_sample(client)["transportLayerStats"]
+            ((_, value),) = stats["listenerSocketBacklogQueueDepths"][-1].items()
+            out.append((type(value).__name__, value))
+
+        admin.command("ping")
+        time.sleep(1)
+        try:
+            hold(during, "alwaysOn")
+            clients = [socket.create_connection(address, timeout=5) for _ in range(8)]
+            depth()
+            hold(before, "alwaysOn")
+            hold(during, "off")
+            depth()
+            hold(during, "alwaysOn")
+            hold(before, "off")
+            depth()
+            hold(during, "off")
+            depth()
+        finally:
+            hold(during, "off")
+            hold(before, "off")
+            for s in clients:
+                s.close()
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_the_backlog_depth_is_measured_as_each_accept_starts(
+    tmp_path: Any,
+    mongod_rs_failpoints: Any,
+) -> None:
+    """Linux mongod 8.2.11 measures the listener's backlog as it starts each
+    accept, the connection that accept then takes included, so a drained
+    listener says 0 again; macOS mongod always says 0. This server said 0,
+    and ignored the two failpoints that hold an accept."""
+    theirs = _backlog_depths(mongod_rs_failpoints.address)
+    held = 7 if OS == "linux" else 0
+    assert theirs == [("int", n) for n in (0, 0, held, 0)]
+    with rust_mongo_server(tmp_path / "store", "--enable-test-commands") as rust:
+        ours = _backlog_depths(rust.address)
+    assert ours == theirs
 
 
 @pytest.mark.backlog("RM-895")
@@ -892,10 +1158,12 @@ def _db_check_extra_keys_remainder(client: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_db_check_extra_index_keys_remainder(rust_mongo: Any, mongod_rs: Any) -> None:  # noqa: F811
-    """mongod 8.2 runs `extraIndexKeysCheck` over Decimal128 keys and over
-    2dsphere, 2d and wildcard indexes; this server refuses them (115)."""
+    """RM-688 (fixed): as mongod 8.2.11 does, this server ran
+    `extraIndexKeysCheck` over Decimal128 keys (since RM-838) and abandoned it
+    on a 2dsphere, 2d or wildcard index with a health-log warning between its
+    start and stop entries, writing no batch; it had refused them (115)."""
     assert _db_check_extra_keys_remainder(rust_mongo) == _db_check_extra_keys_remainder(mongod_rs)
 
 
@@ -913,10 +1181,12 @@ def _apply_ops_other_entries(client: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_apply_ops_other_entries(rust_mongo: Any, mongod_rs: Any) -> None:  # noqa: F811
-    """mongod 8.2 parses `applyOps` `createDatabaseMetadata` and
-    `importCollection` entries; this server refuses them as unknown (115)."""
+    """RM-688 (fixed): as on mongod 8.2.11, an `applyOps`
+    `createDatabaseMetadata` entry applied as a no-op and an `importCollection`
+    entry was parsed as `importCollectionOplogEntry` (40414 for a missing
+    field); this server had refused both as unknown (115)."""
     assert _apply_ops_other_entries(rust_mongo) == _apply_ops_other_entries(mongod_rs)
 
 

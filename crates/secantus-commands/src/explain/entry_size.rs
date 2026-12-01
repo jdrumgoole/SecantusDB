@@ -26,13 +26,15 @@
 //!   candidate's `PlanStageStats` tree and the vectors of scores and of the
 //!   candidates' order, by capacity.
 //!
-//! Measured against mongod 8.2.11 on macOS arm64 (2026-11-08,
-//! `tests/backlog/test_rm_340_342_plan_cache_gaps.py`): every term below
+//! Measured against mongod 8.2.11 on macOS arm64 (2026-11-08) and Linux
+//! x86_64 (2026-11-30, `tests/backlog/test_rm_340_342_plan_cache_gaps.py`): every term below
 //! reproduces mongod's figure exactly over one and two field indexes,
 //! `_id_`, multikey fields, sorts, projections, skips, limits, `$in`,
 //! `$ne`, ranges, index names around the short-string limit, three
 //! candidates, `AND_SORTED` and `SORT_MERGE` candidates, and the entries a
 //! query run in SBE caches.
+
+use std::collections::BTreeSet;
 
 use bson::{Bson, Document};
 
@@ -91,6 +93,42 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     string_capacity: libcxx_string_capacity,
 };
 
+/// libstdc++ on x86_64: mongod's Linux build. A type differs from
+/// [`LIBCXX_ARM64`] by the library types it holds: `std::string` is 32
+/// bytes (libc++: 24), `std::set` 48 (24) and `std::deque` 80 (48), while
+/// `std::vector` is 24 in both. So an `IndexEntry` (two strings and a set)
+/// is 40 bytes larger, `IndexScanStats` (two strings) 16, and an
+/// `OrPushdown` (two strings and a deque) 48; the rest are the same size
+/// (measured on Linux x86_64 mongod 8.2.11, 2026-11-30).
+pub(crate) const LIBSTDCXX_X86_64: Layout = Layout {
+    entry: 88,
+    solution_cache_data: 40,
+    index_tree: 72,
+    index_entry: 368,
+    ranking_decision: 96,
+    stage_stats: 160,
+    multikey_components: 32,
+    index_scan_stats: 336,
+    fetch_stats: 24,
+    sort_stats: 104,
+    limit_stats: 16,
+    skip_stats: 16,
+    projection_stats: 24,
+    and_sorted_stats: 32,
+    merge_sort_stats: 40,
+    or_stats: 32,
+    or_pushdown: 160,
+    string_capacity: libstdcxx_string_capacity,
+};
+
+/// libstdc++'s `basic_string`: up to 15 characters fit in the object
+/// itself; a longer string built by copy has a buffer of exactly its
+/// length (measured on Linux x86_64 mongod 8.2.11: every character past
+/// the 15th adds 1 byte a copy, through 70).
+fn libstdcxx_string_capacity(len: usize) -> u64 {
+    len.max(15) as u64
+}
+
 /// libc++'s `basic_string::__recommend`: up to 22 characters fit in the
 /// object itself; a longer string's buffer is its length and terminator
 /// rounded up to 8, and never exactly the inline capacity plus one
@@ -112,11 +150,13 @@ fn libcxx_string_capacity(len: usize) -> u64 {
 
 /// The layout of the mongod build this server stands in for: the
 /// platform it is built for. `None` where no mongod build of the platform
-/// has been measured (Linux x86_64's libstdc++ layout is RM-442): the
-/// field is then left out rather than given another build's number.
+/// has been measured: the field is then left out rather than given
+/// another build's number.
 pub(crate) const LAYOUT: Option<Layout> = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
 {
     Some(LIBCXX_ARM64)
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some(LIBSTDCXX_X86_64)
 } else {
     None
 };
@@ -141,9 +181,9 @@ pub(crate) enum ClauseTag {
     None,
     /// The clause's predicate set the bounds of this index.
     One(IndexCopy),
-    /// An `$or` whose every branch is one predicate that sets the bounds
-    /// of the index given for it, in the order of the branches.
-    Or(Vec<IndexCopy>),
+    /// An `$or`: the index each branch reads, and the positions of the
+    /// branch's predicates assigned to it, in the order of the branches.
+    Or(Vec<(IndexCopy, BTreeSet<usize>)>),
     /// A predicate mongod pushes into branches of the clause that is the
     /// `$or` (an `OrPushdownTag`): the index each destination branch reads.
     Pushdown(Vec<IndexCopy>),
@@ -304,8 +344,7 @@ pub(crate) fn estimate(
 /// `canonical` (its `parsedQuery`) when its plan assigned the clauses
 /// `tagged` to `index` (`QueryPlanner::cacheDataFromTaggedTree`, after
 /// `tagForSort`). `None` for an expression whose tree this does not build:
-/// an `$or` that is not tagged as [`ClauseTag::Or`], a `$nor` other than a
-/// `$not` of several predicates, `$jsonSchema`.
+/// `$jsonSchema` below the top level, a predicate of several operators.
 pub(crate) fn tagged_tree(
     canonical: &Document,
     clauses: &[Document],
@@ -360,31 +399,23 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
             "$expr" | "$where" | "$alwaysTrue" | "$alwaysFalse" | "$text" | "$sampleRate" => {
                 Some(leaf())
             }
-            // A `$not` over several predicates, canonically `{$nor: [{$and:
-            // [...]}]}`: a `NOR` over an `AND` of one node a predicate, none
-            // tagged, as an index cannot answer a negated conjunction
-            // (measured 8.2.11: 3618 for `{a: {$lt: 5}, c: {$lt: 3}, b:
-            // {$not: {$gt: 1, $lt: 90}}}` over `a_1` and `c_1` on macOS arm64).
-            "$nor" if tag.is_none() => {
-                let [Bson::Document(only)] = value.as_array()?.as_slice() else {
-                    return None;
-                };
-                let preds = match only.get_array("$and") {
-                    Ok(list) if only.len() == 1 && list.len() >= 2 => list,
-                    _ => return None,
-                };
-                let children = preds
+            // An `$or` or a `$nor` the winner does not read: a node a branch,
+            // a branch of several predicates an `AND` over them, and no tag
+            // anywhere below (measured 8.2.11 on macOS arm64: 3489 for
+            // `{$or: [{e: null}, {f: 5}], a: {$lt: 5}, b: {$lt: 3}}` over
+            // `a_1` and `b_1`, 3732 with `g: null` in its first branch).
+            // A `$not` over several predicates is canonically `{$nor:
+            // [{$and: [...]}]}`, a `NOR` over an `AND` (3618 for `{a: {$lt:
+            // 5}, c: {$lt: 3}, b: {$not: {$gt: 1, $lt: 90}}}` over `a_1`
+            // and `c_1`).
+            "$or" | "$nor" if tag.is_none() => {
+                let children = value
+                    .as_array()?
                     .iter()
-                    .map(|p| clause_node(p.as_document()?, None))
+                    .map(|b| untagged_branch(b.as_document()?))
                     .collect::<Option<Vec<_>>>()?;
-                let and = TreeNode {
-                    entry: None,
-                    children,
-                    ..Default::default()
-                };
                 Some(TreeNode {
-                    entry: None,
-                    children: vec![and],
+                    children,
                     ..Default::default()
                 })
             }
@@ -406,8 +437,13 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
         // ([`elem_match_object`]).
         ["$elemMatch"] => {
             let inner = pred.get_document("$elemMatch").ok()?;
-            let object = inner.keys().next().is_some_and(|k| !k.starts_with('$'))
-                || (inner.len() == 1 && inner.contains_key("$and"));
+            // A logical operator takes queries on the element's fields, so
+            // it is the object form too (measured 8.2.11: 3656 for `{a:
+            // {$lt: 5}, b: {$lt: 3}, x: {$elemMatch: {$or: [{e: 1}, {f:
+            // 2}]}}}` over `a_1` and `b_1` on macOS arm64).
+            let object = inner.keys().next().is_some_and(|k| {
+                !k.starts_with('$') || matches!(k.as_str(), "$and" | "$or" | "$nor")
+            });
             if object {
                 return elem_match_object(path, inner, tag);
             }
@@ -441,6 +477,23 @@ fn clause_node(clause: &Document, tag: Option<&IndexCopy>) -> Option<TreeNode> {
         }
         [_] | ["$regex", "$options"] => Some(leaf()),
         _ => None,
+    }
+}
+
+/// A branch of an `$or` or `$nor` no index answers: its one predicate's
+/// node, or an `AND` over several.
+fn untagged_branch(branch: &Document) -> Option<TreeNode> {
+    let mut children = super::plan::clauses(branch)
+        .iter()
+        .map(|p| clause_node(p, None))
+        .collect::<Option<Vec<_>>>()?;
+    match children.len() {
+        0 => None,
+        1 => children.pop(),
+        _ => Some(TreeNode {
+            children,
+            ..Default::default()
+        }),
     }
 }
 
@@ -500,25 +553,21 @@ fn elem_match_object(path: &str, inner: &Document, tag: Option<&IndexCopy>) -> O
     }))
 }
 
-/// An `$or` whose branches are single predicates, each tagged with the
-/// index the plan read it from; the `OR` takes the lowest-numbered.
-fn or_node(clause: &Document, branches: &[IndexCopy]) -> Option<TreeNode> {
+/// An `$or` whose branches' predicates are tagged with the index the plan
+/// assigned them to; the `OR` takes the lowest-numbered.
+fn or_node(clause: &Document, branches: &[(IndexCopy, BTreeSet<usize>)]) -> Option<TreeNode> {
     let list = clause.get_array("$or").ok()?;
     if clause.len() != 1 || list.len() != branches.len() {
         return None;
     }
     let mut children = Vec::with_capacity(list.len());
-    for (b, ix) in list.iter().zip(branches) {
-        // A branch of several predicates is an `AND` over them, the one on
-        // the index's leading field tagged; `tagForSort` tags the `AND`.
+    for (b, (ix, tagged)) in list.iter().zip(branches) {
+        // A branch of several predicates is an `AND` over them, those
+        // assigned to the index tagged; `tagForSort` tags the `AND`.
         let preds = super::plan::clauses(b.as_document()?);
-        let lead = ix.key.keys().next()?;
         let mut nodes = Vec::with_capacity(preds.len());
-        for p in &preds {
-            if p.len() != 1 || p.keys().any(|k| k.starts_with('$')) {
-                return None;
-            }
-            let tag = p.contains_key(lead).then_some(ix);
+        for (i, p) in preds.iter().enumerate() {
+            let tag = tagged.contains(&i).then_some(ix);
             nodes.push(clause_node(p, tag)?);
         }
         if nodes.len() == 1 {
@@ -584,6 +633,11 @@ mod tests {
         d
     }
 
+    /// A branch whose first predicate alone is its index's.
+    fn first() -> BTreeSet<usize> {
+        BTreeSet::from([0])
+    }
+
     fn a_1(name: &str) -> IndexCopy {
         IndexCopy {
             name: name.into(),
@@ -594,7 +648,7 @@ mod tests {
     }
 
     /// `{a: {$lt: 5}, b: {$lt: 90}}` over `a_1` and `b_1`, two candidates.
-    fn base(name: &str) -> u64 {
+    fn base(l: &Layout, name: &str) -> u64 {
         let created = doc! {
             "query": { "a": { "$lt": 5 }, "b": { "$lt": 90 } },
             "sort": {},
@@ -616,19 +670,30 @@ mod tests {
         let clauses = vec![doc! { "a": { "$lt": 5 } }, doc! { "b": { "$lt": 90 } }];
         let tags = [ClauseTag::One(a_1(name)), ClauseTag::None];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
-        estimate(&LIBCXX_ARM64, &created, &creation, &tree).unwrap()
+        estimate(l, &created, &creation, &tree).unwrap()
     }
 
     #[test]
     fn mongods_figures_on_macos_arm64() {
         // mongod 8.2.11, macOS arm64 (2026-11-08): 3040, and the winning
         // index renamed to 22, 23, 24, 32 and 40 characters.
-        assert_eq!(base("a_1"), 3040);
-        assert_eq!(base(&"x".repeat(22)), 3040);
-        assert_eq!(base(&"x".repeat(23)), 3046);
-        assert_eq!(base(&"x".repeat(24)), 3067);
-        assert_eq!(base(&"x".repeat(32)), 3091);
-        assert_eq!(base(&"x".repeat(40)), 3115);
+        assert_eq!(base(&LIBCXX_ARM64, "a_1"), 3040);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(22)), 3040);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(23)), 3046);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(24)), 3067);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(32)), 3091);
+        assert_eq!(base(&LIBCXX_ARM64, &"x".repeat(40)), 3115);
+    }
+
+    #[test]
+    fn mongods_figures_on_linux_x86_64() {
+        // mongod 8.2.11, Linux x86_64 (2026-11-30): 3096, and the winning
+        // index renamed, either side of the 15 inline characters.
+        let figure = |n| base(&LIBSTDCXX_X86_64, &"x".repeat(n));
+        assert_eq!(
+            [3, 15, 16, 17, 22, 24, 40, 70].map(figure),
+            [3096, 3096, 3099, 3102, 3117, 3123, 3171, 3261]
+        );
     }
 
     #[test]
@@ -650,6 +715,11 @@ mod tests {
             estimate(&LIBCXX_ARM64, &created, &creation, &tree),
             Some(2483)
         );
+        // Linux x86_64: 2513.
+        assert_eq!(
+            estimate(&LIBSTDCXX_X86_64, &created, &creation, &tree),
+            Some(2513)
+        );
     }
 
     #[test]
@@ -668,9 +738,24 @@ mod tests {
     }
 
     #[test]
+    fn an_untagged_or_is_a_node_a_branch() {
+        let clause = doc! { "$or": [
+            { "$and": [{ "a": 1 }, { "$or": [{ "b": 2 }, { "c": 3 }] }] },
+            { "d": 4 },
+        ] };
+        let tree = tagged_tree(&clause, std::slice::from_ref(&clause), &[]).unwrap();
+        // OR(AND(a, OR(b, c)), d): seven nodes, and three vectors of two.
+        assert_eq!(
+            index_tree(&LIBCXX_ARM64, &tree),
+            Some(7 * LIBCXX_ARM64.index_tree + 3 * 16)
+        );
+        assert!(tree.entry.is_none() && tree.children.iter().all(|c| c.entry.is_none()));
+    }
+
+    #[test]
     fn trees_it_does_not_build() {
         for clause in [
-            doc! { "$or": [{ "a": 1 }, { "b": 2 }] },
+            doc! { "$or": [{ "a": 1 }, { "$jsonSchema": {} }] },
             doc! { "a": { "$not": { "$gt": 1, "$lt": 5 } } },
             doc! { "$jsonSchema": {} },
         ] {
@@ -752,7 +837,10 @@ mod tests {
             doc! { "c": { "$lt": 3 } },
         ];
         let canonical = doc! { "$and": clauses.to_vec() };
-        let tags = [ClauseTag::Or(vec![b_1, a_1("a_1")]), ClauseTag::None];
+        let tags = [
+            ClauseTag::Or(vec![(b_1, first()), (a_1("a_1"), first())]),
+            ClauseTag::None,
+        ];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
         // `tagForSort`: the lowest-numbered index below, at every level.
         assert_eq!(tree.entry.unwrap().name, "a_1");
@@ -771,7 +859,10 @@ mod tests {
             doc! { "c": { "$lt": 3 } },
         ];
         let canonical = doc! { "$and": clauses.to_vec() };
-        let tags = [ClauseTag::Or(vec![a_1("a_1"), b_1]), ClauseTag::None];
+        let tags = [
+            ClauseTag::Or(vec![(a_1("a_1"), first()), (b_1, first())]),
+            ClauseTag::None,
+        ];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
         let and = &tree.children[0].children[0];
         assert_eq!(and.entry.as_ref().unwrap().name, "a_1");
@@ -795,7 +886,7 @@ mod tests {
         ];
         let canonical = doc! { "$and": clauses.to_vec() };
         let tags = [
-            ClauseTag::Or(vec![a_c.clone(), b_c.clone()]),
+            ClauseTag::Or(vec![(a_c.clone(), first()), (b_c.clone(), first())]),
             ClauseTag::Pushdown(vec![a_c, b_c]),
         ];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
@@ -821,5 +912,22 @@ mod tests {
             [0, 22, 23, 24, 31, 32, 39, 40].map(cap),
             [22, 22, 24, 31, 31, 39, 39, 47]
         );
+    }
+
+    /// Every predicate of a branch its index was assigned carries the tag,
+    /// and one it was not (a multikey field's second) does not.
+    #[test]
+    fn a_branch_tags_each_predicate_its_index_was_assigned() {
+        let or = doc! { "$or": [
+            { "$and": [{ "a": { "$gt": 3 } }, { "a": { "$lt": 5 } }] },
+            { "$and": [{ "a": { "$gt": 7 } }, { "a": { "$lt": 9 } }] },
+        ] };
+        let branches = vec![(a_1("a_1"), BTreeSet::from([0, 1])), (a_1("a_1"), first())];
+        let tree = or_node(&or, &branches).unwrap();
+        let tagged = |branch: &TreeNode| -> Vec<bool> {
+            branch.children.iter().map(|c| c.entry.is_some()).collect()
+        };
+        assert_eq!(tagged(&tree.children[0]), [true, true]);
+        assert_eq!(tagged(&tree.children[1]), [true, false]);
     }
 }

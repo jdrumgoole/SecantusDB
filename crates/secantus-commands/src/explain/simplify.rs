@@ -11,99 +11,117 @@
 //! terms that differ in one bit. What it prints is the result, when the
 //! result is smaller than the tree it started from.
 //!
-//! Measured on mongod 8.2.11 (2026-11-24, `tools/probes/boolean_simplifier.py`
-//! and the cases in `tests/backlog/test_rm_found_2026_11_23_rm699.py`):
+//! The steps, as mongod r8.2.11's source has them (`query/compiler/rewrites/
+//! boolean_simplification/` and `matcher/expression_{simplifier,
+//! bitset_tree_converter,restorer}.cpp`), checked against a live 8.2.11 by
+//! `tools/probes/boolean_simplifier.py` (RM-774, RM-778):
 //!
-//! * a leaf is a predicate on a path (its `$not` is the same bit, negated),
-//!   and two leaves are one bit when they are equal as mongod compares them
-//!   (`1` and `1.0`; an `$in`'s values sorted); the first one met names the
-//!   bit in the printed result;
-//! * an `$or` that names a bit both ways is `$alwaysTrue`, an `$and` that
-//!   does so is `$alwaysFalse`, whatever else it holds (the two leaves of
-//!   one node share a bitset, which cannot hold both);
-//! * a node's DNF is its children's, combined (an `$or`: their union; an
-//!   `$and`: their product, a term that needs a bit both ways dropped), then
-//!   a term that another term absorbs (`a` over `a & b`) is dropped, and
-//!   then Quine-McCluskey merges terms that differ in one bit (`a & b` and
-//!   `a & !b` are `a`), over and over. A term that merging made does not
-//!   absorb the terms it was made beside (`a & c` stays beside `c`), which
-//!   is why the result is not the minimal cover;
+//! * `Reader` is the converter: a leaf is a bit (its `$not` the same bit,
+//!   negated), and two leaves are one bit when mongod compares them equal;
+//!   the first one met names the bit in the result. A node's own leaves
+//!   share one bitset, so an `$or` naming a bit both ways is always true
+//!   and an `$and` always false; the walk STOPS there, so the size of the
+//!   tree counts only what it had reached;
+//! * `dnf` expands the whole tree, pushing negations down, and simplifies
+//!   nothing on the way. Absorption then runs once, over the result;
+//! * Quine-McCluskey runs once, and only when a term holds a negation. It
+//!   keeps which input terms each prime implicant covers, and Petrick's
+//!   method picks the cheapest cover. When the essential implicants cover
+//!   every term, Petrick's method returns only that one cover, and mongod
+//!   then keeps EVERY implicant, redundant ones included;
 //! * with `internalQueryDoNotOpenContainedOrsInSimplifier` (true), a tree
-//!   whose root is an `$and` comes back with the predicates every term
-//!   shares taken out of its `$or`: `c & (a | b)`, not `(a & c) | (b & c)`;
-//!   a tree whose root is an `$or` comes back as the terms;
-//! * the result replaces the tree only when it is SMALLER (a node, a leaf, a
-//!   `$not` each count one), by `internalQueryMaxSizeFactorToSimplify` (1.0);
-//! * more than `internalQueryMaximumNumberOfUniquePredicatesToSimplify` (64)
-//!   bits, or more than `internalQueryMaximumNumberOfMintermsInSimplifier`
-//!   (1,000) terms at any step, leave the tree as it was.
-//!
-//! This is the simplifier as measured, not a port of mongod's source: the
-//! seeded random trees of `tools/probes/boolean_simplifier.py` differ from
-//! mongod on about 0.3 percent (RM-778).
+//!   whose root is an `$and` has the predicates every term shares taken out;
+//! * the result replaces the tree only when it is SMALLER. A result's size
+//!   is its bitset tree's, where a lone predicate is an `$and` of one leaf
+//!   (size 2); the original's counts nodes and leaves, and no `$not`.
 //!
 //! The result is not optimised again (an `$or` of equalities is not folded
 //! into an `$in`), only sorted as every `parsedQuery` is.
 
 use bson::{doc, Bson, Document};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 
-/// `internalQueryMaximumNumberOfUniquePredicatesToSimplify`.
+/// `internalQueryMaximumNumberOfUniquePredicatesToSimplify`: reaching it
+/// aborts, so 63 predicates are the most that are simplified.
 const MAX_PREDICATES: usize = 64;
 /// `internalQueryMaximumNumberOfMintermsInSimplifier`.
 const MAX_MINTERMS: usize = 1000;
+/// `internalQueryMaxNumPrimeImplicants`.
+const MAX_PRIME_IMPLICANTS: usize = 10_000;
+/// `Maxterm::numberOfBits()`: a bitset's size is its storage's, whole
+/// 64-bit blocks, however few predicates there are.
+const NUMBER_OF_BITS: usize = 64;
 
-/// One node of the tree mongod simplifies.
-#[derive(Clone, Debug, PartialEq)]
-enum Node {
-    /// `$alwaysTrue`, printed `{}`.
-    True,
-    /// `$alwaysFalse`.
-    False,
-    /// Predicate number `.0`, required to hold (`true`) or to fail.
-    Leaf(usize, bool),
-    And(Vec<Node>),
-    Or(Vec<Node>),
-    /// `$nor`: none of its children holds.
-    Nor(Vec<Node>),
-}
-
-/// A `Minterm`: the bits a term names, and the value each must have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// A `BitsetTerm`: the bits a term names, and the value each must have.
+/// The field order is mongod's `operator<`: the mask first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Term {
     mask: u64,
     vals: u64,
 }
 
-type Maxterm = BTreeSet<Term>;
+impl Term {
+    fn set(&mut self, bit: usize, value: bool) {
+        self.mask |= 1 << bit;
+        self.vals = (self.vals & !(1 << bit)) | (u64::from(value) << bit);
+    }
 
-/// The leaf predicates met so far, each once.
-#[derive(Default)]
-struct Predicates {
-    leaves: Vec<Document>,
+    fn flipped(self) -> Term {
+        Term {
+            mask: self.mask,
+            vals: !self.vals & self.mask,
+        }
+    }
+
+    /// Every bit `self` names, `other` names the same way (equal included).
+    fn absorbs(self, other: Term) -> bool {
+        self.mask & !other.mask == 0 && other.vals & self.mask == self.vals
+    }
+
+    /// The term's literals, one term each.
+    fn literals(self) -> impl Iterator<Item = (usize, bool)> {
+        (0..MAX_PREDICATES)
+            .filter(move |i| self.mask >> i & 1 == 1)
+            .map(move |i| (i, self.vals >> i & 1 == 1))
+    }
 }
 
-impl Predicates {
-    fn index(&mut self, leaf: Document) -> Option<usize> {
-        if let Some(i) = self
-            .leaves
-            .iter()
-            .position(|l| super::parsed::same_clause(l, &leaf))
-        {
-            return Some(i);
+/// A `BitsetTreeNode`.
+#[derive(Debug, Default)]
+struct Node {
+    is_or: bool,
+    negated: bool,
+    leaves: Term,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn new(is_or: bool, negated: bool) -> Node {
+        Node {
+            is_or,
+            negated,
+            ..Node::default()
         }
-        if self.leaves.len() == MAX_PREDICATES {
-            return None;
-        }
-        self.leaves.push(leaf);
-        Some(self.leaves.len() - 1)
     }
+
+    /// `calculateSize`.
+    fn size(&self) -> usize {
+        1 + self.leaves.mask.count_ones() as usize
+            + self.children.iter().map(Node::size).sum::<usize>()
+    }
+}
+
+/// What a node's children settled (`BitConflict`).
+#[derive(Clone, Copy, PartialEq)]
+enum Conflict {
+    AlwaysTrue,
+    AlwaysFalse,
 }
 
 /// Whether `value` holds a match type the simplifier does not read: the
 /// `$_internalSchema*` predicates `$jsonSchema` parses into, and the
-/// bucket and hashed-key ones. One of them anywhere in the tree leaves the
-/// whole tree as it was (measured 8.2.11, 2026-11-24).
+/// bucket and hashed-key ones. One of them, where the walk meets it, leaves
+/// the whole tree as it was (measured 8.2.11, 2026-11-24).
 fn unsupported(value: &Bson) -> bool {
     match value {
         Bson::Document(d) => d.iter().any(|(k, v)| {
@@ -117,7 +135,7 @@ fn unsupported(value: &Bson) -> bool {
     }
 }
 
-/// Whether `d` is a leaf mongod will not read as a bit.
+/// Whether `d` is a leaf this server does not read as a bit.
 fn opaque(d: &Document) -> bool {
     d.iter().any(|(k, v)| {
         k == "$text"
@@ -128,328 +146,494 @@ fn opaque(d: &Document) -> bool {
     }) || unsupported(&Bson::Document(d.clone()))
 }
 
-fn read(d: &Document, preds: &mut Predicates) -> Option<Node> {
-    if d.is_empty() {
-        return Some(Node::True);
-    }
-    if d.len() == 1 {
-        let (key, value) = d.iter().next()?;
-        match (key.as_str(), value) {
-            ("$and" | "$or" | "$nor", Bson::Array(items)) => {
-                let children = items
-                    .iter()
-                    .map(|i| read(i.as_document()?, preds))
-                    .collect::<Option<Vec<_>>>()?;
-                return Some(match key.as_str() {
-                    "$and" => Node::And(children),
-                    "$or" => Node::Or(children),
-                    _ => Node::Nor(children),
-                });
-            }
-            ("$alwaysFalse", _) => return Some(Node::False),
-            ("$alwaysTrue", _) => return Some(Node::True),
-            (path, Bson::Document(pred)) if !path.starts_with('$') => {
-                if let (1, Some(Bson::Document(inner))) = (pred.len(), pred.get("$not")) {
-                    let mut positive = Document::new();
-                    positive.insert(path, inner.clone());
-                    if opaque(&positive) {
-                        return None;
+/// The converter's walk (`BitsetVisitor` and its `Context`).
+#[derive(Default)]
+struct Reader {
+    leaves: Vec<Document>,
+    size: usize,
+    conflict: Option<Conflict>,
+    aborted: bool,
+}
+
+impl Reader {
+    /// Reads `d` into `parent`, or over it when it is the root (which a
+    /// node below a `$not` never is).
+    fn visit(&mut self, d: &Document, parent: &mut Node, negated: bool, root: bool) {
+        if d.is_empty() {
+            return self.node(&[], Node::new(false, negated), parent, root);
+        }
+        if let (1, Some((key, value))) = (d.len(), d.iter().next()) {
+            match (key.as_str(), value) {
+                // A `$nor` of one child is its `$not`, which has no size.
+                ("$nor", Bson::Array(items)) if items.len() == 1 => {
+                    let Some(child) = items[0].as_document() else {
+                        self.aborted = true;
+                        return;
+                    };
+                    return self.visit(child, parent, !negated, false);
+                }
+                ("$and", Bson::Array(items)) => {
+                    return self.node(items, Node::new(false, negated), parent, root)
+                }
+                ("$or", Bson::Array(items)) => {
+                    return self.node(items, Node::new(true, negated), parent, root)
+                }
+                ("$nor", Bson::Array(items)) => {
+                    return self.node(items, Node::new(true, !negated), parent, root)
+                }
+                ("$alwaysTrue" | "$alwaysFalse", _) => {
+                    self.size += 1;
+                    self.conflict = Some(if (key == "$alwaysTrue") != negated {
+                        Conflict::AlwaysTrue
+                    } else {
+                        Conflict::AlwaysFalse
+                    });
+                    return;
+                }
+                (path, Bson::Document(pred)) if !path.starts_with('$') => {
+                    if let (1, Some(Bson::Document(inner))) = (pred.len(), pred.get("$not")) {
+                        let mut positive = Document::new();
+                        positive.insert(path, inner.clone());
+                        return self.leaf(positive, parent, !negated);
                     }
-                    return Some(Node::Leaf(preds.index(positive)?, false));
+                }
+                _ => {}
+            }
+        }
+        self.leaf(d.clone(), parent, negated);
+    }
+
+    fn node(&mut self, items: &[Bson], mut node: Node, parent: &mut Node, root: bool) {
+        self.size += 1;
+        // The value of a child that decides the node; the other leaves it.
+        let decisive = if node.is_or {
+            Conflict::AlwaysTrue
+        } else {
+            Conflict::AlwaysFalse
+        };
+        for item in items {
+            let Some(child) = item.as_document() else {
+                self.aborted = true;
+                return;
+            };
+            self.visit(child, &mut node, false, false);
+            if self.conflict == Some(decisive) {
+                self.conflict = Some(if node.is_or != node.negated {
+                    Conflict::AlwaysTrue
+                } else {
+                    Conflict::AlwaysFalse
+                });
+                return;
+            }
+            self.conflict = None;
+            if self.aborted {
+                return;
+            }
+        }
+        if root {
+            *parent = node;
+        } else {
+            parent.children.push(node);
+        }
+    }
+
+    fn leaf(&mut self, leaf: Document, parent: &mut Node, negated: bool) {
+        self.size += 1;
+        if opaque(&leaf) {
+            self.aborted = true;
+            return;
+        }
+        let known = self
+            .leaves
+            .iter()
+            .position(|l| super::parsed::same_clause(l, &leaf));
+        let bit = known.unwrap_or_else(|| {
+            self.leaves.push(leaf);
+            self.leaves.len() - 1
+        });
+        if self.leaves.len() >= MAX_PREDICATES {
+            self.aborted = true;
+            return;
+        }
+        if parent.leaves.mask >> bit & 1 == 1 && (parent.leaves.vals >> bit & 1 == 1) == negated {
+            self.conflict = Some(if parent.is_or {
+                Conflict::AlwaysTrue
+            } else {
+                Conflict::AlwaysFalse
+            });
+        } else {
+            parent.leaves.set(bit, !negated);
+        }
+    }
+}
+
+/// `convertToDNF`: the tree's terms, in the order the expansion makes them.
+fn dnf(node: &Node, negated: bool) -> Option<Vec<Term>> {
+    let negated = node.negated != negated;
+    let leaves = if negated {
+        node.leaves.flipped()
+    } else {
+        node.leaves
+    };
+    if node.is_or != negated {
+        let mut all: Vec<Term> = leaves
+            .literals()
+            .map(|(bit, value)| {
+                let mut t = Term::default();
+                t.set(bit, value);
+                t
+            })
+            .collect();
+        for child in &node.children {
+            let theirs = dnf(child, negated)?;
+            if all.len() + theirs.len() > MAX_MINTERMS {
+                return None;
+            }
+            all.extend(theirs);
+        }
+        return Some(all);
+    }
+    let mut all = vec![leaves];
+    for child in &node.children {
+        let theirs = dnf(child, negated)?;
+        if all.len() * theirs.len() > MAX_MINTERMS {
+            return None;
+        }
+        let mut next = Vec::with_capacity(all.len() * theirs.len());
+        for x in &all {
+            for y in &theirs {
+                if (x.vals ^ y.vals) & x.mask & y.mask == 0 {
+                    next.push(Term {
+                        mask: x.mask | y.mask,
+                        vals: x.vals | y.vals,
+                    });
                 }
             }
-            _ => {}
+        }
+        all = next;
+    }
+    Some(all)
+}
+
+/// `removeRedundancies`: the terms no other absorbs, one of each, in order.
+fn remove_redundancies(terms: &[Term]) -> Vec<Term> {
+    let mut order: Vec<usize> = (0..terms.len()).collect();
+    order.sort_by_key(|&i| terms[i].mask.count_ones());
+    let mut kept: Vec<usize> = Vec::new();
+    for i in order {
+        if !kept.iter().any(|&k| terms[k].absorbs(terms[i])) {
+            kept.push(i);
         }
     }
-    if opaque(d) {
-        return None;
-    }
-    Some(Node::Leaf(preds.index(d.clone())?, true))
+    kept.sort_unstable();
+    kept.into_iter().map(|i| terms[i]).collect()
 }
 
-fn negate(n: &Node) -> Node {
-    match n {
-        Node::True => Node::False,
-        Node::False => Node::True,
-        Node::Leaf(i, p) => Node::Leaf(*i, !p),
-        Node::And(c) => Node::Or(c.iter().map(negate).collect()),
-        Node::Or(c) => Node::And(c.iter().map(negate).collect()),
-        Node::Nor(c) => Node::Or(c.clone()),
-    }
-}
+/// A set of term or implicant numbers (`DynamicBitset`), of a fixed size.
+#[derive(Clone, Debug, PartialEq)]
+struct Bits(Vec<u64>);
 
-/// mongod's size of a tree: a node and a leaf count one each (a `$not`
-/// of a leaf is no node of its own).
-fn size(n: &Node) -> usize {
-    match n {
-        Node::True | Node::False => 1,
-        Node::Leaf(..) => 1,
-        // A `$nor` of one child is its `$not`, which is no node of its own.
-        Node::Nor(c) if c.len() == 1 => size(&c[0]),
-        Node::And(c) | Node::Or(c) | Node::Nor(c) => 1 + c.iter().map(size).sum::<usize>(),
+impl Bits {
+    fn new(size: usize) -> Bits {
+        Bits(vec![0; size.div_ceil(64)])
     }
-}
 
-/// The constants a node's own leaves settle: an `$or` naming a bit both
-/// ways is true, an `$and` is false, and a constant child decides or leaves
-/// its parent (`$alwaysTrue` in an `$and`).
-fn settle(n: &Node) -> Node {
-    let (children, is_and) = match n {
-        Node::And(c) => (c, true),
-        Node::Or(c) => (c, false),
-        Node::Nor(c) => {
-            return match settle(&Node::Or(c.clone())) {
-                Node::True => Node::False,
-                Node::False => Node::True,
-                Node::Or(rest) => Node::Nor(rest),
-                other => negate(&other),
-            };
-        }
-        other => return other.clone(),
-    };
-    let (identity, decisive) = if is_and {
-        (Node::True, Node::False)
-    } else {
-        (Node::False, Node::True)
-    };
-    let mut kept: Vec<Node> = Vec::new();
-    let mut seen: Vec<(usize, bool)> = Vec::new();
-    for child in children {
-        let child = settle(child);
-        if child == decisive {
-            return decisive;
-        }
-        if child == identity {
-            continue;
-        }
-        if let Node::Leaf(i, p) = child {
-            if seen.iter().any(|&(j, q)| j == i && q != p) {
-                return decisive;
-            }
-            seen.push((i, p));
-        }
-        kept.push(child);
+    fn one(size: usize, bit: usize) -> Bits {
+        let mut b = Bits::new(size);
+        b.0[bit / 64] |= 1 << (bit % 64);
+        b
     }
-    if kept.is_empty() {
-        return identity;
+
+    fn union(&self, other: &Bits) -> Bits {
+        Bits(self.0.iter().zip(&other.0).map(|(a, b)| a | b).collect())
     }
-    if is_and {
-        Node::And(kept)
-    } else {
-        Node::Or(kept)
+
+    fn intersects(&self, other: &Bits) -> bool {
+        self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)
+    }
+
+    fn is_subset(&self, other: &Bits) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
+    }
+
+    fn count(&self) -> u32 {
+        self.0.iter().map(|b| b.count_ones()).sum()
+    }
+
+    fn members(&self) -> Vec<usize> {
+        (0..self.0.len() * 64)
+            .filter(|i| self.0[i / 64] >> (i % 64) & 1 == 1)
+            .collect()
     }
 }
 
-/// `a` absorbs `b`: every bit `a` names, `b` names the same way.
-fn absorbs(a: Term, b: Term) -> bool {
-    a != b && a.mask & b.mask == a.mask && b.vals & a.mask == a.vals
+/// A row of `QmcTable`: the terms with one number of true predicates, each
+/// with the input terms it covers and whether it was combined.
+type Row = BTreeMap<Term, (Bits, bool)>;
+
+fn qmc_insert(table: &mut Vec<Row>, term: Term, covered: Bits) {
+    let count = term.vals.count_ones() as usize;
+    if table.len() <= count {
+        table.resize_with(count + 1, Row::new);
+    }
+    // The first cover found for a term stays (`emplace`).
+    table[count].entry(term).or_insert((covered, false));
 }
 
-fn absorb(terms: &Maxterm) -> Maxterm {
-    terms
-        .iter()
-        .filter(|t| !terms.iter().any(|o| absorbs(*o, **t)))
-        .copied()
-        .collect()
-}
-
-/// Quine-McCluskey as mongod runs it: terms with one mask that differ in
-/// one bit merge into a term without that bit, and what was merged goes.
-fn quine_mccluskey(mut terms: Maxterm) -> Maxterm {
-    loop {
-        let list: Vec<Term> = terms.iter().copied().collect();
-        let mut merged = Maxterm::new();
-        let mut used: BTreeSet<Term> = BTreeSet::new();
-        for (i, x) in list.iter().enumerate() {
-            for y in &list[i + 1..] {
-                if x.mask != y.mask {
+/// `combine`: the terms with one mask that differ in one bit, without it.
+fn combine(table: &mut [Row]) -> Vec<Row> {
+    let mut result = Vec::new();
+    for i in 1..table.len() {
+        let (low, high) = table.split_at_mut(i);
+        for (l, (l_covered, l_combined)) in &mut low[i - 1] {
+            for (r, (r_covered, r_combined)) in &mut high[0] {
+                let diff = l.vals ^ r.vals;
+                if l.mask != r.mask || diff.count_ones() != 1 {
                     continue;
                 }
-                let diff = x.vals ^ y.vals;
-                if diff.count_ones() == 1 {
-                    merged.insert(Term {
-                        mask: x.mask & !diff,
-                        vals: x.vals & !diff,
-                    });
-                    used.insert(*x);
-                    used.insert(*y);
-                }
+                *l_combined = true;
+                *r_combined = true;
+                let term = Term {
+                    mask: l.mask & !diff,
+                    vals: l.vals & r.vals,
+                };
+                qmc_insert(&mut result, term, l_covered.union(r_covered));
             }
         }
-        if merged.is_empty() {
-            return terms;
-        }
-        terms = terms.difference(&used).copied().collect();
-        terms.extend(merged);
     }
+    result
 }
 
-fn simplified(terms: Maxterm, and: bool) -> Option<Maxterm> {
-    if terms.len() > MAX_MINTERMS {
-        return None;
+/// `findPrimeImplicants`: each with the input terms it covers.
+fn prime_implicants(terms: &[Term]) -> (Vec<Term>, Vec<Bits>) {
+    let mut table = Vec::new();
+    for (i, term) in terms.iter().enumerate() {
+        qmc_insert(&mut table, *term, Bits::one(terms.len(), i));
     }
-    let merged = quine_mccluskey(absorb(&terms));
-    // An `$and`'s product is absorbed again once merged; an `$or`'s union
-    // is not (`a & c` stays beside the `c` that `c & d` and `c & !d` made).
-    Some(if and { absorb(&merged) } else { merged })
-}
-
-/// A node's DNF, simplified at every node.
-fn dnf(n: &Node) -> Option<Maxterm> {
-    match n {
-        Node::True => Some([Term { mask: 0, vals: 0 }].into_iter().collect()),
-        Node::False => Some(Maxterm::new()),
-        Node::Leaf(i, p) => Some(
-            [Term {
-                mask: 1 << i,
-                vals: u64::from(*p) << i,
-            }]
-            .into_iter()
-            .collect(),
-        ),
-        Node::Nor(c) => dnf(&Node::And(c.iter().map(negate).collect())),
-        Node::Or(c) => {
-            let mut all = Maxterm::new();
-            for child in c {
-                all.extend(dnf(child)?);
-                if all.len() > MAX_MINTERMS {
-                    return None;
-                }
+    let mut seen = HashSet::new();
+    let (mut primes, mut covers) = (Vec::new(), Vec::new());
+    while !table.is_empty() {
+        let next = combine(&mut table);
+        for (term, (covered, combined)) in table.into_iter().flatten() {
+            if !combined && seen.insert(term) {
+                primes.push(term);
+                covers.push(covered);
             }
-            simplified(all, false)
         }
-        Node::And(c) => {
-            let mut all: Maxterm = [Term { mask: 0, vals: 0 }].into_iter().collect();
-            for child in c {
-                let theirs = dnf(child)?;
-                let mut next = Maxterm::new();
-                for x in &all {
-                    for y in &theirs {
-                        let both = x.mask & y.mask;
-                        if (x.vals ^ y.vals) & both != 0 {
-                            continue;
-                        }
-                        next.insert(Term {
-                            mask: x.mask | y.mask,
-                            vals: x.vals | y.vals,
-                        });
-                    }
-                    if next.len() > MAX_MINTERMS {
-                        return None;
-                    }
-                }
-                all = next;
+        table = next;
+    }
+    (primes, covers)
+}
+
+/// `ImplicantSum::insert`: adds `new` unless a member absorbs it, and
+/// drops the members it absorbs. The order decides ties between covers, so
+/// the removal swaps with the last member as mongod's does.
+fn sum_insert(sum: &mut Vec<Bits>, new: Bits) {
+    let mut pos = 0;
+    while pos < sum.len() {
+        if sum[pos].count() <= new.count() && sum[pos].is_subset(&new) {
+            return;
+        }
+        if new.is_subset(&sum[pos]) {
+            sum.swap_remove(pos);
+        } else {
+            pos += 1;
+        }
+    }
+    sum.push(new);
+}
+
+/// `petricksMethod`: the covers to choose from; only the essential
+/// implicants when they cover every term, none when there are too many.
+fn petrick(covers: &[Bits]) -> Vec<Vec<usize>> {
+    let n = covers.len();
+    let mut table: Vec<Vec<Bits>> = Vec::new();
+    for (implicant, covered) in covers.iter().enumerate() {
+        for term in covered.members() {
+            if table.len() <= term {
+                table.resize_with(term + 1, Vec::new);
             }
-            simplified(all, true)
+            table[term].push(Bits::one(n, implicant));
         }
     }
-}
-
-/// The literals of a term, by bit.
-fn literals(t: Term) -> Vec<Node> {
-    (0..MAX_PREDICATES)
-        .filter(|i| t.mask >> i & 1 == 1)
-        .map(|i| Node::Leaf(i, t.vals >> i & 1 == 1))
-        .collect()
-}
-
-fn conjunction(mut lits: Vec<Node>) -> Node {
-    match lits.len() {
-        0 => Node::True,
-        1 => lits.pop().expect("one"),
-        _ => Node::And(lits),
-    }
-}
-
-/// The tree for a result: the terms ORed; with `factor`, the predicates
-/// every term shares ANDed outside.
-fn tree(terms: &Maxterm, factor: bool) -> Node {
-    let list: Vec<Term> = terms.iter().copied().collect();
-    if list.is_empty() {
-        return Node::False;
-    }
-    let common = if factor && list.len() > 1 {
-        let mask = list.iter().fold(u64::MAX, |m, t| m & t.mask);
-        // A bit common to every term, named the same way in each.
-        let first = list[0];
-        let same = list.iter().fold(mask, |m, t| m & !(t.vals ^ first.vals));
-        Term {
-            mask: same,
-            vals: first.vals & same,
+    let mut essential = Bits::new(n);
+    for sum in &table {
+        if let [only] = sum.as_slice() {
+            essential = essential.union(only);
         }
-    } else {
-        Term { mask: 0, vals: 0 }
+    }
+    table.retain(|sum| !sum.iter().any(|i| i.intersects(&essential)));
+    let mut made = 0;
+    while table.len() > 1 {
+        let (Some(last), Some(before)) = (table.pop(), table.pop()) else {
+            break;
+        };
+        made += last.len() * before.len();
+        if made > MAX_PRIME_IMPLICANTS {
+            return Vec::new();
+        }
+        let mut product = Vec::new();
+        for l in &last {
+            for r in &before {
+                sum_insert(&mut product, l.union(r));
+            }
+        }
+        table.push(product);
+    }
+    match table.pop() {
+        None => vec![essential.members()],
+        Some(sum) => sum.iter().map(|i| i.union(&essential).members()).collect(),
+    }
+}
+
+/// `quineMcCluskey`.
+fn quine_mccluskey(terms: &[Term]) -> Vec<Term> {
+    let (primes, covers) = prime_implicants(terms);
+    let choices = petrick(&covers);
+    // One cover is no choice, and mongod keeps every implicant.
+    if choices.len() < 2 {
+        return primes;
+    }
+    let cost = |cover: &Vec<usize>| {
+        cover
+            .iter()
+            .map(|&i| NUMBER_OF_BITS + primes[i].mask.count_ones() as usize)
+            .sum::<usize>()
     };
-    let rest: Vec<Node> = list
+    match choices.iter().min_by_key(|c| cost(c)) {
+        Some(best) => best.iter().map(|&i| primes[i]).collect(),
+        None => primes,
+    }
+}
+
+/// `convertToBitsetTree`.
+fn tree(terms: &[Term]) -> Node {
+    if let [only] = terms {
+        return Node {
+            leaves: *only,
+            ..Node::default()
+        };
+    }
+    let mut node = Node::new(true, false);
+    for term in terms {
+        if term.mask.count_ones() == 1 {
+            node.leaves.mask |= term.mask;
+            node.leaves.vals = (node.leaves.vals & !term.mask) | term.vals;
+        } else {
+            node.children.push(tree(&[*term]));
+        }
+    }
+    node
+}
+
+/// `handleRootedAndCase`: the predicates every term shares, ANDed outside
+/// what is left of the terms.
+fn rooted_and(mut terms: Vec<Term>) -> Node {
+    let Some(first) = terms.first().copied() else {
+        return tree(&terms);
+    };
+    let mask = terms
         .iter()
-        .map(|t| {
-            conjunction(literals(Term {
-                mask: t.mask & !common.mask,
-                vals: t.vals & !common.mask,
-            }))
-        })
-        .collect();
-    let body = if rest.len() == 1 {
-        rest.into_iter().next().expect("one")
-    } else {
-        Node::Or(rest)
-    };
-    if common.mask == 0 {
-        return body;
+        .fold(first.mask, |m, t| m & t.mask & !(t.vals ^ first.vals));
+    if mask == 0 {
+        return tree(&terms);
     }
-    let mut parts = literals(common);
-    parts.push(body);
-    Node::And(parts)
+    let mut top = tree(&[Term {
+        mask,
+        vals: first.vals & mask,
+    }]);
+    for t in &mut terms {
+        t.mask &= !mask;
+        t.vals &= !mask;
+    }
+    if terms.iter().all(|t| t.mask != 0) {
+        top.children.push(tree(&terms));
+    }
+    top
 }
 
-fn write(n: &Node, preds: &Predicates) -> Document {
-    match n {
-        Node::True => Document::new(),
-        Node::False => doc! { "$alwaysFalse": 1 },
-        Node::Leaf(i, true) => preds.leaves[*i].clone(),
-        Node::Leaf(i, false) => {
-            let positive = &preds.leaves[*i];
-            match positive.iter().next() {
-                Some((path, inner)) if positive.len() == 1 && !path.starts_with('$') => {
-                    let mut out = Document::new();
-                    out.insert(path.clone(), doc! { "$not": inner.clone() });
-                    out
-                }
-                _ => doc! { "$nor": [Bson::Document(positive.clone())] },
+/// `simplifyBitsetTree`.
+fn simplify_tree(root: Node) -> Option<Node> {
+    if root.children.is_empty() {
+        // One term: only its negation is pushed down (`applyDeMorgan`).
+        return Some(if root.negated {
+            Node {
+                is_or: !root.is_or,
+                leaves: root.leaves.flipped(),
+                ..Node::default()
             }
+        } else {
+            root
+        });
+    }
+    let mut terms = remove_redundancies(&dnf(&root, false)?);
+    if terms.iter().any(|t| t.mask != t.vals) {
+        terms = quine_mccluskey(&terms);
+    }
+    Some(if root.is_or {
+        tree(&terms)
+    } else {
+        rooted_and(terms)
+    })
+}
+
+/// `restoreOneLeaf`.
+fn write_leaf(positive: &Document, value: bool) -> Document {
+    if value {
+        return positive.clone();
+    }
+    match positive.iter().next() {
+        Some((path, inner)) if positive.len() == 1 && !path.starts_with('$') => {
+            let mut out = Document::new();
+            out.insert(path.clone(), doc! { "$not": inner.clone() });
+            out
         }
-        Node::And(c) => {
-            doc! { "$and": c.iter().map(|x| Bson::Document(write(x, preds))).collect::<Vec<_>>() }
-        }
-        Node::Or(c) => {
-            doc! { "$or": c.iter().map(|x| Bson::Document(write(x, preds))).collect::<Vec<_>>() }
-        }
-        Node::Nor(c) => {
-            doc! { "$nor": c.iter().map(|x| Bson::Document(write(x, preds))).collect::<Vec<_>>() }
-        }
+        _ => doc! { "$nor": [Bson::Document(positive.clone())] },
+    }
+}
+
+/// `restore`: a node of one child is that child.
+fn write(n: &Node, leaves: &[Document]) -> Document {
+    let mut children: Vec<Document> = n
+        .leaves
+        .literals()
+        .map(|(bit, value)| write_leaf(&leaves[bit], value))
+        .chain(n.children.iter().map(|c| write(c, leaves)))
+        .collect();
+    match (children.len(), n.is_or) {
+        (1, _) => children.remove(0),
+        (0, true) => doc! { "$alwaysFalse": 1 },
+        (0, false) => Document::new(),
+        (_, true) => doc! { "$or": children },
+        (_, false) => doc! { "$and": children },
     }
 }
 
 /// `parsed` (a `parsedQuery`'s tree) simplified as mongod simplifies it,
 /// or `None` where mongod leaves the tree as it is.
 pub(crate) fn simplify(parsed: &Document) -> Option<Document> {
-    let mut preds = Predicates::default();
-    let original = read(parsed, &mut preds)?;
-    if !matches!(original, Node::And(_) | Node::Or(_) | Node::Nor(_)) {
+    if !matches!(
+        parsed.keys().next().map(String::as_str),
+        Some("$and" | "$or" | "$nor")
+    ) {
         return None;
     }
-    let settled = settle(&original);
-    let result = match settled {
-        Node::True | Node::False => settled.clone(),
-        _ => {
-            let terms = dnf(&settled)?;
-            tree(&terms, matches!(settled, Node::And(_)))
-        }
-    };
-    if size(&result) >= size(&original) {
+    let mut reader = Reader::default();
+    let mut root = Node::default();
+    reader.visit(parsed, &mut root, false, true);
+    if reader.aborted {
         return None;
     }
-    Some(write(&result, &preds))
+    match reader.conflict {
+        Some(Conflict::AlwaysTrue) => root = Node::default(),
+        Some(Conflict::AlwaysFalse) => root = Node::new(true, false),
+        None => {}
+    }
+    let result = simplify_tree(root)?;
+    if reader.size <= result.size() {
+        return None;
+    }
+    Some(write(&result, &reader.leaves))
 }
 
 #[cfg(test)]
@@ -486,5 +670,36 @@ mod tests {
         // leaves it simplifies to is no smaller (measured 8.2.11).
         let d = doc! { "$nor": [{ "$and": [{ "a": { "$eq": 1 } }, { "b": { "$eq": 1 } }] }] };
         assert_eq!(simplify(&d), None);
+    }
+
+    /// Terms over `a`, `b`, `c` as bits 0, 1 and 2: `(mask, vals)`.
+    fn terms(of: &[(u64, u64)]) -> Vec<Term> {
+        of.iter().map(|&(mask, vals)| Term { mask, vals }).collect()
+    }
+
+    #[test]
+    fn essential_implicants_that_cover_everything_prune_nothing() {
+        // a&b | !a&c | b&c: no merge, each essential, so all three stay.
+        let input = terms(&[(0b011, 0b011), (0b101, 0b100), (0b110, 0b110)]);
+        assert_eq!(quine_mccluskey(&input).len(), 3);
+    }
+
+    #[test]
+    fn petrick_picks_a_smallest_cover() {
+        // The cyclic core: six minterms, six primes, three are enough.
+        let input = terms(&[(7, 0), (7, 1), (7, 2), (7, 5), (7, 6), (7, 7)]);
+        assert_eq!(prime_implicants(&input).0.len(), 6);
+        assert_eq!(quine_mccluskey(&input).len(), 3);
+    }
+
+    #[test]
+    fn sixty_four_predicates_are_too_many() {
+        let query = |n: usize| {
+            let mut all: Vec<Document> = (0..n).map(|i| doc! { format!("f{i}"): 1 }).collect();
+            all.push(doc! { "$or": [{ "f0": 1 }, { "f1": 1 }] });
+            doc! { "$and": all }
+        };
+        assert!(simplify(&query(63)).is_some());
+        assert_eq!(simplify(&query(64)), None);
     }
 }

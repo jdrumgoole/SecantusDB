@@ -16,6 +16,7 @@ import datetime
 from typing import Any
 
 import pytest
+from bson import json_util
 
 
 def _create(db: Any) -> None:
@@ -40,12 +41,12 @@ def _ddl_entries(client: Any, db: str) -> list[tuple[str, str, list[str]]]:
     return out
 
 
-@pytest.mark.backlog("RM-740")
+@pytest.mark.backlog_fixed("RM-740")
 def test_a_time_series_create_is_logged_as_mongods(rust_mongo: Any, mongod_rs: Any) -> None:
     """The entries a time-series `create` logs: on mongod 8.2.11 the
     buckets' `create` (with `clusteredIndex`, `timeseries` and the bucket
     `validator`), the buckets' `createIndexes`, then `system.views`' own
-    `create` and the view's insert. This server logs a `create` of `ts`
+    `create` and the view's insert. This server logged a `create` of `ts`
     itself (with an `idIndex`), a buckets `create` with `clusteredIndex`
     alone, and a `createIndexes` of `ts` beside the buckets' one."""
     got = {}
@@ -60,6 +61,105 @@ def test_a_time_series_create_is_logged_as_mongods(rust_mongo: Any, mongod_rs: A
         ("create", "rm740_log.system.views", ["idIndex"]),
         ("i", "rm740_log.system.views", ["_id", "pipeline", "viewOn"]),
     ], got["mongod"]
+    assert got["rust"] == got["mongod"]
+
+
+def _entries_after(client: Any, db: str, after: Any) -> list[tuple[str, str, list[str]]]:
+    """`(op, ns, the o fields)` of every entry after `after` naming `db`,
+    a command's namespace being the one it names."""
+    out = []
+    for e in client.local.oplog.rs.find({"ts": {"$gt": after}, "ns": {"$regex": f"^{db}\\."}}).sort(
+        "$natural", 1
+    ):
+        o = e["o"]
+        ns = e["ns"]
+        if e["op"] == "c":
+            first = next(iter(o))
+            ns = f"{db}.{o[first]}"
+            out.append((first, ns, sorted(k for k in o if k != first)))
+        else:
+            out.append((e["op"], ns, sorted(o)))
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-740")
+def test_a_time_series_collmod_and_drop_are_logged_as_mongods(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """`collMod` and `drop` of a time-series collection: on mongod 8.2.11
+    each `collMod` is logged on `system.buckets.ts`, a changed granularity
+    also as the replacement of the view document (before the command), and
+    the drop as the view document's delete, then the buckets' drop. This
+    server logged both `collMod`s on `ts` and dropped the buckets, then `ts`."""
+    got = {}
+    for server, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
+        name = "rm740_mod"
+        client.drop_database(name)
+        _create(client[name])
+        last = client.local.oplog.rs.find().sort("$natural", -1).limit(1)[0]["ts"]
+        client[name].command("collMod", "ts", expireAfterSeconds=100)
+        client[name].command("collMod", "ts", timeseries={"granularity": "minutes"})
+        client[name].ts.drop()
+        got[server] = _entries_after(client, name, last)
+    buckets = "rm740_mod.system.buckets.ts"
+    views = "rm740_mod.system.views"
+    assert got["mongod"] == [
+        ("collMod", buckets, ["expireAfterSeconds"]),
+        ("u", views, ["_id", "pipeline", "viewOn"]),
+        ("collMod", buckets, ["timeseries"]),
+        ("d", views, ["_id"]),
+        ("drop", buckets, []),
+    ], got["mongod"]
+    assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-740")
+def test_time_series_ddl_entries_hold_what_mongods_do(rust_mongo: Any, mongod_rs: Any) -> None:
+    """The whole `o` and `o2` of each entry (field order and integer types
+    included, UUIDs aside): what the command gave (`"off"`, the one changed
+    `timeseries` field) and the buckets' options before it. This server
+    logged the stored definition and a null, and the collection's options;
+    and `dropDatabase` logged a drop of the collection itself."""
+    got = {}
+    for server, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
+        name = "rm740_whole"
+        client.drop_database(name)
+        db = client[name]
+        _create(db)
+        db.ts.create_index([("m", 1)], name="mi")
+        last = client.local.oplog.rs.find().sort("$natural", -1).limit(1)[0]["ts"]
+        for change in (
+            {"expireAfterSeconds": 100},
+            {"expireAfterSeconds": "off"},
+            {},
+            {"timeseries": {"granularity": "seconds"}},
+            {"timeseries": {"granularity": "minutes"}},
+            {"timeseries": {"bucketMaxSpanSeconds": 100000, "bucketRoundingSeconds": 100000}},
+            {"index": {"name": "mi", "hidden": True}, "expireAfterSeconds": 9},
+        ):
+            db.command("collMod", "ts", **change)
+        db.ts.drop()
+        entries = []
+        for e in client.local.oplog.rs.find(
+            {"ts": {"$gt": last}, "ns": {"$regex": f"^{name}\\."}}
+        ).sort("$natural", 1):
+            e.get("o2", {}).get("collectionOptions_old", {}).pop("uuid", None)
+            entries.append(
+                json_util.dumps(
+                    [e["op"], e["ns"], e["o"], e.get("o2")],
+                    json_options=json_util.CANONICAL_JSON_OPTIONS,
+                )
+            )
+        _create(db)
+        last = client.local.oplog.rs.find().sort("$natural", -1).limit(1)[0]["ts"]
+        client.drop_database(name)
+        dropped = sorted(_entries_after(client, name, last)[:-1])
+        got[server] = (entries, dropped)
+    assert len(got["mongod"][0]) == 11, got["mongod"]
+    assert got["mongod"][1] == [
+        ("drop", "rm740_whole.system.buckets.ts", []),
+        ("drop", "rm740_whole.system.views", []),
+    ]
     assert got["rust"] == got["mongod"]
 
 

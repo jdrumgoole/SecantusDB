@@ -72,6 +72,24 @@ impl Out {
     }
 }
 
+/// The bytes of a string or a regex's pattern that a constant prints.
+const CONSTANT_BYTES: usize = 160;
+
+/// Whether a constant of `s` prints as text: one cut in the middle of a
+/// character is not UTF-8 (mongod sends it all the same).
+pub(super) fn prints_as_text(s: &str) -> bool {
+    s.len() <= CONSTANT_BYTES || s.is_char_boundary(CONSTANT_BYTES)
+}
+
+/// `s` as a constant prints it, and whether it was cut: its first 160 bytes
+/// (measured 8.2.11, 2026-11-30: 160 bytes print whole, 161 do not).
+fn cut(s: &str) -> (&str, bool) {
+    if s.len() <= CONSTANT_BYTES || !prints_as_text(s) {
+        return (s, false);
+    }
+    (&s[..CONSTANT_BYTES], true)
+}
+
 /// A constant as the printer writes it.
 fn constant(v: &Option<Bson>) -> String {
     match v {
@@ -83,7 +101,15 @@ fn constant(v: &Option<Bson>) -> String {
         Some(Bson::Undefined) => "undefined".to_string(),
         Some(Bson::Double(d)) => format!("{}L", g17(*d)),
         // Written as it is, with no escaping (`value_printer.cpp`).
-        Some(Bson::String(s)) => format!("\"{s}\""),
+        Some(Bson::String(s)) => match cut(s) {
+            (s, false) => format!("\"{s}\""),
+            (s, true) => format!("\"{s}\"..."),
+        },
+        Some(Bson::RegularExpression(re)) => {
+            let (pattern, was_cut) = cut(&re.pattern);
+            let more = if was_cut { " ... " } else { "" };
+            format!("/{pattern}{more}/{}", re.options)
+        }
         Some(other) => other.to_string(),
     }
 }
@@ -135,6 +161,8 @@ fn expr(e: &Expr, out: &mut Out) {
         }
         Expr::Const(v) => out.push(&constant(v)),
         Expr::Int64(n) => out.push(&format!("{n}ll")),
+        // Its pattern whole, however long.
+        Expr::Pcre(re) => out.push(&format!("PcreRegex(/{}/{})", re.pattern, re.options)),
         Expr::Func(name, args) => {
             out.push(name);
             out.push("(");
@@ -206,12 +234,18 @@ fn expr(e: &Expr, out: &mut Out) {
         Expr::TypeMatch(e, mask) => {
             out.push("typeMatch(");
             expr(e, out);
-            out.push(&format!(", {mask})"));
+            // The mask is an int32: MaxKey's bit is its sign.
+            out.push(&format!(", {})", *mask as i32));
         }
         Expr::ConvertInt32(e) => {
             out.push("convert ( ");
             expr(e, out);
             out.push(", int32)");
+        }
+        Expr::ConvertInt64(e) => {
+            out.push("convert ( ");
+            expr(e, out);
+            out.push(", int64)");
         }
         Expr::InList(s, _) => out.push(&format!("s{s}")),
         Expr::ObjSpec { fields, open, top } => {
@@ -222,11 +256,32 @@ fn expr(e: &Expr, out: &mut Out) {
                 out.push(&format!("MakeObjSpec({spec})"));
             }
         }
+        Expr::AddSpec { fields, added } => {
+            let names: Vec<String> = fields
+                .iter()
+                .map(|f| match added.iter().position(|a| *a == f.name) {
+                    Some(i) => format!("{} = Add({i})", f.name),
+                    None => spec_field(f, false),
+                })
+                .collect();
+            out.push(&format!(
+                "MakeObjSpec([{}], Closed, NewObj, 0)",
+                names.join(", ")
+            ));
+        }
         Expr::SetSpec(names) => {
+            // A dotted name is an object per component (measured 8.2.11,
+            // RM-827): `z.y` is `z = MakeObj([y = Set(0)], Open, NewObj, 0)`.
             let sets: Vec<String> = names
                 .iter()
                 .enumerate()
-                .map(|(i, n)| format!("{n} = Set({i})"))
+                .map(|(i, n)| {
+                    let mut parts = n.rsplit('.');
+                    let leaf = parts.next().unwrap_or_default();
+                    parts.fold(format!("{leaf} = Set({i})"), |inner, outer| {
+                        format!("{outer} = MakeObj([{inner}], Open, NewObj, 0)")
+                    })
+                })
                 .collect();
             out.push(&format!(
                 "MakeObjSpec([{}], Open, NewObj, 0)",
@@ -276,7 +331,13 @@ pub(super) fn list_value(v: &Bson) -> Option<String> {
             }
         }
         Bson::String(s) if !s.contains(['"', '\\']) && !s.chars().any(char::is_control) => {
-            format!("\"{s}\"")
+            // 160 bytes or more print as the first 150 and `...` (measured
+            // 8.2.11, 2026-11-30).
+            if s.len() < 160 {
+                format!("\"{s}\"")
+            } else {
+                format!("\"{}...\"", s.get(..150)?)
+            }
         }
         _ => return None,
     })
@@ -347,38 +408,36 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             index,
             uuid,
             fetch,
-            ..
-        } => {
-            let opt = |s: Option<u32>| s.map_or("none".to_string(), |s| format!("s{s}"));
-            push(
-                lines,
-                level,
-                format!(
-                    "[{node}] ixseek {} {} {} s{record_id} {} {} [] @\"{uuid}\" @\"{index}\" true ",
-                    key_string(low),
-                    key_string(high),
-                    opt(fetch.map(|f| f.0)),
-                    opt(fetch.map(|f| f.1)),
-                    opt(fetch.map(|f| f.2)),
-                ),
-            );
-        }
+            columns,
+            keys,
+        } => push(
+            lines,
+            level,
+            format!(
+                "[{node}] ixseek {} {} {} @\"{uuid}\" @\"{index}\" {} ",
+                key_string(low),
+                key_string(high),
+                entry_slots(*record_id, *fetch, columns),
+                !keys.backward,
+            ),
+        ),
         Stage::IxSeekBounds {
             node,
             low,
             high,
             record_id,
-            ident,
-            key,
-            snapshot,
+            fetch,
+            columns,
             index,
             uuid,
-            ..
+            local,
         } => push(
             lines,
             level,
             format!(
-                "[{node}] ixseek s{low} s{high} s{key} s{record_id} s{snapshot} s{ident} [] @\"{uuid}\" @\"{index}\" true "
+                "[{node}] ixseek s{low} s{high} {} @\"{uuid}\" @\"{index}\" {} ",
+                entry_slots(*record_id, *fetch, columns),
+                !local.as_ref().is_some_and(|l| l.keys.backward)
             ),
         ),
         Stage::UniqueRoaring { node, slot, input } => {
@@ -647,21 +706,32 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
     }
 }
 
-/// A seek key as `debugPrint` prints a KeyString: `KS(` and its bytes in
-/// upper-case hex.
 /// The environment's array of the seek intervals of an index scan
-/// (RM-831): `[{"l" : KS(..), "h" : KS(..)}, ...]`.
+/// (RM-831): `[{"l" : KS(..), "h" : KS(..)}, ...]`. The first eight are
+/// written out, the ninth is `{...}` and any more are one `...` (measured
+/// 8.2.11, 2 to 20 intervals and 1,000, RM-827).
 pub(super) fn seek_intervals(intervals: &[(Vec<u8>, Vec<u8>)]) -> String {
-    let parts: Vec<String> = intervals
+    let mut parts: Vec<String> = intervals
         .iter()
+        .take(8)
         .map(|(l, h)| format!("{{\"l\" : {}, \"h\" : {}}}", key_string(l), key_string(h)))
         .collect();
+    if intervals.len() > 8 {
+        parts.push("{...}".to_string());
+    }
+    if intervals.len() > 9 {
+        parts.push("...".to_string());
+    }
     format!("[{}]", parts.join(", "))
 }
 
+/// A seek key as `debugPrint` prints a KeyString: `KS(` and its bytes in
+/// upper-case hex, cut to 80 bytes and `...` (measured 8.2.11, in the plan
+/// text, its environment and `executionStats` alike, RM-827).
 fn key_string(bytes: &[u8]) -> String {
-    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
-    format!("KS({hex})")
+    let hex: String = bytes.iter().take(80).map(|b| format!("{b:02X}")).collect();
+    let more = if bytes.len() > 80 { "..." } else { "" };
+    format!("KS({hex}{more})")
 }
 
 /// A clustered collection's RecordId constant as the environment prints
@@ -754,6 +824,56 @@ fn join_stats(stage: &Stage, counted: &Counted, out: &mut Document) {
     out.insert("indexesUsed", used);
 }
 
+/// The slots an `ixseek` reads each entry into, as it prints them: the
+/// key's, the record id's, the snapshot id's and the index ident's, then
+/// each key field's and its place in the key.
+fn entry_slots(record_id: u32, fetch: Option<(u32, u32, u32)>, columns: &[(usize, u32)]) -> String {
+    let opt = |s: Option<u32>| s.map_or("none".to_string(), |s| format!("s{s}"));
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|(at, slot)| format!("s{slot} = {at}"))
+        .collect();
+    format!(
+        "{} s{record_id} {} {} [{}]",
+        opt(fetch.map(|f| f.0)),
+        opt(fetch.map(|f| f.1)),
+        opt(fetch.map(|f| f.2)),
+        columns.join(", "),
+    )
+}
+
+/// What an `ixseek`'s statistics say before its seek keys.
+fn entry_stats(
+    index: &str,
+    record_id: u32,
+    fetch: Option<(u32, u32, u32)>,
+    columns: &[(usize, u32)],
+    counted: &Counted,
+    out: &mut Document,
+) {
+    out.insert("indexName", index);
+    out.insert("keysExamined", super::number(counted.keys));
+    out.insert("seeks", super::number(counted.seeks));
+    out.insert("numReads", super::number(counted.reads));
+    if let Some((key, _, _)) = fetch {
+        out.insert("indexKeySlot", super::number(key as i64));
+    }
+    out.insert("recordIdSlot", super::number(record_id as i64));
+    if let Some((_, snapshot, ident)) = fetch {
+        out.insert("snapshotIdSlot", super::number(snapshot as i64));
+        out.insert("indexIdentSlot", super::number(ident as i64));
+    }
+    let slots: Vec<Bson> = columns
+        .iter()
+        .map(|(_, slot)| super::number(*slot as i64))
+        .collect();
+    out.insert("outputSlots", slots);
+    // `indexKeysToInclude`: a bitset of the key fields read into slots, an
+    // index's 32 at most, the first one last.
+    let included = columns.iter().fold(0_u32, |bits, (at, _)| bits | 1 << at);
+    out.insert("indexKeysToInclude", format!("{included:032b}"));
+}
+
 /// The fields `executionStats` adds for each kind of stage.
 pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) {
     match st {
@@ -763,24 +883,10 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             high,
             index,
             fetch,
+            columns,
             ..
         } => {
-            out.insert("indexName", index.clone());
-            out.insert("keysExamined", super::number(counted.keys));
-            out.insert("seeks", super::number(counted.seeks));
-            out.insert("numReads", super::number(counted.reads));
-            if let Some((key, _, _)) = fetch {
-                out.insert("indexKeySlot", super::number(*key as i64));
-            }
-            out.insert("recordIdSlot", super::number(*record_id as i64));
-            if let Some((_, snapshot, ident)) = fetch {
-                out.insert("snapshotIdSlot", super::number(*snapshot as i64));
-                out.insert("indexIdentSlot", super::number(*ident as i64));
-            }
-            out.insert("outputSlots", Bson::Array(vec![]));
-            // `indexKeysToInclude`: a bitset of the key fields read into
-            // slots, none here.
-            out.insert("indexKeysToInclude", "0".repeat(32));
+            entry_stats(index, *record_id, *fetch, columns, counted, out);
             out.insert("seekKeyLow", format!("{} ", key_string(low)));
             out.insert("seekKeyHigh", format!("{} ", key_string(high)));
         }
@@ -788,29 +894,20 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             low,
             high,
             record_id,
-            ident,
-            key,
-            snapshot,
+            fetch,
+            columns,
             index,
             ..
         } => {
-            out.insert("indexName", index.clone());
-            out.insert("keysExamined", super::number(counted.keys));
-            out.insert("seeks", super::number(counted.seeks));
-            out.insert("numReads", super::number(counted.reads));
-            out.insert("indexKeySlot", super::number(*key as i64));
-            out.insert("recordIdSlot", super::number(*record_id as i64));
-            out.insert("snapshotIdSlot", super::number(*snapshot as i64));
-            out.insert("indexIdentSlot", super::number(*ident as i64));
-            out.insert("outputSlots", Bson::Array(vec![]));
-            out.insert("indexKeysToInclude", "0".repeat(32));
+            entry_stats(index, *record_id, *fetch, columns, counted, out);
             out.insert("seekKeyLow", format!("s{low} "));
             out.insert("seekKeyHigh", format!("s{high} "));
         }
         Stage::UniqueRoaring { slot, .. } => {
             out.insert("dupsTested", super::number(counted.dups_tested));
             out.insert("dupsDropped", super::number(counted.dups_dropped));
-            out.insert("keySlot", super::number(*slot as i64));
+            // An int64, unlike the other stages' slots (mongod 8.2.11).
+            out.insert("keySlot", Bson::Int64(i64::from(*slot)));
         }
         Stage::Seek {
             seek_record_id,
@@ -1007,14 +1104,16 @@ fn obj_spec(fields: &[super::expr::SpecField], open: bool) -> String {
     } else {
         ("Closed", "RetNothing")
     };
-    let names: Vec<String> = fields
-        .iter()
-        .map(|f| match &f.sub {
-            None => f.name.clone(),
-            Some(sub) => format!("{} = MakeObj({})", f.name, obj_spec(sub, open)),
-        })
-        .collect();
+    let names: Vec<String> = fields.iter().map(|f| spec_field(f, open)).collect();
     format!("[{}], {shape}, {ret}", names.join(", "))
+}
+
+/// One field of a spec: its name, with the next level's spec for a path.
+fn spec_field(f: &super::expr::SpecField, open: bool) -> String {
+    match &f.sub {
+        None => f.name.clone(),
+        Some(sub) => format!("{} = MakeObj({})", f.name, obj_spec(sub, open)),
+    }
 }
 
 #[cfg(test)]

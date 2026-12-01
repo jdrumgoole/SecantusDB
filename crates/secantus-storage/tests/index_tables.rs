@@ -572,3 +572,66 @@ fn a_store_opened_again_drops_an_index_table_no_placement_names() {
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// What `dbCheck` reads an index by (RM-688): its entries as the table
+/// holds them, from a key or past one, and whether a document gives a key.
+#[test]
+fn an_indexs_keys_are_read_a_page_at_a_time_and_checked_against_documents() {
+    with_db(|st| {
+        let docs = [
+            doc! {"_id": 1, "x": 2.5, "y": [1, 2]},
+            doc! {"_id": 2, "x": 2_i64, "y": 3},
+        ];
+        insert(st, "c", &docs);
+        let spec = doc! {"x": -1, "y": 1};
+        st.create_index("app", "c", "xy", &spec, &doc! {}).unwrap();
+        let page = |from: &[u8], past: bool, max: usize| {
+            st.index_keys_page("app", "c", "xy", from, past, max)
+                .unwrap()
+                .unwrap()
+        };
+        let all = page(&[], false, 10);
+        let values: Vec<_> = all.keys.iter().map(|k| k.values.clone()).collect();
+        assert_eq!(
+            values,
+            [
+                vec![Bson::Double(2.5), Bson::Int32(1)],
+                vec![Bson::Double(2.5), Bson::Int32(2)],
+                vec![Bson::Int64(2), Bson::Int32(3)],
+            ]
+        );
+        let [first, second, third] = &all.keys[..] else {
+            unreachable!()
+        };
+        assert!(first.entry.starts_with(&first.key) && first.entry.len() > first.key.len());
+        assert_eq!(&page(&first.entry, false, 1).keys[0], first);
+        assert_eq!(&page(&first.entry, true, 1).keys[0], second);
+        assert_eq!(page(&third.entry, true, 1).keys, []);
+        // Another index of the name is another table; none is not its end.
+        st.drop_index("app", "c", "xy").unwrap();
+        let gone = st.index_keys_page("app", "c", "xy", &[], false, 1);
+        assert_eq!(gone.unwrap(), None);
+        st.create_index("app", "c", "xy", &spec, &doc! {}).unwrap();
+        assert_ne!(page(&[], false, 0).table, all.table);
+
+        let gives = |k: &secantus_storage::IndexKeyRow, d: &Document| {
+            st.record_gives_index_key("app", "c", "xy", &k.rid, &enc(d), &k.entry)
+                .unwrap()
+        };
+        assert_eq!(gives(first, &docs[0]), Some(true));
+        assert_eq!(gives(second, &docs[0]), Some(true));
+        assert_eq!(
+            gives(first, &doc! {"_id": 1, "x": 2.5, "y": 7}),
+            Some(false)
+        );
+        assert_eq!(gives(first, &doc! {"_id": 1}), Some(false));
+
+        let ids = st.index_keys_page("app", "c", "_id_", &[], false, 10);
+        let ids = ids.unwrap().unwrap().keys;
+        assert_eq!(ids[0].values, [Bson::Int32(1)]);
+        for (k, d) in ids.iter().zip(&docs) {
+            let given = st.record_gives_index_key("app", "c", "_id_", &k.rid, &enc(d), &k.entry);
+            assert_eq!(given.unwrap(), Some(true));
+        }
+    });
+}

@@ -1404,13 +1404,30 @@ impl Stage {
                     return Ok(None);
                 }
                 *done = true;
-                let Some(matched) = cx
-                    .storage
-                    .matching_rows(cx.db, cx.coll, filter, None, None, cx.vars)?
-                else {
-                    return Err(StorageError::Internal("this store cannot stream".into()));
+                // A clustered collection's `_id` is its record's key, which
+                // `matching_rows` does not offer (RM-816).
+                let id = filter
+                    .get_document("_id")
+                    .ok()
+                    .and_then(|p| p.get("$eq"))
+                    .filter(|_| !*keyed);
+                let found = if let Some(id) = id {
+                    let Some(rid) = cx.storage.cluster_key(cx.db, cx.coll, id)? else {
+                        return Err(StorageError::Internal(
+                            "a clustered lookup in a collection keyed by no _id".into(),
+                        ));
+                    };
+                    cx.read(rid.clone())?.map(|blob| (rid, blob))
+                } else {
+                    let Some(matched) = cx
+                        .storage
+                        .matching_rows(cx.db, cx.coll, filter, None, None, cx.vars)?
+                    else {
+                        return Err(StorageError::Internal("this store cannot stream".into()));
+                    };
+                    matched.rows.into_iter().next()
                 };
-                let Some((rid, blob)) = matched.rows.into_iter().next() else {
+                let Some((rid, blob)) = found else {
                     return Ok(None);
                 };
                 cx.keys += i64::from(*keyed);
@@ -2032,8 +2049,12 @@ pub(crate) fn scan_reach(
 }
 
 /// Whether an index scan can stream (see the module's doc).
+///
+/// Never a clustered collection's key: it has no index table, and reading
+/// one that is not there finds no entries, which would pass for no matches
+/// (RM-816: a `delete` of an `_id` range deleted nothing).
 fn streams(ix: &IxScan) -> bool {
-    ix.filter.is_none() && ix.index.plain
+    ix.filter.is_none() && ix.index.plain && ix.index.clustered.is_none()
 }
 
 /// The stage `node` is, when it streams. `top`: the topmost FETCH, which
@@ -2258,6 +2279,16 @@ fn stage_of(
     Ok(stage)
 }
 
+/// The statement ran out of time at a batched delete's yield point.
+fn out_of_time() -> StorageError {
+    use secantus_core::deadline::MaxTimeMsExpired as E;
+    StorageError::WriteError {
+        code: E::CODE,
+        errmsg: E::MESSAGE.to_string(),
+        exec: false,
+    }
+}
+
 /// A read in progress: the plan and where it stands.
 pub(crate) struct Stream {
     db: String,
@@ -2309,6 +2340,8 @@ pub(crate) struct Stream {
     /// finds it at its end (measured 8.2.11: the FETCH over an IXSCAN works
     /// once more than the scan).
     ran_out: bool,
+    /// A batched delete's read ([`Stream::works_to_end`]).
+    drains: bool,
     /// The plan is the plan cache's, run under mongod's CACHED_PLAN
     /// ([`Stream::buffer_trial`]).
     cached: Option<CachedRun>,
@@ -2510,6 +2543,7 @@ impl Stream {
             failed: None,
             carried: (0, 0),
             ran_out: false,
+            drains: false,
             cached: None,
         }))
     }
@@ -2560,6 +2594,7 @@ impl Stream {
             failed: None,
             carried: (0, 0),
             ran_out: false,
+            drains: false,
             cached: None,
         }
     }
@@ -2609,6 +2644,7 @@ impl Stream {
             failed: None,
             carried: (0, 0),
             ran_out: false,
+            drains: false,
             cached: None,
         }))
     }
@@ -2695,6 +2731,16 @@ impl Stream {
         self.root.sorts()
     }
 
+    /// What a document counts for in a byte budget beyond its BSON: a
+    /// batched delete's is the working set member it is staged in.
+    fn held_bytes(&self) -> usize {
+        if self.boundaries {
+            crate::storage::STAGED_DOC_OVERHEAD_BYTES
+        } else {
+            0
+        }
+    }
+
     /// Up to `want` results that pass the filter (`want` 0: no count
     /// limit), and none past the one that brings them to `budget` bytes,
     /// read on from where the last batch stopped.
@@ -2704,6 +2750,7 @@ impl Stream {
         want: usize,
         budget: Option<usize>,
     ) -> Result<Vec<Found>, StorageError> {
+        let held = self.held_bytes();
         let mut cx = Cx {
             storage,
             db: &self.db,
@@ -2727,14 +2774,7 @@ impl Stream {
                 // The executor's yield point before the work that finds the
                 // next document, or the end.
                 if self.boundaries {
-                    secantus_core::deadline::yield_point().map_err(|_| {
-                        use secantus_core::deadline::MaxTimeMsExpired as E;
-                        StorageError::WriteError {
-                            code: E::CODE,
-                            errmsg: E::MESSAGE.to_string(),
-                            exec: false,
-                        }
-                    })?;
+                    secantus_core::deadline::yield_point().map_err(|_| out_of_time())?;
                 }
                 let Some(m) = self.root.next(&mut cx)? else {
                     self.done = true;
@@ -2746,7 +2786,7 @@ impl Stream {
                     None if self.keys_only => Vec::new(),
                     None => continue,
                 };
-                bytes += doc.len();
+                bytes += doc.len() + held;
                 out.push(Found {
                     doc,
                     rid: m.rid,
@@ -2904,6 +2944,59 @@ impl Stream {
         Ok(())
     }
 
+    /// The plan's works so far, as [`Stream::tried_run`] counts from.
+    pub(crate) fn works(&self, plan: &Node) -> i64 {
+        self.report_with(plan, Yields::default())
+            .map_or(0, |r| r.works)
+    }
+
+    /// A write's read, now that it is done: `at` the plan's works
+    /// when its trial stopped, `handed` the trial's results the write took.
+    pub(crate) fn tried_run(&self, plan: &Node, at: i64, handed: i64) -> TriedRun {
+        TriedRun {
+            works: (self.works(plan) - at + handed).max(1),
+            cached: self.cached,
+        }
+    }
+
+    /// The read below a write, its trial buffered. A write whose plan is at
+    /// its end, with nothing to insert, is at its end too, and never works
+    /// the plan its trial ran out again; an upsert that matched nothing
+    /// does (measured 8.2.11).
+    pub(crate) fn ends_with_trial(&mut self, upsert: bool) {
+        if !upsert || !self.stashed.is_empty() {
+            self.ran_out = false;
+        }
+    }
+
+    /// [`Stream::ends_with_trial`] for a batched delete, which works its
+    /// plan until that says it is at its end, the plan its trial ran out
+    /// included (measured 8.2.11).
+    pub(crate) fn works_to_end(&mut self) {
+        self.drains = true;
+    }
+
+    /// Where a batched delete's executor may yield, before a `work()` call
+    /// that reads nothing: one that takes a result its trial buffered, or
+    /// finds the plan its trial ran out at its end. `false`: the statement
+    /// is out of time, which ends the read as a failure reading does
+    /// ([`Stream::read`]).
+    fn boundary(&mut self) -> Result<bool, StorageError> {
+        if !self.boundaries || secantus_core::deadline::yield_point().is_ok() {
+            return Ok(true);
+        }
+        self.done = true;
+        self.ran_out = false;
+        self.stashed.clear();
+        match &mut self.failed {
+            Some(failed) => {
+                *failed = Some(out_of_time());
+                Ok(false)
+            }
+            None => Err(out_of_time()),
+        }
+    }
+
     /// The command ends with no batch read (`batchSize: 0`): the plan
     /// yields, and what the trial examined is the command's to count.
     pub(crate) fn save_trial(&mut self) -> (i64, i64) {
@@ -2931,7 +3024,7 @@ impl Stream {
             self.keys = keys;
         }
         let out = result?;
-        let exhausted = self.done && self.stashed.is_empty();
+        let exhausted = self.done && self.stashed.is_empty() && !(self.drains && self.ran_out);
         let mut batch = Batch {
             docs: Vec::with_capacity(out.len()),
             rids: Vec::with_capacity(out.len()),
@@ -2990,8 +3083,12 @@ impl Stream {
                 break;
             }
             let mut fresh: VecDeque<Found> = std::mem::take(&mut self.stashed);
+            let buffered = !fresh.is_empty();
             if fresh.is_empty() {
                 if self.done {
+                    if self.ran_out && !self.boundary()? {
+                        break;
+                    }
                     // The work that finds the trial's winner at its end
                     // again: the topmost stage's own, which asks no input.
                     // Under a CACHED_PLAN, the work is that stage's: it
@@ -3021,7 +3118,13 @@ impl Stream {
                     break;
                 }
             }
-            while let Some(found) = fresh.pop_front() {
+            while !fresh.is_empty() {
+                if buffered && !self.boundary()? {
+                    break 'fill;
+                }
+                let Some(found) = fresh.pop_front() else {
+                    break;
+                };
                 if self.skip > 0 {
                     self.skip -= 1;
                     continue;
@@ -3041,7 +3144,7 @@ impl Stream {
                     self.stashed = fresh;
                     break 'fill;
                 }
-                bytes += found.doc.len();
+                bytes += found.doc.len() + self.held_bytes();
                 out.push(found);
                 if let Some(l) = &mut self.limit {
                     *l -= 1;
@@ -3139,17 +3242,17 @@ impl Stream {
                 let works = c.works + i64::from(self.limit_eof_work);
                 let eof = self.limit_reached || c.eof;
                 let eof_work = self.limit_eof_work || c.eof_work;
+                // The work that found a plan at its end again is the LIMIT's
+                // end too, not a work that needs more time (measured 8.2.11).
+                let passed_on = Tally {
+                    eof_again: self.root.tally().eof_again,
+                    ..Default::default()
+                };
                 Some(Report {
                     stats: Stats {
                         n_returned: c.advanced,
                         work: Some(work_counts(
-                            works,
-                            c.advanced,
-                            eof,
-                            eof_work,
-                            &Tally::default(),
-                            y,
-                            c.millis,
+                            works, c.advanced, eof, eof_work, &passed_on, y, c.millis,
                         )),
                         children: vec![c.stats],
                         ..Default::default()
@@ -3490,6 +3593,21 @@ pub(crate) struct WriteRun {
     /// An `_id` point write's keys and documents examined.
     pub examined: i64,
     pub started_ms: i64,
+    /// `batchedDeletesTargetBatchDocs` as the write ran, 0 for no limit.
+    pub delete_batch_docs: i64,
+    /// A write whose plan was contested: what came after its trial.
+    pub tried: Option<TriedRun>,
+}
+
+/// A write's read past its plan's trial (RM-363): the write stage's
+/// works are its own, not the trial's, and the plan cache's plan runs
+/// under a CACHED_PLAN (measured 8.2.11).
+#[derive(Clone, Debug)]
+pub(crate) struct TriedRun {
+    /// The works the write stage did: a trial's result handed out, or the
+    /// plan's own past its trial, and one when there was neither.
+    works: i64,
+    cached: Option<CachedRun>,
 }
 
 /// What a write did, as its stage reports it.
@@ -3502,11 +3620,6 @@ pub(crate) struct Wrote {
     /// A `findAndModify` handed a document back.
     pub returned: bool,
 }
-
-/// mongod's `batchedDeletesTargetBatchDocs`: a BATCHED_DELETE commits, and
-/// its input yields, once per this many documents (its 5 ms time target is
-/// not kept here).
-const DELETE_BATCH_DOCS: i64 = 10;
 
 impl WriteRun {
     /// The write's `execStats`: its UPDATE or DELETE over the read, whose
@@ -3548,8 +3661,13 @@ impl WriteRun {
             Node::Delete { batched, input } => {
                 let mut extra = Document::new();
                 extra.insert("nWouldDelete", num(wrote.deleted));
+                // A BATCHED_DELETE commits, and its input yields, once per
+                // batch, counted here by its document target alone.
                 let yields = if *batched {
-                    (wrote.deleted + DELETE_BATCH_DOCS - 1) / DELETE_BATCH_DOCS
+                    match self.delete_batch_docs {
+                        0 => wrote.deleted.min(1),
+                        n => wrote.deleted / n + i64::from(wrote.deleted % n != 0),
+                    }
                 } else {
                     wrote.deleted
                 };
@@ -3571,12 +3689,22 @@ impl WriteRun {
             },
         );
         let advanced = i64::from(wrote.returned);
+        let cached = self.tried.as_ref().and_then(|t| t.cached.as_ref());
+        let under = cached.map(|c| {
+            let y = Yields {
+                saved: writes,
+                restored: writes,
+            };
+            let mut doc = cached_plan_doc(c, read, y, exec_stats_doc(input, &child));
+            doc.remove("isCached");
+            doc
+        });
         let stats = Stats {
             n_returned: advanced,
             extra,
             children: vec![child],
             work: Some(work_counts(
-                read.works,
+                self.tried.as_ref().map_or(read.works, |t| t.works),
                 advanced,
                 true,
                 advanced == 0,
@@ -3586,7 +3714,11 @@ impl WriteRun {
             )),
             ..Default::default()
         };
-        Some(exec_stats_doc(&self.plan, &stats))
+        let mut out = exec_stats_doc(&self.plan, &stats);
+        if let Some(under) = under {
+            out.insert("inputStage", under);
+        }
+        Some(out)
     }
 }
 

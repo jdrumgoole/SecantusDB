@@ -43,6 +43,7 @@ pub mod keystring;
 pub mod logtime;
 pub mod memlimit;
 pub mod oid;
+pub mod passed;
 pub mod projection;
 pub mod query;
 pub mod rawstr;
@@ -99,6 +100,7 @@ pub use paths::{
 // private; only the two formatters are public.
 pub use explain::{
     build_stage_tree, canonical_match, clause_rank, is_dbref, match_as_written, residual_key,
+    type_codes,
 };
 pub use numeric::{format_double_g, format_double_spec};
 

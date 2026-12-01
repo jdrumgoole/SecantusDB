@@ -1053,16 +1053,278 @@ def test_startup_reports_the_feature_compatibility_version(tmp_path: Any) -> Non
         assert line["attr"] == {"featureCompatibilityVersion": expected, "context": "startup"}
 
 
-@pytest.mark.backlog("RM-305")
-def test_startup_reports_the_wire_specification(rust_mongo: Any) -> None:
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_reports_the_wire_specification(tmp_path: Any) -> None:
     """mongod 8.2.11 writes `Updated wire specification` (4915702, `NETWORK`)
-    on `initandlisten` between `Initializing all collections in durable
-    catalog` (9529903) and FCV's `current featureCompatibilityVersion value`
-    (5853300) (measured 2026-11-29, `--replSet`, new store and restart).
-    This server does not write it."""
+    on `initandlisten` just before FCV's `current
+    featureCompatibilityVersion value` (5853300) when its store holds an FCV
+    (a set initiated, then restarted cleanly or killed), and not there on a
+    new `--replSet` store, whose FCV is `"unset"` (measured 2026-11-30; this
+    test said a new store wrote it too until then, which is what only a
+    standalone does). This server did not write it until 2026-11-30."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    def spec(internal_min: int, outgoing_min: int) -> dict:
+        return {
+            "incomingExternalClient": {"minWireVersion": 0, "maxWireVersion": 27},
+            "incomingInternalClient": {"minWireVersion": internal_min, "maxWireVersion": 27},
+            "outgoing": {"minWireVersion": outgoing_min, "maxWireVersion": 27},
+            "isInternalClient": True,
+        }
+
+    store = tmp_path / "store"
+    with rust_mongo_server(store) as client:
+        ids = _startup_ids(client)
+    assert 5853300 in ids and 4915702 not in ids, ids
+    with rust_mongo_server(store) as client:
+        lines = [
+            e
+            for e in map(json.loads, client.admin.command("getLog", "global")["log"])
+            if e["ctx"] == "initandlisten"
+        ]
+    ids = [e["id"] for e in lines]
+    assert ids.count(4915702) == 1, ids
+    at = ids.index(4915702)
+    assert ids.index(9529903) < at and ids[at + 1] == 5853300, ids
+    line = lines[at]
+    assert (line["s"], line["c"], line["msg"]) == ("I", "NETWORK", "Updated wire specification")
+    assert line["attr"] == {"oldSpec": spec(0, 6), "newSpec": spec(27, 27)}
+
+
+def _wire_spec(internal_min: int, outgoing_min: int) -> dict:
+    return {
+        "incomingExternalClient": {"minWireVersion": 0, "maxWireVersion": 27},
+        "incomingInternalClient": {"minWireVersion": internal_min, "maxWireVersion": 27},
+        "outgoing": {"minWireVersion": outgoing_min, "maxWireVersion": 27},
+        "isInternalClient": True,
+    }
+
+
+_INITIAL_FCV_LINES = [
+    ("REPL", 20459, {"newVersion": "8.2"}),
+    ("REPL", 5853300, {"featureCompatibilityVersion": "8.2", "context": "setFCV"}),
+    ("NETWORK", 4915702, {"oldSpec": _wire_spec(0, 6), "newSpec": _wire_spec(27, 27)}),
+]
+
+
+def _fcv_lines(client: Any) -> list[dict]:
+    """The FCV and wire specification lines, and the last of the start."""
+    lines = map(json.loads, client.admin.command("getLog", "global")["log"])
+    return [e for e in lines if e["id"] in (20459, 5853300, 4915702, 8423403)]
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_a_new_set_reports_its_fcv_and_wire_specification(tmp_path: Any) -> None:
+    """mongod 8.2.11 writes, on `ReplCoord-0` as a new set is initiated
+    (after `mongod startup complete`), `Setting featureCompatibilityVersion`
+    (20459), FCV's `current featureCompatibilityVersion value` (5853300)
+    with `context` `"setFCV"` and version `"8.2"`, then `Updated wire
+    specification` (4915702) (measured 2026-11-30). A restart initiates
+    nothing and writes none there. This server, whose set is initiated as a
+    new store opens, wrote none of them until 2026-11-30."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    store = tmp_path / "store"
+    with rust_mongo_server(store) as client:
+        lines = _fcv_lines(client)
+    ids = [e["id"] for e in lines]
+    assert ids == [5853300, 8423403, 20459, 5853300, 4915702], lines
+    initiated = lines[2:]
+    assert {e["ctx"] for e in initiated} == {"ReplCoord-0"}, lines
+    assert [(e["c"], e["id"], e["attr"]) for e in initiated] == _INITIAL_FCV_LINES
+    with rust_mongo_server(store) as client:
+        lines = _fcv_lines(client)
+    assert [e["id"] for e in lines] == [4915702, 5853300, 8423403], lines
+    assert {e["ctx"] for e in lines} == {"initandlisten"}, lines
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_a_new_standalone_reports_its_fcv_and_wire_specification(tmp_path: Any) -> None:
+    """A new STANDALONE mongod 8.2.11 writes its FCV on `initandlisten`, so
+    the three lines a new set writes on `ReplCoord-0` come there, then
+    4915702 again, its old specification now the new one, and the startup
+    5853300 says `"8.2"` (measured 2026-11-30). This server wrote only the
+    last, with `"unset"`, until then."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--standalone") as client:
+        lines = _fcv_lines(client)
+    assert {e["ctx"] for e in lines} == {"initandlisten"}, lines
+    assert lines[-1]["id"] == 8423403, lines
+    assert [(e["c"], e["id"], e["attr"]) for e in lines[:-1]] == [
+        *_INITIAL_FCV_LINES,
+        ("NETWORK", 4915702, {"oldSpec": _wire_spec(27, 27), "newSpec": _wire_spec(27, 27)}),
+        ("REPL", 5853300, {"featureCompatibilityVersion": "8.2", "context": "startup"}),
+    ]
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_warns_that_access_control_is_off(rust_mongo: Any) -> None:
+    """mongod 8.2.11 without `--auth` writes the warning `Access control is
+    not enabled for the database. ...` (22120, `W`, `CONTROL`, tagged
+    `startupWarnings`) on `initandlisten` between `Initializing all
+    collections in durable catalog` (9529903) and FCV's 5853300 (measured
+    2026-11-30, a new set and a new standalone). This server did not until
+    then."""
     ids = _startup_ids(rust_mongo)
-    assert 4915702 in ids, ids
-    assert ids.index(9529903) < ids.index(4915702) < ids.index(5853300), ids
+    assert 22120 in ids[ids.index(9529903) : ids.index(5853300)], ids
+    line = _startup_lines(rust_mongo)[22120]
+    assert (line["s"], line["c"], line["msg"], line["tags"]) == (
+        "W",
+        "CONTROL",
+        "Access control is not enabled for the database. Read and write access to data and "
+        "configuration is unrestricted",
+        ["startupWarnings"],
+    )
+    assert "attr" not in line, line
+
+
+def _startup_warning_ids(client: Any) -> list[int]:
+    reply = client.admin.command("getLog", "startupWarnings")
+    ids = [json.loads(line)["id"] for line in reply["log"]]
+    assert reply["totalLinesWritten"] == len(ids), reply
+    return ids
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_warnings_outlive_the_global_log(tmp_path: Any) -> None:
+    """mongod 8.2.11 keeps its startup warnings in a log of their own:
+    `getLog: "startupWarnings"` still returned 22120 after 7214 lines, when
+    `getLog: "global"` no longer did (measured 2026-11-30). This server took
+    them from its global log, which keeps the latest 5000 lines."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store") as client:
+        assert 22120 in _startup_warning_ids(client)
+        client.admin.command("profile", 0, slowms=-1)
+        for _ in range(5200):
+            client.admin.command("ping")
+        client.admin.command("profile", 0, slowms=100)
+        reply = client.admin.command("getLog", "global")
+        assert reply["totalLinesWritten"] > 5200
+        assert 22120 not in [json.loads(line)["id"] for line in reply["log"]]
+        assert 22120 in _startup_warning_ids(client)
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_with_auth_does_not_warn_of_access_control(tmp_path: Any) -> None:
+    """mongod 8.2.11 with `--auth` does not write 22120 (measured
+    2026-11-30)."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--auth") as client:
+        # The localhost exception lets the first user be created.
+        client.admin.command("createUser", "root", pwd="pw", roles=["root"])
+        host, port = client.address
+        with pymongo.MongoClient(host, port, username="root", password="pw") as root:
+            ids = _startup_ids(root)
+            warnings = _startup_warning_ids(root)
+    assert 9529903 in ids and 22120 not in ids, ids
+    assert 22120 not in warnings, warnings
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_startup_warns_that_the_server_is_bound_to_localhost(rust_mongo: Any) -> None:
+    """mongod 8.2.11 given no bind option writes the warning `This server is
+    bound to localhost. ...` (22140, `W`, `CONTROL`, tagged
+    `startupWarnings`) on `initandlisten` right after 22120; with
+    `--bind_ip` (127.0.0.1 and localhost included) or `--bind_ip_all` it
+    does not (measured 2026-11-30). This server did not write it until
+    then."""
+    ids = _startup_ids(rust_mongo)
+    assert 22140 in ids[ids.index(9529903) : ids.index(5853300)], ids
+    assert ids[ids.index(22120) + 1] == 22140, ids
+    line = _startup_lines(rust_mongo)[22140]
+    assert (line["s"], line["c"], line["msg"], line["tags"]) == (
+        "W",
+        "CONTROL",
+        "This server is bound to localhost. Remote systems will be unable to connect to this "
+        "server. Start the server with --bind_ip <address> to specify which IP addresses it "
+        "should serve responses from, or with --bind_ip_all to bind to all interfaces. If this "
+        "behavior is desired, start the server with --bind_ip 127.0.0.1 to disable this warning",
+        ["startupWarnings"],
+    )
+    assert "attr" not in line, line
+    assert _startup_warning_ids(rust_mongo) == [22120, 22140]
+
+
+@pytest.mark.backlog_fixed("RM-305")
+@pytest.mark.parametrize(
+    "args, bind_ip",
+    [
+        (["--bind_ip", "127.0.0.1"], "127.0.0.1"),
+        (["--bind_ip", "*"], "*"),
+        (["--bind_ip_all"], "*"),
+        (["--bind_ip_all", "--bind_ip", "127.0.0.1"], "*"),
+        (["--bind_ip", "127.0.0.1", "--bind_ip_all"], "*"),
+    ],
+    ids=["address", "star", "all", "all-then-address", "address-then-all"],
+)
+def test_a_bind_option_turns_the_localhost_warning_off(
+    tmp_path: Any, args: list[str], bind_ip: str
+) -> None:
+    """mongod 8.2.11 given a bind option does not write 22140. Its
+    `--bind_ip_all` is `bindIp: "*"`, whichever side of `--bind_ip` it
+    stands (measured 2026-11-30); this server did not take it."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", *args) as client:
+        assert _startup_warning_ids(client) == [22120]
+        parsed = client.admin.command("getCmdLineOpts")["parsed"]
+        assert parsed["net"]["bindIp"] == bind_ip, parsed
+
+
+@pytest.mark.backlog_fixed("RM-305")
+def test_a_star_in_a_bind_ip_list_is_passed_over(tmp_path: Any) -> None:
+    """mongod 8.2.11 with `--bind_ip 127.0.0.1,*` serves on 127.0.0.1 alone
+    and warns (23021) that it found no address for `*` (measured
+    2026-11-30); this server did not start."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--bind_ip", "127.0.0.1,*") as client:
+        peer = _startup_lines(client)[23021]["attr"]["peer"]
+        assert peer["errmsg"] == (
+            f"Could not find address for *:{client.address[1]}: SocketException: resolve :: "
+            "caused by :: Host not found (authoritative)"
+        )
+
+
+@pytest.mark.backlog("RM-305")
+def test_startup_says_what_it_listens_on(rust_mongo: Any) -> None:
+    """mongod 8.2.11 writes `Listening on` (23015, `I`, `NETWORK`, `{address:
+    "127.0.0.1:<port>"}`) on `listener` for each address, before `Waiting
+    for connections` (23016) (measured 2026-11-30). This server writes only
+    23016."""
+    lines = [json.loads(e) for e in rust_mongo.admin.command("getLog", "global")["log"]]
+    listener = [e for e in lines if e["ctx"] == "listener"]
+    ids = [e["id"] for e in listener]
+    assert 23015 in ids[: ids.index(23016)], ids
+    host, port = rust_mongo.address
+    addresses = [e["attr"]["address"] for e in listener if e["id"] == 23015]
+    assert f"{host}:{port}" in addresses, addresses
+
+
+@pytest.mark.backlog("RM-940")
+def test_a_wildcard_bind_advertises_the_host_name(tmp_path: Any) -> None:
+    """mongod 8.2.11 with `--bind_ip_all` or `--bind_ip 0.0.0.0`, initiated
+    without a configuration, names its member by the machine's host name
+    (`Mac.lan:62487`), never 0.0.0.0, which a remote client takes for itself
+    (measured 2026-11-30). This server advertises 0.0.0.0."""
+    from tests.backlog.conftest import rust_mongo_server
+
+    with rust_mongo_server(tmp_path / "store", "--bind_ip_all") as client:
+        hello = client.admin.command("hello")
+        expected = f"{socket.gethostname()}:{client.address[1]}"
+        assert (hello["me"], hello["hosts"]) == (expected, [expected])
+
+
+@pytest.mark.backlog("RM-919")
+def test_each_get_log_line_ends_with_a_newline(rust_mongo: Any) -> None:
+    """Every string mongod 8.2.11's `getLog` returns, from either log, ends
+    with a newline (measured 2026-11-30: 84 of 84 from `global`, 2 of 2
+    from `startupWarnings`). This server's do not."""
+    log = rust_mongo.admin.command("getLog", "global")["log"]
+    assert log and all(line.endswith("\n") for line in log), log[-1]
 
 
 def _op_msg(sock: socket.socket, command: dict, request_id: int) -> dict:

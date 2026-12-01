@@ -46,6 +46,7 @@ pub(crate) use filter::Filter;
 pub(crate) use group::{Front, Seek};
 pub(crate) use index_join::{seekable_keys, ForeignIndex};
 pub(crate) use lookup::Join;
+pub(crate) use stage::IndexKeys;
 use stage::{Counted, Stage};
 
 /// A built slot-based plan.
@@ -78,6 +79,13 @@ pub(crate) fn find_plan(uuid: &str, front: &Front, projection: Option<&Document>
     find::build(uuid, front, projection)
 }
 
+/// The plan for a `find` whose query is `front`, an index scan that covers
+/// its `projection`, under `queryFramework: "sbe"` (RM-543). `None` when it
+/// is outside what is built here.
+pub(crate) fn covered_plan(uuid: &str, front: &Front, projection: &Document) -> Option<Plan> {
+    find::build_covered(uuid, front, projection)
+}
+
 /// The plan for a `find` whose query is `front`, sorted on `keys`
 /// (fields or paths, `true`: descending) and projected by `projection`,
 /// under `queryFramework: "sbe"` (RM-543). `None` when it is outside what is built here.
@@ -99,8 +107,9 @@ pub(crate) fn added_plan(uuid: &str, front: &Front, adds: &[Document]) -> Option
 
 /// The plan for `joins` (`$lookup` stages on `localField` / `foreignField`,
 /// in order) over `front`, a collection scan of the collection whose UUID
-/// is `uuid` (RM-683); `last`: nothing classic follows. `None` when it is
-/// outside what is built here.
+/// is `uuid` (RM-683), under the `$project` in front `projection`
+/// (RM-827); `last`: nothing classic follows. `None` when it is outside
+/// what is built here.
 pub(crate) fn lookup_plan(
     uuid: &str,
     front: &Front,
@@ -108,8 +117,9 @@ pub(crate) fn lookup_plan(
     last: bool,
     collation: Option<&secantus_core::collation::Collation>,
     sort: Option<&[(String, bool)]>,
+    projection: Option<&Document>,
 ) -> Option<Plan> {
-    lookup::build(uuid, front, joins, last, collation, sort)
+    lookup::build(uuid, front, joins, last, collation, sort, projection)
 }
 
 /// The plan mongod builds over a collection that does not exist.

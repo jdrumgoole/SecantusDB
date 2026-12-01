@@ -532,3 +532,211 @@ fn capped_coll_mod_replays_from_the_names_it_records() {
         });
     });
 }
+
+/// RM-740: a time-series collection's create is logged as mongod 8.2.11
+/// logs it -- the buckets' `create` (with the collection's `timeseries`),
+/// the buckets' `createIndexes`, then `system.views`' own `create` and the
+/// view document's insert, nothing naming the collection -- and a replay of
+/// those entries rebuilds the collection, its index and its view document.
+#[test]
+fn a_time_series_create_replays_from_mongods_entries() {
+    with_db(|src| {
+        let ts = doc! {"timeseries": {"timeField": "t", "metaField": "m",
+        "granularity": "seconds", "bucketMaxSpanSeconds": 3600_i32}};
+        src.create_collection_with_options("d", "ts", &ts).unwrap();
+        src.create_collection_with_options(
+            "d",
+            "system.buckets.ts",
+            &doc! {"clusteredIndex": true},
+        )
+        .unwrap();
+        let key = doc! {"m": 1_i32, "t": 1_i32};
+        src.create_index("d", "ts", "m_1_t_1", &key, &doc! {})
+            .unwrap();
+        let on_buckets = doc! {"meta": 1_i32, "control.min.t": 1_i32, "control.max.t": 1_i32};
+        src.create_index("d", "system.buckets.ts", "m_1_t_1", &on_buckets, &doc! {})
+            .unwrap();
+        src.finish_time_series_create("d", "ts").unwrap();
+        src.flush_oplog();
+        let entries: Vec<Document> = src
+            .read_oplog(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| decode(&b))
+            .filter(|e| e.get_str("ns").is_ok_and(|ns| ns.starts_with("d.")))
+            .collect();
+        let shape: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| {
+                let o = e.get_document("o").unwrap();
+                let op = e.get_str("op").unwrap();
+                match op {
+                    "c" => {
+                        let (k, v) = o.iter().next().unwrap();
+                        (k.clone(), v.as_str().unwrap_or("").to_string())
+                    }
+                    _ => (op.to_string(), e.get_str("ns").unwrap().to_string()),
+                }
+            })
+            .collect();
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            shape,
+            [
+                s("create", "system.buckets.ts"),
+                s("createIndexes", "system.buckets.ts"),
+                s("create", "system.views"),
+                s("i", "d.system.views"),
+            ]
+        );
+        with_db(|dst| {
+            // As `replay` reads them: mongod's flat `createIndexes` as
+            // the engine's.
+            for e in &entries {
+                for op in secantus_storage::oplog_entry::unwind(e) {
+                    secantus_storage::replay::apply_entry(dst, &op).unwrap();
+                }
+            }
+            let own = dst.get_collection_options("d", "ts").unwrap();
+            assert_eq!(own.get("timeseries"), ts.get("timeseries"));
+            let buckets = dst
+                .get_collection_options("d", "system.buckets.ts")
+                .unwrap();
+            assert!(!buckets.contains_key("timeseries"), "{buckets:?}");
+            let names = |coll: &str| -> Vec<(String, Document)> {
+                dst.list_indexes("d", coll)
+                    .unwrap()
+                    .iter()
+                    .map(|ix| {
+                        (
+                            ix.get_str("name").unwrap().to_string(),
+                            ix.get_document("key").unwrap().clone(),
+                        )
+                    })
+                    .collect()
+            };
+            assert!(names("ts").contains(&("m_1_t_1".to_string(), key.clone())));
+            assert!(
+                names("system.buckets.ts").contains(&("m_1_t_1".to_string(), on_buckets.clone()))
+            );
+            let views = dst.find_matching("d", "system.views", &doc! {}).unwrap();
+            assert_eq!(views.len(), 1);
+            assert_eq!(decode(&views[0]).get_str("_id").unwrap(), "d.ts");
+            // The view document is not a plain view's: it adds nothing to
+            // the collection's own options.
+            assert!(!own.contains_key("viewOn"), "{own:?}");
+        });
+    });
+}
+
+/// RM-740: a time-series collection's `collMod` is logged on its buckets
+/// as the command gave it (a changed span after the view document's
+/// replacement), its drop as the view document's delete and the buckets'
+/// drop, as on mongod 8.2.11; each prefix of those entries replays to the
+/// collection as it then was.
+#[test]
+fn a_time_series_collmod_and_drop_replay_from_mongods_entries() {
+    with_db(|src| {
+        let ts = doc! {"timeseries": {"timeField": "t", "metaField": "m",
+        "granularity": "seconds", "bucketMaxSpanSeconds": 3600_i32}};
+        let minutes = doc! {"timeField": "t", "metaField": "m",
+        "granularity": "minutes", "bucketMaxSpanSeconds": 86400_i32};
+        let buckets = "system.buckets.ts";
+        src.create_collection_with_options("d", "ts", &ts).unwrap();
+        src.create_collection_with_options("d", buckets, &doc! {"clusteredIndex": true})
+            .unwrap();
+        src.create_index("d", "ts", "m_1", &doc! {"m": 1_i32}, &doc! {})
+            .unwrap();
+        src.create_index("d", buckets, "m_1", &doc! {"meta": 1_i32}, &doc! {})
+            .unwrap();
+        src.finish_time_series_create("d", "ts").unwrap();
+        src.coll_mod("d", "ts", &doc! {"expireAfterSeconds": 100_i64})
+            .unwrap();
+        src.coll_mod_recording(
+            "d",
+            "ts",
+            &doc! {"expireAfterSeconds": bson::Bson::Null},
+            &doc! {"expireAfterSeconds": "off"},
+        )
+        .unwrap();
+        src.coll_mod_recording(
+            "d",
+            "ts",
+            &doc! {"timeseries": minutes.clone()},
+            &doc! {"timeseries": {"granularity": "minutes"}},
+        )
+        .unwrap();
+        src.coll_mod_recording(
+            "d",
+            "ts",
+            &doc! {},
+            &doc! {"index": {"name": "m_1", "hidden": true},
+            "indexOptions_old": {"hidden": false}},
+        )
+        .unwrap();
+        assert!(src.drop_collection("d", "ts").unwrap());
+        assert!(src.list_collections("d").unwrap() == ["system.views"]);
+        src.flush_oplog();
+        let entries: Vec<Document> = src
+            .read_oplog(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| decode(&b))
+            .filter(|e| e.get_str("ns").is_ok_and(|ns| ns.starts_with("d.")))
+            .collect();
+        let tail: Vec<(&str, &str)> = entries[4..]
+            .iter()
+            .map(|e| match e.get_str("op").unwrap() {
+                "c" => {
+                    let (k, v) = e.get_document("o").unwrap().iter().next().unwrap();
+                    (k.as_str(), v.as_str().unwrap())
+                }
+                op => (op, e.get_str("ns").unwrap()),
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                ("collMod", buckets),
+                ("collMod", buckets),
+                ("u", "d.system.views"),
+                ("collMod", buckets),
+                ("collMod", buckets),
+                ("d", "d.system.views"),
+                ("drop", buckets),
+            ]
+        );
+        with_db(|dst| {
+            let apply = |range: std::ops::Range<usize>| {
+                for e in &entries[range] {
+                    for op in secantus_storage::oplog_entry::unwind(e) {
+                        secantus_storage::replay::apply_entry(dst, &op).unwrap();
+                    }
+                }
+            };
+            let own = || dst.get_collection_options("d", "ts").unwrap();
+            apply(0..5);
+            assert_eq!(own().get_i64("expireAfterSeconds"), Ok(100));
+            apply(5..6);
+            assert_eq!(own().get("expireAfterSeconds"), Some(&bson::Bson::Null));
+            apply(6..8);
+            assert_eq!(own().get_document("timeseries"), Ok(&minutes));
+            assert!(!own().contains_key("viewOn"));
+            apply(8..9);
+            for coll in ["ts", buckets] {
+                let ixs = dst.list_indexes("d", coll).unwrap();
+                let ix = ixs.iter().find(|i| i.get_str("name") == Ok("m_1")).unwrap();
+                assert_eq!(ix.get_bool("hidden"), Ok(true), "{coll}");
+            }
+            let views = dst.find_matching("d", "system.views", &doc! {}).unwrap();
+            let unpack = decode(&views[0]);
+            assert!(format!("{unpack:?}").contains("86400"), "{unpack:?}");
+            apply(9..11);
+            assert_eq!(dst.list_collections("d").unwrap(), ["system.views"]);
+            assert!(dst
+                .find_matching("d", "system.views", &doc! {})
+                .unwrap()
+                .is_empty());
+        });
+    });
+}

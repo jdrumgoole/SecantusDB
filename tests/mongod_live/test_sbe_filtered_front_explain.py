@@ -15,6 +15,8 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from bson import Code, Decimal128, Int64, MaxKey, MinKey
+from bson.regex import Regex
 
 from tests.backlog.opdebug import no_timed_yields
 from tests.mongod_live.conftest import same
@@ -27,9 +29,19 @@ DOCS = (
     + [{"a": [1, 7]}, {"a": [[5]]}, {"x": 1}, {"a": float("nan")}, {"a": "str"}]
     + [{"a": None}, {"d": [{"e": 3}, {"e": 50}]}]
     + [{"d": 5}, {"d": {"e": None}}, {"d": [1, {"e": None}]}, {"d": {"e": {"f": None}}}]
+    + [{"a": MinKey()}, {"a": MaxKey()}, {"d": {"e": {"f": [1]}}}, {"d": [{"e": [2]}]}]
+    # What a `$mod` truncates, and what it cannot read as an int64.
+    + [{"m": v} for v in (2.7, -5.5, -0.5, 1e300, 9.2e18, 2.0**63, float("nan"), float("inf"))]
+    + [{"m": v} for v in (Int64(2**53 + 1), Int64(-(2**63)), -5, True, None, "s", [1, 2.5], [[2]])]
+    + [{"m": Decimal128(v)} for v in ("4.9", "-5.5", "1E+400", "NaN", "9223372036854775807.5")]
+    # What a `$regex` matches: strings, and the regex itself.
+    + [{"r": v} for v in ("xab", "XAB", "x\nab\n", "", "caf\u00e9", Regex("ab"), Regex("ab", "i"))]
+    + [{"r": v} for v in (Code("ab"), ["q", "ab"], [["ab"]], None, 3, {"f": "ab"}, [{"f": "ab"}])]
 )
 
 COUNT = {"$count": "n"}
+
+SELF_JOIN = {"$lookup": {"from": "c", "localField": "b", "foreignField": "s", "as": "o"}}
 
 PIPELINES = [
     [COUNT],
@@ -131,6 +143,91 @@ PIPELINES = [
         {"$match": {"$or": [{"b": 2}, {"a": {"$in": [1, 2]}, "s": {"$ne": "1"}}]}},
         {"$group": {"_id": "$b"}},
     ],
+    # RM-071 (2026-11-30): a `$nor`, and a `$not` of any comparison.
+    [{"$match": {"a": {"$not": {"$gt": 2}}}}, COUNT],
+    [{"$match": {"d.e": {"$not": {"$lte": 2}}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$gt": 2, "$lt": 9}}}}, COUNT],
+    [{"$match": {"$nor": [{"a": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": 1}, {"b": 2}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$gt": 1}}, {"d.e": 3}], "s": {"$gt": "1"}}}, COUNT],
+    [{"$match": {"$nor": [{"a": 1, "b": 2}]}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"$nor": [{"a": 1, "b": 1}, {"s": "3"}]}}, {"$limit": 3}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$ne": 1}}, {"b": {"$exists": False}}]}}, COUNT],
+    [{"$match": {"$nor": [{"d.e": None}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"d.e": {"$exists": True}}, {"a": None}]}}, COUNT],
+    [{"$match": {"$or": [{"a": 3}, {"$nor": [{"b": 1}, {"s": "2"}]}]}}, COUNT],
+    [{"$match": {"$nor": [{"$nor": [{"a": 1}, {"b": 2}]}, {"s": "3"}]}}, COUNT],
+    # ... around an `$in`, whose list is told by its values.
+    [{"$match": {"$nor": [{"a": {"$in": [2, 1]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$nin": [2, 1]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$in": [2, 1]}}]}}, COUNT],
+    [{"$match": {"a": {"$not": {"$in": [2, 1]}}}}, COUNT],
+    [{"$match": {"a": {"$nin": [1, 2]}, "$nor": [{"a": {"$in": [3, 4]}}, {"b": 1}]}}, COUNT],
+    # RM-071 (2026-11-30): a `$type`, and a `$size`, whose last field is
+    # read whole, as that of a `$type` taking arrays is.
+    [{"$match": {"a": {"$type": "int"}}}, COUNT],
+    [{"$match": {"a": {"$type": ["number", "string"]}}}, COUNT],
+    [{"$match": {"a": {"$type": [16.0, 16, "number"]}}}, COUNT],
+    [{"$match": {"a": {"$type": "array"}}}, COUNT],
+    [{"$match": {"a": {"$type": ["int", "array"]}}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"a": {"$type": ["minKey", "maxKey"]}}}, COUNT],
+    [{"$match": {"a": {"$type": "minKey"}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$type": "int"}}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$type": ["array", "null"]}}}}, COUNT],
+    [{"$match": {"d.e": {"$type": "int"}}}, COUNT],
+    [{"$match": {"d.e.f": {"$type": "array"}}}, COUNT],
+    [{"$match": {"a": {"$size": 2}}}, COUNT],
+    [{"$match": {"a": {"$size": 1.0}}}, COUNT],
+    [{"$match": {"a": {"$not": {"$size": 2}}}}, COUNT],
+    [{"$match": {"d.e": {"$size": 1}}}, COUNT],
+    [{"$match": {"d.e.f": {"$size": 1}, "b": {"$gt": 0}}}, COUNT],
+    [{"$match": {"a": {"$type": "array", "$size": 1}}}, {"$limit": 1}, COUNT],
+    [{"$match": {"$or": [{"a": {"$size": 1}}, {"d.e": {"$type": 4}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$size": 1}}, {"a": {"$type": "int"}}]}}, COUNT],
+    # ... and the frames they leave a `$lookup`'s local key.
+    [{"$match": {"a": {"$type": "int"}}}, SELF_JOIN],
+    [{"$match": {"a": {"$size": 2}}}, SELF_JOIN],
+    [{"$match": {"d.e": {"$type": "array"}}}, SELF_JOIN],
+    # RM-071 (2026-11-30): a `$mod`, of the value truncated to an int64.
+    [{"$match": {"a": {"$mod": [2, 1]}}}, COUNT],
+    [{"$match": {"a": {"$mod": [2.9, 1.9]}}}, {"$group": {"_id": "$b"}}],
+    [{"$match": {"a": {"$mod": [-2, -1]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [-1, 0]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [3, -2]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [1, 0]}}}, {"$group": {"_id": "$m"}}],
+    [{"$match": {"m": {"$mod": [Decimal128("3"), Decimal128("1")]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [Decimal128("9007199254740993.5"), 0]}}}, COUNT],
+    [{"$match": {"m": {"$mod": [Int64(2**40), 3]}}}, COUNT],
+    [{"$match": {"m": {"$not": {"$mod": [2, 0]}}}}, COUNT],
+    [{"$match": {"d.e": {"$mod": [2, 1]}}}, COUNT],
+    [{"$match": {"d.e.f": {"$not": {"$mod": [2, 1]}}}}, COUNT],
+    [{"$match": {"a": {"$mod": [2, 1], "$gt": 0}}}, {"$limit": 2}, COUNT],
+    [{"$match": {"$or": [{"a": {"$mod": [2, 1]}}, {"d.e": {"$mod": [2, 0]}}, {"b": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"a": {"$mod": [2, 1]}}, {"b": {"$mod": [2, 0]}}]}}, COUNT],
+    [{"$match": {"a": {"$mod": [2, 1]}}}, SELF_JOIN],
+    [{"$match": {"d.e": {"$mod": [2, 1]}}}, SELF_JOIN],
+    # RM-071 (2026-11-30): a `$regex`, or the regex itself.
+    [{"$match": {"r": Regex("ab")}}, COUNT],
+    [{"$match": {"r": Regex("^x.*AB$", "is")}}, COUNT],
+    [{"$match": {"r": Regex("^ab", "m")}}, {"$group": {"_id": "$r"}}],
+    [{"$match": {"r": Regex("")}}, COUNT],
+    [{"$match": {"r": Regex("f.$")}}, COUNT],
+    [{"$match": {"r": Regex('a\nb\t"/\\d')}}, COUNT],
+    [{"$match": {"r": {"$regex": "a b", "$options": "xsu"}}}, COUNT],
+    [{"$match": {"r": {"$regex": "ab", "$options": ""}}}, COUNT],
+    [{"$match": {"r": {"$regex": Regex("ab", "i")}}}, COUNT],
+    [{"$match": {"r": {"$regex": Regex("ab"), "$options": "i"}}}, COUNT],
+    [{"$match": {"r": {"$not": Regex("ab", "i")}}}, COUNT],
+    [{"$match": {"r": {"$not": {"$regex": "ab", "$options": ""}}}}, COUNT],
+    [{"$match": {"r": {"$in": [Regex("ab")]}}}, COUNT],
+    [{"$match": {"r": {"$nin": [Regex("ab", "i")]}}}, COUNT],
+    [{"$match": {"r.f": Regex("ab")}}, COUNT],
+    [{"$match": {"r.f": {"$not": Regex("(?=a)ab")}}}, COUNT],
+    [{"$match": {"r": {"$regex": "ab", "$gt": "a"}}}, {"$limit": 1}, COUNT],
+    [{"$match": {"$or": [{"r": Regex("ab")}, {"a": 1}]}}, COUNT],
+    [{"$match": {"$nor": [{"r": Regex("ab")}, {"r.f": Regex("a")}]}}, COUNT],
+    [{"$match": {"r": Regex("ab")}}, SELF_JOIN],
+    [{"$match": {"r.f": Regex("ab")}}, SELF_JOIN],
 ]
 
 

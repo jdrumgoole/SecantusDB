@@ -428,6 +428,21 @@ one beside it.
   latency question.)
   Verify: none -- intermittent on Linux CI; RP-911's regression test is the check
   Backlog-ID: RP-1078
+- [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
+  a transaction block cost over twice the first ones, once, on Linux CI
+  (2026-11-30).** RP-1112's regression test
+  (`tests/backlog/test_rp_catalog_latency.py::test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time`)
+  failed in `pg-oracle (backlog-long)` of run 46490841533 (the gate of an
+  RM-071 change to the MongoDB server's `explain`, which touches no PG or
+  storage crate): the first four 9.7 ms each, the last four 21.5 ms against
+  a limit of 21.4 (all: 8, 10, 10, 10, 10, 10, 10, 10, 13, 14, 14, 24, 22,
+  26, 21, 19 ms, each the faster of two blocks). On arm64 macOS the same
+  day, a debug build of that tree passed 6 of 6, and six blocks of 16
+  were flat at about 35 to 59 ms a statement. The cause is not known:
+  runner load over the end of both blocks, or a cost that grows there. On
+  another sighting, time longer blocks on Linux before touching the limit.
+  Verify: none -- one failure on a Linux runner, not reproduced; the regression test stays in CI
+  Backlog-ID: RP-1530
 - [ ] **NOT REPRODUCED -- left open as a watch item. A cancel during the
   parse was honoured late on Linux CI twice, in both of RP-002's
   regression tests (2026-11-08, 2026-11-10).** `tests/backlog/test_rp_triage.py::test_cancel_during_parse_is_honoured_with_user_code_present`

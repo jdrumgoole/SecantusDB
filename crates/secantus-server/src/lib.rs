@@ -24,6 +24,7 @@ pub mod service;
 
 pub use config::{ConfigOverrides, ResolvedConfig};
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -155,6 +156,10 @@ pub struct ServerConfig {
     /// The store's directory, as mongod's `MongoDB starting` line names it
     /// (`dbPath`); left out when the embedder does not say.
     pub db_path: Option<String>,
+    /// The address is the default, no bind option having been given: mongod
+    /// then warns that it is bound to localhost. Off for an embedder, which
+    /// has no bind option to give.
+    pub default_bind: bool,
     /// Server parameters given at startup (mongod's `--setParameter`),
     /// already checked by `secantus_commands::params::parse_startup_parameter`.
     pub startup_parameters: Vec<(String, bson::Bson)>,
@@ -167,6 +172,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             db_path: None,
+            default_bind: false,
             startup_parameters: Vec::new(),
             shutdown_hook: None,
             replica_set_name: None,
@@ -325,6 +331,9 @@ impl RunningServer {
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
+        // A `dbCheck` in progress reads and writes the store: each ends
+        // between two documents, and none starts after this.
+        self.shared.server_params.db_checks().shutdown();
         // Connection threads notice the flag within READ_POLL (plain reads) or
         // wake from a tailable getMore's ~1s oplog wait, then drop their storage
         // ref. Poll until none remain; bounded so a wedged thread can't hang stop.
@@ -445,6 +454,7 @@ pub fn bind(
     for (name, value) in &config.startup_parameters {
         server_params.set_startup(name, value.clone());
     }
+    storage.set_batched_delete_targets(server_params.batched_delete_targets());
     // ... and a standalone sets up `config.system.sessions` as it starts, so
     // `config` is there too, with the session timeout it was started with. A
     // replica-set member leaves it to its logical session cache's first
@@ -545,9 +555,13 @@ pub fn bind(
                 "code": 7,
                 "codeName": "HostNotFound",
                 "errmsg": format!(
-                    "Could not find address for [{}]:{}: SocketException: resolve :: \
+                    "Could not find address for {}:{}: SocketException: resolve :: \
                      caused by :: Host not found (authoritative)",
-                    host.trim_matches(['[', ']']),
+                    if host == "*" {
+                        host.clone()
+                    } else {
+                        format!("[{}]", host.trim_matches(['[', ']']))
+                    },
                     address.port()
                 ),
             }}),
@@ -584,27 +598,46 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
-    // FCV, as mongod read it before it wrote one: a new store has none yet.
-    let fcv = if times.new_store {
-        "unset".to_string()
-    } else {
-        storage
-            .find(
-                "admin",
-                "system.version",
-                &doc! {"_id": "featureCompatibilityVersion"},
-                None,
-                None,
-            )
-            .map_err(|e| io::Error::other(format!("reading the FCV: {e:?}")))?
-            .first()
-            .map(|raw| secantus_commands::bsondoc::from_bytes(raw))
-            .transpose()
-            .map_err(|e| io::Error::other(format!("decoding the FCV: {e}")))?
-            .and_then(|d| d.get_str("version").ok().map(str::to_string))
-            .unwrap_or_else(|| "unset".to_string())
-    };
-    logs.log(secantus_commands::diagnostics::fcv_startup_line(&fcv));
+    if !config.require_auth {
+        logs.log(secantus_commands::diagnostics::access_control_off_line());
+    }
+    if config.default_bind {
+        logs.log(secantus_commands::diagnostics::bound_to_localhost_line());
+    }
+    // FCV, as mongod has it at this point: a new set has none until it is
+    // initiated, and a new standalone has just written its own.
+    let stored_fcv = storage
+        .find(
+            "admin",
+            "system.version",
+            &doc! {"_id": "featureCompatibilityVersion"},
+            None,
+            None,
+        )
+        .map_err(|e| io::Error::other(format!("reading the FCV: {e:?}")))?
+        .first()
+        .map(|raw| secantus_commands::bsondoc::from_bytes(raw))
+        .transpose()
+        .map_err(|e| io::Error::other(format!("decoding the FCV: {e}")))?
+        .and_then(|d| d.get_str("version").ok().map(str::to_string))
+        .unwrap_or_else(|| "unset".to_string());
+    let new_set = times.new_store && times.replica_set;
+    let new_standalone = times.new_store && !times.replica_set;
+    if new_standalone {
+        for line in secantus_commands::diagnostics::initial_fcv_lines("initandlisten", &stored_fcv)
+        {
+            logs.log(line);
+        }
+    }
+    let fcv = if new_set { "unset" } else { &stored_fcv };
+    // Only an FCV that is set moves the wire specification.
+    if fcv != "unset" {
+        logs.log(secantus_commands::diagnostics::wire_specification_line(
+            "initandlisten",
+            new_standalone,
+        ));
+    }
+    logs.log(secantus_commands::diagnostics::fcv_startup_line(fcv));
     // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
     // after loading its catalog and before dropping the spill idents.
     if let Some(dbpath) = storage.data_path().filter(|p| !p.is_empty()) {
@@ -687,6 +720,14 @@ pub fn bind(
     shared
         .logs
         .log(secantus_commands::diagnostics::startup_complete(&times));
+    // A new set's FCV lines come with its initiation, which mongod runs on
+    // `ReplCoord-0` once it is up. The store was initiated as it opened, so
+    // the lines are written here, where mongod's log has them.
+    if new_set {
+        for line in secantus_commands::diagnostics::initial_fcv_lines("ReplCoord-0", &stored_fcv) {
+            shared.logs.log(line);
+        }
+    }
 
     Ok(RunningServer {
         shared,
@@ -737,20 +778,26 @@ fn ftdc_loop(shared: Arc<Shared>) {
 /// an IPv6 address in a list of more than one is passed over, and its
 /// "Found no addresses for peer" warning is returned to be logged
 /// (mongod 8.2.11 with `--bind_ip 127.0.0.1,::1`, measured 2026-11-20).
-/// A lone address is bound whatever its family, as before.
+/// A lone address is bound whatever its family, as before. `*` alone
+/// (`--bind_ip_all`) is every IPv4 address; in a list mongod looks it up as
+/// a name, finds none and passes it over (measured 8.2.11, 2026-11-30).
 fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     let Some((hosts, port)) = addr.rsplit_once(':').filter(|(h, _)| h.contains(',')) else {
-        let listener = TcpListener::bind(addr)?;
+        let listener = match addr.strip_prefix("*:") {
+            Some(port) => TcpListener::bind(format!("0.0.0.0:{port}"))?,
+            None => TcpListener::bind(addr)?,
+        };
         listener.set_nonblocking(true)?;
         return Ok((vec![listener], Vec::new()));
     };
     let mut listeners: Vec<TcpListener> = Vec::new();
     let mut skipped = Vec::new();
     for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
-        if host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
+        if host == "*"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok()
         {
             skipped.push(host.to_string());
             continue;
@@ -772,45 +819,111 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     Ok((listeners, skipped))
 }
 
-fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
-    let mut reaped = std::time::Instant::now();
-    let mut sessions_refreshed = std::time::Instant::now();
-    while !shared.stop.load(Ordering::SeqCst) {
+/// The periodic work the listener's thread does between accepts, and while
+/// a failpoint holds one.
+struct Housekeeping {
+    reaped: Cell<std::time::Instant>,
+    sessions_refreshed: Cell<std::time::Instant>,
+}
+
+impl Housekeeping {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            reaped: Cell::new(now),
+            sessions_refreshed: Cell::new(now),
+        }
+    }
+
+    fn run_if_due(&self, shared: &Shared) {
         // A transaction nobody ends is aborted when its lifetime runs out,
         // whether or not another request ever touches the registry: a writer
         // blocked on one of its documents is waiting for exactly that.
-        if reaped.elapsed() >= Duration::from_secs(1) {
-            reaped = std::time::Instant::now();
-            shared.transactions.reap();
-            // mongod's logical session cache refreshes and reaps every
-            // `logicalSessionRefreshMillis`. A failure is logged, as
-            // mongod logs a failed refresh, and the next run tries again.
-            if let Err(e) = secantus_commands::logical_sessions::run_if_due(
-                shared.storage.as_ref(),
-                &shared.server_params,
-                Some(&shared.cursors),
-                Some(&shared.transactions),
-                &mut sessions_refreshed,
-            ) {
-                shared.logs.log(
-                    LogEntry::new(
-                        "W",
-                        "CONTROL",
-                        20710,
-                        "LogicalSessionCacheRefresh",
-                        "Failed to refresh session cache, will try again at the next refresh interval",
-                    )
-                    .attr(doc! {"error": format!("{e:?}")}),
-                );
-            }
+        if self.reaped.get().elapsed() < Duration::from_secs(1) {
+            return;
         }
+        self.reaped.set(std::time::Instant::now());
+        shared.transactions.reap();
+        // mongod's logical session cache refreshes and reaps every
+        // `logicalSessionRefreshMillis`. A failure is logged, as
+        // mongod logs a failed refresh, and the next run tries again.
+        let mut sessions_refreshed = self.sessions_refreshed.get();
+        if let Err(e) = secantus_commands::logical_sessions::run_if_due(
+            shared.storage.as_ref(),
+            &shared.server_params,
+            Some(&shared.cursors),
+            Some(&shared.transactions),
+            &mut sessions_refreshed,
+        ) {
+            shared.logs.log(
+                LogEntry::new(
+                    "W",
+                    "CONTROL",
+                    20710,
+                    "LogicalSessionCacheRefresh",
+                    "Failed to refresh session cache, will try again at the next refresh interval",
+                )
+                .attr(doc! {"error": format!("{e:?}")}),
+            );
+        }
+        self.sessions_refreshed.set(sessions_refreshed);
+    }
+}
+
+fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
+    use secantus_commands::failpoints::{HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT};
+    let housekeeping = Housekeeping::new();
+    let pause = |name: &str| {
+        if let Some(failpoints) = &shared.failpoints {
+            failpoints.pause_while_set(name, || {
+                housekeeping.run_if_due(&shared);
+                shared.stop.load(Ordering::SeqCst)
+            });
+        }
+    };
+    // Whether each listener's accept has started and has no connection yet.
+    let mut started = vec![false; listeners.len()];
+    while !shared.stop.load(Ordering::SeqCst) {
+        housekeeping.run_if_due(&shared);
         // Every listener is polled in turn; the loop sleeps only when none
         // had a connection waiting.
         let mut idle = true;
-        for listener in &listeners {
+        for (i, listener) in listeners.iter().enumerate() {
+            // mongod starts an accept once and waits in it; polling it again
+            // is the same accept, so it measures nothing again. FTDC lists
+            // the first listener.
+            if !started[i] {
+                pause(HANG_BEFORE_ACCEPT);
+                #[cfg(target_os = "linux")]
+                if i == 0 {
+                    match secantus_commands::accepted::backlog_depth(std::os::fd::AsFd::as_fd(
+                        listener,
+                    )) {
+                        Ok(depth) => shared.server_params.set_backlog_depth(depth),
+                        Err(e) => eprintln!("cannot read the listener's backlog depth: {e}"),
+                    }
+                }
+                started[i] = true;
+            }
             match listener.accept() {
                 Ok((stream, peer)) => {
                     idle = false;
+                    started[i] = false;
+                    pause(HANG_DURING_ACCEPT);
+                    // mongod's pessimistic check, which only its Linux build
+                    // makes: a client that left while it queued gets no
+                    // thread, connection id or log line.
+                    #[cfg(target_os = "linux")]
+                    if shared
+                        .server_params
+                        .flag(secantus_commands::accepted::PARAMETER, false)
+                        && secantus_commands::accepted::client_left(std::os::fd::AsFd::as_fd(
+                            &stream,
+                        ))
+                    {
+                        shared.server_params.count_discarded_connection();
+                        continue;
+                    }
                     // Disable Nagle: reply paths write small frames back-to-back
                     // and with Nagle on the second write waits for the peer's
                     // delayed ACK — ~40ms per round trip on Linux CI, invisible

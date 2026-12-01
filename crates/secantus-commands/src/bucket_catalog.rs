@@ -352,6 +352,10 @@ struct ClearedBucket {
     series: (Vec<u8>, Vec<u8>),
     /// `None` for an archived bucket, which the registry does not manage.
     open: Option<(BucketMem, u64, Option<u64>)>,
+    /// Still counted in `numBuckets`: a bucket a direct write cleared,
+    /// whose collection is still there (a drop's buckets left the count
+    /// with their collection).
+    active: bool,
 }
 
 impl Inner {
@@ -379,7 +383,36 @@ impl Inner {
             Some((m, _, _)) => self.mem.bucket_closed(m),
             None => self.mem.archived_removed(c.stripe),
         }
+        if c.active {
+            if let Some(coll) = self.collections.get_mut(&c.series.0) {
+                coll.stats.0[Stat::ActiveBuckets as usize] -= 1;
+            }
+            self.global.0[Stat::ActiveBuckets as usize] -= 1;
+        }
         self.clean_clear_registry();
+    }
+
+    /// The eras that still hold a managed bucket (`bucketsPerEra`).
+    fn eras(&self) -> std::collections::BTreeSet<u64> {
+        self.collections
+            .values()
+            .flat_map(|c| c.open.iter().map(|b| b.era))
+            .chain(
+                self.cleared
+                    .iter()
+                    .filter_map(|c| c.open.as_ref().map(|o| o.1)),
+            )
+            .collect()
+    }
+
+    /// `memoryUsage`: the buckets' and stripes' account, and the bucket
+    /// state registry's own maps. Each era beyond the first in
+    /// `bucketsPerEra` is a map node (48 bytes), and each clear in
+    /// `clearedSets` 96 (measured on mongod 8.2.11, Linux x86-64 and macOS
+    /// arm64 alike: a second era +48, a drop's tracked clear +96).
+    fn memory_usage(&self) -> i64 {
+        let eras = self.eras().len().saturating_sub(1) as i64;
+        self.mem.total() + 48 * eras + 96 * self.clear_ops.len() as i64
     }
 }
 
@@ -447,6 +480,7 @@ impl BucketCatalog {
                     stripe: b.mem.stripe,
                     series: (uuid.to_vec(), b.key.clone()),
                     open: Some((b.mem, b.era, b.idle_since)),
+                    active: false,
                 });
             }
             for (key, _) in c.archived.keys() {
@@ -454,6 +488,7 @@ impl BucketCatalog {
                     stripe: stripe_of(uuid, key),
                     series: (uuid.to_vec(), key.clone()),
                     open: None,
+                    active: false,
                 });
             }
             inner.mem.stats_removed();
@@ -469,17 +504,28 @@ impl BucketCatalog {
             collections,
             global,
             mem,
+            cleared,
+            era,
             ..
         } = &mut *inner;
         let Some(c) = collections.get_mut(uuid) else {
             return;
         };
-        let before = c.open.len();
-        for b in c.open.iter().filter(|b| &b.id == id) {
-            mem.bucket_closed(&b.mem);
+        // `directWriteStart` moves the registry to a new era (tracking no
+        // clear), and an open bucket stays in its stripe, in memory,
+        // managed and counted, until its series is next written and the
+        // write finds it cleared.
+        *era += 1;
+        let mut gone = 0i64;
+        while let Some(at) = c.open.iter().position(|b| &b.id == id) {
+            let b = c.open.remove(at);
+            cleared.push(ClearedBucket {
+                stripe: b.mem.stripe,
+                series: (uuid.to_vec(), b.key.clone()),
+                open: Some((b.mem, b.era, b.idle_since)),
+                active: true,
+            });
         }
-        c.open.retain(|b| &b.id != id);
-        let mut gone = (before - c.open.len()) as i64;
         let archived: Vec<_> = c
             .archived
             .iter()
@@ -506,17 +552,7 @@ impl BucketCatalog {
             return None;
         }
         let active = inner.global.get(Stat::ActiveBuckets);
-        let eras: std::collections::BTreeSet<u64> = inner
-            .collections
-            .values()
-            .flat_map(|c| c.open.iter().map(|b| b.era))
-            .chain(
-                inner
-                    .cleared
-                    .iter()
-                    .filter_map(|c| c.open.as_ref().map(|o| o.1)),
-            )
-            .collect();
+        let eras = inner.eras();
         // `numOpenBuckets` is the stripes' `openBucketsByKey` sizes: the
         // series that hold an open bucket, so a series' open bucket and
         // the one it is rolling over from count once.
@@ -570,7 +606,7 @@ impl BucketCatalog {
             .count() as i64;
         out.insert("numIdleBuckets", number(idle));
         out.insert("numArchivedBuckets", number(active - open));
-        out.insert("memoryUsage", number(inner.mem.total()));
+        out.insert("memoryUsage", number(inner.memory_usage()));
         inner.global.append_to(&mut out);
         // The bucket state registry (`BucketStateRegistry`).
         out.insert(
@@ -1141,6 +1177,16 @@ fn find_open_bucket(
     allow_query: &mut bool,
     opened_due_to_metadata: &mut bool,
 ) -> Option<usize> {
+    // A bucket of this series a direct write cleared is found in
+    // `openBucketsByKey` and leaves the catalog.
+    while let Some(i) = inner
+        .cleared
+        .iter()
+        .position(|c| c.open.is_some() && c.series.0 == uuid && c.series.1 == key)
+    {
+        inner.remove_cleared(i);
+    }
+    let current_era = inner.era;
     let Inner {
         collections,
         global,
@@ -1162,6 +1208,9 @@ fn find_open_bucket(
         let Some(at) = coll.open.iter().position(|b| b.id == id) else {
             continue;
         };
+        // `getBucketState`: a bucket from an earlier era no clear covers
+        // moves to the current one.
+        coll.open[at].era = current_era;
         let reason = coll.open[at].rollover;
         match action(reason) {
             Action::None => {
@@ -1311,7 +1360,7 @@ fn allocate(
 fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
     let limit = expiry.bytes();
     let mut expired = 0i64;
-    while expired <= expiry.max_count && inner.mem.total() > limit {
+    while expired <= expiry.max_count && inner.memory_usage() > limit {
         let oldest = inner
             .collections
             .iter()
@@ -1371,7 +1420,7 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
         stats.inc(Stat::ArchivedDueToMemoryThreshold);
         expired += 1;
     }
-    while expired <= expiry.max_count && inner.mem.total() > limit {
+    while expired <= expiry.max_count && inner.memory_usage() > limit {
         let first = inner
             .collections
             .iter()

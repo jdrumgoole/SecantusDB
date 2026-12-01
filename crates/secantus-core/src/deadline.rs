@@ -131,6 +131,16 @@ pub fn begin_operation() {
     PIPELINE_COUNTED.with(|u| u.set(false));
 }
 
+/// The statement has its locks and builds its plan executor: the yield
+/// clock starts again now. mongod's `PlanYieldPolicy` starts its
+/// `ElapsedTracker` when the executor is made, after the command took its
+/// locks, so a wait for a lock counts no yield: a delete held up by
+/// `fsyncLock` for 0.3 s yields as one that was not (`numYield: 0` for three
+/// documents; measured 8.2.11, 2026-12-01, RM-609).
+pub fn start_yield_clock() {
+    YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+}
+
 /// mongod's `OperationContext::checkForInterruptNoAssert`: counts one
 /// check of the running operation (its line's `numInterruptChecks`), then
 /// fails if it was killed or its budget is spent. mongod makes these at

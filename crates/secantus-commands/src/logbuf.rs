@@ -21,6 +21,9 @@ const DEFAULT_CAPACITY: usize = 5000;
 /// and answers with 1023 of them (measured 8.2.11, 2026-10-24).
 pub const GET_LOG_LINES: usize = 1023;
 
+/// The tag of a startup warning, and the name of the log that keeps them.
+pub const STARTUP_WARNINGS: &str = "startupWarnings";
+
 /// One line of mongod's structured log: `{t, s, c, id, ctx, msg, attr?,
 /// tags?}`.
 #[derive(Clone, Debug)]
@@ -68,6 +71,13 @@ impl LogEntry {
     /// The line with its attributes.
     pub fn attr(mut self, attr: Document) -> Self {
         self.attr = Some(attr);
+        self
+    }
+
+    /// The line as one of the server's startup warnings, which `getLog:
+    /// "startupWarnings"` returns.
+    pub fn startup_warning(mut self) -> Self {
+        self.tags.push(STARTUP_WARNINGS);
         self
     }
 
@@ -141,6 +151,10 @@ pub fn log_json(doc: &Document) -> String {
 /// when the buffer is full. Poison-tolerant so a panicked writer can't wedge it.
 pub struct LogBuffer {
     entries: Mutex<VecDeque<LogEntry>>,
+    /// The lines tagged [`STARTUP_WARNINGS`]. mongod keeps them in a log of
+    /// their own, so later lines never push them out (measured 8.2.11,
+    /// 2026-11-30: both were still there after 7214 lines).
+    startup_warnings: Mutex<VecDeque<LogEntry>>,
     capacity: usize,
     /// Every line ever written: `getLog`'s `totalLinesWritten`.
     written: AtomicU64,
@@ -157,6 +171,7 @@ impl LogBuffer {
         let capacity = capacity.max(1);
         LogBuffer {
             entries: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
+            startup_warnings: Mutex::new(VecDeque::new()),
             capacity,
             written: AtomicU64::new(0),
         }
@@ -164,6 +179,16 @@ impl LogBuffer {
 
     /// Append one line.
     pub fn log(&self, entry: LogEntry) {
+        if entry.tags.contains(&STARTUP_WARNINGS) {
+            let mut w = self
+                .startup_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if w.len() == self.capacity {
+                w.pop_front();
+            }
+            w.push_back(entry.clone());
+        }
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() == self.capacity {
             q.pop_front();
@@ -184,6 +209,15 @@ impl LogBuffer {
             Some(n) if n < q.len() => q.iter().skip(q.len() - n).cloned().collect(),
             _ => q.iter().cloned().collect(),
         }
+    }
+
+    /// The startup warnings (oldest-first), however many lines followed them.
+    pub fn startup_warnings(&self) -> Vec<LogEntry> {
+        let w = self
+            .startup_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        w.iter().cloned().collect()
     }
 
     /// Number of retained entries.
@@ -231,6 +265,22 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].msg, "b");
         assert_eq!(all[1].msg, "c");
+    }
+
+    /// RM-305: mongod keeps its startup warnings apart from the global log.
+    #[test]
+    fn startup_warnings_outlive_the_global_ring() {
+        let buf = LogBuffer::with_capacity(2);
+        buf.log(LogEntry::new("W", "CONTROL", 22120, "initandlisten", "w").startup_warning());
+        for msg in ["a", "b", "c"] {
+            buf.log(LogEntry::new("I", "NETWORK", 1, "conn1", msg));
+        }
+        assert!(buf.tail(None).iter().all(|e| e.id != 22120));
+        let kept = buf.startup_warnings();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0]
+            .render()
+            .ends_with("\"msg\":\"w\",\"tags\":[\"startupWarnings\"]}"));
     }
 
     /// mongod 8.2.11's padding, measured 2026-10-24.

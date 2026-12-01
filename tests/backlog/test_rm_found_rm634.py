@@ -17,7 +17,7 @@ def _answer(client: Any, pipeline: list) -> tuple:
     return mongo_answer(lambda: list(db.c.aggregate(pipeline)))
 
 
-@pytest.mark.backlog("RM-766")
+@pytest.mark.backlog_fixed("RM-766")
 @pytest.mark.parametrize(
     "pipeline",
     [
@@ -32,6 +32,6 @@ def test_an_unpushed_sort_key_read_with_no_sort_is_empty(
 ) -> None:
     """mongod 8.2.11 gives `[]` for `{$meta: "sortKey"}` with no `$sort`
     in a `$project` the query layer does not take, and in a
-    `$replaceWith`, as it does in `$addFields`; this server refuses them
-    as unsupported (code 2)."""
+    `$replaceWith`, as it does in `$addFields`; this server refused them
+    as unsupported (code 2) until RM-766."""
     assert _answer(rust_mongo, pipeline) == _answer(mongod, pipeline)
