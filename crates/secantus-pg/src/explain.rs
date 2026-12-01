@@ -5929,6 +5929,51 @@ mod join_type_tests {
 /// `alias`, as a range table of more than one relation prints it
 /// (`show_sort_group_keys`'s `useprefix`; a join removed, RP-1060).
 pub(crate) fn qualify_group_keys(n: &mut PlanNode, alias: &str) {
+    qualify_node_keys(n, alias);
+    for c in &mut n.children {
+        qualify_group_keys(c, alias);
+    }
+}
+
+/// The name a scan's columns are prefixed by: its alias, else its
+/// relation's (`Seq Scan on k kk`, `Index Scan using k_pkey on k`, `CTE
+/// Scan on c x`). `None` for a node that is no scan of one relation.
+fn scan_refname(n: &PlanNode) -> Option<String> {
+    if !n.children.is_empty() && !n.name.starts_with("Subquery Scan on ") {
+        return None;
+    }
+    let (kind, target) = n.name.split_once(" on ")?;
+    if !kind.contains("Scan") {
+        return None;
+    }
+    target.split(' ').next_back().map(str::to_string)
+}
+
+/// Each `Sort Key` and `Group Key` of the tree that is bare columns,
+/// qualified by the one scan below its node, as a plan with a CTE that is
+/// not inlined prints them (RP-1331): the CTE's range table entry, and its
+/// body's, make the range table longer than one (`show_sort_group_keys`'s
+/// `useprefix`). A node over more than one scan is a join's, whose keys
+/// are qualified already.
+pub(crate) fn qualify_keys_by_scan(n: &mut PlanNode) {
+    fn scans(n: &PlanNode, out: &mut Vec<String>) {
+        match scan_refname(n) {
+            Some(name) => out.push(name),
+            None => n.children.iter().for_each(|c| scans(c, out)),
+        }
+    }
+    let mut below = Vec::new();
+    n.children.iter().for_each(|c| scans(c, &mut below));
+    if let [alias] = below.as_slice() {
+        qualify_node_keys(n, alias);
+    }
+    for c in n.children.iter_mut().chain(&mut n.init_plans) {
+        qualify_keys_by_scan(c);
+    }
+}
+
+/// [`qualify_group_keys`] for one node.
+fn qualify_node_keys(n: &mut PlanNode, alias: &str) {
     let bare = |k: &str| {
         !k.is_empty()
             && k.chars()
@@ -5955,9 +6000,6 @@ pub(crate) fn qualify_group_keys(n: &mut PlanNode, alias: &str) {
                     .join(", ");
             }
         }
-    }
-    for c in &mut n.children {
-        qualify_group_keys(c, alias);
     }
 }
 
@@ -7790,7 +7832,10 @@ mod placed_join_cond_tests {
 
 #[cfg(test)]
 mod merge_chain_joins_tests {
-    use super::{merge_chain_joins, ChainMerge, ChainMerges, ChainNest, MergeInput, PlanNode};
+    use super::{
+        merge_chain_joins, qualify_keys_by_scan, ChainMerge, ChainMerges, ChainNest, MergeInput,
+        PlanNode,
+    };
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
     /// the pair `k`, `s`, each join a Hash Join.
@@ -8005,5 +8050,48 @@ mod merge_chain_joins_tests {
         let mut after = Vec::new();
         names(&tree, 0, &mut after);
         assert_eq!(after, before);
+    }
+
+    /// A plan with a CTE that is not inlined prefixes every Sort Key and
+    /// Group Key by the one scan below its node (RP-1331). PostgreSQL
+    /// 15.20: `Sort Key: x.a DESC, x.b` over `CTE Scan on c x`, and `Sort
+    /// Key: kk.b` over `Seq Scan on k kk` in `CTE c`; a join's keys, and a
+    /// computed key, are qualified where they are drawn.
+    #[test]
+    fn a_plan_with_a_cte_prefixes_its_keys_by_the_scan_below() {
+        let sort = |key: &str, child: PlanNode| {
+            let mut n = PlanNode::over("Sort", child);
+            n.details.push(("Sort Key".into(), key.into()));
+            n
+        };
+        let key = |n: &PlanNode| n.details[0].1.clone();
+        let mut tree = PlanNode::over("Limit", sort("a DESC, b", PlanNode::new("CTE Scan on c x")));
+        let mut body = sort("b", PlanNode::new("Seq Scan on k kk"));
+        body.subplan_name = Some("CTE c".into());
+        let mut group = PlanNode::over("HashAggregate", PlanNode::new("Seq Scan on k"));
+        group.details.push(("Group Key".into(), "b".into()));
+        tree.init_plans.push(body);
+        tree.init_plans.push(group);
+        qualify_keys_by_scan(&mut tree);
+        assert_eq!(key(&tree.children[0]), "x.a DESC, x.b");
+        assert_eq!(key(&tree.init_plans[0]), "kk.b");
+        assert_eq!(key(&tree.init_plans[1]), "k.b");
+        // An index scan names its relation after the index.
+        let mut ix = sort("b", PlanNode::new("Index Scan using k_pkey on k"));
+        qualify_keys_by_scan(&mut ix);
+        assert_eq!(key(&ix), "k.b");
+        // A computed key and a join's are left as drawn.
+        let mut join = PlanNode::over("Hash Join", PlanNode::new("Seq Scan on e"));
+        join.children.push(PlanNode::new("CTE Scan on c"));
+        for (text, child) in [
+            ("((a + 1))", PlanNode::new("CTE Scan on c")),
+            ("e.a", join.clone()),
+            ("a", join),
+            ("a", PlanNode::new("Result")),
+        ] {
+            let mut n = sort(text, child);
+            qualify_keys_by_scan(&mut n);
+            assert_eq!(key(&n), text);
+        }
     }
 }

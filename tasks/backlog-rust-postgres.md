@@ -2855,7 +2855,11 @@ a regression test.
       prints `Seq Scan on k` for both; PostgreSQL (a private 15.20
       cluster) prints `Seq Scan on k k_1` in `CTE c`: `select_rtable_names_for_explain`
       names every range table entry of the plan, its InitPlans' too, the
-      query's own first. Found while working RP-1330.
+      query's own first. Found while working RP-1330. A Sort Key or Group
+      Key in the CTE's plan takes the same name: `with c as materialized
+      (select * from k order by b) select * from k, c where k.a = c.a
+      order by k.b` prints `Sort Key: k.b` in `CTE c` (RP-1331 prefixes
+      it by the scan below) for PostgreSQL's `Sort Key: k_1.b`.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_bodys_relation_is_numbered_after_the_querys
       Backlog-ID: RP-1737
 
@@ -2873,24 +2877,6 @@ a regression test.
       set. Found while working RP-1330.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_merge_join_of_cte_scans_returns_rows_in_key_order
       Backlog-ID: RP-1738
-
-- [ ] **EXPLAIN over a CTE Scan prints a Sort Key unqualified, and an
-      outer join's ON conjunct over the CTE alone not on its scan.**
-      `explain (costs off) with c as materialized (select * from k) select
-      * from c order by a limit 2` prints `Sort Key: a`; PostgreSQL (a
-      private 15.20 cluster) prints `Sort Key: c.a`, as
-      `show_sort_group_keys` prefixes when the range table holds more
-      than one entry and the CTE's own relations count. `select e.b from
-      e left join c x on x.a = e.a and x.a > 0` (`c` a MATERIALIZED
-      `select 1 as a`) leaves out `Filter: (a > 0)` on `CTE Scan on c x`,
-      where PostgreSQL pushes the nullable side's conjunct (RP-395 pushes
-      it to a relation scan only). Found while working RP-1158. A Sort
-      inside the CTE is unqualified too: `with c as materialized (select
-      a, b from k order by b, a) select a from c` prints `Sort Key: b, a`
-      in `CTE c` for PostgreSQL's `Sort Key: k.b, k.a`, the CTE's plan
-      being drawn as the statement its body is on its own (RP-1330).
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_qualifies_its_key, tests/backlog/test_rp_cte_scan.py::test_an_on_conjunct_over_a_cte_alone_filters_its_scan, tests/backlog/test_rp_cte_scan.py::test_a_sort_in_a_cte_qualifies_its_key
-      Backlog-ID: RP-1331
 
 - [ ] **EXPLAIN of a scalar subquery in the select list leaves out its
       InitPlan.** `explain (costs off) select (select 1)` answers 0A000

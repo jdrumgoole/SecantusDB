@@ -7402,6 +7402,8 @@ pub fn explain_join_sort_keys(
     }
     let mut p = Printer::new(cat, 0);
     p.fold_consts = true;
+    // A key may read a `CTE Scan` (RP-1331).
+    p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
     p.scopes.push(rtes);
