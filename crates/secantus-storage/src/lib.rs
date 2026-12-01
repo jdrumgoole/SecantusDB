@@ -10792,13 +10792,102 @@ impl Storage {
         self.enable_oplog && db == "local" && coll == "oplog.rs"
     }
 
-    /// Read path for the synthetic `local.oplog.rs` view: every persisted oplog
-    /// entry, filtered by `filter` and ordered by `$natural` (the oplog's only
-    /// meaningful order — entries are scanned in seq == insertion == ts order,
-    /// so `$natural: 1` is the identity and `$natural: -1` reverses). A
-    /// non-`$natural` sort falls through to the generic compound-key post-sort.
-    /// skip / limit / projection are the caller's job. Mirrors
-    /// `storage._find_oplog_rs`.
+    /// Wait for the writes in flight, so that a scan of `local.oplog.rs`
+    /// that starts now reads every entry acknowledged before it: what a
+    /// scan does once, as it starts, and not for each batch it goes on to
+    /// read (a steady stream of writes would hold up every one). Skipped
+    /// inside a user transaction: this thread's own un-resolved entries
+    /// would make it wait on itself (mongod forbids reading `local` in a
+    /// transaction anyway).
+    pub fn wait_for_oplog_visibility(&self) {
+        if !self.in_user_txn() {
+            self.flush_oplog();
+        }
+    }
+
+    /// Visit the oplog's entries from position `min` to `max` (both
+    /// included; open when `None`) in position order, or from `max` down to
+    /// `min`, until `visit` returns `false`. It seeks to where it starts and
+    /// reads one entry at a time. Nothing past the visible tail is visited
+    /// (see [`Self::read_oplog`], whose order of reading the tail and then
+    /// opening the session this keeps).
+    fn visit_oplog(
+        &self,
+        min: Option<i64>,
+        max: Option<i64>,
+        backward: bool,
+        mut visit: impl FnMut(i64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let tail = self.oplog_visible_tail_seq();
+        let max = max.map_or(tail, |m| m.min(tail));
+        let min = min.unwrap_or(0);
+        if min > max {
+            return Ok(());
+        }
+        let session = self.conn.open_session()?;
+        let cur = session.open_cursor(&self.oplog_uri, None)?;
+        cur.set_key_q(if backward { max } else { min });
+        let mut more = match cur.search_near() {
+            Ok(cmp) if backward && cmp > 0 => cur.prev()?,
+            Ok(cmp) if !backward && cmp < 0 => cur.next()?,
+            Ok(_) => true,
+            Err(e) if e.is_not_found() => false,
+            Err(e) => return Err(e.into()),
+        };
+        while more {
+            // Polled where every other scan polls the `maxTimeMS` budget
+            // and `killOp`.
+            if deadline::check().is_err() {
+                return Err(StorageError::MaxTimeExpired);
+            }
+            let at = cur.get_key_q()?;
+            if at < min || at > max {
+                break;
+            }
+            let go_on =
+                cur.with_value_u(|v| if v.is_empty() { Ok(true) } else { visit(at, v) })??;
+            if !go_on {
+                break;
+            }
+            more = if backward { cur.prev()? } else { cur.next()? };
+        }
+        Ok(())
+    }
+
+    /// Visit the entries of `local.oplog.rs` that match `filter`, oldest
+    /// first or newest first. A forward scan starts and stops where the
+    /// filter's `ts` comparisons bound it; a backward one has no bounds, as
+    /// mongod's has none (measured 8.2.11, RM-1048).
+    fn visit_oplog_matching(
+        &self,
+        filter: &Document,
+        backward: bool,
+        coll_opt: Option<&Collation>,
+        vars: &Vars,
+        mut visit: impl FnMut(Document, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.wait_for_oplog_visibility();
+        let (min, max) = if backward {
+            (None, None)
+        } else {
+            secantus_core::oplog_scan::ts_bounds(filter)
+        };
+        // What is stored is mongod's entry: no view over it.
+        self.visit_oplog(min, max, backward, |_, blob| {
+            let d = decode_doc(blob)?;
+            if filter.is_empty()
+                || query_matches(&d, filter, vars, coll_opt).map_err(query_fault)?
+            {
+                visit(d, blob)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// A whole read of `local.oplog.rs` (one the command layer does not
+    /// stream): the entries `filter` matches, ordered by `$natural` (the
+    /// order they are scanned in) or by any other sort after the scan.
+    /// skip / limit / projection are the caller's job.
     fn find_oplog_rs(
         &self,
         filter: &Document,
@@ -10806,48 +10895,32 @@ impl Storage {
         coll_opt: Option<&Collation>,
         vars: &Vars,
     ) -> Result<Vec<Vec<u8>>> {
-        // Async oplog: an acknowledged write's entry may still be queued at
-        // the drainer; a mongod client that just got its ack and reads
-        // `local.oplog.rs` must see the entry (the oplog write is part of the
-        // acknowledged write there). Drain read-after-write lag before the
-        // scan. Sync mode: waits out any in-flight mints — same contract.
-        // Skipped inside a user transaction: this thread's own un-resolved
-        // emits would make `flush_oplog` wait on itself (mongod forbids
-        // reading `local` in a transaction anyway).
-        if !self.in_user_txn() {
-            self.flush_oplog();
-        }
-        let rows = self.read_oplog(0, usize::MAX)?;
-        let mut out: Vec<(Document, Vec<u8>)> = Vec::with_capacity(rows.len());
-        // What is stored is mongod's entry: no view over it.
-        for (_seq, blob) in rows {
-            let d = decode_doc(&blob)?;
-            if filter.is_empty()
-                || query_matches(&d, filter, vars, coll_opt).map_err(query_fault)?
-            {
-                out.push((d, blob));
-            }
-        }
-        if let Some(s) = sort {
-            if let Some(nat) = s.get("$natural") {
-                let dir = nat
-                    .as_i32()
-                    .or_else(|| nat.as_i64().map(|v| v as i32))
-                    .or_else(|| nat.as_f64().map(|v| v as i32))
-                    .unwrap_or(1);
-                if dir < 0 {
-                    out.reverse();
-                }
-            } else if let Some(spec) = multi_sort_spec(sort) {
-                let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> = Vec::with_capacity(out.len());
-                for (d, blob) in out {
-                    keyed.push((sort_key(&d, &spec, coll_opt)?, blob));
-                }
-                keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
-                return Ok(keyed.into_iter().map(|(_, b)| b).collect());
-            }
-        }
-        Ok(out.into_iter().map(|(_, b)| b).collect())
+        let natural = sort.and_then(|s| s.get("$natural"));
+        let backward = natural.is_some_and(|nat| {
+            nat.as_i32()
+                .or_else(|| nat.as_i64().map(|v| v as i32))
+                .or_else(|| nat.as_f64().map(|v| v as i32))
+                .is_some_and(|dir| dir < 0)
+        });
+        let spec = match natural {
+            Some(_) => None,
+            None => multi_sort_spec(sort),
+        };
+        let Some(spec) = spec else {
+            let mut out = Vec::new();
+            self.visit_oplog_matching(filter, backward, coll_opt, vars, |_, blob| {
+                out.push(blob.to_vec());
+                Ok(())
+            })?;
+            return Ok(out);
+        };
+        let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> = Vec::new();
+        self.visit_oplog_matching(filter, false, coll_opt, vars, |d, blob| {
+            keyed.push((sort_key(&d, &spec, coll_opt)?, blob.to_vec()));
+            Ok(())
+        })?;
+        keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
+        Ok(keyed.into_iter().map(|(_, b)| b).collect())
     }
 
     /// The WiredTiger URI of `local.oplog.rs`'s table (`table:collection-<UUID>`).
@@ -21463,11 +21536,15 @@ impl Storage {
 
     /// Whether a read of `db.coll` can stream: an ordinary collection's
     /// documents in RecordId order and its indexes' entries, the rows
-    /// `records_after` / `index_entries_from` read. Not the oplog, a table a
-    /// read overlay covers or a time-series collection. A clustered
-    /// collection streams by its `_id` KeyString RecordIds (RM-819).
+    /// `records_after` / `index_entries_from` read. Not a table a read
+    /// overlay covers or a time-series collection. A clustered collection
+    /// streams by its `_id` KeyString RecordIds (RM-819), and the oplog by
+    /// its entries' `ts` (RM-1048).
     pub fn can_stream(&self, db: &str, coll: &str) -> Result<bool> {
-        if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
+        if self.is_oplog_rs(db, coll) {
+            return Ok(true);
+        }
+        if overlay_for(db, coll).is_some() {
             return Ok(false);
         }
         let session = self.op_session()?;
@@ -21502,6 +21579,23 @@ impl Storage {
         max: usize,
         backward: bool,
     ) -> Result<Vec<(RecordId, Vec<u8>)>> {
+        if self.is_oplog_rs(db, coll) {
+            let mut out = Vec::new();
+            if max == 0 {
+                return Ok(out);
+            }
+            let after = after.as_ref().and_then(RecordId::as_long);
+            let (from, to) = if backward {
+                (None, after.map(|a| a - 1))
+            } else {
+                (after.map(|a| a + 1), None)
+            };
+            self.visit_oplog(from, to, backward, |at, blob| {
+                out.push((RecordId::Long(at), blob.to_vec()));
+                Ok(out.len() < max)
+            })?;
+            return Ok(out);
+        }
         let session = self.op_session()?;
         let cur = match open_doc_cursor(&session, db, coll, None) {
             Ok(c) => c,
@@ -21547,6 +21641,20 @@ impl Storage {
         coll: &str,
         recordids: &[RecordId],
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        if self.is_oplog_rs(db, coll) {
+            let mut out = Vec::with_capacity(recordids.len());
+            for rid in recordids {
+                let mut found = None;
+                if let Some(at) = rid.as_long() {
+                    self.visit_oplog(Some(at), Some(at), false, |_, blob| {
+                        found = Some(blob.to_vec());
+                        Ok(false)
+                    })?;
+                }
+                out.push(found);
+            }
+            return Ok(out);
+        }
         let session = self.op_session()?;
         let cur = match open_doc_cursor(&session, db, coll, None) {
             Ok(c) => c,
@@ -23209,9 +23317,12 @@ impl Storage {
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         if self.is_oplog_rs(db, coll) {
-            return Ok(self
-                .find_oplog_rs(filter, None, coll_opt, &Vars::new())?
-                .len());
+            let mut n = 0usize;
+            self.visit_oplog_matching(filter, false, coll_opt, &Vars::new(), |_, _| {
+                n += 1;
+                Ok(())
+            })?;
+            return Ok(n);
         }
         if overlay_for(db, coll).is_some() {
             return Ok(self

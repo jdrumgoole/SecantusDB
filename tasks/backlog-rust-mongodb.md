@@ -3717,26 +3717,12 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
 
-## Found working RM-690, oplog reads (2026-12-01)
+## Found working RM-1048, oplog scans (2026-12-01)
 
-- [ ] **Every read of `local.oplog.rs` reads the whole oplog.** A find of
-      its newest entry (`sort({$natural: -1}).limit(1)`) or of a `ts` range
-      copies and decodes every entry (`find_oplog_rs` calls `read_oplog(0,
-      usize::MAX)`), and so does a count with a filter. For the two reads
-      mongod 8.2.11 runs a COLLSCAN from the `ts` bound (`minRecord`), and
-      one backwards that the limit stops: 6 and 1 entries examined of 122.
-      This server's `explain` says EOF and 0 for both, so fixing `explain`
-      alone would pass the test and not close this. Inserts of 1,000
-      documents of about 900 bytes, 16,000 in all, left 80 entries, and the
-      two reads took 32 and 24 ms in a release build (`d15d85668`), 327 and
-      298 ms in a debug one, and 0.2 ms each on mongod, whose times do not
-      grow with the oplog. A `ts` is its entry's key here, so a range can
-      seek to its bound; `Storage::find_collated` takes no limit, so the
-      limit has to be passed down to stop a scan. On WSL2, 174 such reads in
-      a debug build are 247 of the 252 seconds RM-688's
-      `test_extra_index_keys_batches_end_among_identical_keys` takes after
-      the rest of its file, where alone it takes 16. That is past the file's
-      180-second limit, which kills its xdist worker wherever
-      `pytest-timeout` is installed (CI's backlog job does not install it).
-      Verify: tests/backlog/test_rm_found_oplog_scan.py::test_an_oplog_read_examines_only_what_it_needs
-      Backlog-ID: RM-1048
+- [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
+      `find` with a limit and a rooted `$or` no index serves counts the
+      LIMIT's works one past mongod 8.2.11's: the SUBPLAN above it finds it
+      at its end without working it, and this server counts that work for
+      both stages (5 and 6 under a SUBPLAN of 6 works, `limit: 2` filled).
+      Verify: tests/backlog/test_rm_found_oplog_scan.py::test_a_limit_under_a_subplan_is_not_worked_at_its_end
+      Backlog-ID: RM-1064

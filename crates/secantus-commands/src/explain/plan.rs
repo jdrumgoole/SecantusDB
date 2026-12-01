@@ -11,7 +11,7 @@
 
 use super::bounds::{intersect, leaf_bounds, union, Ctx, Interval, Tight};
 use super::exec::Env;
-use super::node::{IndexInfo, IxScan, Node, RidRange, Stats};
+use super::node::{IndexInfo, IxScan, Node, OplogScan, RidRange, Stats};
 use crate::storage::StorageError;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
@@ -209,6 +209,8 @@ pub(crate) struct Query<'a> {
     pub wanted: Option<&'a str>,
     /// Whether the query implies an index's partial filter.
     pub implies: &'a dyn Fn(&Document) -> bool,
+    /// The query reads the oplog.
+    pub oplog: OplogRead,
     /// The query is an aggregate's front that mongod runs in SBE: planned
     /// by the classic planner without index intersections, and cached by
     /// what its winner read (measured 8.2.11, 2026-11-08: `{a: 3, b: 5}`
@@ -218,6 +220,25 @@ pub(crate) struct Query<'a> {
     /// plans against the data and keeps the one that finishes first, and
     /// with this the planner can count what each would read.
     pub trial: Option<&'a Trial<'a>>,
+}
+
+/// Which scan of `local.oplog.rs` a query is planned as, if it reads that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OplogRead {
+    /// It reads another collection.
+    No,
+    Scan,
+    Tailable,
+}
+
+impl OplogRead {
+    pub fn of(db: &str, coll: &str, tailable: bool) -> OplogRead {
+        match (crate::util::is_oplog(db, coll), tailable) {
+            (false, _) => OplogRead::No,
+            (true, false) => OplogRead::Scan,
+            (true, true) => OplogRead::Tailable,
+        }
+    }
 }
 
 /// The collection, for counting what a candidate plan reads.
@@ -1990,11 +2011,25 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
             .then(|| assemble(clauses(q.canonical)))
             .flatten()
     };
+    // Only a forward scan of the oplog has bounds, or waits.
+    let oplog = |backward: bool| {
+        let (min, max) = match (q.oplog, backward) {
+            (OplogRead::No, _) => return None,
+            (_, true) => (None, None),
+            (_, false) => secantus_core::oplog_scan::ts_bounds(q.canonical),
+        };
+        Some(OplogScan {
+            min,
+            max,
+            waits: !backward && q.oplog == OplogRead::Scan,
+        })
+    };
     let collscan = |subplan: bool, backward: bool| Access {
         scan: Node::CollScan {
             filter: whole(),
             backward,
             range: None,
+            oplog: oplog(backward),
         },
         fetch_filter: None,
         indexed: false,
@@ -3263,8 +3298,11 @@ pub(super) fn point_lookup(canonical: &Document) -> Option<(&str, &Bson)> {
     scalar.then_some((path.as_str(), value))
 }
 
+/// Whether the query matches nothing by its form, which mongod plans as
+/// EOF; but not over the oplog, which it scans all the same (measured
+/// 8.2.11, 2026-12-01).
 fn never(q: &Query) -> bool {
-    q.canonical.len() == 1 && q.canonical.contains_key("$alwaysFalse")
+    q.oplog == OplogRead::No && q.canonical.len() == 1 && q.canonical.contains_key("$alwaysFalse")
 }
 
 /// A FETCH that rechecks nothing is dropped where no document is needed.
@@ -3944,6 +3982,7 @@ fn clustered_scan(
             filter,
             backward: backward.or(backward_by_sort).unwrap_or(false),
             range,
+            oplog: None,
         },
         fetch_filter: None,
         indexed: false,

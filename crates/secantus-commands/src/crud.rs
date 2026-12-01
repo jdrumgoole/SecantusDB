@@ -1829,9 +1829,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let storage = ctx.storage()?;
     let filter = doc_field(doc, "query");
-    let exists = storage
-        .collection_exists(&ctx.db_name, &coll)
-        .unwrap_or(false);
+    let exists = crate::stats_admin::has_stats(storage, &ctx.db_name, &coll);
     // A collection that is not there is counted by mongod's EOF plan,
     // which plans nothing (RM-360).
     if !exists {

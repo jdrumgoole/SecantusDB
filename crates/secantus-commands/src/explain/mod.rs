@@ -345,6 +345,7 @@ pub(crate) fn plans_table_scan(
         wanted: None,
         sbe: false,
         implies: &implies,
+        oplog: plan::OplogRead::of(db, coll, false),
         trial: None,
     };
     Ok(table_scan(&plan::plan(&q, &catalog), &hint))
@@ -434,6 +435,7 @@ pub(crate) fn bucket_access(
         wanted: None,
         sbe: false,
         implies: &implies,
+        oplog: plan::OplogRead::No,
         trial: None,
     };
     // An `$or` is planned under a SUBPLAN (measured 8.2.11, 2026-11-26):
@@ -680,6 +682,10 @@ pub(crate) fn sbe_pushdown(
     if crate::query_settings::framework() == Some(crate::query_settings::Framework::Classic) {
         return None;
     }
+    // mongod reads its oplog in its classic engine (measured 8.2.11).
+    if crate::util::is_oplog(db, coll) {
+        return None;
+    }
     if id_hack_read(
         coll,
         hoisted,
@@ -897,7 +903,7 @@ impl Target {
 fn target(ctx: &CommandContext, coll: &str) -> Result<Target, CommandError> {
     let storage = ctx.storage()?;
     let db = &ctx.db_name;
-    let exists = storage.collection_exists(db, coll).unwrap_or(false);
+    let exists = crate::stats_admin::has_stats(storage, db, coll);
     // The multikey paths from the store's own record of them, as a find's
     // planner reads them.
     let catalog = if exists {
@@ -1256,6 +1262,7 @@ fn plan_for(
         wanted: None,
         sbe,
         implies: &implies,
+        oplog: plan::OplogRead::of(&ctx.db_name, &s.coll, s.tailable),
         trial: None,
     };
     // A trial that runs the filters itself reads only what its plans reach,
@@ -1656,6 +1663,7 @@ pub(crate) fn distinct_group_read(
             wanted: None,
             sbe: false,
             implies: &implied,
+            oplog: plan::OplogRead::No,
             trial: None,
         };
         let Kind::Distinct(key) = &asked.kind else {
@@ -2056,6 +2064,79 @@ fn set_aside(st: &mut Stats) {
     for c in st.children.iter_mut() {
         set_aside(c);
     }
+}
+
+/// Run `plan` over the oplog, through the stages a read of it runs, for
+/// what each counted. Every other collection is read whole and its plan
+/// replayed over it; the oplog may hold gigabytes, of which its plan may
+/// read one entry (RM-1048). `in_cursor`: stages follow the plan's cursor,
+/// and stopped pulling at `pulled`.
+fn run_oplog(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    s: &Shape,
+    plan: &Node,
+    collation: Option<&Collation>,
+    in_cursor: bool,
+    pulled: Option<i64>,
+) -> Result<Option<Stats>, CommandError> {
+    if matches!(plan, Node::FastCount) {
+        let total = storage
+            .collection_sizes(db, &s.coll)
+            .map_err(command_error)?
+            .records;
+        return Ok(Some(exec::fast_count_run(total, s.skip, s.limit)));
+    }
+    let _active = secantus_core::collation::activate(collation);
+    let vars = crate::util::checked_let_vars(s.options.get("let"))?;
+    let opts = stream::Options {
+        collation,
+        ..Default::default()
+    };
+    let read = match plan {
+        Node::Count(input) => input.as_ref(),
+        other => other,
+    };
+    let open = || stream::Stream::of_count(read, db, &s.coll, &s.filter, &vars, &opts);
+    let failed = |e| crate::util::read_exec_error(e, "explain", &format!("{db}.{}", s.coll));
+    let Some(mut run) = open().map_err(failed)? else {
+        return Ok(None);
+    };
+    if let Node::Count(_) = plan {
+        let (n, _, _) = run.count(storage, s.skip, s.limit).map_err(failed)?;
+        return Ok(run.count_run(plan, n));
+    }
+    let returned = run.run(storage, None).map_err(failed)? as i64;
+    let mut yields = stream::Yields::default();
+    if in_cursor {
+        // As `cursor_yields`: the cursor loaded only the batches that
+        // reached where the stages after it stopped pulling.
+        let demand = pulled.filter(|p| *p < returned);
+        if let Some(p) = demand {
+            let (loaded, _, short) = sbe::batches(returned, Some(p));
+            if !short {
+                if let Some(mut stopped) = open().map_err(failed)? {
+                    stopped
+                        .run(storage, Some(loaded.max(0) as usize))
+                        .map_err(failed)?;
+                    run = stopped;
+                }
+            }
+        }
+        let (_, loads, _) = sbe::batches(returned, demand);
+        yields = stream::Yields {
+            saved: loads + 1,
+            restored: loads,
+        };
+    }
+    let Some(report) = run.report_with(plan, yields) else {
+        return Ok(None);
+    };
+    let mut stats = report.stats;
+    if s.tailable && !run.passed_end() {
+        never_at_end(plan, &mut stats);
+    }
+    Ok(Some(stats))
 }
 
 /// A `$cursor`'s plan, saved when the cursor is prepared and after each
@@ -2855,6 +2936,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     backward: false,
                     range: Some(r),
                     filter,
+                    ..
                 } if front.lookups.is_empty() => Some((r.clone(), filter.clone())),
                 _ => None,
             };
@@ -3117,7 +3199,26 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             return sbe_reply(r, planner, &sbe, verbosity, ctx);
         }
     }
-    let all = if wanted { Some(t.docs(storage)?) } else { None };
+    let oplog = wanted && t.exists && crate::util::is_oplog(&db, &s.coll);
+    let ran = if oplog {
+        let in_cursor = !s.rest.is_empty() || union::nested();
+        run_oplog(
+            storage,
+            &db,
+            s,
+            &plan,
+            collation.as_ref(),
+            in_cursor,
+            cursor_pulled,
+        )?
+    } else {
+        None
+    };
+    let all = if wanted && ran.is_none() {
+        Some(t.docs(storage)?)
+    } else {
+        None
+    };
     let stats = all.map(|all| {
         let (multi, upsert, returns, new) = match &s.kind {
             Kind::Update {
@@ -3163,6 +3264,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         }
         run
     });
+    let stats = stats.or(ran);
     let mut planner = planner;
     let executed = stats
         .as_ref()

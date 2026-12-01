@@ -135,9 +135,10 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let storage = ctx.storage()?;
     // mongod 8.2.11 plans nothing, and so checks no `$natural` hint, for a
     // collection that is not there (2026-12-01).
-    if storage
-        .collection_exists(&ctx.db_name, &coll)
-        .unwrap_or(true)
+    if crate::util::is_oplog(&ctx.db_name, &coll)
+        || storage
+            .collection_exists(&ctx.db_name, &coll)
+            .unwrap_or(true)
     {
         argtypes::require_natural_hint(hint)?;
     }

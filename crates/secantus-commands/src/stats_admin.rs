@@ -259,7 +259,7 @@ pub fn coll_stats(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     Ok(out)
 }
 
-/// Whether `(db, coll)` is there to answer statistics for: a collection, or
+/// Whether `(db, coll)` is there to read or to answer statistics for: a collection, or
 /// the oplog, which the storage serves as a capped view of its own tables
 /// with no catalog entry, and which mongod answers as any capped collection
 /// (RM-419, mongod 8.2.11).

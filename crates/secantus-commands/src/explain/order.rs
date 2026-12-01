@@ -776,6 +776,7 @@ fn consult<'a>(
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial,
     };
     // One plan is all mongod has: it caches nothing.
@@ -1112,6 +1113,7 @@ pub(crate) fn through_cache(
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     if !plan::contested(&query, &catalog) {
@@ -1307,6 +1309,7 @@ fn planned_stream(
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let (plan, buffer) = if !flags.min_max && plan::contested(&query, &catalog) {
@@ -1677,6 +1680,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial,
     };
     let mut plan = plan::plan(&query(None), &catalog);
@@ -2005,6 +2009,7 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     Some(plan::plan(&query, &catalog))
@@ -2268,6 +2273,7 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let node = match uses {
@@ -2758,6 +2764,7 @@ fn counted_tried(
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let contested = plan::contested(&query, &catalog);
