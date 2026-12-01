@@ -323,23 +323,6 @@ These are explicit non-goals. Don't add them without a reason.
       Backlog-ID: RM-013
       Verify: none -- Windows-only test-harness race
 
-- [ ] **OPEN — a push/PR CI run tests only Python 3.10 on Linux, so a 3.11+
-      Linux bug can ONLY surface in the weekly cron (found 2026-09-28).**
-      `test.yml`'s push/PR matrix is 3.10 on ubuntu; `workflow_dispatch` and
-      `schedule` get the full 3.10–3.13 sweep (plus macOS). So a defect that
-      needs 3.11+ on glibc is invisible to every PR, and the place it shows up
-      is a cron run nobody is watching — the 2026-09-28 06:44 cron was already
-      red on `test-durable (3.11/3.12/3.13, ubuntu-latest, 1)` and
-      `test (3.11/3.12, ubuntu-latest, 1)` hours before anyone noticed.
-
-      **Needs a decision rather than a default.** Adding 3.13-on-Linux to
-      push/PR would catch this class at the cost of runner time on an already
-      congested queue. Cheaper middle grounds: one extra Linux Python on PRs,
-      or make the cron's failure loud (it currently notifies nobody).
-      **Decided (Joe, 2026-11-16): make the weekly cron's failure loud (it notifies) AND add one extra Linux Python to PR runs; not the full 3.13 matrix.**
-      Backlog-ID: RM-014
-      Verify: none -- CI matrix policy decision
-
 - [ ] **OPEN — the published writer-scaling chart can only be measured on
       SHARED CPU, and a DigitalOcean tier ticket is in flight (2026-09-28).**
       `invoke do-perf` needs >= 8 vCPU (the sweep runs eight writer processes
