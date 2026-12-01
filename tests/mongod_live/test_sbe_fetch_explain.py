@@ -48,6 +48,8 @@ PIPELINES = [
     [{"$match": {"d": None, "x": {"$gt": 5}}}, COUNT],
     [{"$match": {"d": {"$in": [-3, None]}}}, COUNT],
     [{"$match": {"d": {"$in": [-3, -30, -7]}}}, COUNT],
+    # Explained twice: the first explain caches no plan (RM-863).
+    [{"$match": {"b": {"$in": [0, "x", 2]}, "a": {"$gt": 30}}}, COUNT],
 ]
 
 
