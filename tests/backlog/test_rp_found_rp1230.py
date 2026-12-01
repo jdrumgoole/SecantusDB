@@ -364,12 +364,13 @@ def test_ddl_that_writes_a_placed_catalog_row_takes_an_xid(wire: Wire) -> None:
     assert list(got.values()) == ["t", "t", "t", "f", "f", "t", "t", "t"], got
 
 
-@pytest.mark.backlog("RP-1418")
+@pytest.mark.backlog_fixed("RP-1418")
 def test_a_transaction_takes_its_xid_at_its_first_change(wire: Wire) -> None:
     """PostgreSQL 15.19 gives a transaction its xid at its first change of
     any kind: DDL, `nextval`, a row lock and an ACCESS EXCLUSIVE lock all
-    take one, and a write that touches no row takes none. Here only row
-    writes do, as the statement starts, whether or not they touch a row."""
+    take one, and a write that touches no row takes none. Only row writes
+    did, as the statement started, whether or not they touched a row.
+    (Statement by statement: `test_rp_found_rp1418.py`.)"""
     wire.run("drop sequence if exists s1230", "create sequence s1230")
     wire.run("insert into t1230 values (1)")
     got = {}

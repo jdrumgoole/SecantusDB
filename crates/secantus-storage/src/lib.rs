@@ -4511,6 +4511,34 @@ fn note_deleted(db: &str, coll: &str, blob: &[u8]) {
     });
 }
 
+/// What this thread's writes report each row they write to: its
+/// `(db, collection)`.
+pub type WriteObserver = fn(&str, &str);
+
+thread_local! {
+    /// The observer of this thread's row writes (`with_write_observer`).
+    /// The PostgreSQL server sets one while a statement runs, to learn that
+    /// it wrote a catalog row; nothing else does.
+    static WRITE_OBSERVER: Cell<Option<WriteObserver>> = const { Cell::new(None) };
+}
+
+/// Report each row this thread writes while `f` runs to `observer`, as it
+/// is written: inserted, updated or deleted. Not one written outside the
+/// statement's transaction ([`Storage::outside_user_transaction`]). The
+/// store's locks are held when it is called, so the observer must neither
+/// use the store nor wait; a write retried after a conflict is reported
+/// again. What was set before is put back, on a panic too.
+pub fn with_write_observer<T>(observer: Option<WriteObserver>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<WriteObserver>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WRITE_OBSERVER.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(WRITE_OBSERVER.with(|o| o.replace(observer)));
+    f()
+}
+
 thread_local! {
     /// The rows a write on this thread tests, in the order it tests them
     /// (`with_candidate_order`). `None`: the router's own candidates.
@@ -6645,6 +6673,10 @@ fn undo_note_row(
     prior: Option<(&RecordId, &[u8])>,
     id_src: &[u8],
 ) -> Result<()> {
+    // Every row write comes here, in a user transaction or not.
+    if let Some(observe) = WRITE_OBSERVER.with(Cell::get) {
+        observe(db, coll);
+    }
     if ACTIVE_TXN_SESSION.with(|c| c.get()).is_null() {
         return Ok(());
     }
@@ -13688,7 +13720,8 @@ impl Storage {
             slots: PENDING_SLOTS.with(|s| std::mem::take(&mut *s.borrow_mut())),
             in_async: IN_ASYNC_STMT.with(|f| f.replace(false)),
         };
-        f()
+        // Not the statement's writes.
+        with_write_observer(None, f)
     }
 
     /// Give `handle`'s transaction a fresh snapshot, as PostgreSQL's READ

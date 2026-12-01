@@ -16,8 +16,12 @@
 //! the end of the last reservation, so an xid is never handed out twice,
 //! though one run's unused remainder is skipped.
 //!
-//! An xid is assigned to a session's open transaction the first time one is
-//! asked for, and released when the transaction ends. A snapshot follows
+//! An xid is assigned to a session's open transaction at its first change,
+//! where PostgreSQL assigns it, or the first time one is asked for, and
+//! released when the transaction ends. The changes are a row written
+//! ([`writer`]) or locked ([`lock_rows`]), a catalog row written
+//! ([`writing_catalogs`], [`catalog_writer`]), an ACCESS EXCLUSIVE table
+//! lock, and a sequence logged (`sequences.rs`). A snapshot follows
 //! PostgreSQL's `GetSnapshotData`: `xmax` is one past the latest completed
 //! xid, `xip` the xids other sessions hold that are below it, `xmin` the
 //! least of those (or `xmax`). The session's own xid is not in its
@@ -31,10 +35,11 @@
 //! commits and aborts.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use secantus_pgplan::snapshots::XidOp;
+use secantus_pgplan::RowLockStrength;
 use secantus_storage::Storage;
 
 /// `datfrozenxid` after `initdb`, and so here for good.
@@ -68,6 +73,40 @@ struct Cluster {
     /// transaction keeps (`MyProc->xmin`), by backend: what it may still
     /// read holds back the removal horizon.
     snapshots: HashMap<i32, u64>,
+    /// The row versions each running transaction has locked, with each of
+    /// its xids that did and how strongly.
+    row_locks: HashMap<i32, RowLocks>,
+}
+
+/// The row versions one transaction has locked: by table (and its
+/// database), then ctid.
+type RowLocks = HashMap<String, HashMap<i64, Lockers>>;
+
+/// What of a row version's `xmax` is one transaction's own: the xids of its
+/// levels that locked it, each with its strongest lock. Nearly always one,
+/// so the latest is kept apart and the rest take no room.
+struct Lockers {
+    latest: (u64, RowLockStrength),
+    earlier: Vec<(u64, RowLockStrength)>,
+}
+
+impl Lockers {
+    /// Has one of the `current` xids a lock of `strength` or more?
+    fn hold(&self, current: &HashSet<u64>, strength: RowLockStrength) -> bool {
+        std::iter::once(&self.latest)
+            .chain(&self.earlier)
+            .any(|(x, s)| *s >= strength && current.contains(x))
+    }
+
+    /// `xid`, the innermost level's, locks the version with `strength`,
+    /// which is more than it had.
+    fn lock(&mut self, xid: u64, strength: RowLockStrength) {
+        if self.latest.0 != xid {
+            let was = std::mem::replace(&mut self.latest, (xid, strength));
+            self.earlier.push(was);
+        }
+        self.latest.1 = strength;
+    }
 }
 
 /// A transaction level's xid, if it has one, and its committed children's
@@ -186,6 +225,7 @@ pub fn install(storage: &Arc<Storage>) -> Result<(), String> {
             subs: HashMap::new(),
             commands: HashMap::new(),
             snapshots: HashMap::new(),
+            row_locks: HashMap::new(),
         },
     );
     secantus_pgplan::snapshots::set_xid_hook(answer);
@@ -285,12 +325,148 @@ pub fn end(storage: &Arc<Storage>, pid: i32) {
         }
         c.commands.remove(&pid);
         c.snapshots.remove(&pid);
+        c.row_locks.remove(&pid);
     }
+}
+
+/// `GetCurrentTransactionId`: `pid`'s innermost level has an xid from now
+/// on, and so has every level above it.
+pub fn assign_current(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = all.get_mut(&key(storage)) {
+        assign(c, pid);
+    }
+}
+
+/// `GetTopTransactionId`: `pid`'s transaction has an xid from now on, its
+/// subtransactions what they had.
+pub fn assign_top_level(storage: &Arc<Storage>, pid: i32) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = all.get_mut(&key(storage)) {
+        assign_top(c, pid);
+    }
+}
+
+/// `heap_lock_tuple`'s xid: `pid`'s transaction has locked `versions` with
+/// `strength`. One it already held as strongly, at a level that has not
+/// aborted (`TransactionIdIsCurrentTransactionId` of its `xmax`), is left
+/// as it was; any other has the innermost level's xid for a locker, which
+/// is given one if it has none.
+pub fn lock_rows(
+    storage: &Arc<Storage>,
+    pid: i32,
+    table: &str,
+    ctids: impl IntoIterator<Item = Option<i64>>,
+    strength: RowLockStrength,
+) {
+    let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = all.get_mut(&key(storage)) else {
+        return;
+    };
+    let mut current: HashSet<u64> = c.running.get(&pid).copied().into_iter().collect();
+    current.extend(c.subs.get(&pid).into_iter().flat_map(Subs::in_progress));
+    let mut locks = c.row_locks.remove(&pid).unwrap_or_default();
+    let rows = locks.entry(table.to_string()).or_default();
+    for ctid in ctids {
+        let held = ctid.and_then(|t| rows.get_mut(&t));
+        if held.as_ref().is_some_and(|l| l.hold(&current, strength)) {
+            continue;
+        }
+        let xid = assign(c, pid);
+        current.insert(xid);
+        match (held, ctid) {
+            (Some(l), _) => l.lock(xid, strength),
+            (None, Some(t)) => {
+                rows.insert(
+                    t,
+                    Lockers {
+                        latest: (xid, strength),
+                        earlier: Vec::new(),
+                    },
+                );
+            }
+            // Nothing tells the version apart, so its lock is not kept.
+            (None, None) => {}
+        }
+    }
+    c.row_locks.insert(pid, locks);
+}
+
+thread_local! {
+    /// Whose statement this thread is running, as `(store, pid)`, and
+    /// whether it has written a catalog row since its xid was last
+    /// assigned.
+    static CATALOG_WRITER: Cell<Option<(usize, i32, bool)>> = const { Cell::new(None) };
+}
+
+/// The namespace of the cluster's own collections: the shared catalogs, and
+/// state that is no catalog.
+const CLUSTER_NAMESPACE: &str = "__secantus_pg__";
+
+/// Does a row of `(db, coll)` stand for rows of PostgreSQL's catalogs,
+/// rather than a table's row or what PostgreSQL keeps outside its heaps?
+fn is_catalog(db: &str, coll: &str) -> bool {
+    if db == CLUSTER_NAMESPACE {
+        // `pg_control`'s counter, the statistics file, a relation's size.
+        return !matches!(coll, "oid_counter" | "pg_stat" | "catalog_sizes");
+    }
+    coll.starts_with("__sql_")
+        // The counter above, and the saved pages of heaps and B-trees.
+        && coll != XID_COLLECTION
+        && coll != crate::heap_store::COLLECTION
+        && coll != crate::btree::COLLECTION
+        // `pg_class`'s sizes, which are updated in place
+        // (`heap_inplace_update` takes no xid); ANALYZE's `pg_statistic`
+        // rows are kept with them, and `record_analyze` sees to those.
+        && coll != "__sql_relstats__"
+        // A sequence's own row is not a catalog's: what logs it decides
+        // (`sequences.rs`).
+        && !crate::PgHandler::is_sequence_relation(coll)
+}
+
+/// A row of this thread's statement was written. The store's locks are
+/// held, and assigning an xid can write to the store (`reserve`), so this
+/// only notes it.
+fn observe_write(db: &str, coll: &str) {
+    if let Some((store, pid, false)) = CATALOG_WRITER.with(Cell::get) {
+        if is_catalog(db, coll) {
+            CATALOG_WRITER.with(|w| w.set(Some((store, pid, true))));
+        }
+    }
+}
+
+/// The innermost level of the transaction that wrote a catalog row on this
+/// thread, if one was written, is given its xid: before its level can
+/// change, and as its statement ends.
+pub fn assign_catalog_writer() {
+    if let Some((store, pid, true)) = CATALOG_WRITER.with(Cell::get) {
+        CATALOG_WRITER.with(|w| w.set(Some((store, pid, false))));
+        catalog_writer(store, pid);
+    }
+}
+
+/// Run `f`, a statement of `pid`'s or part of one: a catalog row it writes
+/// gives the transaction its xid, as the heap write PostgreSQL makes of it
+/// does (`heap_insert`, `heap_update`, `heap_delete`). A failed statement
+/// keeps the xid it took.
+pub fn writing_catalogs<T>(storage: &Arc<Storage>, pid: i32, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(usize, i32, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            assign_catalog_writer();
+            CATALOG_WRITER.with(|w| w.set(self.0));
+        }
+    }
+    assign_catalog_writer();
+    let outer = CATALOG_WRITER.with(|w| w.replace(Some((key(storage), pid, false))));
+    let _restore = Restore(outer);
+    secantus_storage::with_write_observer(Some(observe_write), f)
 }
 
 /// `StartSubTransaction`: `pid`'s transaction goes one level deeper. The
 /// new level has no xid until it writes.
 pub fn start_sub(storage: &Arc<Storage>, pid: i32) {
+    assign_catalog_writer();
     let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = all.get_mut(&key(storage)) {
         c.subs
@@ -304,6 +480,7 @@ pub fn start_sub(storage: &Arc<Storage>, pid: i32) {
 /// `CommitSubTransaction`: the innermost level's xid and its children
 /// become its parent's children, and stay in progress.
 pub fn commit_sub(storage: &Arc<Storage>, pid: i32) {
+    assign_catalog_writer();
     let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     let Some(subs) = all
         .get_mut(&key(storage))
@@ -328,6 +505,7 @@ pub fn commit_sub(storage: &Arc<Storage>, pid: i32) {
 /// complete (`XidCacheRemoveRunningXids`). The level keeps its xid until
 /// [`cleanup_sub`].
 pub fn abort_sub(storage: &Arc<Storage>, pid: i32) {
+    assign_catalog_writer();
     let mut all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     let Some(c) = all.get_mut(&key(storage)) else {
         return;
@@ -392,9 +570,34 @@ pub fn command(storage: &Arc<Storage>, pid: i32) -> (u32, bool) {
         .unwrap_or_default()
 }
 
+/// The xids on this store's cluster that their backends hold locked, as
+/// `(pid, xid)`, sorted: `pg_locks`' granted transactionid rows. A
+/// subtransaction's lock goes as it commits (`CommitSubTransaction`'s
+/// `XactLockTableDelete`), though its xid stays in progress: whoever waits
+/// for it waits for its parent's.
+pub fn locked() -> Vec<(i32, u64)> {
+    let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = all.get(&CURRENT.with(Cell::get)) else {
+        return Vec::new();
+    };
+    let subs = c.subs.iter().flat_map(|(pid, s)| {
+        s.open[..s.open.len() - s.aborted]
+            .iter()
+            .filter_map(|l| l.xid.map(|x| (*pid, x)))
+    });
+    let mut out: Vec<(i32, u64)> = c
+        .running
+        .iter()
+        .map(|(p, x)| (*p, *x))
+        .chain(subs)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// Every running (assigned, not completed) xid on this store's cluster,
 /// with its backend: `(pid, xid)`, sorted, a backend's top-level xid before
-/// its subtransactions' — `pg_locks`' granted transactionid rows.
+/// its subtransactions'.
 pub fn running() -> Vec<(i32, u64)> {
     let all = clusters().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(i32, u64)> = all
@@ -551,4 +754,54 @@ pub fn rehold_snapshot(storage: &Arc<Storage>, pid: i32) {
         }
     }
     hold_snapshot(storage, pid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RowLockStrength::{KeyShare, Share, Update};
+
+    #[test]
+    fn a_lock_counts_only_while_its_level_is_current() {
+        let mut l = Lockers {
+            latest: (10, Share),
+            earlier: Vec::new(),
+        };
+        let top: HashSet<u64> = [10].into();
+        assert!(l.hold(&top, KeyShare) && l.hold(&top, Share));
+        assert!(!l.hold(&top, Update));
+        // A subtransaction takes a stronger one, then aborts.
+        l.lock(11, Update);
+        assert!(l.hold(&[10, 11].into(), Update));
+        assert!(!l.hold(&top, Update) && l.hold(&top, Share));
+        // Its own level takes it again, more strongly: one entry.
+        l.lock(12, Share);
+        l.lock(12, Update);
+        assert_eq!((l.latest, l.earlier.len()), ((12, Update), 2));
+    }
+
+    #[test]
+    fn only_catalog_rows_are_catalog_rows() {
+        for (db, coll) in [
+            ("postgres", "__sql_catalog__"),
+            ("postgres", "__sql_sequences__"),
+            ("postgres", "__sql_comments__"),
+            (CLUSTER_NAMESPACE, "roles"),
+            (CLUSTER_NAMESPACE, "databases"),
+        ] {
+            assert!(is_catalog(db, coll), "{db}.{coll}");
+        }
+        for (db, coll) in [
+            ("postgres", "t"),
+            ("postgres", XID_COLLECTION),
+            ("postgres", "__sql_seq_16384__"),
+            ("postgres", "__sql_relstats__"),
+            ("postgres", crate::heap_store::COLLECTION),
+            ("postgres", crate::btree::COLLECTION),
+            (CLUSTER_NAMESPACE, "oid_counter"),
+            (CLUSTER_NAMESPACE, "pg_stat"),
+        ] {
+            assert!(!is_catalog(db, coll), "{db}.{coll}");
+        }
+    }
 }

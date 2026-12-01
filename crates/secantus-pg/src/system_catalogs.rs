@@ -1068,7 +1068,8 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("could not record the comment", e))?;
         }
         let id = format!("{kind}:{oid}");
-        self.storage
+        let removed = self
+            .storage
             .delete_matching(
                 ns,
                 SHARED_COMMENT_COLLECTION,
@@ -1078,6 +1079,12 @@ impl PgHandler {
                 None,
             )
             .map_err(|e| Self::storage_err("could not record the comment", e))?;
+        // `CreateSharedComments` of a NULL where there is none writes
+        // nothing. (A database can have one from `initdb`, which the row
+        // below hides.)
+        if comment.is_none() && removed == 0 && kind == "role" {
+            return Ok(());
+        }
         let mut doc = bson::doc! {"_id": &id, "kind": kind, "oid": oid};
         if let Some(c) = comment {
             doc.insert("comment", c);

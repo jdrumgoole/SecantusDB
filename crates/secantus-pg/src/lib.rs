@@ -127,6 +127,7 @@ mod scan_estimate;
 mod scan_partitions;
 mod schema_rows;
 mod scram_binding;
+mod sequences;
 mod serializable;
 mod server;
 mod setop_order;
@@ -217,6 +218,9 @@ pub struct BackendEntry {
     /// The `BackendKeyData` secret, set once startup has assigned it. A
     /// `CancelRequest` with the wrong secret is ignored, as PostgreSQL's is.
     secret: OnceLock<Bytes>,
+    /// The connection's client and server addresses, set with it
+    /// (`inet_client_addr()` and its kin).
+    addrs: OnceLock<(std::net::SocketAddr, Option<std::net::SocketAddr>)>,
     terminate: AtomicBool,
     cancel: AtomicBool,
     /// A result streamed AFTER its statement answered (COPY OUT) failed --
@@ -452,6 +456,7 @@ impl BackendEntry {
     fn new(datname: &str) -> Self {
         Self {
             secret: OnceLock::new(),
+            addrs: OnceLock::new(),
             terminate: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             stream_failed: AtomicBool::new(false),
@@ -6544,10 +6549,13 @@ impl PgHandler {
         COPY_INSTALLED.with(|c| c.set(0));
         // Whose transaction a `txid_current()` planned on this thread asks
         // about.
-        secantus_pgplan::snapshots::set_session_pid(
-            self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        secantus_pgplan::snapshots::set_session_pid(pid);
         crate::xids::set_current(&self.storage);
+        // Set once, as the connection started, these were another
+        // connection's, or none's, on every other thread it ran on.
+        secantus_pgplan::scalar::set_backend_pid(pid);
+        secantus_pgplan::scalar::set_connection_addrs(self.backend.addrs.get().copied());
         secantus_pgplan::server_encoding::set_server_encoding(
             &self
                 .server_encoding
@@ -18869,25 +18877,11 @@ impl PgHandler {
     /// the drop held the storage's locks while it waited out the update's
     /// uncommitted write, which waited for those locks (RP-271).
     fn wait_for_table_locks(&self, sql: &str) -> PgWireResult<()> {
-        let in_block = self.transaction_handle_open();
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let relations = secantus_pgplan::privileges::sql_relations(sql);
         // A cancel that cut the parse short is taken here: the passes below
         // would each parse the statement again (RP-002).
         self.check_cancel()?;
-        // PostgreSQL assigns a transaction its xid at its first write; the
-        // granted transactionid row `pg_locks` shows comes from that
-        // assignment. Re-assignments return the same xid.
-        // The xid as before this took autocommit holds: in a block, or
-        // when some table was locked.
-        if (in_block || table_locks::any())
-            && relations
-                .iter()
-                .any(|(_, p)| matches!(*p, "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE"))
-        {
-            let _ =
-                secantus_pgplan::snapshots::ask_pid(pid, secantus_pgplan::snapshots::XidOp::Assign);
-        }
         let row_locked = secantus_pgplan::privileges::row_locked_tables(sql);
         let truncates: Vec<String> = relations
             .iter()
@@ -18931,6 +18925,7 @@ impl PgHandler {
         // ACCESS EXCLUSIVE, CREATE INDEX takes SHARE.
         let ddl = secantus_pgplan::privileges::ddl_locks(sql);
         for (table, mode) in dml.into_iter().chain(ddl) {
+            self.log_access_exclusive_lock(&table, mode);
             table_locks::acquire(
                 &table,
                 pid,
@@ -18955,6 +18950,32 @@ impl PgHandler {
             }
         }
         Ok(())
+    }
+
+    /// `LockAcquireExtended`: an ACCESS EXCLUSIVE lock on a relation is
+    /// logged for standbys, so its transaction needs an xid, before it
+    /// waits for the lock (`LogAccessExclusiveLockPrepare`). One this
+    /// transaction already holds is not taken again, and a name that is no
+    /// relation is not locked at all.
+    fn log_access_exclusive_lock(&self, table: &str, mode: i32) {
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        if mode == table_locks::ACCESS_EXCLUSIVE
+            && !table_locks::holds(table, pid, mode)
+            && self.lookup(table).is_some()
+        {
+            xids::assign_current(&self.storage, pid);
+        }
+    }
+
+    /// An index's definition changed. It is kept in the store's own
+    /// catalog rather than in a `__sql_*` row, so `xids::writing_catalogs`
+    /// does not see it written; it stands for rows of `pg_class` and
+    /// `pg_index` all the same.
+    pub(crate) fn index_catalog_written(&self) {
+        xids::assign_current(
+            &self.storage,
+            self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
 
     /// PostgreSQL's answer to a lock wait that closes a cycle.
@@ -19744,6 +19765,7 @@ impl PgHandler {
             }
             return Err(e);
         }
+        self.index_catalog_written();
         Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
     }
 
@@ -20551,6 +20573,7 @@ impl PgHandler {
                 }
                 other => Self::storage_err("could not create the index", other),
             })?;
+        self.index_catalog_written();
         Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
     }
 
@@ -21132,6 +21155,15 @@ impl PgHandler {
         // The extended statistics on the table (RP-099), over ANALYZE's
         // sample of it, whatever its columns' types.
         self.build_extended_statistics(table, &def, &docs, columns, target as usize)?;
+        // `update_attstats` writes a `pg_statistic` row for each column of
+        // a table with rows; `pg_class` is updated in place, which takes no
+        // xid.
+        if !docs.is_empty() && !def.columns.is_empty() {
+            xids::assign_current(
+                &self.storage,
+                self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         let modelled = Self::heap_pages_modelled(&def);
         if !modelled && !self.has_heap(table) {
             return self.record_relstats(table, true);
@@ -21762,6 +21794,11 @@ impl PgHandler {
                 // table's, it made a table of its name (RP-1691).
                 check_kind(&Self::comment_relation(names), drop_kind::RelKind::Table)?;
                 let (name, mut def) = table_of(names)?;
+                // `CreateComments` of a NULL where there is none writes
+                // nothing.
+                if comment.is_none() && def.comment().is_none() {
+                    return Ok(());
+                }
                 def.set_comment(comment);
                 self.rewrite_catalog(&name, &def)
             }
@@ -21801,6 +21838,7 @@ impl PgHandler {
                     Some(text) => {
                         c.extra.insert("comment", text);
                     }
+                    None if !c.extra.contains_key("comment") => return Ok(()),
                     None => {
                         c.extra.remove("comment");
                     }
@@ -23134,6 +23172,10 @@ impl PgHandler {
                 d.default_sql = sql;
             }
             C::NotNull(on) => {
+                // `AlterDomainNotNull` of one that is so already.
+                if d.not_null == on {
+                    return Ok(());
+                }
                 if on {
                     for (def, col) in self.domain_columns(name)? {
                         let field = def.field_of(&col).unwrap_or_default();
@@ -28705,7 +28747,7 @@ impl PgHandler {
                     .map(|(pid, _)| pid)
                     .collect();
                 in_xact.sort_unstable();
-                let running = xids::running();
+                let running = xids::locked();
                 for pid in in_xact {
                     rows.push(blank("virtualxid", pid, "ExclusiveLock", true));
                 }
@@ -32750,8 +32792,7 @@ impl PgHandler {
         let (pid, secret) = _c.pid_and_secret_key();
         self.backend_pid
             .store(pid, std::sync::atomic::Ordering::Relaxed);
-        secantus_pgplan::scalar::set_backend_pid(pid);
-        secantus_pgplan::scalar::set_connection_addrs(_c.socket_addr(), _c.local_addr());
+        let _ = self.backend.addrs.set((_c.socket_addr(), _c.local_addr()));
         let _ = self.backend.secret.set(secret.to_bytes());
         {
             let mut activity = self
@@ -36253,9 +36294,8 @@ impl PgHandler {
             name,
             vec![
                 Column::new("last_value", "int8", false),
-                // `log_cnt` counts WAL-logged allocations, which this server
-                // does not do; PostgreSQL reports 0 on a freshly read
-                // sequence and a client only ever displays it.
+                // The values `nextval` may still hand out without logging
+                // (`sequences.rs`).
                 Column::new("log_cnt", "int8", false),
                 Column::new("is_called", "bool", false),
             ],
@@ -36619,12 +36659,64 @@ impl PgHandler {
         Ok(doc)
     }
 
-    /// Set a sequence's state, in its own relation.
+    /// Does a change of the sequence `doc` go to the log
+    /// (`RelationNeedsWAL`)? Not a temporary one's, nor one an unlogged or
+    /// temporary table owns, which has its table's persistence. (CREATE
+    /// UNLOGGED SEQUENCE's is not kept, RP-1715.)
+    fn sequence_needs_wal(&self, doc: &Document) -> bool {
+        let name = doc.get_str("_id").unwrap_or_default();
+        if secantus_pgplan::schemas::split_key(name)
+            .0
+            .starts_with("pg_temp_")
+        {
+            return false;
+        }
+        doc.get_str("owned_by")
+            .ok()
+            .and_then(|o| o.rsplit_once('.'))
+            .and_then(|(table, _)| self.lookup(table))
+            .is_none_or(|t| !t.temp && !t.extra.get_bool("unlogged").unwrap_or(false))
+    }
+
+    /// The sequence `doc` is logged: its transaction has a top-level xid
+    /// (`GetTopTransactionId`), and it need not be logged again for what it
+    /// logged until the next checkpoint.
+    fn note_sequence_logged(&self, doc: &Document) -> PgWireResult<()> {
+        if self.sequence_needs_wal(doc) {
+            let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+            xids::assign_top_level(&self.storage, pid);
+            sequences::logged(
+                Arc::as_ptr(&self.storage) as usize,
+                self.db(),
+                &Self::sequence_relation_of(doc)?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Set a sequence's state, in its own relation, logging it: no value
+    /// past it is logged (`log_cnt` 0).
     fn write_sequence_state(
         &self,
         doc: &Document,
         last_value: i64,
         is_called: bool,
+        context: &str,
+    ) -> PgWireResult<()> {
+        self.note_sequence_logged(doc)?;
+        let state = sequences::State {
+            last_value,
+            log_cnt: 0,
+            is_called,
+        };
+        self.write_sequence_row(doc, state, context)
+    }
+
+    /// Write a sequence's one row.
+    fn write_sequence_row(
+        &self,
+        doc: &Document,
+        state: sequences::State,
         context: &str,
     ) -> PgWireResult<()> {
         let rel = Self::sequence_relation_of(doc)?;
@@ -36633,7 +36725,11 @@ impl PgHandler {
                 self.db(),
                 &rel,
                 &bson::doc! { "_id": 1i32 },
-                &bson::doc! { "$set": { "last_value": last_value, "is_called": is_called } },
+                &bson::doc! { "$set": {
+                    "last_value": state.last_value,
+                    "log_cnt": state.log_cnt,
+                    "is_called": state.is_called,
+                } },
                 false,
                 false,
                 &[],
@@ -39829,7 +39925,11 @@ impl PgHandler {
         }
         row_waits::forget(pid);
         self.ssi_end(false);
-        xids::end(&self.storage, pid);
+        // A statement that changes the catalogs still has rows to place
+        // under its xid (`catalog_reads_done`): `run_typed` ends that one.
+        if !changes_catalog {
+            xids::end(&self.storage, pid);
+        }
         if collided {
             return self.after_create_collision(&stmt, out);
         }
@@ -42660,44 +42760,39 @@ impl PgHandler {
             ))));
         };
         let int = |key: &str| seq.get(key).and_then(bson_i64);
-        let mut last = int("last_value").unwrap_or(1);
-        let increment = int("increment").unwrap_or(1);
-        let max_value = int("max_value").unwrap_or(i64::MAX);
-        let min_value = int("min_value").unwrap_or(1);
-        let cycle = seq.get_bool("cycle").unwrap_or(false);
-        // A DESCENDING sequence runs into its MINIMUM, not its maximum, and
-        // PostgreSQL says so. Checking only the max let `create sequence s
-        // increment -3 minvalue -10` run past -10 for ever.
-        let ascending = increment > 0;
-        let mut called = seq.get_bool("is_called").unwrap_or(false);
+        let range = sequences::Range {
+            increment: int("increment").unwrap_or(1),
+            min: int("min_value").unwrap_or(1),
+            max: int("max_value").unwrap_or(i64::MAX),
+            cycle: seq.get_bool("cycle").unwrap_or(false),
+        };
+        let mut state = sequences::State {
+            last_value: int("last_value").unwrap_or(1),
+            log_cnt: int("log_cnt").unwrap_or(0),
+            is_called: seq.get_bool("is_called").unwrap_or(false),
+        };
+        let relation = Self::sequence_relation_of(&seq)?;
+        // A sequence that is never logged has no LSN, so every checkpoint
+        // is after it.
+        let store = Arc::as_ptr(&self.storage) as usize;
+        let needs_wal = self.sequence_needs_wal(&seq);
+        let mut checkpointed = !needs_wal || sequences::checkpointed(store, self.db(), &relation);
+        let mut logged = false;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
-            let next = if called {
-                last.checked_add(increment).filter(|v| {
-                    if ascending {
-                        *v <= max_value
-                    } else {
-                        *v >= min_value
-                    }
-                })
-            } else {
-                Some(last)
-            };
-            let next = match next {
-                Some(v) => v,
-                // `CYCLE` wraps to the far bound rather than failing.
-                None if cycle => {
-                    if ascending {
-                        min_value
-                    } else {
-                        max_value
-                    }
+            match sequences::next(state, range, checkpointed) {
+                Some((next, logs)) => {
+                    state = next;
+                    logged |= logs;
+                    checkpointed &= !(logs && needs_wal);
                 }
+                // A DESCENDING sequence runs into its MINIMUM, not its
+                // maximum, and PostgreSQL says so.
                 None => {
-                    let (word, bound) = if ascending {
-                        ("maximum", max_value)
+                    let (word, bound) = if range.increment > 0 {
+                        ("maximum", range.max)
                     } else {
-                        ("minimum", min_value)
+                        ("minimum", range.min)
                     };
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -42705,13 +42800,14 @@ impl PgHandler {
                         format!("nextval: reached {word} value of sequence \"{name}\" ({bound})"),
                     ))));
                 }
-            };
-            values.push(next);
-            last = next;
-            called = true;
+            }
+            values.push(state.last_value);
+        }
+        if logged {
+            self.note_sequence_logged(&seq)?;
         }
         if !values.is_empty() {
-            self.write_sequence_state(&seq, last, true, "could not advance the sequence")?;
+            self.write_sequence_row(&seq, state, "could not advance the sequence")?;
         }
         Ok(values)
     }
@@ -43287,7 +43383,10 @@ impl PgHandler {
                     "last_value",
                     Bson::Int64(seq.get("last_value").and_then(bson_i64).unwrap_or(1)),
                 );
-                d.insert("log_cnt", Bson::Int64(0));
+                d.insert(
+                    "log_cnt",
+                    Bson::Int64(seq.get("log_cnt").and_then(bson_i64).unwrap_or(0)),
+                );
                 d.insert(
                     "is_called",
                     Bson::Boolean(seq.get_bool("is_called").unwrap_or(false)),
@@ -43760,7 +43859,9 @@ impl PgHandler {
             }
         }
         if lock.strength <= RowLockStrength::Share {
-            return self.share_selected_rows(table, docs, lock);
+            self.share_selected_rows(table, docs, lock)?;
+            self.note_rows_locked(table, docs, lock.strength);
+            return Ok(());
         }
         let filter = ids_filter(ids);
         let take = || self.storage.lock_matching(self.db(), table, &filter);
@@ -43770,7 +43871,10 @@ impl PgHandler {
             take()
         };
         match out {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.note_rows_locked(table, docs, lock.strength);
+                Ok(())
+            }
             Err(e) => {
                 let err = Self::storage_err("could not lock the selected rows", e);
                 if Self::is_write_conflict(&err) {
@@ -43782,6 +43886,22 @@ impl PgHandler {
                 Err(err)
             }
         }
+    }
+
+    /// The rows `docs` of `table` are locked: `heap_lock_tuple` puts the
+    /// locker's xid on each version, so the transaction needs one
+    /// (`xids::lock_rows`).
+    fn note_rows_locked(
+        &self,
+        table: &str,
+        docs: &[Document],
+        strength: secantus_pgplan::RowLockStrength,
+    ) {
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{}.{table}", self.db());
+        // A row another server wrote has no ctid.
+        let ctids = docs.iter().map(heap::ctid_of);
+        xids::lock_rows(&self.storage, pid, &name, ctids, strength);
     }
 
     /// `FOR SHARE` / `FOR KEY SHARE`: a shared lock on each row (see
@@ -45765,7 +45885,41 @@ impl PgHandler {
         Ok(out)
     }
 
+    /// Run `stmt`, the catalog rows it writes giving its transaction its
+    /// xid (`xids::writing_catalogs`).
     fn execute_statement(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        let writes_rows = matches!(
+            stmt,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
+        );
+        let out = xids::writing_catalogs(&self.storage, pid, || {
+            self.execute_statement_here(stmt, max_rows)
+        });
+        // `heap_update` and `heap_delete` take the xid before they wait for
+        // the row's holder, which this conflict leads to; a row lock's wait
+        // comes before its xid (`heap_lock_tuple`). A unique, exclusion or
+        // foreign key constraint is checked once the row is written, where
+        // this server checks some of them first.
+        let wrote = |e: &PgWireError| {
+            Self::is_write_conflict(e)
+                || matches!(e, PgWireError::UserError(i)
+                    if matches!(i.code.as_str(), "23505" | "23P01" | "23503"))
+        };
+        if writes_rows && out.as_ref().is_err_and(wrote) {
+            xids::assign_current(&self.storage, pid);
+        }
+        out
+    }
+
+    fn execute_statement_here(
+        &self,
+        stmt: Statement,
+        max_rows: usize,
+    ) -> PgWireResult<Vec<Response>> {
         // Table privileges, for a role that is not a superuser: nothing to
         // look up in the common case.
         // A READ ONLY transaction refuses every write, DDL included, with the
@@ -48896,10 +49050,16 @@ impl PgHandler {
                         format!("relation \"{name}\" does not exist"),
                     ))));
                 };
-                let before = (
-                    doc.get("last_value").and_then(bson_i64),
-                    doc.get_bool("is_called").ok(),
-                );
+                // What `nextval` allocates by: changing any of it forgets
+                // the values already logged (`init_params`, 15.20). START
+                // and OWNED BY leave them.
+                let reallocates = options.increment.is_some()
+                    || options.min_value.is_some()
+                    || options.max_value.is_some()
+                    || options.cycle.is_some()
+                    || options.cache.is_some()
+                    || options.data_type.is_some()
+                    || options.restart.is_some();
                 Self::apply_sequence_options(&mut doc, &options)?;
                 self.storage
                     .delete_matching(
@@ -48913,16 +49073,13 @@ impl PgHandler {
                     .map_err(|e| Self::storage_err("could not alter the sequence", e))?;
                 self.note_txn_sequence(&name);
                 self.insert_sequence_catalog(&doc, "could not alter the sequence")?;
-                // A RESTART moves the state, in the sequence's own relation.
-                let after = (
-                    doc.get("last_value").and_then(bson_i64),
-                    doc.get_bool("is_called").ok(),
-                );
-                if after != before {
+                // The state, in the sequence's own relation: a RESTART
+                // moves it.
+                if reallocates {
                     self.write_sequence_state(
                         &doc,
-                        after.0.unwrap_or(1),
-                        after.1.unwrap_or(false),
+                        doc.get("last_value").and_then(bson_i64).unwrap_or(1),
+                        doc.get_bool("is_called").unwrap_or(false),
                         "could not alter the sequence",
                     )?;
                 }
@@ -51649,6 +51806,7 @@ impl PgHandler {
                     self.storage
                         .drop_index(self.db(), &def.name, name)
                         .map_err(|e| Self::storage_err("could not drop the index", e))?;
+                    self.index_catalog_written();
                     if expression {
                         self.clear_expr_field(&def.name, &Self::expression_index_field(name))?;
                     }
@@ -52997,6 +53155,15 @@ impl PgHandler {
                     for t in &named {
                         self.btree_reindex(t)?;
                     }
+                    // Each index takes a new file (`reindex_index`).
+                    if !indexes.is_empty()
+                        || self
+                            .index_relations()
+                            .iter()
+                            .any(|ix| named.contains(&ix.table.name))
+                    {
+                        self.index_catalog_written();
+                    }
                     for index in &indexes {
                         let owner = self
                             .index_relations()
@@ -53094,6 +53261,9 @@ impl PgHandler {
                         self.analyze_catalogs()?;
                     }
                 }
+                if command == "CHECKPOINT" {
+                    sequences::checkpoint(Arc::as_ptr(&self.storage) as usize);
+                }
                 let tag = command.split(' ').next().unwrap_or_default().to_string();
                 Ok(vec![Response::Execution(Tag::new(&tag))])
             }
@@ -53165,6 +53335,7 @@ impl PgHandler {
                     if self.lookup(t).is_none() {
                         return Err(Self::relation_missing(t));
                     }
+                    self.log_access_exclusive_lock(t, mode);
                     let got = table_locks::acquire(
                         t,
                         pid,

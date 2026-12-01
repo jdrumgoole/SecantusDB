@@ -298,9 +298,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Install the connection's client and server addresses on this thread.
-pub fn set_connection_addrs(client: std::net::SocketAddr, server: Option<std::net::SocketAddr>) {
-    CONNECTION_ADDRS.with(|a| a.set(Some((client, server))));
+/// Install, for the statements that follow on this thread, the client and
+/// server addresses of the connection they are from; `None` where it has
+/// none.
+pub fn set_connection_addrs(addrs: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>)>) {
+    CONNECTION_ADDRS.with(|a| a.set(addrs));
 }
 
 /// `inet_client_addr()` & co.: the address (an IPv4-mapped one as IPv4) or
@@ -323,8 +325,6 @@ fn connection_addr(name: &str) -> Bson {
     }
 }
 
-/// Install the PID `pg_backend_pid()` answers inside an expression on this
-/// thread. A connection's statements all run on its own thread.
 /// When the server started: `pg_postmaster_start_time()`, and
 /// `pg_conf_load_time()`, which this server's configuration shares.
 pub fn postmaster_start() -> bson::DateTime {
@@ -332,6 +332,10 @@ pub fn postmaster_start() -> bson::DateTime {
     *START.get_or_init(bson::DateTime::now)
 }
 
+/// Install the PID `pg_backend_pid()` answers inside an expression, for the
+/// statements that follow on this thread. A connection's statements can run
+/// on any of the server's threads, and other connections' on this one, so
+/// each installs its own.
 pub fn set_backend_pid(pid: i32) {
     BACKEND_PID.with(|p| p.set(pid));
 }

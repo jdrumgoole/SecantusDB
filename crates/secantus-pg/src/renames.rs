@@ -319,6 +319,7 @@ impl PgHandler {
             self.storage
                 .drop_index(self.db(), &table, bare)
                 .map_err(|e| Self::storage_err("could not rename the index", e))?;
+            self.index_catalog_written();
         }
         if let Some(u) = def.unique_constraints.iter_mut().find(|u| u.name == bare) {
             u.name = to.to_string();
@@ -452,6 +453,7 @@ impl PgHandler {
                 &bson::doc! { "sqlReloptions": list },
             )
             .map_err(|e| Self::storage_err("could not alter the index", e))?;
+        self.index_catalog_written();
         done("ALTER INDEX")
     }
 
