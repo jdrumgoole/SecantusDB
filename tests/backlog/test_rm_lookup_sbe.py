@@ -951,14 +951,14 @@ def _collated_nested(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-859")
+@pytest.mark.backlog_fixed("RM-859")
 def test_a_nested_loop_join_under_a_collation_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 joins by `NestedLoopJoin` under the command's
     collation when no index serves and a hash join is not allowed, explained
-    as SBE; this server explains it as a classic `$cursor` and `$lookup`."""
+    as SBE; this server explained it as a classic `$cursor` and `$lookup`."""
     assert _collated_nested(rust_mongo) == _collated_nested(mongod_rs)
 
 
@@ -985,3 +985,27 @@ def test_a_dynamic_indexed_loop_join_over_a_hashed_index_is_explained_as_sbe(
     declined the dynamic join over a hashed index and explained it as a
     classic stage, and now builds it."""
     assert _dynamic_hashed(rust_mongo) == _dynamic_hashed(mongod_rs)
+
+
+def _collated_fronts(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    fronts = {
+        "match": {"$match": {"a": {"$gt": 1}}},
+        "limit": {"$limit": 2},
+        "skip": {"$skip": 1},
+        "sort": {"$sort": {"a": -1}},
+    }
+    return {
+        name: _top(client, [front, _join()], _FOREIGN, options=en) for name, front in fronts.items()
+    }
+
+
+@pytest.mark.backlog("RM-1062")
+def test_a_lookup_behind_a_query_under_a_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` under a collation as SBE with a
+    `$match`, `$limit`, `$skip` or `$sort` in front of it too; this server
+    explains it as a classic `$cursor` and `$lookup`."""
+    assert _collated_fronts(rust_mongo) == _collated_fronts(mongod_rs)
