@@ -1262,6 +1262,29 @@ one beside it.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
+## Found by a CI run (2026-12-01)
+
+- [ ] **An UPDATE of a table whose composite key has a `$`-named column
+      fails with `XX000 could not read: cannot nest $ under $in`
+      (regression from RP-1341, e7e5d9ef4).** `create table k ("$binary"
+      text, "$type" text, n int, primary key ("$binary", "$type"))`,
+      one row, then `update k set n = n + 1`: PostgreSQL 15 updates it;
+      this server refuses (also `"$regex"/"$options"`, `"$date"`).
+      RP-1341 made `row_id` return a flattened composite key's stored
+      `_id` (`{"$binary": ..., "$type": ...}`) where the UPDATE path had
+      read nothing and passed the row over, and the internal lookups by id
+      build `{_id: {$in: ids}}` (`restamp_updated`, `refresh_expr_fields`,
+      the row-lock paths, `heap.rs`, `btree.rs`). `secantus-core`'s matcher
+      refuses a `$`-prefixed document inside `$in`, as mongod does (RM-420),
+      so a key whose first column is named `$...` cannot be looked up that
+      way. Look rows up by id in a form that matches such a key exactly
+      (`$eq` per id, or `row_of_id`), at every site that builds the `$in`
+      from row ids, not only UPDATE's. Failed `pg-oracle (differential)` on
+      snapshot PR #3369 (run 46580672689); reproduced on arm64 macOS with a
+      debug build of `pg-batch` at e1e7d078a (3 of 5 failing, every run).
+      Verify: tests/test_rust_pg_dollar_names.py::test_a_composite_key_named_like_extended_json[k_binary], tests/test_rust_pg_dollar_names.py::test_a_composite_key_named_like_extended_json[k_date], tests/test_rust_pg_dollar_names.py::test_a_composite_key_named_like_extended_json[k_regex]
+      Backlog-ID: RP-1612
+
 ## Found by a CI run (2026-11-28)
 
 - [ ] **A failed catalog read while publishing the planner's tables
