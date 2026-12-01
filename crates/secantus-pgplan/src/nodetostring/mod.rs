@@ -134,5 +134,5 @@ pub struct RuleTrees {
 
 pub use parse::{
     analyze_create_matview, analyze_create_rule, analyze_create_view, analyze_select,
-    split_initdb_file, AnalysisContext,
+    is_system_relation, split_initdb_file, AnalysisContext,
 };

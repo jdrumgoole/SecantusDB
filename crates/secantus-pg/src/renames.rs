@@ -10,6 +10,7 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::{TableDef, SEQUENCE_COLLECTION};
 
+use crate::drop_kind::RelKind;
 use crate::{triggers::TRIGGER_COLLECTION, PgHandler};
 
 fn error(code: &str, message: String) -> PgWireError {
@@ -577,14 +578,16 @@ impl PgHandler {
 
     /// `ALTER RULE r ON tab RENAME TO s`.
     fn rename_rule(&self, table: &str, name: &str, to: &str) -> PgWireResult<Vec<Response>> {
+        // `RangeVarCallbackForRenameRule`: the relation, before the rule.
+        let Some(kind) = self.rule_relation_kind(table)? else {
+            secantus_pgplan::set_error_unpositioned();
+            return Err(Self::relation_missing(table));
+        };
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        Self::require_rule_relkind(bare, kind, &[RelKind::Table, RelKind::View])?;
+        self.refuse_system_catalog(table)?;
         let (old, new) = (format!("{table}/{name}"), format!("{table}/{to}"));
         let docs = self.type_catalog_docs(crate::rules::RULE_COLLECTION)?;
-        if docs.iter().any(|d| d.get_str("_id") == Ok(new.as_str())) {
-            return Err(error(
-                "42710",
-                format!("rule \"{to}\" for relation \"{table}\" already exists"),
-            ));
-        }
         let Some(mut doc) = docs
             .iter()
             .find(|d| d.get_str("_id") == Ok(old.as_str()))
@@ -595,6 +598,12 @@ impl PgHandler {
                 format!("rule \"{name}\" for relation \"{table}\" does not exist"),
             ));
         };
+        if docs.iter().any(|d| d.get_str("_id") == Ok(new.as_str())) {
+            return Err(error(
+                "42710",
+                format!("rule \"{to}\" for relation \"{table}\" already exists"),
+            ));
+        }
         self.delete_type_doc(crate::rules::RULE_COLLECTION, &old)?;
         doc.insert("_id", new.as_str());
         doc.insert("name", to);

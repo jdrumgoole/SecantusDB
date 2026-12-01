@@ -311,6 +311,17 @@ pub(crate) fn system_class_lines() -> std::str::Lines<'static> {
     CLASSES.lines()
 }
 
+/// The oid of PostgreSQL's own relation, by the name this server gives it
+/// (`pg_class`, `information_schema.tables`).
+pub(crate) fn system_relation_oid(relation: &str) -> Option<i64> {
+    let (nsp, rel) = relation.split_once('.').unwrap_or(("pg_catalog", relation));
+    system_class_lines().find_map(|l| {
+        let mut c = l.split('\t');
+        let oid = c.next()?;
+        (c.next()? == rel && c.next()? == nsp).then(|| oid.parse().ok())?
+    })
+}
+
 /// The lines of `pg_index_system.tsv`.
 pub(crate) fn system_index_lines() -> std::str::Lines<'static> {
     INDEXES.lines()

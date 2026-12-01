@@ -705,7 +705,7 @@ impl PgHandler {
             catalog: &cat,
             search_path: self.rule_search_path(&cat),
             temp_namespace: self.rule_temp_namespace(&cat),
-            allow_system_table_mods: false,
+            allow_system_table_mods: self.allow_system_table_mods(),
         };
         let oid = u32::try_from(relid).map_err(|e| TreeError::NoTree(e.to_string()))?;
         let trees = match kind {

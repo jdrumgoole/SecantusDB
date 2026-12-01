@@ -2006,6 +2006,15 @@ pub fn analyze_create_rule(
     })
 }
 
+/// `IsSystemRelation`, for a relation that is not a TOAST table:
+/// `IsCatalogRelationOid`, an oid `initdb` pins (below
+/// `FirstUnpinnedObjectId`). A system view and `information_schema`'s
+/// tables are past it, so they are not system catalogs (RP-1362).
+pub fn is_system_relation(relid: Oid) -> bool {
+    const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+    relid < FIRST_UNPINNED_OBJECT_ID
+}
+
 /// `DefineQueryRewrite`'s checks of a rule before it is stored.
 #[allow(clippy::too_many_arguments)]
 fn define_query_rewrite_checks(
@@ -2024,6 +2033,12 @@ fn define_query_rewrite_checks(
     if !matches!(relkind, 'r' | 'm' | 'v' | 'p') {
         return pg_error("42809", format!("relation \"{relname}\" cannot have rules"))
             .map_err(|e| e.with_detail(relkind_detail(relkind)));
+    }
+    if !ctx.allow_system_table_mods && is_system_relation(relid) {
+        return pg_error(
+            "42501",
+            format!("permission denied: \"{relname}\" is a system catalog"),
+        );
     }
     // No rule actions that modify OLD or NEW.
     for q in actions {
