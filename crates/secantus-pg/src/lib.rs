@@ -50896,7 +50896,7 @@ impl PgHandler {
                     let kept: Vec<_> = options
                         .join_where
                         .iter()
-                        .filter(|(text, home, _, rels)| {
+                        .filter(|(text, home, _, rels, _)| {
                             home.is_some() || rels.len() < 2 || !class.contains(text)
                         })
                         .cloned()
@@ -50916,11 +50916,20 @@ impl PgHandler {
                         .and_then(|(_, q)| q.as_ref())
                         .map_or(0, Vec::len)
                 };
+                // What each conjunct of a scan costs (RP-1300).
+                let cost = |alias: &str, text: &str| {
+                    options
+                        .join_where
+                        .iter()
+                        .find(|q| q.1.as_deref() == Some(alias) && q.0 == text)
+                        .and_then(|q| q.4)
+                };
                 explain::apply_implied_filters(
                     &mut tree,
                     &index_columns,
                     &options.class_ranks,
                     &costly,
+                    &cost,
                 );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
                 explain::attach_verbose(&mut tree, &options.verbose_scan);

@@ -42,6 +42,19 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and a table with a boolean column (RP-1547, RP-1550), or a second
+# one with no index (RP-1300, RP-1548, RP-1549).
+_BOOLEAN = _ANALYSED + [
+    "create table d (a int, b text, t bool)",
+    "insert into d select g, 'v' || (g % 10), g % 2 = 0 from generate_series(1, 1000) g",
+    "analyze d",
+]
+_UNINDEXED_PAIR = _ANALYSED + [
+    "create table e2 (a int, b text)",
+    "insert into e2 select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze e2",
+]
+
 # Those, and a table with a partial index (RP-1412), one with an index on
 # its text column (RP-1413).
 _PARTIAL_INDEX = _ANALYSED + [
@@ -5561,7 +5574,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Found while working RP-1147, on a private PostgreSQL 15.20 cluster:
     # an IN list of three costs one and a half operators
     # (`cost_qual_eval`'s ScalarArrayOpExpr), more than the class's
-    # equality, which `order_qual_clauses` puts first.
+    # equality, which `order_qual_clauses` puts first. It went last.
     "a class equality goes before a costlier IN list": (
         "RP-1300",
         _ANALYSED,
@@ -5571,6 +5584,142 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "Nested Loop",
             "  ->  Seq Scan on e",
             "        Filter: ((a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # The rest measured likewise while working RP-1300. Two elements cost
+    # the equality's one operator, and the sort is stable: it stays last.
+    "a class equality stays after an IN list of two": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and e.b in ('v1', 'v3')",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b = ANY ('{v1,v3}'::text[])) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality goes before an OR": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and (e.b = 'v3' or e.b > 'v5')",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND ((b = 'v3'::text) OR (b > 'v5'::text)))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality goes between a cheap qual and a costlier one": (
+        "RP-1300",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and e.b in ('v1', 'v3', 'v5') and e.b <> 'v9'",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b <> 'v9'::text) AND (a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's class equality goes before a costlier IN list": (
+        "RP-1300",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and e.b in ('v1', 'v3', 'v5') where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = ANY ('{v1,v3,v5}'::text[])))",
+        ],
+    ),
+    # A conjunct was split at any AND, so the equality printed inside the
+    # OR; beside a literal holding one, or a bare boolean, it was lost.
+    "a class equality beside an AND inside an OR": (
+        "RP-1547",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and (e.b = 'v3' or (e.b > 'v5' and e.b < 'v8'))",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND ((b = 'v3'::text) OR ((b > 'v5'::text)"
+            " AND (b < 'v8'::text))))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality beside an AND inside a literal": (
+        "RP-1547",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a where k.a = 3"
+        " and e.b <> 'x) AND (y'",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b <> 'x) AND (y'::text) AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class equality beside a boolean column": (
+        "RP-1547",
+        _BOOLEAN,
+        "explain (costs off) select d.b, k.b from d join k on d.a = k.a where k.a = 3 and d.t",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on d",
+            "        Filter: (t AND (a = 3))",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's class equality goes before its ON's constant": (
+        "RP-1548",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and e.b = 'v3' where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+        ],
+    ),
+    "a left join's fixed outer key beside an expression on its nullable side": (
+        "RP-1549",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and length(e.b) > 1 where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+        ],
+    ),
+    "a class constant join beside a NOT of a boolean column": (
+        "RP-1550",
+        _BOOLEAN,
+        "explain (costs off) select d.b, k.b from d join k on d.a = k.a where k.a = 3 and not d.t",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on d",
+            "        Filter: ((NOT t) AND (a = 3))",
             "  ->  Index Scan using k_pkey on k",
             "        Index Cond: (a = 3)",
         ],
@@ -18533,6 +18682,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1300",
+        "RP-1547",
         "RP-1486",
         "RP-1490",
         "RP-1295",

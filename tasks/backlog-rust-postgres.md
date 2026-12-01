@@ -2295,22 +2295,41 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range beside an expression filter reads the index]
       Backlog-ID: RP-1545
 
-- [ ] **A scan's class equality goes after a costlier IN list.**
-      `explain (costs off) select e.b, k.b from e join k on e.a = k.a
-      where k.a = 3 and e.b in ('v1', 'v3', 'v5')` (`e`, `k` analysed,
-      1000 rows) prints `Filter: ((b = ANY ('{v1,v3,v5}'::text[])) AND (a =
-      3))` on `e`; a private PostgreSQL 15.20 cluster prints `((a = 3) AND
-      (b = ANY (...)))`: the class's generated equality is appended after
-      the scan's own quals, then `order_qual_clauses` sorts them by cost,
-      and an IN list of three costs one and a half operators
-      (`cost_qual_eval`'s ScalarArrayOpExpr) against the equality's one.
-      `apply_implied_filters` (explain.rs) places the equality before the
-      side's expression comparisons only (`costly`, from
-      `join_expr_quals`, RP-1147); it needs each printed conjunct's cost,
-      which `ruleutils::qual_permutation` computes but `ExplainOptions`
-      does not carry. Found while working RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class equality goes before a costlier IN list]
-      Backlog-ID: RP-1300
+- [ ] **A LEFT JOIN's generated equality goes after its ON's own
+      constant.** `explain (costs off) select e2.b, e.b from e2 left join e
+      on e.a = e2.a and e.b = 'v3' where e2.a = 3` (two tables of 1000
+      rows, no index) prints `Filter: ((b = 'v3'::text) AND (a = 3))` on
+      `e`; a private PostgreSQL 15.20 cluster prints `((a = 3) AND (b =
+      'v3'::text))`. With the ON's conjuncts the other way round both put
+      `b` first, so the order is the ON's. `class_ranks` (ruleutils.rs)
+      gives no class order for a LEFT JOIN whose ON has more than one
+      conjunct, so the equality goes last of those costing one operator.
+      Found while working RP-1300.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's class equality goes before its ON's constant]
+      Backlog-ID: RP-1548
+
+- [ ] **A LEFT JOIN whose WHERE fixes its outer key stays a Hash Left Join
+      beside an expression qual on its nullable side.** `explain (costs
+      off) select e2.b, e.b from e2 left join e on e.a = e2.a and
+      length(e.b) > 1 where e2.a = 3` (two tables of 1000 rows, no index)
+      prints a `Hash Left Join`, `e`'s Filter only `(length(b) > 1)`; a
+      private PostgreSQL 15.20 cluster prints `Nested Loop Left Join` with
+      `Join Filter: (e.a = e2.a)` and `Filter: ((a = 3) AND (length(b) >
+      1))`. An expression on the preserved side matches (RP-1149). Found
+      while working RP-1300.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression on its nullable side]
+      Backlog-ID: RP-1549
+
+- [ ] **A join a class constant fixes stays a Hash Join beside a `NOT` of
+      a boolean column.** `explain (costs off) select d.b, k.b from d join
+      k on d.a = k.a where k.a = 3 and not d.t` (1000 rows each, `k.a` the
+      primary key, `d.t` boolean) prints a `Hash Join` over `Filter: (NOT
+      t)` and a Seq Scan on `k`; a private PostgreSQL 15.20 cluster prints
+      `Nested Loop` over `Filter: ((NOT t) AND (a = 3))` and `Index Scan
+      using k_pkey on k`. With `and d.t` both print the Nested Loop. Found
+      while working RP-1300.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a NOT of a boolean column]
+      Backlog-ID: RP-1550
 
 - [ ] **A join a class constant fixes stays a Hash Join beside an
       expression qual on the indexed side.** `explain select e.b, k.b from

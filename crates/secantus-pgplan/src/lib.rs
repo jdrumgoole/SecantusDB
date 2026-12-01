@@ -12901,15 +12901,16 @@ fn nullable_side_scan_quals(
                     c
                 })
                 .collect();
-            ruleutils::explain_conjuncts(&and(bare), &def)
+            ruleutils::explain_conjuncts_costed(&and(bare), &def)
         });
         if let Some(ordered) = ordered {
-            out.extend(ordered.into_iter().map(|(text, column)| {
+            out.extend(ordered.into_iter().map(|((text, column), cost)| {
                 (
                     text,
                     Some(alias.to_string()),
                     column,
                     vec![alias.to_string()],
+                    cost,
                 )
             }));
             continue;
