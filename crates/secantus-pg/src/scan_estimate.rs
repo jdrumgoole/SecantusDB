@@ -12533,23 +12533,46 @@ fn hash_join_of_with(
             ));
         }
     }
-    let nest = joincost::cheapest_nest_loop_semi(
-        a.scan,
-        b.scan,
-        costsize::CPU_OPERATOR_COST
-            * (1.0 + more.len() as f64 + filter.ops + a.key_ops + b.key_ops),
-        [semi(&a, unique_a), semi(&b, unique_b)],
-    );
-    if !left_fixed && nest.total <= t0 * 1.01 {
-        // An inner join's nested loops are `match_unsorted_outer`'s, each
-        // direction's added after its merge paths and before its hash
+    // A LEFT join's nested loop has its preserved side outer only
+    // (`match_unsorted_outer` builds none for JOIN_RIGHT).
+    let nest_qual = costsize::CPU_OPERATOR_COST
+        * (1.0 + more.len() as f64 + filter.ops + a.key_ops + b.key_ops);
+    let nest = if left_join {
+        joincost::cheapest_nest_loop_left_semi(a.scan, b.scan, nest_qual, semi(&b, unique_b))
+    } else {
+        joincost::cheapest_nest_loop_semi(
+            a.scan,
+            b.scan,
+            nest_qual,
+            [semi(&a, unique_a), semi(&b, unique_b)],
+        )
+    };
+    // The merges and nested loops over a unique key's index (RP-377).
+    let other_paths = if unique_key && !left_fixed {
+        Some(unique_key_other_paths(
+            &a, &b, &outer, &inner, rows, left_join, filter,
+        ))
+    } else {
+        None
+    };
+    // A LEFT join whose preserved side is cut to a few rows probes the
+    // nullable side's index (RP-1317). `unique_key_other_paths` weighed
+    // the plain nested loops beside it, so where it wins there and beats
+    // the hash and merge paths beyond the fuzz factor it is the plan,
+    // however near the plain loop comes to those.
+    let left_param =
+        left_join && matches!(&other_paths, Some(Some((other, _, Some(_)))) if other * 1.01 < t0);
+    if !left_fixed && !left_param && nest.total <= t0 * 1.01 {
+        // The nested loops are `match_unsorted_outer`'s, each direction's
+        // (a LEFT join's one, RP-1613) added after its merge paths and
+        // before its hash
         // paths: the nest is kept where it beats every merge `add_path`
         // already holds and no hash path then replaces it
         // (`compare_path_costs_fuzzily`, RP-1171). Over a unique key, its
         // index's merge and parameterized loop are weighed first. Beside
         // further clauses, a join filter or an expression key, not
         // modelled.
-        if left_join || multi || filter.count != 0 || expr_key {
+        if multi || filter.count != 0 || expr_key {
             return None;
         }
         let n = (nest.startup, nest.total);
@@ -12563,9 +12586,8 @@ fn hash_join_of_with(
         if !kept_nest {
             return None;
         }
-        if unique_key {
-            let (other, merge, nest_param) =
-                unique_key_other_paths(&a, &b, &outer, &inner, rows, left_join, filter)?;
+        if let Some(paths) = other_paths {
+            let (other, merge, nest_param) = paths?;
             if merge.is_some() || nest_param.is_some() || other * 1.01 < nest.total {
                 return None;
             }
@@ -12579,9 +12601,8 @@ fn hash_join_of_with(
             [first.index.clone(), second.index.clone()],
         ));
     }
-    if unique_key && !left_fixed {
-        let (other, merge, nest_param) =
-            unique_key_other_paths(&a, &b, &outer, &inner, rows, left_join, filter)?;
+    if let Some(paths) = other_paths {
+        let (other, merge, nest_param) = paths?;
         // The parameterized nested loop, cheaper beyond the fuzz factor and
         // with no join filter left to check on each pair, is the plan.
         if let Some((b_outer, index_only, param, startup)) = nest_param
@@ -13333,9 +13354,10 @@ fn unique_key_other_paths(
     // A nested loop whose inner is the parameterized index scan, with no
     // Memoize over it: the plan `explain::price_param_nest_loop` draws,
     // index-only where the inner reads no column but its key
-    // (`check_index_only`).
+    // (`check_index_only`). A LEFT join's has the preserved side, `a`,
+    // outer (RP-1317).
     let nest_param = match best.method {
-        JoinMethod::Other | JoinMethod::NestOuterB if !best.memoized && !left_join => {
+        JoinMethod::Other | JoinMethod::NestOuterB if !best.memoized => {
             let b_outer = matches!(best.method, JoinMethod::NestOuterB);
             let (inner, paths, side) = if b_outer {
                 (a, &pa, best.a_path)

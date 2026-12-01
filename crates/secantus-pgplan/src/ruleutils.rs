@@ -8636,10 +8636,13 @@ pub struct VerboseJoin {
     pub sort_keys: Vec<String>,
     /// The query has a LIMIT or an OFFSET: a `Limit` node tops the plan.
     pub limit: bool,
+    /// A RIGHT join: only its nested loop is printed from here (RP-1317),
+    /// its hash and merge joins from [`VerboseChain`].
+    pub right: bool,
 }
 
-/// [`VerboseJoin`] for `SELECT <columns or *> FROM a [LEFT] JOIN b ON
-/// a.x = b.y [AND ...]`; `None` for any other shape.
+/// [`VerboseJoin`] for `SELECT <columns or *> FROM a [LEFT | RIGHT] JOIN b
+/// ON a.x = b.y [AND ...]`; `None` for any other shape.
 pub fn explain_verbose_join(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -8666,7 +8669,9 @@ pub fn explain_verbose_join(
     // A FULL join with no WHERE (RP-1297): its ON restricts neither side,
     // and a WHERE could reduce it (`reduce_outer_joins`).
     let full = jt == pg_query::protobuf::JoinType::JoinFull && s.where_clause.is_none();
+    let right = jt == pg_query::protobuf::JoinType::JoinRight;
     if !full
+        && !right
         && !matches!(
             jt,
             pg_query::protobuf::JoinType::JoinInner | pg_query::protobuf::JoinType::JoinLeft
@@ -9094,6 +9099,7 @@ pub fn explain_verbose_join(
             let carries = |i: usize| match jt {
                 pg_query::protobuf::JoinType::JoinInner => true,
                 pg_query::protobuf::JoinType::JoinLeft => i == 0,
+                pg_query::protobuf::JoinType::JoinRight => i == 1,
                 _ => false,
             };
             let keyed = commuted_constant_equality(part);
@@ -9149,6 +9155,7 @@ pub fn explain_verbose_join(
         expr_key,
         sort_keys,
         limit,
+        right,
     })
 }
 

@@ -2338,9 +2338,11 @@ pub(crate) fn price_param_nest_loop(
     b_outer: bool,
     param: &crate::scan_estimate::ParamScan,
 ) {
-    // An anti join's outer side is always the preserved one (RP-1295).
+    // An anti join's outer side is always the preserved one (RP-1295), and
+    // a LEFT join's (RP-1317).
     let name = match root.name.as_str() {
         "Hash Join" => "Nested Loop",
+        "Hash Left Join" if !b_outer => "Nested Loop Left Join",
         "Hash Anti Join" if !b_outer => "Nested Loop Anti Join",
         _ => return,
     };
@@ -5815,6 +5817,9 @@ pub(crate) fn attach_verbose_join(
     for _ in 0..above {
         join_node = &mut join_node.children[0];
     }
+    if v.right && !join_node.name.starts_with("Nested Loop") {
+        return;
+    }
     attach_verbose_join_node(join_node, v);
     if join_node.details.first().map(|(k, _)| k.as_str()) != Some("Output") {
         return;
@@ -6145,7 +6150,7 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         attach_verbose_materialized_loop(root, v);
         return;
     }
-    if attach_verbose_class_loop(root, v) {
+    if attach_verbose_class_loop(root, v) || attach_verbose_plain_loop(root, v) {
         return;
     }
     if !root.details.is_empty() || root.children.len() != 2 {
@@ -6166,14 +6171,22 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         return;
     }
     // A scan prints a `Filter` exactly when its relation has WHERE
-    // conjuncts, and nothing else but the inner scan's `Index Cond`.
+    // conjuncts, and nothing else but the inner scan's `Index Cond`, or
+    // the outer's own, whose quals are then all its relation's (RP-1317).
     let filter_ok = |n: &PlanNode, r: &secantus_pgplan::ruleutils::VerboseRel| {
         n.details.iter().filter(|(k, _)| k == "Filter").count() == usize::from(!r.quals.is_empty())
     };
     let outer = &root.children[0];
-    if !filter_ok(outer, &v.rels[o]) || outer.details.iter().any(|(k, _)| k != "Filter") {
+    let outer_quals = if outer.details.iter().any(|(k, _)| k == "Index Cond") {
+        match all_scan_quals(outer, &v.rels[o].quals) {
+            Some(texts) => Some(texts),
+            None => return,
+        }
+    } else if !filter_ok(outer, &v.rels[o]) || outer.details.iter().any(|(k, _)| k != "Filter") {
         return;
-    }
+    } else {
+        None
+    };
     // The inner scan's `Index Cond: (<its column> <op> <outer ref>)`, and
     // beside it, ANDed, each WHERE conjunct on the index's key
     // (`((a = e.a) AND (a < 2000))`, RP-978).
@@ -6293,13 +6306,21 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         }
     }
     root.children[1].details[at].1 = cond;
+    let indexed_outer = outer_quals.is_some();
+    for ((_, text), full) in root.children[0]
+        .details
+        .iter_mut()
+        .zip(outer_quals.into_iter().flatten())
+    {
+        *text = full;
+    }
     for ((n, idx), out) in [(0usize, o), (1, i)].into_iter().zip(outputs) {
         let r = &v.rels[idx];
         let node = &mut root.children[n];
         let cut = node.name.len() - r.plain.len();
         node.name = format!("{}{}", &node.name[..cut], r.relation);
         for (k, value) in &mut node.details {
-            if k == "Filter" {
+            if k == "Filter" && !(n == 0 && indexed_outer) {
                 let join = if n == 1 { r.join_quals.as_slice() } else { &[] };
                 for (bare, qualified) in r.quals.iter().chain(join) {
                     if value == bare {
@@ -6372,6 +6393,18 @@ fn class_scan_quals(
         });
     }
     Some((out, class))
+}
+
+/// A scan's details, prefixed, where they hold `quals`, its relation's
+/// WHERE conjuncts (plain, prefixed), each once and nothing else.
+fn all_scan_quals(n: &PlanNode, quals: &[(String, String)]) -> Option<Vec<String>> {
+    let printed: usize = n
+        .details
+        .iter()
+        .map(|(_, t)| printed_conjuncts(t).len())
+        .sum();
+    let (texts, _) = class_scan_quals(n, quals, &[])?;
+    (printed == quals.len()).then_some(texts)
 }
 
 /// A scan's physical target list (`use_physical_tlist`): its table's
@@ -6631,6 +6664,58 @@ fn attach_verbose_class_chain(
         return false;
     }
     drawn.details[0].1 = c.output.join(", ");
+    *root = drawn;
+    true
+}
+
+/// `EXPLAIN VERBOSE` of a two-relation nested loop over two scans, the ON
+/// its `Join Filter` (RP-1317): with no Materialize between them both
+/// return their physical target list (`create_nestloop_plan` asks nothing
+/// of either), as PostgreSQL 15.20 prints them. `false`, the plan
+/// untouched, for any other.
+fn attach_verbose_plain_loop(
+    root: &mut PlanNode,
+    v: &secantus_pgplan::ruleutils::VerboseJoin,
+) -> bool {
+    if !matches!(root.details.as_slice(), [(k, _)] if k == "Join Filter")
+        || root.children.len() != 2
+        || v.join_filter
+        || v.expr_on
+    {
+        return false;
+    }
+    let mut drawn = root.clone();
+    let mut used = Vec::new();
+    for scan in &mut drawn.children {
+        if !is_scan_name(&scan.name) || !scan.children.is_empty() {
+            return false;
+        }
+        let Some(at) = v
+            .rels
+            .iter()
+            .position(|r| scan.name.ends_with(&format!(" on {}", r.plain)))
+            .filter(|at| !used.contains(at))
+        else {
+            return false;
+        };
+        used.push(at);
+        let r = &v.rels[at];
+        let (Some(texts), Some(output)) = (
+            all_scan_quals(scan, &r.quals),
+            physical_output(scan, &r.pkey, &r.columns),
+        ) else {
+            return false;
+        };
+        let cut = scan.name.len() - r.plain.len();
+        scan.name = format!("{}{}", &scan.name[..cut], r.relation);
+        for ((_, text), full) in scan.details.iter_mut().zip(texts) {
+            *text = full;
+        }
+        scan.details.insert(0, ("Output".into(), output));
+    }
+    drawn
+        .details
+        .insert(0, ("Output".into(), v.output.join(", ")));
     *root = drawn;
     true
 }

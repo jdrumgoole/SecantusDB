@@ -2488,27 +2488,57 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bigint column default prints as its type], tests/backlog/test_rp_explain_costs.py::test_plan[a smallint column default prints as its type]
       Backlog-ID: RP-1599
 
-- [ ] **A LEFT JOIN whose preserved side a WHERE range cuts to a few rows
-      is an unpriced Hash Left Join, not a nested loop into the nullable
-      side's index.** `explain select e.b, k.b from e left join k on e.a =
-      k.a where e.a < 3` (`e`, `k` analysed, 1000 rows, `k.a` the primary
-      key) prints a `Hash Left Join` with every cost zero here; a private
-      PostgreSQL 15.20 cluster prints `Nested Loop Left Join
-      (cost=0.28..34.10 rows=2 width=6)` over `Seq Scan on e` (`Filter: (a
-      < 3)`) and `Index Scan using k_pkey on k`, `Index Cond: (a = e.a)`:
-      the parameterised inner path `match_unsorted_outer` builds for a
-      LEFT join, which wins over two outer rows. With `e.a < 30` both
-      print the Hash Left Join. The inner join's `where e.a < 3` matches.
-      Found while working RP-1137. A test of the preserved side's other
-      column does the same: `explain select * from e left join k on e.a =
-      k.a where e.b is null` is 15.20's `Nested Loop Left Join
-      (cost=0.28..23.31 rows=1 width=14)` over `e`'s one-row scan and
-      `Index Scan using k_pkey on k`; here, since RP-1238 prices such a
-      WHERE over two plain scans, it is still the unpriced Hash Left
-      Join, as no path into the index is compared (found while working
-      RP-1238).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to a few rows probes the nullable index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to one row by a null test probes the nullable index]
-      Backlog-ID: RP-1317
+- [ ] **A LEFT JOIN that probes its nullable side's primary key is
+      unpriced beside another ON clause, an `IS NULL` test, an ORDER BY
+      or a LIMIT, on an expression key, and through a Memoize.** RP-1317
+      draws the `Nested Loop Left Join` into `k_pkey` for one column
+      equality. With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a
+      private PostgreSQL 15.20 cluster draws the same loop, `Index Cond:
+      (a = e.a)`, where this server prints every cost zero: `on e.a = k.a
+      and k.b <> e.b` (the scan's `Filter: (b <> e.b)`), `and e.b = k.b`
+      (`Filter: (e.b = b)`), `on e.a + 1 = k.a` (`Index Cond: (a = (e.a +
+      1))`), `and k.b is null` in the WHERE (the loop's `Filter`),
+      `order by e.a` (a Sort over it) and `limit 1`. `m left join big on
+      m.a = big.a` (1000 rows of ten keys, a 20,000-row primary key) is
+      there the loop into a Memoize, `Cache Mode: logical`.
+      `hash_join_of_with` takes a parameterized loop only with no further
+      clause, join filter or expression key, and `unique_key_other_paths`
+      answers none for a memoized one; which step declines the `IS NULL`
+      test, the Sort and the Limit is not yet known. Found while working
+      RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
+      Backlog-ID: RP-1615
+
+- [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
+      where PostgreSQL probes the index by a bitmap.** `ix (a int, b
+      text)` holds 1000 rows, `a` each of 0 to 99 ten times, `ix_a` on
+      `a`, analysed: `explain select e.b, ix.b from e left join ix on e.a
+      = ix.a where e.b is null` prints a priced `Hash Right Join
+      (cost=15.01..34.77 ...)`; a private PostgreSQL 15.20 cluster prints
+      `Nested Loop Left Join (cost=4.35..25.58 rows=1 width=7)` over `e`
+      and a `Bitmap Heap Scan on ix`, `Recheck Cond: (e.a = a)`, its
+      `Bitmap Index Scan on ix_a` with `Index Cond: (a = e.a)`.
+      `hash_join_of_with` weighs an index's parameterized paths only
+      where a key is unique (`unique_key`), and no plan draws a
+      parameterized bitmap scan. Found while working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing a repeated index by a bitmap]
+      Backlog-ID: RP-1616
+
+- [ ] **A two-table LEFT JOIN planned as a right join returns its rows
+      grouped by the preserved side.** Over `n (a int, b text)` of 20
+      rows, every odd one's `a` NULL, `select n.b, k.b from n left join k
+      on n.a = k.a` is a Merge Right Join on both servers: PostgreSQL
+      15.20 (a private cluster) returns the ten matched rows in key
+      order, then the NULL keys' rows as its sort leaves them; here the
+      rows are `n`'s, in scan order. `select e.b, ix.b from e left join
+      ix on e.a = ix.a where e.a < 3` (`ix` as in RP-1616) is a
+      Hash Right Join on both, which probes in `ix`'s scan order, so the
+      two keys alternate; here all ten matches of the first key come
+      first. EXPLAIN agrees on both plans; which step of the general
+      join's ordering declines each is not yet known (RP-1335 is a hash
+      table that outgrows its buckets). Found while working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
+      Backlog-ID: RP-1617
 
 - [ ] **A join's ON equality written twice is two hash clauses.**
       `explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a`
