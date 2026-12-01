@@ -1445,16 +1445,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       working RM-827.
       Verify: tests/backlog/test_rm_computed_project_paging.py::test_a_computed_project_behind_paging_stays_in_the_pipeline
       Backlog-ID: RM-920
-- [ ] **A `$lookup` whose `localField` goes through an array of objects
-      matches nothing.** For `{w: [{y: 1}]}` with `localField: "w.y"`, or
-      `{w: {y: [{b: 1}]}}` with `"w.y.b"`, mongod 8.2.11 joins on each
-      element's value; this server returns an empty `as` (a wrong result,
-      not only an explain difference). The same goes for a `localField`
-      into an earlier `$lookup`'s `as` (`as: "z"`, then
-      `localField: "z.b"`). A path through objects, or to an array of
-      scalars at its end, joins correctly. Found 2026-11-30 working RM-827.
-      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_local_field_through_an_array_of_objects_joins
-      Backlog-ID: RM-904
+- [ ] **A null match on an array position matches an array without it.**
+      `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
+      nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
+      or `{w: [1, 2]}`, or `{"w.y.0": null}` a `{w: {y: []}}`, there; `$eq`,
+      a `$in` with a null and (inverted) `$ne` likewise. So a `$lookup`
+      on such a `foreignField` joins them to a null too. A position that
+      is absent, or holds no document, gives `resolve_path` (`query.rs`)
+      a missing candidate, which null matches; its raw twin needs the same
+      rule. Found 2026-12-01 working RM-904.
+      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_null_match_on_an_array_position
+      Backlog-ID: RM-1049
 - [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which
