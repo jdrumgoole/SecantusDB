@@ -459,6 +459,7 @@ pub(crate) fn find_examined_marks(
         multi: true,
         upsert: false,
         returns: false,
+        upsert_returns: false,
         known: None,
         query: Some(&s.filter),
         clustered: false,

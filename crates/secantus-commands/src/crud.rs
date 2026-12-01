@@ -2017,7 +2017,6 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::explain::order::Uses::Count,
         );
     }
-    let records = n;
     if skip > 0 && !paged {
         n = n.saturating_sub(skip).max(0);
     }
@@ -2029,10 +2028,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     if fast_count && crate::profiler::profiled() {
         // One work, which reads the count (measured 8.2.11).
-        stages = Some(crate::explain::stream::fast_count_stats(
-            n,
-            skip.max(0).min(records),
-        ));
+        stages = Some(crate::explain::stream::fast_count_stats(n, skip.max(0)));
     }
     if let Some((keys_examined, docs_examined)) = examined {
         ctx.exec_stats = Some(crate::ExecStats {

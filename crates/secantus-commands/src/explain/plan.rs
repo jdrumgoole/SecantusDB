@@ -498,6 +498,7 @@ impl Docs<'_> {
             multi: true,
             upsert: false,
             returns: false,
+            upsert_returns: false,
             known: self.known.as_deref(),
             query: None,
             clustered: self.clustered,

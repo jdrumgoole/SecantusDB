@@ -30,6 +30,8 @@ pub(crate) struct Env<'a> {
     pub upsert: bool,
     /// `findAndModify`: the write hands its document back.
     pub returns: bool,
+    /// `findAndModify` with `new`: an upsert hands back what it inserts.
+    pub upsert_returns: bool,
     /// Per document, whether it matches the QUERY, when the caller already
     /// knows: a stage's filter is then answered from this and not run, so
     /// the documents need only hold the fields the indexes are keyed on.
@@ -1295,11 +1297,7 @@ impl<'a> Run<'a> {
                     return None;
                 }
                 self.pos = 1;
-                let want = sort_key(value);
-                let row = env
-                    .docs
-                    .iter()
-                    .position(|d| d.get("_id").is_some_and(|v| sort_key(v) == want))?;
+                let row = id_row(value, env)?;
                 self.keys = 1;
                 self.docs = 1;
                 Some(row)
@@ -1922,11 +1920,21 @@ pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
     }
 }
 
+/// The document whose `_id` is `value`.
+pub(crate) fn id_row(value: &Bson, env: &Env) -> Option<usize> {
+    let want = sort_key(value);
+    env.docs
+        .iter()
+        .position(|d| d.get("_id").is_some_and(|v| sort_key(v) == want))
+}
+
 /// What a count that reads no documents reports: `(counted, skipped)`.
 fn fast_count(env: &Env) -> (i64, i64) {
     let total = env.docs.len() as i64;
-    let skipped = env.skip.min(total);
-    let mut counted = total - skipped;
+    // The skip asked for, past the collection's end or not
+    // (`RecordStoreFastCountStage`; measured 8.2.11).
+    let skipped = env.skip;
+    let mut counted = (total - skipped).max(0);
     if env.limit > 0 {
         counted = counted.min(env.limit);
     }
@@ -1942,6 +1950,9 @@ pub(crate) fn rows(plan: &Node, env: &Env) -> Vec<usize> {
 /// Run the plan to completion and report what each stage counted. `tried`:
 /// the works the plan's trial took, 0 where it had none.
 pub(crate) fn run(plan: &Node, env: &Env, tried: i64) -> Stats {
+    if let Some(stats) = super::trial::commanded(plan, env, tried) {
+        return stats;
+    }
     let mut root = Run::new(plan, env);
     if matches!(plan, Node::FastCount) {
         let (counted, skipped) = fast_count(env);
@@ -1950,6 +1961,13 @@ pub(crate) fn run(plan: &Node, env: &Env, tried: i64) -> Stats {
     }
     while root.pull(env).is_some() {}
     let mut stats = root.stats();
+    if matches!(plan, Node::FastCount) {
+        stats.work = Some(WorkCounts {
+            works: 1,
+            eof: true,
+            ..WorkCounts::default()
+        });
+    }
     if let Some(worked) = super::trial::worked_through(plan, env, tried) {
         graft_work(&mut stats, &worked);
     }
@@ -1996,6 +2014,7 @@ mod clustered_tests {
             multi: true,
             upsert: false,
             returns: false,
+            upsert_returns: false,
             known: None,
             query: None,
             clustered: true,

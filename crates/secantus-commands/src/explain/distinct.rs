@@ -99,6 +99,7 @@ pub(crate) fn scan_values(
         multi: false,
         upsert: false,
         returns: false,
+        upsert_returns: false,
         known: None,
         query: None,
         clustered: false,

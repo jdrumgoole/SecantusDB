@@ -3337,23 +3337,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_816_found.py::test_a_collated_string_id_bounds_the_clustered_scan
       Backlog-ID: RM-915
 
-- [ ] **`explain` of a contested `count` reports its winner's keys and
-      documents twice.** On any collection, `count` of
-      `{x: 1, y: {$gt: 20}}` with indexes of `x` and `y` has
-      `totalKeysExamined` and `totalDocsExamined` 58 where mongod 8.2.11 has
-      29, `nReturned` 17 where mongod has 0, and a rejected plan without the
-      `COUNT` stage mongod puts on it. Found fixing RM-816.
-      Verify: tests/backlog/test_rm_816_found.py::test_a_contested_count_counts_its_winner_once
-      Backlog-ID: RM-916
-
-- [ ] **`explain` of a `count`, an update or a delete gives its stages no
-      `works` or `advanced`.** On any collection, mongod 8.2.11 reports both
-      on the `COUNT` / `UPDATE` / `BATCHED_DELETE` stage and its input
-      (6 and 6 for a `count` over five documents, 2 and 2 for an update of
-      one); this server reports neither. Found fixing RM-816.
-      Verify: tests/backlog/test_rm_816_found.py::test_a_count_and_a_write_report_their_works
-      Backlog-ID: RM-917
-
 - [ ] **A partial index of a time-series collection is accepted whatever its
       filter, where mongod refuses one it cannot translate to the buckets
       (2026-11-28).** mongod 8.2.11 refuses `partialFilterExpression` of
@@ -3565,3 +3548,47 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       naming it, and this server's 168 (measured 2026-12-01).
       Verify: tests/backlog/test_rm_found_rm823.py::test_explain_of_a_text_find_names_its_own_collection
       Backlog-ID: RM-951
+
+## Found working RM-917, the works of a command's stages (2026-12-01)
+
+- [ ] **A `findAndModify` of one `_id` with a projection is explained as an
+      express write.** mongod 8.2.11 plans
+      `{findAndModify: "c", query: {_id: 5}, update: ..., fields: {x: 1}}`
+      as PROJECTION_DEFAULT <- UPDATE <- IDHACK (a DELETE for `remove`),
+      with or without a sort; this server explains EXPRESS_UPDATE or
+      EXPRESS_DELETE. `plan::write_plan` already does this for a clustered
+      collection only (`projects`). The profiler reads the same plan
+      (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm917.py::test_an_id_find_and_modify_with_a_projection_is_an_idhack
+      Backlog-ID: RM-981
+
+- [ ] **Which index an `$or`'s branch reads differs when the `$or` is
+      sorted.** With indexes of `x` and `y`, `{$or: [{x: 1}, {x: 8, y: 1}]}`
+      sorted by `{y: -1}` with a limit of 1 reads `y_1` for the second
+      branch on mongod 8.2.11 (IXSCANs of 6 and 4 keys) and `x_1` here (4
+      and 4); without the sort the two agree. A find, an update and a
+      delete alike, so it is the subplanner's choice, not the command's
+      (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm917.py::test_a_sorted_ors_branch_reads_mongods_index
+      Backlog-ID: RM-982
+
+- [ ] **A plan rejected for a blocking one that returned nothing is shown
+      saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by
+      `{y: -1}` picks the SORT, and mongod 8.2.11's `allPlansExecution`
+      gives the rejected plan's stages `saveState` 0, where a SORT that
+      returned documents in its trial leaves them 1. This server always
+      gives 1 (`set_aside`). Finds and writes alike (measured 2026-12-01).
+      Not established: mongod's rule, probably the backup plan it keeps
+      beside a blocking winner.
+      Verify: tests/backlog/test_rm_found_rm917.py::test_a_plan_kept_beside_an_empty_sort_is_not_saved
+      Backlog-ID: RM-983
+
+- [ ] **`explain` of a write whose query is a `$near` gives its stage no
+      `works`.** An update with `{l: {$near: [0, 0]}}` over a `2d` index
+      reports `works` 4 on its UPDATE on mongod 8.2.11, and `saveState` and
+      `restoreState` 1 on every stage below; this server reports no work
+      counts on the UPDATE and 0 below. `trial::Stage` does not step a
+      GEO_NEAR, so `trial::commanded` declines the plan (measured
+      2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
+      Backlog-ID: RM-984

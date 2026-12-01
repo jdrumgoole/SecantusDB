@@ -594,8 +594,8 @@ impl Node {
             }
             Node::IdHack(_) => {
                 out.insert("stage", "IDHACK");
+                counted(&mut out);
                 if let Some(s) = stats {
-                    out.insert("nReturned", num(s.n_returned));
                     out.insert("keysExamined", num(s.keys));
                     out.insert("docsExamined", num(s.docs));
                 }
