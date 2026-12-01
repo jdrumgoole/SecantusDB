@@ -1318,9 +1318,14 @@ one beside it.
       one) handed out was already there. PostgreSQL never fails an INSERT
       of a new key this way.
       Not reproduced on arm64 macOS: 15 runs, 144 kill cycles, the CI
-      seed among them. A Linux diagnostic (branch `diag-pg-kill-loop`)
-      runs the loop for 4 x 40 kills and names the table, the RecordId,
-      the counter and the largest committed key when it fails.
+      seed among them. Not reproduced on Linux either: a diagnostic
+      branch ran the loop for 4 x 40 kills on CI's runner (run
+      46714455589) with every insert error naming its table, RecordId,
+      counter and largest committed key, and none failed. Next leads:
+        - a first insert after the restart racing another session's open
+          transaction that holds a higher RecordId than any committed one;
+        - a record replayed from the oplog after `largest_record_id` read
+          the table.
       Verify: none -- one failure on a Linux runner, not reproduced; `test_pg_kill_loop` is where it shows
       Backlog-ID: RP-1729
 
