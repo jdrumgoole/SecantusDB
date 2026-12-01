@@ -1004,6 +1004,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     let cpu_started = opdebug::thread_cpu_nanos();
     opdebug::take_examined();
     opdebug::take_planned();
+    explain::order::forget_ran();
     opdebug::take_resolved_views();
     ctx.op_counts = None;
     ctx.op_locks = None;

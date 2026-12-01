@@ -369,11 +369,14 @@ fn build(
             )
             .map_err(read_error)?;
     }
-    // A `$unionWith`'s read counts none, as when the pipeline is read whole.
-    if !buffered {
-        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
-    }
-    let indexes = crate::explain::order::plan_indexes(storage, &order);
+    // A `$unionWith`'s read, which mongod counts, is not counted here yet,
+    // as when the pipeline is read whole (RM-966).
+    let ran = if buffered {
+        None
+    } else {
+        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find)
+    };
+    let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
         let end = stages.len();
         stages = secantus_core::sbe::mark(stages, 0, end);

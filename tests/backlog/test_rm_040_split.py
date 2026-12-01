@@ -3,6 +3,7 @@ measured against mongod 8.2.11 on 2026-11-30."""
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -437,10 +438,10 @@ def test_host_info_extra_fields(rust_mongo: Any, mongod: Any) -> None:
     assert [(k, type(v), v) for k, v in got.items()] == [(k, type(v), v) for k, v in want.items()]
 
 
-@pytest.mark.backlog("RM-927")
+@pytest.mark.backlog_fixed("RM-927")
 def test_index_stats_counts_the_trials_winner(rust_mongo: Any, mongod: Any) -> None:
     """`find({a: 1, b: 6})` over indexes on each field: mongod counts the
-    index whose plan won the trial, `b_1`."""
+    index whose plan won the trial, `b_1`. This server counted `a_1`."""
 
     def run(client: Any) -> list:
         db = _fresh(client, "rm040tr")
@@ -455,6 +456,206 @@ def test_index_stats_counts_the_trials_winner(rust_mongo: Any, mongod: Any) -> N
 
     want = run(mongod)
     assert want == [("_id_", 0), ("a_1", 0), ("b_1", 5)]
+    assert run(rust_mongo) == want
+
+
+_CONTESTED = {"a": 1, "b": 6}
+
+# What each command runs; its filter is contested by `a_1` and `b_1`.
+_CONTESTED_COMMANDS: dict[str, Any] = {
+    "find": lambda c: list(c.find(_CONTESTED)),
+    "find, no match": lambda c: list(c.find({"a": 1, "b": 7})),
+    "find, sorted": lambda c: list(c.find(_CONTESTED).sort("s", 1)),
+    "find, a walk of the sort": lambda c: list(c.find({"a": 1}).sort("b", 1).limit(3)),
+    "find, hinted": lambda c: list(c.find(_CONTESTED).hint("a_1")),
+    "find, $or": lambda c: list(c.find({"$or": [_CONTESTED, {"c": 3}]})),
+    "find, $or, one index twice": lambda c: list(
+        c.find({"$or": [{"a": 1}, {"b": 2}, {"a": 3, "s": "q"}]})
+    ),
+    "count": lambda c: c.database.command("count", "c", query=_CONTESTED),
+    "distinct": lambda c: c.distinct("s", _CONTESTED),
+    "aggregate": lambda c: list(c.aggregate([{"$match": _CONTESTED}])),
+    "aggregate, sorted": lambda c: list(c.aggregate([{"$match": _CONTESTED}, {"$sort": {"s": 1}}])),
+    "aggregate, $group": lambda c: list(
+        c.aggregate([{"$match": _CONTESTED}, {"$group": {"_id": "$s"}}])
+    ),
+    "update one": lambda c: c.update_one(_CONTESTED, {"$inc": {"z": 1}}),
+    "update many": lambda c: c.update_many(_CONTESTED, {"$inc": {"z": 1}}),
+    "update, sorted": lambda c: c.update_one(_CONTESTED, {"$inc": {"z": 1}}, sort={"s": 1}),
+    "update, three statements": lambda c: c.database.command(
+        "update",
+        "c",
+        updates=[
+            {"q": _CONTESTED, "u": {"$inc": {"z": 1}}},
+            {"q": {"a": 2, "b": 12}, "u": {"$inc": {"z": 1}}, "multi": True},
+            {"q": {"a": 2}, "u": {"$inc": {"z": 1}}},
+        ],
+    ),
+    "delete one": lambda c: c.delete_one(_CONTESTED),
+    "delete many": lambda c: c.delete_many(_CONTESTED),
+    "findAndModify": lambda c: c.find_one_and_update(_CONTESTED, {"$inc": {"z": 1}}),
+    "findAndModify, sorted": lambda c: c.find_one_and_update(
+        _CONTESTED, {"$inc": {"z": 1}}, sort=[("s", 1)]
+    ),
+    "findAndModify, upsert": lambda c: c.find_one_and_update(
+        {"a": 1, "b": 7}, {"$inc": {"z": 1}}, upsert=True
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-927")
+@pytest.mark.parametrize("name", _CONTESTED_COMMANDS)
+def test_index_stats_count_each_commands_winner(rust_mongo: Any, mongod: Any, name: str) -> None:
+    """Every command counts the index of the plan it ran, through the trial
+    and, by its third run, the plan cache (a deleted document's is a trial
+    over nothing)."""
+
+    def run(client: Any) -> dict:
+        c = _fresh(client, "rm927").c
+        c.insert_many(
+            [
+                {"a": i % 10, "b": i + 5 * (i % 10 == 1), "c": i % 50, "s": "x" * 20}
+                for i in range(2000)
+            ]
+        )
+        for key in "abc":
+            c.create_index(key)
+        for _ in range(3):
+            _CONTESTED_COMMANDS[name](c)
+        return {s["name"]: s["accesses"]["ops"] for s in c.aggregate([{"$indexStats": {}}])}
+
+    want = run(mongod)
+    assert sum(want.values()) > 0
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-968")
+@pytest.mark.parametrize("index", ["a_1", "b_1"])
+@pytest.mark.parametrize("command", ["find", "aggregate", "aggregate, whole"])
+def test_dropping_the_trials_winner_kills_its_cursor(
+    rust_mongo: Any, mongod: Any, command: str, index: str
+) -> None:
+    """Dropping the index an open cursor's plan reads (`b_1`, the trial's
+    winner) ends the cursor with 175, and dropping another leaves it. This
+    server had them the wrong way round: it killed the cursor for `a_1`,
+    and for `b_1` ended it early with no error, 139 documents short."""
+
+    def run(client: Any) -> tuple:
+        c = _fresh(client, "rm968").c
+        c.insert_many([{"a": i % 2, "b": i % 100, "s": "x"} for i in range(4000)])
+        c.create_index("a")
+        c.create_index("b")
+        query = {"a": 1, "b": {"$in": [1, 3, 5, 7, 9, 11]}}
+        pipeline: list = [{"$match": query}]
+        if command == "aggregate, whole":
+            pipeline.append({"$lookup": {"from": "none", "pipeline": [], "as": "z"}})
+        if command == "find":
+            cursor = c.find(query, batch_size=2)
+        else:
+            cursor = c.aggregate(pipeline, batchSize=2)
+        next(cursor)
+        c.drop_index(index)
+        try:
+            return ("read", len(list(cursor)))
+        except pymongo.errors.OperationFailure as e:
+            return ("error", e.code)
+
+    want = run(mongod)
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-966")
+def test_index_stats_count_a_sub_pipelines_reads(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 counts the index a `$lookup`'s or a `$unionWith`'s
+    reads use."""
+
+    def lookup(**spec: Any) -> list:
+        first = {"$match": {"_id": {"$lt": 3}}}
+        return [first, {"$lookup": {"from": "d", "as": "z", **spec}}]
+
+    on_a = [{"$match": {"a": 1}}]
+    correlated = [{"$match": {"$expr": {"$eq": ["$a", "$$q"]}}}]
+    fields = lookup(localField="a", foreignField="a")
+    pipelines = [
+        lookup(pipeline=on_a),
+        lookup(let={"q": "$a"}, pipeline=correlated),
+        fields,
+        [{"$_internalInhibitOptimization": {}}, *fields],
+        [{"$unionWith": {"coll": "d", "pipeline": on_a}}],
+    ]
+
+    def run(client: Any) -> list:
+        out = []
+        for pipeline in pipelines:
+            db = _fresh(client, "rm966")
+            for c in (db.c, db.d):
+                c.insert_many([{"_id": i, "a": i % 10} for i in range(500)])
+                c.create_index("a")
+            list(db.c.aggregate(pipeline))
+            stats = db.d.aggregate([{"$indexStats": {}}])
+            out.append({s["name"]: s["accesses"]["ops"] for s in stats}["a_1"])
+        return out
+
+    want = run(mongod)
+    assert want == [1, 3, 1, 3, 1]
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-967")
+def test_a_contested_distinct_is_cached(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 keeps a contested `distinct`'s plan in its plan cache,
+    active from the second run."""
+
+    def run(client: Any) -> list:
+        c = _fresh(client, "rm967").c
+        c.insert_many([{"a": i % 10, "b": i + 5 * (i % 10 == 1)} for i in range(500)])
+        c.create_index("a")
+        c.create_index("b")
+        out = []
+        for _ in range(2):
+            c.distinct("s", _CONTESTED)
+            entries = c.aggregate([{"$planCacheStats": {}}])
+            out.append([(e["createdFromQuery"], e["isActive"]) for e in entries])
+        return out
+
+    want = run(mongod)
+    assert [[active for _, active in entries] for entries in want] == [[False], [True]]
+    assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-969")
+def test_a_writes_operation_time_is_its_own(rust_mongo: Any, mongod_rs: Any) -> None:
+    """A write's `operationTime` is its own oplog entry's time while other
+    clients write (mongod 8.2.11): a change stream started there sees it."""
+
+    def run(client: Any) -> int:
+        db = _fresh(client, "rmoptime")
+        db.create_collection("c")
+        stop = threading.Event()
+
+        def others(name: str) -> None:
+            while not stop.is_set():
+                db[name].insert_one({})
+
+        threads = [threading.Thread(target=others, args=(f"o{i}",)) for i in range(4)]
+        for t in threads:
+            t.start()
+        told = {}
+        try:
+            for i in range(300):
+                reply = db.command("insert", "c", documents=[{"_id": i}])
+                told[i] = reply["operationTime"]
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+        entries = client.local["oplog.rs"].find({"ns": "rmoptime.c", "op": "i"})
+        logged = {e["o"]["_id"]: e["ts"] for e in entries}
+        assert len(logged) == 300
+        return sum(told[i] != logged[i] for i in told)
+
+    want = run(mongod_rs)
+    assert want == 0
     assert run(rust_mongo) == want
 
 

@@ -1804,12 +1804,39 @@ Still different:
   a `mountId` that differed on every start (721225776, -457801888,
   -1567626192). There is no value to match. Every other entry is mongod's
   (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
-- [ ] **`$indexStats` counts the `explain` planner's index, not the trial's
-      winner.** Where several indexes could serve, mongod's trial may pick
-      another: `find({a: 1, b: 6})` counts `b_1` on mongod, `a_1` here. (Split
-      from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_index_stats_counts_the_trials_winner
-      Backlog-ID: RM-927
+- [ ] **`$indexStats` does not count a `$lookup`'s or a `$unionWith`'s
+      reads.** mongod 8.2.11 counts the index each sub-pipeline read uses
+      and caches its plan where one was contested. For three joined
+      documents over `a_1`: 1 for an uncorrelated `pipeline` (its result is
+      kept), 3 for a correlated one, 1 for `localField`/`foreignField` in
+      SBE and 3 in the classic engine; 1 for a `$unionWith`. Here all are
+      0. It needs each engine's executors counted, not each read this
+      server makes. (Found with RM-927, 2026-12-01.)
+      Verify: tests/backlog/test_rm_040_split.py::test_index_stats_count_a_sub_pipelines_reads
+      Backlog-ID: RM-966
+- [ ] **A contested `distinct` does not use the plan cache.** mongod 8.2.11
+      caches it with `createdFromQuery.distinct` and runs the active entry's
+      plan. Here `distinct_plan` ranks its candidates with `plan::pick`,
+      past the cache: it needs the lookup, the replanning and the store
+      `plan::tried` has, over plans that may be DISTINCT_SCANs. (Found with
+      RM-927, 2026-12-01.)
+      Verify: tests/backlog/test_rm_040_split.py::test_a_contested_distinct_is_cached
+      Backlog-ID: RM-967
+- [ ] **A write's `operationTime` can be later than the write, so a change
+      stream started there misses it.** `attach_cluster_time_gossip` answers
+      the server's clock (`peek_cluster_time`), which any other client's or
+      background write moves on between the commit and the reply. With four
+      clients writing, 291 to 295 of 300 inserts were told a time that was
+      not their entry's, and 0 on mongod 8.2.11, whose reply has the
+      client's own last op (`attach_write_op_time`'s `opTime` takes the
+      same value). It needs each client's last op kept as mongod keeps it,
+      through retries and transactions; `pin_operation_time` covers only the
+      command's own later writes. It also fails
+      `tests/mongod_live/test_change_streams.py::test_start_at_operation_time_matches_mongod`
+      now and then, when a background write lands in between (CI run
+      46579348152, found with RM-927, 2026-12-01).
+      Verify: tests/backlog/test_rm_040_split.py::test_a_writes_operation_time_is_its_own
+      Backlog-ID: RM-969
 - [ ] **`$listCatalog` differs in its multikey fields, idents and order.** It
       has no `multikeyPaths`; a geo index's `multikey` is read from the
       documents now, where mongod's stays true; its idents begin with

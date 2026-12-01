@@ -476,9 +476,13 @@ pub fn find(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             asked: Default::default(),
         };
         // The plan ran once: each index it read is used once more.
-        crate::explain::order::count_index_use(storage, &ask, crate::explain::order::Uses::Find);
+        let ran = crate::explain::order::count_index_use(
+            storage,
+            &ask,
+            crate::explain::order::Uses::Find,
+        );
         if let Some(id) = open {
-            let indexes = crate::explain::order::plan_indexes(storage, &ask);
+            let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &ask));
             if !indexes.is_empty() {
                 if let Ok(cursors) = ctx.cursors() {
                     cursors.set_plan_indexes(id, indexes);

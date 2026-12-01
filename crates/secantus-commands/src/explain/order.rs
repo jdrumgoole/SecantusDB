@@ -786,7 +786,8 @@ fn consult<'a>(
         cache: Some(&hook),
         cached_ran: Default::default(),
     };
-    let _chosen = plan::plan(&query(Some(&trial)), &catalog);
+    let chosen = plan::plan(&query(Some(&trial)), &catalog);
+    note_ran(ask, &chosen);
     // A contested read ran the cache's active plan, or a trial's winner.
     let from_plan_cache = trial.cached_ran.get();
     crate::opdebug::note_planned(crate::opdebug::Planned {
@@ -1389,6 +1390,7 @@ pub(super) fn tried(
         },
         catalog,
     );
+    note_ran(ask, &plan);
     if subplanned(&plan) {
         return Ok(Some((plan, None)));
     }
@@ -2098,6 +2100,48 @@ pub(crate) fn is_uncounted() -> bool {
     UNCOUNTED.with(std::cell::Cell::get)
 }
 
+/// The indexes of the plan a contested read ran, and which read that was.
+struct Ran {
+    db: String,
+    coll: String,
+    filter: Document,
+    indexes: Vec<String>,
+}
+
+thread_local! {
+    /// The plan the running command's last contested read kept, a trial's
+    /// winner or the plan cache's, until [`count_index_use`] counts it.
+    static RAN: std::cell::RefCell<Option<Ran>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The contested read `ask` ran `plan`. A read replaces what one before it
+/// noted: an aggregate that reads again without its sort ran the second.
+fn note_ran(ask: &Ask, plan: &Node) {
+    if is_uncounted() {
+        return;
+    }
+    let mut indexes = Vec::new();
+    used_indexes(plan, &mut indexes);
+    let ran = Ran {
+        db: ask.db.to_string(),
+        coll: ask.coll.to_string(),
+        filter: ask.filter.clone(),
+        indexes,
+    };
+    RAN.with(|r| r.replace(Some(ran)));
+}
+
+/// What [`note_ran`] noted last, taken: a command starts with nothing
+/// noted, and one read's plan is counted once.
+fn take_ran() -> Option<Ran> {
+    RAN.with(std::cell::RefCell::take)
+}
+
+/// Forget the plan an earlier command noted and, having failed, did not count.
+pub(crate) fn forget_ran() {
+    take_ran();
+}
+
 /// What a command does with the documents a plan reads, for counting the
 /// indexes it uses.
 #[derive(Clone, Copy)]
@@ -2117,10 +2161,20 @@ pub(crate) enum Uses<'a> {
 /// Count one use of each index the plan for `ask` reads, as mongod counts
 /// one per plan it runs, however many documents or batches it returns
 /// (`$indexStats`' `accesses.ops`; measured 8.2.11: two finds through
-/// `a_1` are 2, a `getMore` and an `explain` count nothing).
-pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
+/// `a_1` are 2, a `getMore` and an `explain` count nothing). Where several
+/// plans could serve, that is the one the read ran ([`note_ran`]), so it is
+/// called once the read has chosen it. Returns that plan's indexes, for
+/// the cursor left open over it; `None` where nothing was contested, and
+/// the plan is [`plan_indexes`]'.
+pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> Option<Vec<String>> {
     if UNCOUNTED.with(std::cell::Cell::get) {
-        return;
+        return None;
+    }
+    if let Some(ran) = take_ran() {
+        if ran.db == ask.db && ran.coll == ask.coll && ran.filter == *ask.filter {
+            record_use(storage, ask, ran.indexes.clone());
+            return Some(ran.indexes);
+        }
     }
     // A read of everything in storage order reads no index.
     if ask.filter.is_empty()
@@ -2128,13 +2182,13 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
         && ask.hint.is_none()
         && !matches!(uses, Uses::Distinct(_))
     {
-        return;
+        return None;
     }
     let Ok(catalog) = ask_catalog(storage, ask) else {
-        return;
+        return None;
     };
     if catalog.is_empty() {
-        return;
+        return None;
     }
     // `{_id: <value>}` with no hint or sort is a lookup in the `_id` index
     // for every command (mongod's express and IDHACK plans), when the value
@@ -2155,12 +2209,12 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
         && catalog.iter().any(|ix| ix.name == "_id_")
     {
         storage.record_index_use(ask.db, ask.coll, &["_id_".to_string()]);
-        return;
+        return None;
     }
     let canonical = parsed::parsed_query(ask.filter);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
-        return;
+        return None;
     };
     let query = Query {
         canonical: &canonical,
@@ -2194,6 +2248,13 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
     };
     let mut names = Vec::new();
     used_indexes(&node, &mut names);
+    record_use(storage, ask, names);
+    None
+}
+
+/// One use of each of `names`, however many of the plan's scans read it.
+fn record_use(storage: &dyn Storage, ask: &Ask, mut names: Vec<String>) {
+    names.sort();
     names.dedup();
     storage.record_index_use(ask.db, ask.coll, &names);
 }
@@ -2865,6 +2926,7 @@ fn tried_by_cache(
         trial: Some(&trial),
         ..query.clone()
     });
+    note_ran(&ask, &plan);
     // The write ran the plan cache's active plan, or a trial's winner.
     if hook.is_some() {
         let from_plan_cache = trial.cached_ran.get();

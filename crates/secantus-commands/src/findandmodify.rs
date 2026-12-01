@@ -473,27 +473,6 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         },
     )?;
     let repick_started = std::time::Instant::now();
-    // The plan runs once, however many times a lost race re-picks.
-    crate::explain::order::count_index_use(
-        storage,
-        &crate::explain::order::Ask {
-            db: &ctx.db_name,
-            coll: &coll,
-            filter: &query,
-            sort,
-            hint: natural_hint.as_ref().or(argtypes::given_hint(doc)),
-            collation: collation.as_ref(),
-            vars: &let_vars,
-            limit: 1,
-            asked: Default::default(),
-        },
-        crate::explain::order::Uses::Write {
-            delete: is_remove,
-            multi: false,
-            upsert,
-            returns: true,
-        },
-    );
     let mut repick_last_log = repick_started;
     let mut repick_count: u64 = 0;
     loop {
@@ -574,6 +553,30 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             )
             .map_err(|e| crate::util::command_error_during(e, "findAndModify"))?
         };
+        if repick_count == 0 {
+            // The plan the first pick chose, counted once however many times a
+            // lost race re-picks.
+            crate::explain::order::count_index_use(
+                storage,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: &coll,
+                    filter: &query,
+                    sort,
+                    hint: natural_hint.as_ref().or(argtypes::given_hint(doc)),
+                    collation: collation.as_ref(),
+                    vars: &let_vars,
+                    limit: 1,
+                    asked: Default::default(),
+                },
+                crate::explain::order::Uses::Write {
+                    delete: is_remove,
+                    multi: false,
+                    upsert,
+                    returns: true,
+                },
+            );
+        }
         let matched = candidates.into_iter().next();
 
         // No match.
