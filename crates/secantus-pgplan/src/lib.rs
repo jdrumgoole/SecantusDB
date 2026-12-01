@@ -3119,6 +3119,37 @@ pub struct Aggregate {
     pub distinct: bool,
 }
 
+impl Aggregate {
+    /// The select that filters this aggregate's joined rows, where the
+    /// planner put it there itself: a WHERE over a join that does not
+    /// lower to a filter runs per row in one
+    /// (`aggregate_where_as_subquery`). The query has no such subquery, so
+    /// EXPLAIN reads the aggregate as one straight over the join (RP-1302).
+    /// Its source is the join's placeholder name, which starts with
+    /// [`joins::SEP`] as a subquery the query names does not.
+    pub fn filtered_join(&self) -> Option<&Select> {
+        let sub = self.sub.as_ref()?;
+        let Statement::Select(sel) = sub.plan.as_ref() else {
+            return None;
+        };
+        let over_join = sel
+            .sub
+            .as_ref()
+            .is_some_and(|s| matches!(s.plan.as_ref(), Statement::JoinRows(_)));
+        (sub.alias.starts_with(joins::SEP)
+            && over_join
+            && self.filter.is_empty()
+            && sel.series.is_none()
+            && sel.join.is_none()
+            && sel.windows.is_empty()
+            && sel.order.is_empty()
+            && sel.limit.is_none()
+            && sel.offset == 0
+            && matches!(sel.distinct, Distinct::None))
+        .then_some(sel)
+    }
+}
+
 /// A column reference as `(alias, column)`.
 type QualifiedColumn = (String, Vec<String>);
 

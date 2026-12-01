@@ -3575,10 +3575,16 @@ impl PgHandler {
     /// over that path. The aggregate's WHERE is the select's; what the
     /// aggregates read is the join's own `needed`. `None` for any grouping,
     /// HAVING, ORDER BY, LIMIT or DISTINCT, or a source that is not a join.
+    /// Where the planner filters the join's rows in a select of its own
+    /// ([`secantus_pgplan::Aggregate::filtered_join`]), the WHERE is that
+    /// select's, the part evaluated per row included (RP-1302).
     pub(crate) fn aggregate_join_select(
         agg: &secantus_pgplan::Aggregate,
     ) -> Option<secantus_pgplan::Select> {
-        let sub = agg.sub.as_ref()?;
+        let (sub, filter, residual) = match agg.filtered_join() {
+            Some(sel) => (sel.sub.as_ref()?, &sel.filter, &sel.residual),
+            None => (agg.sub.as_ref()?, &agg.filter, &None),
+        };
         if !matches!(sub.plan.as_ref(), secantus_pgplan::Statement::JoinRows(_))
             || !agg.group_by.is_empty()
             || agg.grouping_sets.is_some()
@@ -3610,8 +3616,8 @@ impl PgHandler {
             join: None,
             columns: Vec::new(),
             casts: Vec::new(),
-            filter: agg.filter.clone(),
-            residual: None,
+            filter: filter.clone(),
+            residual: residual.clone(),
             order: Vec::new(),
             limit: None,
             offset: 0,
@@ -6684,7 +6690,11 @@ impl PgHandler {
             // A join made dummy under an aggregate keeps the columns the
             // aggregate reads, as one under a select does.
             Statement::Aggregate(agg) if agg.join.is_none() => {
-                match agg.sub.as_ref().map(|s| s.plan.as_ref()) {
+                let sub = match agg.filtered_join() {
+                    Some(sel) => &sel.sub,
+                    None => &agg.sub,
+                };
+                match sub.as_ref().map(|s| s.plan.as_ref()) {
                     Some(Statement::JoinRows(j)) => join_width(j),
                     _ => None,
                 }
