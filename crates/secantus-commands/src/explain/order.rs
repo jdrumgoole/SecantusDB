@@ -2749,7 +2749,12 @@ fn counted_tried(
                 &query,
                 &catalog,
                 &canonical,
-                (delete, multi, upsert, returns),
+                (
+                    delete,
+                    batches(storage, ask, delete, multi)?,
+                    upsert,
+                    returns,
+                ),
             )?
             else {
                 return Ok(None);
@@ -2788,7 +2793,14 @@ fn counted_tried(
             upsert,
             returns,
         } => (
-            plan::write(&query, &catalog, delete, multi, upsert, returns),
+            plan::write(
+                &query,
+                &catalog,
+                delete,
+                batches(storage, ask, delete, multi)?,
+                upsert,
+                returns,
+            ),
             None,
         ),
     };
@@ -2847,6 +2859,16 @@ fn trial_can_run_filters(ask: &Ask) -> bool {
     ask.hint.is_none() && ask.sort.is_none_or(|s| s.is_empty()) && !mentions_geo(ask.filter)
 }
 
+/// Whether a write is a delete mongod batches.
+fn batches(
+    storage: &dyn Storage,
+    ask: &Ask,
+    delete: bool,
+    multi: bool,
+) -> Result<bool, StorageError> {
+    Ok(delete && multi && storage.batches_deletes(ask.db, ask.coll)?)
+}
+
 /// The plan mongod runs for a contested write of many ([`tries_write`]):
 /// its candidates tried through the plan cache, as the command's own read
 /// consults and writes it, over only what each candidate's scan reaches
@@ -2858,10 +2880,10 @@ fn tried_write(
     query: &Query,
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
-    (delete, multi, upsert, returns): (bool, bool, bool, bool),
+    (delete, batched, upsert, returns): (bool, bool, bool, bool),
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     tried_by_cache(storage, ask, query, catalog, canonical, true, |q| {
-        plan::write(q, catalog, delete, multi, upsert, returns)
+        plan::write(q, catalog, delete, batched, upsert, returns)
     })
 }
 

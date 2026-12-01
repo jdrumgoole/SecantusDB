@@ -5857,6 +5857,8 @@ pub struct BatchedDeleteTargets {
     /// `batchedDeletesTargetStagedDocBytes`: what the staged documents
     /// hold in memory, [`STAGED_DOC_OVERHEAD_BYTES`] each included.
     pub staged_doc_bytes: i64,
+    /// `batchUserMultiDeletes`: whether a deleteMany is batched at all.
+    pub user_multi_deletes: bool,
 }
 
 impl Default for BatchedDeleteTargets {
@@ -5865,6 +5867,7 @@ impl Default for BatchedDeleteTargets {
             batch_time_ms: 5,
             batch_docs: 10,
             staged_doc_bytes: 2 * 1024 * 1024,
+            user_multi_deletes: true,
         }
     }
 }
@@ -16394,6 +16397,15 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a deleteMany from `db.coll` is batched, as mongod decides it:
+    /// `batchUserMultiDeletes` is on, the collection records no pre-images,
+    /// and it is in no transaction (RM-914).
+    pub fn batches_deletes(&self, db: &str, coll: &str) -> Result<bool> {
+        Ok(self.batched_delete_targets().user_multi_deletes
+            && !self.in_user_txn()
+            && !pre_post_images_enabled(&*self.op_session()?, db, coll)?)
+    }
+
     /// Change what ends a batch of the batched deletes that start from now.
     pub fn set_batched_delete_targets(&self, targets: BatchedDeleteTargets) {
         *self
@@ -24575,15 +24587,15 @@ impl Storage {
         // RM-323). (Killed after 0.5 s it had deleted 4, which no documented
         // target explains.)
         //
-        // A collection that records pre-images mongod does not batch: it
-        // deletes its matches one at a time, in its plan's order, each with
+        // A collection that records pre-images mongod does not batch, nor
+        // any while `batchUserMultiDeletes` is off (RM-914): it deletes its matches one at a time, in its plan's order, each with
         // its own `d` entry and pre-image, so a failure part-way leaves every
         // document before it deleted (measured 8.2.11, 2026-11-10, RM-389).
-        let per_document = {
+        let targets = self.batched_delete_targets();
+        let per_document = !targets.user_multi_deletes || {
             let session = self.op_session()?;
             pre_post_images_enabled(&session, db, coll)?
         };
-        let targets = self.batched_delete_targets();
         // As a read takes them: no document limit is 0, no byte limit the
         // largest there is.
         let (batch_docs, batch_bytes) = if per_document {
@@ -24603,8 +24615,8 @@ impl Storage {
         // again when the batch is deleted (`BatchedDeleteStage::_deleteBatch`,
         // `ensureStillMatches`): a deleteMany of one slow document takes
         // twice a `find` of it, of 20,000 documents a fifth of a millisecond
-        // each 6% longer (measured 8.2.11, 2026-11-13, RM-501). A collection that
-        // records pre-images deletes each document in the call that staged
+        // each 6% longer (measured 8.2.11, 2026-11-13, RM-501). A delete that
+        // is not batched deletes each document in the call that staged
         // it, and tests it once.
         let batched = !per_document;
         let batch_time = (batched && targets.batch_time_ms > 0)

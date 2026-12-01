@@ -3253,17 +3253,18 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
 }
 
 /// The plan for an update or a delete. `returns`: findAndModify, which hands
-/// one document back and honours a sort.
+/// one document back and honours a sort. `batched`: a delete of many that
+/// mongod batches (`Storage::batches_deletes`).
 pub(crate) fn write(
     q: &Query,
     catalog: &[Arc<IndexInfo>],
     delete: bool,
-    multi: bool,
+    batched: bool,
     upsert: bool,
     returns: bool,
 ) -> Node {
     let _timing = timing();
-    let node = write_plan(q, catalog, delete, multi, upsert, returns);
+    let node = write_plan(q, catalog, delete, batched, upsert, returns);
     planning_checks(&node, false);
     node
 }
@@ -3272,7 +3273,7 @@ fn write_plan(
     q: &Query,
     catalog: &[Arc<IndexInfo>],
     delete: bool,
-    multi: bool,
+    batched: bool,
     upsert: bool,
     returns: bool,
 ) -> Node {
@@ -3323,7 +3324,7 @@ fn write_plan(
     };
     let node = if delete {
         Node::Delete {
-            batched: multi,
+            batched,
             input: Box::new(input),
         }
     } else {

@@ -1242,7 +1242,12 @@ fn plan_for(
             upsert, returns, ..
         } => plan::write(&q, &t.catalog, false, false, *upsert, *returns),
         Kind::Delete { multi, returns } => {
-            plan::write(&q, &t.catalog, true, *multi, false, *returns)
+            let batched = *multi
+                && ctx
+                    .storage()?
+                    .batches_deletes(&ctx.db_name, &s.coll)
+                    .map_err(crate::util::command_error)?;
+            plan::write(&q, &t.catalog, true, batched, false, *returns)
         }
     };
     held.check()?;
@@ -2043,7 +2048,7 @@ fn at_least(run: &mut Stats, trial: &Stats) {
 /// The plans mongod tried, as `explain` lists them (the winner first): each
 /// under the stage the command puts on top, with its score and what its
 /// stages counted during the trial.
-fn tried_plans(s: &Shape, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
+fn tried_plans(s: &Shape, plan: &Node, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
     ranked
         .iter()
         .map(|r| {
@@ -2060,9 +2065,9 @@ fn tried_plans(s: &Shape, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
                     Node::Update(Box::new(r.plan.clone())),
                     doc! { "nMatched": 0_i32, "nWouldModify": 0_i32, "nWouldUpsert": 0_i32 },
                 ),
-                Kind::Delete { multi, .. } => on_top(
+                Kind::Delete { .. } => on_top(
                     Node::Delete {
-                        batched: *multi,
+                        batched: matches!(plan, Node::Delete { batched: true, .. }),
                         input: Box::new(r.plan.clone()),
                     },
                     doc! { "nWouldDelete": 0_i32 },
@@ -2671,7 +2676,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         };
         crate::notablescan::refuse_planned(ctx.storage()?, &db, &read, why)?;
     }
-    let tried = tried_plans(s, &ranked);
+    let tried = tried_plans(s, &plan, &ranked);
     let cache = cache_view(storage, &db, s, &canonical, collation.as_ref(), &r.pipeline);
     let mut planner = query_planner(
         &ns,
