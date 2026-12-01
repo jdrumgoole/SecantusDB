@@ -1222,7 +1222,7 @@ fn plan_for(
         }
     }
     let held = Held::new(t, ctx.storage()?, collation);
-    let no_vars = secantus_core::vars::Vars::new();
+    let vars = crate::util::command_let_vars(s.options.get("let"), ctx);
     let ask = order::Ask {
         db: &ctx.db_name,
         coll: &s.coll,
@@ -1230,7 +1230,7 @@ fn plan_for(
         sort: s.sort.as_ref(),
         hint: None,
         collation,
-        vars: &no_vars,
+        vars: &vars,
         limit: 0,
         asked: Default::default(),
     };
@@ -1273,6 +1273,7 @@ fn plan_for(
         ranked: Default::default(),
         cache: None,
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(order::can_fail(&s.filter) && reaching.is_some()),
     };
     q.trial = Some(&trial);
     let node = match &s.kind {
@@ -1292,6 +1293,7 @@ fn plan_for(
         }
     };
     held.check()?;
+    trial.failure.check().map_err(command_error)?;
     let mut ranked = std::mem::take(&mut *trial.ranked.borrow_mut());
     // A later stage reading each document's sort key, with no sort of the
     // query's own to keep one, has the query compute it (RM-428).
@@ -1586,6 +1588,8 @@ fn distinct_group(
         ranked: Default::default(),
         cache: None,
         cached_ran: Default::default(),
+        // Its candidates' filters were tried as they were planned.
+        failure: Default::default(),
     };
     let grouped = distinct_group_with(s, collation, &t.catalog, Some(&trial), |asked| {
         plan_for(asked, canonical, collation, t, ctx, false, false)
@@ -3123,6 +3127,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             _ => (true, false, false, false),
         };
         let env = exec::Env {
+            failed: None,
             vars: None,
             docs: all,
             collation: collation.as_ref(),
@@ -4747,6 +4752,9 @@ fn aggregate(
     s.hint = inner.get("hint").cloned();
     if let Some(c) = inner.get("collation") {
         s.options.insert("collation", c.clone());
+    }
+    if let Some(vars) = inner.get("let") {
+        s.options.insert("let", vars.clone());
     }
     let storage = ctx.storage()?;
     let request = if crate::views::is_view(storage, &db, &coll) {

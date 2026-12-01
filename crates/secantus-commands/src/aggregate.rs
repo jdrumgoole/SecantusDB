@@ -1123,7 +1123,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 let bytes = match lead.sort.as_ref() {
                     // A sort or filter the read refuses is the pipeline's
                     // to report: read as if neither had been moved.
-                    Some(sort) => read(Some(sort), lead.limit).or_else(|_| read(None, 0)),
+                    // One that failed as its plan was chosen is mongod's answer.
+                    Some(sort) => read(Some(sort), lead.limit).or_else(|e| match e {
+                        crate::storage::StorageError::Planner { .. } => Err(e),
+                        _ => read(None, 0),
+                    }),
                     // A front that limits what an unsorted read hands on
                     // bounds the read, as mongod's plan stops at its LIMIT
                     // (RM-363); the pipeline's own stages still skip and

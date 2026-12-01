@@ -526,6 +526,9 @@ pub(crate) fn write_error(index: usize, err: StorageError, command: &str) -> Doc
             let errmsg = exec_wrapped(errmsg, exec, command);
             doc! { "index": index as i32, "code": code, "errmsg": errmsg }
         }
+        StorageError::Planner { code, errmsg } => {
+            doc! { "index": index as i32, "code": code, "errmsg": errmsg }
+        }
         // Internal is handled by callers (command-level error); shouldn't reach
         // here, but degrade gracefully to a generic write error if it does.
         // The handler attaches `errInfo` (it holds the validator).
@@ -670,6 +673,9 @@ pub(crate) fn command_error_during(err: StorageError, command: &str) -> CommandE
             error_code_name(code),
             exec_wrapped(errmsg, exec, command),
         ),
+        StorageError::Planner { code, errmsg } => {
+            CommandError::new(code, error_code_name(code), errmsg)
+        }
         // With the key it collided on, as mongod's reply has it.
         StorageError::DuplicateKey(info) => {
             let mut extra = Document::new();

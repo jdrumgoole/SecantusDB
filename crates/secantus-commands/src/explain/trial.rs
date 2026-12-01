@@ -623,13 +623,18 @@ pub(crate) fn run(
         works += 1;
         let mut round = super::multi_planner::Stopped::default();
         for stage in stages.iter_mut() {
-            match stage.work(env) {
+            let work = stage.work(env);
+            // A plan that fails ends the trial (`plan::Failure`).
+            if env.has_failed() {
+                break;
+            }
+            match work {
                 Work::Advanced(_) if stage.returned >= need => round.results_limit += 1,
                 Work::Eof => round.eof += 1,
                 Work::Advanced(_) | Work::NeedTime => {}
             }
         }
-        if round.results_limit + round.eof > 0 {
+        if env.has_failed() || round.results_limit + round.eof > 0 {
             stopped = round;
             break;
         }
@@ -888,7 +893,11 @@ pub(crate) fn within(plan: &Node, env: &Env, need: i64, budget: i64) -> Option<(
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
     for _ in 0..budget {
-        match stage.work(env) {
+        let work = stage.work(env);
+        if env.has_failed() {
+            return Some((false, stage.works));
+        }
+        match work {
             Work::Advanced(_) if stage.returned >= need => return Some((true, stage.works)),
             Work::Eof => return Some((true, stage.works)),
             _ => {}
@@ -909,7 +918,7 @@ pub(crate) fn within_reads(plan: &Node, env: &Env, need: i64, budget: i64) -> Op
     let mut stage = Stage::new(plan, env, &mut cache)?;
     loop {
         let work = stage.work(env);
-        if stage.reads() >= budget {
+        if env.has_failed() || stage.reads() >= budget {
             return Some((false, stage.works));
         }
         match work {

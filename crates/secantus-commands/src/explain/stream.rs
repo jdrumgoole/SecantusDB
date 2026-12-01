@@ -3752,7 +3752,7 @@ pub(crate) fn clock_ms() -> i64 {
 /// or `$nor`. Not when a field's predicate holds one too (`{v: {$elemMatch:
 /// {$expr: true}}}`), which mongod refuses: that filter is run as it is
 /// written, which refuses it, where the plan's may have left it out.
-fn runs_expr(filter: &Document) -> bool {
+pub(super) fn runs_expr(filter: &Document) -> bool {
     fn misplaced(filter: &Document) -> bool {
         filter.iter().any(|(k, v)| match (k.as_str(), v) {
             ("$and" | "$or" | "$nor", Bson::Array(parts)) => {

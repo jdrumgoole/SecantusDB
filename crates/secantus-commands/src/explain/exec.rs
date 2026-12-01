@@ -13,9 +13,11 @@ use super::node::{num, IndexInfo, IxScan, Node, Stats, WorkCounts};
 use crate::storage::RecordId;
 use bson::{Bson, Document};
 use secantus_core::collation::Collation;
+use secantus_core::fallback::Fallback;
 use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
 use secantus_core::geoorder::FieldBounds;
 use secantus_core::heap::Heap;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// What the stages read: the documents, in storage order.
@@ -48,6 +50,10 @@ pub(crate) struct Env<'a> {
     /// The command's variables, which an `$expr` in a filter reads; `None`
     /// where the filters are known or the caller has none to give.
     pub vars: Option<&'a secantus_core::vars::Vars>,
+    /// Where the first error a filter met on a document is kept, in a trial
+    /// that fails with it (`plan::Trial::fails`). `None`: a filter that
+    /// fails is taken for one that does not match.
+    pub failed: Option<&'a RefCell<Option<Fallback>>>,
 }
 
 impl Env<'_> {
@@ -72,10 +78,27 @@ impl Env<'_> {
                 let none = secantus_core::vars::Vars::new();
                 let vars = self.vars.unwrap_or(&none);
                 secantus_core::query::matches(&self.docs[row], f, vars, self.collation)
-                    .unwrap_or(false)
+                    .unwrap_or_else(|e| {
+                        if let Some(failed) = self.failed.filter(|_| on_document(&e)) {
+                            failed.borrow_mut().get_or_insert(e);
+                        }
+                        false
+                    })
             }
         }
     }
+
+    /// Whether a filter has failed on a document in a trial that fails
+    /// with it.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.is_some_and(|f| f.borrow().is_some())
+    }
+}
+
+/// Whether `e` was raised by a document a filter was run on: not by the
+/// filter itself, nor by an interruption, which the command reports.
+fn on_document(e: &Fallback) -> bool {
+    !e.is_interruption() && e.folded_verdict() == Some(false) && !e.is_bare()
 }
 
 /// The key a hashed index holds for `doc` at `field`: the hash of the
@@ -2007,6 +2030,7 @@ mod clustered_tests {
 
     fn env(docs: &[Document]) -> Env<'_> {
         Env {
+            failed: None,
             docs,
             collation: None,
             skip: 0,

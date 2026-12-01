@@ -12,8 +12,10 @@
 use super::bounds::{intersect, leaf_bounds, union, Ctx, Interval, Tight};
 use super::exec::Env;
 use super::node::{IndexInfo, IxScan, Node, RidRange, Stats};
+use crate::storage::StorageError;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
+use secantus_core::fallback::Fallback;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -236,6 +238,64 @@ pub(crate) struct Trial<'a> {
     /// worse than it allowed: mongod runs it under a CACHED_PLAN stage
     /// (`CachedPlanStage`), which a replanned query's does not keep.
     pub cached_ran: std::cell::Cell<bool>,
+    /// What choosing the plan failed with ([`Failure`]).
+    pub failure: Failure,
+}
+
+/// An error a filter met on a document while the plan was chosen. mongod
+/// fails the command with it before it runs: under `MULTIPLANNER`'s prefix
+/// when its trial of the candidates met it, and as it is when the plan
+/// cache's active plan, run in the trial's place, did (measured 8.2.11,
+/// 2026-12-01, RM-937). Any candidate's error ends the trial, whichever
+/// would have won.
+#[derive(Default)]
+pub(crate) struct Failure {
+    /// Filters that fail are kept here; off, they are taken for filters
+    /// that do not match.
+    pub on: bool,
+    met: RefCell<Option<Fallback>>,
+    cached: std::cell::Cell<bool>,
+}
+
+impl Failure {
+    pub(crate) fn watching(on: bool) -> Failure {
+        Failure {
+            on,
+            ..Default::default()
+        }
+    }
+
+    /// `docs`' environment, whose filters' errors are kept here. What an
+    /// earlier run over fewer documents met is forgotten: over too few, a
+    /// plan reads documents out of turn (`over_reach`).
+    fn env<'a>(&'a self, docs: &'a Docs) -> Env<'a> {
+        *self.met.borrow_mut() = None;
+        Env {
+            failed: self.on.then_some(&self.met),
+            ..docs.env()
+        }
+    }
+
+    fn is_met(&self) -> bool {
+        self.met.borrow().is_some()
+    }
+
+    /// The command's error, when one was met.
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        let met = self.met.borrow();
+        let Some((code, message)) = met.as_ref().and_then(Fallback::as_mongo) else {
+            return Ok(());
+        };
+        let prefix = if self.cached.get() {
+            ""
+        } else {
+            crate::near::MULTIPLANNER
+        };
+        Err(StorageError::Planner {
+            code,
+            errmsg: format!("{prefix}{message}"),
+        })
+    }
 }
 
 /// What the plan cache holds for a query, as the planner asks it.
@@ -507,6 +567,7 @@ impl Docs<'_> {
             query: None,
             clustered: self.clustered,
             vars: self.vars,
+            failed: None,
         }
     }
 }
@@ -2860,7 +2921,8 @@ fn tried(
     filter: Option<Document>,
 ) -> Option<Access> {
     let mut found = candidates(parts, q, catalog, cluster, filter);
-    if found.len() < 2 {
+    // A branch of an `$or` whose trial failed ended the planning.
+    if found.len() < 2 || trial.failure.is_met() {
         return None;
     }
     let plans: Vec<Node> = found.iter().map(|(a, _)| wrap(a.clone(), q)).collect();
@@ -2882,18 +2944,25 @@ fn tried(
                 let fits = l.branch
                     || l.trusted
                     || over_reach(trial.whole, &[&plans[at]], |docs| {
+                        let _engine = secantus_core::sbe::enter(q.sbe);
                         let within = if q.sbe {
                             super::trial::within_reads
                         } else {
                             super::trial::within
                         };
-                        match within(&plans[at], &docs.env(), trial_need(q), works * 10) {
+                        let env = trial.failure.env(docs);
+                        match within(&plans[at], &env, trial_need(q), works * 10) {
                             Some((fits, used)) => Some((Some(fits), used)),
                             None => Some((None, 0)),
                         }
                     })
                     .flatten()
                         != Some(false);
+                // It failed: the entry stays as it was.
+                if trial.failure.is_met() {
+                    trial.failure.cached.set(true);
+                    return None;
+                }
                 if fits {
                     trial.ranked.borrow_mut().clear();
                     trial.cached_ran.set(!l.branch && !l.trusted);
@@ -2927,7 +2996,11 @@ fn tried(
             return Some(found);
         }
     }
-    let Some((at, outcome)) = pick(plans.clone(), q, trial) else {
+    let picked = pick(plans.clone(), q, trial);
+    if trial.failure.is_met() {
+        return None;
+    }
+    let Some((at, outcome)) = picked else {
         // The collection is not to hand to run the trial over.
         return shortcut(&mut found);
     };
@@ -2990,10 +3063,17 @@ fn tried_by(
     // 8.2.11: `skip: 1, limit: 2` ends the trial at two documents).
     let outcome = over_reach(trial.whole, &all, |docs| {
         let total = docs.total.unwrap_or(0);
-        let outcome = super::trial::run(&plans, &docs.env(), need, total, group)?;
+        // mongod tries its candidates in the classic engine, whichever
+        // engine then runs the winner.
+        let _engine = secantus_core::sbe::enter(false);
+        let env = trial.failure.env(docs);
+        let outcome = super::trial::run(&plans, &env, need, total, group)?;
         let works = outcome.works;
         Some((outcome, works))
     })?;
+    if trial.failure.is_met() {
+        return None;
+    }
     super::multi_planner::record(plans.len(), outcome.works, outcome.stopped, began.elapsed());
     // The best score, mongod's tie-breaking bonuses included; between
     // plans those leave equal, the first.
