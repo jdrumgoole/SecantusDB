@@ -120,6 +120,24 @@ def no_timed_yields(mongod: Any) -> Iterator[None]:
 
 
 @contextlib.contextmanager
+def no_timed_yields_on(*clients: Any) -> Iterator[None]:
+    """`no_timed_yields` on each of `clients`, this server among them: for a
+    test that compares the stages' `saveState` / `restoreState`, which a
+    timed yield moves. On CI (run 46640820465, mongod 8.2.12) a contested
+    count of 40 documents yielded once on mongod, one `saveState` and
+    `restoreState` on every stage, and not on this server."""
+    was = [
+        c.admin.command("setParameter", 1, internalQueryExecYieldPeriodMS=86_400_000)["was"]
+        for c in clients
+    ]
+    try:
+        yield
+    finally:
+        for c, period in zip(clients, was, strict=True):
+            c.admin.command("setParameter", 1, internalQueryExecYieldPeriodMS=period)
+
+
+@contextlib.contextmanager
 def no_timed_batches(client: Any) -> Iterator[None]:
     """A server whose batched deletes end a batch by its documents and bytes
     only. mongod also ends one that has deleted for

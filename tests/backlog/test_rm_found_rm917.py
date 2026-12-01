@@ -6,9 +6,21 @@ Every answer is mongod's own, read live (8.2.11, 2026-12-01).
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
+
+from tests.backlog.opdebug import no_timed_yields_on
+
+
+@pytest.fixture(autouse=True)
+def _no_timed_yields(rust_mongo: Any, mongod: Any) -> Iterator[None]:
+    """Both servers with their executors' time-based yields off, so the
+    stages' `saveState` / `restoreState` are the commands' own."""
+    with no_timed_yields_on(rust_mongo, mongod):
+        yield
+
 
 _SET = {"$set": {"q": 1}}
 _COUNTS = ("works", "advanced", "needTime", "saveState", "restoreState", "isEOF")

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.backlog.opdebug import no_timed_yields_on
 from tests.mongod_live.conftest import same
 
 _COUNTERS = (
@@ -53,6 +54,14 @@ _READS: list[tuple[str, dict]] = [
     ("c", {"x": 3, "y": {"$gt": 5}, "z": 7}),
     ("missing", {"x": 3}),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _no_timed_yields(rust_mongo: Any, mongod: Any) -> Iterator[None]:
+    """Both servers with their executors' time-based yields off, so the
+    stages' `saveState` / `restoreState` are the commands' own."""
+    with no_timed_yields_on(rust_mongo, mongod):
+        yield
 
 
 def _commands() -> Iterator[dict]:
