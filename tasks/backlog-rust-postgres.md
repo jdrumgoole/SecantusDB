@@ -3869,7 +3869,9 @@ rolls back.
       table ix rename to iy` (an index) work, `select * from ix` is 42809
       `"ix" is an index`, and `lock table ix` is 42809 `cannot lock
       relation "ix"`. Here each is 42P01, or 42809 for the composite's
-      LIKE. (A composite's `COMMENT ON COLUMN` is RP-1370.)
+      LIKE. `comment on column ix.a` of an index is 42809 `cannot set
+      comment on relation "ix"` there and 42P01 here (not in the gap
+      test).
       Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
       Backlog-ID: RP-1668
 - [ ] **A `pg_catalog.`-qualified missing relation loses its schema.**
@@ -3944,7 +3946,8 @@ rolls back.
       Backlog-ID: RP-1658
 - [ ] **`COMMENT ON TABLE` of a system catalog is 42P01.** `comment on table
       pg_class is 'x'` is `COMMENT` on PostgreSQL 15.20; here it is
-      `relation "pg_class" does not exist` at 18.
+      `relation "pg_class" does not exist` at 18. `comment on column
+      pg_class.relname` is the same (not in the gap test).
       Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
       Backlog-ID: RP-1659
 
@@ -3953,13 +3956,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1219.py`.
 
-- [ ] **`COMMENT ON COLUMN` of a composite type's attribute is 42P01.**
-      `create type c as (a int); comment on column c.a is 'x'` is
-      `COMMENT` on PostgreSQL 15.20 (a composite type is a relation of
-      relkind `c`, and `col_description` then reads it back); here it is
-      42P01 `relation "c" does not exist` at position 19.
-      Verify: tests/backlog/test_rp_found_rp1219.py::test_comment_on_composite_column
-      Backlog-ID: RP-1370
 - [ ] **A notice the planner raises is sent after the executor's.** With
       `public` off the path, `drop table if exists pt, s.nosuch` (and
       `drop type if exists c, s.nosuch`) sends `table "pt" does not
@@ -3970,6 +3966,55 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       queue, so an analysis-time notice (RP-011's, RP-1219's) comes last.
       Verify: tests/backlog/test_rp_found_rp1219.py::test_drop_if_exists_notices_in_order
       Backlog-ID: RP-1371
+
+## Found while working RP-1370 (2026-12-01)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1370.py`.
+
+- [ ] **A composite type and its relation share one oid.** After `create
+      type c as (a int)`, `pg_type.typrelid = pg_type.oid` is true here;
+      on PostgreSQL 15.20 the relation draws its own oid, before the
+      type's, as a table's does (RP-205). So `col_description` of the
+      type's oid answers the attribute's comment here, and NULL there.
+      `Statement::CreateComposite` mints one; `composite_relid` already
+      reads a `relid`.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
+      Backlog-ID: RP-1693
+- [ ] **`COMMENT ON COLUMN`'s missing column does not name the relation as
+      written, and a system column is missing.** `comment on column s.t.z
+      is 'x'` is 42703 `column "z" of relation "s.t" does not exist` on
+      PostgreSQL 15.20 (`NameListToString`, so `public.t` too, and for a
+      composite type or a sequence); here it is `relation "t"`, by
+      `unqualify_error`. `comment on column t.ctid is 'x'` of a table is
+      `COMMENT` there and 42703 here.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_comment_on_column_name_as_written
+      Backlog-ID: RP-1694
+- [ ] **A view's, materialized view's or sequence's comment is kept by its
+      name.** After `comment on view v is 'old'`, `drop view v` and a new
+      `create view v`, `obj_description('v'::regclass)` is `old` here and
+      NULL on PostgreSQL 15.20; a dropped materialized view's is on a new
+      table of its name too, and `alter view v rename to w` loses it
+      (`old` there). A sequence's is never read back: `relation_oids_of`,
+      which resolves the names in `COMMENT_COLLECTION`, lists none.
+      PostgreSQL keeps each by the relation's oid (`pg_description`), and
+      deletes it with the relation; an index's comment is kept so here
+      (RP-923). A user-defined type's (RP-1399) is in the same collection.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_sequence_comment_is_read_back, tests/backlog/test_rp_found_rp1370.py::test_comment_follows_its_relation
+      Backlog-ID: RP-1695
+- [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
+      `create type pg_temp.c as (a int)`, `'pg_temp.c'::regclass` is 42P01
+      `relation "pg_temp.c" does not exist` and `to_regclass('pg_temp.c')`
+      is NULL; PostgreSQL 15.20 finds it by each. `'c'::regclass` works
+      here, as does `pg_temp.t` of a table.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_temp_composite_regclass
+      Backlog-ID: RP-1696
+- [ ] **A system catalog has no system columns.** `select count(xmin) > 0
+      from pg_type` (or of `pg_class` or `pg_description`, or `ctid`) is
+      42703 `column "xmin" does not exist`; on PostgreSQL 15.20 a catalog
+      is a table with them.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_catalog_system_columns
+      Backlog-ID: RP-1697
 
 ## Found while working RP-1369 (2026-12-01)
 
@@ -5722,9 +5767,14 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       PostgreSQL 15.20 prints `e` (`format_type_be`).
       Verify: tests/backlog/test_rp_found_rp1222.py::test_function_arguments_print_visible_type_bare
       Backlog-ID: RP-1398
-- [ ] **A comment on a type outside `public` is not read back.** After
+- [ ] **A comment on a user-defined type is not read back.** After
       `comment on type s.e is 'hi'`, `obj_description('s.e'::regtype,
-      'pg_type')` is NULL; PostgreSQL 15.20 answers `hi`.
+      'pg_type')` is NULL, for an enum or a composite type and in `public`
+      too; PostgreSQL 15.20 answers `hi`. `comment on type nosuch is 'x'`
+      is `COMMENT` here and 42704 `type "nosuch" does not exist` there
+      (not in the gap test). `COMMENT_COLLECTION` keys the comment by the
+      type's name, which neither a rename nor a drop moves; an enum's or a
+      composite's catalog document can hold it, as a domain's does.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_comment_on_a_schema_type_is_read_back
       Backlog-ID: RP-1399
 - [ ] **A shell type on a non-public path is missing to `regtype`.** With

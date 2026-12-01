@@ -21791,22 +21791,58 @@ impl PgHandler {
                 .ok_or_else(|| missing_relation(&name))?;
             Ok((name, def))
         };
+        // `get_relation_by_qualified_name`: the relation is of the kind the
+        // statement names. A composite type is RP-1682's.
+        let check_kind = |name: &str, right: drop_kind::RelKind| -> PgWireResult<()> {
+            match self.relation_kind(name)? {
+                Some(kind) if kind != right && kind != drop_kind::RelKind::CompositeType => {
+                    let bare = secantus_pgplan::schemas::split_key(name).1;
+                    Err(Self::user_error("42809", right.nota_msg(&bare)))
+                }
+                _ => Ok(()),
+            }
+        };
         match kind {
             "table" => {
+                // A sequence has a definition here too: written back as a
+                // table's, it made a table of its name (RP-1691).
+                check_kind(&Self::comment_relation(names), drop_kind::RelKind::Table)?;
                 let (name, mut def) = table_of(names)?;
                 def.set_comment(comment);
                 self.rewrite_catalog(&name, &def)
             }
             "column" => {
                 let (col, rel) = names.split_last().expect("a column name");
+                // `get_object_address_attribute` looks the column up by
+                // name, outside any expression: no position (RP-1692).
+                let missing_column = |name: &str| {
+                    secantus_pgplan::set_error_unpositioned();
+                    Self::user_error(
+                        "42703",
+                        format!("column \"{col}\" of relation \"{name}\" does not exist"),
+                    )
+                };
+                let name = Self::comment_relation(rel);
+                if let Some(doc) = self.composite_type_doc(&name)? {
+                    return self
+                        .comment_on_attribute(&name, doc, col, comment)?
+                        .ok_or_else(|| missing_column(&name));
+                }
                 let (name, mut def) = table_of(rel)?;
                 let Some(c) = def.columns.iter_mut().find(|c| c.name == *col) else {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42703".into(),
-                        format!("column \"{col}\" of relation \"{name}\" does not exist"),
-                    ))));
+                    return Err(missing_column(&name));
                 };
+                // `CommentObject` checks the kind after the column is found.
+                if self.relation_kind(&name)? == Some(drop_kind::RelKind::Sequence) {
+                    let bare = secantus_pgplan::schemas::split_key(&name).1;
+                    let mut info = ErrorInfo::new(
+                        "ERROR".into(),
+                        "42809".into(), // wrong_object_type
+                        format!("cannot set comment on relation \"{bare}\""),
+                    );
+                    info.detail = Some(drop_kind::RelKind::Sequence.not_supported_detail());
+                    return Err(PgWireError::UserError(Box::new(info)));
+                }
                 match comment {
                     Some(text) => {
                         c.extra.insert("comment", text);
@@ -22041,6 +22077,12 @@ impl PgHandler {
             }
             _ => {
                 let name = Self::comment_relation(names);
+                match kind {
+                    "view" => check_kind(&name, drop_kind::RelKind::View)?,
+                    "materialized view" => check_kind(&name, drop_kind::RelKind::MatView)?,
+                    "sequence" => check_kind(&name, drop_kind::RelKind::Sequence)?,
+                    _ => {}
+                }
                 if kind == "view" && !self.views()?.iter().any(|(n, _)| *n == name) {
                     return Err(missing_relation(&name));
                 }
@@ -24405,6 +24447,14 @@ impl PgHandler {
         for d in self.type_catalog_docs(Self::DOMAIN_COLLECTION)?.iter() {
             if let (Ok(c), Some(oid)) = (d.get_str("comment"), d.get("oid").and_then(bson_i64)) {
                 tail.push((oid, 0, c.to_string()));
+            }
+        }
+        // A composite type's attributes, under its relation's oid (RP-1370).
+        for d in comps.iter() {
+            if let Some(relid) = Self::composite_relid(d) {
+                tail.extend(
+                    composite_alter::attribute_comments(d).map(|(attnum, c)| (relid, attnum, c)),
+                );
             }
         }
         tail.extend(
@@ -34222,6 +34272,7 @@ impl PgHandler {
             Statement::GrantRole { .. } => vec![Self::ROLE_MEMBER_COLLECTION.to_string()],
             Statement::Comment { .. } => vec![
                 CATALOG_COLLECTION.to_string(),
+                Self::COMPOSITE_COLLECTION.to_string(),
                 Self::INDEX_COMMENT_COLLECTION.to_string(),
                 Self::BUILTIN_PROC_COMMENT_COLLECTION.to_string(),
                 Self::COMMENT_COLLECTION.to_string(),
