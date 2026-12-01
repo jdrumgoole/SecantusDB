@@ -828,8 +828,8 @@ pub fn host_info(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         system.insert("numCpuSockets", n);
     }
     system.insert("cpuArch", host.machine.clone());
-    system.insert("numaEnabled", false);
-    system.insert("numNumaNodes", 1_i32);
+    system.insert("numaEnabled", host.numa_nodes > 0);
+    system.insert("numNumaNodes", host.numa_nodes.max(1));
     Ok(doc! {
         "system": system,
         "os": {"type": host.os_type, "name": host.os_name, "version": host.os_version},

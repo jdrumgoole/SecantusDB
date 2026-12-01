@@ -157,7 +157,7 @@ impl StorageAdapter {
     }
 
     pub fn new(inner: Arc<WtStorage>) -> Self {
-        let cache_mb = secantus_storage::spill::cache_mb(secantus_commands::mem_size_mb());
+        let cache_mb = secantus_storage::spill::cache_mb(secantus_commands::mem_limit_mb());
         let spill = Arc::new(if inner.in_memory() || inner.home().is_empty() {
             secantus_storage::spill::SpillEngine::temporary(cache_mb)
         } else {

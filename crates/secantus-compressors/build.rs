@@ -116,6 +116,11 @@ fn main() {
         // requires a CPU with them.
         b.flag("-msse4.2");
     }
+    if target_os == "linux" && target_arch == "aarch64" {
+        // mongo's Linux arm64 config.h turns on the NEON CRC32 path, whose
+        // instructions GCC's default armv8-a leaves off (RM-921).
+        b.flag("-march=armv8-a+crc");
+    }
     if b.get_compiler().is_like_msvc() {
         b.flag_if_supported("/wd4018");
     } else {

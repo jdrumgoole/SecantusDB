@@ -1777,10 +1777,19 @@ Still different:
       mongod lists each resource and its actions. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_connection_status_lists_a_users_privileges
       Backlog-ID: RM-925
-- [ ] **`hostInfo.extra` is missing fields.** On Linux it is empty; on macOS
-      it lacks `scheduler` (mongod 8.2.11 says `edge`). (Split from RM-040.)
+- [ ] **`hostInfo.extra` lacks `scheduler` on macOS.** mongod 8.2.11 says
+      `edge`. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_host_info_extra_fields
       Backlog-ID: RM-926
+- **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
+  uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
+  `/proc/self/mountinfo` line does not match mongod's pattern (a private
+  mount, with no optional field, or an option with a space), mongod adds
+  its record anyway, the numbers never set. Measured on 8.2.11, Ubuntu
+  24.04 x86_64: one entry with every string empty, `major` 5, `minor` 0 and
+  a `mountId` that differed on every start (721225776, -457801888,
+  -1567626192). There is no value to match. Every other entry is mongod's
+  (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
 - [ ] **`$indexStats` counts the `explain` planner's index, not the trial's
       winner.** Where several indexes could serve, mongod's trial may pick
       another: `find({a: 1, b: 6})` counts `b_1` on mongod, `a_1` here. (Split
