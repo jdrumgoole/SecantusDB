@@ -375,10 +375,11 @@ def test_a_violation_names_its_schema_and_constraint_apart(
         conn.execute(f"drop schema {schema} cascade")
 
 
-@pytest.mark.backlog("RP-1563")
+@pytest.mark.backlog_fixed("RP-1563")
 def test_like_resolves_a_schema(conn: psycopg.Connection) -> None:
     """LIKE finds a table in another schema, qualified or on the
-    `search_path`. Here both are 42P01."""
+    `search_path`. Both were 42P01 here until RP-1363's change to how a
+    statement resolves the table it names (1718fa087)."""
     schema = f"rp1563_{uuid.uuid4().hex[:8]}"
     conn.execute(f"create schema {schema}")
     try:

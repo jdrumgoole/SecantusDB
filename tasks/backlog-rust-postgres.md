@@ -3613,13 +3613,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1340.py::test_an_expression_key_is_printed_pretty
       Backlog-ID: RP-1560
 
-- [ ] **CREATE TABLE (LIKE) finds no table outside `public`.** With
-      `create schema s1; set search_path to s1` and `p` there, `create
-      table l (like p)` and `(like s1.p)` are 42P01 `relation "p" does not
-      exist`; 15.20 runs both. An INSERT resolves both spellings. MERGE has
-      the same answer (RP-1460), perhaps from the same cause (not traced).
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_like_resolves_a_schema
-      Backlog-ID: RP-1563
 
 ## Found while working RP-1070 (2026-11-29)
 
@@ -4459,15 +4452,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
       Found while working RP-1232.
       Verify: tests/backlog/test_rp_found_rp860.py::test_an_indirect_write_locks_the_table_it_writes
       Backlog-ID: RP-1459
-- [ ] **MERGE does not find a target table outside `public`.** `merge into
-      z.d using z.src on d.a = src.a when not matched then insert values
-      (src.a)` is `MERGE 1` on PostgreSQL 15.20 (a private cluster) and
-      42P01 `relation "d" does not exist` here. With `search_path` set to
-      `z` the unqualified form is 42P01 too, while an INSERT finds the
-      table.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_merge_finds_a_target_in_any_schema
-      Backlog-ID: RP-1460
 
 ## Found while working RP-751 (2026-11-10)
 
