@@ -2057,13 +2057,42 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **A `$type` in an `$or` branch over a multikey index has no FETCH in
-      its branch.** With arrays in `a`, for `{$or: [{a: 3, b: {$type:
-      "int"}}, {c: 5}], e: null}` over `a_1_b_1`, `a_1`, `c_1` and `b_1`,
-      mongod 8.2.11 puts a FETCH over the `a_1_b_1` scan; this server puts
-      none. Not measured outside an `$or`. Found 2026-11-30 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_a_type_in_a_branch_over_a_multikey_index_is_fetched
-      Backlog-ID: RM-909
+- [ ] **A single-field sparse index's `$exists: true` is rechecked when the
+      index is multikey.** mongod 8.2.11 takes the bounds as exact: no FETCH
+      filter, and a
+      `COUNT_SCAN` for a count. Do not change the tightness alone: over a
+      sparse multikey `a.b_1` this server's scan examines 18 keys of 16
+      documents where mongod's examines 6 of 5, and only the recheck keeps
+      the count at 5. Those extra keys come first (whether they are stored
+      or only derived was not traced). `plan::use_index` and
+      `bounds::leaf_bounds` (`$exists`) decide it. Found 2026-12-01 working
+      RM-909.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
+      Backlog-ID: RM-993
+- [ ] **A count of null over a multikey index fetches its documents.** For
+      `{a: null}` over a multikey `a_1` or `a_1_b_1`, mongod 8.2.11
+      counts with a `COUNT_SCAN`, and for `{a: {$in: [null, 3]}}` with an
+      IXSCAN and no FETCH; this server fetches and rechecks. The counts
+      agree. `bounds::eq_bounds` is exact only for a field that is not
+      multikey. The probe's dotted `a.b_1` showed no difference for these
+      queries, so the rule is not simply to drop that check. Found
+      2026-12-01 working RM-909.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_count_of_null_over_a_multikey_index_fetches_nothing
+      Backlog-ID: RM-994
+- [ ] **A count over empty bounds reports one key examined.** For a count of
+      `{a: {$gte: 99, $lt: 5}}` over `a_1_b_1`, mongod 8.2.11
+      reports `totalKeysExamined: 0` and this server 1, both over an
+      IXSCAN with `a: []`. Found 2026-12-01 working RM-909.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_count_over_empty_bounds_examines_no_key
+      Backlog-ID: RM-995
+- [ ] **A count over a descending, then a range-bounded field examines one key
+      more than mongod's.** For a count of `{a: {$gte: 3}, b: {$lt: 5}}` over
+      `{a: -1, b: 1}`,
+      mongod 8.2.11 examines 107 keys and this server 108, over the same
+      IXSCAN bounds; over `a_1_b_1` both examine 107. Not traced. Found
+      2026-12-01 working RM-909.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_descending_scan_examines_mongods_keys
+      Backlog-ID: RM-996
 - [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
       mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
       null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod

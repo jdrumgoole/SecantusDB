@@ -223,10 +223,10 @@ def test_a_pushed_inexact_clause_is_rechecked_in_its_branch(rust_mongo: Any, mon
     assert _shapes(rust_mongo, PUSHED_INDEXES, q) == want
 
 
-@pytest.mark.backlog("RM-909")
+@pytest.mark.backlog_fixed("RM-909")
 def test_a_type_in_a_branch_over_a_multikey_index_is_fetched(rust_mongo: Any, mongod: Any) -> None:
     """With arrays in `a`, mongod 8.2.11 puts a FETCH over the branch's
-    `a_1_b_1` scan for `b: {$type: "int"}`; this server puts none there."""
+    `a_1_b_1` scan for `b: {$type: "int"}`; this server put none there."""
     q = {"$or": [{"a": 3, "b": {"$type": "int"}}, {"c": 5}], "e": None}
     want = _shapes(mongod, BRANCH_INDEXES, q, "a")
     assert len(want) == 1
