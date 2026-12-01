@@ -2691,19 +2691,64 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_hash_memory_of_a_join_sorted_on_its_hashed_side
       Backlog-ID: RP-1676
 
-- [ ] **A join to a security barrier view keeps its Subquery Scan.**
-      `explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a
-      = e.a` (`kvs` the view `select * from k` marked `security_barrier`)
-      prints `Hash Left Join` with no `Hash Cond` over `Subquery Scan on
-      kvs`; a private PostgreSQL 15.20 cluster prints `Hash Right Join`,
-      `Hash Cond: (k.a = e.a)`, over `Seq Scan on k` and a hashed `e`.
-      The view is not pulled up (`is_simple_subquery`), but its Subquery
-      Scan, whose target list only passes `k`'s columns through, is
-      removed by `set_plan_references` (`trivial_subqueryscan`), and the
-      subquery's own path is costed as `k`'s. The rows are right. Found
-      while working RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a security barrier view scans its table]
-      Backlog-ID: RP-1326
+- [ ] **A join to a security barrier view is planned with its table in
+      place only for some shapes.** Since RP-1326 `barrier_join_of`
+      (`barrier_view.rs`) takes an inner, LEFT or RIGHT join of one table
+      and the view on one equality of columns of one type, its select list
+      bare columns and constants, its WHERE only on the table's other
+      columns. Any other query keeps the plan it had: no join condition,
+      mostly unpriced, over a Subquery Scan that PostgreSQL removes or a
+      scan named `k kvs`. A private PostgreSQL 15.20 cluster's plans are
+      in the gap tests: (1) a FULL join, `JOIN ... USING` or a third
+      table; (2) a Sort, a LIMIT or an aggregate above the join; (3) an
+      expression in the select list, or VERBOSE's lists; (4) a WHERE
+      constant on the join column, or a qual of the view's own column,
+      each pushed into the subquery where its operator is leakproof
+      (`subquery_push_qual`); (5) the view read under its table's own
+      name (`kvs k`), where the table's scan is `k k_1`. A `=` on the key
+      in the view's own WHERE, a WHERE on the nullable side and ANALYZE
+      (which runs the statement as written) are left too. Found while
+      working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a sort over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a join using to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an on qual of a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read under its table's name], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a join to a security barrier view]
+      Backlog-ID: RP-1703
+
+- [ ] **A security barrier view read alone is an unpriced Subquery
+      Scan.** `explain select * from kvs` (`kvs` the view `select * from
+      k` marked `security_barrier`) prints `Subquery Scan on kvs` over
+      `Seq Scan on k`, all zeros; a private PostgreSQL 15.20 cluster
+      prints `Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)`, the
+      trivial scan removed. `select a from kvs` keeps it, `(cost=0.00..
+      25.00 rows=1000 width=4)` over a scan 36 wide (the unread `b` is a
+      NULL), and `where a = 3`, whose operator is leakproof, is pushed
+      into the subquery as `Index Cond: (a = 3)`. Found while working
+      RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read alone in part], tests/backlog/test_rp_explain_costs.py::test_plan[a leakproof qual is pushed into a security barrier view]
+      Backlog-ID: RP-1704
+
+- [ ] **A join of two very small tables on two equalities is a Hash
+      Join.** `explain select o.c, o2.c from o join o o2 on o2.a = o.a and
+      o2.c = o.c` (`o` one analysed row) prints an unpriced `Hash Join`
+      on both; a private PostgreSQL 15.20 cluster prints a `Nested Loop`
+      with both in its `Join Filter`. The same holds beside an inequality
+      (`and o2.c < o.c`), which PostgreSQL lists first. `hash_join_of`
+      declines where a nested loop comes within the fuzz factor of the
+      hash and merge paths beside further clauses or a join filter. Found
+      while working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop of two one-row tables on two equalities]
+      Backlog-ID: RP-1705
+
+- [ ] **EXPLAIN never prints a parallel plan.** `explain select big.b,
+      w.b from big join w on w.a = big.a` (20,000 analysed rows each, 600
+      and 900 bytes of text) prints a serial Hash Join, `(cost=3660.00..
+      12750.00 rows=20000 width=1508)`; a private PostgreSQL 15.20
+      cluster at its defaults prints `Gather  (cost=2931.71..7662.69
+      rows=20000 width=1508)`, `Workers Planned: 1`, over a Parallel Hash
+      Join of two Parallel Seq Scans. With
+      `max_parallel_workers_per_gather = 0` it prints the serial plan.
+      Partial paths (`create_partial_paths`, `generate_gather_paths`) are
+      not modelled. Found while working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join of two large tables is parallel]
+      Backlog-ID: RP-1706
 
 - [ ] **An outer join's ON constant on its nullable side is never an
       index condition.** `explain (costs off) select e.b, u.b from e left

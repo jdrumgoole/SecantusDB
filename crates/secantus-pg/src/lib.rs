@@ -49025,6 +49025,14 @@ impl PgHandler {
                 }) {
                     return self.execute_statement((**joined).clone(), max_rows);
                 }
+                // A join to a `security_barrier` view, its table standing
+                // for its subquery where that prices (RP-1326).
+                if let Some(b) = &options.barrier_join {
+                    let _side = scan_estimate::explain_barrier_side(&b.side);
+                    if self.barrier_join_priced(&b.joined) {
+                        return self.execute_statement((*b.joined).clone(), max_rows);
+                    }
+                }
                 // Only the CTEs this statement's trees draw (RP-1158).
                 drop(explain::take_cte_plans());
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
@@ -51546,6 +51554,9 @@ impl PgHandler {
                 if !ctes.is_empty() {
                     ctes.append(&mut tree.init_plans);
                     tree.init_plans = ctes;
+                }
+                if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
+                    explain::draw_barrier_scan(&mut tree, &side, scan);
                 }
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {

@@ -2771,6 +2771,7 @@ impl PgHandler {
             if let Some((ops, ty)) = &p.key_expr {
                 key_is_expression(&mut h, f64::from(*ops), ty);
             }
+            barrier_stand_in(&p.alias, &mut h);
             Some(h)
         };
         // `hash_join_of` prices at most `MORE_HASH_CLAUSES` further
@@ -2815,6 +2816,30 @@ impl PgHandler {
         )?;
         est.2 .3 += target_width;
         Some(est)
+    }
+
+    /// Whether `joined`, the EXPLAIN of a join with a `security_barrier`
+    /// view's table in its place, is a plain join the two-table estimates
+    /// price with that table as the view's subquery (RP-1326). Read while
+    /// [`explain_barrier_side`] holds.
+    pub(crate) fn barrier_join_priced(&self, joined: &secantus_pgplan::Statement) -> bool {
+        use secantus_pgplan::Statement;
+        let Statement::Explain { inner, options } = joined else {
+            return false;
+        };
+        let Statement::Select(sel) = inner.as_ref() else {
+            return false;
+        };
+        !options.dummy_relation
+            && options.one_time_false == 0
+            && options.nullable_gate.is_none()
+            && options.init_plans.is_empty()
+            && Self::left_anti_key(sel).is_none()
+            && self
+                .hash_join_estimate(sel)
+                .or_else(|| self.join_select_hash_estimate(sel))
+                .is_some()
+            && priced_barrier_side().is_some()
     }
 
     /// `reconsider_outer_join_clauses` for a LEFT join of `a`, its
@@ -5311,6 +5336,7 @@ impl PgHandler {
             }
             let mut h = self.hash_side(table, &filter, &field, &read, &above)?;
             self.mark_key_only(&mut h, read.iter().all(|f| *f == field));
+            barrier_stand_in(alias, &mut h);
             Some(h)
         };
         // A self-join's two sides share a table; their aliases differ.
@@ -10334,6 +10360,69 @@ pub(crate) fn explain_removed_reads(
         };
     });
     RemovedReadsGuard(())
+}
+
+thread_local! {
+    /// The relation of the EXPLAIN being estimated that stands for a
+    /// `security_barrier` view (RP-1326), and its own scan's estimate once
+    /// it is priced.
+    static EXPLAIN_BARRIER: std::cell::RefCell<
+        Option<(secantus_pgplan::BarrierSide, Option<Estimate>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Holds an EXPLAIN's `security_barrier` side until it is dropped.
+pub(crate) struct BarrierGuard(());
+
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        EXPLAIN_BARRIER.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Make `side` the relation that stands for a `security_barrier` view in
+/// the joins priced until the guard is dropped.
+pub(crate) fn explain_barrier_side(side: &secantus_pgplan::BarrierSide) -> BarrierGuard {
+    EXPLAIN_BARRIER.with(|c| *c.borrow_mut() = Some((side.clone(), None)));
+    BarrierGuard(())
+}
+
+/// The side that stands for a `security_barrier` view, with the estimate
+/// of the scan its subquery is: where a join over it was priced.
+pub(crate) fn priced_barrier_side() -> Option<(secantus_pgplan::BarrierSide, Estimate)> {
+    EXPLAIN_BARRIER.with(|c| {
+        let c = c.borrow();
+        let (side, scan) = c.as_ref()?;
+        Some((side.clone(), (*scan)?))
+    })
+}
+
+/// Where `alias` stands for a `security_barrier` view, `h` as the
+/// subquery's relation (RP-1326): its path `cost_subqueryscan`'s --
+/// PostgreSQL 15 charges `cpu_tuple_cost` a row whether or not
+/// `set_plan_references` then removes the node -- and none of its table's
+/// statistics (`examine_simple_variable`), indexes or unique keys.
+fn barrier_stand_in(alias: &str, h: &mut HashSide) {
+    EXPLAIN_BARRIER.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some((side, scan)) = c.as_mut().filter(|(side, _)| side.alias == alias) else {
+            return;
+        };
+        let (startup, total, rows, width) = h.scan;
+        // What the join does not read is a NULL of its type, as wide as
+        // that type's values are taken to be.
+        let unread: i64 = side.unread.iter().map(|(t, m)| type_width(t, *m)).sum();
+        *scan = Some((startup, total, rows, width + unread));
+        h.scan.1 = total + costsize::CPU_TUPLE_COST * rows;
+        h.tuples = rows;
+        h.rel_rows = rows;
+        h.one_row = false;
+        h.key_only_read = false;
+        h.no_stats = true;
+        let pg_type = h.pg_type.clone();
+        key_is_expression(h, 0.0, &pg_type);
+        h.group_nd = (h.stats.0, h.default_nd);
+    });
 }
 
 /// Whether a removed join's ON reads the joined-row key `key`: its

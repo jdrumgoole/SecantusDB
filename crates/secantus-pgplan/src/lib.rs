@@ -16,6 +16,7 @@ use bson::{doc, Bson, Document};
 pub mod acl;
 mod agg_hoist;
 mod agg_support;
+mod barrier_view;
 pub mod deferred;
 mod distinct_query;
 mod dml_pullup;
@@ -36,6 +37,7 @@ mod set_op_locations;
 mod sublink_join;
 mod subquery_pullup;
 mod using_on;
+pub use barrier_view::{BarrierJoin, BarrierSide};
 pub use domain_scope::{select_output_domains, select_target_domain};
 pub use initplan::{Coercion, InitPlan};
 pub use join_removal::JoinRemoval;
@@ -3995,6 +3997,10 @@ pub struct ExplainOptions {
     /// the plan of the query without it. The server, which knows the
     /// unique indexes, takes the first whose table is.
     pub join_removals: Vec<JoinRemoval>,
+    /// A join to a `security_barrier` view, planned with the view's table
+    /// in its place (RP-1326). The server takes that plan where it prices
+    /// it.
+    pub barrier_join: Option<Box<BarrierJoin>>,
     /// This is the plan of a query with a join removed (RP-1060): the
     /// removed relation stays in the range table, so the keys print
     /// qualified (`show_sort_group_keys`'s `useprefix`).
@@ -13074,6 +13080,7 @@ fn plan_explain_statement(
         function_scan_where: None,
         semi_join: None,
         join_removals: Vec::new(),
+        barrier_join: None,
         joins_removed: join_removal::joins_removed(),
         removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
@@ -13245,6 +13252,25 @@ fn plan_explain_statement(
                 fixed: c.fixed,
                 removed: Box::new(removed),
             });
+        }
+    }
+    // A join to a `security_barrier` view, which is never pulled up: its
+    // table stands for its subquery's path (RP-1326). Under ANALYZE the
+    // statement runs as written, and VERBOSE's lists over such a plan are
+    // not modelled.
+    if !options.analyze && !options.verbose && options.modify_table.is_none() {
+        if let Some((joined, side)) = barrier_view::barrier_join_of(&query, lookup) {
+            let mut alt = e.clone();
+            alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(joined) }));
+            let mut joined = plan_explain(&alt, lookup, params)?;
+            // Its table's unique indexes prove nothing of the view.
+            if let Statement::Explain { options, .. } = &mut joined {
+                options.join_removals.clear();
+            }
+            options.barrier_join = Some(Box::new(BarrierJoin {
+                joined: Box::new(joined),
+                side,
+            }));
         }
     }
     // The WHERE's constants are simplified before anything is planned
@@ -13438,6 +13464,7 @@ fn plan_explain_statement(
             _ => Vec::new(),
         })
     })?;
+    let join_conds = barrier_view::in_from_order(&query, join_conds);
     // Without ANALYZE the statement is planned and not run.
     let inner = if options.analyze {
         plan_node(query, lookup, params)?
