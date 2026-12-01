@@ -5591,6 +5591,8 @@ impl PgHandler {
         key_quals: bool,
         pick: impl Fn(&costsize::Index) -> (bool, bool),
     ) -> Option<KeyIndex> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         let count = self
             .storage
             .count_matching(self.db(), table, &Document::new(), None)
@@ -6045,6 +6047,8 @@ impl PgHandler {
         fields: &[String],
         key: &[String],
     ) -> Option<Estimate> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         if filter.is_empty()
             || !self
                 .shared_table_defs()
@@ -6270,6 +6274,8 @@ impl PgHandler {
         reads: &[String],
         want: &PathWant,
     ) -> Option<UserPath> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         // With no WHERE only an ORDER BY makes an index worth a path
         // (`build_index_paths`' useful pathkeys, RP-1066).
         if filter.is_empty() && inits.is_empty() && want.order.is_empty() {
@@ -7482,6 +7488,8 @@ impl PgHandler {
         expr_quals: &[secantus_pgplan::ExprQual],
         param_quals: &[secantus_pgplan::InitPlan],
     ) -> Option<Estimate> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
         let count = || {
             *counted.get_or_init(|| {
@@ -7592,6 +7600,8 @@ impl PgHandler {
         table: &str,
         filter: &Document,
     ) -> Option<HashMap<String, f64>> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
         let count = || {
             *counted.get_or_init(|| {
@@ -7642,6 +7652,8 @@ impl PgHandler {
         filter: &Document,
         count: &dyn Fn() -> Option<usize>,
     ) -> Option<(f64, Vec<(String, costsize::Qual)>)> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         if filter.is_empty() {
             return Some((1.0, Vec::new()));
         }

@@ -3356,28 +3356,83 @@ test is in `tests/backlog/test_rp_found_rp693.py`.
       Verify: tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
       Backlog-ID: RP-1070
 
-## Found while working RP-693 step 5 (2026-11-29)
+## Found while working RP-1341 (2026-12-01)
 
-Measured on PostgreSQL 15.20 (port 5415) and the Rust server over the
-same statements. The gap tests are in `tests/backlog/test_rp_found_rp693.py`.
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
+Rust server over the same statements. The gap tests are in
+`tests/backlog/test_rp_found_rp1341.py`.
 
-- [ ] **OPEN -- a member of a composite PRIMARY KEY over an unsized
-      `bpchar` loses its blanks.** `create table c (a bpchar, b bpchar,
-      primary key (a, b))`, then `insert into c values ('k', 'a ')`:
-      `octet_length(b)` is 2 on 15.20, 1 here; an `ALTER TABLE ... ADD
-      PRIMARY KEY (a, b)` over rows holding `'k  '` trims them as it moves
-      them into the key. A composite key's members are stored only inside
-      the `_id` subdocument (`_id.<name>`), so the value IS the key, and the
-      key must be trimmed (`bcTruelen`); keeping the value as written needs
-      the written-key layout for a composite: the members in their own
-      fields as written, `_id` derived from them trimmed
-      (`TableDef::derive_bpchar_keys`), as RP-693 step 1 did for one
-      column. A 23505's DETAIL shows the trimmed member for the same reason
-      (`Key (a, b)=(k, a)`, 15.20 `(k  , a)`): the row is trimmed before it
-      is written, so `shown_key` (RP-1340) has no value as written to show,
-      and will need to read the new fields. Keys and comparisons are right.
-      Verify: tests/backlog/test_rp_found_rp693.py::test_a_composite_key_member_keeps_its_blanks
-      Backlog-ID: RP-1341
+- [ ] **A failed ALTER TABLE leaves its rows rewritten.** Outside a
+      transaction block, an ALTER TABLE whose later action fails keeps what
+      its earlier ones did to the rows, while the catalog keeps the old
+      shape. `create table c (a int, b int, v int, primary key (a, b))`
+      with two rows of `v = 3`, then `alter table c drop constraint c_pkey,
+      add primary key (v)`: 23505 on both, but here `a` and `b` then read
+      NULL in every row and a duplicate key is admitted; 15.20 changes
+      nothing. This loses data. Each `apply_alter_rows` rewrite is atomic
+      on its own (`replace_table_rows`), the statement is not. The fix runs
+      the whole statement as one transaction, as a block does; the pending
+      catalog entries (`note_uncommitted`), the heap and B-tree models and
+      the write-conflict retry have to follow its rollback. Other
+      multi-write DDL has the same shape (not measured).
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_failed_alter_table_leaves_the_rows_alone
+      Backlog-ID: RP-1579
+
+- [ ] **ON UPDATE CASCADE into a column of the child's PRIMARY KEY is
+      XX000.** With `ch (x int references p on update cascade, n int,
+      primary key (x, n))`, updating the parent's key re-keys the child's
+      row on 15.20, and goes on to the tables that reference `ch`. Here it
+      is `Performing an update on the path '_id.x' would modify the
+      immutable field '_id'` and nothing changes (an int key, composite or
+      not, and a `bpchar` one). `apply_referential_action`'s `reset` writes
+      the key with `update_rows`; it needs `rekey_rows`, and then
+      `check_referencing_updates` on the child's old and new rows. The
+      action runs BEFORE the parent's row is written, so a key that
+      references itself, or two tables that reference each other, would
+      recurse without end: the order of the writes has to be PostgreSQL's
+      (the row first, then the triggers).
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_cascade_reaches_a_child_primary_key_column
+      Backlog-ID: RP-1580
+
+- [ ] **A parent key changed only in its trailing blanks fires no ON UPDATE
+      action.** `update p set a = 'k    '` over a `bpchar` key holding
+      `'k  '` cascades the new value to the child on 15.20, and under ON
+      UPDATE RESTRICT is 23503: `ri_KeysEqual` compares the parent's key
+      bytewise. Here `check_referencing_updates` compares the trimmed keys
+      and stops. NO ACTION must still pass, as the new key still matches
+      the child (`ri_Check_Pk_Match`). Do the item above first: a cascade
+      into a child's key column would turn from a no-op into its XX000.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_parent_key_changed_only_in_its_blanks_cascades, tests/backlog/test_rp_found_rp1341.py::test_a_restricted_key_changed_only_in_its_blanks_is_refused
+      Backlog-ID: RP-1581
+
+- [ ] **MERGE's WHEN MATCHED misses a `bpchar` row whose blanks differ.**
+      `merge into c using d on c.a = d.a when matched then update ...` over
+      `'m'` and `'m  '` is `MERGE 1` on 15.20 and changes nothing here, on
+      a plain column and on a single-column key; the same join in a SELECT
+      or an UPDATE ... FROM matches. A composite key whose blanks differ
+      was matched (one case measured). The cause is not traced.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_merge_updates_a_row_matched_without_its_blanks
+      Backlog-ID: RP-1582
+
+- [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
+      blanks.** `create table c ("x.y" bpchar, b bpchar, primary key
+      ("x.y", b))` keeps `b`'s blanks and not `"x.y"`'s; 15.20 keeps both.
+      Such a name cannot be a field a filter addresses, so the column is
+      stored only in its key field, trimmed
+      (`Column::takes_written_bpchar_key`), and renaming a key column to
+      such a name drops its values' blanks. It needs a field name of its
+      own, apart from the column's. The DETAIL of its 23505 also prints
+      `x.y` where 15.20 prints `"x.y"`.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks
+      Backlog-ID: RP-1583
+
+- [ ] **pg_get_constraintdef leaves out a PRIMARY KEY's INCLUDE.** Over
+      `primary key (a) include (v)`, in CREATE TABLE or ALTER TABLE, it is
+      `PRIMARY KEY (a) INCLUDE (v)` on 15.20 and `PRIMARY KEY (a)` here.
+      The columns an ALTER TABLE records are in `pk_include`, which the
+      constraint's text does not read; CREATE TABLE's were not traced.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_primary_keys_definition_prints_its_include
+      Backlog-ID: RP-1585
 
 ## Found while working RP-1340 (2026-12-01)
 

@@ -58,6 +58,69 @@ impl PgHandler {
         Ok(())
     }
 
+    /// RENAME COLUMN reaches `def`'s own constraints. PostgreSQL's hold
+    /// attnums (`conkey`, `confkey`, `indkey`), so each follows the rename;
+    /// the ones kept here are names. One left behind named no column, and a
+    /// FOREIGN KEY whose column is not found is not checked.
+    pub(crate) fn rename_column_in_constraints(def: &mut TableDef, old: &str, new: &str) {
+        let rename = |columns: &mut Vec<String>| {
+            for c in columns.iter_mut().filter(|c| *c == old) {
+                *c = new.to_string();
+            }
+        };
+        for u in &mut def.unique_constraints {
+            rename(&mut u.columns);
+        }
+        for fk in &mut def.foreign_keys {
+            rename(&mut fk.columns);
+        }
+        for key in ["pk_column_order", "pk_include"] {
+            if let Ok(columns) = def.extra.get_array_mut(key) {
+                for c in columns.iter_mut().filter(|c| c.as_str() == Some(old)) {
+                    *c = Bson::String(new.to_string());
+                }
+            }
+        }
+        let table = def.name.clone();
+        Self::rename_referenced_column(def, &table, old, new);
+    }
+
+    /// The FOREIGN KEYs of `def` that reference column `old` of `table`
+    /// reference it as `new`; whether any did.
+    fn rename_referenced_column(def: &mut TableDef, table: &str, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        for fk in def.foreign_keys.iter_mut().filter(|f| f.ref_table == table) {
+            for c in fk.ref_columns.iter_mut().filter(|c| *c == old) {
+                *c = new.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The other tables' FOREIGN KEYs that reference column `old` of
+    /// `table` follow its rename.
+    pub(crate) fn rename_column_in_references(
+        &self,
+        table: &str,
+        old: &str,
+        new: &str,
+    ) -> PgWireResult<()> {
+        let defs: Vec<TableDef> = self
+            .shared_table_defs()?
+            .iter()
+            .filter(|d| d.name != table)
+            .filter(|d| d.foreign_keys.iter().any(|f| f.ref_table == table))
+            .map(|d| TableDef::clone(d))
+            .collect();
+        for mut def in defs {
+            if Self::rename_referenced_column(&mut def, table, old, new) {
+                self.rewrite_catalog(&def.name.clone(), &def)?;
+            }
+        }
+        Ok(())
+    }
+
     /// RENAME COLUMN reaches the table's indexes. PostgreSQL's index holds
     /// the column's attnum, so its keys, expressions and predicate follow
     /// the rename; the ones kept here are SQL text, and each that names the
@@ -1088,7 +1151,7 @@ fn bson_names_field(filter: &Bson, field: &str) -> bool {
 }
 
 /// A storage filter with its path `from` renamed to `to`.
-fn rename_field_in_bson(filter: Bson, from: &str, to: &str) -> Bson {
+pub(crate) fn rename_field_in_bson(filter: Bson, from: &str, to: &str) -> Bson {
     match filter {
         Bson::Document(d) => Bson::Document(
             d.into_iter()

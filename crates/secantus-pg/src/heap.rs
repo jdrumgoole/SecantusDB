@@ -636,7 +636,7 @@ fn observe_delete(_db: &str, coll: &str, blob: &[u8]) {
     let Some(ctid) = ctid_of(&doc) else {
         return;
     };
-    let id = doc.get("_id").cloned().unwrap_or(Bson::Null);
+    let id = crate::row_id(&doc);
     let def = DELETE_DEFS.with(|d| d.borrow().get(coll).cloned());
     let ssi = crate::serializable::SSI_CAPTURE
         .with(std::cell::Cell::get)
@@ -1059,12 +1059,7 @@ impl PgHandler {
                     let len = tuple_len(def, new) as u32;
                     let old = old.as_ref().map(|o| {
                         let hot = indexed.iter().all(|f| o.get(f) == new.get(f));
-                        (
-                            ctid_of(o),
-                            tuple_len(def, o) as u32,
-                            hot,
-                            o.get("_id").cloned().unwrap_or(Bson::Null),
-                        )
+                        (ctid_of(o), tuple_len(def, o) as u32, hot, crate::row_id(o))
                     });
                     Version { old, len }
                 })
@@ -1346,7 +1341,7 @@ impl PgHandler {
                 .iter()
                 .filter_map(|raw| {
                     let d = crate::decode_doc(raw).ok()?;
-                    Some((d.get("_id")?.to_string(), ctid_of(&d)?))
+                    Some((crate::stored_row_id(&d)?.to_string(), ctid_of(&d)?))
                 })
                 .collect()
         };
@@ -1403,7 +1398,7 @@ impl PgHandler {
                 .iter()
                 .filter_map(|raw| {
                     let d = crate::decode_doc(raw).ok()?;
-                    Some((d.get("_id")?.to_string(), ctid_of(&d)?))
+                    Some((crate::stored_row_id(&d)?.to_string(), ctid_of(&d)?))
                 })
                 .collect()
         };
@@ -1468,7 +1463,7 @@ impl PgHandler {
                 .iter()
                 .filter_map(|raw| {
                     let d = crate::decode_doc(raw).ok()?;
-                    Some((d.get("_id")?.to_string(), ctid_of(&d)?))
+                    Some((crate::stored_row_id(&d)?.to_string(), ctid_of(&d)?))
                 })
                 .collect()
         };

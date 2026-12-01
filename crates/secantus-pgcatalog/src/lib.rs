@@ -57,6 +57,11 @@ pub fn field_for(column: &str, pk: bool) -> String {
 /// The `Column::extra` key of a column's declared array dimensions.
 pub const ATTNDIMS_KEY: &str = "attndims";
 
+/// `Column::extra`'s key for the `_id.<name>` a composite key's
+/// written-`bpchar` member is keyed by (`Column::key_field`); absent for a
+/// single-column key, which is `_id`.
+pub const KEY_FIELD_KEY: &str = "key_field";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub name: String,
@@ -182,21 +187,66 @@ impl Column {
         }
     }
 
-    /// Whether this column is a single-column `bpchar` PRIMARY KEY whose row
-    /// keeps the value as written under the column's own name, while `_id`
-    /// holds it with its trailing blanks trimmed -- the key `bpchareq` /
-    /// `bcTruelen` compare (Joe, 2026-11-18; RP-693). A table created
-    /// before that layout keeps the value in `_id`, trimmed.
+    /// Whether this column is a `bpchar` PRIMARY KEY column whose row keeps
+    /// the value as written under the column's own name, while its key field
+    /// (`key_field`: `_id`, or `_id.<name>` in a composite key) holds it with
+    /// its trailing blanks trimmed -- the key `bpchareq` / `bcTruelen`
+    /// compare (Joe, 2026-11-18; RP-693, and RP-1341 for a composite key).
+    /// A table created before that layout keeps the value in its key field,
+    /// trimmed.
     pub fn is_written_bpchar_key(&self) -> bool {
         self.pk && self.field_override.as_deref() == Some(self.name.as_str())
     }
 
+    /// The field a PRIMARY KEY column is KEYED by: `_id`, or a composite
+    /// key's `_id.<name>`. It is the column's own `field` but for a
+    /// written-`bpchar` key (`is_written_bpchar_key`), whose own field holds
+    /// the value as written.
+    pub fn key_field(&self) -> String {
+        if self.is_written_bpchar_key() {
+            self.extra
+                .get_str(KEY_FIELD_KEY)
+                .unwrap_or("_id")
+                .to_string()
+        } else {
+            self.field()
+        }
+    }
+
+    /// Key this column by `key` (`_id`, or a composite key's `_id.<name>`)
+    /// as a PRIMARY KEY column: an unsized `bpchar` takes the
+    /// written-`bpchar` layout, any other column is stored in `key` itself.
+    pub fn set_key_field(&mut self, key: &str) {
+        self.extra.remove(KEY_FIELD_KEY);
+        self.field_override = if self.takes_written_bpchar_key() {
+            if key != "_id" {
+                self.extra.insert(KEY_FIELD_KEY, key);
+            }
+            Some(self.name.clone())
+        } else {
+            (key != "_id").then(|| key.to_string())
+        };
+    }
+
+    /// Store this column in a field of its own again: it left the key.
+    pub fn clear_key_field(&mut self) {
+        self.extra.remove(KEY_FIELD_KEY);
+        self.field_override = None;
+    }
+
+    /// Whether `field` holds this column's value: its own field, or the one
+    /// a written-`bpchar` key is keyed by.
+    pub fn is_stored_at(&self, field: &str) -> bool {
+        self.field() == field || (self.is_written_bpchar_key() && self.key_field() == field)
+    }
+
     /// Whether this column's cells hold an unsized `bpchar` value as written,
     /// trailing blanks and all (`bpcharin` at typmod -1 drops none; RP-693
-    /// step 5): any unsized `bpchar` column but a member of a COMPOSITE key
-    /// or a key kept in `_id` (an ALTER TABLE-added one), whose stored value
-    /// IS the key, trimmed. Every index over such a column keys it trimmed
-    /// (`bcTruelen`): `_id` for a written-`bpchar` key
+    /// step 5): any unsized `bpchar` column but a key column of a table
+    /// created before the written layout, or one whose name cannot take it
+    /// (`takes_written_bpchar_key`), whose stored value IS the key, trimmed.
+    /// Every index over such a column keys it trimmed (`bcTruelen`):
+    /// `key_field` for a written-`bpchar` key
     /// (`is_written_bpchar_key`), an expression index for a UNIQUE or a
     /// CREATE INDEX. A store this server can open (format 14) was written
     /// after RP-693 step 2 made a UNIQUE that expression index; a plain
@@ -206,17 +256,13 @@ impl Column {
         self.pg_type == "bpchar" && self.typmod <= 4 && (!self.pk || self.is_written_bpchar_key())
     }
 
-    /// Whether this column is one member of a COMPOSITE primary key, stored
-    /// at `_id.<name>`.
+    /// Whether this column is one member of a COMPOSITE primary key, keyed
+    /// by `_id.<name>`.
     pub fn is_composite_key_member(&self) -> bool {
-        self.pk
-            && self
-                .field_override
-                .as_deref()
-                .is_some_and(|f| f.starts_with("_id."))
+        self.pk && self.field_override.is_some() && self.key_field().starts_with("_id.")
     }
 
-    /// Whether a new single-column PRIMARY KEY over this column takes the
+    /// Whether a new PRIMARY KEY column like this one takes the
     /// written-`bpchar` layout (`is_written_bpchar_key`): an unsized
     /// `bpchar`, whose value is not padded back on the way out, under a name
     /// a filter can address as a path.
@@ -663,16 +709,22 @@ impl TableDef {
         self.columns.iter().any(|c| c.pk && c.pg_type == "bpchar")
     }
 
+    /// Whether `derive_bpchar_keys` may change a row of this table: it has a
+    /// `bpchar` PRIMARY KEY column, or a composite key to put in order.
+    pub fn has_derived_key(&self) -> bool {
+        self.has_bpchar_key() || self.columns.iter().any(Column::is_composite_key_member)
+    }
+
     /// Key `row` (keyed by stored field, a composite key flattened to
     /// `_id.<name>`) by `bpchar`'s comparison, which ignores trailing blanks
     /// (`bpchareq` / `bcTruelen`; RP-693): a written-`bpchar` key column
-    /// (`Column::is_written_bpchar_key`) sets `_id` from its value as
-    /// written, trimmed; every other `bpchar` key column -- a `char(n)`, a
-    /// composite key's member, or an unsized key of a table created before
-    /// that layout -- is stored trimmed, and its key field is trimmed in
-    /// place, whatever path built the row (COPY's did not). A row without
-    /// the column's field is left alone: an UPDATE's SET list names only
-    /// what it changes.
+    /// (`Column::is_written_bpchar_key`) sets its key field from its value
+    /// as written, trimmed; every other `bpchar` key column -- a `char(n)`,
+    /// or an unsized key of a table created before that layout -- is stored
+    /// trimmed, and its key field is trimmed in place, whatever path built
+    /// the row (COPY's did not). A row without the column's field is left
+    /// alone: an UPDATE's SET list names only what it changes. A composite
+    /// key's fields are left in table-column order (`canonical_key_order`).
     pub fn derive_bpchar_keys(&self, d: &mut Document) {
         let trim = |v: &Bson| match v {
             Bson::String(s) => Bson::String(s.trim_end_matches(' ').to_string()),
@@ -686,7 +738,7 @@ impl TableDef {
             if c.is_written_bpchar_key() {
                 if let Some(v) = d.get(&c.name) {
                     let key = trim(v);
-                    d.insert("_id", key);
+                    d.insert(c.key_field(), key);
                 }
             } else {
                 let f = c.field();
@@ -694,6 +746,20 @@ impl TableDef {
                     let key = trim(v);
                     d.insert(f, key);
                 }
+            }
+        }
+        self.canonical_key_order(d);
+    }
+
+    /// Put a composite primary key's `_id.<name>` fields in TABLE-column
+    /// order, so the `_id` subdocument they become on write is the same
+    /// document however the statement listed its columns: two that differ
+    /// only in field order are different keys.
+    pub fn canonical_key_order(&self, d: &mut Document) {
+        for c in self.columns.iter().filter(|c| c.is_composite_key_member()) {
+            let f = c.key_field();
+            if let Some(v) = d.remove(&f) {
+                d.insert(f, v);
             }
         }
     }
@@ -1038,6 +1104,30 @@ mod bpchar_key_tests {
         def.derive_bpchar_keys(&mut d);
         assert_eq!(d, doc! { "_id.a": "w", "_id.b": 1 });
         assert!(def.columns[0].is_composite_key_member());
+    }
+
+    #[test]
+    fn a_composite_members_key_field_round_trips_and_is_derived_in_order() {
+        // RP-1341: each member keeps its value, `_id.<name>` is it trimmed,
+        // in table-column order however the row was built.
+        let mut a = Column::new("a", "bpchar", true);
+        a.set_key_field("_id.a");
+        let mut b = Column::new("b", "int4", true);
+        b.set_key_field("_id.b");
+        let a = Column::from_document(&a.to_document()).unwrap();
+        assert!(a.is_written_bpchar_key() && a.is_composite_key_member());
+        assert_eq!((a.field(), a.key_field()), ("a".into(), "_id.a".into()));
+        assert_eq!((b.field(), b.key_field()), ("_id.b".into(), "_id.b".into()));
+        assert!(a.is_stored_at("a") && a.is_stored_at("_id.a") && !a.is_stored_at("_id"));
+        let mut dropped = a.clone();
+        dropped.pk = false;
+        dropped.clear_key_field();
+        assert_eq!(dropped.field(), "a");
+        assert!(dropped.extra.is_empty());
+        let def = TableDef::new("q", vec![a, b]);
+        let mut d = doc! { "_id.b": 1, "a": "w " };
+        def.derive_bpchar_keys(&mut d);
+        assert_eq!(d, doc! { "a": "w ", "_id.a": "w", "_id.b": 1 });
     }
 
     #[test]

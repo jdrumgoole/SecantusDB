@@ -1738,14 +1738,19 @@ fn encode_doc(d: &Document) -> Result<Vec<u8>, bson::ser::Error> {
     }
 }
 
-/// A decoded row's `_id` as stored -- scalar, or the composite key rebuilt.
+/// A decoded row's `_id` as stored -- scalar, or the composite key rebuilt,
+/// which `decode_doc` flattened: reading `_id` off such a row finds nothing,
+/// and whatever did so passed a composite-key table's rows over (RP-1341).
 fn row_id(d: &Document) -> Bson {
-    if let Some(id) = d.get("_id") {
-        return id.clone();
+    stored_row_id(d).unwrap_or(Bson::Null)
+}
+
+/// [`row_id`], `None` for a document that carries no key (a projected row).
+fn stored_row_id(d: &Document) -> Option<Bson> {
+    match d.get("_id") {
+        Some(id) => Some(id.clone()),
+        None => nest_key(d).and_then(|n| n.get("_id").cloned()),
     }
-    nest_key(d)
-        .and_then(|n| n.get("_id").cloned())
-        .unwrap_or(Bson::Null)
 }
 
 /// Add `field = value` to a filter built from stored field names. A column
@@ -1760,14 +1765,14 @@ fn row_id(d: &Document) -> Bson {
 /// written (`Column::keeps_written_bpchar`) is matched with any run of
 /// trailing blanks after it.
 fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bson) {
-    let bpchar = def.columns.iter().find(|c| {
-        c.pg_type == "bpchar"
-            && (c.field() == field || (field == "_id" && c.is_written_bpchar_key()))
-    });
+    let bpchar = def
+        .columns
+        .iter()
+        .find(|c| c.pg_type == "bpchar" && c.is_stored_at(field));
     if let (Some(c), Bson::String(v)) = (bpchar, value) {
         let trimmed = v.trim_end_matches(' ');
         if c.keeps_written_bpchar()
-            && field != "_id"
+            && field == c.field()
             && !secantus_pgplan::is_literal_only_column_field(def, field)
         {
             let pattern = format!("^{} *$", regex::escape(trimmed));
@@ -9177,6 +9182,9 @@ impl PgHandler {
         (rows, trailing_rows): (usize, bool),
         shape: &GroupingShape,
     ) -> Option<Vec<usize>> {
+        let stored = filter;
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         use secantus_pgplan::{costsize, hashagg};
         // The table's size is its whole, which a WHERE does not change.
         let table_count = if filter.is_empty() {
@@ -9546,7 +9554,7 @@ impl PgHandler {
         if measured_where.is_some() {
             let order = scan_order.borrow().clone();
             let (arrival, trailing) =
-                self.heap_arrival(table, filter, key_cols, keys, order.as_deref())?;
+                self.heap_arrival(table, stored, key_cols, keys, order.as_deref())?;
             let reordered: Vec<Vec<Option<Bson>>> =
                 arrival.iter().map(|&g| kept_keys[g].clone()).collect();
             let order = hashagg::hash_agg_order(&reordered, &types, groups, trailing)?;
@@ -9826,6 +9834,8 @@ impl PgHandler {
         filter: &Document,
         column_equalities: usize,
     ) -> Option<secantus_pgplan::joincost::JoinSide> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         use secantus_pgplan::{costsize, hashagg, joincost};
         let count = self
             .storage
@@ -10017,6 +10027,8 @@ impl PgHandler {
         keys: &[(usize, String, u32, f64, secantus_pgplan::joincost::MemoKey)],
         order_col: Option<(usize, String)>,
     ) -> Option<Vec<(secantus_pgplan::joincost::InPath, Option<String>, bool)>> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         use secantus_pgplan::costsize;
         use secantus_pgplan::joincost::InPath;
         let count = self
@@ -11242,6 +11254,43 @@ impl PgHandler {
             .unwrap_or(32)
     }
 
+    /// `filter` as the cost model names its columns, each by its own
+    /// field (as statistics, indexes and select lists do): a composite
+    /// key's written-`bpchar` member is filtered by its key field
+    /// (`expr_where::rewrite`; RP-1341). For pricing ONLY -- the column's
+    /// own field holds the blanks the filter's constants have lost, so a
+    /// scan of it would miss rows.
+    fn planner_filter<'a>(
+        &self,
+        table: &str,
+        filter: &'a Document,
+    ) -> std::borrow::Cow<'a, Document> {
+        use std::borrow::Cow;
+        if filter.is_empty() {
+            return Cow::Borrowed(filter);
+        }
+        let Some(def) = self.lookup_ref(table) else {
+            return Cow::Borrowed(filter);
+        };
+        let mut out = Cow::Borrowed(filter);
+        for c in def
+            .columns
+            .iter()
+            .filter(|c| c.is_written_bpchar_key() && c.is_composite_key_member())
+        {
+            let renamed = renames::rename_field_in_bson(
+                Bson::Document(out.into_owned()),
+                &c.key_field(),
+                &c.field(),
+            );
+            let Bson::Document(renamed) = renamed else {
+                return Cow::Borrowed(filter);
+            };
+            out = Cow::Owned(renamed);
+        }
+        out
+    }
+
     fn cost_indexes(
         &self,
         table: &str,
@@ -11728,12 +11777,12 @@ impl PgHandler {
                         );
                     }
                     let id = if sel.sub.is_some() {
-                        d.get(LOCK_ROW_ID)
+                        d.get(LOCK_ROW_ID).cloned()
                     } else {
-                        d.get("_id")
+                        stored_row_id(d)
                     };
                     if let Some(id) = id {
-                        out.insert(LOCK_ROW_ID, id.clone());
+                        out.insert(LOCK_ROW_ID, id);
                     }
                     Ok(out)
                 })
@@ -18899,7 +18948,7 @@ impl PgHandler {
                 .columns
                 .iter()
                 .filter(|c| c.pk)
-                .map(|c| (c.field(), false))
+                .map(|c| (c.key_field(), false))
                 .collect());
         }
         let stored = self
@@ -30059,10 +30108,10 @@ impl PgHandler {
         };
         let mut key = Document::new();
         for column in &columns {
-            // A written-`bpchar` key arbitrates on its trimmed `_id`, which
-            // the proposed row carries (RP-693).
+            // A written-`bpchar` key arbitrates on its trimmed key field,
+            // which the proposed row carries (RP-693).
             let field = match def.column(column) {
-                Some(c) if c.is_written_bpchar_key() => "_id".to_string(),
+                Some(c) if c.is_written_bpchar_key() => c.key_field(),
                 _ => def.field_of(column)?,
             };
             key.insert(field.clone(), proposed.get(&field).cloned()?);
@@ -30268,15 +30317,12 @@ impl PgHandler {
                 }
                 continue;
             }
-            // A written-`bpchar` key is `_id`, trimmed, its value as written
-            // under the column's own name (RP-693).
-            let column = def
-                .columns
-                .iter()
-                .find(|c| &c.field() == f || (f == "_id" && c.is_written_bpchar_key()));
+            // A written-`bpchar` key's field holds it trimmed, its value as
+            // written under the column's own name (RP-693).
+            let column = def.columns.iter().find(|c| c.is_stored_at(f));
             let written = column
                 .filter(|c| c.is_written_bpchar_key())
-                .and_then(|c| row.and_then(|row| row.get(&c.name)));
+                .and_then(|c| row.and_then(|row| row.get(c.field())));
             shown.push(show(column, written.or_else(|| key_value.get(f))));
         }
         Ok(shown.join(", "))
@@ -30403,10 +30449,9 @@ impl PgHandler {
             }
         }
         // A COMPOSITE key collides on the whole `_id` subdocument: report its
-        // columns and their values, not `_id`.
-        let composite: Vec<&Column> = def
-            .columns
-            .iter()
+        // columns and their values, not `_id`, in the key's declared order.
+        let composite: Vec<&Column> = secantus_pgplan::ordered_pk_columns(def)
+            .into_iter()
             .filter(|c| c.is_composite_key_member())
             .collect();
         if !composite.is_empty() && key_pattern.keys().any(|f| f == "_id") {
@@ -30414,10 +30459,14 @@ impl PgHandler {
             let mut pattern = Document::new();
             let mut value = Document::new();
             for c in &composite {
-                pattern.insert(c.field(), 1_i32);
-                value.insert(c.field(), id.get(&c.name).cloned().unwrap_or(Bson::Null));
+                // The key's own name for the column: a rename leaves it.
+                let field = c.key_field();
+                let member = field.strip_prefix("_id.").unwrap_or(&field);
+                let v = id.get(member).cloned().unwrap_or(Bson::Null);
+                pattern.insert(field, 1_i32);
+                value.insert(c.key_field(), v);
             }
-            let mut info = self.unique_violation(table, def, &pattern, &value, None, None);
+            let mut info = self.unique_violation(table, def, &pattern, &value, None, row);
             if let PgWireError::UserError(i) = &mut info {
                 let name = pk_constraint_name(def);
                 i.message = format!("duplicate key value violates unique constraint \"{name}\"");
@@ -30431,8 +30480,7 @@ impl PgHandler {
             .map(|f| {
                 def.columns
                     .iter()
-                    // A written-`bpchar` key is `_id`, trimmed (RP-693).
-                    .find(|c| &c.field() == f || (f == "_id" && c.is_written_bpchar_key()))
+                    .find(|c| c.is_stored_at(f))
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| f.clone())
             })
@@ -30550,7 +30598,7 @@ impl PgHandler {
                 let taken = hit.iter().any(|raw| {
                     decode_doc(raw)
                         .ok()
-                        .and_then(|d| d.get("_id").cloned())
+                        .and_then(|d| stored_row_id(&d))
                         .is_none_or(|old| !replacing.contains(&old))
                 });
                 if taken {
@@ -35174,15 +35222,19 @@ impl PgHandler {
                 // base type's value (RP-834).
                 let ty = Self::alter_type_target(pg_type, domain.as_deref());
                 let tz = self.session_timezone();
+                let from = before.field_of(column).unwrap_or_else(|| field.clone());
+                let as_written = def
+                    .column(column)
+                    .is_some_and(secantus_pgcatalog::Column::keeps_written_bpchar);
                 self.rewrite_rows_heap(table, def, move |d| {
                     let v = secantus_pgplan::apply_row_expr(&expr, d).map_err(|e| Self::err(&e))?;
-                    let v = if v == Bson::Null {
-                        v
-                    } else {
-                        secantus_pgplan::cast_value_with_tz(v, &ty, &tz)
-                            .map_err(|e| PgHandler::err(&e))?
+                    let v = match v {
+                        Bson::Null => v,
+                        Bson::String(_) if as_written => v,
+                        v => secantus_pgplan::cast_value_with_tz(v, &ty, &tz)
+                            .map_err(|e| PgHandler::err(&e))?,
                     };
-                    d.insert(field.clone(), v);
+                    Self::move_retyped(def, d, &from, &field, v);
                     Ok(())
                 })
                 .map_err(|e| Self::unique_rebuild_error(e, def))
@@ -35208,10 +35260,34 @@ impl PgHandler {
                     .unwrap_or_default();
                 let stringy = |t: &str| matches!(t, "text" | "varchar");
                 let rewrite = !(stringy(&old_ty) && stringy(&ty));
+                let old = before.user_column(column).cloned();
+                let from = old.as_ref().map_or_else(|| field.clone(), Column::field);
+                let as_written = def
+                    .column(column)
+                    .is_some_and(secantus_pgcatalog::Column::keeps_written_bpchar);
                 let change = move |d: &mut Document| -> PgWireResult<()> {
-                    let Some(v) = d.get(&field).cloned() else {
+                    let Some(v) = d.get(&from).cloned() else {
                         return Ok(());
                     };
+                    // The blanks PostgreSQL's cast reads: `char(n)` is padded
+                    // to its width, `bpchar` to text is `rtrim1`, and text to
+                    // an unsized `bpchar` is binary-coercible (RP-1341).
+                    let v = match (v, &old) {
+                        (Bson::String(t), Some(c)) if c.pg_type == "bpchar" => {
+                            Bson::String(if !as_written {
+                                t.trim_end_matches(' ').to_string()
+                            } else if c.typmod > 4 {
+                                format!("{t:<width$}", width = (c.typmod - 4) as usize)
+                            } else {
+                                t
+                            })
+                        }
+                        (v, _) => v,
+                    };
+                    if as_written && matches!(v, Bson::String(_)) {
+                        Self::move_retyped(def, d, &from, &field, v);
+                        return Ok(());
+                    }
                     if v == Bson::Null {
                         return Ok(());
                     }
@@ -35220,7 +35296,7 @@ impl PgHandler {
                     // each leave the catalog lying about what the rows are.
                     let cast = secantus_pgplan::cast_value_with_tz(v, &ty, &tz)
                         .map_err(|e| PgHandler::err(&e))?;
-                    d.insert(field.clone(), cast);
+                    Self::move_retyped(def, d, &from, &field, cast);
                     Ok(())
                 };
                 if rewrite {
@@ -35606,6 +35682,16 @@ impl PgHandler {
                     single = v;
                 }
             }
+            // Any key fields the row still carries go first: nested back,
+            // they would replace the new key.
+            let stale: Vec<String> = d
+                .keys()
+                .filter(|k| k.starts_with("_id."))
+                .cloned()
+                .collect();
+            for k in stale {
+                d.remove(&k);
+            }
             d.insert(
                 "_id",
                 if composite {
@@ -35795,7 +35881,16 @@ impl PgHandler {
                     });
                 values.push(d.remove(from).or(nested).unwrap_or(Bson::Null));
             }
-            d.remove("_id");
+            // The whole key goes: a written-`bpchar` member's key field is
+            // beside its value, not where the value was read (RP-1341).
+            let old_key: Vec<String> = d
+                .keys()
+                .filter(|k| *k == "_id" || k.starts_with("_id."))
+                .cloned()
+                .collect();
+            for k in old_key {
+                d.remove(&k);
+            }
             for ((_, to), v) in keyed.iter().zip(values) {
                 d.insert(to.clone(), v);
             }
@@ -35847,6 +35942,18 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
         }
         Ok(())
+    }
+
+    /// Store a retyped column's value in row `d`. A key column that becomes
+    /// an unsized `bpchar`, or stops being one, changes fields
+    /// (`Column::set_key_field`): its old one goes, and the key follows the
+    /// new value.
+    fn move_retyped(def: &TableDef, d: &mut Document, from: &str, to: &str, value: Bson) {
+        if from != to {
+            d.remove(from);
+        }
+        d.insert(to, value);
+        def.derive_bpchar_keys(d);
     }
 
     /// Move every row's `from` field to `to`, for a column rename.
@@ -42709,6 +42816,15 @@ impl PgHandler {
                 }
             }
         }
+        // The last of a new row's values: its key, whatever filled the
+        // columns (a DEFAULT, COPY in its own column order), is what the
+        // checks after this and the write both read. `{n, a}` is not the
+        // `_id` `{a, n}` is, and was no duplicate of it (RP-1341).
+        if def.has_derived_key() {
+            for row in rows.iter_mut() {
+                def.derive_bpchar_keys(row);
+            }
+        }
         Ok(())
     }
 
@@ -43535,12 +43651,12 @@ impl PgHandler {
         doc: &Document,
         want: secantus_pgplan::RowLockStrength,
     ) -> PgWireResult<bool> {
-        let Some(id) = doc.get("_id") else {
+        let Some(id) = stored_row_id(doc) else {
             return Ok(false);
         };
         let row = self
             .storage
-            .row_of_id(self.db(), table, id)
+            .row_of_id(self.db(), table, &id)
             .map_err(|e| Self::storage_err("could not find a row", e))?;
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         Ok(row.is_some_and(|r| !row_waits::holders_in_mode(&r, pid, want).is_empty()))
@@ -43559,7 +43675,7 @@ impl PgHandler {
         lock: secantus_pgplan::RowLock,
     ) -> PgWireResult<()> {
         use secantus_pgplan::{RowLockStrength, RowLockWait};
-        let ids: Vec<Bson> = docs.iter().filter_map(|d| d.get("_id").cloned()).collect();
+        let ids: Vec<Bson> = docs.iter().filter_map(stored_row_id).collect();
         if ids.is_empty() {
             return Ok(());
         }
@@ -43620,12 +43736,12 @@ impl PgHandler {
         };
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         for d in docs {
-            let Some(id) = d.get("_id") else {
+            let Some(id) = stored_row_id(d) else {
                 continue;
             };
             let Some(row) = self
                 .storage
-                .row_of_id(self.db(), table, id)
+                .row_of_id(self.db(), table, &id)
                 .map_err(|e| Self::storage_err("could not find a row", e))?
             else {
                 continue;
@@ -44117,10 +44233,7 @@ impl PgHandler {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_mut()
                 {
-                    ids.extend(
-                        docs.iter()
-                            .map(|d| d.get("_id").cloned().unwrap_or(Bson::Null)),
-                    );
+                    ids.extend(docs.iter().map(row_id));
                 }
                 let schema = self.row_schema(&def, &sel.columns, &sel.casts);
                 let tz = self.session_timezone();
@@ -45009,7 +45122,7 @@ impl PgHandler {
             let d = d?;
             if let Some(ids) = &ids {
                 if let Some(buf) = ids.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    buf.push(d.get("_id").cloned().unwrap_or(Bson::Null));
+                    buf.push(row_id(&d));
                 }
             }
             let mut enc = DataRowEncoder::new(schema_ref.clone());
@@ -48437,8 +48550,28 @@ impl PgHandler {
                 let before = self.lookup(&table).unwrap_or_else(|| def.clone());
                 let indexes_before = self.index_model_names(&table);
                 btree::take_rewrote();
+                // `DROP CONSTRAINT t_pkey, ADD PRIMARY KEY (...)` in one
+                // statement: the drop moves the rows to the shape without a
+                // key, which is the shape the new key is built from
+                // (`AT_PASS_DROP` before `AT_PASS_ADD_INDEX`; RP-1341).
+                let mut keyless: Option<TableDef> = None;
                 for action in &effective {
-                    self.apply_alter_rows(&table, &def, action, &before)?;
+                    use secantus_pgplan::AlterTableAction as A;
+                    match action {
+                        A::DropConstraint { name, .. }
+                            if secantus_pgplan::is_pk_constraint(&before, name) =>
+                        {
+                            let mut mid = before.clone();
+                            secantus_pgplan::apply_alter_to_def(&mut mid, action);
+                            self.apply_alter_rows(&table, &mid, action, &before)?;
+                            keyless = Some(mid);
+                        }
+                        A::AddPrimaryKey { .. } => {
+                            let from = keyless.as_ref().unwrap_or(&before);
+                            self.apply_alter_rows(&table, &def, action, from)?;
+                        }
+                        _ => self.apply_alter_rows(&table, &def, action, &before)?,
+                    }
                 }
                 // A column added, dropped or retyped has no `pg_statistic`
                 // row (`RemoveStatistics`).
@@ -48585,10 +48718,12 @@ impl PgHandler {
                         format!("column \"{to}\" of relation \"{table}\" already exists"),
                     ))));
                 }
-                // A PRIMARY KEY column is STORED as `_id` whatever it is
-                // called, so renaming it moves no field -- and renaming any
-                // other column has to move the field the rows carry, or the
-                // catalog would name a field no row has.
+                // A PRIMARY KEY column is STORED in its key field whatever it
+                // is called, so renaming it moves no field, unless it is a
+                // `bpchar` key whose value is kept under its own name
+                // (RP-1341) -- and renaming any other column has to move the
+                // field the rows carry, or the catalog would name a field no
+                // row has.
                 if partition::parent_of(&def).is_some() {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -48599,7 +48734,22 @@ impl PgHandler {
                 // Views reading the column follow the rename.
                 self.rename_column_in_views(&table, &column, &to, None)?;
                 self.move_column_grants(&table, &column, Some(&to))?;
-                if !old.pk {
+                let mut renamed_column = old.clone();
+                renamed_column.name = to.clone();
+                if old.is_written_bpchar_key() {
+                    // A name a filter cannot address keeps no field of its
+                    // own: the value goes back to its key field, trimmed.
+                    renamed_column.set_key_field(&old.key_field());
+                    if renamed_column.is_written_bpchar_key() {
+                        self.rename_row_field(&table, &old.field(), &to)?;
+                    } else {
+                        let gone = old.field();
+                        self.rewrite_rows(&table, move |d| {
+                            d.remove(&gone);
+                            Ok(())
+                        })?;
+                    }
+                } else if !old.pk {
                     self.rename_row_field(&table, &old.field(), &to)?;
                 }
                 // A CHECK keeps naming the column under its new name (RP-939).
@@ -48627,7 +48777,8 @@ impl PgHandler {
                 }
                 Self::rename_partition_key_column(&mut def, &column, &to)?;
                 // So does an index's key, expression and predicate (RP-1054).
-                let moved = (!old.pk).then(|| old.field());
+                let moved =
+                    (!old.pk || renamed_column.is_written_bpchar_key()).then(|| old.field());
                 self.rename_column_in_indexes(
                     &table,
                     &column,
@@ -48636,8 +48787,16 @@ impl PgHandler {
                 )?;
                 if let Some(c) = def.columns.iter_mut().find(|c| c.name == column) {
                     c.name = to.clone();
+                    c.field_override = renamed_column.field_override.clone();
+                    if !renamed_column.is_written_bpchar_key() {
+                        c.extra.remove(secantus_pgcatalog::KEY_FIELD_KEY);
+                    }
                 }
+                // And so do the constraints, its own and the FOREIGN KEYs
+                // that reference it.
+                Self::rename_column_in_constraints(&mut def, &column, &to);
                 self.rewrite_catalog(&table, &def)?;
+                self.rename_column_in_references(&table, &column, &to)?;
                 if partition::is_partitioned(&def) {
                     self.sync_partition_columns(&def, Some((&column, &to)))?;
                 }
@@ -54357,7 +54516,9 @@ impl PgHandler {
             .iter()
             .filter_map(|raw| {
                 let d = decode_doc(raw).ok()?;
-                Some((d.get("_id").cloned()?, d))
+                // `decode_doc` flattens a composite key: `row_id` is the
+                // `_id` stored, where `_id` itself is not there to read.
+                Some((row_id(&d), d))
             })
             .collect();
         let matched = self.update_rows_raw(table, filter, set, unset, None)?;
@@ -54395,13 +54556,13 @@ impl PgHandler {
             .iter()
             .filter_map(|(id, old)| {
                 rows.iter()
-                    .find(|r| r.get("_id") == Some(id))
+                    .find(|r| row_id(r) == *id)
                     .map(|r| (Some(old.clone()), r.clone()))
             })
             .collect();
         self.stamp_updated(table, def, &mut versions)?;
         for (_, row) in &versions {
-            let Some(id) = row.get("_id") else {
+            let Some(id) = stored_row_id(row) else {
                 continue;
             };
             let mut set = Document::new();
@@ -54414,7 +54575,7 @@ impl PgHandler {
                 .update_matching(
                     self.db(),
                     table,
-                    &bson::doc! { "_id": { "$eq": id.clone() } },
+                    &bson::doc! { "_id": { "$eq": id } },
                     &bson::doc! { "$set": set },
                     false,
                     false,
@@ -55043,11 +55204,10 @@ impl PgHandler {
                     key_values_equal(x, v)
                         || (matches!((x, v), (Bson::String(_), Bson::String(_)))
                             && key_values_equal(&trim(x), &trim(v))
-                            && parent.columns.iter().any(|c| {
-                                c.pg_type == "bpchar"
-                                    && (c.field() == *f
-                                        || (f == "_id" && c.is_written_bpchar_key()))
-                            }))
+                            && parent
+                                .columns
+                                .iter()
+                                .any(|c| c.pg_type == "bpchar" && c.is_stored_at(f)))
                 })
             })
         };
@@ -55071,10 +55231,10 @@ impl PgHandler {
         parent: &TableDef,
         fk: &secantus_pgcatalog::ForeignKey,
     ) -> Option<(Vec<String>, Vec<String>)> {
-        // A written-`bpchar` key is matched by its trimmed `_id`: `bpchareq`
-        // ignores the blanks its own field keeps (RP-693).
+        // A written-`bpchar` key is matched by its trimmed key field:
+        // `bpchareq` ignores the blanks its own field keeps (RP-693).
         let key_field = |def: &TableDef, c: &String| match def.column(c) {
-            Some(col) if col.is_written_bpchar_key() => Some("_id".to_string()),
+            Some(col) if col.is_written_bpchar_key() => Some(col.key_field()),
             _ => def.field_of(c),
         };
         let fields: Option<Vec<String>> = fk.columns.iter().map(|c| key_field(child, c)).collect();
@@ -55740,7 +55900,7 @@ impl PgHandler {
                 }
                 // A cascade writes the parent's new value, which a
                 // written-`bpchar` key keeps as written in its own field
-                // where `_id` holds it trimmed (RP-693).
+                // where its key field holds it trimmed (RP-693).
                 let cascaded: Vec<Bson> = new
                     .iter()
                     .zip(&fk.ref_columns)

@@ -676,3 +676,69 @@ def test_a_plain_index_on_an_unsized_bpchar_keys_it_trimmed(
         "  Index Cond: (a = 'k'::bpchar)",
     ]
     assert _rows(c, "select b from ix where a = 'k'") == [(-1,)]
+
+
+# RP-1341: a member of a COMPOSITE key keeps its value as written under its
+# own field, `_id.<name>` holding it trimmed. Measured on 15.20 (2026-12-01).
+
+
+def test_a_composite_key_keeps_its_members_as_written(connection: psycopg.Connection) -> None:
+    c = connection
+    c.execute("create table p (n int, v int, b bpchar, primary key (b, n))")
+    c.execute("insert into p (b, v, n) values ('x ', 1, 1), ('x', 2, 2)")
+    with pytest.raises(psycopg.errors.UniqueViolation) as e:
+        c.execute("insert into p (v, n, b) values (3, 1, 'x   ')")
+    assert e.value.diag.message_detail == "Key (b, n)=(x   , 1) already exists."
+    assert _rows(c, "select v from p where b = 'x  ' and n = 1") == [(1,)]
+    c.execute("insert into p (b, n) values ('x', 1) on conflict (b, n) do update set v = 9")
+    c.execute("update p set b = 'y   ' where n = 2")
+    assert _rows(c, "select n, v, octet_length(b) from p order by n") == [(1, 9, 2), (2, 2, 4)]
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        c.execute("insert into p (b, n) values ('y', 2)")
+
+
+def test_a_composite_key_dropped_and_added_again_loses_nothing(
+    connection: psycopg.Connection,
+) -> None:
+    # A rewrite under the definition before the ALTER put the dropped key's
+    # fields back, and they replaced the next key: `v` read NULL.
+    c = connection
+    c.execute("create table p (a bpchar, b bpchar, v int, primary key (a, b))")
+    c.execute("insert into p values ('k  ', 'x ', 1), ('k', 'y', 2)")
+    c.execute("alter table p drop constraint p_pkey")
+    c.execute("insert into p values ('k', 'x', 3)")
+    c.execute("alter table p add primary key (b, v)")
+    assert _rows(c, "select octet_length(a), octet_length(b), v from p order by v") == [
+        (3, 2, 1),
+        (1, 1, 2),
+        (1, 1, 3),
+    ]
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        c.execute("insert into p values ('z', 'x', 1)")
+
+
+def test_a_composite_key_survives_a_restart_and_a_rename(server: _Server) -> None:
+    with server.connect() as c:
+        c.execute("create table p (a bpchar, b bpchar, primary key (a, b))")
+        c.execute("insert into p values ('k ', 'x  ')")
+        c.execute("alter table p rename column b to z")
+    server.stop()
+    server.start()
+    with server.connect() as c:
+        assert _rows(c, "select octet_length(a), octet_length(z) from p where z = 'x'") == [(2, 3)]
+        with pytest.raises(psycopg.errors.UniqueViolation) as e:
+            c.execute("insert into p values ('k', 'x')")
+        assert e.value.diag.message_detail == "Key (a, z)=(k, x) already exists."
+
+
+def test_an_analysed_composite_key_is_an_index_scan(connection: psycopg.Connection) -> None:
+    c = connection
+    c.execute("create table p (a bpchar, b bpchar, v int, primary key (a, b))")
+    c.execute("insert into p select 'k' || i || ' ', 'x ', i from generate_series(1, 500) i")
+    c.execute("analyze p")
+    q = "select v from p where a = 'k5' and b = 'x'"
+    assert _rows(c, f"explain (costs off) {q}") == [
+        ("Index Scan using p_pkey on p",),
+        ("  Index Cond: ((a = 'k5'::bpchar) AND (b = 'x'::bpchar))",),
+    ]
+    assert _rows(c, q) == [(5,)]

@@ -867,7 +867,7 @@ impl PgHandler {
                         columns
                             .iter()
                             .map(|c| {
-                                let field = def.column(c).map(|col| col.field())?;
+                                let field = def.column(c).map(|col| col.key_field())?;
                                 match d.get(&field) {
                                     None | Some(Bson::Null) => None,
                                     Some(v) => Some(v.clone()),
@@ -890,7 +890,10 @@ impl PgHandler {
                             };
                             let existing: Vec<Vec<Bson>> = stored
                                 .iter()
-                                .filter(|d| !d.get("_id").is_some_and(|id| replacing.contains(id)))
+                                .filter(|d| {
+                                    !crate::stored_row_id(d)
+                                        .is_some_and(|id| replacing.contains(&id))
+                                })
                                 .filter_map(key_of)
                                 .collect();
                             taken.push((p.name.clone(), name.clone(), existing));
@@ -898,8 +901,15 @@ impl PgHandler {
                         }
                     };
                     if taken[slot].2.contains(&key) {
-                        let text: Vec<String> =
-                            key.iter().map(secantus_pgplan::value_text).collect();
+                        // As written: a `bpchar` is compared trimmed.
+                        let text: Vec<String> = columns
+                            .iter()
+                            .zip(&key)
+                            .map(|(c, k)| {
+                                let v = def.column(c).and_then(|col| row.get(col.field()));
+                                secantus_pgplan::value_text(v.unwrap_or(k))
+                            })
+                            .collect();
                         return Err(Self::constraint_error(
                             "23505",
                             format!("duplicate key value violates unique constraint \"{name}\""),
@@ -1296,6 +1306,7 @@ impl PgHandler {
             child.columns = parent.columns.clone();
             if let Some((old, new)) = renamed {
                 Self::rename_partition_key_column(&mut child, old, new)?;
+                Self::rename_column_in_constraints(&mut child, old, new);
                 self.rename_column_in_indexes(&child.name, old, new, None)?;
             }
             self.rewrite_catalog(&child.name.clone(), &child)?;
