@@ -53,6 +53,7 @@ pub fn system_rule_trees(cat: &Catalog) -> Vec<SystemRule> {
                         let ctx = AnalysisContext {
                             catalog: cat,
                             search_path: path.clone(),
+                            temp_namespace: None,
                             allow_system_table_mods: true,
                         };
                         out.push((
@@ -71,6 +72,7 @@ pub fn system_rule_trees(cat: &Catalog) -> Vec<SystemRule> {
                         let ctx = AnalysisContext {
                             catalog: cat,
                             search_path: path.clone(),
+                            temp_namespace: None,
                             allow_system_table_mods: true,
                         };
                         out.push((

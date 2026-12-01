@@ -157,6 +157,18 @@ impl<'a> Analyzer<'a> {
             .as_ref()
             .map_or(rel.name.clone(), |a| a.aliasname.clone());
         let tupdesc = self.relation_tupdesc(relid);
+        // With a column missing from the catalog here, the others' numbers
+        // would be wrong and a reference to it would read as PostgreSQL's
+        // 42703.
+        if tupdesc.len() != rel.natts as usize {
+            return unsupported(format!(
+                "not every column of relation \"{}\" is known",
+                rel.name
+            ));
+        }
+        if self.temp_namespace == Some(rel.nsp) {
+            self.uses_temp = true;
+        }
         let names: Vec<(String, bool)> = tupdesc
             .iter()
             .map(|a| (a.name.clone(), a.dropped))
@@ -193,7 +205,7 @@ impl<'a> Analyzer<'a> {
         } else {
             1
         };
-        let relid = self.range_var_get_relid(rv)?;
+        let relid = self.parser_open_table(rv)?;
         self.add_rte_for_relation_oid(relid, alias, lockmode, rv.inh, in_from_cl)
     }
 
@@ -212,32 +224,6 @@ impl<'a> Analyzer<'a> {
             }
             _ => false,
         })
-    }
-
-    /// `RangeVarGetRelid`.
-    pub fn range_var_get_relid(&self, rv: &pb::RangeVar) -> R<Oid> {
-        if !rv.catalogname.is_empty() && rv.catalogname != self.cat.data.database {
-            return unsupported("cross-database references are not implemented");
-        }
-        if !rv.schemaname.is_empty() {
-            let nsp = self.cat.namespace_oid(&rv.schemaname).ok_or_else(|| {
-                AnalysisError::new(format!("schema \"{}\" does not exist", rv.schemaname))
-            })?;
-            return self
-                .cat
-                .rels_named(&rv.relname)
-                .find(|r| r.nsp == nsp)
-                .map(|r| r.oid)
-                .ok_or_else(|| {
-                    AnalysisError::new(format!("relation \"{}\" does not exist", rv.relname))
-                });
-        }
-        for nsp in &self.path {
-            if let Some(r) = self.cat.rels_named(&rv.relname).find(|r| r.nsp == *nsp) {
-                return Ok(r.oid);
-            }
-        }
-        unsupported(format!("relation \"{}\" does not exist", rv.relname))
     }
 
     /// `addRangeTableEntryForSubquery`.
@@ -741,17 +727,21 @@ impl<'a> Analyzer<'a> {
         location: i32,
     ) -> R<Option<Node>> {
         let ns = self.level_ref(up).namespace[idx].clone();
-        let attnum = self.scan_rte_for_column(up, &ns, colname)?;
+        let attnum = self.scan_rte_for_column(up, &ns, colname, location)?;
         let Some(attnum) = attnum else {
             return Ok(None);
         };
         let var = if attnum > 0 {
             let c = &ns.columns[(attnum - 1) as usize];
             if c.varno == 0 {
-                return unsupported(format!(
-                    "column \"{colname}\" of relation \"{}\" does not exist",
-                    ns.names.aliasname
-                ));
+                return Err(AnalysisError::pg(
+                    "42703",
+                    format!(
+                        "column \"{colname}\" of relation \"{}\" does not exist",
+                        ns.names.aliasname
+                    ),
+                )
+                .at(location));
             }
             Var {
                 varno: c.varno,
@@ -787,12 +777,18 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `scanRTEForColumn`.
-    fn scan_rte_for_column(&self, up: usize, ns: &NsItem, colname: &str) -> R<Option<i32>> {
+    fn scan_rte_for_column(
+        &self,
+        up: usize,
+        ns: &NsItem,
+        colname: &str,
+        location: i32,
+    ) -> R<Option<i32>> {
         let mut result = None;
         for (i, c) in ns.names.colnames.iter().enumerate() {
             if c == colname {
                 if result.is_some() {
-                    return unsupported(format!("column reference \"{colname}\" is ambiguous"));
+                    return Err(ambiguous_column(colname, location));
                 }
                 result = Some(i as i32 + 1);
             }
@@ -840,12 +836,10 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(v) = self.scan_nsitem_for_column(up, idx, colname, location)? {
                     if result.is_some() {
-                        return unsupported(format!("column reference \"{colname}\" is ambiguous"));
+                        return Err(ambiguous_column(colname, location));
                     }
                     let ns = &self.level_ref(up).namespace[idx];
-                    if ns.lateral_only && !ns.lateral_ok {
-                        return unsupported("invalid reference to FROM-clause entry");
-                    }
+                    self.check_lateral_ref_ok(up, ns, location)?;
                     result = Some(v);
                 }
             }
@@ -863,10 +857,11 @@ impl<'a> Analyzer<'a> {
         &self,
         schemaname: Option<&str>,
         refname: &str,
+        location: i32,
     ) -> R<Option<(usize, usize)>> {
         let mut relid = None;
         if let Some(s) = schemaname {
-            let Some(nsp) = self.cat.namespace_oid(s) else {
+            let Some(nsp) = self.namespace_oid(s) else {
                 return Ok(None);
             };
             let Some(r) = self.cat.rels_named(refname).find(|r| r.nsp == nsp) else {
@@ -893,11 +888,17 @@ impl<'a> Analyzer<'a> {
                 };
                 if matched {
                     if result.is_some() {
-                        return unsupported(format!("table reference \"{refname}\" is ambiguous"));
+                        let what = match relid {
+                            Some(relid) => relid.to_string(),
+                            None => format!("\"{refname}\""),
+                        };
+                        return Err(AnalysisError::pg(
+                            "42P09",
+                            format!("table reference {what} is ambiguous"),
+                        )
+                        .at(location));
                     }
-                    if ns.lateral_only && !ns.lateral_ok {
-                        return unsupported("invalid reference to FROM-clause entry");
-                    }
+                    self.check_lateral_ref_ok(up, ns, location)?;
                     result = Some((up, idx));
                 }
             }
@@ -1205,6 +1206,15 @@ pub(crate) struct TupDescAttr {
     pub typmod: i32,
     pub collation: Oid,
     pub dropped: bool,
+}
+
+/// A bare name more than one column answers to.
+fn ambiguous_column(colname: &str, location: i32) -> AnalysisError {
+    AnalysisError::pg(
+        "42702",
+        format!("column reference \"{colname}\" is ambiguous"),
+    )
+    .at(location)
 }
 
 pub(crate) fn convert_alias(a: &pb::Alias) -> Alias {

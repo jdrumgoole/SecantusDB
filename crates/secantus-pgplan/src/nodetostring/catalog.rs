@@ -192,6 +192,8 @@ pub struct RelRow {
     pub kind: char,
     pub reltype: Oid,
     pub reloftype: Oid,
+    /// `relnatts`: how many user columns it has, dropped ones included.
+    pub natts: i32,
 }
 
 #[derive(Clone, Debug)]

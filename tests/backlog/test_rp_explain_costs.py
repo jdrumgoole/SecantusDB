@@ -42,6 +42,17 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and two tables of 500 and of 10 rows a key, where a join on a
+# further equality hashes (RP-1316).
+_REPEATED_KEYS = _ANALYSED + [
+    "create table d (a int, b text)",
+    "insert into d select g % 2, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "create table d5 (a int, b text)",
+    "insert into d5 select g % 100, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze d",
+    "analyze d5",
+]
+
 # Those, and a table with no index, for a join's repeated equalities
 # (RP-1314).
 _REPEATED = _ANALYSED + [
@@ -9045,12 +9056,268 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.20 (found while working RP-1153): an `=`
     # over two tables that is not a column pair is an equivalence class of
     # its own, here the lower join's Join Filter over the same Nested
-    # Loops; Hash Joins over Seq Scans print here.
+    # Loops; Hash Joins over Seq Scans printed here.
     "a three-way comma join's class constant beside an expression equality": (
-        "RP-1316",
+        "RP-1316:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e, k, k k2 "
         "where e.a = k.a and k2.a = e.a and e.a = 3 and e.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # the class's clause names the outer member first, however it was written.
+    "a three-way comma join's class constant beside a reversed equality": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and lower(k.b) = e.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a member over both sides of the join goes before another.
+    "a class constant chain's equality of a member over both sides": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and e.b = k.b || k2.b",
+        [
+            "Nested Loop",
+            "  Join Filter: ((k.b || k2.b) = e.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a constant is the clause's second operand.
+    "a class constant chain's equality with a constant": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and 6 = e.a + k.a",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: ((e.a + k.a) = 6)",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # the WHERE of a chain of ONs alike.
+    "an explicit join chain's class constant beside an expression equality": (
+        "RP-1316:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e join k on e.a = k.a join k k2 on k2.a = e.a where e.a = 3 and e.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (e.b = lower(k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # `order_qual_clauses` puts the cheaper conjunct first; they were in the WHERE's order.
+    "a class constant chain's join filter is ordered by cost": (
+        "RP-1650:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and lower(e.b) <> k.b and e.b <> k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: ((e.b <> k.b) AND (lower(e.b) <> k.b))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a class's clause comes after the join's others, then the cost sorts them.
+    "a class constant chain's equality goes after its other clauses": (
+        "RP-1650:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and e.b = lower(k.b) and lower(e.b) <> k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: ((lower(e.b) <> k.b) AND (e.b = lower(k.b)))",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a second pair of columns is a class of its own; it made the chain Hash Joins.
+    "a class constant chain beside another column equality": (
+        "RP-1651:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and k2.b = e.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (e.b = k2.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # an equality of two members the class already holds adds nothing; it made the chain Hash Joins.
+    "a class constant chain whose class an equality repeats": (
+        "RP-1651:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and k.a = k2.a and e.a = 3",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # over ten rows a side the Hash Join on the clause wins.
+    "a class constant chain whose expression equality hashes": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select d.b "
+        "from d5 d, d5 d2, k where d.a = d2.a and k.a = d.a and d.a = 1 and d.b = lower(d2.b)",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (d.b = lower(d2.b))",
+            "        ->  Seq Scan on d5 d",
+            "              Filter: (a = 1)",
+            "        ->  Hash",
+            "              ->  Seq Scan on d5 d2",
+            "                    Filter: (a = 1)",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = 1)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # over 500 rows it wins in another join order.
+    "a class constant chain hashed below its first table": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select d.b "
+        "from d, k, k k2 where d.a = k.a and k2.a = d.a and d.a = 1 and d.b = lower(k.b)",
+        [
+            "Nested Loop",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 1)",
+            "  ->  Hash Join",
+            "        Hash Cond: (d.b = lower(k.b))",
+            "        ->  Seq Scan on d",
+            "              Filter: (a = 1)",
+            "        ->  Hash",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 1)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # two equalities of one member are one class, which restricts `e`'s scan.
+    "a class constant chain whose equalities share a member": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and lower(e.b) = k.b and upper(e.b) = k.b",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        Join Filter: (lower(e.b) = k.b)",
+            "        ->  Seq Scan on e",
+            "              Filter: ((a = 3) AND (lower(b) = upper(b)))",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # a constant in the other class restricts each member's scan.
+    "a class constant chain whose equality's member is fixed": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select e.b "
+        "from e, k, k k2 where e.a = k.a and k2.a = e.a and e.a = 3 "
+        "and e.b = lower(k.b) and e.b = 'v3'",
+        [
+            "Nested Loop",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on e",
+            "              Filter: ((a = 3) AND (b = 'v3'::text))",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "              Filter: (lower(b) = 'v3'::text)",
+            "  ->  Index Only Scan using k_pkey on k k2",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20, a private cluster (RP-1316):
+    # the ON's equality is the same clause.
+    "a class constant chain with an expression equality in its on": (
+        "RP-1316",
+        _REPEATED_KEYS,
+        "explain (costs off) select e.b "
+        "from e join k on e.a = k.a and e.b = lower(k.b) join k k2 on k2.a = e.a where e.a = 3",
         [
             "Nested Loop",
             "  ->  Nested Loop",

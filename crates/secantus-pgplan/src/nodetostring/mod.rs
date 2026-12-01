@@ -33,6 +33,7 @@ mod datum;
 mod expr;
 mod func;
 mod funcapi;
+mod missing;
 mod nodefuncs;
 pub mod nodes;
 mod oper;

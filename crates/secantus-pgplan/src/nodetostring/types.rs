@@ -16,7 +16,6 @@ impl<'a> Analyzer<'a> {
         let t = match schema {
             Some(s) => {
                 let nsp = self
-                    .cat
                     .namespace_oid(s)
                     .ok_or_else(|| AnalysisError::new(format!("schema \"{s}\" does not exist")))?;
                 self.cat

@@ -49847,14 +49847,19 @@ impl PgHandler {
                 // `generate_base_implied_equalities_const` replaces by each
                 // member's equality to the constant: no join prints them
                 // (RP-1105).
-                let mut class_replaces_where_joins: Option<Vec<String>> = class_takes_where;
+                // Its other conjuncts over more than one table print as
+                // its joins list them (RP-1316).
+                let mut chain_where = None;
                 if let Statement::Select(sel) = stmt {
                     if tree.name == "Hash Join" && !options.analyze {
-                        if let Some(c) = self.chain_class_constant(sel) {
+                        if let Some((c, quals)) = self
+                            .chain_class_constant(sel)
+                            .and_then(|c| c.join_where(&options.join_where).map(|q| (c, q)))
+                        {
                             explain::class_constant_chain(
                                 &mut tree, &c.implied, &c.from, &c.indexes,
                             );
-                            class_replaces_where_joins = c.comma.then(|| c.equality_texts());
+                            chain_where = Some(quals);
                         }
                     }
                 }
@@ -51233,12 +51238,13 @@ impl PgHandler {
                     }
                 }
                 explain::attach_join_conds(&mut tree, &join_conds, &join_cond_splits);
-                if let Some(class) = &class_replaces_where_joins {
-                    // The class's equalities print nowhere; any other
-                    // conjunct over more than one table, never an `=`
-                    // (`chain_class_constant` refuses one), is the Join
-                    // Filter of the lowest join holding its tables
-                    // (RP-1153).
+                if let Some(quals) = &chain_where {
+                    // Each conjunct over more than one table the class
+                    // does not replace is the Join Filter of the lowest
+                    // join holding its tables (RP-1153).
+                    explain::attach_join_where(&mut tree, quals, &index_columns);
+                } else if let Some(class) = &class_takes_where {
+                    // The class's equalities print nowhere (RP-1154).
                     let kept: Vec<_> = options
                         .join_where
                         .iter()

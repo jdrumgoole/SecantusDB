@@ -112,21 +112,13 @@ pub(crate) fn type_input(a: &Analyzer<'_>, t: Oid, s: &str, typmod: i32) -> R<Da
         INTERVALOID => interval_in_typmod(s, typmod),
         1560 | 1562 => bit_in(s, typmod),
         REGCLASSOID => {
-            let oid = if let Ok(n) = s.trim().parse::<u32>() {
+            let oid = if s == "-" {
+                0
+            } else if let Ok(n) = s.trim().parse::<u32>() {
                 n
             } else {
                 let names = parse_qualified_identifier(s)?;
-                let rv = pg_query::protobuf::RangeVar {
-                    schemaname: if names.len() > 1 {
-                        names[names.len() - 2].clone()
-                    } else {
-                        String::new()
-                    },
-                    relname: names.last().cloned().unwrap_or_default(),
-                    inh: true,
-                    ..Default::default()
-                };
-                a.range_var_get_relid(&rv)?
+                a.regclass_in(&names)?
             };
             Ok(byval_i64(i64::from(oid), 4))
         }
@@ -156,8 +148,8 @@ pub(crate) fn type_input(a: &Analyzer<'_>, t: Oid, s: &str, typmod: i32) -> R<Da
                 let names = parse_qualified_identifier(s)?;
                 let (schema, name) = super::func::deconstruct_qualified_name(&names)?;
                 let mut found = cat.procs_named(name).filter(|p| match schema {
-                    Some(sc) => cat.namespace_oid(sc) == Some(p.nsp),
-                    None => a.path.contains(&p.nsp),
+                    Some(sc) => a.namespace_oid(sc) == Some(p.nsp),
+                    None => a.object_path().any(|n| n == p.nsp),
                 });
                 let first = found.next().ok_or_else(|| {
                     AnalysisError::new(format!("function \"{s}\" does not exist"))

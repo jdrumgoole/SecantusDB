@@ -2564,20 +2564,39 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
       Backlog-ID: RP-1617
 
-- [ ] **A comma chain whose class a WHERE constant fixes stays Hash
-      Joins beside an `=` over two tables that is not a column pair.**
-      `explain (costs off) select e.b from e, k, k k2 where e.a = k.a and
-      k2.a = e.a and e.a = 3 and e.b = lower(k.b)` (`e`, `k` analysed,
-      1000 rows) prints Hash Joins over Seq Scans here; PostgreSQL 15.20
-      (the reference on port 5415) prints RP-1105's Nested Loops, `Join
-      Filter: (e.b = lower(k.b))` on the lower join and `Index Cond: (a =
-      3)` on `k` and `k2`. The `=` makes an equivalence class of its own
-      (`process_equivalence`), a join clause the join search can hash or
-      merge on, so `chain_class_constant` takes a conjunct over two tables
-      only when it is no `=` (RP-1153): the plan this one gets is a
-      costed choice between the Nested Loop and a join on the clause.
+- [ ] **A chain whose class a WHERE constant fixes stays Hash Joins beside
+      a further equality a hash join wins, or one its class shares.** Beside
+      an equality of another class (`process_equivalence`) the plan is a
+      costed choice. Where each filtered scan returns one row it is
+      PostgreSQL's Nested Loops since 2026-12-01: no hash or merge join is
+      cheaper and every loop order costs the same, so the first one tried,
+      the written one, is kept (`chain_class_constant`,
+      `ChainConstant::join_where`). Left, all on a private PostgreSQL 15.20
+      cluster (`e`, `k` analysed, 1000 rows; `d` 500 rows a key, `d5` 10):
+      (1) over more rows the join on the clause can win: `select d.b from
+      d5 d, d5 d2, k where d.a = d2.a and k.a = d.a and d.a = 1 and d.b =
+      lower(d2.b)` is a Hash Join on `(d.b = lower(d2.b))` under the Nested
+      Loop to `k`; `from d, k, k k2 ... d.b = lower(k.b)` hashes too, but
+      under a loop whose outer is `k2`; over `d, d d2, k` a Merge Join
+      sorts both sides. This needs a search of the chain's join orders that
+      prices hash and merge joins on the clause (RP-1059 (5)), and a
+      drawing of the order it picks.
+      (2) two equalities of one member are one class, which restricts a
+      scan (`lower(e.b) = k.b and upper(e.b) = k.b`: `e`'s `Filter` gains
+      `(lower(b) = upper(b))`) and picks its best pair of members for each
+      join.
+      (3) a constant in the other class, or in an expression of the fixed
+      one (`e.a = k.a + 0`), restricts each member's scan and leaves no
+      join clause (`e.b = lower(k.b) and e.b = 'v3'`).
+      (4) the same equality in an ON (`join k on e.a = k.a and e.b =
+      lower(k.b)`).
+      Declined too, with no gap test: an operand an index could hold, whose
+      parameterized scan is not weighed; `=` over two types other than the
+      integers or the floats, or of a type not listed in
+      `mergejoinable_pair`; a volatile operand (a clause as written, no
+      class); and `= true` (`simplify_boolean_equality`).
       Found while working RP-1153.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join's class constant beside an expression equality]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose expression equality hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain hashed below its first table], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain whose equality's member is fixed], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain with an expression equality in its on]
       Backlog-ID: RP-1316
 
 - [ ] **A three-table FROM with a comma item is drawn in the order the
@@ -3797,22 +3816,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 `tests/backlog/test_rp_found_rp1217.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **A rule action's missing relation or column is accepted, or
-      misreported.** `create table t1217(x int); create rule r1217 as on
-      insert to t1217 do instead insert into nosuch1217 values (1)` is 42P01
-      `relation "nosuch1217" does not exist` at 64 on PostgreSQL 15.20
-      (`transformRuleStmt` analyses each action, `parserOpenTable`); here
-      it answers `CREATE RULE` and stores a rule whose action cannot run.
-      `create rule r1217 as on select to t1217 do instead select nosuchcol` is
-      42703 `column "nosuchcol" does not exist` at 59 there; here it is
-      the 42P17 `_RETURN` name check that PostgreSQL raises later. The
-      analysis (`nodetostring` `range_var_get_relid`, a column's lookup)
-      returns `unsupported` for a name it cannot find, which
-      `statement_rule_trees` takes as "no trees" and lets the statement go
-      ahead (its catalog snapshot is not trusted to hold every relation),
-      so the fix is to make the analysis catalog complete enough to refuse.
-      Verify: tests/backlog/test_rp_found_rp1217.py::test_rule_action_missing_name_refused
-      Backlog-ID: RP-1361
 - [ ] **A rule on a system catalog is accepted.** `create rule r as on
       insert to pg_class do instead nothing` is 42501 `permission denied:
       "pg_class" is a system catalog` on PostgreSQL 15.20
@@ -6171,3 +6174,66 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       ambiguous one's 42702. The rows are right.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an on equality repeated by its bare name], tests/backlog/test_rp_explain_costs.py::test_plan[an on's bare equality repeated by the where]
       Backlog-ID: RP-1638
+
+## Found while working RP-1361 (2026-12-01)
+
+Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
+`tests/backlog/test_rp_found_rp1361.py`.
+
+- [ ] **A rule action's missing function, type or operator is
+      accepted.** `create rule r as on insert to t do instead select
+      nosuchfn(1)` is 42883 `function nosuchfn(integer) does not exist` at
+      the call on PostgreSQL, with its HINT; `1::nosuchtype` is 42704 and
+      `1 === 2` is 42883, each at its name or operator. Here each answers
+      `CREATE RULE`. The analysis (`nodetostring`'s `func.rs`, `types.rs`,
+      `oper.rs`) still returns `unsupported` for a name it cannot find, so
+      the statement goes ahead; RP-1361 made a missing relation or column
+      refuse. `func_get_detail`'s errors need their DETAIL and HINT
+      (`ParseFuncOrColumn`, `op_error`), and the user rows of `pg_proc`,
+      `pg_type` and `pg_operator` need checking for completeness first (the
+      built-in `pg_proc` rows match but for
+      `binary_upgrade_set_next_attribute_versions`).
+      Verify: tests/backlog/test_rp_found_rp1361.py::test_rule_action_missing_function_type_operator
+      Backlog-ID: RP-1644
+- [ ] **A user table cannot take a system catalog's name.** `create
+      table public.pg_class (zz int)` is `CREATE TABLE` on PostgreSQL (the
+      name is looked up in the schema it is created in); here it is 42P07
+      `relation "pg_class" already exists`.
+      Verify: tests/backlog/test_rp_found_rp1361.py::test_table_named_as_a_catalog
+      Backlog-ID: RP-1645
+- [ ] **WITH RECURSIVE does not see a later item that is not recursive.** `with
+      recursive a1 as (select * from a2), a2 as (select 1 as q) select q
+      from a1` is one row on PostgreSQL, which sorts the items by what they
+      refer to (`makeDependencyGraph`); here it is 42P01 `relation "a2"
+      does not exist`. The analysis already sorts them
+      (`cte_walk::dependency_order`); the planner does not.
+      Verify: tests/backlog/test_rp_found_rp1361.py::test_with_recursive_forward_reference
+      Backlog-ID: RP-1646
+- [ ] **A recursive query's own errors have no position.** A recursive
+      term that changes a column's type (42804) or holds an aggregate
+      (42P19), and an item not of the recursive form (42P19), are
+      positioned on PostgreSQL (at the column, the aggregate and the item's
+      name); here they have none. `recursive_select_refusal` sends the
+      location an analysis error has, so what is missing is `.at(...)` in
+      `analyze_cte_target_list`, `agg_check.rs` and `cte_walk.rs`.
+      Verify: tests/backlog/test_rp_found_rp1361.py::test_recursive_query_errors_positioned
+      Backlog-ID: RP-1647
+- [ ] **An error in a PL/pgSQL block's own DDL may lack its internal
+      query.** `do $$ begin create table t2(x nosuchtype); end $$` reports
+      internal query `create table t2(x nosuchtype)` and internal position
+      19 on PostgreSQL; here the 42704 has neither. A `CREATE RULE`
+      statement's refusal is the same, though one run by `EXECUTE` has
+      both, and so does a `CREATE VIEW` statement's.
+      Verify: tests/backlog/test_rp_found_rp1361.py::test_plpgsql_ddl_error_internal_query
+      Backlog-ID: RP-1648
+- [ ] **A view over a temporary table is made permanent.** `create temp
+      table tt(p int); create view v as select p from tt` makes a temporary
+      view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a
+      NOTICE; `relpersistence` is `t`), and in a named permanent schema is
+      42P16 `cannot create temporary relation in non-temporary schema`.
+      Here it is a permanent view (`p`) that outlives its table. The
+      analysis now records whether a query opened a temporary relation
+      (`Analyzer::uses_temp`), but `CREATE TEMP VIEW` itself is refused
+      (0A000), and needs building first.
+      Verify: tests/backlog/test_rp_found_rp1361.py::test_view_over_temp_table_is_temporary
+      Backlog-ID: RP-1649

@@ -1355,17 +1355,18 @@ pub(crate) fn param_scan(inner: &PlanNode) -> &PlanNode {
 }
 
 /// `(l op r)`'s two operands, split at its comparison operator outside
-/// any parentheses or string literal.
-fn comparison_operands(c: &str) -> Option<(String, String)> {
+/// any parentheses, string literal or quoted identifier.
+pub(crate) fn comparison_operands(c: &str) -> Option<(String, String)> {
     let body = c.strip_prefix('(')?.strip_suffix(')')?;
     let bytes = body.as_bytes();
-    let (mut depth, mut quoted) = (0i32, false);
+    let (mut depth, mut quoted, mut ident) = (0i32, false, false);
     for i in 0..bytes.len() {
         match bytes[i] {
-            b'\'' => quoted = !quoted,
-            b'(' if !quoted => depth += 1,
-            b')' if !quoted => depth -= 1,
-            b' ' if !quoted && depth == 0 => {
+            b'\'' if !ident => quoted = !quoted,
+            b'"' if !quoted => ident = !ident,
+            b'(' if !quoted && !ident => depth += 1,
+            b')' if !quoted && !ident => depth -= 1,
+            b' ' if !quoted && !ident && depth == 0 => {
                 for op in ["<=", ">=", "<>", "<", ">", "="] {
                     let sep = format!(" {op} ");
                     if body[i..].starts_with(&sep) {

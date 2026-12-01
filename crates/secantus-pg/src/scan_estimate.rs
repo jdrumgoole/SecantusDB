@@ -42,19 +42,92 @@ pub(crate) struct ChainConstant {
     /// Each table's scan, by alias: its index and whether index-only,
     /// `None` for the Seq Scan.
     pub indexes: Vec<(String, Option<(String, bool)>)>,
-    /// The joins are a comma join's, their equalities the WHERE's
-    /// conjuncts (RP-1105): the class replaces them, so none prints as a
-    /// join's Join Filter.
-    pub comma: bool,
-    /// Those equalities, each as its two joined keys.
-    pub equalities: Vec<(String, String)>,
+    /// The WHERE's conjuncts over more than one table, in its order.
+    pub spanning: Vec<ChainQual>,
+}
+
+/// A chain's WHERE conjunct over more than one table
+/// ([`ChainConstant::spanning`]).
+#[derive(Debug, PartialEq)]
+pub(crate) struct ChainQual {
+    /// The tables it reads.
+    pub rels: Vec<String>,
+    /// What it costs a row, in operators (`cost_qual_eval`).
+    pub ops: f64,
+    pub kind: ChainQualKind,
+}
+
+/// What PostgreSQL makes of a [`ChainQual`].
+#[derive(Debug, PartialEq)]
+pub(crate) enum ChainQualKind {
+    /// An equality of the class the constant fixes, which
+    /// `generate_base_implied_equalities_const` replaces (RP-1105).
+    Class,
+    /// No mergejoinable equality: a clause of its own, as written
+    /// (RP-1153).
+    Clause,
+    /// An equality of a class of its own (`process_equivalence`), the
+    /// lowest join's clause over its two members, `swap`ped where
+    /// `generate_join_implied_equalities_normal` writes the right operand
+    /// first (RP-1316); `constant` where one is a constant, which is then
+    /// the second.
+    Equality { swap: bool, constant: bool },
 }
 
 impl ChainConstant {
-    /// The comma joins' equalities as EXPLAIN prints a WHERE conjunct,
-    /// in either order: the texts the class replaces (RP-1153).
-    pub(crate) fn equality_texts(&self) -> Vec<String> {
-        equality_texts(&self.equalities)
+    /// `quals`, a SELECT's WHERE as EXPLAIN places it, as the chain's
+    /// plan prints it: the class's equalities gone, another class's
+    /// equality with its members in PostgreSQL's order, and the conjuncts
+    /// over more than one table as a join's Join Filter lists them. A
+    /// join's clauses that are no class's come first, then its classes'
+    /// (`build_joinrel_restrictlist`), and `order_qual_clauses` sorts
+    /// them by cost, ties in that order. `None` where a member is in two
+    /// of the equalities -- one class, with restrictions of its own -- or
+    /// where `quals` are not these conjuncts.
+    pub(crate) fn join_where(
+        &self,
+        quals: &[secantus_pgplan::ruleutils::JoinQual],
+    ) -> Option<Vec<secantus_pgplan::ruleutils::JoinQual>> {
+        let (over, mut out): (Vec<_>, Vec<_>) = quals
+            .iter()
+            .cloned()
+            .partition(|(_, home, _, rels, _)| home.is_none() && rels.len() > 1);
+        if over.len() != self.spanning.len() {
+            return None;
+        }
+        let mut members: Vec<String> = Vec::new();
+        let mut kept = Vec::new();
+        for (mut qual, span) in over.into_iter().zip(&self.spanning) {
+            if qual.3.len() != span.rels.len() || !span.rels.iter().all(|r| qual.3.contains(r)) {
+                return None;
+            }
+            let rank = match span.kind {
+                ChainQualKind::Class => continue,
+                ChainQualKind::Clause => 0,
+                ChainQualKind::Equality { swap, constant } => {
+                    let (l, r) = crate::explain::comparison_operands(&qual.0)?;
+                    if qual.0 != format!("({l} = {r})") {
+                        return None;
+                    }
+                    let (l, r) = if swap { (r, l) } else { (l, r) };
+                    qual.0 = format!("({l} = {r})");
+                    let mine = if constant { vec![l] } else { vec![l, r] };
+                    if mine.iter().any(|m| members.contains(m)) {
+                        return None;
+                    }
+                    members.extend(mine);
+                    if constant {
+                        1
+                    } else {
+                        2
+                    }
+                }
+            };
+            kept.push((span.ops, rank, qual));
+        }
+        kept.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.extend(kept.into_iter().map(|(_, _, q)| q));
+        Some(out)
     }
 }
 
@@ -3780,9 +3853,12 @@ impl PgHandler {
             leaves: &mut Vec<&'n JoinNode>,
             pairs: &mut Vec<(String, String)>,
             comma: &mut Vec<(String, String)>,
+            left_deep: &mut bool,
         ) -> Option<()> {
             match n {
                 JoinNode::Leaf { .. } => leaves.push(n),
+                // A comma join holds every WHERE equality of its two
+                // sides' columns, one of them the class's.
                 JoinNode::Join {
                     kind: JoinKind::Inner,
                     left,
@@ -3794,16 +3870,18 @@ impl PgHandler {
                     on_other: false,
                     on_filters,
                     ..
-                } if equi.len() == 1
+                } if (equi.len() == 1 || (on.is_none() && !equi.is_empty()))
                     && merged.is_empty()
                     && expr_keys.is_empty()
                     && on_filters.is_empty() =>
                 {
-                    walk(left, leaves, pairs, comma)?;
-                    walk(right, leaves, pairs, comma)?;
-                    pairs.push(equi[0].clone());
+                    walk(left, leaves, pairs, comma, left_deep)?;
+                    *left_deep &= matches!(right.as_ref(), JoinNode::Leaf { .. });
+                    walk(right, leaves, pairs, comma, left_deep)?;
                     if on.is_none() {
-                        comma.push(equi[0].clone());
+                        comma.extend(equi.iter().cloned());
+                    } else {
+                        pairs.push(equi[0].clone());
                     }
                 }
                 _ => return None,
@@ -3813,75 +3891,87 @@ impl PgHandler {
         let mut leaves = Vec::new();
         let mut pairs = Vec::new();
         let mut comma = Vec::new();
-        walk(&j.tree, &mut leaves, &mut pairs, &mut comma)?;
+        let mut left_deep = true;
+        walk(&j.tree, &mut leaves, &mut pairs, &mut comma, &mut left_deep)?;
         if leaves.len() < 3 {
             return None;
         }
-        // The joins are a comma's or an ON's, in any mix (`deconstruct_jointree`
-        // gives both quals to one class, RP-1154), and the WHERE's
-        // conjuncts over more than one table are the comma joins' equalities, each one join's clause, and any that
-        // is no `=` at all: no equivalence class takes it, so it stays a
-        // clause of its own, the Join Filter of the lowest join holding
-        // its tables (`distribute_qual_to_rels`, RP-1153). An `=` over an
-        // expression would make a class of its own, a join clause. The
-        // executor re-checks them all above the join as the select's
-        // residual.
+        // The joins are a comma's or an ON's, in any mix
+        // (`deconstruct_jointree` gives both quals to one class, RP-1154).
+        // The WHERE's conjuncts over more than one table hold the comma
+        // joins' equalities. The executor re-checks them all above the
+        // join as the select's residual.
         let same_pair = |(l, r): &(String, String), (x, y): &(String, String)| {
             (l, r) == (x, y) || (l, r) == (y, x)
         };
-        let extra = j
-            .where_filters
-            .iter()
-            .filter(|f| !is_equality_operator(&f.expr))
-            .count();
-        if j.where_filters.len() != comma.len() + extra
-            || j.where_span_aliases.len() != j.where_filters.len()
-            || j.where_equalities.len() != comma.len()
-            || j.where_spans_equality == comma.is_empty()
+        let equality = |f: &secantus_pgplan::joins::JoinFilter| is_equality_operator(&f.expr);
+        if j.where_span_aliases.len() != j.where_filters.len()
+            || j.where_spans_equality != j.where_filters.iter().any(equality)
             || !comma
                 .iter()
                 .all(|p| j.where_equalities.iter().any(|q| same_pair(p, q)))
-            || !j
-                .where_equalities
-                .iter()
-                .all(|q| comma.iter().any(|p| same_pair(p, q)))
         {
             return None;
         }
+        let extra = j
+            .where_filters
+            .len()
+            .checked_sub(j.where_equalities.len())?;
         match &sel.residual {
             None => {}
-            Some(r) if comma.len() + extra > 0 && is_key_equality(r, &comma, extra) => {}
+            Some(r)
+                if !j.where_filters.is_empty()
+                    && is_key_equality(r, &j.where_equalities, extra) => {}
             Some(_) => return None,
         }
-        // One class: every clause's keys, each table's one member.
-        let mut members: Vec<String> = Vec::new();
-        for (l, r) in &pairs {
-            for k in [l, r] {
-                if !members.contains(k) {
-                    members.push(k.clone());
+        // The classes of the ONs' and the WHERE's column equalities: one
+        // has a member of every table, and is every ON's.
+        let mut classes: Vec<Vec<String>> = Vec::new();
+        for (l, r) in pairs.iter().chain(&j.where_equalities) {
+            let mut merged = vec![l.clone(), r.clone()];
+            classes.retain(|c| {
+                let joins = c.contains(l) || c.contains(r);
+                if joins {
+                    merged.extend(c.iter().cloned());
                 }
-            }
+                !joins
+            });
+            merged.sort();
+            merged.dedup();
+            classes.push(merged);
         }
-        if members.len() != leaves.len() {
+        let mut spans = classes.iter().filter(|c| c.len() == leaves.len());
+        let members = spans.next()?.clone();
+        if spans.next().is_some() || !pairs.iter().all(|(l, _)| members.contains(l)) {
             return None;
         }
-        let mut class: Vec<usize> = (0..members.len()).collect();
-        fn find(class: &mut [usize], i: usize) -> usize {
-            let mut r = i;
-            while class[r] != r {
-                r = class[r];
-            }
-            class[i] = r;
-            r
-        }
-        for (l, r) in &pairs {
-            let a = members.iter().position(|m| m == l)?;
-            let b = members.iter().position(|m| m == r)?;
-            let (ra, rb) = (find(&mut class, a), find(&mut class, b));
-            class[ra] = rb;
-        }
-        let root = find(&mut class, 0);
-        if (0..members.len()).any(|i| find(&mut class, i) != root) {
+        let order: Vec<&str> = leaves
+            .iter()
+            .map(|l| leaf_alias(l))
+            .collect::<Option<_>>()?;
+        let spanning: Vec<ChainQual> = j
+            .where_filters
+            .iter()
+            .map(|f| {
+                Some(ChainQual {
+                    rels: f.aliases.clone(),
+                    ops: f.ops,
+                    kind: chain_qual_kind(f, &members, &order)?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        // A class's equality of two tables' members, which a hash or a
+        // merge join can take (RP-1316).
+        let joins_on_another = spanning.iter().any(|q| {
+            matches!(
+                q.kind,
+                ChainQualKind::Equality {
+                    constant: false,
+                    ..
+                }
+            )
+        });
+        if joins_on_another && !left_deep {
             return None;
         }
         // The WHERE's conjuncts each ran in one table's scan.
@@ -3994,6 +4084,36 @@ impl PgHandler {
         if value == Bson::Null {
             return None;
         }
+        // A member of another class that the WHERE also equates to a
+        // constant gives that class one, and each of its members a
+        // restriction of its scan; one an index holds could be read by a
+        // scan the outer row parameterizes. Neither is modelled (RP-1316).
+        for (f, q) in j.where_filters.iter().zip(&spanning) {
+            let ChainQualKind::Equality { constant, .. } = q.kind else {
+                continue;
+            };
+            let relabels = relabelled_operands(&f.expr);
+            for (o, relabelled) in f.operands.iter().flatten().zip(relabels) {
+                for s in &sides {
+                    let mine: Vec<String> = o
+                        .keys
+                        .iter()
+                        .filter(|k| crate::join_search::alias_of(k) == s.alias)
+                        .map(|k| stored_key(&leaves, k))
+                        .collect::<Option<_>>()?;
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    if o.bare && mine.iter().any(|m| key_constant(&s.filter, m).is_some()) {
+                        return None;
+                    }
+                    let column = o.bare || relabelled;
+                    if !constant && self.index_could_match(&s.table, &mine, column) {
+                        return None;
+                    }
+                }
+            }
+        }
         // The keys are of one type.
         let ty = |s: &Side| {
             self.lookup(&s.table)?
@@ -4022,9 +4142,19 @@ impl PgHandler {
                     bson::doc! { "$and": [Bson::Document(own), eq] }
                 };
             }
-            let (_, index) = self.cheapest_filtered_scan(&s.table, &s.filter, &s.read)?;
+            let (est, index) = self.cheapest_filtered_scan(&s.table, &s.filter, &s.read)?;
             // The chain's drawing prints no bitmap scan.
             if index.as_ref().is_some_and(|ix| ix.bitmap.is_some()) {
+                return None;
+            }
+            // Beside a class's equality the Nested Loop is a costed
+            // choice. Over scans of one row each it is the cheapest join:
+            // it pays its clauses once, where a hash or a merge join pays
+            // its build or its sorts as well, before its first row. Every
+            // order of the loops then costs the same, and `add_path` keeps
+            // the first one tried, the written one. Over more rows the
+            // join on the clause can win, which is not priced (RP-1316).
+            if joins_on_another && est.2 > 1.0 {
                 return None;
             }
             indexes.push((s.alias.clone(), index.map(|ix| (ix.name, ix.only))));
@@ -4033,9 +4163,32 @@ impl PgHandler {
             implied,
             from,
             indexes,
-            comma: !comma.is_empty(),
-            equalities: comma,
+            spanning,
         })
+    }
+
+    /// Whether an index of `table` has a key that could be an operand over
+    /// its columns stored as `fields` (`match_index_to_operand`): one of
+    /// them where the operand may be a `column`, else any expression.
+    fn index_could_match(&self, table: &str, fields: &[String], column: bool) -> bool {
+        self.index_relations()
+            .iter()
+            .filter(|ix| ix.table.name == table)
+            .any(|ix| {
+                ix.keys.iter().any(|k| {
+                    match usize::try_from(*k).ok().and_then(|k| k.checked_sub(1)) {
+                        Some(i) => {
+                            column
+                                && ix
+                                    .table
+                                    .columns
+                                    .get(i)
+                                    .is_none_or(|c| fields.contains(&c.field()))
+                        }
+                        None => true,
+                    }
+                })
+            })
     }
 
     /// The two sides of [`Self::joined_implied_estimate`]'s join, each
@@ -13615,6 +13768,129 @@ fn is_equality_operator(e: &secantus_pgplan::ColumnExpr) -> bool {
                 if matches!(op.node.as_ref(), Some(N::String(s)) if s.sval == "=")))
 }
 
+/// The stored field of the joined-row key `key`, of one of `leaves`.
+fn stored_key(leaves: &[&secantus_pgplan::joins::JoinNode], key: &str) -> Option<String> {
+    use secantus_pgplan::joins::JoinNode;
+    leaves.iter().find_map(|leaf| {
+        let JoinNode::Leaf { plan, columns, .. } = leaf else {
+            return None;
+        };
+        let secantus_pgplan::Statement::Select(scan) = plan.as_ref() else {
+            return None;
+        };
+        let (_, out) = columns.iter().find(|(k, _)| k == key)?;
+        let (_, field) = scan.columns.iter().find(|(o, _)| o == out)?;
+        Some(field.clone())
+    })
+}
+
+/// Whether each operand of `e`, an operator expression, is a cast or a
+/// COLLATE, which can be a relabelled column: an index on the column
+/// matches it (`match_index_to_operand`).
+fn relabelled_operands(e: &secantus_pgplan::ColumnExpr) -> [bool; 2] {
+    use pg_query::protobuf::node::Node as N;
+    let secantus_pgplan::ColumnExpr::Row { expr, .. } = e else {
+        return [true; 2];
+    };
+    let Some(N::AExpr(a)) = expr.node.as_ref() else {
+        return [true; 2];
+    };
+    [&a.lexpr, &a.rexpr].map(|x| {
+        matches!(
+            x.as_ref().and_then(|x| x.node.as_ref()),
+            None | Some(N::TypeCast(_) | N::CollateClause(_))
+        )
+    })
+}
+
+/// What PostgreSQL makes of `f`, a conjunct over several tables of a
+/// left-deep chain that joins `order`'s tables on the class `members`
+/// ([`ChainQualKind`]). `None` where that is not modelled: an equality of
+/// a member with anything but another, of types whose `=` is not known to
+/// be mergejoinable, of a boolean constant (`simplify_boolean_equality`),
+/// or over a volatile or correlated call.
+fn chain_qual_kind(
+    f: &secantus_pgplan::joins::JoinFilter,
+    members: &[String],
+    order: &[&str],
+) -> Option<ChainQualKind> {
+    use secantus_pgplan::correlated::{has_correlated, is_volatile};
+    if !is_equality_operator(&f.expr) {
+        return Some(ChainQualKind::Clause);
+    }
+    let [l, r] = f.operands.as_ref()?;
+    let member = |o: &secantus_pgplan::joins::Operand| {
+        o.bare && o.keys.first().is_some_and(|k| members.contains(k))
+    };
+    match (member(l), member(r)) {
+        (true, true) => return Some(ChainQualKind::Class),
+        (false, false) => {}
+        _ => return None,
+    }
+    if is_volatile(&f.expr) || has_correlated(&f.expr) {
+        return None;
+    }
+    let constant = l.keys.is_empty() || r.keys.is_empty();
+    if constant {
+        let of = if l.keys.is_empty() { r } else { l };
+        let ty = of.type_oid?;
+        if ty == 16 || !mergejoinable_pair(ty, ty) {
+            return None;
+        }
+    } else if !mergejoinable_pair(l.type_oid?, r.type_oid?) {
+        return None;
+    }
+    Some(ChainQualKind::Equality {
+        swap: swaps_members(&l.keys, &r.keys, order)?,
+        constant,
+    })
+}
+
+/// Whether the `=` of these two types (by oid) is one PostgreSQL 15 marks
+/// mergejoinable and a class can take: one built-in scalar type's, or the
+/// integers' or floats' across types.
+fn mergejoinable_pair(l: i64, r: i64) -> bool {
+    // int2, int4, int8; float4, float8.
+    let within = |family: &[i64]| family.contains(&l) && family.contains(&r);
+    within(&[21, 23, 20])
+        || within(&[700, 701])
+        || (l == r
+            // bool, bytea, "char", name, text, oid, bpchar, varchar, date,
+            // time, timestamp, timestamptz, interval, timetz, numeric, uuid.
+            && matches!(
+                l,
+                16 | 17 | 18 | 19 | 25 | 26 | 1042 | 1043 | 1082 | 1083 | 1114 | 1184 | 1186
+                    | 1266 | 1700 | 2950
+            ))
+}
+
+/// Whether a class of two members, over the joined keys `l` and `r` as
+/// written, gives the lowest join over both the clause `(r = l)`. At that
+/// join, of a left-deep chain over `order`'s tables,
+/// `generate_join_implied_equalities_normal` writes the member its outer
+/// side computes before its inner side's, and one that needs both sides
+/// before either; two such stay as they were added. A constant is always
+/// second. `None` for a key of no table in `order`.
+fn swaps_members(l: &[String], r: &[String], order: &[&str]) -> Option<bool> {
+    let tables = |keys: &[String]| -> Option<Vec<usize>> {
+        keys.iter()
+            .map(|k| {
+                let alias = crate::join_search::alias_of(k);
+                order.iter().position(|o| *o == alias)
+            })
+            .collect()
+    };
+    let (l, r) = (tables(l)?, tables(r)?);
+    let inner = *l.iter().chain(&r).max()?;
+    let rank = |m: &[usize]| match (m.iter().any(|t| *t < inner), m.contains(&inner)) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    };
+    Some(rank(&r) < rank(&l))
+}
+
 pub(crate) fn is_key_equality(
     residual: &secantus_pgplan::ColumnExpr,
     pairs: &[(String, String)],
@@ -13948,6 +14224,93 @@ mod bounded_sort_tests {
             (format!("{s:.2}"), format!("{t:.2}"), r),
             ("19.16".into(), "19.41".into(), 100.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod chain_qual_tests {
+    use super::{swaps_members, ChainConstant, ChainQual, ChainQualKind};
+
+    /// Each order printed by PostgreSQL 15.20 over `e, k, k2` (RP-1316).
+    #[test]
+    fn a_chain_s_equality_names_the_member_of_both_sides_then_the_outer_one() {
+        let key = |a: &str, c: &str| format!("{a}{}{c}", secantus_pgplan::joins::SEP);
+        let (e, k, k2) = (key("e", "b"), key("k", "b"), key("k2", "b"));
+        let order = ["e", "k", "k2"];
+        let swaps = |l: &[&String], r: &[&String]| {
+            let own = |m: &[&String]| m.iter().map(|k| (*k).clone()).collect::<Vec<_>>();
+            swaps_members(&own(l), &own(r), &order)
+        };
+        // `e.b = lower(k.b)`, and written the other way.
+        assert_eq!(swaps(&[&e], &[&k]), Some(false));
+        assert_eq!(swaps(&[&k], &[&e]), Some(true));
+        // `e.b = k.b || k2.b` prints `((k.b || k2.b) = e.b)`.
+        assert_eq!(swaps(&[&e], &[&k, &k2]), Some(true));
+        // `k.b = e.b || k.b` prints `((e.b || k.b) = k.b)`.
+        assert_eq!(swaps(&[&k], &[&e, &k]), Some(true));
+        // Two members over both sides stay as written.
+        assert_eq!(swaps(&[&e, &k2], &[&k, &k2]), Some(false));
+        // `6 = e.a + k.a` prints `((e.a + k.a) = 6)`.
+        assert_eq!(swaps(&[], &[&e, &k]), Some(true));
+        assert_eq!(swaps(&[&key("x", "b")], &[&e]), None);
+    }
+
+    /// The class's equalities go, the rest are sorted by cost, a class's
+    /// clause after the others, and a member two equalities share is
+    /// declined (RP-1316, RP-1650).
+    #[test]
+    fn a_chain_s_where_is_what_its_joins_list() {
+        let chain = |spanning: Vec<ChainQual>| ChainConstant {
+            implied: Vec::new(),
+            from: ("e".into(), "a".into()),
+            indexes: Vec::new(),
+            spanning,
+        };
+        let rels = || vec!["e".to_string(), "k".to_string()];
+        let span = |ops: f64, kind| ChainQual {
+            rels: rels(),
+            ops,
+            kind,
+        };
+        let qual = |text: &str| (text.to_string(), None, None, rels(), None);
+        let equality = |swap| ChainQualKind::Equality {
+            swap,
+            constant: false,
+        };
+        let texts = |c: &ChainConstant, q: &[&str]| {
+            let quals: Vec<_> = q.iter().map(|t| qual(t)).collect();
+            c.join_where(&quals)
+                .map(|o| o.into_iter().map(|q| q.0).collect::<Vec<_>>())
+        };
+        let c = chain(vec![
+            span(1.0, ChainQualKind::Class),
+            span(2.0, equality(true)),
+            span(2.0, ChainQualKind::Clause),
+            span(1.0, ChainQualKind::Clause),
+        ]);
+        assert_eq!(
+            texts(
+                &c,
+                &[
+                    "(e.a = k.a)",
+                    "(lower(k.\"x = y\") = e.b)",
+                    "(lower(e.b) <> k.b)",
+                    "(e.b <> k.b)",
+                ]
+            ),
+            Some(vec![
+                "(e.b <> k.b)".to_string(),
+                "(lower(e.b) <> k.b)".to_string(),
+                "(e.b = lower(k.\"x = y\"))".to_string(),
+            ])
+        );
+        let shared = chain(vec![span(2.0, equality(false)), span(2.0, equality(false))]);
+        assert_eq!(
+            texts(&shared, &["(lower(e.b) = k.b)", "(upper(e.b) = k.b)"]),
+            None
+        );
+        // Not the conjuncts the chain was built from.
+        assert_eq!(texts(&shared, &["(lower(e.b) = k.b)"]), None);
     }
 }
 
