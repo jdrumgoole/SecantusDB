@@ -3238,23 +3238,41 @@ gap tests are in `tests/backlog/test_rp_found_rp532.py`.
 Measured on a private PostgreSQL 15.19 cluster with the `_SETUP` in
 `tests/backlog/test_rp_found_rp590.py`.
 
-- [ ] **The `record_image` operators refuse an anonymous `record` field,
-      and some other field types.** `*=` .. `*>=` compare a
+- [ ] **The `record_image` operators refuse some anonymous `record`
+      fields, and some other field types.** `*=` .. `*>=` compare a
       record's fields by their binary images (RP-650): the scalar types in
       `record_image.rs`, json and xml (their text as written, 2026-11-25),
       jsonb (its `JsonbContainer`), the ranges and multiranges, built-in or
       user, over a subtype the module models (`range_serialize`'s
       `datum_write` layout, 2026-11-25), named composites (the
       `HeapTupleHeader` `heap_form_tuple` builds, a dropped attribute's
-      slot included, 2026-11-27) and arrays of any of those but bit /
+      slot included, 2026-11-27), anonymous records whose row type is
+      known (2026-12-01, below) and arrays of any of those but bit /
       varbit are modelled. Every other type is 0A000 `a record_image
       comparison over a field of type ... is not supported yet` (point,
       tsvector and the other geometric and text-search types among them).
-      Remaining, measured on PostgreSQL 15.20: an anonymous `record` field
-      (its image carries the typmod the session blessed its row type with,
-      `assign_record_type_typmod`, so two records of different field types
-      order by blessing order).
-      Verify: tests/backlog/test_rp_found_rp590.py::test_record_image_over_still_refused_field_types
+      An anonymous record's image carries the typmod the session blessed
+      its row type with (`assign_record_type_typmod`), shared by the records
+      whose field names, types, typmods and collations are equal
+      (`equalTupleDescs`). `RowTypes` in `record_image.rs` only tells the
+      row types of one comparison apart. Remaining, measured on PostgreSQL
+      15.20, both 0A000:
+      (1) an ordering the typmods decide (two different row types). They
+      are numbered per session in the order the types are blessed, which is
+      when a statement is planned and its executor started, not when a row
+      is evaluated: an `EXPLAIN` and a CASE arm that never runs both bless,
+      a `PREPARE` alone does not, and ROLLBACK and DISCARD ALL keep the
+      numbers. So the fix is a session registry filled from a walk of the
+      planned statement; filling it as rows are evaluated gives wrong
+      orders.
+      (2) a row type with a field that could carry a typmod or a collation
+      (text, varchar, numeric, time, ...; `settled` lists the types that
+      cannot): `'a'::varchar(5)` and `'a'::varchar(6)`, or `'a'::text` with
+      and without `collate "C"`, make different row types, and a record
+      value here keeps its fields' names and types only. The fix carries
+      both on the record from its ROW expression, a substituted column's
+      included.
+      Verify: tests/backlog/test_rp_found_rp590.py::test_record_image_over_still_refused_field_types, tests/backlog/test_rp_found_rp590.py::test_record_image_orders_row_types_as_the_session_blessed_them
       Backlog-ID: RP-976
 
 ## Found while working RP-569 (2026-11-08)
