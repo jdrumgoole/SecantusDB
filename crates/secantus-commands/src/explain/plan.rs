@@ -2120,7 +2120,9 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     let near_clause = |c: &Document| {
         c.len() == 1
             && c.values().next().is_some_and(|v| {
-                matches!(v, Bson::Document(d) if d.contains_key("$near") || d.contains_key("$nearSphere"))
+                matches!(v, Bson::Document(d) if ["$near", "$nearSphere", "$geoNear"]
+                    .iter()
+                    .any(|op| d.contains_key(op)))
             })
     };
     let at = parts.iter().position(near_clause)?;

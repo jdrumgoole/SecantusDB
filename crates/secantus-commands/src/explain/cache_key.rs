@@ -396,9 +396,14 @@ fn elem_value_ops(d: &Document) -> bool {
 /// The operators under one path, as nodes.
 fn path_ops(path: &str, ops: &Document) -> Option<Vec<Expr>> {
     let mut out = Vec::new();
+    let near = ops
+        .keys()
+        .any(|k| matches!(k.as_str(), "$near" | "$nearSphere" | "$geoNear"));
     for (op, value) in ops {
         match op.as_str() {
             "$options" => {}
+            // A near query's own, which its key does not hold.
+            "$maxDistance" | "$minDistance" | "$uniqueDocs" if near => {}
             "$not" => {
                 let inner = value.as_document()?;
                 let child = and_of(path_ops(path, inner)?);
@@ -505,9 +510,24 @@ pub(crate) fn parse(q: &Document) -> Option<Expr> {
 fn geo_tail(op: &str, value: &Bson, out: &mut String) {
     let doc = value.as_document();
     if op == "$near" || op == "$nearSphere" || op == "$geoNear" {
-        out.push_str(if op == "$nearSphere" { "ns" } else { "nr" });
+        // A `$geometry` point is not a `$nearSphere`, even there.
+        let geometry = doc.is_some_and(|d| d.contains_key("$geometry"));
+        out.push_str(if op == "$nearSphere" && !geometry {
+            "ns"
+        } else {
+            "nr"
+        });
         let geojson = match value {
-            Bson::Document(d) => d.contains_key("$geometry") || d.contains_key("type"),
+            // A legacy point's first member is a number.
+            Bson::Document(d) => {
+                geometry
+                    || !matches!(
+                        d.values().next(),
+                        Some(
+                            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+                        )
+                    )
+            }
             _ => false,
         };
         out.push_str(if geojson || op == "$nearSphere" {

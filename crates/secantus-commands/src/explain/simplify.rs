@@ -141,7 +141,7 @@ fn opaque(d: &Document) -> bool {
         k == "$text"
             || v.as_document().is_some_and(|p| {
                 p.keys()
-                    .any(|op| matches!(op.as_str(), "$near" | "$nearSphere"))
+                    .any(|op| matches!(op.as_str(), "$near" | "$nearSphere" | "$geoNear"))
             })
     }) || unsupported(&Bson::Document(d.clone()))
 }
