@@ -497,9 +497,10 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 limit = Some(limit.map_or(n, |l| l.min(n)));
             }
             // A projection, as mongod prints it, ends what the query takes:
-            // the stages after it stay in the pipeline. One that computes or
-            // reaches into a document is left to the pipeline behind a sort
-            // (measured 8.2.11).
+            // the stages after it stay in the pipeline. One that computes a
+            // field is left to the pipeline when the query sorts, skips or
+            // limits; one that only reaches into a document is taken
+            // (measured 8.2.11, RM-920).
             ("$project" | "$unset", _) => {
                 let listed = listed_stage(stage, "");
                 let Some(p) = listed
@@ -521,10 +522,11 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 {
                     break;
                 }
-                let general = !exclusion
-                    && p.iter()
-                        .any(|(k, v)| k.contains('.') || !matches!(v, Bson::Boolean(_)));
-                if general && shape.sort.is_some() {
+                let computed = !exclusion
+                    && stage
+                        .get_document("$project")
+                        .is_ok_and(secantus_core::sbe::computes);
+                if computed && (shape.sort.is_some() || paged) {
                     break;
                 }
                 shape.projection = Some(p.clone());
@@ -602,7 +604,22 @@ pub(super) fn constified(v: &Bson) -> Bson {
         Bson::Document(d) => {
             Bson::Document(d.iter().map(|(k, x)| (k.clone(), constified(x))).collect())
         }
+        // An array of constants is one constant; any other prints each of
+        // its expressions (measured 8.2.11, 2026-12-01).
+        Bson::Array(items) if !items.iter().all(is_constant) => {
+            Bson::Array(items.iter().map(constified).collect())
+        }
         other => Bson::Document(doc! { "$const": other.clone() }),
+    }
+}
+
+/// Whether an array's item is a value rather than an expression.
+fn is_constant(v: &Bson) -> bool {
+    match v {
+        Bson::String(s) => !s.starts_with('$'),
+        Bson::Document(d) => !d.keys().any(|k| k.starts_with('$')) && d.values().all(is_constant),
+        Bson::Array(items) => items.iter().all(is_constant),
+        _ => true,
     }
 }
 
@@ -1176,7 +1193,7 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
         }
         // mongod's order, with the `let` a pipeline always has and the
         // `$cmd.aggregate` a `$lookup` without `from` reads (RM-413, 8.2.11).
-        ("$lookup", Bson::Document(spec)) if spec.contains_key("pipeline") => {
+        ("$lookup", Bson::Document(spec)) => {
             let mut out = Document::new();
             let from = spec
                 .get("from")
@@ -1188,11 +1205,13 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
                     out.insert(k, v.clone());
                 }
             }
-            let lets = spec
-                .get("let")
-                .cloned()
-                .unwrap_or_else(|| Document::new().into());
-            out.insert("let", lets);
+            if spec.contains_key("pipeline") {
+                let lets = spec
+                    .get("let")
+                    .cloned()
+                    .unwrap_or_else(|| Document::new().into());
+                out.insert("let", lets);
+            }
             for (k, v) in spec {
                 if !out.contains_key(k) {
                     out.insert(k.clone(), v.clone());
@@ -1256,6 +1275,23 @@ fn fields_before_paths(spec: Document) -> Document {
         other => (k, other),
     });
     fields.into_iter().chain(paths).collect()
+}
+
+/// An inclusion's fields as mongod prints them at each level: those it
+/// keeps, then those it computes or reaches into, as written (measured
+/// 8.2.11, 2026-12-01).
+fn flags_first(spec: Document) -> Document {
+    if spec.keys().any(|k| k.starts_with('$')) {
+        return spec;
+    }
+    let (flags, others): (Vec<_>, Vec<_>) = spec
+        .into_iter()
+        .partition(|(_, v)| matches!(v, Bson::Boolean(_)));
+    let others = others.into_iter().map(|(k, v)| match v {
+        Bson::Document(d) => (k, Bson::Document(flags_first(d))),
+        other => (k, other),
+    });
+    flags.into_iter().chain(others).collect()
 }
 
 /// A `$project` as mongod prints it back: an inclusion leads with `_id:
@@ -1338,7 +1374,9 @@ fn listed_projection(spec: &Document) -> Option<Document> {
                 Bson::Document(listed_projection(d).map_or_else(
                     || d.clone(),
                     |mut p| {
-                        p.remove("_id");
+                        if !d.contains_key("_id") {
+                            p.remove("_id");
+                        }
                         p
                     },
                 ))
@@ -1352,7 +1390,7 @@ fn listed_projection(spec: &Document) -> Option<Document> {
         out.insert("_id", true);
     }
     out.extend(nested(&plain, &value));
-    out.extend(nested(&others, &value));
+    out.extend(flags_first(nested(&others, &value)));
     if !keep_id {
         out.insert("_id", false);
     }
