@@ -42,6 +42,7 @@ pub(crate) mod stream;
 mod sub_stages;
 pub(crate) mod summary;
 mod trial;
+pub(crate) mod ts_engine;
 mod union;
 
 use crate::util::{as_i64, command_error, decode_docs};
@@ -696,6 +697,37 @@ pub(crate) fn sbe_pushdown(
         .position(shape::is_exclusion_stage)
         .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
     secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
+}
+
+/// Whether mongod runs `hoisted` over `db.coll` in its slot-based engine,
+/// when `coll` is a time-series collection, whose unpacking stands in front
+/// of the pipeline when mongod chooses ([`ts_engine`], RM-938); for any
+/// other, `pushed`: whether [`sbe_pushdown`] pushes anything. A query
+/// setting that names the engine is `sbe_pushdown`'s to follow.
+pub(crate) fn time_series_in_sbe(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    hoisted: &[Bson],
+    pushed: bool,
+) -> bool {
+    if crate::query_settings::framework().is_some() {
+        return pushed;
+    }
+    let fields = storage
+        .get_collection_options(db, coll)
+        .ok()
+        .and_then(|options| crate::timeseries::Fields::of(&options));
+    let Some(fields) = fields else {
+        return pushed;
+    };
+    let meta_indexed = storage.list_indexes(db, coll).is_ok_and(|indexes| {
+        indexes.iter().any(|spec| {
+            spec.get_document("key")
+                .is_ok_and(|key| key.keys().next() == fields.meta.as_ref())
+        })
+    });
+    ts_engine::runs_in_sbe(hoisted, &fields, meta_indexed)
 }
 
 /// Whether the read uses the collection's own collation.
