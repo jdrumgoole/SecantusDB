@@ -260,7 +260,28 @@ _ANALYSED_CHAIN = [
     "analyze k1000",
 ]
 
-# Those, never analysed.
+# Analysed tables of 20 to 3,000 rows, for a chain's nested loops over a
+# scan parameterized by the outer row (RP-1059 (2)).
+_ANALYSED_PROBED = [
+    "create table p20 (a int primary key, b int, c text)",
+    "insert into p20 select g, g % 5, 'c' || (g % 7) from generate_series(1, 20) g",
+    "analyze p20",
+    "create table s30 (a int, b int, c text)",
+    "insert into s30 select g, g % 10, 'c' || (g % 7) from generate_series(1, 30) g",
+    "analyze s30",
+    "create table k1000 (a int primary key, b int, c text)",
+    "insert into k1000 select g, g % 40, 'c' || (g % 7) from generate_series(1, 1000) g",
+    "analyze k1000",
+    "create table h3000 (a int, b int, c text)",
+    "insert into h3000 select g, g % 100, 'c' || (g % 13) from generate_series(1, 3000) g",
+    "analyze h3000",
+    "create table i3000 (a int primary key, b int, c text)",
+    "create index i3000_b on i3000 (b)",
+    "insert into i3000 select g, g % 50, 'c' || (g % 17) from generate_series(1, 3000) g",
+    "analyze i3000",
+]
+
+# Those of `_ANALYSED_CHAIN`, never analysed.
 _UNANALYSED_CHAIN = [
     f"{s} with (autovacuum_enabled = false)" if s.startswith("create table") else s
     for s in _ANALYSED_CHAIN
@@ -452,6 +473,23 @@ _N10 = [
     "insert into n select g, g % 10, 'x' from generate_series(1, 1000) g",
     "create index n_b on n (b)",
     "analyze n",
+]
+
+# Tables of 1,000, 1,000 (keyed), 30 and 3,000 rows for the joins whose
+# VERBOSE lists follow the plan drawn (RP-966, RP-1059).
+_VERBOSE_CHAIN = [
+    "create table e (a int, b text)",
+    "insert into e select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze e",
+    "create table k (a int primary key, b text)",
+    "insert into k select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze k",
+    "create table s (a int, b text)",
+    "insert into s select g, 'v' || (g % 5) from generate_series(1, 30) g",
+    "analyze s",
+    "create table h (a int, b text)",
+    "insert into h select g, 'v' || (g % 13) from generate_series(1, 3000) g",
+    "analyze h",
 ]
 
 # name: (item, setup, query, PostgreSQL 15.19's rows)
@@ -3864,6 +3902,177 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e e2",
         ],
     ),
+    # Fixed (RP-1059, in part; a private PostgreSQL 15.20 cluster,
+    # 2026-11-30): VERBOSE drew the written chain, another plan than
+    # EXPLAIN's. A pair's list is its lower relation's columns first.
+    "explain verbose of a chain in the order the search picks": (
+        "RP-1059:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.a, t1.b, t1.a from e t0 join h t1 on t0.a = t1.a "
+        "join e t2 on t2.a = t0.a",
+        [
+            "Hash Join",
+            "  Output: t2.a, t1.b, t1.a",
+            "  Hash Cond: (t1.a = t0.a)",
+            "  ->  Hash Join",
+            "        Output: t1.b, t1.a, t2.a",
+            "        Hash Cond: (t1.a = t2.a)",
+            "        ->  Seq Scan on public.h t1",
+            "              Output: t1.a, t1.b",
+            "        ->  Hash",
+            "              Output: t2.a",
+            "              ->  Seq Scan on public.e t2",
+            "                    Output: t2.a",
+            "  ->  Hash",
+            "        Output: t0.a",
+            "        ->  Seq Scan on public.e t0",
+            "              Output: t0.a",
+        ],
+    ),
+    # The same, its pair a Merge Right Join: the index-ordered side its
+    # physical target list, the sorted one its needed columns.
+    "explain verbose of a chain over a merge right join": (
+        "RP-1059:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.a, t2.b, t1.a from e t0 join s t1 on t0.a = t1.a "
+        "left join k t2 on t1.a = t2.a",
+        [
+            "Hash Join",
+            "  Output: t2.a, t2.b, t1.a",
+            "  Hash Cond: (t0.a = t1.a)",
+            "  ->  Seq Scan on public.e t0",
+            "        Output: t0.a, t0.b",
+            "  ->  Hash",
+            "        Output: t1.a, t2.a, t2.b",
+            "        ->  Merge Right Join",
+            "              Output: t1.a, t2.a, t2.b",
+            "              Merge Cond: (t2.a = t1.a)",
+            "              ->  Index Scan using k_pkey on public.k t2",
+            "                    Output: t2.a, t2.b",
+            "              ->  Sort",
+            "                    Output: t1.a",
+            "                    Sort Key: t1.a",
+            "                    ->  Seq Scan on public.s t1",
+            "                          Output: t1.a",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a RIGHT JOIN in a chain.
+    "explain verbose of a right join atop an inner pair": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.b, t0.a, t2.a from h t0 join e t1 on t1.a = t0.a "
+        "right join k t2 on t2.a = t0.a",
+        [
+            "Hash Right Join",
+            "  Output: t2.b, t0.a, t2.a",
+            "  Inner Unique: true",
+            "  Hash Cond: (t0.a = t2.a)",
+            "  ->  Hash Join",
+            "        Output: t0.a",
+            "        Hash Cond: (t0.a = t1.a)",
+            "        ->  Seq Scan on public.h t0",
+            "              Output: t0.a, t0.b",
+            "        ->  Hash",
+            "              Output: t1.a",
+            "              ->  Seq Scan on public.e t1",
+            "                    Output: t1.a",
+            "  ->  Hash",
+            "        Output: t2.b, t2.a",
+            "        ->  Seq Scan on public.k t2",
+            "              Output: t2.b, t2.a",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a WHERE reduces a FULL JOIN,
+    # its relation's Filter, and the LEFT JOIN below it.
+    "explain verbose of a full join a where reduces in a chain": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t2.a, t2.b, t1.a from h t0 left join s t1 "
+        "on t0.a = t1.a full join s t2 on t1.a = t2.a where t2.b <> 'v1'",
+        [
+            "Hash Right Join",
+            "  Output: t2.a, t2.b, t1.a",
+            "  Hash Cond: (t1.a = t2.a)",
+            "  ->  Hash Join",
+            "        Output: t1.a",
+            "        Hash Cond: (t0.a = t1.a)",
+            "        ->  Seq Scan on public.h t0",
+            "              Output: t0.a, t0.b",
+            "        ->  Hash",
+            "              Output: t1.a",
+            "              ->  Seq Scan on public.s t1",
+            "                    Output: t1.a",
+            "  ->  Hash",
+            "        Output: t2.a, t2.b",
+            "        ->  Seq Scan on public.s t2",
+            "              Output: t2.a, t2.b",
+            "              Filter: (t2.b <> 'v1'::text)",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a FULL JOIN below an inner
+    # join whose ON is strict in one side.
+    "explain verbose of a full join an inner join above reduces": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t0.a from k t0 full join s t1 on t1.a = t0.a "
+        "join e t2 on t0.a = t2.a",
+        [
+            "Hash Left Join",
+            "  Output: t0.a",
+            "  Hash Cond: (t0.a = t1.a)",
+            "  ->  Hash Join",
+            "        Output: t0.a",
+            "        Inner Unique: true",
+            "        Hash Cond: (t2.a = t0.a)",
+            "        ->  Seq Scan on public.e t2",
+            "              Output: t2.a, t2.b",
+            "        ->  Hash",
+            "              Output: t0.a",
+            "              ->  Seq Scan on public.k t0",
+            "                    Output: t0.a",
+            "  ->  Hash",
+            "        Output: t1.a",
+            "        ->  Seq Scan on public.s t1",
+            "              Output: t1.a",
+        ],
+    ),
+    # Fixed (RP-966, in part; that cluster): a RIGHT JOIN of two tables.
+    "explain verbose of a right join of two tables": (
+        "RP-966:fixed",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t1.b, t0.b from h t0 right join s t1 on t0.a = t1.a",
+        [
+            "Hash Right Join",
+            "  Output: t1.b, t0.b",
+            "  Hash Cond: (t0.a = t1.a)",
+            "  ->  Seq Scan on public.h t0",
+            "        Output: t0.a, t0.b",
+            "  ->  Hash",
+            "        Output: t1.b, t1.a",
+            "        ->  Seq Scan on public.s t1",
+            "              Output: t1.b, t1.a",
+        ],
+    ),
+    # Measured on that cluster: a WHERE the outer join's NULLs may pass is
+    # the join's `Filter`, its column in the list below.
+    "explain verbose of an outer join with a filter above it": (
+        "RP-966",
+        _VERBOSE_CHAIN,
+        "explain (verbose, costs off) select t1.b, t0.a from e t0 left join h t1 on t0.a = t1.a "
+        "where t1.b is null",
+        [
+            "Hash Right Join",
+            "  Output: t1.b, t0.a",
+            "  Hash Cond: (t1.a = t0.a)",
+            "  Filter: (t1.b IS NULL)",
+            "  ->  Seq Scan on public.h t1",
+            "        Output: t1.a, t1.b",
+            "  ->  Hash",
+            "        Output: t0.a",
+            "        ->  Seq Scan on public.e t0",
+            "              Output: t0.a",
+        ],
+    ),
     # Measured on PostgreSQL 15.19 (2026-11-18): a WHERE comparing two
     # relations of a chain is a join's `Join Filter`, its columns in the
     # `Output` below it.
@@ -3918,8 +4127,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on PostgreSQL 15.19 (found while working RP-966): the
     # range-filtered `e` is hashed under `e2`, and `k` joined last through
     # its index.
+    # The search weighs that nested loop since 2026-11-30 (RP-1059 (2)).
     "a range-filtered relation of a three-way join is joined first": (
-        "RP-1059",
+        "RP-1059:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, e2.b from e join k on e.a = k.a "
         "join e e2 on e2.a = k.a where e.a < 5",
@@ -3934,6 +4144,138 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Filter: (a < 5)",
             "  ->  Index Only Scan using k_pkey on k",
             "        Index Cond: (a = e2.a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-30, RP-1059
+    # (2)): nested loops over a scan parameterized by the outer row, under
+    # a Memoize or not, and over a whole table. The search weighed none.
+    "a three-way join reads a memoized scan": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.b, z.b, z.c from k1000 x "
+        "join h3000 y on y.a = x.b join i3000 z on z.a = x.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (x.b = y.a)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on k1000 x",
+            "        ->  Memoize",
+            "              Cache Key: x.b",
+            "              Cache Mode: logical",
+            "              ->  Index Scan using i3000_pkey on i3000 z",
+            "                    Index Cond: (a = x.b)",
+            "  ->  Hash",
+            "        ->  Seq Scan on h3000 y",
+        ],
+    ),
+    "a three-way join probes an index only scan last": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select y.a, z.a from p20 x "
+        "join h3000 y on y.a = x.b join k1000 z on z.a = y.b",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (y.a = x.b)",
+            "        ->  Seq Scan on h3000 y",
+            "        ->  Hash",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Index Only Scan using k1000_pkey on k1000 z",
+            "        Index Cond: (a = y.b)",
+        ],
+    ),
+    "a three-way join probes a bitmap heap scan": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.c, z.b from s30 x right "
+        "join i3000 y on y.b = x.a join s30 z on z.a = x.b where x.a < 2",
+        [
+            "Nested Loop",
+            "  ->  Hash Join",
+            "        Hash Cond: (z.a = x.b)",
+            "        ->  Seq Scan on s30 z",
+            "        ->  Hash",
+            "              ->  Seq Scan on s30 x",
+            "                    Filter: (a < 2)",
+            "  ->  Bitmap Heap Scan on i3000 y",
+            "        Recheck Cond: (b = x.a)",
+            "        ->  Bitmap Index Scan on i3000_b",
+            "              Index Cond: (b = x.a)",
+        ],
+    ),
+    "a three-way join left joins a probed index": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select y.b, y.a, z.a from h3000 x "
+        "join s30 y on y.b = x.a left join k1000 z on z.a = x.b where y.a < 2",
+        [
+            "Nested Loop Left Join",
+            "  ->  Hash Join",
+            "        Hash Cond: (x.a = y.b)",
+            "        ->  Seq Scan on h3000 x",
+            "        ->  Hash",
+            "              ->  Seq Scan on s30 y",
+            "                    Filter: (a < 2)",
+            "  ->  Index Only Scan using k1000_pkey on k1000 z",
+            "        Index Cond: (a = x.b)",
+        ],
+    ),
+    "a three-way join rereads a whole table under a probed pair": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.b, y.b, y.c from k1000 x "
+        "join s30 y on y.b = x.b join h3000 z on z.a = x.a where z.a < 2",
+        [
+            "Nested Loop",
+            "  Join Filter: (x.b = y.b)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on h3000 z",
+            "              Filter: (a < 2)",
+            "        ->  Index Scan using k1000_pkey on k1000 x",
+            "              Index Cond: (a = z.a)",
+            "  ->  Seq Scan on s30 y",
+        ],
+    ),
+    "a three-way join probes a key another class member fixes": (
+        "RP-1059:fixed",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.a, y.c, z.c from p20 x "
+        "join i3000 y on y.b = x.a join k1000 z on z.a = y.b",
+        [
+            "Nested Loop",
+            "  Join Filter: (x.a = y.b)",
+            "  ->  Merge Join",
+            "        Merge Cond: (z.a = x.a)",
+            "        ->  Index Scan using k1000_pkey on k1000 z",
+            "        ->  Sort",
+            "              Sort Key: x.a",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Index Scan using i3000_b on i3000 y",
+            "        Index Cond: (b = z.a)",
+        ],
+    ),
+    # Measured as above, still open: the pair's nested loop keeps the order
+    # of its outer side's index on the top join's key, so the merge join
+    # reads it unsorted. The search weighs no nested loop over an ordered
+    # outer.
+    "a three-way join merges a nested loop in its outer order": (
+        "RP-1059",
+        _ANALYSED_PROBED,
+        "explain (costs off) select x.a, y.a from i3000 x "
+        "join p20 y on y.a = x.b join s30 z on z.b = x.a",
+        [
+            "Merge Join",
+            "  Merge Cond: (x.a = z.b)",
+            "  ->  Nested Loop",
+            "        ->  Index Scan using i3000_pkey on i3000 x",
+            "        ->  Memoize",
+            "              Cache Key: x.b",
+            "              Cache Mode: logical",
+            "              ->  Index Only Scan using p20_pkey on p20 y",
+            "                    Index Cond: (a = x.b)",
+            "  ->  Sort",
+            "        Sort Key: z.b",
+            "        ->  Seq Scan on s30 z",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-28, RP-1059
@@ -4218,8 +4560,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    ->  Seq Scan on h3000 x",
         ],
     ),
-    # Measured as above (RP-1486): the removed join's clause read `x.b`,
-    # which stays in `x`'s target list, so its scan is not index-only.
+    # Measured as above (RP-1486, fixed): the removed join's clause read
+    # `x.b`, which stays in `x`'s target list, so its scan is not index-only;
+    # it printed as an Index Only Scan.
     "a merge join beside a removed join reads a plain index scan": (
         "RP-1486",
         _ANALYSED_CHAIN,
@@ -4232,6 +4575,278 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Sort",
             "        Sort Key: y.a",
             "        ->  Seq Scan on p20 y",
+        ],
+    ),
+    # Measured as above (RP-1486): what a removed join's ON read of its outer
+    # side stays in that relation's target list (`remove_rel_from_query`), so
+    # its scan is as wide as it makes it and index-only only where the index
+    # holds it. No join above carries it. A join to one row leaves nothing
+    # (`remove_useless_result_rtes`).
+    "a removed join's outer column widens a hashed side": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join i3000 y on y.a = x.a left join p20 z on z.a = x.b",
+        [
+            "Hash Join  (cost=28.50..83.39 rows=1000 width=4)",
+            "  Hash Cond: (y.a = x.a)",
+            "  ->  Seq Scan on i3000 y  (cost=0.00..47.00 rows=3000 width=4)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on k1000 x  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "two removed joins' outer columns widen both sides": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join i3000 y on y.a = x.a left join p20 z on "
+        "z.a = x.b left join p20 w on w.a = y.b",
+        [
+            "Hash Join  (cost=28.50..83.39 rows=1000 width=4)",
+            "  Hash Cond: (y.a = x.a)",
+            "  ->  Seq Scan on i3000 y  (cost=0.00..47.00 rows=3000 width=8)",
+            "  ->  Hash  (cost=16.00..16.00 rows=1000 width=8)",
+            "        ->  Seq Scan on k1000 x  (cost=0.00..16.00 rows=1000 width=8)",
+        ],
+    ),
+    "a removed join's outer columns widen a merge join's sides": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join p20 y on y.a = x.a left join p20 z on z.a "
+        "= x.b + y.b",
+        [
+            "Merge Join  (cost=1.91..3.14 rows=20 width=4)",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..44.27 rows=1000 width=8)",
+            "  ->  Sort  (cost=1.63..1.68 rows=20 width=8)",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y  (cost=0.00..1.20 rows=20 width=8)",
+        ],
+    ),
+    "a removed join's on over its outer side alone is still read": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join p20 y on y.a = x.a left join p20 z on z.a "
+        "= x.a and x.c = 'c1'",
+        [
+            "Merge Join  (cost=1.91..3.14 rows=20 width=4)",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..44.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=1.63..1.68 rows=20 width=4)",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y  (cost=0.00..1.20 rows=20 width=4)",
+        ],
+    ),
+    "a removed join's outer column beside a filtered hash side": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.b from n300 x join s30 y on y.b = x.b left join p20 z on z.a = "
+        "x.a where y.a < 9",
+        [
+            "Hash Join  (cost=1.46..9.06 rows=35 width=4)",
+            "  Hash Cond: (x.b = y.b)",
+            "  ->  Seq Scan on n300 x  (cost=0.00..5.00 rows=300 width=8)",
+            "  ->  Hash  (cost=1.38..1.38 rows=7 width=4)",
+            "        ->  Seq Scan on s30 y  (cost=0.00..1.38 rows=7 width=4)",
+            "              Filter: (a < 9)",
+        ],
+    ),
+    "a removed join's outer column beside a class constant": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x join p20 y on y.a = x.a left join p20 z on z.a "
+        "= x.b where y.a = 3",
+        [
+            "Nested Loop  (cost=0.28..9.55 rows=1 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.29 rows=1 width=8)",
+            "        Index Cond: (a = 3)",
+            "  ->  Seq Scan on p20 y  (cost=0.00..1.25 rows=1 width=4)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a removed join's outer column under a non-equality join": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from s30 x join s30 y on x.a < y.a left join p20 z on z.a = x.b",
+        [
+            "Nested Loop  (cost=0.00..16.18 rows=300 width=4)",
+            "  Join Filter: (x.a < y.a)",
+            "  ->  Seq Scan on s30 x  (cost=0.00..1.30 rows=30 width=8)",
+            "  ->  Materialize  (cost=0.00..1.45 rows=30 width=4)",
+            "        ->  Seq Scan on s30 y  (cost=0.00..1.30 rows=30 width=4)",
+        ],
+    ),
+    "a removed join's outer column under a cross join": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from s30 x cross join s30 y left join p20 z on z.a = x.b",
+        [
+            "Nested Loop  (cost=0.00..13.93 rows=900 width=4)",
+            "  ->  Seq Scan on s30 x  (cost=0.00..1.30 rows=30 width=8)",
+            "  ->  Materialize  (cost=0.00..1.45 rows=30 width=0)",
+            "        ->  Seq Scan on s30 y  (cost=0.00..1.30 rows=30 width=0)",
+        ],
+    ),
+    "a removed join's outer column in a three-way chain": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select x.a from k1000 x join p20 y on y.a = x.a join s30 w "
+        "on w.a = x.a left join p20 z on z.a = x.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (x.a = y.a)",
+            "  ->  Merge Join",
+            "        Merge Cond: (x.a = w.a)",
+            "        ->  Index Scan using k1000_pkey on k1000 x",
+            "        ->  Sort",
+            "              Sort Key: w.a",
+            "              ->  Seq Scan on s30 w",
+            "  ->  Sort",
+            "        Sort Key: y.a",
+            "        ->  Seq Scan on p20 y",
+        ],
+    ),
+    "a removed join's outer column makes a range a plain index scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join p20 z on z.a = x.b where x.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's outer column makes an ordered scan a plain index scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join p20 z on z.a = x.b order by x.a limit 5",
+        [
+            "Limit  (cost=0.28..0.49 rows=5 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..44.27 rows=1000 width=4)",
+        ],
+    ),
+    "a removed join's outer column under an aggregate": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select count(*) from k1000 x left join p20 z on z.a = x.b where x.a < 20",
+        [
+            "Aggregate  (cost=8.65..8.66 rows=1 width=8)",
+            "  ->  Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=0)",
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's outer column with no alias": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select k1000.a from k1000 left join p20 on p20.a = k1000.b where k1000.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's using column is read": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join (select a as b from p20) z using (b) "
+        "where x.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join's bare outer column is read": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join (select a as za from p20) z on za = b "
+        "where x.a < 20",
+        [
+            "Index Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a removed join reading the index's column leaves an index-only scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join p20 z on z.a = x.a where x.a < 20",
+        [
+            "Index Only Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    "a join removed to one row leaves an index-only scan": (
+        "RP-1486",
+        _ANALYSED_CHAIN,
+        "explain select x.a from k1000 x left join (select 1 q) z on x.b = 1 where x.a < 20",
+        [
+            "Index Only Scan using k1000_pkey on k1000 x  (cost=0.28..8.61 rows=19 width=4)",
+            "  Index Cond: (a < 20)",
+        ],
+    ),
+    # Measured as above, found while working RP-1486.
+    "a left join a removed join's on ties to a third table is kept": (
+        "RP-1540",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select y.c from s30 y left join p20 x on x.a = y.a join s30 "
+        "w on w.a = y.b left join p20 z on z.a = w.b and z.b = x.b",
+        [
+            "Hash Join",
+            "  Hash Cond: (y.b = w.a)",
+            "  ->  Hash Left Join",
+            "        Hash Cond: (y.a = x.a)",
+            "        ->  Seq Scan on s30 y",
+            "        ->  Hash",
+            "              ->  Seq Scan on p20 x",
+            "  ->  Hash",
+            "        ->  Seq Scan on s30 w",
+        ],
+    ),
+    "a left join to a catalog nothing reads is removed": (
+        "RP-1541",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select c.relname from pg_class c left join pg_namespace n "
+        "on n.oid = c.relnamespace",
+        [
+            "Seq Scan on pg_class c",
+        ],
+    ),
+    "a distinct of a bare column is a hashaggregate": (
+        "RP-1542",
+        _ANALYSED_CHAIN,
+        "explain select distinct b from s30",
+        [
+            "HashAggregate  (cost=1.38..1.48 rows=10 width=4)",
+            "  Group Key: b",
+            "  ->  Seq Scan on s30  (cost=0.00..1.30 rows=30 width=4)",
+        ],
+    ),
+    "a group by over an indexed table is priced": (
+        "RP-1543",
+        _ANALYSED_CHAIN,
+        "explain select b, count(*) from k1000 group by b",
+        [
+            "HashAggregate  (cost=21.00..21.40 rows=40 width=12)",
+            "  Group Key: b",
+            "  ->  Seq Scan on k1000  (cost=0.00..16.00 rows=1000 width=4)",
+        ],
+    ),
+    "a descending limit over a range reads the index backward": (
+        "RP-1544",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 order by a desc limit 3",
+        [
+            "Limit  (cost=0.28..1.59 rows=3 width=4)",
+            (
+                "  ->  Index Only Scan Backward using k1000_pkey on k1000  (cost=0.28..8.61 "
+                "rows=19 width=4)"
+            ),
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a range beside an expression filter reads the index": (
+        "RP-1545",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1",
+        [
+            "Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=4)",
+            "  Index Cond: (a < 20)",
+            "  Filter: (length(c) > 1)",
         ],
     ),
     # Measured as above (RP-1299, fixed): a merge join's side read through
@@ -17918,6 +18533,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1486",
         "RP-1490",
         "RP-1295",
         "RP-1461",
@@ -18243,13 +18859,13 @@ _CHAIN_VACUUMED = [
 ]
 
 
-@pytest.mark.backlog("RP-1059")
+@pytest.mark.backlog_fixed("RP-1059")
 def test_a_chain_over_never_analysed_tables_draws_its_filtered_scan(rust_pg: Any) -> None:
-    """A three-table chain over tables never analysed prints the index scan
+    """A three-table chain over tables never analysed printed the index scan
     the storage engine picks for `y`'s WHERE, not the sequential scan the
-    join order search prices. The plan is a private PostgreSQL 15.20
+    join order search priced. The plan is a private PostgreSQL 15.20
     cluster's (2026-11-30, RP-1059 (3)). In autocommit: with the tables
-    created in the same transaction, the sequential scan is printed."""
+    created in the same transaction, the sequential scan was printed."""
     steps = _UNANALYSED_CHAIN + [
         "explain (costs off) select x.b from p20 x join i3000 y on y.a = x.a "
         "join i3000 z on x.b = z.b where y.b > 20"
@@ -18266,6 +18882,37 @@ def test_a_chain_over_never_analysed_tables_draws_its_filtered_scan(rust_pg: Any
         "                    ->  Seq Scan on i3000 y",
         "                          Filter: (b > 20)",
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1059")
+@pytest.mark.parametrize(
+    ("query", "count", "digest"),
+    [
+        (
+            "select concat_ws(',', x.b, z.b, z.c) from k1000 x "
+            "join h3000 y on y.a = x.b join i3000 z on z.a = x.b",
+            975,
+            "38dd29b7c1a0354af4923f6f937aa54bc211cc9e8aecf903f587aac7bca86131",
+        ),
+        (
+            "select concat_ws(',', x.a, y.c, z.c) from p20 x "
+            "join i3000 y on y.b = x.a join k1000 z on z.a = y.b",
+            1200,
+            "f5fdbbcd0ab6deedbec1d5878693156410c9e01c8fb10f1739689092da720102",
+        ),
+    ],
+    ids=["memoize", "join filter"],
+)
+def test_a_chains_probed_nested_loop_returns_its_rows_in_order(
+    rust_pg: Any, query: str, count: int, digest: str
+) -> None:
+    """A three-table chain PostgreSQL runs as a nested loop over a scan
+    parameterized by the outer row ran as a hash or merge join here, its
+    rows in another order. The digests of every row in order are a private
+    PostgreSQL 15.20 cluster's (2026-11-30, RP-1059 (2))."""
+    rows = run(fresh_db(_dsn(rust_pg)), _ANALYSED_PROBED, query)
+    assert len(rows) == count
+    assert hashlib.sha256("\n".join(rows).encode()).hexdigest() == digest
 
 
 @pytest.mark.backlog_fixed("RP-1059")

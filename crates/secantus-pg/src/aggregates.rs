@@ -1,6 +1,7 @@
-//! The aggregates beyond the basic family: variance and standard deviation,
-//! the float8 regression family, `json[b]_agg` / `json[b]_object_agg`,
-//! `bit_and` / `bit_or`, and the ordered-set (`percentile_cont`,
+//! The aggregates beyond the basic family: the transition steps of variance
+//! and standard deviation, the float8 regression family and `bit_and` /
+//! `bit_or` / `bit_xor` (held by `agg_state`), and, computed from a group's
+//! values, `json[b]_agg` / `json[b]_object_agg` and the ordered-set (`percentile_cont`,
 //! `percentile_disc`, `mode`) and hypothetical-set (`rank`, `dense_rank`,
 //! `percent_rank`, `cume_dist` `WITHIN GROUP`) aggregates.
 //!
@@ -21,7 +22,7 @@ fn user_error(code: &str, msg: String) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), msg)))
 }
 
-fn as_f64(v: &Bson) -> Option<f64> {
+pub(crate) fn as_f64(v: &Bson) -> Option<f64> {
     match v {
         Bson::Int32(i) => Some(f64::from(*i)),
         Bson::Int64(i) => Some(*i as f64),
@@ -40,7 +41,7 @@ fn float_bson(v: f64) -> Bson {
     Bson::Double(v)
 }
 
-fn numeric_bson(text: &str) -> Bson {
+pub(crate) fn numeric_bson(text: &str) -> Bson {
     secantus_pgplan::numeric::numeric_bson(text)
 }
 
@@ -72,56 +73,6 @@ pub(crate) fn compute(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
         .filter(|v| *v != Bson::Null)
         .collect();
     match item.func {
-        AggFunc::VarSamp | AggFunc::VarPop | AggFunc::StddevSamp | AggFunc::StddevPop => {
-            let sample = matches!(item.func, AggFunc::VarSamp | AggFunc::StddevSamp);
-            let stddev = matches!(item.func, AggFunc::StddevSamp | AggFunc::StddevPop);
-            let float = matches!(
-                item.source_type.as_deref(),
-                Some("float4" | "float8" | "real" | "double precision")
-            );
-            if float {
-                let (n, _, sxx) = float8_accum(non_null.iter().filter_map(as_f64));
-                if n == 0.0 || (sample && n <= 1.0) {
-                    return Ok(Bson::Null);
-                }
-                let var = sxx / if sample { n - 1.0 } else { n };
-                return Ok(float_bson(if stddev { var.sqrt() } else { var }));
-            }
-            let texts: Vec<String> = non_null
-                .iter()
-                .filter_map(|v| match v {
-                    Bson::Int32(i) => Some(i.to_string()),
-                    Bson::Int64(i) => Some(i.to_string()),
-                    other => secantus_pgplan::numeric::numeric_text(other),
-                })
-                .collect();
-            Ok(
-                secantus_pgplan::numeric::numeric_variance(&texts, sample, stddev)
-                    .map_or(Bson::Null, |t| numeric_bson(&t)),
-            )
-        }
-        AggFunc::Corr
-        | AggFunc::CovarPop
-        | AggFunc::CovarSamp
-        | AggFunc::RegrCount
-        | AggFunc::RegrAvgX
-        | AggFunc::RegrAvgY
-        | AggFunc::RegrSxx
-        | AggFunc::RegrSyy
-        | AggFunc::RegrSxy
-        | AggFunc::RegrSlope
-        | AggFunc::RegrIntercept
-        | AggFunc::RegrR2 => {
-            let field2 = item.field2.as_deref().unwrap_or("");
-            // `corr(y, x)`: the FIRST argument is the dependent variable.
-            let pairs = rows.iter().filter_map(|d| {
-                let y = as_f64(&get(d, field))?;
-                let x = as_f64(&get(d, field2))?;
-                Some((y, x))
-            });
-            let a = regr_accum(pairs);
-            Ok(regr_final(item.func, &a))
-        }
         AggFunc::JsonAgg | AggFunc::JsonbAgg => {
             if rows.is_empty() {
                 return Ok(Bson::Null);
@@ -172,171 +123,202 @@ pub(crate) fn compute(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
                 format!("{{ {} }}", parts.join(", "))
             }))
         }
-        AggFunc::RangeAgg | AggFunc::RangeIntersectAgg => {
+        AggFunc::RangeAgg => {
             let ty = item.source_type.as_deref().unwrap_or_default();
-            let out = if item.func == AggFunc::RangeAgg {
-                secantus_pgplan::range_ops::range_agg(&non_null, ty)
-            } else {
-                secantus_pgplan::range_ops::range_intersect_agg(&non_null, ty)
-            };
-            out.map_err(|e| crate::PgHandler::err(&e))
-        }
-        // A CREATE AGGREGATE aggregate folds every row's value, NULLs
-        // included: whether a NULL reaches the state function is its
-        // strictness's call, not ours.
-        AggFunc::User => {
-            let Some(agg) = item.user.as_ref() else {
-                return Ok(Bson::Null);
-            };
-            let values: Vec<Bson> = rows.iter().map(|d| get(d, field)).collect();
-            secantus_pgplan::user_agg::compute(agg, &values, item.source_type.as_deref())
+            secantus_pgplan::range_ops::range_agg(&non_null, ty)
                 .map_err(|e| crate::PgHandler::err(&e))
         }
-        AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor => {
-            let symbol = match item.func {
-                AggFunc::BitAnd => "&",
-                AggFunc::BitOr => "|",
-                _ => "#",
-            };
-            // Bit strings: of one length, or 22026 as the operators say.
-            if let Some(out) = secantus_pgplan::bit_string_aggregate(&non_null, symbol) {
-                return out.map_err(|e| crate::PgHandler::err(&e));
+        // Every other aggregate has a transition state (`agg_state`).
+        f => Err(crate::PgHandler::err(&secantus_pgplan::Error::Internal(
+            format!("{f:?} is not computed from its rows"),
+        ))),
+    }
+}
+
+/// An ordered-set or hypothetical-set aggregate's final function: `next`
+/// hands over its `n` WITHIN GROUP rows in order (for the former, those
+/// whose value is not NULL), which are read once and not held.
+pub(crate) fn ordered_set(
+    item: &AggItem,
+    n: usize,
+    next: &mut dyn FnMut() -> PgWireResult<Option<Document>>,
+) -> PgWireResult<Bson> {
+    let field = item.field.as_deref().unwrap_or("");
+    let get = |d: &Document| d.get(field).cloned().unwrap_or(Bson::Null);
+    match item.func {
+        AggFunc::Mode => {
+            // `mode_final`: the most frequent value, the first such in
+            // sort order.
+            let mut best: Option<(Bson, usize)> = None;
+            let mut run: Option<(Bson, usize)> = None;
+            loop {
+                let value = next()?.map(|d| get(&d));
+                if let (Some((held, count)), Some(v)) = (run.as_mut(), &value) {
+                    if secantus_pgplan::compare_values(held, v) == Some(Ordering::Equal) {
+                        *count += 1;
+                        continue;
+                    }
+                }
+                if let Some((v, count)) = run.take() {
+                    if best.as_ref().is_none_or(|(_, most)| count > *most) {
+                        best = Some((v, count));
+                    }
+                }
+                match value {
+                    Some(v) => run = Some((v, 1)),
+                    None => return Ok(best.map_or(Bson::Null, |(v, _)| v)),
+                }
             }
-            let ints: Vec<i64> = non_null
-                .iter()
-                .filter_map(|v| match v {
-                    Bson::Int32(i) => Some(i64::from(*i)),
-                    Bson::Int64(i) => Some(*i),
-                    _ => None,
-                })
-                .collect();
-            let Some(first) = ints.first() else {
-                return Ok(Bson::Null);
-            };
-            let r = ints.iter().skip(1).fold(*first, |a, b| match item.func {
-                AggFunc::BitAnd => a & b,
-                AggFunc::BitOr => a | b,
-                _ => a ^ b,
-            });
-            Ok(match non_null.first() {
-                Some(Bson::Int32(_)) => Bson::Int32(r as i32),
-                _ => Bson::Int64(r),
-            })
         }
-        AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::Mode => {
-            // The WITHIN GROUP values, NULLs skipped, already in the written
-            // order (the caller sorted by it).
-            let values = non_null;
-            if item.func == AggFunc::Mode {
-                return Ok(mode(&values));
-            }
+        AggFunc::PercentileCont | AggFunc::PercentileDisc => {
             let Some(direct) = item.direct.first() else {
                 return Ok(Bson::Null);
             };
-            let one = |p: &Bson| -> PgWireResult<Bson> {
-                let Some(frac) = as_f64(p) else {
-                    return Ok(Bson::Null);
-                };
-                if !(0.0..=1.0).contains(&frac) || frac.is_nan() {
-                    return Err(user_error(
+            let fraction = |p: &Bson| -> PgWireResult<Option<f64>> {
+                match as_f64(p) {
+                    Some(f) if !(0.0..=1.0).contains(&f) => Err(user_error(
                         "22003",
-                        format!("percentile value {} is not between 0 and 1", g_format(frac)),
-                    ));
+                        format!("percentile value {} is not between 0 and 1", g_format(f)),
+                    )),
+                    f => Ok(f),
                 }
-                if values.is_empty() {
-                    return Ok(Bson::Null);
-                }
-                Ok(if item.func == AggFunc::PercentileCont {
-                    percentile_cont(&values, frac)
-                } else {
-                    let n = values.len();
-                    let row = (frac * n as f64).ceil() as usize;
-                    values[row.max(1) - 1].clone()
-                })
             };
-            match direct {
-                Bson::Null => Ok(Bson::Null),
-                Bson::Array(fracs) => {
-                    if values.is_empty() {
-                        return Ok(Bson::Null);
-                    }
-                    Ok(Bson::Array(
-                        fracs.iter().map(one).collect::<PgWireResult<_>>()?,
-                    ))
-                }
-                p => one(p),
+            let fractions = match direct {
+                Bson::Null => return Ok(Bson::Null),
+                // No rows is NULL before an array's fractions are looked at.
+                Bson::Array(_) if n == 0 => return Ok(Bson::Null),
+                Bson::Array(fracs) => fracs
+                    .iter()
+                    .map(fraction)
+                    .collect::<PgWireResult<Vec<_>>>()?,
+                p => vec![fraction(p)?],
+            };
+            if n == 0 {
+                return Ok(Bson::Null);
             }
-        }
-        AggFunc::HypRank
-        | AggFunc::HypDenseRank
-        | AggFunc::HypPercentRank
-        | AggFunc::HypCumeDist => {
-            // The hypothetical row has one value per ordering column, and a
-            // row compares with it column by column (RP-283).
-            let fields: Vec<String> = item
-                .order
-                .iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    if i == 0 {
-                        field.to_string()
-                    } else {
-                        k.field.clone()
-                    }
-                })
-                .collect();
-            let tuple = |d: &Document| -> Vec<Bson> { fields.iter().map(|f| get(d, f)).collect() };
-            let cmp_tuples = |a: &[Bson], b: &[Bson]| -> Ordering {
-                a.iter()
-                    .zip(b)
-                    .zip(&item.order)
-                    .map(|((x, y), k)| compare_with_key(x, y, Some(k)))
-                    .find(|o| *o != Ordering::Equal)
-                    .unwrap_or(Ordering::Equal)
+            let cont = item.func == AggFunc::PercentileCont;
+            // The rows a fraction reads, by position.
+            let reads = |frac: f64| -> (usize, usize) {
+                if cont {
+                    let pos = frac * (n - 1) as f64;
+                    (pos.floor() as usize, pos.ceil() as usize)
+                } else {
+                    let row = ((frac * n as f64).ceil() as usize).max(1) - 1;
+                    (row, row)
+                }
             };
-            let hypo: Vec<Bson> = (0..fields.len())
-                .map(|i| item.direct.get(i).cloned().unwrap_or(Bson::Null))
-                .collect();
-            let n = rows.len();
-            let cmp_to_hypo = |d: &Document| cmp_tuples(&tuple(d), &hypo);
-            let before = rows
+            let mut values: std::collections::BTreeMap<usize, Bson> = fractions
                 .iter()
-                .filter(|d| cmp_to_hypo(d) == Ordering::Less)
-                .count();
-            Ok(match item.func {
-                AggFunc::HypRank => Bson::Int64(before as i64 + 1),
-                AggFunc::HypDenseRank => {
-                    let mut distinct: Vec<Vec<Bson>> = Vec::new();
-                    for d in rows {
-                        let v = tuple(d);
-                        if cmp_tuples(&v, &hypo) == Ordering::Less
-                            && !distinct
-                                .iter()
-                                .any(|x| cmp_tuples(x, &v) == Ordering::Equal)
-                        {
-                            distinct.push(v);
-                        }
+                .flatten()
+                .flat_map(|f| {
+                    let (a, b) = reads(*f);
+                    [a, b]
+                })
+                .map(|at| (at, Bson::Null))
+                .collect();
+            if let Some(last) = values.keys().next_back().copied() {
+                for at in 0..=last {
+                    let Some(d) = next()? else { break };
+                    if let Some(slot) = values.get_mut(&at) {
+                        *slot = get(&d);
                     }
-                    Bson::Int64(distinct.len() as i64 + 1)
                 }
-                AggFunc::HypPercentRank => {
-                    if n == 0 {
-                        float_bson(0.0)
+            }
+            let at = |i: usize| values.get(&i).cloned().unwrap_or(Bson::Null);
+            let mut out = fractions.iter().map(|frac| match frac {
+                None => Bson::Null,
+                Some(frac) => {
+                    let (first, second) = reads(*frac);
+                    if cont {
+                        percentile_cont(n, *frac, &at(first), &at(second))
                     } else {
-                        float_bson(before as f64 / n as f64)
+                        at(first)
                     }
                 }
-                _ => {
-                    let upto = rows
-                        .iter()
-                        .filter(|d| cmp_to_hypo(d) != Ordering::Greater)
-                        .count();
-                    float_bson((upto + 1) as f64 / (n + 1) as f64)
-                }
+            });
+            Ok(match direct {
+                Bson::Array(_) => Bson::Array(out.collect()),
+                _ => out.next().unwrap_or(Bson::Null),
             })
         }
-        _ => Ok(Bson::Null),
+        _ => hypothetical_set(item, n, next),
     }
+}
+
+/// `rank`, `dense_rank`, `percent_rank` and `cume_dist` `WITHIN GROUP`.
+fn hypothetical_set(
+    item: &AggItem,
+    n: usize,
+    next: &mut dyn FnMut() -> PgWireResult<Option<Document>>,
+) -> PgWireResult<Bson> {
+    // The hypothetical row has one value per ordering column, and a row
+    // compares with it column by column (RP-283).
+    let fields: Vec<&str> = item
+        .order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| match i {
+            0 => item.field.as_deref().unwrap_or(""),
+            _ => k.field.as_str(),
+        })
+        .collect();
+    let cmp_tuples = |a: &[Bson], b: &[Bson]| -> Ordering {
+        a.iter()
+            .zip(b)
+            .zip(&item.order)
+            .map(|((x, y), k)| compare_with_key(x, y, Some(k)))
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    };
+    let hypo: Vec<Bson> = (0..fields.len())
+        .map(|i| item.direct.get(i).cloned().unwrap_or(Bson::Null))
+        .collect();
+    // The rows before the hypothetical one, those up to and including its
+    // peers, and the distinct rows before it.
+    let (mut before, mut upto, mut distinct) = (0usize, 0usize, 0i64);
+    let mut last: Option<Vec<Bson>> = None;
+    while let Some(d) = next()? {
+        let row: Vec<Bson> = fields
+            .iter()
+            .map(|f| d.get(*f).cloned().unwrap_or(Bson::Null))
+            .collect();
+        match cmp_tuples(&row, &hypo) {
+            Ordering::Less => {
+                before += 1;
+                upto += 1;
+                if last
+                    .as_ref()
+                    .is_none_or(|l| cmp_tuples(l, &row) != Ordering::Equal)
+                {
+                    distinct += 1;
+                }
+                last = Some(row);
+            }
+            Ordering::Equal => upto += 1,
+            Ordering::Greater => {}
+        }
+    }
+    Ok(match item.func {
+        AggFunc::HypRank => Bson::Int64(before as i64 + 1),
+        AggFunc::HypDenseRank => Bson::Int64(distinct + 1),
+        AggFunc::HypPercentRank if n == 0 => float_bson(0.0),
+        AggFunc::HypPercentRank => float_bson(before as f64 / n as f64),
+        _ => float_bson((upto + 1) as f64 / (n + 1) as f64),
+    })
+}
+
+/// Whether `f` is computed from its sorted WITHIN GROUP rows.
+pub(crate) fn is_ordered_set(f: AggFunc) -> bool {
+    matches!(
+        f,
+        AggFunc::PercentileCont
+            | AggFunc::PercentileDisc
+            | AggFunc::Mode
+            | AggFunc::HypRank
+            | AggFunc::HypDenseRank
+            | AggFunc::HypPercentRank
+            | AggFunc::HypCumeDist
+    )
 }
 
 /// `%g`, as the percentile error message prints the fraction.
@@ -382,72 +364,84 @@ fn compare_with_key(a: &Bson, b: &Bson, key: Option<&OrderKey>) -> Ordering {
     }
 }
 
-/// `percentile_cont`: linear interpolation between the two rows around
-/// `frac * (n - 1)` (`float8_lerp`).
-fn percentile_cont(values: &[Bson], frac: f64) -> Bson {
-    let n = values.len();
+/// `percentile_cont`: linear interpolation between the values of the two
+/// rows around `frac * (n - 1)` (`float8_lerp`).
+fn percentile_cont(n: usize, frac: f64, first: &Bson, second: &Bson) -> Bson {
     let pos = frac * (n - 1) as f64;
-    let first = pos.floor() as usize;
-    let second = pos.ceil() as usize;
-    let lo = as_f64(&values[first]).unwrap_or(0.0);
-    if first == second {
+    let lo = as_f64(first).unwrap_or(0.0);
+    if pos.floor() == pos.ceil() {
         return float_bson(lo);
     }
-    let hi = as_f64(&values[second]).unwrap_or(0.0);
+    let hi = as_f64(second).unwrap_or(0.0);
     // `proportion = percentile * (n - 1) - first_row` and `float8_lerp`'s
     // `lo + pct * (hi - lo)`, each a FUSED multiply-add: the reference
     // server is an arm64 clang build, which contracts both, and only the
     // fused form reproduces its last digit (0.9 over 4 rows gives
     // -3.5000000000000004, not -3.500000000000001). An x86 build without FMA
     // rounds each step separately.
-    let proportion = frac.mul_add((n - 1) as f64, -(first as f64));
+    let proportion = frac.mul_add((n - 1) as f64, -pos.floor());
     float_bson(proportion.mul_add(hi - lo, lo))
 }
 
-/// `mode_final`: the most frequent value, the first such in sort order.
-fn mode(values: &[Bson]) -> Bson {
-    let mut best: Option<(&Bson, usize)> = None;
-    let mut i = 0;
-    while i < values.len() {
-        let mut j = i + 1;
-        while j < values.len()
-            && secantus_pgplan::compare_values(&values[i], &values[j]) == Some(Ordering::Equal)
-        {
-            j += 1;
-        }
-        let freq = j - i;
-        if best.is_none_or(|(_, f)| freq > f) {
-            best = Some((&values[i], freq));
-        }
-        i = j;
-    }
-    best.map_or(Bson::Null, |(v, _)| v.clone())
+fn float_overflow() -> PgWireError {
+    user_error("22003", "value out of range: overflow".into())
 }
 
-/// `float8_accum`: `(N, Sx, Sxx)` by the Youngs-Cramer update.
-fn float8_accum(values: impl Iterator<Item = f64>) -> (f64, f64, f64) {
-    let (mut n, mut sx, mut sxx) = (0.0f64, 0.0f64, 0.0f64);
-    for v in values {
-        let prev_n = n;
-        n += 1.0;
-        sx += v;
+/// `float8_accum`'s state, `(N, Sx, Sxx)`, by the Youngs-Cramer update.
+#[derive(Default)]
+pub(crate) struct Variance {
+    n: f64,
+    sx: f64,
+    sxx: f64,
+}
+
+impl Variance {
+    pub(crate) fn add(&mut self, v: f64) -> PgWireResult<()> {
+        let (prev_n, prev_sx) = (self.n, self.sx);
+        self.n += 1.0;
+        self.sx += v;
         if prev_n > 0.0 {
             // `newval * N - Sx` is a fused multiply-add in the reference
             // (arm64 clang) build; the division that follows is not.
-            let tmp = v.mul_add(n, -sx);
-            sxx += tmp * tmp / (n * prev_n);
-            if sxx.is_infinite() && !v.is_infinite() {
-                // PostgreSQL reports an overflow here; keep the value.
+            let tmp = v.mul_add(self.n, -self.sx);
+            self.sxx += tmp * tmp / (self.n * prev_n);
+            // An overflow only where finite values made an infinite
+            // result; Sxx is NaN, never infinite, once one was not finite.
+            if self.sx.is_infinite() || self.sxx.is_infinite() {
+                if !prev_sx.is_infinite() && !v.is_infinite() {
+                    return Err(float_overflow());
+                }
+                self.sxx = f64::NAN;
             }
         } else if v.is_nan() || v.is_infinite() {
-            sxx = f64::NAN;
+            self.sxx = f64::NAN;
         }
+        Ok(())
     }
-    (n, sx, sxx)
+
+    /// `float8_var_samp` and its three siblings.
+    pub(crate) fn result(&self, func: AggFunc) -> Bson {
+        let (sample, stddev) = variance_kind(func);
+        if self.n == 0.0 || (sample && self.n <= 1.0) {
+            return Bson::Null;
+        }
+        let var = self.sxx / if sample { self.n - 1.0 } else { self.n };
+        float_bson(if stddev { var.sqrt() } else { var })
+    }
+}
+
+/// Whether a variance aggregate is over a sample, and whether it is the
+/// standard deviation.
+pub(crate) fn variance_kind(func: AggFunc) -> (bool, bool) {
+    (
+        matches!(func, AggFunc::VarSamp | AggFunc::StddevSamp),
+        matches!(func, AggFunc::StddevSamp | AggFunc::StddevPop),
+    )
 }
 
 /// `float8_regr_accum`'s state: N, Sx, Sxx, Sy, Syy, Sxy.
-struct Regr {
+#[derive(Default)]
+pub(crate) struct Regr {
     n: f64,
     sx: f64,
     sxx: f64,
@@ -456,44 +450,91 @@ struct Regr {
     sxy: f64,
 }
 
-fn regr_accum(pairs: impl Iterator<Item = (f64, f64)>) -> Regr {
-    let mut a = Regr {
-        n: 0.0,
-        sx: 0.0,
-        sxx: 0.0,
-        sy: 0.0,
-        syy: 0.0,
-        sxy: 0.0,
-    };
-    for (y, x) in pairs {
-        let prev_n = a.n;
-        a.n += 1.0;
-        a.sx += x;
-        a.sy += y;
+impl Regr {
+    /// Add a pair, neither NULL: `corr(y, x)`'s FIRST argument is the
+    /// dependent variable.
+    pub(crate) fn add(&mut self, y: f64, x: f64) -> PgWireResult<()> {
+        let (prev_n, prev_sx, prev_sy) = (self.n, self.sx, self.sy);
+        self.n += 1.0;
+        self.sx += x;
+        self.sy += y;
         if prev_n > 0.0 {
             // Each update as the reference build computes it: the
             // multiply-adds fused (arm64 clang contracts them).
-            let tmp_x = x.mul_add(a.n, -a.sx);
-            let tmp_y = y.mul_add(a.n, -a.sy);
-            let scale = 1.0 / (a.n * prev_n);
-            a.sxx = (tmp_x * tmp_x).mul_add(scale, a.sxx);
-            a.syy = (tmp_y * tmp_y).mul_add(scale, a.syy);
-            a.sxy = (tmp_x * tmp_y).mul_add(scale, a.sxy);
+            let tmp_x = x.mul_add(self.n, -self.sx);
+            let tmp_y = y.mul_add(self.n, -self.sy);
+            let scale = 1.0 / (self.n * prev_n);
+            self.sxx = (tmp_x * tmp_x).mul_add(scale, self.sxx);
+            self.syy = (tmp_y * tmp_y).mul_add(scale, self.syy);
+            self.sxy = (tmp_x * tmp_y).mul_add(scale, self.sxy);
+            // As `Variance::add`, for each sum by the values it is made of.
+            let x_finite = !prev_sx.is_infinite() && !x.is_infinite();
+            let y_finite = !prev_sy.is_infinite() && !y.is_infinite();
+            let x_over = self.sx.is_infinite() || self.sxx.is_infinite();
+            let y_over = self.sy.is_infinite() || self.syy.is_infinite();
+            if (x_over && x_finite)
+                || (y_over && y_finite)
+                || (self.sxy.is_infinite() && x_finite && y_finite)
+            {
+                return Err(float_overflow());
+            }
+            for sum in [&mut self.sxx, &mut self.syy, &mut self.sxy] {
+                if sum.is_infinite() {
+                    *sum = f64::NAN;
+                }
+            }
         } else {
             if x.is_nan() || x.is_infinite() {
-                a.sxx = f64::NAN;
-                a.sxy = f64::NAN;
+                self.sxx = f64::NAN;
+                self.sxy = f64::NAN;
             }
             if y.is_nan() || y.is_infinite() {
-                a.syy = f64::NAN;
-                a.sxy = f64::NAN;
+                self.syy = f64::NAN;
+                self.sxy = f64::NAN;
             }
         }
+        Ok(())
     }
-    a
 }
 
-fn regr_final(f: AggFunc, a: &Regr) -> Bson {
+/// `bit_and` / `bit_or` / `bit_xor` of the state and one more value, which
+/// is the state itself for the first (their transition functions are
+/// strict). Bit strings are of one length, or 22026 as the operators say.
+pub(crate) fn bit_step(func: AggFunc, state: Option<&Bson>, v: &Bson) -> PgWireResult<Bson> {
+    let Some(state) = state else {
+        return Ok(v.clone());
+    };
+    let symbol = match func {
+        AggFunc::BitAnd => "&",
+        AggFunc::BitOr => "|",
+        _ => "#",
+    };
+    if let Some(out) = secantus_pgplan::bit_string_aggregate(&[state.clone(), v.clone()], symbol) {
+        return out.map_err(|e| crate::PgHandler::err(&e));
+    }
+    let int = |v: &Bson| match v {
+        Bson::Int32(i) => Some(i64::from(*i)),
+        Bson::Int64(i) => Some(*i),
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (int(state), int(v)) else {
+        return Err(crate::PgHandler::err(&secantus_pgplan::Error::Internal(
+            format!("{func:?} over {state:?} and {v:?}"),
+        )));
+    };
+    let r = match func {
+        AggFunc::BitAnd => a & b,
+        AggFunc::BitOr => a | b,
+        _ => a ^ b,
+    };
+    Ok(match state {
+        Bson::Int32(_) => Bson::Int32(r as i32),
+        _ => Bson::Int64(r),
+    })
+}
+
+/// The regression family's final functions.
+pub(crate) fn regr_final(f: AggFunc, a: &Regr) -> Bson {
     if f == AggFunc::RegrCount {
         return Bson::Int64(a.n as i64);
     }

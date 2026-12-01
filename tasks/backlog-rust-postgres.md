@@ -936,7 +936,11 @@ one beside it.
     `--then`) has one of two causes. A WHERE constant on a column a
     clause reads puts the constant in that clause's class, so each member
     is restricted in its scan and no clause joins them: the search
-    declines (`four_table_chain`), with or without an ORDER BY. And an
+    declines (`four_table_chain`), with or without an ORDER BY (since
+    2026-11-30, RP-1227's streamed join, such a join with NO ORDER BY
+    leaves PostgreSQL's rows in its order: 32 shapes at 20 and 40 rows,
+    interleaved duplicates in any of the four tables included, on a
+    private 15.20; its EXPLAIN is still not PostgreSQL's plan). And an
     ORDER BY whose first key the WHERE fixes is sorted by the key after
     it, or by nothing, where the search takes it for a real key.
     Declined still, and wrong where ties decide: those two; a later key
@@ -948,7 +952,7 @@ one beside it.
     two-table join with a subquery side.
   - Sorts that spill to disk runs are not PostgreSQL's merge.
   Backlog-ID: RP-028
-  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes, tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_join_on_a_key_the_where_fixes
+  Verify: tests/backlog/test_rust_postgres_gaps.py::test_a_four_table_chain_order_by_two_keys_over_a_two_column_index, tests/backlog/test_rust_postgres_gaps.py::test_a_two_table_join_order_by_a_first_key_the_where_fixes
 
 - [ ] **OPEN — RUST pgserver on LINUX: psycopg's timing tests fail in CI
       and pass on macOS (first measured 2026-10-12).** No Linux lane ran
@@ -1315,35 +1319,53 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **A select over a join whose order is searched, and some aggregates
-      over a join, still hold every joined row.** PostgreSQL holds a join's
-      inner side and an aggregate's transition states, never an input row
-      (a DISTINCT aggregate sorts its input within `work_mem`, on disk past
-      it). Every aggregate with a transition state (`agg_state.rs`:
-      `count`, `min` / `max`, `bool_and` / `bool_or`, a numeric `sum` /
-      `avg`, each with any argument and FILTER) now holds no row, grouped
-      or not, over a streamed join or plain subqueries over one. Still
-      held, each measured on a fresh debug server (2026-11-30):
-      - An aggregate with no state there, computed from its rows by
-        `compute_aggregate`: `stddev(e.a)` over the 194,950 rows of
-        `e.a > f.a` (2,000 x 100) rose 284 MB, and so for the other
-        families of `aggregates.rs`, each of which needs its own
-        transition function. A GROUP BY with one holds its input up to
-        64 MB ENCODED (`grouped_in_bounded_memory_from`).
-      - `count(distinct e.a)` over the same join (+107 MB): DISTINCT, and
-        an aggregate's own ORDER BY, need the sort `nodeAgg.c` gives them.
-      - A plain select over a join whose order is searched
-        (`three_table_plan`), which `prepared_join_rows` declines to
-        stream: the chain `e join e e3 on e.a < e3.a join zs on e3.a >
-        zs.a` over 200 and 10 analysed rows rose 234 MB for 198,835 rows.
-        RP-919's `test_a_chain_of_inequality_joins_runs_in_the_searched_order`
-        builds 4,994,835 (3.6 GB) to read five.
-      Also slow, not only large: `count(*)` over that chain's 4,994,835
-      rows rises 5 MB but takes 48 s in a debug build, where PostgreSQL
-      takes 0.4 s. A narrow join hands on all the rows 256 left rows make
-      at once, so 400,000 rows of 200 matches each rose 47 MB.
-      Verify: tests/backlog/test_rp_join_memory.py::test_an_aggregate_without_a_state_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_distinct_aggregate_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_a_select_over_a_searched_join_does_not_hold_its_rows
+- [ ] **A sort over a join, and an aggregate's collected values, still hold
+      far more memory than PostgreSQL does.** No aggregate but `sum(money)`
+      holds an input row: each has a transition state (`agg_state.rs`), one
+      with DISTINCT or an ORDER BY sorts its arguments alone, on disk past
+      32 MB, and a join of three to eight tables whose order is searched
+      streams its last join to a select with no LIMIT or ORDER BY and to an
+      aggregate. Still held, each measured on a fresh debug server
+      (2026-11-30):
+      - A select's ORDER BY over a join. A run is 16 MB of rows counted
+        ENCODED (`RunBuilder`, `try_stream_join_select`), about fifteen
+        times that decoded: the 194,950 rows of `e.a > f.a` (2,000 x 100)
+        sorted in memory rose 224 MB. PostgreSQL sorts them on disk
+        (`external merge`, 3,448 kB). A run counted decoded must still hold
+        as many rows as PostgreSQL's `work_mem` does (about 47,000 narrow
+        ones), or ties it leaves where its quicksort does would move.
+      - A select over a searched join with an ORDER BY or a LIMIT, read
+        whole: the chain `e join e e3 on e.a < e3.a join zs on e3.a > zs.a`
+        over 200 and 10 rows rose 236 MB under `ORDER BY e.a`. Its LIMIT is
+        planned apart (`GENERAL_JOIN_LIMIT`).
+      - The values `array_agg`, `string_agg`, `json_agg` and the other
+        aggregates of `TransState::Values` collect, decoded, and copied by
+        the function over them (`array_length(array_agg(e.a), 1)` +110 MB,
+        `string_agg` +120 MB, `json_agg` +162 MB). PostgreSQL's
+        `array_agg` keeps a Datum of 8 bytes for each, and the other two
+        their text.
+      - `sum(money)`, the one aggregate with no state (+119 MB).
+      - A searched join's inputs: every join below its last is held, as is
+        all of a full merge or a merge right join, whose rows are placed
+        once all are made, and all of a nested loop over a parameterized
+        join. A narrow join hands on all the rows 256 left rows make at
+        once, so 400,000 rows of 200 matches each rose 47 MB.
+      Also slow, not only large: `count(*)` over that chain of 2,000 and 10
+      rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
+      takes 0.4 s.
+      Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
+
+- [ ] **`CREATE AGGREGATE` refuses a schema-qualified state function.**
+      `create aggregate rp1.sumsq(int) (sfunc = rp1.addsq, stype = int,
+      initcond = '0')` is 42883 (`function rp1.addsq(integer, integer) does
+      not exist`) for a function that exists; PostgreSQL 15.20 creates the
+      aggregate, and `rp1.sumsq` of 1, 2, 3 is 14. `user_agg.rs` finds a
+      state or final function by its bare name (`user_fn`), so it works
+      only unqualified, with the schema on the `search_path`. Found working
+      RP-1227 (2026-11-30).
+      Verify: tests/backlog/test_rp_aggregate_states.py::test_create_aggregate_takes_a_qualified_state_function
+      Backlog-ID: RP-1513
 
 ## Found by a CI run (2026-11-07)
 
@@ -1518,7 +1540,9 @@ batch, their tests regression tests:
       before:
       - GIN `=` on arrays; a key or an array element of a type other than
         those below, whose indexes `pg_relation_size` reads as 0; an
-        ANALYZEd array column (MCELEM statistics);
+        ANALYZEd array column holding an array of more than one dimension
+        or over 1,024 bytes, whose statistics are not modelled (the others'
+        MCELEM statistics price the scan since RP-1514);
       - `jsonb_ops` scans (`@>`, `?`, `?|`, `?&`): its pages and keys are
         modelled, its `extractQuery` and consistent functions are not;
       - `jsonb_path_ops` scans (`@>`, `@?`, `@@`): its pages and keys
@@ -1702,9 +1726,13 @@ a regression test.
       default, constraint or non-pinned type is tied to -- every other
       subcommand, a new TOAST table and the role caches a non-superuser's
       permission checks read stop its walk, and a view that depends on a
-      dropped column is not seen: its pg_depend rows count as none), the rule
-      queries of system views (`pg_stat_*`), a join of more than two
-      relations or of a non-catalog, and a two-catalog join's plan where
+      dropped column is not seen: its pg_depend rows count as none), the
+      planning and execution of a system view's query (`pg_stat_*`; its
+      rules and their rewriting are walked), a user's rules other than a
+      view's `_RETURN`, a composite-returning or user function's row type
+      in a view's join, EXECUTE, a PREPARE of anything but a SELECT, a join
+      of more than two relations or of a non-catalog, and a two-catalog
+      join's plan where
       the walk cannot price it (a LIMIT, grouping, an ORDER BY a join key,
       a restriction the catalog estimator does not price, a full index
       scan in the join key's order, a Material inner's lazily read scan,
@@ -1713,8 +1741,12 @@ a regression test.
       rows), a pattern whose fixed prefix
       is not all of it (`^(rpc.*)$`, `LIKE 'rpc_t'`: the range conditions
       and their estimates), ILIKE and
-      `~*`, subqueries, CTEs, windows, PL/pgSQL bodies, and texts over 64
-      KiB. A pattern whose fixed prefix is all of it becoming the index's
+      `~*`, subqueries, CTEs, DISTINCT's and a set operation's sort and
+      grouping operators, USING's equality, an untyped parameter's type
+      (a FROM subquery, an EXISTS, a DISTINCT, a UNION, a JOIN USING and an
+      untyped `$1`, each in a PREPARE, read less here than on a private
+      15.20 cluster, 2026-11-30), windows, PL/pgSQL bodies, and texts over
+      64 KiB. A pattern whose fixed prefix is all of it becoming the index's
       equality, `COLLATE`'s lookups and `pg_table_is_visible` on the rows a
       scan returns are walked since 2026-11-13 (regression tests
       `tests/backlog/test_rp_catalog_reads.py::test_gap[a pattern's exact
@@ -1736,8 +1768,32 @@ a regression test.
       describe query]` and `test_a_catalog_joins_method_decides_its_reads`).
       The side's rows multiply the equality's clamped estimate by
       `pg_table_is_visible`'s selectivity, where PostgreSQL clamps the
-      product once. Measured 2026-11-25: a `pg_stat_*` view 16 counters
-      match, 22 differ.
+      product once. Since 2026-11-30 a view's rules are read and rewritten
+      as PostgreSQL does (`catalog_reads/rewrite.rs`, over the stored
+      `ev_action` trees): each `pg_rewrite` row, the `pg_toast_2618` fetch
+      of an action moved out of line, `AcquireRewriteLocks`' check of every
+      join column, row security and the nested views; and a PREPARE of a
+      SELECT is walked through its rewriting (regression test
+      `test_a_views_rules_are_read_and_rewritten`; a PREPARE of `select 1`
+      from each of the 134 system views this server answers matched a
+      private 15.20 cluster). The trees are built at a process's first use
+      of a system view, if nothing built them before: about 150 ms in a
+      release build on the M1, nearly all of it reading the catalog rows
+      the analysis needs (51 ms after a CREATE VIEW, which shares them).
+      What is left of the gap test's `select ... from pg_stat_user_tables`
+      is its planning and execution, so of the second mark's 23 counters
+      only 2 equal the literal. The plan there, the view's quals pushed
+      down into it: a Subquery Scan over a GroupAggregate over a Sort over
+      a Nested Loop. Its outer side is a Nested Loop Left Join of
+      `pg_class` (Index Scan by relname) to `pg_index` (Index Only Scan of
+      `pg_index_indrelid_index`), its inner a Seq Scan of `pg_namespace`.
+      An EXPLAIN EXECUTE after the PREPARE reads the planning alone, which
+      is how to take it a layer at a time. On a fresh cluster the
+      first run of the scenario reads `pg_index_indrelid_index` as [7, 10,
+      9], and every later one [7, 10, 10], the literal (two private 15.20
+      clusters, each the same): probably the planner's endpoint probe of an
+      all-visible page, not traced. The test runs on a fresh server, so
+      settle which answer it should hold when that counter is modelled.
       Backlog-ID: RP-290
       Verify: tests/backlog/test_rp_catalog_reads.py::test_gap[a statistics view]
 - [ ] **A catalog row DDL other than CREATE TABLE, VIEW or FUNCTION
@@ -1836,75 +1892,78 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **A stats snapshot outlives its transaction once the session has
-      made a function.** Under the default `stats_fetch_consistency =
-      cache`, a session that has run `CREATE FUNCTION` (SQL or PL/pgSQL)
-      keeps the values it first read past the end of each autocommit
-      statement: after `pg_stat_reset_single_table_counters('t1'::regclass)`
-      the next `pg_stat_get_numscans('t1'::regclass)` still reads 1 where
-      PostgreSQL 15.20 reads 0, and `pg_stat_get_db_xact_commit` of the
-      current database reads an older count. A `CREATE VIEW` in its place
-      does not do it, and under `stats_fetch_consistency = none` both read
-      right, so the snapshot `end_xact` clears is either not cleared or
-      refilled: how the statement after a `CREATE FUNCTION` reaches the
-      end of its transaction is the part to find (found while working
-      RP-1143).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_stats_snapshot_ends_with_its_transaction_after_create_function
-      Backlog-ID: RP-1318
-- [ ] **An unknown literal for an `oid` parameter is not read by `oidin`.**
-      PostgreSQL 15.20 coerces an untyped literal given an `oid`
-      parameter with `oidin` at parse analysis: `pg_get_userbyid('abc')`
-      and `pg_stat_get_numscans('pg_class')` are 22P02 `invalid input
-      syntax for type oid: "abc"` (`""` for an empty string), positioned
-      at the literal, while `' 1259 '` reads as 1259; and a `text`
-      argument matches no candidate (`pg_stat_get_numscans('pg_class'::text)`
-      is 42883 `function pg_stat_get_numscans(text) does not exist`). Here
-      the first two answer `unknown (OID=-1)` and NULL, the `pg_stat_*`
-      helper in `pgstat_sql.rs` looks a non-numeric string up as a user
-      relation's name, and the `text` call answers NULL. The faithful fix
-      coerces the literal to `oid` where the planner resolves the
-      function's argument types, for every function with an `oid`
-      parameter, not inside each executor helper (found while working
-      RP-1143).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin
-      Backlog-ID: RP-1319
-- [ ] **A superuser cannot signal the two launchers.** PostgreSQL 15.20
-      (private cluster, 2026-11-29) has the autovacuum launcher and the
-      logical replication launcher in its proc array, so a superuser's
-      `pg_cancel_backend` / `pg_terminate_backend` of either is true with
-      no WARNING: a cancel leaves the autovacuum launcher running under
-      the same pid, a terminate ends it and the postmaster starts another
-      under a new pid (and a new `backend_start`), and a cancel of the
-      logical replication launcher ends it, the postmaster starting it
-      again `bgw_restart_time` (5 s) later under a new pid. Here (since
-      RP-1141 each has its `pg_stat_activity` row) both answer false with
-      "PID n is not a PostgreSQL backend process", which is right only for
-      the auxiliary processes. The faithful fix signals the launcher
-      threads: a terminate ends the launcher (the logical launcher's
-      pending counts flushed as it exits, `pgstat_shutdown_hook`) and the
-      server starts a new one, with a pid drawn then; found while working
-      RP-1141.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_superuser_signals_the_launchers
-      Backlog-ID: RP-1323
-- [ ] **A fresh database's `pg_depend` holds 4 of `initdb`'s 1831 rows.**
-      Only `plpgsql`'s extension membership is there. A fresh PostgreSQL
-      15.20 cluster (private, 2026-11-29) also holds the system views' and
-      `information_schema`'s rewrite rules' dependencies (`pg_rewrite` on
-      `pg_class`, `pg_type`, `pg_proc`: 686), their relations' on their row
-      types and schemas (`pg_class` on `pg_type`, `pg_namespace`, and on
-      `pg_class`: 765), the row and array types' (298), the
-      snowball text search objects' (60), `plpgsql`'s on its handler
-      functions (3) and two domain constraints' (2), with 16 functions'
-      rows (15.20 has one more built-in function than 15.19). A
-      database-wide ANALYZE measures 4 rows where `pg_class` holds
-      initdb's 1831 and re-measures the catalog, which a fresh cluster's
-      first ANALYZE does not. The same first ANALYZE re-measures
-      `pg_collation` (911 rows here, 1283 on the box's cluster) and
-      `pg_description` (5137, 5233), whose rows `initdb` takes from the
-      operating system's locales, so which set a fresh server should hold
-      needs its own probe (found while working RP-1144).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_database_holds_initdbs_dependencies
-      Backlog-ID: RP-1329
+- [ ] **An untyped literal for a catalog function's parameter of a type
+      other than `oid` is not coerced.** PostgreSQL 15.20 reads it with the
+      parameter type's input function as the call is analysed:
+      `col_description('1259', 'x')` is 22P02 for type integer and
+      `pg_get_indexdef('2662', 0, 'x')` 22P02 for type boolean, at the
+      literal, where this server answers NULL and the definition. A call
+      its unknown arguments leave ambiguous is 42725
+      (`pg_size_pretty('5')`, `pg_get_viewdef('abc', null)`); here they
+      answer. `funcsig.rs`'s `select_candidates`, `unknown_resolution` and
+      `polymorphic_args` pass over every `pg_*` name and catalog reader
+      because the catalog columns' types once only approximated
+      PostgreSQL's. They no longer do: of 1,956 columns in the 202 catalog
+      relations both servers read, 7 differ (2026-11-30: four of
+      `pg_statistic_ext_data`'s, three of `pg_stats_ext`'s), so the
+      exclusion can go. `oid` parameters are judged already (`oid_call`,
+      RP-1319). The check of a SQL function's body at CREATE misses the
+      same for any function, `select abs('x')::int` among them: it types a
+      constant as the parameter that would stand in its place, and
+      `infer_param_types` takes only an `oid` from a function's signature.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_a_literal_for_a_parameter_of_another_type_is_coerced, tests/backlog/test_rp_oid_literal.py::test_a_function_body_reads_a_literal_argument
+      Backlog-ID: RP-1534
+- [ ] **A function given an argument analysis cannot type is not looked up
+      by its type.** PostgreSQL 15.20: `pg_get_userbyid(upper('x'))` is
+      42883 `function pg_get_userbyid(text) does not exist` and
+      `pg_get_userbyid(array[1])` 42883 for `integer[]`, at the call. Here
+      `call_arg_type` (`optype.rs`) gives no type for `upper`, whose
+      overloads include a polymorphic one, nor for an ARRAY constructor, so
+      the call is not judged and the value reaches the function: 22P02 for
+      `"X"`, and 0A000 `a cast of array to oid`.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_an_expression_argument_is_looked_up_by_its_type
+      Backlog-ID: RP-1535
+- [ ] **A catalog function given the name of an object that does not exist
+      answers.** PostgreSQL 15.20: `pg_get_viewdef('nosuch')` is 42P01
+      `relation "nosuch" does not exist` and `pg_database_size('nosuchdb')`
+      3D000 `database "nosuchdb" does not exist`; here NULL and a size.
+      Each takes the `text` / `name` overload, whose lookup fails as the
+      function runs, so neither error has a position. The same lookups in
+      `has_table_privilege('nosuch', 'select')` and
+      `pg_has_role('nosuch', 'member')` give the right error here with a
+      position PostgreSQL does not send.
+      Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
+      Backlog-ID: RP-1536
+- [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
+      15.20 (private cluster, 2026-11-30) refuses a negative one before
+      it signals anything (22003 `"timeout" must not be negative`, the
+      session lives on), and with a positive one waits until the process
+      is gone; when the time passes first, its source answers false with
+      a WARNING (`pg_wait_until_termination`; not measured). Here the
+      planner reads only the first argument, so `pg_terminate_backend(pid, -1)` ends the session and a
+      positive timeout returns at once. The fix carries the second
+      argument (positional or named) to the executor and waits there,
+      interruptibly, for a client backend's or a launcher's exit; found
+      while working RP-1323.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
+      Backlog-ID: RP-1537
+- [ ] **A fresh server's `pg_collation` and `pg_description` hold fewer
+      rows than its `pg_class` records.** `pg_collation` holds 911 rows
+      where `pg_class.reltuples` says 1283, and `pg_description` 5137 where
+      it says 5232; a fresh PostgreSQL 15.20 cluster (private, 2026-11-30)
+      holds 1283 and 5233, with the same `reltuples`. A first database-wide
+      ANALYZE so finds both catalogs changed. `initdb` takes the missing
+      collations from the operating system (`pg_import_system_collations`):
+      375 libc ones there, 3 here, the 907 ICU ones on both sides.
+      `pg_description` has 796 of the 892 collation comments, 2
+      `pg_extension` comments against 1, and 3228 function comments against
+      3229 (15.20 has one more function than 15.19). Which libc locales a
+      fresh server should hold -- the host's, as `initdb` reads them, or a
+      recorded set -- is not settled: probe `pg_import_system_collations` on
+      macOS and Linux first (found while working RP-1144; this was part of
+      RP-1329).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
+      Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the
       built-in catalogs. A plain `ANALYZE` (or `VACUUM ANALYZE`)
@@ -2031,28 +2090,35 @@ a regression test.
       a LEFT JOIN at any level of such a chain does too, each hashing its
       nullable relation alone: `VerboseChain::nullable`.) (Since 2026-11-18
       a FULL JOIN topping such a chain with no WHERE does too:
-      `VerboseChain::full`.) (Since 2026-11-18 so does a FULL JOIN at any
-      level below only outer joins, and a LEFT JOIN above or below one:
-      an outer join's ON reduces nothing below it.) Still the plain plan: a nested loop or merge
-      join in a chain, a RIGHT join in one (its plain plan matches over analysed tables
-      since 2026-11-28), a FULL JOIN
-      below an inner join (its plain plan differs too), a WHERE over a FULL JOIN (`... full join e e2
-      on e2.a = k.a where e.b <> 'x'` is reduced to a `Hash Left Join` on
-      PostgreSQL 15.19, `reduce_outer_joins`, whose plain plan matches here), a LEFT JOIN an inner ON above reduces to an inner one (its plain
-      plan matches since 2026-11-25), a WHERE on a LEFT JOIN's nullable side (its plain plan differs
-      too: `... left join e e2 on e2.a = k.a where e2.b <> 'x'` is reduced
-      and reordered on PostgreSQL 15.19, `where e2.b is null` a `Hash Right
-      Join` of `e2` and `k` under a Hash), and a WHERE conjunct
+      `VerboseChain::full`.) Since 2026-11-30 VERBOSE draws the plan the
+      join order search picks, as EXPLAIN does (it drew the written
+      chain, another plan), and one model prints every hash and merge
+      join of such a chain, or of two relations, in any order and of any
+      kind `reduce_outer_joins` leaves: RIGHT joins, FULL joins anywhere,
+      and a WHERE or an ON that reduces one (`VerboseChain::outer` is
+      `make_outerjoininfo`'s `min_lefthand` and `min_righthand`, whose
+      union is the `ojscope` an outer ON's columns are needed for; it
+      replaces `nullable` and `full`). Of 1,800 random chains of three
+      over analysed tables against a private PostgreSQL 15.20 cluster
+      (autovacuum off), 1,316 have PostgreSQL's plain plan; of those
+      1,272 now print its VERBOSE, 44 the plain plan and none a wrong
+      list (of the first 400: 297, of which 37, 215 and 45 before). Still
+      the plain plan: a WHERE the outer join's NULLs may pass (`... e
+      left join h on e.a = h.a where h.b is null`, the join's `Filter`,
+      its column needed up to it), in a pair or a chain; a nested loop in
+      a chain; a RIGHT join among four relations or more; a scan through
+      a bitmap or an Index Only Scan of any index but a one-column
+      primary key; and a WHERE conjunct
       reading two of its relations (`explain (verbose, costs off) select
       e.b, e2.b from e join k on e.a = k.a join e e2 on e2.a = e.a where
       e2.b <> k.b` on PostgreSQL 15.19 prints each node's `Output` and the
       `Join Filter` on the join below it; that query's plain plan also
-      joins in another order here, RP-1059). As of 2026-11-18 every
-      remaining shape probed has a plain plan that differs too, so each
+      joins in another order here, RP-1059). Of these, the filter
+      above an outer join has PostgreSQL's plain plan and waits on
+      nothing; the plain plans of the others named below differ too, so each
       waits on the item named: a WHERE conjunct reading two relations of a
       chain (RP-1059, all three pairings), a nested loop in a chain (RP-1059
-      for `where e.a < 5`); a RIGHT join's plain plan matches since
-      2026-11-28, so only its VERBOSE half is left. Work those first; the
+      for `where e.a < 5`). Work those first; the
       VERBOSE half then follows the chain's `Output` rules above. (Since
       2026-11-26 a join of two relations or a chain whose class a WHERE
       constant fixes, RP-1065's Nested Loops, prints every node's
@@ -2077,7 +2143,7 @@ a regression test.
       e.a`, still prints the plain plan, PostgreSQL 15.20 printing it
       as the join's `Join Filter` on the preserved side and an `Index
       Cond` or `Filter` on the nullable side's scan.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a three-way join with a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a merge join over an index only scan], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of a descending merge join with a where], tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of an outer join with a filter above it]
       Backlog-ID: RP-966
 
 - [ ] **A three-way join over analysed tables is drawn in its written
@@ -2119,19 +2185,35 @@ a regression test.
       a side whose WHERE fixes a unique index (`inner_unique`, not
       weighed); a key whose distinct count is the 200 default, or whose
       leading index is not one plain B-tree.
-      (2) a parameterized index nested loop, which the search without a
-      LIMIT does not weigh (`JoinRel::add_paths_on` has no parameterized
-      inner; the LIMIT search's `add_paths_general` does): `... on e2.a =
-      k.a where e.a < 5` is on PostgreSQL 15.19 a Nested Loop of `(e2 join
-      e)`, `e` the filtered Hash, into an Index Only Scan of `k` with
-      `Join Filter: (e.a = k.a)`.
-      (3) the scan of a filtered table never analysed, which is drawn as
-      the storage engine's `explain_plan` picks it, not as the search
-      prices it (`join_side` returns a cost and no index): `... from p20
-      x join i3000 y on y.a = x.a join i3000 z on x.b = z.b where y.b >
-      20`, its tables committed, prints `Index Scan using i3000_b on
-      i3000 y` where a private PostgreSQL 15.20 cluster prints a Seq Scan
-      and its Filter; PostgreSQL can also read such a table through a
+      (2) some nested loops. Since 2026-11-30 the search weighs, and
+      EXPLAIN draws, a nested loop over a scan of one analysed table
+      probed by another analysed one (`JoinRel::set_probes`,
+      `AnalysedSide::probes`: the index, index-only and bitmap heap
+      scans, under a Memoize or not, probed over one class by either of
+      the pair's tables, the clause then a `Join Filter` where the index
+      does not enforce it), and draws those over a whole inner.
+      Randomised sweeps of 1,100 chains (500 over analysed tables, 300
+      never analysed, 300 mixed) against a private PostgreSQL 15.20
+      cluster, with (3)'s sequential scans, went from 829 to 894 plans
+      and 1,018 to 1,025 row orders matching, none lost. Of the 71 plans
+      still apart over analysed tables, 27 have a nested loop. Not
+      weighed: a nested loop over an outer read in an index's order, most
+      often the one the TOP join's key leads, kept for a merge join above
+      to read unsorted (`select x.a, y.a from i3000 x join p20 y on y.a =
+      x.b join s30 z on z.b = x.a`, the gap test): the pair's outer needs
+      that index's whole scan as a path, whose order is not the pair's
+      own key's, and the executor needs the outer rows in that order;
+      a probe over a table never analysed; and any probe where an outer
+      join's nullable side is a pair (`param_source_rels`: a RIGHT join
+      atop the pair but RP-978's, `x left join y .. left join z` on
+      `y`). Weighed but drawn as written: a probed scan whose own WHERE
+      reads its index's columns (PostgreSQL prints `Index Cond: ((a =
+      x.b) AND (a > 100))`).
+      (3) the scan of a filtered table never analysed where the search
+      prices an index path: `join_side` returns its cost and not which
+      index, so it is drawn as the storage engine's `explain_plan` picks
+      it. Where the search prices the sequential scan it is drawn since
+      2026-11-30. PostgreSQL can also read such a table through a
       Bitmap Heap Scan, which this server does not draw (`p20 y` where
       `y.a < 20`). An analysed table's scan is the search's since
       2026-11-30, and so is a merge join at the top of the chain, over
@@ -2141,18 +2223,18 @@ a regression test.
       chains over tables of 20 to 3,000 rows (1,000 analysed and
       vacuumed or not, 800 likewise on fresh seeds, 400 never analysed)
       against that cluster went from 1,391 to 1,878 plans matching, none
-      lost, the last 400 from 132 to 357. Of the 322 plans still apart,
-      189 have a nested loop ((2)), 28 a LEFT pair below a RIGHT join
-      ((4)) and 12 are joins of two relations, one removed (RP-1486
-      among them); the rest include a WHERE the search declines ((1)),
-      RIGHT joins and this.
+      lost, the last 400 from 132 to 357. Of the 322 plans then
+      apart, 189 had a nested loop ((2), before its probes were weighed),
+      28 a LEFT pair below a RIGHT join ((4)) and 12 were joins of two
+      relations, one removed (RP-1486 among them); the rest included a
+      WHERE the search declines ((1)), RIGHT joins and this.
       (4) a FULL join the chain keeps FULL (a RIGHT join atop an inner
       pair is drawn since 2026-11-26, and a LEFT join below or above an
       inner one, or a FULL one reduced to it, since 2026-11-26; each over
       analysed tables since 2026-11-28), a LEFT pair below a RIGHT join, a
       WHERE conjunct over two tables beside a RIGHT join, an ON that is
-      not plain column equalities, a join filter, and VERBOSE and ANALYZE,
-      whose lists follow the written chain.
+      not plain column equalities, a join filter, and ANALYZE, whose counts
+      follow the written chain.
       (5) costs: every node of a three-way chain prints `cost=0.00..0.00
       rows=0 width=0`; the search's estimates match PostgreSQL's
       (`83.58..123.68` for `select e.b, e2.b from e join k on e.a =
@@ -2164,25 +2246,73 @@ a regression test.
       weigh at all (`three_table_plan` declines a class with a constant):
       `... join k k2 on k2.a = e.a where e.a = 3` is `0.55..34.10` on a
       private PostgreSQL 15.20 cluster, the lower join `0.28..25.80`.
-      The gap tests measure (2) and (3). Found while working RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range-filtered relation of a three-way join is joined first], tests/backlog/test_rp_explain_costs.py::test_a_chain_over_never_analysed_tables_draws_its_filtered_scan
+      The gap test measures (2). Found while working RP-966.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a nested loop in its outer order]
       Backlog-ID: RP-1059
 
-- [ ] **A merge join beside a removed join reads an index-only scan
-      PostgreSQL does not.** `explain (costs off) select x.a from k1000 x
-      right join p20 y on y.a = x.a left join p20 z on z.a = x.b`
-      (analysed, `a` each table's primary key) prints `Index Only Scan
-      using k1000_pkey on k1000 x`; a private PostgreSQL 15.20 cluster
-      prints `Index Scan`. The join to `z` is removed (`remove_useless_joins`),
-      but the `x.b` its clause read stays in `x`'s target list, so
-      `check_index_only` refuses. Without that join both print an Index
-      Only Scan. Since RP-1299 was fixed a two-table merge join's presorted
-      side is named index-only from the columns the query reads, without a
-      removed join's (the sweep over plain `pg-batch` at dacdcec7e lost
-      plans to it that its RP-1059 baseline matched). Found while working
-      RP-1059.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge join beside a removed join reads a plain index scan]
-      Backlog-ID: RP-1486
+- [ ] **A LEFT JOIN another removed join's ON ties to a third table is
+      removed.** `explain (costs off) select y.c from s30 y left join p20 x
+      on x.a = y.a join s30 w on w.a = y.b left join p20 z on z.a = w.b and
+      z.b = x.b` (analysed) joins `y` to `w` alone; a private PostgreSQL
+      15.20 cluster keeps the left join to `x`. Removing `z` takes only `z`
+      out of `x.b`'s `attr_needed` (`remove_rel_from_query`), leaving the
+      rest of the clause's `ojscope`, `w` among it, which is not inside
+      `x`'s own join (`join_is_removable`'s test against `min_lefthand` and
+      the inner side). With no third table in that ON `x` is removed on
+      both. The faithful fix keeps each removed ON's `ojscope` beside its
+      reads (`join_removal.rs`, `removed_reads`), which needs
+      `make_outerjoininfo`'s `min_lefthand`, strictness included. Found
+      while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join a removed join's on ties to a third table is kept]
+      Backlog-ID: RP-1540
+
+- [ ] **A LEFT JOIN to a system catalog nothing reads is not removed.**
+      `explain (costs off) select c.relname from pg_class c left join
+      pg_namespace n on n.oid = c.relnamespace` is a Hash Left Join here; a
+      private PostgreSQL 15.20 cluster prints `Seq Scan on pg_class c`,
+      `pg_namespace_oid_index` proving `n` unique. The removal is taken
+      only where `PgHandler::unique_index_fixed` finds a unique index of
+      the inner table. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a catalog nothing reads is removed]
+      Backlog-ID: RP-1541
+
+- [ ] **EXPLAIN draws a DISTINCT with no ORDER BY as a Unique.** `explain
+      select distinct b from s30` (analysed, 30 rows, no index) is an
+      unpriced `Unique` over the Seq Scan, which is not sorted; a private
+      PostgreSQL 15.20 cluster prints `HashAggregate (cost=1.38..1.48
+      rows=10 width=4)` with its Group Key. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of a bare column is a hashaggregate]
+      Backlog-ID: RP-1542
+
+- [ ] **EXPLAIN does not price a GROUP BY over a table with an index.**
+      `explain select b, count(*) from k1000 group by b` (analysed, 1000
+      rows, `a` the primary key) is a HashAggregate and Seq Scan at
+      `cost=0.00..0.00`; a private PostgreSQL 15.20 cluster prices it
+      `cost=21.00..21.40 rows=40 width=12`. The same over `s30`, which has
+      no index, is priced. RP-1503, over an indexed text column, may have
+      the same cause. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over an indexed table is priced]
+      Backlog-ID: RP-1543
+
+- [ ] **A descending LIMIT over a range does not read the index
+      backward.** `explain select a from k1000 where a < 20 order by a desc
+      limit 3` (analysed, `a` the primary key) is an unpriced Limit, Sort
+      and Seq Scan; a private PostgreSQL 15.20 cluster prints `Limit
+      (cost=0.28..1.59 rows=3 width=4)` over an `Index Only Scan Backward`.
+      With no WHERE both print the backward scan. Found while working
+      RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a descending limit over a range reads the index backward]
+      Backlog-ID: RP-1544
+
+- [ ] **A range beside an expression filter does not read the index.**
+      `explain select a from k1000 where a < 20 and length(c) > 1`
+      (analysed, `a` the primary key) is an unpriced Seq Scan; a private
+      PostgreSQL 15.20 cluster prints `Index Scan using k1000_pkey
+      (cost=0.28..8.70 rows=6 width=4)` with `Filter: (length(c) > 1)`.
+      `residual_scan_beside` (scan_estimate.rs) declines a filtered table
+      with an index. Found while working RP-1486.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range beside an expression filter reads the index]
+      Backlog-ID: RP-1545
 
 - [ ] **A scan's class equality goes after a costlier IN list.**
       `explain (costs off) select e.b, k.b from e join k on e.a = k.a
@@ -2514,8 +2644,32 @@ a regression test.
       3): the module's server of `test_rp_found_rp1085.py`, 6 errors beside
       655 passes, no crash report. With `test_rp_found_rp1222.py` at `-n 3`
       it then passed 3 of 3, and a start takes 2.95 s without RP-1222's
-      change and 3.01 s with it (medians of 6, interleaved). Found while
-      working RP-1158.
+      change and 3.01 s with it (medians of 6, interleaved). Seen a fourth
+      time while working RP-1227 (2026-11-30, the M1, 8,424 tests of the
+      slice, differential and backlog files at `-n 3`, load average about
+      3): `own_pg` of `test_rp_join_memory.py`'s ordered-set test, 1 error
+      beside 8,420 passes. It passes alone, and 25 starts on empty stores
+      took 2.72 s (median) and 3.35 s (the longest) with RP-1227's change.
+      Seen a fifth time while working RP-1521 (2026-11-30, the M1, the
+      corpora, slice and differential files at `-n 4` beside another lane's
+      suites, load average 3-5): the server of
+      `test_rust_pgserver_differential.py::test_timezone_query_matches_postgres[Europe/Rome-SELECT
+      pg_typeof('12:00'::timetz)::text]`, 1 error beside 2,045 passes, and
+      no crash report but the one
+      `test_a_wiredtiger_panic_names_its_cause` makes. It passes alone.
+      Starts under that load took 4.35 s with RP-1521's change and 3.93 s
+      on the other lane's build (medians of 6, interleaved; 4.65 s and
+      4.75 s the longest), which had RP-1074's change instead, so the two
+      differ by more than RP-1521.
+      Seen a sixth time while working RP-1319 (2026-11-30, the M1, 110
+      slice, differential, corpora and backlog files at `-n 3`, load
+      average 2-3.4): the server of
+      `test_rust_pgserver_differential.py::test_parameterised_query_matches_postgres[SELECT
+      %s::jsonb -> 'a'-...]`, 1 error beside 6,015 passes, and no crash
+      report. All 69 of its cases pass alone. 150 starts on empty stores,
+      three at a time, took 3.05 s (median) and 4.91 s (the longest) with
+      RP-1319's change, 3.96 s and 4.94 s without it, run after it.
+      Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
@@ -3084,23 +3238,41 @@ gap tests are in `tests/backlog/test_rp_found_rp532.py`.
 Measured on a private PostgreSQL 15.19 cluster with the `_SETUP` in
 `tests/backlog/test_rp_found_rp590.py`.
 
-- [ ] **The `record_image` operators refuse an anonymous `record` field,
-      and some other field types.** `*=` .. `*>=` compare a
+- [ ] **The `record_image` operators refuse some anonymous `record`
+      fields, and some other field types.** `*=` .. `*>=` compare a
       record's fields by their binary images (RP-650): the scalar types in
       `record_image.rs`, json and xml (their text as written, 2026-11-25),
       jsonb (its `JsonbContainer`), the ranges and multiranges, built-in or
       user, over a subtype the module models (`range_serialize`'s
       `datum_write` layout, 2026-11-25), named composites (the
       `HeapTupleHeader` `heap_form_tuple` builds, a dropped attribute's
-      slot included, 2026-11-27) and arrays of any of those but bit /
+      slot included, 2026-11-27), anonymous records whose row type is
+      known (2026-12-01, below) and arrays of any of those but bit /
       varbit are modelled. Every other type is 0A000 `a record_image
       comparison over a field of type ... is not supported yet` (point,
       tsvector and the other geometric and text-search types among them).
-      Remaining, measured on PostgreSQL 15.20: an anonymous `record` field
-      (its image carries the typmod the session blessed its row type with,
-      `assign_record_type_typmod`, so two records of different field types
-      order by blessing order).
-      Verify: tests/backlog/test_rp_found_rp590.py::test_record_image_over_still_refused_field_types
+      An anonymous record's image carries the typmod the session blessed
+      its row type with (`assign_record_type_typmod`), shared by the records
+      whose field names, types, typmods and collations are equal
+      (`equalTupleDescs`). `RowTypes` in `record_image.rs` only tells the
+      row types of one comparison apart. Remaining, measured on PostgreSQL
+      15.20, both 0A000:
+      (1) an ordering the typmods decide (two different row types). They
+      are numbered per session in the order the types are blessed, which is
+      when a statement is planned and its executor started, not when a row
+      is evaluated: an `EXPLAIN` and a CASE arm that never runs both bless,
+      a `PREPARE` alone does not, and ROLLBACK and DISCARD ALL keep the
+      numbers. So the fix is a session registry filled from a walk of the
+      planned statement; filling it as rows are evaluated gives wrong
+      orders.
+      (2) a row type with a field that could carry a typmod or a collation
+      (text, varchar, numeric, time, ...; `settled` lists the types that
+      cannot): `'a'::varchar(5)` and `'a'::varchar(6)`, or `'a'::text` with
+      and without `collate "C"`, make different row types, and a record
+      value here keeps its fields' names and types only. The fix carries
+      both on the record from its ROW expression, a substituted column's
+      included.
+      Verify: tests/backlog/test_rp_found_rp590.py::test_record_image_over_still_refused_field_types, tests/backlog/test_rp_found_rp590.py::test_record_image_orders_row_types_as_the_session_blessed_them
       Backlog-ID: RP-976
 
 ## Found while working RP-569 (2026-11-08)
@@ -4606,59 +4778,45 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **A store `secantusd-pg` writes is not one mongod can open.** The
-      PostgreSQL server shares `secantus-storage`, so its tables live in the
-      shared `secantus_documents_shN` tables, not in a
-      `collection-<UUID>` table each with an `index-<UUID>` table for the
-      PRIMARY KEY, and mongod 8.2.11 refuses the store's files (version 2.1,
-      from our `WT_STANDALONE_BUILD=ON`). Decided (Joe, 2026-11-19): both
-      servers move to mongod's model (`tasks/mongod-storage-model-plan.md`,
-      decision 3); a table must read back through mongod as the collection
-      it reads back as through `secantusd-mdb` today. Note the second test
-      also asks that mongod see no `__sys_*` system-column fields, which
-      today live inside the stored document (RP-069), so phase 6 must
-      settle where they go.
-      Measured at storage-model phase 7 (2026-11-21, mongod 8.2.11): mongod
-      now opens the store `secantusd-pg` writes, initiates as a one-member
-      set (the store holds no `local.system.replset`) and reads the table
-      as a collection, but each document carries `__sys_xmin`, `__sys_cid`,
-      `__sys_xmax` and `__sys_ctid` (`{_id: 1, name: 'bolt', qty: 40,
-      __sys_xmin: 723, __sys_cid: 0, __sys_xmax: 0, __sys_ctid: 1}`,
-      re-measured 2026-11-26). (The first `CREATE TABLE` of a store no
-      longer adds the heap and B-tree page maps and the oid counter beside
-      its own collection: they are made at server start since 2026-11-26.)
-      **Decision needed (2026-11-26):** where the tuple header goes once
-      the stored document is the row alone. In PostgreSQL `t_xmin`,
-      `t_xmax`, `t_cid` and `t_ctid` are the tuple's header, on the heap
-      page beside the data; in mongod's model the record is the BSON
-      document and nothing else (a record with bytes after the document
-      fails mongod's `validate`). The fields are read as document fields
-      today in 39 places across 9 files (`heap.rs`, `lib.rs`,
-      `pgstat_sql.rs`'s `{__sys_ctid: {$lte: ...}}` filter, the
-      `in_ctid_order` sort, `serializable.rs` / `am_ssi.rs` reading
-      `__sys_xmin`, the `secantus-pgcatalog` system-column map) and
-      stripped for MongoDB clients by `secantus-storage-adapter`. Options,
-      most faithful first:
-      (a) the header in a private WiredTiger table beside the collection
-      (`secantus_pg_tuple_headers`, keyed by the collection's ident and the
-      RecordId, written in the record's own transaction), which mongod
-      ignores as it does the other `secantus_*` tables; a SQL scan walks it
-      in step with the collection (same RecordId order), and a record with
-      no header row (written by `secantusd-mdb` or mongod) reads as a
-      ctid-less row does today (`heap::in_ctid_order`). A change to the
-      shared storage crate's write, delete and scan paths, and a second
-      cursor per SQL scan; a MongoDB-side update of a SQL row must drop the
-      row's header too. Several PRs.
-      (b) keep the header in the document, so mongod sees four extra
-      fields, and restate the gap test to expect them: a departure from
-      decision 3's "reads back through mongod as it reads back through
-      `secantusd-mdb`".
-      (c) not persist it: derive xmin/ctid at open, which undoes RP-069
-      (Joe, 2026-10-22: persist the per-row state).
-      Recommended: (a), the only option that keeps both RP-069 and
-      decision 7.
-      Backlog-ID: RP-1074
-      Verify: tests/backlog/test_rp_storage_model.py::test_mongod_reads_a_table_the_sql_server_wrote
+- [ ] **The oplog holds a SQL row with its tuple header.** The collection
+      holds the row alone since RP-1074 (the header is beside it, in
+      `secantus_pg_tuple_headers`), but the row's oplog entry is still
+      written from the whole row: an insert's `o` is `{_id: 1, name:
+      'bolt', qty: 40, __sys_xmin: 724, __sys_cid: 0, __sys_xmax: 0,
+      __sys_ctid: 1}` (measured 2026-11-30, read by mongod 8.2.11), and an
+      update's diff sets `__sys_xmin` and `__sys_ctid`. mongod's `o` is the
+      document, and a change stream on mongod shows the extra fields.
+      Taking them out is not enough by itself: in a store whose data tables
+      are not logged (one `secantusd-mdb --replSet` made or opened),
+      recovery replays the oplog, and the entries are the only place it
+      gets the headers from. A replayed insert can get another RecordId
+      and a replayed create another ident, so logging the header table
+      does not replace them: its keys would not match. The header has to
+      reach the replay some other way mongod ignores. For the same reason
+      a replayed row holds the fields in its document, where mongod sees
+      them, until `secantusd-pg` next writes it
+      (`tuple_headers::Replaying`), and a killed store handed to mongod
+      gets them from the replay mongod does itself. Until that write such
+      a row's `dataSize` is counted without the fields' 79 bytes.
+      Verify: tests/backlog/test_rp_storage_model.py::test_the_oplog_holds_a_sql_row_without_its_tuple_header
+      Backlog-ID: RP-1522
+- [ ] **A filtered scan reads the header of every row it rejects.** Since
+      RP-1074 a SQL scan steps `secantus_pg_tuple_headers` beside the
+      collection and puts each row's header on the row before the filter
+      sees it (`DocCursor::get_value_u`). Measured 2026-11-30 over 50,000
+      rows, release builds without LTO, five alternating rounds, another
+      lane running: `select count(*) from t where k = 5` ten times took 137
+      ms before and 205 ms after (1.50x, about 140 ns a row); `select id, k
+      from t` ten times 567 and 651 ms (1.15x); a 50,000-row load 865 and
+      935 ms (1.08x). A 2,000-row run of primary-key updates took 419 and
+      454 ms, and 3,000 primary-key reads 258 and 276 ms. PostgreSQL's
+      header is on the tuple it has already read, so it costs nothing
+      there. A filter that names no system column could be matched on the
+      bare record, and the header read for the rows it keeps. That is a
+      change to each scan loop that matches in the storage crate, and the
+      loops must still give a filter on `__sys_ctid` the whole row.
+      Verify: none -- a performance budget; no test times a scan
+      Backlog-ID: RP-1529
 - [ ] **`pg_relation_filepath` of a system catalog is NULL.** PostgreSQL
       15.19 gives every catalog a file (`pg_class` is `base/5/1259`,
       `pg_database` `global/1262`); this server computes its catalogs, keeps
@@ -4757,12 +4915,38 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       load average about 5, the other lane running):
       `tests/test_rust_pgserver_slice.py::test_full_create_type_checks_its_shell_and_io_functions`
       gave `''` for its first line and nothing after its stop; it passed
-      alone three times (3.3-3.9 s). Not yet known: whether the
-      server stalled (a lock, a WiredTiger create waiting on a checkpoint)
-      or was starved, since the harness keeps no stack or timing of a
-      start it gives up on. The harness should sample the child
-      (`sample <pid>` on macOS) before it kills one that missed the
-      deadline, so the next one leaves its stacks.
+      alone three times (3.3-3.9 s). A tenth time on 2026-11-30, in
+      RP-1074's `gate_pg.sh --fast --storage` touched-tests step (`-n 4`,
+      load average about 2.4-3.8, the other lane running):
+      `test_rust_pgserver_slice.py::test_refusals_carry_the_right_sqlstate`
+      (its `USING @@` case) gave `''` for its first line and nothing after
+      its stop (874 others passed); it passed alone three times (3.1-3.3
+      s), and eight lone starts of the same binary took 1.9-2.9 s. A rerun of that
+      step failed the same way in another test (874 others passed), so the
+      harness now samples a server that missed its deadline before
+      stopping it (`tests/server_pipes.py::stacks`). A third run of the
+      file (873 passed) caught two, launched at 20:49:06 and 20:49:09 and
+      sampled 30 s later. Both were in the kernel on the main thread, every
+      other thread idle: one in `open` (`__posix_open_file`, from a
+      WiredTiger create), one in `fcntl` (`__posix_file_sync` of the
+      log, from a create's metadata commit), both under
+      `place_new_collection` as a catalog collection was made. So a start
+      stalls on file I/O, not on a lock of this server's, and two servers
+      stalled at once: the disk was held up for at least 30 s by something
+      not identified (Time Machine was not running when checked
+      afterwards). A fresh start is exposed to it because it makes every
+      catalog collection one at a time, each with its files and a log
+      sync. 120 starts four at a time with nothing else running did not
+      stall (median 4.8 s, at most 6.0). Not yet known: what holds the disk
+      up, and whether making the catalog collections in one transaction
+      would shorten what a start waits on. Seen again while working RP-1323
+      (2026-11-30, 17 backlog files at `-n 3`, load average 3-4): the
+      server of `test_rp_batch30.py`, 1 error beside 227 passes. Sampled
+      30 s after its launch, its main thread was making a catalog
+      collection (`ensure_catalog_collections`, `place_new_collection`),
+      its samples spread over `open`, `pwrite`, `ftruncate` and `fcntl`,
+      so it was moving, slowly, rather than stuck in one call. The file
+      passed alone (18 of 18), its server up in 2.7 s.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
@@ -5414,28 +5598,21 @@ analysed tables.
       its database by a hash, not its OID.
       Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
       Backlog-ID: RP-1504
-- [ ] **A serialization failure is sometimes followed by false ones.**
-      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages`
-      runs six rounds of the same pair of SERIALIZABLE transactions: `a`
-      scans a GIN index over an array for one key and `b` inserts another
-      row, then each writes what the other read. PostgreSQL 15.20 fails a
-      round (40001) only when `b`'s key lands on a page `a`'s scan locked,
-      so for `bit(40)` it answers `ok 40001 40001 40001 ok ok`. Now and then
-      this server keeps failing every round after the first failure, though
-      each round's transactions begin after the last round's ended: CI
-      read `ok 40001 40001 40001 40001 40001` for `bit` (PR #3329,
-      2026-11-30, run 46442982937), and a local run of the whole file read
-      `ok ok 40001 40001 40001 40001` for a type whose answer is
-      `ok ok 40001 ok ok ok` (1 run in 8 on the M1; the file's lock tests
-      alone passed 4 runs of 13). So something of a failed round -- the
-      rolled-back transaction's SIREAD locks, or the committed one's,
-      which PostgreSQL clears once no transaction that overlapped it is
-      still running (`ClearOldPredicateLocks`) -- still counts in the next
-      round. A client sees a 40001 PostgreSQL would not raise. Not yet
-      reproduced on demand; reproduce first (run the file serially in a
-      loop and trace `ssi.rs`'s conflicts), then fix the cause.
-      Verify: none -- intermittent, not reproduced on demand; `test_rp_btree_gin_types.py`'s GIN lock test, run with the whole file serially and repeatedly, is where it shows
-      Backlog-ID: RP-1514
+- [ ] **ANALYZE keeps other elements than PostgreSQL where they tie.**
+      `compute_array_stats` keeps at most ten times the statistics target
+      (1,000) most common elements. Where the cut falls among elements of
+      one frequency, PostgreSQL 15.20 keeps the ones its hash table's scan
+      (`dynahash`, its buckets and splits) and `pg_qsort` by frequency alone
+      leave first; `statistic::array_element_stats` breaks the tie by the
+      element's key, so it keeps the least. 3,000 rows of
+      `array[g % 50, g]`: PostgreSQL keeps 950 of the 2,951 elements of one
+      array each (56, 62, 63, ..., 3000, the same at each run; `1234` is
+      one), this server 50 to 999. So `most_common_elems` differs, and
+      `a && '{7,1234}'` is estimated at 60 rows for PostgreSQL's 61. The
+      fix is PostgreSQL's own order: each element type's hash function,
+      `dynahash`'s table and `pg_qsort` (found while working RP-1514).
+      Verify: tests/backlog/test_rp_1514.py::test_tied_elements_past_the_mcelem_cutoff_are_postgresqls
+      Backlog-ID: RP-1518
 - [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
       turns a built-in's named arguments, an operator's function (`int4pl`)
       and a cast in call form (`date('2020-01-02')`) into what PostgreSQL
@@ -5450,3 +5627,64 @@ analysed tables.
       `AArrayExpr`'s elements. For the others it may also have no slot.
       Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
       Backlog-ID: RP-1505
+- [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
+      15.20 looks a bare name in `DISTINCT ON` up among the output columns
+      first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select
+      distinct on (y) x as y from t` answers, and a name two different
+      outputs have is 42702 (`DISTINCT ON "q" is ambiguous`). Here
+      `plan_distinct` resolves it as an input column, so the first is 42703;
+      over a join, `joins::rewrite_query` keeps every output's name as
+      written, so `select distinct on (i) i, d from generate_series(1, 3) i,
+      generate_series(1, 2) d` is 42703 too (`distinct on (i.i)` answers).
+      Replacing the key by the output's expression is not enough:
+      `plan_select` plans its own rewrites again, and in `select distinct on
+      (a) b as a, a as b` the replaced key `b` names an output too (found
+      while working RP-1521).
+      Verify: tests/backlog/test_rp_function_join_order.py::test_distinct_on_names_an_output_column
+      Backlog-ID: RP-1524
+- [ ] **A join of a stored table with no clause runs in FROM order.** A
+      table beside a function (`from t, generate_series(1, 3) i`) or another
+      table (`from ta a, t b`) is nested in the order written; PostgreSQL's
+      search weighs the table's scan and a Material of it, so over a
+      never-analysed `t` of two rows (2550 estimated) the function is
+      outermost. `func_join::reorder` (RP-1521) orders functions and VALUES
+      lists while planning, where no table's estimate is known:
+      `general_join_method` prices two tables in the executor, and takes no
+      join without an equality or an equivalence class. The search itself,
+      `joincost::cross_join_order`, takes any relation's one path.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_table_beside_a_function_is_searched
+      Backlog-ID: RP-1525
+- [ ] **A join of functions with a WHERE, a LATERAL item or a subquery runs
+      in FROM order.** `func_join::reorder` (RP-1521) takes functions and
+      VALUES lists with no clause only. PostgreSQL 15.20 searches these
+      too, and the rows come out in its order: a WHERE (`where i <> d`, a
+      join filter each pair pays and whose selectivity sizes the join; `g >
+      2`, a filter in the scan), a function reading another item
+      (`generate_series(1, a)`, a parameterized scan under a Memoize),
+      and a subquery that is not a lone function or VALUES list (`select 3
+      union all ...`, an Append; `select generate_series(1, 3)`, a
+      ProjectSet). So is a FROM of more than eight items, or one planned
+      under another `enable_material`, `enable_nestloop`,
+      `join_collapse_limit`, `from_collapse_limit`, `work_mem` or cost
+      setting, and one with a user's function.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_filtered_join_of_functions_is_searched, tests/backlog/test_rp_function_join_order.py::test_a_lateral_function_is_searched, tests/backlog/test_rp_function_join_order.py::test_a_union_beside_a_function_is_searched
+      Backlog-ID: RP-1526
+- [ ] **EXPLAIN does not price a join of functions or VALUES.** `explain
+      select i, d from generate_series(1, 3) i, generate_series(1, 2) d`
+      prints each line `(cost=0.00..0.00 rows=0 width=0)` and no alias;
+      PostgreSQL 15.20 prints `Nested Loop  (cost=0.01..0.15 rows=6
+      width=8)` over `Function Scan on generate_series d
+      (cost=0.00..0.02 rows=2 width=4)` and `i`'s, and a Materialize over
+      an inner VALUES list or join. `joincost::cross_join_order` (RP-1521)
+      finds that plan and keeps only its order, and the tree is built
+      left-deep in it, so a plan whose inner side is a join (`a x (b x c)`)
+      would not be drawn as PostgreSQL nests it.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_explain_prices_a_join_of_functions
+      Backlog-ID: RP-1527
+- [ ] **An unknown function's unknown argument is reported second.**
+      PostgreSQL transforms a FROM function's arguments before it looks the
+      function up, so `select 1 from no_such_fn(y)` is 42703 (`column "y"
+      does not exist`). Here it is 42883 (`function no_such_fn(text) does
+      not exist`); found while working RP-1521.
+      Verify: tests/backlog/test_rp_function_join_order.py::test_a_from_functions_arguments_are_resolved_first
+      Backlog-ID: RP-1528

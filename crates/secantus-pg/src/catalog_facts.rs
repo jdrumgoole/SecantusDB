@@ -56,6 +56,8 @@ pub(crate) struct ProcFact {
     pub args: Vec<i64>,
     /// `provolatile`.
     pub volatile: char,
+    /// The types of its OUT, INOUT and TABLE parameters.
+    pub out: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -285,6 +287,19 @@ pub(crate) fn builtin_result_columns(name: &str) -> &'static [ResultColumns] {
     .map_or(&[], Vec::as_slice)
 }
 
+/// The types of a `pg_proc` row's OUT, INOUT and TABLE parameters.
+fn out_types(r: &HashMap<String, String>) -> Vec<i64> {
+    let types = crate::rule_trees::array_items(&r.get("proallargtypes").cloned());
+    let modes = crate::rule_trees::array_items(&r.get("proargmodes").cloned());
+    types
+        .unwrap_or_default()
+        .iter()
+        .zip(modes.unwrap_or_default())
+        .filter(|(_, m)| matches!(m.as_str(), "o" | "b" | "t"))
+        .filter_map(|(t, _)| t.parse().ok())
+        .collect()
+}
+
 /// The built-in facts, read once.
 pub(crate) fn builtin() -> &'static Builtin {
     static B: OnceLock<Builtin> = OnceLock::new();
@@ -329,6 +344,7 @@ fn load() -> Builtin {
             ret: int(&r, "prorettype"),
             args,
             volatile: ch(&r, "provolatile"),
+            out: out_types(&r),
         };
         b.procs_by_name.entry(p.name.clone()).or_default().push(oid);
         b.procs.insert(oid, p);

@@ -45,9 +45,13 @@ on:
 # with unconditional cancel-in-progress, a run of merges cancels each other's
 # post-merge matrix, so the default branch goes long stretches with no completed
 # result and a breakage can't be attributed to the commit that caused it. On
-# `main` runs now queue and each completes; PR branches keep newest-push-wins.
+# `main` runs now queue; PR branches keep newest-push-wins.
+#
+# The weekly run waits in a group of its own. GitHub keeps only the newest
+# WAITING run of a group and cancels the others, cancel-in-progress or not:
+# a push to main cancelled the 2026-11-30 weekly run before a job started.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Least privilege: these jobs only check out the repo, restore caches, and run
@@ -72,11 +76,16 @@ jobs:
     #
     # What is lost, by decision: every Python-server test, the macOS and
     # Windows runs of them, the SECANTUS_FORCE_DURABLE lane (which governed the
-    # Python ``Storage``) and the CPython 3.10-3.13 sweep. Ubuntu, 3.12 only.
+    # Python ``Storage``) and the CPython 3.10-3.13 sweep. Ubuntu only, on 3.12 and
+    # one newer Python, 3.13 (Joe, 2026-11-16 and 2026-12-01; RM-014).
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
     env:
-      UV_PYTHON: "3.12"
+      UV_PYTHON: ${{ matrix.python }}
       # Where the crash faulthandler (tests/conftest.py) writes a per-worker
       # stack on a fatal signal; uploaded below on failure.
       SECANTUS_FAULTHANDLER_DIR: ${{ github.workspace }}/faulthandler-dumps
@@ -112,13 +121,13 @@ jobs:
           # UV_PYTHON, and prunes pre-built wheels before saving by default;
           # both made the cache useless (see the ``rust`` job).
           prune-cache: false
-          cache-suffix: py3.12
+          cache-suffix: py${{ matrix.python }}
           cache-dependency-glob: uv.lock
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python }}
         uses: ./.github/actions/uv-python
         with:
-          version: "3.12"
+          version: ${{ matrix.python }}
 
       # --- WiredTiger build cache -------------------------------------
       # Restored by exact key or not at all; see the ``rust`` job for
@@ -127,7 +136,7 @@ jobs:
         id: pybuild
         shell: bash
         run: |
-          p=$(uv python find 3.12 2>/dev/null || uv python find)
+          p=$(uv python find ${{ matrix.python }} 2>/dev/null || uv python find)
           echo "SKBUILD_CMAKE_DEFINE=Python3_EXECUTABLE=$p" >> "$GITHUB_ENV"
           echo "path=$p" >> "$GITHUB_OUTPUT"
           echo "pinned build interpreter: $p"
@@ -147,7 +156,7 @@ jobs:
         with:
           path: build
           # NO restore-keys, deliberately: exact key or cold build.
-          key: wtbuild-${{ runner.os }}-${{ steps.wtkey.outputs.img }}-py3.12-engineoff-wt${{ steps.wtkey.outputs.wt }}-cfg${{ steps.wtkey.outputs.cfg }}-py${{ steps.wtkey.outputs.py }}
+          key: wtbuild-${{ runner.os }}-${{ steps.wtkey.outputs.img }}-py${{ matrix.python }}-engineoff-wt${{ steps.wtkey.outputs.wt }}-cfg${{ steps.wtkey.outputs.cfg }}-py${{ steps.wtkey.outputs.py }}
 
       - name: Sync dependencies
         # ``--extra admin`` brings in httpx / fastapi / uvicorn, which the ops
@@ -195,7 +204,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: faulthandler-test
+          name: faulthandler-test-${{ matrix.python }}
           path: ${{ github.workspace }}/faulthandler-dumps/*.log
           if-no-files-found: ignore
           retention-days: 14

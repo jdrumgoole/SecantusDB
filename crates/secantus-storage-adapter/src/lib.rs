@@ -51,7 +51,9 @@ pub struct StorageAdapter {
 /// The fields the PostgreSQL server stamps on a SQL table's row for its
 /// system columns (`ctid`, `xmin`, ...): that server's alone. The MongoDB
 /// server shows the row without them, so a table written over the
-/// PostgreSQL wire reads as its columns (Joe, 2026-10-23).
+/// PostgreSQL wire reads as its columns (Joe, 2026-10-23). They are kept
+/// beside the record (RP-1074), except in a row a replay of the oplog wrote,
+/// until the PostgreSQL server next writes it.
 const SQL_SYSTEM_PREFIX: &str = "__sys_";
 
 /// Might `blob` hold a SQL system field? (Every document a MongoDB client
@@ -155,7 +157,7 @@ impl StorageAdapter {
     }
 
     pub fn new(inner: Arc<WtStorage>) -> Self {
-        let cache_mb = secantus_storage::spill::cache_mb(secantus_commands::mem_size_mb());
+        let cache_mb = secantus_storage::spill::cache_mb(secantus_commands::mem_limit_mb());
         let spill = Arc::new(if inner.in_memory() || inner.home().is_empty() {
             secantus_storage::spill::SpillEngine::temporary(cache_mb)
         } else {

@@ -1115,64 +1115,105 @@ pub fn apply_numeric_typmod(canonical: &str, typmod: i32) -> Result<String> {
     canonical_numeric_text(&Dec { unscaled, scale }.render())
 }
 
-/// `numeric_stddev_internal`: the exact sample / population variance or
-/// standard deviation of numeric texts. `None` when undefined (fewer than
-/// two values for a sample, none for a population).
-///
-/// The numerator `N*sum(x^2) - sum(x)^2` is exact; a non-positive one
-/// (roundoff cannot happen here, but PostgreSQL guards it) answers `0`. The
-/// division uses `select_div_scale`, rounded half away from zero, and the
-/// square root is taken at that same scale.
-pub fn numeric_variance(values: &[String], sample: bool, stddev: bool) -> Option<String> {
-    let xs: Vec<Dec> = values.iter().filter_map(|v| Dec::parse(v)).collect();
-    let n = xs.len() as u64;
-    if (sample && n <= 1) || n == 0 {
-        return None;
-    }
-    let scale = xs.iter().map(|d| d.scale).max().unwrap_or(0);
-    let lifted: Vec<BigInt> = xs.iter().map(|d| d.lift(scale)).collect();
-    let sum: BigInt = lifted.iter().sum();
-    let sum2: BigInt = lifted.iter().map(|v| v * v).sum();
-    // N*sum2 - sum^2 at scale 2*scale.
-    let numerator = Dec {
-        unscaled: BigInt::from(n) * sum2 - &sum * &sum,
-        scale: scale * 2,
-    };
-    if !numerator.unscaled.is_positive() {
-        return Some("0".to_string());
-    }
-    let denom = Dec {
-        unscaled: if sample {
-            BigInt::from(n) * BigInt::from(n - 1)
-        } else {
-            BigInt::from(n) * BigInt::from(n)
-        },
-        scale: 0,
-    };
-    let rscale = div_scale(&numerator, &denom);
-    let num = numerator.unscaled.clone() * BigInt::from(10u32).pow(rscale);
-    let den = denom.unscaled * BigInt::from(10u32).pow(numerator.scale);
-    let var = round_half_away(&num, &den);
-    let out = if stddev {
-        // sqrt at rscale: isqrt of var * 10^(rscale + 2) gives one extra
-        // digit, rounded half away.
-        let scaled = &var * BigInt::from(10u32).pow(rscale + 2);
-        let root = scaled.sqrt();
-        let (q, r) = (&root / BigInt::from(10u32), &root % BigInt::from(10u32));
-        let rounded = if r >= BigInt::from(5u32) {
-            q + BigInt::one()
-        } else {
-            q
+/// The transition state of the exact variance family
+/// (`NumericAggState`, with `calcSumX2`): the count, `sum(x)` and
+/// `sum(x^2)` at the widest scale added, and whether a NaN or an infinity
+/// was. It holds no value.
+#[derive(Debug, Clone, Default)]
+pub struct NumericVariance {
+    /// Every value, NaNs and infinities included (`NA_TOTAL_COUNT`).
+    count: u64,
+    scale: u32,
+    sum: BigInt,
+    sum2: BigInt,
+    non_finite: bool,
+}
+
+impl NumericVariance {
+    /// Add one value's text (`do_numeric_accum`); one that is not numeric
+    /// adds nothing.
+    pub fn add(&mut self, text: &str) {
+        let Ok(canonical) = canonical_numeric_text(text) else {
+            return;
         };
-        Dec {
-            unscaled: rounded,
-            scale: rscale,
+        if non_finite_class(&canonical).is_some() {
+            self.count += 1;
+            self.non_finite = true;
+            return;
         }
-    } else {
-        Dec {
-            unscaled: var,
-            scale: rscale,
+        let Some(d) = Dec::parse(&canonical) else {
+            return;
+        };
+        if d.scale > self.scale {
+            let by = BigInt::from(10u32).pow(d.scale - self.scale);
+            self.sum *= &by;
+            self.sum2 *= &by * &by;
+            self.scale = d.scale;
         }
-    };
-    Some(out.render())
+        let x = d.lift(self.scale);
+        self.count += 1;
+        self.sum2 += &x * &x;
+        self.sum += x;
+    }
+
+    /// `numeric_stddev_internal`: the exact sample / population variance or
+    /// standard deviation. `None` when undefined (fewer than two values for
+    /// a sample, none for a population); NaN when any value was a NaN or an
+    /// infinity, which count as values all the same.
+    ///
+    /// The numerator `N*sum(x^2) - sum(x)^2` is exact; a non-positive one
+    /// (roundoff cannot happen here, but PostgreSQL guards it) answers `0`.
+    /// The division uses `select_div_scale`, rounded half away from zero,
+    /// and the square root is taken at that same scale.
+    pub fn result(&self, sample: bool, stddev: bool) -> Option<String> {
+        let n = self.count;
+        if (sample && n <= 1) || n == 0 {
+            return None;
+        }
+        if self.non_finite {
+            return Some("NaN".to_string());
+        }
+        // N*sum2 - sum^2 at scale 2*scale.
+        let numerator = Dec {
+            unscaled: BigInt::from(n) * &self.sum2 - &self.sum * &self.sum,
+            scale: self.scale * 2,
+        };
+        if !numerator.unscaled.is_positive() {
+            return Some("0".to_string());
+        }
+        let denom = Dec {
+            unscaled: if sample {
+                BigInt::from(n) * BigInt::from(n - 1)
+            } else {
+                BigInt::from(n) * BigInt::from(n)
+            },
+            scale: 0,
+        };
+        let rscale = div_scale(&numerator, &denom);
+        let num = numerator.unscaled.clone() * BigInt::from(10u32).pow(rscale);
+        let den = denom.unscaled * BigInt::from(10u32).pow(numerator.scale);
+        let var = round_half_away(&num, &den);
+        let out = if stddev {
+            // sqrt at rscale: isqrt of var * 10^(rscale + 2) gives one extra
+            // digit, rounded half away.
+            let scaled = &var * BigInt::from(10u32).pow(rscale + 2);
+            let root = scaled.sqrt();
+            let (q, r) = (&root / BigInt::from(10u32), &root % BigInt::from(10u32));
+            let rounded = if r >= BigInt::from(5u32) {
+                q + BigInt::one()
+            } else {
+                q
+            };
+            Dec {
+                unscaled: rounded,
+                scale: rscale,
+            }
+        } else {
+            Dec {
+                unscaled: var,
+                scale: rscale,
+            }
+        };
+        Some(out.render())
+    }
 }

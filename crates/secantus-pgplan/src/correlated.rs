@@ -2098,7 +2098,8 @@ fn eval(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Result<Bson> {
         })
         .collect();
     let previous = PLAN_PARAM_TYPES.with(|t| t.replace(inner_types));
-    let rows = run(&sql, &inner_params);
+    // Past the statement's own, its parameters are the outer row's.
+    let rows = crate::func_join::with_known_params(n_params, || run(&sql, &inner_params));
     PLAN_PARAM_TYPES.with(|t| *t.borrow_mut() = previous);
     let rows = rows?;
     // The result is of its column's type at its column's modifier

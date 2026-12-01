@@ -1120,6 +1120,15 @@ impl Stats {
     }
 }
 
+/// A background process exits (`pgstat_shutdown_hook`): its pending counts
+/// are folded in, and its entry goes.
+pub(crate) fn end_background(store: usize, pid: i32) {
+    with_shared(store, |s| {
+        flush_backend(s, pid, Instant::now());
+        s.backends.remove(&pid);
+    });
+}
+
 /// A backend's counts at one moment.
 #[derive(Clone)]
 pub(crate) struct Checkpoint {

@@ -582,6 +582,7 @@ impl PgHandler {
 
     /// `start_xact_command`.
     pub(crate) fn xact_start(&self) {
+        self.stat_xact_start();
         self.xact(|x, env| x.start(env));
     }
 
@@ -593,6 +594,7 @@ impl PgHandler {
 
     /// `AbortCurrentTransaction`.
     pub(crate) fn xact_abort(&self) {
+        self.stat_xact_failed();
         self.xact(|x, env| x.abort(env));
     }
 

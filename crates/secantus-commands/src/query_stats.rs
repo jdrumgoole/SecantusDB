@@ -83,12 +83,12 @@ impl Default for QueryStatsStore {
 /// `internalQueryStatsCacheSize`'s default.
 pub(crate) const DEFAULT_CACHE_SIZE: &str = "1%";
 
-/// The machine's memory (`ProcessInfo::getMemSizeBytes`).
+/// The memory this process may use (`ProcessInfo::getMemSizeBytes`).
 fn memory_bytes(host: &crate::hostinfo::Host) -> u64 {
     // In bytes, not whole MiB: on Linux `MemTotal` is kB, and 1% of it
     // rounded to MiB first is a few hundred bytes short (RM-657). A
     // platform that cannot say is taken as 1 GB.
-    host.mem_size_bytes.unwrap_or(1024 * 1024 * 1024)
+    host.mem_limit_bytes.unwrap_or(1024 * 1024 * 1024)
 }
 
 /// A size `internalQueryStatsCacheSize` names

@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server_pipes import crash_report, drain, watch_server
+from tests.server_pipes import crash_report, drain, stacks, watch_server
 
 psycopg = pytest.importorskip("psycopg")
 from psycopg.types.multirange import Multirange  # noqa: E402
@@ -122,11 +122,13 @@ class _Server:
         line = self._readline(timeout=30)
         match = re.search(r"listening on \S+:(\d+)", line)
         if not match:
+            # Before it is stopped, or where it was stuck is lost (RP-1136).
+            where = stacks(self.proc)
             self.__exit__()
             rest = ""
             with contextlib.suppress(Exception):
                 rest = self.proc.stdout.read() if self.proc.stdout else ""
-            raise RuntimeError(f"secantusd-pg did not start: {line!r}{rest!r}")
+            raise RuntimeError(f"secantusd-pg did not start: {line!r}{rest!r}\n{where}")
         self.port = int(match.group(1))
         drain(self.proc)
         return self
@@ -11488,6 +11490,51 @@ def test_a_mongodb_client_reads_a_table_the_rust_sql_server_wrote(home: Path) ->
             assert list(client["postgres"]["mine"].find({})) == [{"_id": 1, "__sys_note": "kept"}]
         finally:
             client.close()
+
+
+@_needs_mongo_binary
+def test_a_row_mongodb_writes_loses_its_tuple_header(home: Path) -> None:
+    """A table handed to the MongoDB server and back (RP-1074).
+
+    A row version's `xmin` and `ctid` are kept beside its document. A row
+    `secantusd-mdb` writes is no longer that version, so it comes back
+    without them and SQL can still write it; a row it leaves alone keeps
+    its own, across the restarts.
+    """
+    pymongo = pytest.importorskip("pymongo")
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE handed (id int PRIMARY KEY, qty int)")
+        cur.execute("INSERT INTO handed VALUES (1, 10), (2, 20), (3, 30)")
+        cur.execute("UPDATE handed SET qty = 31 WHERE id = 3")
+        cur.execute("SELECT id, qty, ctid::text, xmin::text FROM handed ORDER BY id")
+        before = cur.fetchall()
+    assert [r[2] for r in before] == ["(0,1)", "(0,2)", "(0,4)"]
+
+    with _mongo_server(home) as (host, port):
+        client = pymongo.MongoClient(f"mongodb://{host}:{port}", serverSelectionTimeoutMS=15_000)
+        try:
+            handed = client["postgres"]["handed"]
+            handed.update_one({"_id": 1}, {"$set": {"qty": 11}})
+            assert list(handed.find({}).sort("_id", 1)) == [
+                {"_id": 1, "qty": 11},
+                {"_id": 2, "qty": 20},
+                {"_id": 3, "qty": 31},
+            ]
+        finally:
+            client.close()
+
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        query = "SELECT id, qty, ctid::text, xmin::text FROM handed ORDER BY id"
+        cur.execute(query)
+        assert cur.fetchall() == [(1, 11, None, None), before[1], before[2]]
+        cur.execute("UPDATE handed SET qty = 12 WHERE id = 1")
+        cur.execute(query)
+        after = cur.fetchall()
+    assert after[0][:2] == (1, 12)
+    assert after[0][2] is not None and after[0][3] is not None
+    assert after[1:] == before[1:]
 
 
 @_needs_mongo_binary

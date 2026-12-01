@@ -2031,6 +2031,18 @@ pub fn back_keys(class: usize) -> usize {
     class | BACK_KEYS
 }
 
+/// A base table's scan parameterized by a table of the other side, as
+/// [`JoinRel::add_paths_on`] reads it inside a nested loop (RP-1059).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProbePath {
+    pub path: InPath,
+    /// The join's own clause is the one its index enforces, so the join
+    /// checks none. A scan probed by another member of the clause's
+    /// equivalence class leaves it a join filter (`create_nestloop_path`
+    /// drops only the clauses it can move into the scan).
+    pub enforces: bool,
+}
+
 /// One join relation's paths (`RelOptInfo::pathlist`), as `add_path` keeps
 /// them across every pair of inputs it can be built from.
 #[derive(Debug, Clone)]
@@ -2061,6 +2073,10 @@ pub struct JoinRel {
     /// (RP-1059); where it is not set, the sides' distinct counts and null
     /// fractions give it (`join_selectivity`).
     sel: Option<f64>,
+    /// The parameterized scans of `b` (read with `a` outer) and of `a`,
+    /// each with its rows' width, for the nested loops `add_paths_on` adds
+    /// next (RP-1059).
+    probes: [(Vec<ProbePath>, i64); 2],
 }
 
 impl JoinRel {
@@ -2083,7 +2099,17 @@ impl JoinRel {
             no_hash: false,
             scansel: WHOLE,
             sel: None,
+            probes: Default::default(),
         }
+    }
+
+    /// The parameterized scans of `b`, probed by `a`'s rows, and of `a`,
+    /// probed by `b`'s, each with the width of its rows: the inners of
+    /// nested loops `add_paths_on` weighs beside the unparameterized ones
+    /// from now on. The path made of one names it by its place in its
+    /// list, as the inner side's `JoinChoice::a_path` or `b_path`.
+    pub fn set_probes(&mut self, probes: [(Vec<ProbePath>, i64); 2]) {
+        self.probes = probes;
     }
 
     /// The join clause's selectivity the paths `add_paths` and
@@ -2150,6 +2176,29 @@ impl JoinRel {
             self.oriented_scansel(b_outer, left),
         )
         .map(|(_, _, m)| m)
+    }
+
+    /// Whether the nested loop `choice`, one of the paths `add_paths_on`
+    /// built from `a` and `b` over an inner it does not probe, reads that
+    /// inner through a Materialize. `None` for any other path.
+    pub fn nest_materializes(
+        &self,
+        choice: &JoinChoice,
+        a: &JoinSide,
+        b: &JoinSide,
+    ) -> Option<bool> {
+        let (outer, inner) = match choice.method {
+            JoinMethod::Other if !choice.hash => (a, b),
+            JoinMethod::NestOuterB => (b, a),
+            _ => return None,
+        };
+        if choice.a_path != DEFAULT_INPUT || choice.b_path != DEFAULT_INPUT {
+            return None;
+        }
+        let total = |material| nest_loop(outer, inner, material).1 + self.extra;
+        [false, true]
+            .into_iter()
+            .find(|m| total(*m) == choice.total)
     }
 
     /// The merge join `choice` (one of this relation's merge paths that
@@ -2264,9 +2313,13 @@ impl JoinRel {
         let sel_of =
             |o: &JoinSide, i: &JoinSide| fixed_sel.unwrap_or_else(|| join_selectivity(o, i));
         let paths = &mut self.paths;
+        let probes = &self.probes;
         let useful = class != USELESS_KEYS;
         // Set while the hash joins are weighed (`JoinPath::hash`).
         let hashing = std::cell::Cell::new(false);
+        // Set while a nested loop over a parameterized scan is: the inputs'
+        // paths, and whether the scan is under a Memoize.
+        let probing = std::cell::Cell::new((DEFAULT_INPUT, DEFAULT_INPUT, false));
         let mut consider = |(startup, total): (f64, f64), keyed: bool, method: JoinMethod| {
             add_path(
                 paths,
@@ -2277,11 +2330,11 @@ impl JoinRel {
                     class,
                     method,
                     combo,
-                    a_path: DEFAULT_INPUT,
-                    b_path: DEFAULT_INPUT,
+                    a_path: probing.get().0,
+                    b_path: probing.get().1,
                     rows: 0.0,
                     req_outer: 0,
-                    memoized: false,
+                    memoized: probing.get().2,
                     hash: hashing.get(),
                     rescan: (startup, total + extra),
                 },
@@ -2357,8 +2410,41 @@ impl JoinRel {
                 } else {
                     0.0
                 };
+                // The inner side unique (`inner_unique`): its semi-join
+                // factors (`compute_semi_anti_join_factors`), the clause's
+                // selectivity the share of outer rows that match, as
+                // `eqjoinsel` reads the join's own type.
+                let unique = inner.unique.then(|| {
+                    let sel = sel_of(outer, inner);
+                    (sel, inner.rows.max(1.0))
+                });
+                let (scans, width) = &probes[usize::from(b_outer)];
                 for o in &outers {
                     consider(nest_loop_with(o, inner, false, qual), false, nest);
+                    // Then each of the inner's parameterized scans, and a
+                    // Memoize of it (`get_memoize_path`: an outer side of
+                    // two rows or more).
+                    let op = InPath::scan(o.scan.0, o.scan.1, o.rows, None);
+                    for (i, probe) in scans.iter().enumerate() {
+                        let ip = &probe.path;
+                        let q = if probe.enforces { 0.0 } else { qual };
+                        let ids = |memoized| {
+                            if b_outer {
+                                (i, DEFAULT_INPUT, memoized)
+                            } else {
+                                (DEFAULT_INPUT, i, memoized)
+                            }
+                        };
+                        probing.set(ids(false));
+                        let indexed = ip.indexed && probe.enforces;
+                        consider(nestloop_cost(&op, ip, unique, indexed, q), false, nest);
+                        if let Some(key) = ip.memo_key.filter(|_| outer.rows >= 2.0) {
+                            let m = memoize(ip, &key, o.rows, *width);
+                            probing.set(ids(true));
+                            consider(nestloop_cost(&op, &m, unique, false, q), false, nest);
+                        }
+                    }
+                    probing.set((DEFAULT_INPUT, DEFAULT_INPUT, false));
                     consider(nest_loop_with(o, inner, true, qual), false, nest);
                 }
             }
@@ -3392,6 +3478,208 @@ impl JoinRel {
     }
 }
 
+/// A relation joined with no join clause (RP-1521): its one path, the
+/// width of its rows, and whether its path keeps its own output
+/// (`ExecMaterializesOutput`), which no Material is then put over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossRel {
+    pub path: InPath,
+    pub width: i64,
+    pub materializes: bool,
+}
+
+impl CrossRel {
+    /// `cost_functionscan` with no quals: the calls (`call_cost`) are paid
+    /// once, at startup, as the scan runs them to completion into a
+    /// tuplestore, which a rescan reads again (`cost_rescan`).
+    pub fn function_scan(call_cost: f64, rows: f64, width: i64) -> CrossRel {
+        let total = call_cost + CPU_TUPLE_COST * rows;
+        let mut path = InPath::scan(call_cost, total, rows, None);
+        path.rescan = (0.0, total - call_cost);
+        CrossRel {
+            path,
+            width,
+            materializes: true,
+        }
+    }
+
+    /// `cost_valuesscan` with no quals: an operator and a tuple a row.
+    pub fn values_scan(rows: f64, width: i64) -> CrossRel {
+        let total = (CPU_OPERATOR_COST + CPU_TUPLE_COST) * rows;
+        CrossRel {
+            path: InPath::scan(0.0, total, rows, None),
+            width,
+            materializes: false,
+        }
+    }
+}
+
+/// `rels` (in FROM order) in the order the nested loops of PostgreSQL's
+/// plan read them, outermost first: `standard_join_search` over relations
+/// no clause joins. At each level every relation of the level below is
+/// joined to each base relation it does not hold
+/// (`make_rels_by_clauseless_joins`; with no join clause there are no
+/// bushy pairs), each side outer in turn, over the inner's path and then
+/// over a Material of it (`match_unsorted_outer`).
+///
+/// Each relation keeps one path, whatever the query's `tuple_fraction`:
+/// none has pathkeys, and every way to nest the same relations starts at
+/// the sum of their startup costs, a Material at its input's. So neither a
+/// LIMIT nor a cursor changes the order.
+pub fn cross_join_order(rels: &[CrossRel]) -> Vec<usize> {
+    struct Rel {
+        set: u32,
+        order: Vec<usize>,
+        rel: CrossRel,
+    }
+    /// A relation being built: its tables, its paths, and the two sides
+    /// (the level below's index, the base relation's) of each way to.
+    struct Building {
+        set: u32,
+        paths: JoinRel,
+        sides: Vec<(usize, usize)>,
+    }
+    let base: Vec<Rel> = rels
+        .iter()
+        .enumerate()
+        .map(|(i, &rel)| Rel {
+            set: 1 << i,
+            order: vec![i],
+            rel,
+        })
+        .collect();
+    let mut below: Vec<Rel> = Vec::new();
+    for level in 2..=base.len() {
+        let old: &[Rel] = if level == 2 { &base } else { &below };
+        let mut built: Vec<Building> = Vec::new();
+        for (o, a) in old.iter().enumerate() {
+            for (i, b) in base.iter().enumerate() {
+                if a.set & b.set != 0 {
+                    continue;
+                }
+                let set = a.set | b.set;
+                let at = built.iter().position(|r| r.set == set).unwrap_or_else(|| {
+                    built.push(Building {
+                        set,
+                        paths: JoinRel::new(false),
+                        sides: Vec::new(),
+                    });
+                    built.len() - 1
+                });
+                let new = &mut built[at];
+                new.sides.push((o, i));
+                let combo = new.sides.len() - 1;
+                new.paths.add_cross_paths(combo, &a.rel, &b.rel);
+            }
+        }
+        let next = built
+            .into_iter()
+            .filter_map(|new| {
+                let (cheapest, _) = new.paths.set_cheapest()?;
+                let p = new.paths.paths[cheapest];
+                let (o, i) = new.sides[p.combo];
+                let (mut outer, mut inner) = (&old[o], &base[i]);
+                if p.method == JoinMethod::NestOuterB {
+                    std::mem::swap(&mut outer, &mut inner);
+                }
+                Some(Rel {
+                    set: new.set,
+                    order: [&outer.order[..], &inner.order[..]].concat(),
+                    rel: CrossRel {
+                        path: InPath::scan(p.startup, p.total, p.rows, None),
+                        width: outer.rel.width + inner.rel.width,
+                        materializes: false,
+                    },
+                })
+            })
+            .collect();
+        below = next;
+    }
+    match below.pop() {
+        Some(all) => all.order,
+        None => (0..rels.len()).collect(),
+    }
+}
+
+impl JoinRel {
+    /// The nested loops of `a` and `b`, each side outer in turn, with no
+    /// join clause (see [`cross_join_order`]).
+    fn add_cross_paths(&mut self, combo: usize, a: &CrossRel, b: &CrossRel) {
+        let rows = clamp_row_est(a.path.rows * b.path.rows);
+        for (outer, inner, method) in [(a, b, JoinMethod::Other), (b, a, JoinMethod::NestOuterB)] {
+            let mat = (!inner.materializes).then(|| material(&inner.path, inner.width));
+            for inner in std::iter::once(&inner.path).chain(mat.as_ref()) {
+                let (startup, total) = nestloop_cost(&outer.path, inner, None, false, 0.0);
+                add_path(
+                    &mut self.paths,
+                    JoinPath {
+                        startup,
+                        total,
+                        keyed: false,
+                        class: USELESS_KEYS,
+                        method,
+                        combo,
+                        a_path: DEFAULT_INPUT,
+                        b_path: DEFAULT_INPUT,
+                        rows,
+                        req_outer: 0,
+                        memoized: false,
+                        hash: false,
+                        rescan: (startup, total),
+                    },
+                    self.startup_counts,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cross_tests {
+    use super::{cross_join_order, CrossRel};
+
+    fn series(rows: f64) -> CrossRel {
+        CrossRel::function_scan(0.0025, rows, 4)
+    }
+
+    fn values(rows: f64) -> CrossRel {
+        CrossRel::values_scan(rows, 4)
+    }
+
+    // Each order is that of PostgreSQL 15.20's plan (RP-1521).
+
+    #[test]
+    fn the_smaller_function_is_outermost() {
+        assert_eq!(cross_join_order(&[series(3.0), series(2.0)]), [1, 0]);
+        assert_eq!(cross_join_order(&[series(2.0), series(3.0)]), [0, 1]);
+        assert_eq!(cross_join_order(&[series(2.0), series(2.0)]), [0, 1]);
+    }
+
+    #[test]
+    fn a_materialized_values_list_is_the_inner_side() {
+        // Of two VALUES lists the longer is outermost.
+        assert_eq!(cross_join_order(&[values(2.0), values(3.0)]), [1, 0]);
+        assert_eq!(cross_join_order(&[values(3.0), values(2.0)]), [0, 1]);
+        assert_eq!(cross_join_order(&[values(3.0), series(2.0)]), [1, 0]);
+        assert_eq!(cross_join_order(&[series(3.0), values(2.0)]), [0, 1]);
+        assert_eq!(
+            cross_join_order(&[series(2.0), values(3.0), series(2.0)]),
+            [0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn three_and_four_functions_are_searched() {
+        let order =
+            |rows: &[f64]| cross_join_order(&rows.iter().map(|&r| series(r)).collect::<Vec<_>>());
+        assert_eq!(order(&[3.0, 2.0, 4.0]), [2, 1, 0]);
+        assert_eq!(order(&[4.0, 3.0, 2.0]), [0, 2, 1]);
+        assert_eq!(order(&[2.0, 2.0, 2.0]), [2, 0, 1]);
+        assert_eq!(order(&[500.0, 400.0, 3.0]), [0, 2, 1]);
+        assert_eq!(order(&[3.0, 2.0, 2.0, 4.0]), [3, 0, 1, 2]);
+    }
+}
+
 /// A base table's pathlist from its candidate scans, in the order its
 /// scans are built: each put in by `add_path` (`startup_counts`: under a
 /// LIMIT). The candidates' indexes that survive, in pathlist order, and
@@ -4404,6 +4692,52 @@ mod tests {
     /// `build_join_pathkeys` gives a right join none (RP-1059): a LEFT
     /// join's ordered paths are its merge joins with the preserved side
     /// outer, a Merge Right Join never one of them.
+    #[test]
+    fn the_search_weighs_a_nested_loop_over_a_probed_scan() {
+        // A few outer rows probing a unique index cost less than a hash or
+        // merge join of the whole inner; the path names the probe.
+        let few = JoinSide {
+            rows: 4.0,
+            rel_rows: 4.0,
+            tuples: 4.0,
+            scan: (0.0, 1.04),
+            startup_scan: (0.0, 1.04),
+            ndistinct: 4.0,
+            ..plain()
+        };
+        let probe = ProbePath {
+            path: InPath {
+                req_outer: 1,
+                indexed: true,
+                ..InPath::scan(0.28, 2.5, 1.0, None)
+            },
+            enforces: true,
+        };
+        let best = |probes, left| {
+            let mut rel = JoinRel::new(false);
+            rel.set_probes(probes);
+            rel.add_paths(0, &few, &pk(), left, true);
+            rel.cheapest(None, 4.0).expect("a path")
+        };
+        let probed = best([(vec![probe], 8), (Vec::new(), 0)], false);
+        assert_eq!(probed.method, JoinMethod::Other);
+        assert!(!probed.hash && !probed.memoized);
+        assert_eq!((probed.a_path, probed.b_path), (DEFAULT_INPUT, 0));
+        let none = best(Default::default(), false);
+        assert!(none.total > probed.total);
+        assert_eq!(none.b_path, DEFAULT_INPUT);
+        // One another class member probes leaves the clause to check.
+        let filtered = ProbePath {
+            enforces: false,
+            ..probe
+        };
+        let filtered = best([(vec![filtered], 8), (Vec::new(), 0)], false);
+        assert!(filtered.total > probed.total);
+        // A LEFT join's preserved side is never a nested loop's inner.
+        let preserved = best([(Vec::new(), 0), (vec![probe], 8)], true);
+        assert_eq!(preserved.a_path, DEFAULT_INPUT);
+    }
+
     #[test]
     fn a_merge_right_join_is_in_no_order() {
         let mut rel = JoinRel::new(false);

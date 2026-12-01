@@ -59,12 +59,14 @@ def test_a_table_is_its_own_collection_table(tmp_path: Path) -> None:
     assert grew == (1, 1)
 
 
-@pytest.mark.backlog("RP-1074")
+@pytest.mark.backlog_fixed("RP-1074")
 def test_mongod_reads_a_table_the_sql_server_wrote(tmp_path: Path) -> None:
     """mongod 8.2.11 started with `--replSet` on a store `secantusd-pg`
     wrote sees the table as a collection, with the documents a MongoDB
-    client of `secantusd-mdb` sees today (no `__sys_*` fields), and
-    `validate({full: true})` passes."""
+    client of `secantusd-mdb` sees (no `__sys_*` fields), and
+    `validate({full: true})` passes. Each document carried the row's
+    `xmin`, `cmin`, `xmax` and `ctid` as fields; they are kept beside it
+    now, in `secantus_pg_tuple_headers`."""
     store = tmp_path / "store"
     _pg_store(store)
     proc, client = _mongod_on(store)
@@ -81,6 +83,34 @@ def test_mongod_reads_a_table_the_sql_server_wrote(tmp_path: Path) -> None:
             ]
             result = client["postgres"].command("validate", "widgets", full=True)
             assert (result["valid"], result["nrecords"]) == (True, 2)
+    finally:
+        _stop_mongod(proc, client)
+
+
+@pytest.mark.backlog("RP-1522")
+def test_the_oplog_holds_a_sql_row_without_its_tuple_header(tmp_path: Path) -> None:
+    """An entry of mongod 8.2.11's oplog holds a document as its collection
+    holds it, so an insert's `o` is the record. A SQL row's `o` carries its
+    tuple header too, as `__sys_*` fields, which a change stream on mongod
+    then shows."""
+    store = tmp_path / "store"
+    _pg_store(store)
+    proc, client = _mongod_on(store)
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            host, port = client.address or ("127.0.0.1", 0)
+            _wait_primary(client, f"{host}:{port}")
+            ops = [
+                op
+                for entry in client["local"]["oplog.rs"].find({})
+                for op in entry["o"].get("applyOps", [entry])
+                if (op.get("op"), op.get("ns")) == ("i", "postgres.widgets")
+            ]
+            assert [op["o"] for op in ops] == [
+                {"_id": 1, "name": "bolt", "qty": 40},
+                {"_id": 2, "name": "nut", "qty": 75},
+            ]
     finally:
         _stop_mongod(proc, client)
 

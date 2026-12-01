@@ -164,6 +164,10 @@ STATIC_TABLES = [
     # Every built-in operator, and the system views' rules (RP-211, RP-203).
     "pg_catalog.pg_operator",
     "pg_catalog.pg_rewrite",
+    # What initdb's objects depend on (RP-1329). Dumped from a private 15.20
+    # cluster, whose six key columns at each ctid are the ones 15.19's two
+    # pg_depend indexes hold (``pg15_catalog_indexes.txt``).
+    "pg_catalog.pg_depend",
 ]
 
 

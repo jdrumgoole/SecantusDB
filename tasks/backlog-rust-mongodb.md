@@ -323,23 +323,6 @@ These are explicit non-goals. Don't add them without a reason.
       Backlog-ID: RM-013
       Verify: none -- Windows-only test-harness race
 
-- [ ] **OPEN — a push/PR CI run tests only Python 3.10 on Linux, so a 3.11+
-      Linux bug can ONLY surface in the weekly cron (found 2026-09-28).**
-      `test.yml`'s push/PR matrix is 3.10 on ubuntu; `workflow_dispatch` and
-      `schedule` get the full 3.10–3.13 sweep (plus macOS). So a defect that
-      needs 3.11+ on glibc is invisible to every PR, and the place it shows up
-      is a cron run nobody is watching — the 2026-09-28 06:44 cron was already
-      red on `test-durable (3.11/3.12/3.13, ubuntu-latest, 1)` and
-      `test (3.11/3.12, ubuntu-latest, 1)` hours before anyone noticed.
-
-      **Needs a decision rather than a default.** Adding 3.13-on-Linux to
-      push/PR would catch this class at the cost of runner time on an already
-      congested queue. Cheaper middle grounds: one extra Linux Python on PRs,
-      or make the cron's failure loud (it currently notifies nobody).
-      **Decided (Joe, 2026-11-16): make the weekly cron's failure loud (it notifies) AND add one extra Linux Python to PR runs; not the full 3.13 matrix.**
-      Backlog-ID: RM-014
-      Verify: none -- CI matrix policy decision
-
 - [ ] **OPEN — the published writer-scaling chart can only be measured on
       SHARED CPU, and a DigitalOcean tier ticket is in flight (2026-09-28).**
       `invoke do-perf` needs >= 8 vCPU (the sweep runs eight writer processes
@@ -1797,10 +1780,19 @@ Still different:
       mongod lists each resource and its actions. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_connection_status_lists_a_users_privileges
       Backlog-ID: RM-925
-- [ ] **`hostInfo.extra` is missing fields.** On Linux it is empty; on macOS
-      it lacks `scheduler` (mongod 8.2.11 says `edge`). (Split from RM-040.)
+- [ ] **`hostInfo.extra` lacks `scheduler` on macOS.** mongod 8.2.11 says
+      `edge`. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_host_info_extra_fields
       Backlog-ID: RM-926
+- **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
+  uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
+  `/proc/self/mountinfo` line does not match mongod's pattern (a private
+  mount, with no optional field, or an option with a space), mongod adds
+  its record anyway, the numbers never set. Measured on 8.2.11, Ubuntu
+  24.04 x86_64: one entry with every string empty, `major` 5, `minor` 0 and
+  a `mountId` that differed on every start (721225776, -457801888,
+  -1567626192). There is no value to match. Every other entry is mongod's
+  (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
 - [ ] **`$indexStats` counts the `explain` planner's index, not the trial's
       winner.** Where several indexes could serve, mongod's trial may pick
       another: `find({a: 1, b: 6})` counts `b_1` on mongod, `a_1` here. (Split

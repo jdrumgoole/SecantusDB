@@ -957,10 +957,11 @@ impl PgHandler {
             let read: Vec<String> = columns
                 .iter()
                 .filter(|(key, _)| {
-                    JoinRows::carries(project, key)
-                        && (project.is_none()
-                            || j.needed.contains(key)
-                            || filter_reads.contains(key))
+                    removed_read_key(key)
+                        || JoinRows::carries(project, key)
+                            && (project.is_none()
+                                || j.needed.contains(key)
+                                || filter_reads.contains(key))
                 })
                 .map(|(_, f)| stored(f))
                 .collect::<Option<_>>()?;
@@ -1568,7 +1569,7 @@ impl PgHandler {
             }
             let read = keys
                 .iter()
-                .filter(|(key, _)| JoinRows::carries(project, key))
+                .filter(|(key, _)| JoinRows::carries(project, key) || removed_read_key(key))
                 .map(|(_, f)| f.clone())
                 .collect();
             leaves.push(Leaf {
@@ -3259,7 +3260,7 @@ impl PgHandler {
             /// The scan's target list where no WHERE conjunct is above
             /// the join (`build_base_rel_tlists`).
             carried: Option<Vec<String>>,
-            /// The fields the join filter reads.
+            /// The fields the join filter reads, and a removed join's ON.
             for_filter: Vec<String>,
         }
         // The leaf's output names, as the stored fields they are (a
@@ -3411,11 +3412,14 @@ impl PgHandler {
                 Some(
                     ordered
                         .into_iter()
-                        .filter(|(key, _)| JoinRows::carries(project, key) && !absorbed(key))
+                        .filter(|(key, _)| {
+                            removed_read_key(key)
+                                || JoinRows::carries(project, key) && !absorbed(key)
+                        })
                         .map(|(key, f)| Some((key, stored(leaf, f)?)))
                         .collect::<Option<Vec<_>>>()?
                         .into_iter()
-                        .filter(|(key, field)| !expr_only(key, field))
+                        .filter(|(key, field)| removed_read_key(key) || !expr_only(key, field))
                         .map(|(_, field)| field)
                         .collect(),
                 )
@@ -3424,7 +3428,7 @@ impl PgHandler {
             };
             let for_filter: Vec<String> = columns
                 .iter()
-                .filter(|(key, _)| filter_keys.contains(key))
+                .filter(|(key, _)| filter_keys.contains(key) || removed_read_key(key))
                 .map(|(_, f)| stored(leaf, f))
                 .collect::<Option<_>>()?;
             Some(SideScan {
@@ -3825,7 +3829,12 @@ impl PgHandler {
             };
             let mut read: Vec<String> = columns
                 .iter()
-                .filter(|(k, _)| j.needed.contains(k) || j.project.is_none() || filtered(k))
+                .filter(|(k, _)| {
+                    j.needed.contains(k)
+                        || j.project.is_none()
+                        || filtered(k)
+                        || removed_read_key(k)
+                })
                 .map(|(_, o)| stored(o))
                 .collect::<Option<_>>()?;
             if !read.contains(&field) {
@@ -4671,6 +4680,7 @@ impl PgHandler {
             if !read.contains(&field) {
                 read.push(field.clone());
             }
+            add_removed_reads(&mut read, alias, &def);
             let filter = side_filter(table, alias)?;
             // A key's bounds filter its own scan, as on the joined-rows
             // path ([`Self::hash_join_estimate`]); any other predicate on
@@ -4743,7 +4753,7 @@ impl PgHandler {
         // Sort above keys on.
         let order = self.narrow_sort_column(sel)?;
         let indexes = self.index_relations();
-        let side = |(table, alias): &(String, String)| -> Option<Estimate> {
+        let side = |(table, alias): &(String, String)| -> Option<(Estimate, i64)> {
             if indexes.iter().any(|ix| &ix.table.name == table) {
                 return None;
             }
@@ -4760,15 +4770,20 @@ impl PgHandler {
                     read.push(f);
                 }
             }
+            let (above, None) = self.scan_estimate(table, &Document::new(), &read)? else {
+                return None;
+            };
+            add_removed_reads(&mut read, alias, &def);
             let (scan, None) = self.scan_estimate(table, &Document::new(), &read)? else {
                 return None;
             };
-            Some(scan)
+            Some((scan, above.3))
         };
-        let (a, b) = (side(&j.left)?, side(&j.right)?);
+        let ((a, a_above), (b, b_above)) = (side(&j.left)?, side(&j.right)?);
         let plan = secantus_pgplan::joincost::cheapest_nest_loop(a, b, 0.0);
         let rows = costsize::clamp_row_est(a.2 * b.2);
-        Some((plan, a, b, (plan.startup, plan.total, rows, a.3 + b.3)))
+        let width = a_above + b_above;
+        Some((plan, a, b, (plan.startup, plan.total, rows, width)))
     }
 
     /// One side's WHERE predicates as its scan's filter (RP-362): the
@@ -4926,6 +4941,7 @@ impl PgHandler {
                 if !read.contains(&field) {
                     read.push(field);
                 }
+                add_removed_reads(&mut read, alias, &def);
                 // The side's index paths are weighed here, so a WHERE over an
                 // indexed table is priced too.
                 let filter = self.narrow_side_filter(&implied.filter, table, alias, true)?;
@@ -6212,12 +6228,14 @@ impl PgHandler {
         };
         let leads: Vec<String> = indexes.iter().map(|ix| ix.field.clone()).collect();
         // The columns the scan reads: its output, its WHERE, and what a
-        // computed select list reads.
+        // computed select list or a removed join's ON reads.
+        let removed = single_removed_reads(table, &pt.def);
         let read: Vec<&String> = fields
             .iter()
             .chain(named.iter())
             .chain(reads)
             .chain(coerced.iter())
+            .chain(removed.iter())
             .collect();
         let mut serving: Vec<(String, costsize::Index)> = Vec::new();
         let mut index_only: Vec<bool> = Vec::new();
@@ -6761,6 +6779,7 @@ impl PgHandler {
         for q in exprs {
             read.extend(q.fields.iter().cloned());
         }
+        read.extend(single_removed_reads(table, &self.lookup(table)?));
         for r in relations.iter().filter(|r| r.table.name == table) {
             if r.keys.contains(&0) {
                 return None;
@@ -7222,16 +7241,7 @@ impl PgHandler {
     ) -> Option<f64> {
         use crate::array_selfuncs as af;
         let col = pt.def.columns.iter().find(|c| c.field() == q.field)?;
-        let stats = match &pt.analyzed {
-            None => af::ColumnStats::None,
-            Some(columns) => {
-                let a = columns.get(&q.field)?.as_ref()?;
-                af::ColumnStats::Analysed {
-                    null_frac: a.stats.null_frac,
-                    slots: a.elements.as_ref(),
-                }
-            }
-        };
+        let stats = Self::array_column_stats(pt, &q.field)?;
         if let Some((use_or, containment)) = q.scalar {
             return match containment {
                 Some(is_equality) => {
@@ -7255,9 +7265,29 @@ impl PgHandler {
         ))
     }
 
+    /// What `examine_variable` finds for an array column: a column with no
+    /// `pg_statistic` row (its table never analysed, though perhaps
+    /// vacuumed) has none. `None` when its statistics are not modelled.
+    pub(crate) fn array_column_stats<'a>(
+        pt: &'a PlannerTable,
+        field: &str,
+    ) -> Option<crate::array_selfuncs::ColumnStats<'a>> {
+        use crate::array_selfuncs::ColumnStats;
+        Some(match pt.analyzed.as_ref().and_then(|c| c.get(field)) {
+            None => ColumnStats::None,
+            Some(a) => {
+                let a = a.as_ref()?;
+                ColumnStats::Analysed {
+                    null_frac: a.stats.null_frac,
+                    slots: a.elements.as_ref(),
+                }
+            }
+        })
+    }
+
     /// The sort keys of an array column's element values, ascending and
     /// distinct, as ANALYZE keyed its MCELEM slot.
-    fn array_element_keys(
+    pub(crate) fn array_element_keys(
         &self,
         col: &secantus_pgcatalog::Column,
         elems: &[Bson],
@@ -7265,11 +7295,7 @@ impl PgHandler {
         let e = crate::statistic::element_column(col)?;
         let mut keys = elems
             .iter()
-            .map(|v| {
-                Self::analyze_sample(&e, Some(v), true)
-                    .flatten()
-                    .map(|(k, _)| k)
-            })
+            .map(|v| Self::element_sample(&e, v).flatten().map(|(k, _)| k))
             .collect::<Option<Vec<_>>>()?;
         keys.sort();
         keys.dedup();
@@ -7688,6 +7714,7 @@ impl PgHandler {
         let rows = costsize::clamp_row_est(tuples * w.selectivity);
         let mut named = Vec::new();
         filter_fields(filter, &mut named)?;
+        let removed = single_removed_reads(table, &def);
         let catalog = catalog_indexes(oid, &def)?;
         let mut indexes = Vec::new();
         for ix in &catalog {
@@ -7711,6 +7738,7 @@ impl PgHandler {
                 && fields
                     .iter()
                     .chain(named.iter())
+                    .chain(removed.iter())
                     .all(|f| ix.columns.contains(f));
             if later || ranged || !w.bitmap_ors.is_empty() {
                 return None;
@@ -9561,6 +9589,97 @@ pub(crate) fn explain_join_exprs(
     JoinExprsGuard(())
 }
 
+/// What the joins removed from an EXPLAIN's query read of the relations
+/// left (RP-1486).
+#[derive(Default)]
+struct RemovedReads {
+    /// [`secantus_pgplan::ExplainOptions::removed_reads`].
+    reads: Vec<(String, String)>,
+    /// The one relation left, where that is all the query reads: its table
+    /// and the name it is read under.
+    single: Option<(String, String)>,
+}
+
+thread_local! {
+    /// The EXPLAIN being estimated: what its removed joins' ONs read,
+    /// still in each relation's target list (`remove_rel_from_query`).
+    static EXPLAIN_REMOVED_READS: std::cell::RefCell<RemovedReads> =
+        const { std::cell::RefCell::new(RemovedReads { reads: Vec::new(), single: None }) };
+}
+
+/// Holds an EXPLAIN's removed joins' reads until it is dropped.
+pub(crate) struct RemovedReadsGuard(());
+
+impl Drop for RemovedReadsGuard {
+    fn drop(&mut self) {
+        EXPLAIN_REMOVED_READS.with(|c| *c.borrow_mut() = RemovedReads::default());
+    }
+}
+
+/// Make `reads` what this EXPLAIN's scans read beside what its query does,
+/// `single` the one relation a query with no join left reads, until the
+/// guard is dropped.
+pub(crate) fn explain_removed_reads(
+    reads: &[(String, String)],
+    single: Option<(String, String)>,
+) -> RemovedReadsGuard {
+    EXPLAIN_REMOVED_READS.with(|c| {
+        *c.borrow_mut() = RemovedReads {
+            reads: reads.to_vec(),
+            single,
+        };
+    });
+    RemovedReadsGuard(())
+}
+
+/// Whether a removed join's ON reads the joined-row key `key`: its
+/// relation's scan carries it, and nothing above that scan does.
+pub(crate) fn removed_read_key(key: &str) -> bool {
+    let key = key
+        .strip_prefix(secantus_pgplan::SUBMS_PREFIX)
+        .unwrap_or(key);
+    EXPLAIN_REMOVED_READS.with(|c| {
+        c.borrow().reads.iter().any(|(alias, column)| {
+            crate::join_search::alias_of(key) == alias
+                && crate::join_search::column_of(key) == Some(column.as_str())
+        })
+    })
+}
+
+/// The stored fields the removed joins' ONs read of `def`, read as
+/// `alias`, added to `read`.
+pub(crate) fn add_removed_reads(
+    read: &mut Vec<String>,
+    alias: &str,
+    def: &secantus_pgcatalog::TableDef,
+) {
+    EXPLAIN_REMOVED_READS.with(|c| {
+        for (_, column) in c.borrow().reads.iter().filter(|(a, _)| a == alias) {
+            if let Some(f) = def.field_of(column) {
+                if !read.contains(&f) {
+                    read.push(f);
+                }
+            }
+        }
+    });
+}
+
+/// [`add_removed_reads`]' fields of `table`, where it is the one relation
+/// the query is left with; none for a join's side, whose own reads hold
+/// them.
+fn single_removed_reads(table: &str, def: &secantus_pgcatalog::TableDef) -> Vec<String> {
+    let alias = EXPLAIN_REMOVED_READS.with(|c| {
+        let c = c.borrow();
+        let (t, alias) = c.single.as_ref()?;
+        (t == table).then(|| alias.clone())
+    });
+    let mut out = Vec::new();
+    if let Some(alias) = alias {
+        add_removed_reads(&mut out, &alias, def);
+    }
+    out
+}
+
 /// Whether this EXPLAIN's join WHERE has expression comparisons, each
 /// alias's all modelled.
 fn join_exprs_modelled() -> bool {
@@ -10457,6 +10576,15 @@ pub(crate) struct AnalysedSide {
     hash: HashSide,
 }
 
+/// One of [`AnalysedSide::probes`]: the scan, which of the other side's
+/// tables probes it, and whether it is a bitmap heap scan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SideProbe {
+    pub(crate) probe: secantus_pgplan::joincost::ProbePath,
+    pub(crate) by: usize,
+    pub(crate) bitmap: bool,
+}
+
 impl AnalysedSide {
     /// The key's statistics as `eqjoinsel` reads them.
     pub(crate) fn key_stats(&self) -> secantus_pgplan::joincost::KeyStats<'_> {
@@ -10473,6 +10601,58 @@ impl AnalysedSide {
     pub(crate) fn ordered_index(&self) -> Option<(String, bool)> {
         self.hash.key_index.as_ref()?;
         Some((self.hash.key_index_name.clone()?, self.hash.key_only_read))
+    }
+
+    /// The index its probed scans read, whether an index scan of it is
+    /// index-only, and whether its own WHERE reads a column the index
+    /// holds (a further index qual of those scans, RP-1059).
+    pub(crate) fn probe_index(&self) -> Option<(String, bool, bool)> {
+        let k = self.hash.key_index.as_ref()?;
+        let own = k.quals.iter().any(|(f, _)| k.index.columns.contains(f));
+        let name = self.hash.key_index_name.clone()?;
+        Some((name, self.hash.key_only_read, own))
+    }
+
+    /// Its scans probed by one of `others`' keys, each the other side's
+    /// table and whether the join's own clause is the one between them
+    /// (`ProbePath::enforces`): those `add_path` keeps beside its
+    /// unparameterized ones, with which of `others` probes each and
+    /// whether it is a bitmap heap scan (RP-1059); and its rows' width.
+    /// `None` where its index's scans are not modelled.
+    pub(crate) fn probes(
+        &self,
+        others: &[(&AnalysedSide, bool)],
+        memoize: bool,
+    ) -> Option<(Vec<SideProbe>, i64)> {
+        let mut paths = whole_paths(&self.hash, 0)?;
+        let mut bitmap = vec![false; paths.len()];
+        for (i, (other, _)) in others.iter().enumerate() {
+            let probed = probe_paths(&self.hash, &other.hash, 1 << i)?;
+            // The index scan, then the bitmap heap scan.
+            bitmap.extend((0..probed.len()).map(|n| n == 1));
+            paths.extend(probed);
+        }
+        let (kept, ..) = secantus_pgplan::joincost::base_pathlist(&paths, false)?;
+        let probes = kept
+            .into_iter()
+            .filter(|&i| paths[i].req_outer != 0)
+            .map(|i| {
+                let by = paths[i].req_outer.trailing_zeros() as usize;
+                let mut path = paths[i];
+                if !memoize {
+                    path.memo_key = None;
+                }
+                SideProbe {
+                    probe: secantus_pgplan::joincost::ProbePath {
+                        path,
+                        enforces: others[by].1,
+                    },
+                    by,
+                    bitmap: bitmap[i],
+                }
+            })
+            .collect();
+        Some((probes, self.hash.scan.3))
     }
 
     /// Whether the LEFT join of `s` to the pair of `a` and `b` runs as the

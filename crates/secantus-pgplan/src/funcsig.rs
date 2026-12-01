@@ -144,6 +144,44 @@ fn accepts(param: &str, arg: &str) -> bool {
     casts().contains(&(arg.to_string(), param.to_string()))
 }
 
+/// How parse analysis resolves a call of a built-in that has an overload
+/// with an `oid` parameter ([`oid_call`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OidCall {
+    /// No overload takes the arguments: 42883.
+    Missing,
+    /// For each argument, whether it goes to an `oid` parameter.
+    Takes(Vec<bool>),
+}
+
+/// The overloads of `name` that take `args` (`unknown` for an untyped
+/// literal, `""` for an argument whose type is not known here), narrowed by
+/// `func_select_candidate` when every type is known; an argument goes to an
+/// `oid` parameter when it does in each overload left (RP-1319). `None` for
+/// a function with no `oid` parameter. Unlike [`resolves`] this judges the
+/// catalog functions too.
+pub(crate) fn oid_call(name: &str, args: &[String]) -> Option<OidCall> {
+    let overloads = sigs().get(name)?;
+    if !overloads.iter().any(|s| s.args.iter().any(|a| a == "oid")) {
+        return None;
+    }
+    let mut cands: Vec<&Sig> = overloads.iter().filter(|s| sig_accepts(s, args)).collect();
+    if cands.is_empty() {
+        return Some(OidCall::Missing);
+    }
+    if cands.len() > 1 && args.iter().all(|a| !a.is_empty()) && cands.iter().all(|s| !s.variadic) {
+        let lists: Vec<&[String]> = cands.iter().map(|s| &s.args[..args.len()]).collect();
+        if let Some(keep) = narrow_candidates(&lists, args) {
+            cands = keep.into_iter().map(|i| cands[i]).collect();
+        }
+    }
+    Some(OidCall::Takes(
+        (0..args.len())
+            .map(|i| cands.iter().all(|s| param_at(s, i) == Some("oid")))
+            .collect(),
+    ))
+}
+
 /// `Some(false)` when `name` is a built-in and no overload takes `args`
 /// (their types as the planner knows them, `""` for unknown); `None` when
 /// `name` is not a built-in this table has.

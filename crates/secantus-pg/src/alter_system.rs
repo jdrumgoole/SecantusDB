@@ -400,7 +400,9 @@ pub(crate) fn reload(storage: &Arc<Storage>) -> std::io::Result<()> {
         c.pending = Arc::new(pending_after(&c.pending, &c.at_start, &entries));
         c.loaded = Arc::new(entries);
     }
+    drop(map);
     EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    crate::background::reloaded(storage);
     Ok(())
 }
 

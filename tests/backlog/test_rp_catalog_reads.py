@@ -2030,6 +2030,219 @@ def test_a_catalog_joins_method_decides_its_reads(tmp_path: Any) -> None:
         assert (name, compare(got[name])) == (name, compare(want))
 
 
+# RP-290, a view's rules: what a PREPARE, which analyses and rewrites its
+# query and plans nothing, reads of them. Measured on private PostgreSQL
+# 15.20 clusters (`initdb -U postgres --locale=C -E UTF8`, `autovacuum =
+# off`), twice on one and once on a fresh one, the three the same.
+# `pg_toast_2618` and its index (by oid, as the observer lists only
+# `pg_catalog`) are here too: a rule whose `ev_action` PostgreSQL moved out
+# of line is fetched through them.
+RULE_VIEWS = [
+    "create view rpc_left as select a.id, b.y from rpc_t a left join rpc_p b on a.id = b.x",
+    "create view rpc_sub as select x from rpc_p "
+    "where x in (select a.id from rpc_t a join rpc_t b on a.id = b.id)",
+    "create view rpc_cte as with q as (select a.id from rpc_t a join rpc_p b on a.id = b.x) "
+    "select id from q",
+    "create view rpc_nest as select s.id, t.y from rpc_left s join rpc_p t on t.x = s.id",
+    "create view rpc_wide as select "
+    + ", ".join(f"id + {i} as c{i}" for i in range(120))
+    + " from rpc_t",
+]
+RULE_QUERIES = {
+    "a small rule": "select 1 from pg_locks",
+    "three rules": "select 1 from pg_settings",
+    "a rule out of line": "select 1 from pg_tables",
+    "a rule of five chunks": "select 1 from pg_indexes",
+    "a view of a view": "select 1 from pg_user",
+    "a function's columns in a join": "select 1 from pg_stat_activity",
+    "the statistics view": "select seq_scan from pg_stat_user_tables where relname = 'rpc_p'",
+    "a user's table": "select v from rpc_t where id = 1",
+    "a user's join": "select id from rpc_left",
+    "a user's sublink": "select x from rpc_sub",
+    "a user's CTE": "select id from rpc_cte",
+    "a user's view of a view": "select id from rpc_nest",
+    "a user's rule out of line": "select c0 from rpc_wide",
+}
+
+
+def rule_reads(dsn: str) -> dict[str, dict[str, list[int]]]:
+    """What a PREPARE of each of `RULE_QUERIES` reads in a new session."""
+    with _connect(dsn, "setup") as c:
+        for s in SETUP + RULE_VIEWS:
+            c.execute(s)
+    with _connect(dsn, "warm") as c:
+        for s in WARM:
+            c.execute(s)
+        for view in RULE_VIEWS:
+            c.execute(f"select * from {view.split()[2]}")
+    obs = Observer(dsn)
+    obs.names |= {2838: "pg_toast_2618", 2839: "pg_toast_2618_index"}
+    obs.query = obs.query.replace("(values ", "(values (2838),(2839),", 1)
+    out = {}
+    try:
+        obs.snap()
+        for name, query in RULE_QUERIES.items():
+            steps = ["a|", "mark", f"a|prepare p as {query}", "mark"]
+            out[name] = run_scenario(dsn, obs, steps)[1]
+    finally:
+        obs.conn.close()
+        with _connect(dsn, "teardown") as c:
+            for view in reversed(RULE_VIEWS):
+                c.execute(f"drop view if exists {view.split()[2]}")
+            for s in TEARDOWN:
+                c.execute(s)
+    return out
+
+
+RULE_READS: dict[str, dict[str, list[int]]] = {
+    "a small rule": {
+        "pg_attribute_relid_attnum_index": [1, 16, 16],
+        "pg_class_oid_index": [1, 1, 1],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "three rules": {
+        "pg_attribute_relid_attnum_index": [1, 17, 17],
+        "pg_class_oid_index": [1, 1, 1],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 3, 3],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a rule out of line": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [49, 59, 59],
+        "pg_class_oid_index": [4, 4, 4],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 2, 2],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a rule of five chunks": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [70, 77, 77],
+        "pg_class_oid_index": [4, 4, 4],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 5, 5],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a view of a view": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [23, 42, 42],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [2, 2, 2],
+        "pg_toast_2618_index": [1, 2, 2],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a function's columns in a join": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [35, 59, 59],
+        "pg_class_oid_index": [4, 4, 4],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_proc_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 3, 3],
+        "pg_type_oid_index": [9, 9, 9],
+    },
+    "the statistics view": {
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [66, 113, 113],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [1, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_operator_oid_index": [1, 1, 1],
+        "pg_operator_oprname_l_r_n_index": [1, 1, 1],
+        "pg_proc_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [2, 2, 2],
+        "pg_toast_2618_index": [2, 5, 5],
+        "pg_type_oid_index": [3, 3, 3],
+    },
+    "a user's table": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [1, 2, 2],
+        "pg_class_oid_index": [2, 2, 2],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_operator_oid_index": [1, 1, 1],
+        "pg_operator_oprname_l_r_n_index": [1, 1, 1],
+        "pg_proc_oid_index": [1, 1, 1],
+        "pg_type_oid_index": [2, 2, 2],
+    },
+    "a user's join": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [7, 10, 10],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's sublink": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [5, 7, 7],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's CTE": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [7, 9, 9],
+        "pg_class_oid_index": [5, 5, 5],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's view of a view": {
+        "pg_am": [1, 1, 0],
+        "pg_attribute_relid_attnum_index": [10, 14, 14],
+        "pg_class_oid_index": [6, 6, 6],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_rewrite_rel_rulename_index": [2, 2, 2],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+    "a user's rule out of line": {
+        "pg_am": [1, 1, 0],
+        "pg_amproc_fam_proc_index": [1, 4, 4],
+        "pg_attribute_relid_attnum_index": [8, 131, 131],
+        "pg_class_oid_index": [6, 6, 6],
+        "pg_class_relname_nsp_index": [2, 1, 1],
+        "pg_index_indexrelid_index": [2, 2, 2],
+        "pg_index_indrelid_index": [1, 1, 1],
+        "pg_opclass_oid_index": [1, 1, 1],
+        "pg_rewrite_rel_rulename_index": [1, 1, 1],
+        "pg_toast_2618_index": [1, 3, 3],
+        "pg_type_oid_index": [1, 1, 1],
+    },
+}
+
+
+@pytest.mark.backlog_fixed("RP-290")
+def test_a_views_rules_are_read_and_rewritten(rust_pg: Any) -> None:
+    """RP-290, in part: a system view's descriptor counted one `pg_rewrite`
+    row and nothing else of its rule, and a PREPARE counted nothing. Each
+    rule is read, its `ev_action` fetched from `pg_toast_2618` when it was
+    moved out of line, and its query rewritten: its relations opened, its
+    joins' columns checked (`AcquireRewriteLocks`), its tables' row
+    security, and on into the views, subqueries, CTEs and sublinks it
+    holds."""
+    assert rule_reads(_dsn(rust_pg)) == RULE_READS
+
+
 @pytest.mark.backlog_fixed("RP-316")
 def test_a_built_in_catalogs_first_reads(rust_pg: Any) -> None:
     """RP-316: a new session's first reads of a built-in catalog were not
@@ -3363,8 +3576,10 @@ def test_a_stat_function_takes_a_regclass(rust_pg: Any) -> None:
 # under the default `stats_fetch_consistency = cache`, ends a statement's
 # stats snapshot with its transaction whether or not the session has made a
 # function: a single table's counters reset in one autocommit statement read
-# 0 in the next. This server kept the snapshot once a CREATE FUNCTION had run.
-@pytest.mark.backlog("RP-1318")
+# 0 in the next. This server kept the snapshot once a CREATE FUNCTION had run:
+# a statement that might run user code never ended its statistics'
+# transaction (fixed 2026-11-30; test_rp_transaction_stats.py).
+@pytest.mark.backlog_fixed("RP-1318")
 def test_a_stats_snapshot_ends_with_its_transaction_after_create_function(
     rust_pg: Any,
 ) -> None:
@@ -3383,8 +3598,10 @@ def test_a_stats_snapshot_ends_with_its_transaction_after_create_function(
 # Found while working RP-1143: PostgreSQL 15.20 (port 5415, 2026-11-29)
 # coerces an unknown literal given an `oid` parameter with `oidin`, so a
 # relation name there is 22P02 and padded digits read as the oid; a `text`
-# argument matches no `pg_stat_get_numscans(oid)` (42883).
-@pytest.mark.backlog("RP-1319")
+# argument matches no `pg_stat_get_numscans(oid)` (42883). Fixed 2026-11-30:
+# the literal was read by each function, as a name or as no oid
+# (test_rp_oid_literal.py).
+@pytest.mark.backlog_fixed("RP-1319")
 def test_an_unknown_literal_for_an_oid_parameter_is_read_by_oidin(rust_pg: Any) -> None:
     out = []
     with rust_pg.connect() as conn:
@@ -3533,8 +3750,10 @@ def test_the_autovacuum_launcher_runs_while_autovacuum_is_on(tmp_path: Any) -> N
 # `bgw_restart_time` (5 s) later under a new pid. Each answer is true with
 # no WARNING; the auxiliary processes' is false with "PID %d is not a
 # PostgreSQL backend process", as here.
-@pytest.mark.backlog("RP-1323")
+@pytest.mark.backlog_fixed("RP-1323")
 def test_a_superuser_signals_the_launchers(tmp_path: Any) -> None:
+    """Fixed: neither launcher was in what `pg_signal_backend` looks
+    through, so each signal answered false with a WARNING."""
     from tests.test_rust_pgserver_slice import _Server
 
     def pid_of(conn: Any, kind: str) -> Any:
@@ -3564,6 +3783,190 @@ def test_a_superuser_signals_the_launchers(tmp_path: Any) -> None:
         [((True,), [], True, False), ((True,), [], False, False), ((True,), [], False, True)],
         True,
     )
+
+
+def _launcher(conn: Any, kind: str) -> Any:
+    return conn.execute(
+        "select pid, backend_start from pg_stat_activity where backend_type = %s", (kind,)
+    ).fetchone()
+
+
+def _until(check: Any, seconds: float = 20.0) -> Any:
+    """What `check` first answers that is not None, or None in the end."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if (got := check()) is not None:
+            return got
+        time.sleep(0.05)
+    return None
+
+
+# The logical replication launcher's counts reach the shared ones as it
+# exits, before it is started again. PostgreSQL 15.20, private cluster
+# (2026-11-30): after a cancel, and after a terminate of the launcher
+# started next, its two start scans of pg_subscription and no more; it is
+# back 5 s later, and the old pid is no process.
+@pytest.mark.backlog_fixed("RP-1323")
+def test_a_signalled_logical_launcher_flushes_its_scans(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    kind = "logical replication launcher"
+    scans = "select pg_stat_get_numscans('pg_subscription'::regclass)"
+    out = []
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        for fn in ("pg_cancel_backend", "pg_terminate_backend"):
+            pid, start = _launcher(conn, kind)
+            before = conn.execute(scans).fetchone()[0]
+            t = time.monotonic()
+            sent = conn.execute(f"select {fn}({pid})").fetchone()
+            gone = _until(lambda: True if _launcher(conn, kind) is None else None)
+            flushed = conn.execute(scans).fetchone()[0] - before
+            new = _until(lambda: _launcher(conn, kind))
+            took = time.monotonic() - t
+            old = conn.execute(f"select {fn}({pid})").fetchone()
+            fresh = new is not None and new[0] != pid and new[1] > start
+            out.append((sent, gone, flushed, fresh, took >= 4.5, old))
+            time.sleep(1)  # the new launcher's start scans
+    assert out == [((True,), True, 2, True, True, (False,))] * 2
+
+
+# A terminated autovacuum launcher's replacement still runs autovacuum.
+@pytest.mark.backlog_fixed("RP-1323")
+def test_autovacuum_runs_after_its_launcher_is_terminated(tmp_path: Any) -> None:
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        conn.execute("alter system set autovacuum_naptime = '1s'")
+        conn.execute("select pg_reload_conf()")
+        pid, _ = _launcher(conn, "autovacuum launcher")
+        conn.execute(f"select pg_terminate_backend({pid})")
+        new = _until(
+            lambda: (
+                row if (row := _launcher(conn, "autovacuum launcher")) and row[0] != pid else None
+            )
+        )
+        conn.execute("create table rp1323_t (a int)")
+        conn.execute("insert into rp1323_t select generate_series(1, 1000)")
+        conn.execute("select pg_stat_force_next_flush()")
+        analyzed = _until(
+            lambda: (
+                True
+                if conn.execute(
+                    "select pg_stat_get_autoanalyze_count('rp1323_t'::regclass) > 0"
+                ).fetchone()[0]
+                else None
+            ),
+            30.0,
+        )
+    assert (new is not None, analyzed) == (True, True)
+
+
+# `pg_signal_backend`'s checks. PostgreSQL 15.20, private cluster
+# (2026-11-30): only a superuser signals a superuser's process, or a
+# launcher; any other's, its own role, a member of it, or a member of
+# `pg_signal_backend`. A pid that is no process is found so first.
+NOT_SUPER = {
+    "pg_cancel_backend": "must be a superuser to cancel superuser query",
+    "pg_terminate_backend": "must be a superuser to terminate superuser process",
+}
+NOT_MEMBER = {
+    "pg_cancel_backend": (
+        "must be a member of the role whose query is being canceled or member of pg_signal_backend"
+    ),
+    "pg_terminate_backend": (
+        "must be a member of the role whose process is being terminated "
+        "or member of pg_signal_backend"
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1538")
+@pytest.mark.parametrize("fn", list(NOT_SUPER))
+def test_who_may_signal_a_backend(tmp_path: Any, fn: str) -> None:
+    """Fixed: any role could cancel or terminate any session."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    def ask(conn: Any, pid: int) -> Any:
+        try:
+            return conn.execute(f"select {fn}({pid})").fetchone()[0]
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+
+    got = {}
+    with _Server(tmp_path) as server:
+        dsn = _dsn(server)
+
+        def login(user: str) -> Any:
+            return psycopg.connect(dsn, user=user, dbname="postgres", autocommit=True)
+
+        with login("postgres") as su:
+            for sql in (
+                "create role p_a login",
+                "create role p_b login",
+                "create role p_sig login",
+                "create role p_mem login",
+                "grant pg_signal_backend to p_sig",
+                "grant p_b to p_mem",
+            ):
+                su.execute(sql)
+            launchers = [
+                _launcher(su, k)[0] for k in ("autovacuum launcher", "logical replication launcher")
+            ]
+            for who in ("p_a", "p_b", "p_sig", "p_mem"):
+                with login(who) as conn:
+                    with login("p_b") as victim:
+                        got[who, "p_b"] = ask(conn, victim.info.backend_pid)
+                    got[who, "postgres"] = ask(conn, su.info.backend_pid)
+                    got[who, "launchers"] = [ask(conn, pid) for pid in launchers]
+                    got[who, "nobody"] = ask(conn, 999999)
+            still = su.execute("select 1").fetchone()
+    refused = ("42501", NOT_SUPER[fn])
+    want = {}
+    for who in ("p_a", "p_b", "p_sig", "p_mem"):
+        want[who, "p_b"] = ("42501", NOT_MEMBER[fn]) if who == "p_a" else True
+        want[who, "postgres"] = refused
+        want[who, "launchers"] = [refused, refused]
+        want[who, "nobody"] = False
+    assert (got, still) == (want, (1,))
+
+
+# PostgreSQL 15.20, private cluster (2026-11-30): the autovacuum launcher
+# started at the reload that turns autovacuum (or track_counts) on again is
+# a new process, with a new pid and a later start.
+@pytest.mark.backlog_fixed("RP-1539")
+@pytest.mark.parametrize("name", ["autovacuum", "track_counts"])
+def test_autovacuum_turned_on_again_has_a_new_launcher(tmp_path: Any, name: str) -> None:
+    """Fixed: the launcher came back under the pid and start it had."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    kind = "autovacuum launcher"
+    with _Server(tmp_path) as server, psycopg.connect(_dsn(server), autocommit=True) as conn:
+        pid, start = _launcher(conn, kind)
+        conn.execute(f"alter system set {name} = off")
+        conn.execute("select pg_reload_conf()")
+        off = _until(lambda: True if _launcher(conn, kind) is None else None)
+        time.sleep(0.01)
+        conn.execute(f"alter system reset {name}")
+        conn.execute("select pg_reload_conf()")
+        new = _until(lambda: _launcher(conn, kind))
+    assert (off, new is not None and new[0] != pid and new[1] > start) == (True, True)
+
+
+# Found while working RP-1323: PostgreSQL 15.20, private cluster
+# (2026-11-30), refuses a negative timeout before it signals anything.
+@pytest.mark.backlog("RP-1537")
+def test_a_negative_terminate_timeout_is_refused(rust_pg: Any) -> None:
+    def ask(conn: Any, sql: str) -> Any:
+        try:
+            return conn.execute(sql).fetchone()
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+
+    with rust_pg.connect() as conn, rust_pg.connect() as victim:
+        conn.autocommit = victim.autocommit = True
+        got = ask(conn, f"select pg_terminate_backend({victim.info.backend_pid}, -1)")
+        alive = ask(victim, "select 1")
+    assert (got, alive) == (("22003", '"timeout" must not be negative'), (1,))
 
 
 # A committed invalidation of a relation an init file holds removes the file
@@ -3905,13 +4308,14 @@ def test_a_fresh_servers_pg_class_holds_a_fresh_clusters_sizes(tmp_path: Any) ->
     assert [tuple(r) for r in got] == FRESH_CLUSTER_SIZES
 
 
-# Found while working RP-1144: `initdb`'s `pg_depend` rows that are not a
-# function's, by depender and referenced catalog and dependency type, as a
-# fresh PostgreSQL 15.20 cluster holds them (private cluster, 2026-11-29):
-# the system views' and `information_schema`'s rewrite rules and row types,
-# the snowball text search objects, the TOAST tables and `plpgsql`. A
-# function's rows are left out: 15.20 has one more built-in function than
-# 15.19, whose catalogs the server serves.
+# Found while working RP-1144: `initdb`'s 1831 `pg_depend` rows, by depender
+# and referenced catalog and dependency type, as a fresh PostgreSQL 15.20
+# cluster holds them (private cluster, 2026-11-29 and 2026-11-30): the system
+# views' and `information_schema`'s rewrite rules and row types, the snowball
+# text search objects, the TOAST tables, `information_schema`'s functions and
+# `plpgsql`. The function 15.20 has and 15.19 has not (oid 4551) is pinned,
+# so it has no row: the rows' keys are the ones 15.19's `pg_depend` indexes
+# hold (a crate test, `catalog_btree.rs`).
 INITDB_DEPENDENCIES = [
     ("pg_class", "pg_class", "a", 8),
     ("pg_class", "pg_class", "i", 4),
@@ -3920,6 +4324,9 @@ INITDB_DEPENDENCIES = [
     ("pg_constraint", "pg_type", "a", 2),
     ("pg_language", "pg_extension", "e", 1),
     ("pg_language", "pg_proc", "n", 3),
+    ("pg_proc", "pg_extension", "e", 3),
+    ("pg_proc", "pg_namespace", "n", 11),
+    ("pg_proc", "pg_proc", "n", 2),
     ("pg_rewrite", "pg_class", "a", 2),
     ("pg_rewrite", "pg_class", "i", 140),
     ("pg_rewrite", "pg_class", "n", 395),
@@ -3934,14 +4341,36 @@ INITDB_DEPENDENCIES = [
 ]
 
 
-@pytest.mark.backlog("RP-1329")
+@pytest.mark.backlog_fixed("RP-1329")
 def test_a_fresh_database_holds_initdbs_dependencies(tmp_path: Any) -> None:
+    """Fixed: only `plpgsql`'s extension membership, 4 of the 1831 rows,
+    was there, where `pg_class` records all of them."""
     from tests.test_rust_pgserver_slice import _Server
 
     with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
         got = conn.execute(
             "select classid::regclass::text, refclassid::regclass::text, deptype::text, "
-            "count(*) from pg_depend where classid <> 'pg_proc'::regclass "
-            "group by 1, 2, 3 order by 1, 2, 3"
+            "count(*) from pg_depend group by 1, 2, 3 order by 1, 2, 3"
         ).fetchall()
     assert [tuple(r) for r in got] == INITDB_DEPENDENCIES
+
+
+@pytest.mark.backlog("RP-1546")
+def test_a_fresh_servers_collations_and_comments_are_the_recorded_ones(tmp_path: Any) -> None:
+    """A fresh cluster's `reltuples` is each catalog's row count, whatever
+    locales the operating system has: `initdb`'s closing VACUUM counted
+    them (PostgreSQL 15.20, private cluster, 2026-11-30: `pg_collation`
+    1283 and 1283, `pg_description` 5233 and 5233)."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
+        got = {
+            name: (
+                conn.execute(
+                    "select reltuples::int8 from pg_class where oid = %s::regclass", (name,)
+                ).fetchone()[0],
+                conn.execute(f"select count(*) from {name}").fetchone()[0],
+            )
+            for name in ("pg_collation", "pg_description")
+        }
+    assert {n: rows for n, (_, rows) in got.items()} == {n: rec for n, (rec, _) in got.items()}

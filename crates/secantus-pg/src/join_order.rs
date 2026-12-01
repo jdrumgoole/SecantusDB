@@ -289,6 +289,56 @@ struct Chain<'a> {
     ons: Vec<Option<&'a secantus_pgplan::ColumnExpr>>,
 }
 
+/// What filters a join's rows once its inputs are joined: the WHERE's join
+/// filters and the ONs the class stood in for that its two inputs complete.
+/// `None` when a filter is not known.
+fn join_quals(
+    search: &Search,
+    chain: &Chain<'_>,
+    built: &Built,
+) -> Option<Vec<secantus_pgplan::ColumnExpr>> {
+    // The ONs the class's derived clauses stood in for, each where its
+    // two tables first meet: an inner join's ON is its own join's
+    // qual, below any outer join that could NULL-extend its tables.
+    // A LIMIT's join filters likewise, at the first join holding their
+    // tables (the WHERE above still decides every row).
+    let (sa, sb) = (search.rels[built.a].set, search.rels[built.b].set);
+    let completes = |tables: u8| tables & !(sa | sb) == 0 && tables & !sa != 0 && tables & !sb != 0;
+    let mut quals = Vec::new();
+    for &(tables, _, _, i) in &search.filters {
+        if completes(tables) {
+            quals.push(crate::join_search::where_filter(i)?.expr);
+        }
+    }
+    for &(i, tables) in &search.class_ons {
+        if completes(tables) {
+            quals.extend(chain.ons.get(i).copied().flatten().cloned());
+        }
+    }
+    Some(quals)
+}
+
+/// The rows every one of `quals` is true of.
+fn keep_rows(
+    mut rows: Vec<Document>,
+    quals: &[secantus_pgplan::ColumnExpr],
+) -> PgWireResult<Vec<Document>> {
+    for qual in quals {
+        let mut kept = Vec::with_capacity(rows.len());
+        for d in rows {
+            let keep = matches!(
+                secantus_pgplan::apply_row_expr(qual, &d).map_err(|e| PgHandler::err(&e))?,
+                Bson::Boolean(true)
+            );
+            if keep {
+                kept.push(d);
+            }
+        }
+        rows = kept;
+    }
+    Ok(rows)
+}
+
 /// One join of the tree as `four_table_chain` walks it: the tables (a bit
 /// each) on its two sides, and the joins (by index) that are its two sides.
 struct Walked<'a> {
@@ -1556,6 +1606,30 @@ impl PgHandler {
         bind: &Document,
         leaves: &mut HashMap<usize, Vec<Document>>,
     ) -> PgWireResult<Option<Input>> {
+        let mut rows = Vec::new();
+        let keys = self.run_searched_into(search, chain, rel, pick, bind, leaves, &mut |docs| {
+            rows.extend(docs);
+            Ok(true)
+        })?;
+        Ok(keys.map(|keys| Input { rows, keys }))
+    }
+
+    /// [`PgHandler::run_searched`], its rows handed to `emit` as the
+    /// relation's own join makes them (`run_step_into`; its inputs are
+    /// held); its rows' keys. A nested loop over a parameterized join may
+    /// decline at any outer row, so its rows are held. Where it answers
+    /// `None` it has handed on nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn run_searched_into(
+        &self,
+        search: &Search,
+        chain: &Chain<'_>,
+        rel: usize,
+        pick: Pick,
+        bind: &Document,
+        leaves: &mut HashMap<usize, Vec<Document>>,
+        emit: &mut dyn FnMut(Vec<Document>) -> PgWireResult<bool>,
+    ) -> PgWireResult<Option<Vec<String>>> {
         let r = &search.rels[rel];
         if r.set.count_ones() == 1 {
             let t = r.set.trailing_zeros() as usize;
@@ -1629,10 +1703,8 @@ impl PgHandler {
                     }
                 }
             }
-            return Ok(Some(Input {
-                rows,
-                keys: secantus_pgplan::joins::node_keys(leaf),
-            }));
+            emit(rows)?;
+            return Ok(Some(secantus_pgplan::joins::node_keys(leaf)));
         }
         let choice = match pick {
             Pick::Best => r.best.as_ref(),
@@ -1819,7 +1891,13 @@ impl PgHandler {
                     k
                 }
             };
-            return self.finish_join(search, chain, built, Input { rows, keys });
+            let Some(quals) = join_quals(search, chain, built) else {
+                return Ok(None);
+            };
+            crate::join_search::feed_chunks(&mut rows.into_iter(), &mut |docs| {
+                emit(keep_rows(docs, &quals)?)
+            })?;
+            return Ok(Some(keys));
         }
         let (Some(a), Some(b)) = (
             self.run_searched(search, chain, built.a, a_pick, bind, leaves)?,
@@ -1892,67 +1970,12 @@ impl PgHandler {
         let type_of = |key: &str| chain.leaves.iter().find_map(|n| leaf_key_type(n, key));
         let (a_type, b_type) = (type_of(&step.a_key), type_of(&step.b_key));
         let on = clause.on.and_then(|i| chain.ons.get(i).copied().flatten());
-        let Some(joined) = self.run_step(&step, a, b, a_type, b_type, on)? else {
+        let Some(quals) = join_quals(search, chain, built) else {
             return Ok(None);
         };
-        self.finish_join(search, chain, built, joined)
-    }
-
-    /// A join's rows once its inputs are joined: the WHERE's join filters
-    /// and the ONs the class stood in for that its two inputs complete.
-    fn finish_join(
-        &self,
-        search: &Search,
-        chain: &Chain<'_>,
-        built: &Built,
-        mut joined: Input,
-    ) -> PgWireResult<Option<Input>> {
-        // The ONs the class's derived clauses stood in for, each where its
-        // two tables first meet: an inner join's ON is its own join's
-        // qual, below any outer join that could NULL-extend its tables.
-        // A LIMIT's join filters likewise, at the first join holding their
-        // tables (the WHERE above still decides every row).
-        let (sa, sb) = (search.rels[built.a].set, search.rels[built.b].set);
-        for &(tables, _, _, i) in &search.filters {
-            let first = tables & !(sa | sb) == 0 && tables & !sa != 0 && tables & !sb != 0;
-            if !first {
-                continue;
-            }
-            let Some(f) = crate::join_search::where_filter(i) else {
-                return Ok(None);
-            };
-            let mut kept = Vec::with_capacity(joined.rows.len());
-            for d in joined.rows {
-                let keep = matches!(
-                    secantus_pgplan::apply_row_expr(&f.expr, &d).map_err(|e| Self::err(&e))?,
-                    Bson::Boolean(true)
-                );
-                if keep {
-                    kept.push(d);
-                }
-            }
-            joined.rows = kept;
-        }
-        for &(i, tables) in &search.class_ons {
-            let completes = tables & !(sa | sb) == 0 && tables & !sa != 0 && tables & !sb != 0;
-            if !completes {
-                continue;
-            }
-            if let Some(expr) = chain.ons.get(i).copied().flatten() {
-                let mut kept = Vec::with_capacity(joined.rows.len());
-                for d in joined.rows {
-                    let keep = matches!(
-                        secantus_pgplan::apply_row_expr(expr, &d).map_err(|e| Self::err(&e))?,
-                        Bson::Boolean(true)
-                    );
-                    if keep {
-                        kept.push(d);
-                    }
-                }
-                joined.rows = kept;
-            }
-        }
-        Ok(Some(joined))
+        self.run_step_into(&step, a, b, a_type, b_type, on, &mut |docs| {
+            emit(keep_rows(docs, &quals)?)
+        })
     }
 
     /// Whether the search plans `node` for an ORDER BY under a LIMIT
@@ -2024,6 +2047,34 @@ impl PgHandler {
             return Ok(Some(rows));
         }
         self.searched_rows(node, None, None, &[], false)
+    }
+
+    /// [`PgHandler::four_table_join`] with no LIMIT, its rows handed to
+    /// `emit` as its last join makes them. `false`, with nothing handed on,
+    /// for a join it does not plan.
+    pub(crate) fn four_table_rows(
+        &self,
+        node: &JoinNode,
+        emit: &mut dyn FnMut(Vec<Document>) -> PgWireResult<bool>,
+    ) -> PgWireResult<bool> {
+        for general in [true, false] {
+            let Some(planned) = self.plan_searched(node, None, None, &[], general) else {
+                continue;
+            };
+            let ran = self.run_searched_into(
+                &planned.search,
+                &planned.chain,
+                planned.top,
+                planned.pick,
+                &Document::new(),
+                &mut HashMap::new(),
+                emit,
+            )?;
+            if ran.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// [`PgHandler::four_table_join`]'s search, over whole pathlists when

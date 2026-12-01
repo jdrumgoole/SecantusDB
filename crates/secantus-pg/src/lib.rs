@@ -176,7 +176,7 @@ use encoding::ClientEncoding;
 use async_trait::async_trait;
 use bson::{Bson, Document};
 use bytes::{BufMut, Bytes, BytesMut};
-use futures::{stream, Sink, SinkExt, StreamExt, TryStreamExt};
+use futures::{stream, FutureExt, Sink, SinkExt, StreamExt, TryStreamExt};
 use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
 use pgwire::api::copy::CopyHandler;
 use pgwire::api::portal::{Format, Portal};
@@ -5133,9 +5133,9 @@ pub struct PgHandler {
     catcache: Mutex<catcache::Backend>,
     /// When the session began, for `pg_stat_database.session_time`.
     stat_session_start: std::time::Instant,
-    /// The session's implicit transaction (a message cycle's statements
-    /// outside any block) has begun, and whether it failed: its end is the
-    /// statistics' transaction end.
+    /// A transaction the message cycle's end would end has begun outside
+    /// any block, and whether it failed. What ends a transaction sooner
+    /// (`stat_xact_end`) takes it, so each ends once in the statistics.
     stat_implicit: Mutex<Option<bool>>,
     /// The session's statistics have ended (a terminate ends them before the
     /// connection is torn down), and whether its client went away without a
@@ -9568,7 +9568,33 @@ impl PgHandler {
         table: &str,
         table_count: &dyn Fn() -> Option<usize>,
     ) -> Option<PlannerTable> {
+        self.planner_table_sized(table, table_count, false)
+    }
+
+    /// [`Self::planner_table_lazy`] for choosing the scan a statement runs,
+    /// which PostgreSQL's planner always does. EXPLAIN declines to print
+    /// costs over a table whose row widths are not modelled; a SERIALIZABLE
+    /// scan that declined would lock the whole table, so every write of it
+    /// by another transaction failed with a 40001 PostgreSQL does not
+    /// raise, from the first autovacuum of the table on (RP-1514). A table
+    /// with a heap of its own is sized by that heap whatever its columns'
+    /// types. The scan's pricing reads no extended statistics either.
+    pub(crate) fn scan_planner_table(
+        &self,
+        table: &str,
+        table_count: &dyn Fn() -> Option<usize>,
+    ) -> Option<PlannerTable> {
+        self.planner_table_sized(table, table_count, true)
+    }
+
+    fn planner_table_sized(
+        &self,
+        table: &str,
+        table_count: &dyn Fn() -> Option<usize>,
+        for_scan: bool,
+    ) -> Option<PlannerTable> {
         use secantus_pgplan::hashagg;
+        let by_heap = for_scan && self.has_heap(table);
         let def = self
             .all_table_defs()
             .ok()?
@@ -9609,9 +9635,10 @@ impl PgHandler {
         // whole table, has statistics (the visibility map, histograms of a
         // random sample) this model does not keep.
         let relstats = self.relstats(table);
-        if relstats
-            .as_ref()
-            .is_some_and(|d| d.get_bool("statistics").unwrap_or(false))
+        if !by_heap
+            && relstats
+                .as_ref()
+                .is_some_and(|d| d.get_bool("statistics").unwrap_or(false))
         {
             return None;
         }
@@ -9654,7 +9681,7 @@ impl PgHandler {
             });
         // Extended statistics (`CREATE STATISTICS`), which ANALYZE fills,
         // are not modelled (`estimate_multivariate_ndistinct`).
-        if analyzed.is_some() && self.has_statistics_objects(table) {
+        if !for_scan && analyzed.is_some() && self.has_statistics_objects(table) {
             return None;
         }
         // `get_rel_data_width`: each column's `get_typavgwidth`, or its
@@ -9685,7 +9712,7 @@ impl PgHandler {
         // `RelationGetNumberOfBlocks`: the heap's length, which reads no
         // row -- whether its rows' sizes are modelled is a question of the
         // column types alone (RP-297).
-        let heap_pages = Self::heap_pages_modelled(&def)
+        let heap_pages = (by_heap || Self::heap_pages_modelled(&def))
             .then(|| self.measured_pages(table, &def))
             .flatten();
         let rows = match heap_pages {
@@ -12265,7 +12292,9 @@ impl PgHandler {
                 };
                 let rows = match scanned {
                     Some(rows) => rows,
-                    None => self.run_sql_rows(sql, &bound)?,
+                    None => secantus_pgplan::func_join::with_known_params(base.len(), || {
+                        self.run_sql_rows(sql, &bound)
+                    })?,
                 };
                 let docs = rows
                     .into_iter()
@@ -14051,7 +14080,7 @@ impl PgHandler {
     /// document carrying `oid` as its relation oid, with `oid`; `None` when
     /// a catalog cannot be read. A name is the relation only when
     /// [`Self::relation_oid`] answers `oid` for it.
-    fn relation_names_of_oid(&self, oid: i64) -> Option<(Vec<String>, i64)> {
+    pub(crate) fn relation_names_of_oid(&self, oid: i64) -> Option<(Vec<String>, i64)> {
         let comps = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
         let views = self.type_catalog_docs(Self::VIEW_COLLECTION).ok()?;
         let mut names: Vec<String> = self
@@ -21036,8 +21065,11 @@ impl PgHandler {
     /// modelled is recorded as such (`unmodelled`), and a table with more
     /// rows than ANALYZE samples (300 x `default_statistics_target`), whose
     /// sample is random, or whose heap is not modelled, is recorded as
-    /// unmodelled entirely (`statistics`). An empty table keeps the
-    /// statistics it had, as ANALYZE computes none from no rows.
+    /// unmodelled entirely (`statistics`). One with a heap of its own whose
+    /// row widths are not modelled is too, for EXPLAIN, but keeps its
+    /// columns' statistics, which choosing a scan reads (RP-1514). An empty
+    /// table keeps the statistics it had, as ANALYZE computes none from no
+    /// rows.
     fn record_analyze(&self, table: &str, columns: &[String]) -> PgWireResult<()> {
         let Some(def) = self.lookup(table) else {
             return Ok(());
@@ -21053,7 +21085,8 @@ impl PgHandler {
         // The extended statistics on the table (RP-099), over ANALYZE's
         // sample of it, whatever its columns' types.
         self.build_extended_statistics(table, &def, &docs, columns, target as usize)?;
-        if !Self::heap_pages_modelled(&def) {
+        let modelled = Self::heap_pages_modelled(&def);
+        if !modelled && !self.has_heap(table) {
             return self.record_relstats(table, true);
         }
         let Some(pages) = self.measured_pages(table, &def) else {
@@ -21081,9 +21114,10 @@ impl PgHandler {
                 stats.insert(field, entry);
             }
         }
-        let statistics = previous
-            .as_ref()
-            .is_some_and(|d| d.get_bool("statistics").unwrap_or(false));
+        let statistics = !modelled
+            || previous
+                .as_ref()
+                .is_some_and(|d| d.get_bool("statistics").unwrap_or(false));
         let mut doc = bson::doc! {
             "_id": table,
             "reltuples": totalrows as i64,
@@ -21174,11 +21208,9 @@ impl PgHandler {
                 }
                 // `compute_array_stats`' element slots, over the arrays the
                 // scalar stats compared.
-                // (`array_typanalyze` leaves an element type without `<` to
-                // the standard statistics.)
-                if statistic::array_element(&c.pg_type).is_some()
-                    && statistic::operators(&c.pg_type).is_some()
-                {
+                // (`array_typanalyze` leaves an element type without `<` or
+                // a hash function to the standard statistics.)
+                if statistic::array_element(&c.pg_type).is_some_and(statistic::element_analyzed) {
                     let arrays: Vec<Vec<Option<Vec<u8>>>> = values
                         .iter()
                         .flatten()
@@ -21305,12 +21337,17 @@ impl PgHandler {
             let elem_type = statistic::array_element(&c.pg_type)?;
             let mut keys = Vec::with_capacity(items.len());
             let mut sizes = Vec::with_capacity(items.len());
+            // An element `analyze_sample` does not size (or `char(n)`'s,
+            // padded to the column's typmod) is sized as the heap lays it.
+            let laid =
+                statistic::element_keyed(elem_type) || matches!(elem_type, "bpchar" | "character");
             for item in items {
                 // A multi-dimensional array is not modelled.
                 if matches!(item, Bson::Array(_)) {
                     return None;
                 }
-                match Self::analyze_sample(&e, Some(item), true)? {
+                match Self::element_sample(&e, item)? {
+                    Some((k, _)) if laid => keys.push(Some(k)),
                     None => {
                         keys.push(None);
                         sizes.push(None);
@@ -21334,7 +21371,11 @@ impl PgHandler {
                 }
             }
             // Stored with a 1-byte header when it fits one, as any varlena.
-            let size = statistic::array_datum_size(elem_type, &sizes);
+            let size = if laid {
+                heap::array_datum_len(elem_type, c.typmod, v)?
+            } else {
+                statistic::array_datum_size(elem_type, &sizes)
+            };
             let stored = if size - 4 < 127 && !computed {
                 size - 3
             } else {
@@ -21436,6 +21477,19 @@ impl PgHandler {
             }
             _ => None,
         }
+    }
+
+    /// One element of an array column, `e` its type as a column: its key
+    /// and size as [`Self::analyze_sample`] has them, or the key alone
+    /// (`statistic::element_key`) for a type only arrays' statistics model.
+    fn element_sample(
+        e: &secantus_pgcatalog::Column,
+        item: &Bson,
+    ) -> Option<secantus_pgplan::hashagg::Sampled> {
+        if !matches!(item, Bson::Null) && statistic::element_keyed(&e.pg_type) {
+            return Some(Some((statistic::element_key(&e.pg_type, item)?, 0)));
+        }
+        Self::analyze_sample(e, Some(item), true)
     }
 
     /// Drop the `pg_statistic` rows ANALYZE recorded for `fields` of
@@ -25303,8 +25357,9 @@ impl PgHandler {
         }
     }
 
-    /// PostgreSQL 15.19's built-in rows of `pg_proc`, `pg_type` or
-    /// `pg_constraint` (`pg15_catalog_rows.txt`), parsed once: they hold no
+    /// PostgreSQL 15.19's built-in rows of `pg_proc`, `pg_type`,
+    /// `pg_constraint` or `pg_depend` (`pg15_catalog_rows.txt`), parsed
+    /// once: they hold no
     /// value that depends on the session.
     fn builtin_catalog_rows(&self, name: &str, def: &TableDef) -> Arc<Vec<Document>> {
         type Builtins = Mutex<HashMap<String, Arc<Vec<Document>>>>;
@@ -32779,8 +32834,10 @@ impl SimpleQueryHandler for PgHandler {
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.begin_message_cycle();
         self.xact_start();
         self.xact_finish();
+        self.end_message_cycle();
         self.flush_notices(client).await
     }
 
@@ -32855,6 +32912,7 @@ impl SimpleQueryHandler for PgHandler {
             Ok(query) => query,
             Err(e) => {
                 self.note_failure();
+                self.xact_abort();
                 self.flush_notices(_c).await?;
                 return Err(e);
             }
@@ -32872,6 +32930,7 @@ impl SimpleQueryHandler for PgHandler {
                 Ok(stmts) => stmts,
                 Err(e) => {
                     self.note_failure();
+                    self.xact_abort();
                     self.flush_notices(_c).await?;
                     let map = self.string_map(query);
                     return Err(Self::restore_position(
@@ -37529,6 +37588,7 @@ impl PgHandler {
         row_waits::forget(pid);
         self.ssi_end(false);
         xids::end(&self.storage, pid);
+        self.stat_xact_end(false);
         self.end_txn_gucs(false);
         self.lo_close_all();
         self.settle_notifies(false);
@@ -37554,6 +37614,7 @@ impl PgHandler {
         // with it.
         let out = self.commit_implicit_inner();
         self.clear_deferred();
+        self.stat_xact_end(out.is_ok());
         out
     }
 
@@ -37610,6 +37671,7 @@ impl PgHandler {
     }
 
     fn rollback_implicit(&self) -> PgWireResult<()> {
+        self.stat_xact_end(false);
         self.end_txn_gucs(false);
         self.lo_close_all();
         self.settle_notifies(false);
@@ -37708,12 +37770,7 @@ impl PgHandler {
         let outside = !self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
-        if outside {
-            self.stat_implicit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert(false);
-        }
+        self.stat_xact_start();
         self.stats().set_state(true, !outside);
         // The catalog reads PostgreSQL makes for the statement, and what a
         // catalog change it makes invalidates (RP-225).
@@ -37746,19 +37803,8 @@ impl PgHandler {
                 self.stats().deadlock();
             }
         }
-        if result.is_err()
-            && !self
-                .in_transaction
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Some(failed) = self
-                .stat_implicit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
-                *failed = true;
-            }
+        if result.is_err() {
+            self.stat_xact_failed();
         }
         // A statement outside any transaction (block or extended-protocol
         // group) is its own: an xid it was given is complete now.
@@ -37946,16 +37992,20 @@ impl PgHandler {
         let in_block = self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
+        // A COPY FROM STDIN's transaction goes on past its Query, until its
+        // data ends (`copy_end_transaction`).
+        if self.copy_in_open() {
+            return;
+        }
         let implicit = self
             .stat_implicit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let stats = self.stats();
         if let (Some(failed), false) = (implicit, in_block) {
-            stats.end_xact(!failed);
-            self.catcache_end_xact(!failed);
+            self.stat_xact_end(!failed);
         }
+        let stats = self.stats();
         stats.report(in_block);
         stats.set_state(false, in_block);
         // The heaps that changed go to the store, at most once a second
@@ -39998,54 +40048,122 @@ impl PgHandler {
                         ))));
                     }
                 };
-                let my_pid = i64::from(self.backend_pid.load(std::sync::atomic::Ordering::Relaxed));
-                if target == my_pid {
-                    // Our own backend: the CURRENT statement is the one that
-                    // dies (or is cancelled), so raise it now rather than
-                    // arming a flag for a next statement that will never come.
-                    return Err(if terminate {
-                        Self::admin_shutdown()
-                    } else {
-                        Self::query_canceled()
-                    });
-                }
-                // Another backend: arm its flag if it is live. PostgreSQL
-                // returns true when the signal was sent, false -- with a
-                // WARNING -- when no such backend exists (probed 16).
                 let target = i32::try_from(target).unwrap_or(0);
-                let armed = backend_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&target)
-                    .map(|entry| {
-                        if terminate {
-                            entry
-                                .terminate
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        } else {
-                            entry
-                                .cancel
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        // An idle target hears a terminate from its idle
-                        // wait; an active one from its next cancellation
-                        // point (a cancel to an idle backend is dropped, as
-                        // PostgreSQL drops one).
-                        entry.wake.notify_one();
-                    })
-                    .is_some();
-                if !armed {
-                    let mut info = ErrorInfo::new(
-                        "WARNING".into(),
-                        "01000".into(), // warning
-                        format!("PID {target} is not a PostgreSQL backend process"),
-                    );
-                    info.routine = Some("pg_signal_backend".into());
-                    self.queue_notice(info);
-                }
-                Ok(Bson::Boolean(armed))
+                self.signal_backend(target, terminate).map(Bson::Boolean)
             }
         }
+    }
+
+    /// `pg_signal_backend`: send `pid` a terminate, or a cancel. Whether it
+    /// was sent: false, with a WARNING, when `pid` is in no proc array
+    /// entry (no client backend's, and neither launcher's).
+    fn signal_backend(&self, pid: i32, terminate: bool) -> PgWireResult<bool> {
+        let me = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        let entry = backend_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .cloned();
+        // The role the target advertises: the one a client logged in as. A
+        // launcher's is none, or the bootstrap superuser.
+        let role = if pid == me {
+            Some(self.session_user_name())
+        } else {
+            entry.as_ref().map(|e| {
+                let activity = e.activity.lock().unwrap_or_else(|e| e.into_inner());
+                activity.usename.clone()
+            })
+        };
+        if role.is_none() && !background::is_launcher(&self.storage, pid) {
+            self.warn_not_a_backend(pid);
+            return Ok(false);
+        }
+        self.check_signal_privilege(role.as_deref(), terminate)?;
+        if pid == me {
+            // Our own backend: the CURRENT statement is the one that dies
+            // (or is cancelled), so raise it now rather than arming a flag
+            // for a next statement that will never come.
+            return Err(if terminate {
+                Self::admin_shutdown()
+            } else {
+                Self::query_canceled()
+            });
+        }
+        let Some(entry) = entry else {
+            let sent = background::signal(&self.storage, pid, terminate);
+            if !sent {
+                self.warn_not_a_backend(pid);
+            }
+            return Ok(sent);
+        };
+        let flag = if terminate {
+            &entry.terminate
+        } else {
+            &entry.cancel
+        };
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        // An idle target hears a terminate from its idle wait; an active
+        // one from its next cancellation point (a cancel to an idle backend
+        // is dropped, as PostgreSQL drops one).
+        entry.wake.notify_one();
+        Ok(true)
+    }
+
+    fn warn_not_a_backend(&self, pid: i32) {
+        let mut info = ErrorInfo::new(
+            "WARNING".into(),
+            "01000".into(), // warning
+            format!("PID {pid} is not a PostgreSQL backend process"),
+        );
+        info.routine = Some("pg_signal_backend".into());
+        self.queue_notice(info);
+    }
+
+    /// `pg_signal_backend`'s two checks of the role in effect: only a
+    /// superuser signals a superuser's process, or one with no role
+    /// (`target` is `None`); any other's, a member of its role or of
+    /// `pg_signal_backend` (RP-1538).
+    fn check_signal_privilege(&self, target: Option<&str>, terminate: bool) -> PgWireResult<()> {
+        let current = self.current_role_name();
+        if self.is_superuser(&current) {
+            return Ok(());
+        }
+        // A login this server has no record of is trusted as a superuser.
+        let superuser = match target {
+            Some(name) => self
+                .roles_shared()?
+                .iter()
+                .find(|r| r.name == name)
+                .is_none_or(|r| r.superuser),
+            None => true,
+        };
+        if superuser {
+            return Err(Self::user_error(
+                "42501",
+                if terminate {
+                    "must be a superuser to terminate superuser process"
+                } else {
+                    "must be a superuser to cancel superuser query"
+                }
+                .into(),
+            ));
+        }
+        if target.is_some_and(|t| self.role_is_member(&current, t))
+            || self.role_is_member(&current, "pg_signal_backend")
+        {
+            return Ok(());
+        }
+        Err(Self::user_error(
+            "42501",
+            if terminate {
+                "must be a member of the role whose process is being terminated \
+                 or member of pg_signal_backend"
+            } else {
+                "must be a member of the role whose query is being canceled \
+                 or member of pg_signal_backend"
+            }
+            .into(),
+        ))
     }
 
     /// Run `f` inside the open transaction block, if there is one, so the
@@ -41947,8 +42065,7 @@ impl PgHandler {
                             .map_err(|e| Self::storage_err("could not roll back", e))?;
                         self.commit_failed
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.stats().end_xact(false);
-                        self.catcache_end_xact(false);
+                        self.stat_xact_end(false);
                         return Err(e);
                     }
                     self.storage
@@ -41957,8 +42074,7 @@ impl PgHandler {
                     self.ssi_end(true);
                 }
                 self.settle_notifies(true);
-                self.stats().end_xact(true);
-                self.catcache_end_xact(true);
+                self.stat_xact_end(true);
                 ("COMMIT", chain)
             }
             TransactionControl::Rollback { chain } => {
@@ -41983,8 +42099,7 @@ impl PgHandler {
                         .map_err(|e| Self::storage_err("could not roll back", e))?;
                 }
                 self.settle_notifies(false);
-                self.stats().end_xact(false);
-                self.catcache_end_xact(false);
+                self.stat_xact_end(false);
                 ("ROLLBACK", chain)
             }
             TransactionControl::Prepare(gid) => {
@@ -42014,10 +42129,11 @@ impl PgHandler {
                     self.settle_notifies(false);
                     self.commit_failed
                         .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.stats().end_xact(false);
-                    self.catcache_end_xact(false);
+                    self.stat_xact_end(false);
                     return Err(e);
                 }
+                // Neither a commit nor a rollback yet.
+                self.stat_xact_take();
                 self.stats().prepare(&gid);
                 ("PREPARE TRANSACTION", false)
             }
@@ -44608,8 +44724,15 @@ impl PgHandler {
         }
     }
 
-    /// Encode `docs` through a projection -- a SELECT's select list or an
-    /// INSERT's RETURNING list -- as a query response tagged `SELECT`.
+    /// Encode a write's `docs` through its RETURNING list, as a query
+    /// response tagged `SELECT`.
+    ///
+    /// Every row is evaluated before this returns, while the statement's
+    /// transaction is open: PostgreSQL computes RETURNING as it writes each
+    /// row, so an error there undoes the whole write. Left to the stream,
+    /// the list ran as the rows were sent, after an autocommit write had
+    /// committed: `insert ... returning 1/0` failed and kept its row
+    /// (RP-1532).
     fn project_rows(
         &self,
         docs: Vec<Document>,
@@ -44618,7 +44741,18 @@ impl PgHandler {
         casts: &[Option<secantus_pgplan::ColumnExpr>],
         env: &RowEnv,
     ) -> PgWireResult<QueryResponse> {
-        self.project_rows_where(docs, None, def, columns, casts, env)
+        let mut response = self.project_rows_where(docs, None, def, columns, casts, env)?;
+        let stream = std::mem::replace(&mut response.data_rows, stream::empty().boxed());
+        // The rows are in memory, so the stream never waits. Not `block_on`,
+        // which panics inside another: a function a query calls can write.
+        let rows: Vec<_> = stream
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .ok_or_else(|| Self::user_error("XX000", "a RETURNING list did not complete".into()))?
+            .into_iter()
+            .collect::<PgWireResult<_>>()?;
+        response.data_rows = stream::iter(rows.into_iter().map(Ok)).boxed();
+        Ok(response)
     }
 
     /// `project_rows`, keeping only the rows `residual` (a WHERE that did
@@ -48562,6 +48696,22 @@ impl PgHandler {
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _join_exprs = scan_estimate::explain_join_exprs(&options.join_expr_quals);
+                // What a removed join's ON read stays in its relation's
+                // target list (RP-1486).
+                let single = match inner.as_ref() {
+                    Statement::Select(sel) if sel.sub.is_none() && sel.join.is_none() => {
+                        Some(&sel.table)
+                    }
+                    Statement::Aggregate(agg) if agg.sub.is_none() => Some(&agg.table),
+                    _ => None,
+                }
+                .filter(|table| !options.removed_reads.is_empty() && !table.is_empty())
+                .map(|table| {
+                    let alias = options.scan_alias.clone();
+                    let alias = alias.unwrap_or_else(|| explain::display_alias(table));
+                    (table.clone(), alias)
+                });
+                let _removed = scan_estimate::explain_removed_reads(&options.removed_reads, single);
                 let db = self.db().to_string();
                 let chooser = |table: &str, filter: &Document| -> Option<String> {
                     match self.storage.explain_plan(&db, table, filter).ok()? {
@@ -48597,7 +48747,9 @@ impl PgHandler {
                 };
                 // A chain of three tables in the plan the join order search
                 // picks, each join's condition as it prints (RP-1059).
-                // VERBOSE's and ANALYZE's lists follow the written chain.
+                // VERBOSE plans nothing of its own: its lists follow the
+                // plan drawn (RP-966). ANALYZE's counts follow the written
+                // chain.
                 let mut chain_conds: Option<Vec<String>> = None;
                 // Its merge joins, drawn on the tree below.
                 let mut chain_merge: Option<explain::ChainMerges> = None;
@@ -48611,7 +48763,7 @@ impl PgHandler {
                         let mut written = explain::plan_tree(&inner, &chooser);
                         self.price_nested_outer_join(sel, &mut written, &options.join_conds)
                     };
-                    if !options.verbose && !options.analyze && !nested_priced() {
+                    if !options.analyze && !nested_priced() {
                         if let Some((s, conds, merge)) =
                             self.reorder_three_table_chain(sel, &options.join_conds)
                         {
@@ -54264,14 +54416,6 @@ fn table_has_row_constraints(def: &TableDef) -> bool {
         || !def.foreign_keys.is_empty()
 }
 
-/// A DISTINCT aggregate's `(ascending, nulls last)`, from its ORDER BY.
-fn distinct_agg_order(item: &secantus_pgplan::AggItem) -> (bool, bool) {
-    match item.order.first() {
-        Some(k) => (k.ascending, k.nulls == secantus_pgplan::Nulls::Last),
-        None => (true, true),
-    }
-}
-
 /// Two stored values equal as PostgreSQL compares a key: numerics by value
 /// across the integer / float widths, everything else structurally.
 fn key_values_equal(a: &Bson, b: &Bson) -> bool {
@@ -57731,6 +57875,15 @@ fn accumulate_if_arrays(item: &AggItem, values: Vec<Bson>) -> Bson {
     }
 }
 
+/// An interval aggregate's value -- or NULL, with its error (22008, out of
+/// range) recorded for `take_aggregate_error`.
+fn interval_or_error(v: Result<Bson, PlanError>) -> Bson {
+    v.unwrap_or_else(|e| {
+        ARRAY_AGG_ERROR.with(|slot| *slot.borrow_mut() = Some(e));
+        Bson::Null
+    })
+}
+
 /// The float8 sum of `values` in order, as `sum` / `avg` of a
 /// `double precision` add them -- or `None`, with `FLOAT_SUM_OVERFLOW` set,
 /// when an addition of two finite values overflows: PostgreSQL's `float8pl`
@@ -57775,62 +57928,25 @@ fn take_aggregate_error() -> Option<PlanError> {
         .then(|| PlanError::NumericOutOfRange("value out of range: overflow".into()))
 }
 
-/// One aggregate over a group's rows. The extended families
-/// (`aggregates.rs`) see the rows after FILTER and the aggregate's own
-/// ordering, exactly as the basic ones do.
+/// One aggregate over a group's rows, whose expression slots are filled:
+/// its transition state advanced over them (`agg_state`), as the aggregates
+/// that hold no row compute it.
 fn compute_aggregate(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
-    if !aggregates::is_extended(item.func) {
-        take_aggregate_error();
-        let v = compute_basic_aggregate(item, rows);
-        if let Some(e) = take_aggregate_error() {
-            return Err(PgHandler::err(&e));
-        }
-        return Ok(v);
+    agg_state::over_rows(item, rows).unwrap_or_else(|| compute_from_rows(item, rows))
+}
+
+/// An aggregate computed from its rows whole: one of those whose state is
+/// its values, or a `sum` / `avg` that has no state (`agg_state`).
+fn compute_from_rows(item: &AggItem, rows: &[Document]) -> PgWireResult<Bson> {
+    if aggregates::is_extended(item.func) {
+        return aggregates::compute(item, rows);
     }
-    let mut rows: Vec<Document> = match item.filter.as_ref() {
-        None => rows.to_vec(),
-        Some(filter) => {
-            let empty = secantus_core::vars::Vars::new();
-            // Large scalar `$in` / `$nin` lists hashed once for these rows.
-            let in_sets = secantus_core::query::InSets::prepare(filter);
-            let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
-            rows.iter()
-                .filter(|d| secantus_core::query::matches(d, filter, &empty, None).unwrap_or(false))
-                .cloned()
-                .collect()
-        }
-    };
-    // `agg(DISTINCT x)`: one row per distinct argument value (by VALUE, as
-    // the basic aggregates dedup), NULL counting as one value.
-    if item.distinct {
-        let field = item.field.as_deref().unwrap_or("");
-        let field2 = item.field2.as_deref();
-        let mut seen: distinct_set::DistinctSet<(Option<Bson>, Option<Bson>)> =
-            distinct_set::DistinctSet::new();
-        let jb1 = item.source_type.as_deref().unwrap_or_default();
-        let jb2 = item.source_type2.as_deref().unwrap_or_default();
-        rows.retain(|d| {
-            let k = (
-                typed_ident(&Some(secantus_pgplan::field_value(d, field)), jb1),
-                field2.and_then(|f| typed_ident(&Some(secantus_pgplan::field_value(d, f)), jb2)),
-            );
-            seen.insert(k)
-        });
+    take_aggregate_error();
+    let v = compute_basic_aggregate(item, rows);
+    match take_aggregate_error() {
+        Some(e) => Err(PgHandler::err(&e)),
+        None => Ok(v),
     }
-    if !item.order.is_empty() {
-        // An ORDER BY over an expression: computed into its synthetic field.
-        for key in &item.order {
-            if let Some(expr) = &key.expr {
-                for r in &mut rows {
-                    let v =
-                        secantus_pgplan::apply_row_expr(expr, r).map_err(|e| PgHandler::err(&e))?;
-                    r.insert(key.field.clone(), v);
-                }
-            }
-        }
-        sort_rows(&mut rows, &item.order);
-    }
-    aggregates::compute(item, &rows)
 }
 
 /// Whether `min` / `max` takes `v` over the value `held`.
@@ -58001,10 +58117,6 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
         // Group order, NULLs INCLUDED -- a LEFT-JOIN miss surfaces as `[None]`
         // rather than `[]`, which is what psycopg's EnumInfo distinguishes a
         // non-enum by.
-        // `array_agg(DISTINCT x)` is the one aggregate whose DISTINCT keeps
-        // NULL -- it is a value here, not something to skip -- and PostgreSQL
-        // returns the deduped values SORTED, NULLs last, rather than in group
-        // order (measured on 14.24: `c,a,b,a,NULL` -> `a,b,c,NULL`).
         // Over an EMPTY input every aggregate but `count` is NULL, and
         // `array_agg` is no exception, DISTINCT or not -- PostgreSQL 14.24
         // answers NULL where this answered an empty ARRAY.
@@ -58021,36 +58133,6 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
         {
             Bson::Null
         }
-        AggFunc::ArrayAgg if item.distinct => {
-            let mut seen = distinct_set::DistinctSet::<Option<Bson>>::new();
-            let mut kept: Vec<Bson> = Vec::new();
-            for d in rows {
-                let v = d.get(field).cloned().unwrap_or(Bson::Null);
-                let k = typed_ident(
-                    &Some(v.clone()),
-                    item.source_type.as_deref().unwrap_or_default(),
-                );
-                if seen.insert(k) {
-                    kept.push(v);
-                }
-            }
-            // The aggregate's own ORDER BY (which PostgreSQL requires to be
-            // the argument itself under DISTINCT) sets the direction and
-            // where the NULLs go; without one it is ascending, NULLs last.
-            let (ascending, nulls_last) = distinct_agg_order(item);
-            kept.sort_by(
-                |a, b| match (matches!(a, Bson::Null), matches!(b, Bson::Null)) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) if nulls_last => Ordering::Greater,
-                    (true, false) => Ordering::Less,
-                    (false, true) if nulls_last => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    (false, false) if ascending => compare_values(a, b),
-                    (false, false) => compare_values(b, a),
-                },
-            );
-            accumulate_if_arrays(item, kept)
-        }
         AggFunc::ArrayAgg => accumulate_if_arrays(
             item,
             rows.iter()
@@ -58058,11 +58140,8 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                 .collect(),
         ),
         // `string_agg(x, sep)` joins the non-NULL values in group order. An
-        // empty input is NULL like every aggregate but `count`, a NULL
-        // separator joins with nothing between them, and DISTINCT dedups AND
-        // SORTS -- PostgreSQL implements a DISTINCT aggregate by sorting its
-        // input, the same way `array_agg(DISTINCT ...)` shows (measured
-        // 14.24).
+        // empty input is NULL like every aggregate but `count`, and a NULL
+        // separator joins with nothing between them.
         AggFunc::StringAgg => {
             if values.is_empty() {
                 return Bson::Null;
@@ -58073,20 +58152,13 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                     Some(Bson::Binary(b)) => &b.bytes,
                     _ => &[],
                 };
-                let mut parts: Vec<&[u8]> = values
+                let parts: Vec<&[u8]> = values
                     .iter()
                     .filter_map(|v| match v {
                         Bson::Binary(b) => Some(b.bytes.as_slice()),
                         _ => None,
                     })
                     .collect();
-                if item.distinct {
-                    parts.sort();
-                    parts.dedup();
-                    if !distinct_agg_order(item).0 {
-                        parts.reverse();
-                    }
-                }
                 return secantus_pgplan::bytea::to_binary(parts.join(sep));
             }
             // A `bpchar` argument reaches `string_agg(text, text)` through
@@ -58097,7 +58169,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
             // ('b'::char(2))` is `a|b` on PostgreSQL 15.19). The cast comes
             // before DISTINCT, so `'a  '` and `'a'` are one value.
             let rtrim = item.source_type.as_deref() == Some("bpchar");
-            let mut texts: Vec<String> = values
+            let texts: Vec<String> = values
                 .iter()
                 .filter_map(|v| match v {
                     Bson::String(t) if rtrim => Some(t.trim_end_matches(' ').to_string()),
@@ -58105,13 +58177,6 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                     _ => None,
                 })
                 .collect();
-            if item.distinct {
-                texts.sort();
-                texts.dedup();
-                if !distinct_agg_order(item).0 {
-                    texts.reverse();
-                }
-            }
             let sep = match item.sep.as_ref() {
                 Some(Bson::String(t)) => t.as_str(),
                 _ => "",
@@ -58130,7 +58195,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                 return Bson::Null;
             }
             if let Some(mean) = secantus_pgplan::interval_aggregate(&values, true) {
-                return mean.unwrap_or(Bson::Null);
+                return interval_or_error(mean);
             }
             let count = values.len();
             if values.iter().any(|v| matches!(v, Bson::Double(_))) {
@@ -58175,7 +58240,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
             // Intervals add component by component. They are documents,
             // which the numeric paths below read as zero.
             if let Some(total) = secantus_pgplan::interval_aggregate(&values, false) {
-                return total.unwrap_or(Bson::Null);
+                return interval_or_error(total);
             }
             // Integer inputs sum as int8; a numeric anywhere sums EXACTLY as
             // a numeric (PostgreSQL's `sum(numeric)` keeps the widest input
@@ -62671,6 +62736,7 @@ impl CopyHandler for PgHandler {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.xact_finish_statement(0);
         self.copy_end_transaction();
+        self.copy_end_cycle(true);
         self.flush_notices(client).await?;
         let written = state.loaded;
 
@@ -63228,6 +63294,22 @@ impl PgHandler {
             }
         }
         self.copy_end_transaction();
+        self.copy_end_cycle(false);
+    }
+
+    /// A COPY FROM STDIN's data has ended, and with it the message cycle of
+    /// the Query that began it, which `end_message_cycle` left open. An
+    /// extended-protocol one goes on to its `Sync`.
+    fn copy_end_cycle(&self, ok: bool) {
+        if !ok {
+            self.stat_xact_failed();
+        }
+        if !self
+            .implicit_extended
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.end_message_cycle();
+        }
     }
 
     /// Outside a block (and an extended-protocol group, which ends at its
@@ -63836,7 +63918,7 @@ impl PgHandler {
         if let Some(e) = stopped {
             return Err(e);
         }
-        agg_state::state_values(agg, &states).map(Some)
+        agg_state::state_values(agg, states, &|| self.check_cancel()).map(Some)
     }
 
     /// Hand an aggregate's input to `sink` a batch at a time: `join`'s rows
@@ -64444,16 +64526,21 @@ impl PgHandler {
             let mut push_all = |r: &mut crate::external_sort::RunBuilder,
                                 rows: Vec<(Document, usize)>|
              -> Result<(), String> {
-                for (mut d, n) in rows {
+                for (mut d, _) in rows {
                     prepare(&mut d)?;
-                    r.push(d, n)?;
+                    let held = stream_join::document_mem_bytes(&d);
+                    r.push(d, held)?;
                 }
                 Ok(())
             };
             let pushed = match runs.as_mut() {
                 Some(r) => push_all(r, rows),
                 None => {
-                    bytes += rows.iter().map(|(_, n)| n).sum::<usize>();
+                    // What they take decoded, which is what is held.
+                    bytes += rows
+                        .iter()
+                        .map(|(d, _)| stream_join::document_mem_bytes(d))
+                        .sum::<usize>();
                     small.extend(rows);
                     if bytes <= group_in_memory_bytes() {
                         return true;
@@ -64491,20 +64578,32 @@ impl PgHandler {
         // (the group's key, its identity)
         #[allow(clippy::type_complexity)]
         let mut current: Option<(Vec<Option<Bson>>, Vec<Option<Bson>>)> = None;
+        // The open group's states; its rows where an aggregate has none.
+        let mut states = agg_state::initial_states(&agg.items);
         let mut bucket: Vec<Document> = Vec::new();
+        let interrupts = || self.check_cancel();
         let flush = |key: Vec<Option<Bson>>,
+                     states: &mut Option<Vec<agg_state::TransState>>,
                      bucket: &mut Vec<Document>,
                      groups: &mut Vec<(Vec<Option<Bson>>, Vec<Bson>)>|
          -> PgWireResult<()> {
-            let mut vals = agg
-                .items
-                .iter()
-                .map(|item| compute_aggregate(item, bucket))
-                .collect::<PgWireResult<Vec<_>>>()?;
-            // Every key is in a plain GROUP BY's set: no GROUPING() bit.
-            for _ in &agg.groupings {
-                vals.push(Bson::Int32(0));
-            }
+            let vals = match states.take() {
+                Some(done) => {
+                    *states = agg_state::initial_states(&agg.items);
+                    agg_state::state_values(agg, done, &interrupts)?
+                }
+                None => {
+                    let mut vals = agg
+                        .items
+                        .iter()
+                        .map(|item| compute_aggregate(item, bucket))
+                        .collect::<PgWireResult<Vec<_>>>()?;
+                    // Every key is in a plain GROUP BY's set: no
+                    // GROUPING() bit.
+                    vals.extend(agg.groupings.iter().map(|_| Bson::Int32(0)));
+                    vals
+                }
+            };
             bucket.clear();
             groups.push((key, vals));
             Ok(())
@@ -64531,15 +64630,20 @@ impl PgHandler {
                 .collect();
             if current.as_ref().is_some_and(|(_, id)| *id != ident) {
                 let (k, _) = current.take().expect("checked");
-                flush(k, &mut bucket, &mut groups)?;
+                flush(k, &mut states, &mut bucket, &mut groups)?;
             }
             if current.is_none() {
                 current = Some((key, ident));
             }
-            bucket.push(d);
+            match states.as_mut() {
+                Some(states) => {
+                    input.advance(states, &d)?;
+                }
+                None => bucket.push(d),
+            }
         }
         if let Some((k, _)) = current {
-            flush(k, &mut bucket, &mut groups)?;
+            flush(k, &mut states, &mut bucket, &mut groups)?;
         }
         Ok(Some(Bounded::Grouped(groups)))
     }

@@ -195,11 +195,11 @@ def test_a_filtered_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) ->
     _assert_bounded(before, rise, "counting 194,940 of 194,950 joined rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_an_aggregate_without_a_state_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """`stddev` has no transition state here (`agg_state.rs`), so the
-    join's rows are held for `compute_aggregate` (+284 MB, 2026-11-30);
-    PostgreSQL keeps a count and two sums."""
+    """`stddev` had no transition state (`agg_state.rs`), so the join's
+    rows were held for it (+284 MB, 2026-11-30); it keeps a count and two
+    sums, as PostgreSQL does."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select stddev(e.a)::text from e join f on e.a > f.a"
     )
@@ -207,10 +207,11 @@ def test_an_aggregate_without_a_state_over_a_join_does_not_hold_its_rows(own_pg:
     _assert_bounded(before, rise, "taking a deviation over 194,950 joined rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_a_distinct_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """`count(distinct e.a)` holds the join's rows (+107 MB, 2026-11-30);
-    PostgreSQL sorts the argument alone, within `work_mem`."""
+    """`count(distinct e.a)` held the join's rows (+107 MB, 2026-11-30); its
+    argument alone is sorted, on disk past a run, as PostgreSQL sorts it
+    within `work_mem`."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select count(distinct e.a) from e join f on e.a > f.a"
     )
@@ -218,11 +219,23 @@ def test_a_distinct_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) ->
     _assert_bounded(before, rise, "counting the distinct values of 194,950 joined rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
+def test_an_ordered_set_aggregate_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """`percentile_cont` read its WITHIN GROUP values from the rows, all
+    held; they are sorted alone, as a DISTINCT aggregate's are."""
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select percentile_cont(0.5) within group (order by e.a) from e join f on e.a > f.a",
+    )
+    assert rows == [(1026.0,)]
+    _assert_bounded(before, rise, "taking the median of 194,950 joined rows")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
 def test_a_select_over_a_searched_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """A join whose order is searched (RP-919's chain) is not streamed, so
-    a select of its 198,835 rows builds them all first (+234 MB,
-    2026-11-30). Its first rows are PostgreSQL 15.20's."""
+    """A join whose order is searched (RP-919's chain) was not streamed, so
+    a select of its 198,835 rows built them all first (+234 MB,
+    2026-11-30). Its last join is. Its first rows are PostgreSQL 15.20's."""
     with psycopg.connect(_dsn(own_pg) + " dbname=postgres", autocommit=True) as c:
         c.execute("create table c1 (a int, b text)")
         c.execute("insert into c1 select g, 'v' || (g % 10) from generate_series(1, 200) g")
@@ -237,3 +250,58 @@ def test_a_select_over_a_searched_join_does_not_hold_its_rows(own_pg: Any) -> No
     assert len(rows) == 198835
     assert rows[:5] == [(1, 2, 1), (1, 3, 1), (2, 3, 1), (1, 3, 2), (2, 3, 2)]
     _assert_bounded(before, rise, "returning 198,835 joined rows")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+def test_a_select_over_four_searched_tables_does_not_hold_its_rows(own_pg: Any) -> None:
+    """The search over four to eight tables has its own executor, which
+    built the join's 208,980 rows whole as well (+498 MB, 2026-11-30)."""
+    with psycopg.connect(_dsn(own_pg) + " dbname=postgres", autocommit=True) as c:
+        for name, col, mod in (("jl", "b", 7), ("jr", "c", 5), ("jm", "d", 3), ("jk", "e", 4)):
+            key = " primary key" if name in ("jl", "jr") else ""
+            c.execute(f"create table {name} (a int{key}, {col} int)")
+            c.execute(f"insert into {name} select i, i % {mod} from generate_series(1, 180) i")
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select jl.a, jr.a, jm.a, jk.a from jl join jr on jl.b = jr.c"
+        " join jm on jr.a = jm.a join jk on jm.d = jk.e",
+    )
+    assert len(rows) == 208980
+    _assert_bounded(before, rise, "returning 208,980 joined rows")
+
+
+@pytest.mark.backlog("RP-1227")
+def test_a_sorted_select_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """An ORDER BY's run is 16 MB of rows counted ENCODED, which holds all
+    194,950 decoded (+224 MB, 2026-11-30). PostgreSQL 15.20 sorts them on
+    disk ("external merge  Disk: 3448kB")."""
+    rows, before, rise = _rows_and_rise(
+        own_pg, "select e.a, f.a from e join f on e.a > f.a order by e.a, f.a"
+    )
+    assert len(rows) == 194950
+    assert rows[:3] == [(2, 1), (3, 1), (3, 2)]
+    _assert_bounded(before, rise, "sorting 194,950 joined rows")
+
+
+@pytest.mark.backlog("RP-1227")
+def test_array_agg_over_a_join_holds_only_its_values(own_pg: Any) -> None:
+    """`array_agg` keeps its values, as PostgreSQL does, but decoded, and
+    copies them for the function over it (+110 MB, 2026-11-30, for 194,950
+    integers); PostgreSQL's state keeps each as a Datum of 8 bytes."""
+    rows, before, rise = _rows_and_rise(
+        own_pg, "select array_length(array_agg(e.a), 1) from e join f on e.a > f.a"
+    )
+    assert rows == [(194950,)]
+    _assert_bounded(before, rise, "collecting 194,950 integers")
+
+
+@pytest.mark.backlog("RP-1227")
+def test_a_money_sum_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
+    """`sum(money)` is the aggregate left without a transition state
+    (`agg_state.rs`), so the join's rows are held for it (+119 MB,
+    2026-11-30)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg, "select sum(e.a::money)::text from e join f on e.a > f.a"
+    )
+    assert rows == [("$199,928,300.00",)]
+    _assert_bounded(before, rise, "summing 194,950 joined amounts of money")

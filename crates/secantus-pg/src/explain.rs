@@ -1921,6 +1921,23 @@ pub(crate) struct ChainMerge {
     pub(crate) material: bool,
 }
 
+/// How a join of a three-way chain is drawn as the nested loop the join
+/// order search picked (RP-1059): how it reads its inner side.
+pub(crate) enum ChainNest {
+    /// Whole for each outer row, under a Materialize or not.
+    Whole { material: bool },
+    /// A table's scan of `index`, its `Index Cond` the outer row's key:
+    /// index-only, or with `recheck` a bitmap heap scan (its `Recheck
+    /// Cond`); under a Memoize on `cache_key`.
+    Probe {
+        index: String,
+        only: bool,
+        recheck: Option<String>,
+        cond: String,
+        cache_key: Option<String>,
+    },
+}
+
 /// The scan of `rel`, its alias or, without one, its name, under `n`.
 fn scan_for<'a>(n: &'a mut PlanNode, rel: &str) -> Option<&'a mut PlanNode> {
     if is_scan_name(&n.name) {
@@ -1935,17 +1952,21 @@ fn scan_for<'a>(n: &'a mut PlanNode, rel: &str) -> Option<&'a mut PlanNode> {
     n.children.iter_mut().find_map(|c| scan_for(c, rel))
 }
 
-/// A three-way chain's merge joins -- its first join, and the top one;
-/// `None` for a hash join -- and the index each scan of a filtered table
+/// A three-way chain's merge joins and nested loops -- its first join, and
+/// the top one; `None` in both for a hash join -- and the index each scan of a filtered table
 /// reads (`None` a Seq Scan), by its alias.
 pub(crate) struct ChainMerges {
     pub(crate) first: Option<ChainMerge>,
     pub(crate) top: Option<ChainMerge>,
+    /// Each join likewise as a nested loop.
+    pub(crate) first_nest: Option<ChainNest>,
+    pub(crate) top_nest: Option<ChainNest>,
     pub(crate) scans: Vec<(String, Option<String>)>,
 }
 
 /// Make each join of a three-way chain the search drew as `Hash Join`s
-/// (`reorder_three_table_chain`) the merge join `m` says, if it says one:
+/// (`reorder_three_table_chain`) the merge join or the nested loop (its
+/// inner side out of the Hash, `ChainNest`) `m` says, if it says one:
 /// the first join is the top join's outer side, or the one under its
 /// `Hash`. A merge join's outer is first, each input its index's scan, a
 /// `Sort` on its key or the first join already in order, the inner under
@@ -1992,6 +2013,60 @@ pub(crate) fn merge_chain_joins(root: &mut PlanNode, m: &ChainMerges) -> bool {
         });
         n.name = n.name.replacen("Hash", "Merge", 1);
     }
+    // The same join as a nested loop, its inner side out of the Hash.
+    fn to_nest(n: &mut PlanNode, how: &ChainNest) {
+        let mut hash = n.children.pop().expect("two children");
+        let mut inner = hash.children.pop().expect("one child");
+        match how {
+            ChainNest::Whole { material } => {
+                if *material {
+                    inner = PlanNode::over("Materialize", inner);
+                }
+            }
+            ChainNest::Probe {
+                index,
+                only,
+                recheck,
+                cond,
+                cache_key,
+            } => {
+                let index_cond = ("Index Cond".to_string(), cond.clone());
+                match recheck {
+                    Some(recheck) => {
+                        if let Some(table) = scanned_table(&inner.name) {
+                            let ix = crate::scan_estimate::ScanIndex {
+                                bitmap: Some((0.0, 0.0, 0.0, 0)),
+                                ..crate::scan_estimate::ScanIndex::plain(index.clone())
+                            };
+                            index_path_node(&mut inner, ix, &table);
+                        }
+                        let recheck = ("Recheck Cond".to_string(), recheck.clone());
+                        inner.details.insert(0, recheck);
+                        if let Some(scan) = inner.children.first_mut() {
+                            scan.details.insert(0, index_cond);
+                        }
+                    }
+                    None => {
+                        name_scan_index(&mut inner, &Some((index.clone(), *only)));
+                        inner.details.insert(0, index_cond);
+                    }
+                }
+                if let Some(key) = cache_key {
+                    let mut memo = PlanNode::over("Memoize", inner);
+                    memo.details = vec![
+                        ("Cache Key".into(), key.clone()),
+                        ("Cache Mode".into(), "logical".into()),
+                    ];
+                    inner = memo;
+                }
+            }
+        }
+        n.children.push(inner);
+        n.name = match n.name.as_str() {
+            "Hash Join" => "Nested Loop".into(),
+            other => other.replacen("Hash", "Nested Loop", 1),
+        };
+    }
     if !is_hash_join(root)
         || !(is_pair(&root.children[0]) || is_pair(&root.children[1].children[0]))
     {
@@ -2013,8 +2088,14 @@ pub(crate) fn merge_chain_joins(root: &mut PlanNode, m: &ChainMerges) -> bool {
     if let Some(first) = &m.first {
         to_merge(pair, first);
     }
+    if let Some(first) = &m.first_nest {
+        to_nest(pair, first);
+    }
     if let Some(top) = &m.top {
         to_merge(root, top);
+    }
+    if let Some(top) = &m.top_nest {
+        to_nest(root, top);
     }
     true
 }
@@ -6337,11 +6418,7 @@ fn attach_verbose_class_chain(
         n.details.insert(0, ("Output".into(), shown.join(", ")));
         Some((rels, tlist))
     }
-    if !c.class_constant
-        || c.nullable.iter().any(|x| *x)
-        || c.full.iter().any(|x| *x)
-        || root.name != "Nested Loop"
-    {
+    if !c.class_constant || !c.outer.is_empty() || root.name != "Nested Loop" {
         return false;
     }
     let mut drawn = root.clone();
@@ -6452,119 +6529,162 @@ pub(crate) fn attach_scan_alias(root: &mut PlanNode, alias: &Option<String>) {
     }
 }
 
-/// `EXPLAIN VERBOSE` of a left-deep chain of hash joins over three or
-/// more relations (RP-966): each join prints its `build_joinrel_tlist`
-/// (its outer side's columns, then its inner side's, each still needed
-/// above it), the top join the query's target list, each Hash its inner
-/// scan's `reltarget` (`CP_SMALL_TLIST`), and the outermost scan its
-/// physical target list. Any other plan prints as without VERBOSE.
+/// `EXPLAIN VERBOSE` of a chain of relations joined by hash and merge
+/// joins, in whatever order the plan joins them (RP-966); a pair only
+/// where [`attach_verbose_join`] printed nothing, its `Output` then a
+/// detail no node here may have. Each node prints what `create_plan` gives it:
+///
+/// - the top join the query's target list, and any other its
+///   `build_joinrel_tlist`: its relations' columns in the order the join
+///   search first paired them, whichever side the path has outer, each
+///   still needed above it. That order is known for a pair and for the
+///   first relations of the tree, no other set;
+/// - a scan its physical target list (`use_physical_tlist`: a table's
+///   columns, or an Index Only Scan's index's), but its `reltarget` under
+///   a Hash or a Sort (`CP_SMALL_TLIST`);
+/// - a Hash, a Sort or a Materialize its child's. A merge join's
+///   Materialize asks nothing of its child (`create_mergejoin_plan` puts
+///   it over the finished inner plan).
+///
+/// Any other plan prints as without VERBOSE.
 pub(crate) fn attach_verbose_chain(
     root: &mut PlanNode,
     chain: &Option<secantus_pgplan::ruleutils::VerboseChain>,
 ) {
-    if let Some(c) = chain {
-        if c.class_constant {
-            attach_verbose_class_chain(root, c);
-            return;
+    use secantus_pgplan::ruleutils::VerboseChain;
+    /// A scan's `Output`; the scan is renamed and its quals prefixed.
+    fn scan(n: &mut PlanNode, c: &VerboseChain, small: bool) -> Option<(Vec<usize>, String)> {
+        if !is_scan_name(&n.name) || n.name.starts_with("Bitmap ") || !n.children.is_empty() {
+            return None;
         }
-    }
-    use secantus_pgplan::ruleutils::{ChainNeed, VerboseChain};
-    type Tlist = Vec<(String, ChainNeed)>;
-    fn walk(
-        n: &mut PlanNode,
-        c: &VerboseChain,
-        under_hash: bool,
-        apply: bool,
-    ) -> Option<(Vec<usize>, Tlist)> {
-        if let Some(plain) = n.name.strip_prefix("Seq Scan on ") {
-            if !n.children.is_empty() {
+        let i = c
+            .rels
+            .iter()
+            .position(|r| n.name.ends_with(&format!(" on {}", r.plain)))?;
+        let r = &c.rels[i];
+        // Its WHERE conjuncts, and nothing else, are its quals.
+        let mut printed = Vec::new();
+        for (k, v) in &n.details {
+            if k != "Filter" && k != "Index Cond" {
                 return None;
             }
-            let i = c.rels.iter().position(|r| r.plain == plain)?;
-            let r = &c.rels[i];
-            // Its WHERE conjuncts, and nothing else, are its `Filter`.
-            let filters: Vec<&str> = n
-                .details
-                .iter()
-                .map(|(k, v)| (k == "Filter").then_some(v.as_str()))
-                .collect::<Option<_>>()?;
-            let want: Vec<&str> = r.quals.iter().map(|(b, _)| b.as_str()).collect();
-            let expected = match want.as_slice() {
-                [] => None,
-                [one] => Some(one.to_string()),
-                many => Some(format!("({})", many.join(" AND "))),
-            };
-            if filters.first().map(|f| f.to_string()) != expected || filters.len() > 1 {
-                return None;
-            }
-            if !apply {
-                return Some((vec![i], r.reltarget.clone()));
-            }
-            n.name = format!("Seq Scan on {}", r.relation);
-            let out = if under_hash {
-                r.reltarget.iter().map(|(t, _)| t.clone()).collect()
+            // One conjunct may itself be an AND's text, `((a) AND (b))`.
+            if r.quals.iter().any(|(bare, _)| bare == v) {
+                printed.push(v.clone());
             } else {
-                r.columns.clone()
-            };
-            n.details.insert(0, ("Output".into(), out.join(", ")));
-            prefix_quals(n, &r.quals);
-            return Some((vec![i], r.reltarget.clone()));
+                printed.extend(split_conjuncts(v));
+            }
         }
-        // A LEFT or FULL JOIN hashes its nullable relation alone.
-        let full = n.name == "Hash Full Join";
-        let left = full || n.name == "Hash Left Join";
-        if !(left || n.name == "Hash Join")
-            || n.details
-                .iter()
-                .any(|(k, _)| k != "Hash Cond" && k != "Inner Unique")
-        {
+        let mut want: Vec<String> = r.quals.iter().map(|(bare, _)| bare.clone()).collect();
+        printed.sort_unstable();
+        want.sort_unstable();
+        if printed != want {
             return None;
         }
-        let [outer, hash] = n.children.as_mut_slice() else {
-            return None;
+        let output = if small {
+            let cols: Vec<&str> = r.reltarget.iter().map(|(t, _)| t.as_str()).collect();
+            cols.join(", ")
+        } else {
+            physical_output(n, &r.pkey, &r.columns)?
         };
-        if hash.name != "Hash" || !hash.details.is_empty() || hash.children.len() != 1 {
-            return None;
-        }
-        let (mut rels, mut tlist) = walk(outer, c, false, apply)?;
-        let (inner_rels, inner_tlist) = walk(&mut hash.children[0], c, true, apply)?;
-        // The join that brings in a nullable relation is its LEFT JOIN,
-        // every relation before it already joined; any other join finds
-        // it joined below.
-        let joins_nullable = |side: &[usize]| matches!(side, [x] if c.nullable[*x]);
-        if joins_nullable(&rels) {
-            return None;
-        }
-        if full != matches!(inner_rels.as_slice(), [x] if c.full[*x])
-            || left != joins_nullable(&inner_rels)
-            || (left
-                && (rels.len() != inner_rels[0] || !(0..inner_rels[0]).all(|x| rels.contains(&x))))
-        {
-            return None;
-        }
-        if apply {
-            let hashed: Vec<&str> = inner_tlist.iter().map(|(t, _)| t.as_str()).collect();
-            hash.details.insert(0, ("Output".into(), hashed.join(", ")));
-        }
-        rels.extend(inner_rels);
-        tlist.extend(inner_tlist);
-        tlist.retain(|(_, need)| need.output || need.ec_rels.iter().any(|r| !rels.contains(r)));
-        if apply {
-            let out: Vec<&str> = tlist.iter().map(|(t, _)| t.as_str()).collect();
-            n.details.insert(0, ("Output".into(), out.join(", ")));
-        }
-        Some((rels, tlist))
+        let at = n.name.len() - r.plain.len();
+        n.name = format!("{}{}", &n.name[..at], r.relation);
+        prefix_quals(n, &r.quals);
+        Some((vec![i], output))
+    }
+    fn walk(n: &mut PlanNode, c: &VerboseChain, small: bool) -> Option<(Vec<usize>, String)> {
+        let holds = |side: &[usize], all: &[usize]| all.iter().all(|x| side.contains(x));
+        let (rels, output) = match n.name.as_str() {
+            "Hash" | "Sort" | "Materialize" => {
+                let plain = match n.details.as_slice() {
+                    [] => n.name != "Sort",
+                    [(k, _)] => n.name == "Sort" && k == "Sort Key",
+                    _ => false,
+                };
+                let [child] = n.children.as_mut_slice() else {
+                    return None;
+                };
+                if !plain {
+                    return None;
+                }
+                walk(child, c, n.name != "Materialize")?
+            }
+            name if name.starts_with("Hash ") || name.starts_with("Merge ") => {
+                let (method, kind) = join_type_of(name)?;
+                let cond = if method == "Hash Join" {
+                    "Hash Cond"
+                } else {
+                    "Merge Cond"
+                };
+                if n.details
+                    .iter()
+                    .any(|(k, _)| k != cond && k != "Inner Unique")
+                {
+                    return None;
+                }
+                let [l, r] = n.children.as_mut_slice() else {
+                    return None;
+                };
+                if (method == "Hash Join") != (r.name == "Hash") || l.name == "Hash" {
+                    return None;
+                }
+                let (mut rels, _) = walk(l, c, false)?;
+                let (inner, _) = walk(r, c, false)?;
+                if inner.iter().any(|x| rels.contains(x)) {
+                    return None;
+                }
+                // The outer join it is, if any (`join_is_legal`).
+                let split = c.outer.iter().find_map(|o| {
+                    if holds(&rels, &o.left) && holds(&inner, &o.right) {
+                        Some(if o.full { "Full" } else { "Left" })
+                    } else if holds(&inner, &o.left) && holds(&rels, &o.right) {
+                        Some(if o.full { "Full" } else { "Right" })
+                    } else {
+                        None
+                    }
+                });
+                if split.unwrap_or("Inner") != kind {
+                    return None;
+                }
+                rels.extend(inner);
+                rels.sort_unstable();
+                let first = rels.iter().copied().eq(0..rels.len());
+                if rels.len() > 2 && !first {
+                    return None;
+                }
+                let cols: Vec<&str> = rels
+                    .iter()
+                    .flat_map(|i| &c.rels[*i].reltarget)
+                    .filter(|(_, need)| need.output || !holds(&rels, &need.ec_rels))
+                    .map(|(t, _)| t.as_str())
+                    .collect();
+                let output = cols.join(", ");
+                (rels, output)
+            }
+            _ => scan(n, c, small)?,
+        };
+        n.details.insert(0, ("Output".into(), output.clone()));
+        Some((rels, output))
     }
     let Some(c) = chain else {
         return;
     };
-    // Check the whole tree before changing any of it.
-    match walk(root, c, false, false) {
+    if c.class_constant {
+        if c.rels.len() > 2 {
+            attach_verbose_class_chain(root, c);
+        }
+        return;
+    }
+    if join_type_of(&root.name).is_none() {
+        return;
+    }
+    let mut drawn = root.clone();
+    match walk(&mut drawn, c, false) {
         Some((rels, _)) if rels.len() == c.rels.len() => {}
         _ => return,
     }
-    walk(root, c, false, true);
-    root.details[0].1 = c.output.join(", ");
+    drawn.details[0].1 = c.output.join(", ");
+    *root = drawn;
 }
 
 /// `EXPLAIN VERBOSE` of a relation joined to a nested two-relation join,
@@ -6852,6 +6972,7 @@ mod heap_fetches_tests {
             semi_join: None,
             join_removals: Vec::new(),
             joins_removed: false,
+            removed_reads: Vec::new(),
             init_plans: Vec::new(),
             modify_table: None,
             sort_keys: None,
@@ -7077,7 +7198,7 @@ mod placed_join_cond_tests {
 
 #[cfg(test)]
 mod merge_chain_joins_tests {
-    use super::{merge_chain_joins, ChainMerge, ChainMerges, MergeInput, PlanNode};
+    use super::{merge_chain_joins, ChainMerge, ChainMerges, ChainNest, MergeInput, PlanNode};
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
     /// the pair `k`, `s`, each join a Hash Join.
@@ -7101,6 +7222,8 @@ mod merge_chain_joins_tests {
                 material,
             }),
             top: None,
+            first_nest: None,
+            top_nest: None,
             scans: Vec::new(),
         }
     }
@@ -7137,6 +7260,76 @@ mod merge_chain_joins_tests {
                 "      Sort",
                 "        Sort Key: s.a",
                 "        Seq Scan on s",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pair_is_a_nested_loop_over_a_memoized_probe() {
+        let mut tree = chain();
+        let m = ChainMerges {
+            first: None,
+            top: None,
+            first_nest: Some(ChainNest::Probe {
+                index: "s_a".into(),
+                only: true,
+                recheck: None,
+                cond: "(a = k.a)".into(),
+                cache_key: Some("k.a".into()),
+            }),
+            top_nest: Some(ChainNest::Whole { material: true }),
+            scans: Vec::new(),
+        };
+        assert!(merge_chain_joins(&mut tree, &m));
+        let mut got = Vec::new();
+        names(&tree, 0, &mut got);
+        assert_eq!(
+            got,
+            [
+                "Nested Loop",
+                "  Seq Scan on e",
+                "  Materialize",
+                "    Nested Loop",
+                "      Seq Scan on k",
+                "      Memoize",
+                "        Cache Key: k.a",
+                "        Cache Mode: logical",
+                "        Index Only Scan using s_a on s",
+                "          Index Cond: (a = k.a)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_left_join_probes_a_bitmap_heap_scan() {
+        let mut tree = chain();
+        tree.children[1].children[0].name = "Hash Left Join".into();
+        let m = ChainMerges {
+            first: None,
+            top: None,
+            first_nest: Some(ChainNest::Probe {
+                index: "s_a".into(),
+                only: false,
+                recheck: Some("(k.a = a)".into()),
+                cond: "(a = k.a)".into(),
+                cache_key: None,
+            }),
+            top_nest: None,
+            scans: Vec::new(),
+        };
+        assert!(merge_chain_joins(&mut tree, &m));
+        let mut got = Vec::new();
+        names(&tree, 0, &mut got);
+        assert_eq!(
+            got[2..],
+            [
+                "  Hash",
+                "    Nested Loop Left Join",
+                "      Seq Scan on k",
+                "      Bitmap Heap Scan on s",
+                "        Recheck Cond: (k.a = a)",
+                "        Bitmap Index Scan on s_a",
+                "          Index Cond: (a = k.a)",
             ]
         );
     }

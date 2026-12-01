@@ -42,6 +42,15 @@
 //! up to an `RTE_RESULT`, a single row, and a LEFT JOIN to that is removed
 //! whatever its ON says (`remove_useless_result_rtes`), before any unique
 //! index is asked.
+//!
+//! `remove_rel_from_query` takes the removed relation out of the others'
+//! `attr_needed`, never a column out of their target lists: what the
+//! removed join's ON read of its outer side, which `distribute_qual_to_rels`
+//! put there, its scan still reads. That scan is index-only only where the
+//! index holds those columns too (`check_index_only`), and is as wide as
+//! they make it; no join above it carries them (RP-1486,
+//! [`removed_reads`]). A join to one row is gone before any of that
+//! (`remove_useless_result_rtes`) and leaves none.
 
 use super::*;
 use pg_query::protobuf::{ColumnRef, CommonTableExpr, JoinExpr, JoinType, Node, SelectStmt};
@@ -61,6 +70,8 @@ pub struct JoinRemoval {
 
 thread_local! {
     static REMOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REMOVED_READS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether the EXPLAIN being planned is one with a join removed: its range
@@ -69,10 +80,28 @@ pub(crate) fn joins_removed() -> bool {
     REMOVED.with(std::cell::Cell::get)
 }
 
-/// `f`, planned as a query with a join removed.
-pub(crate) fn with_joins_removed<R>(f: impl FnOnce() -> R) -> R {
+/// The columns the ONs of the joins removed from the EXPLAIN being planned
+/// read of what is left, each a relation's name and a column of it.
+pub(crate) fn removed_reads() -> Vec<(String, String)> {
+    REMOVED_READS.with(|r| r.borrow().clone())
+}
+
+/// `f`, planned as a query with a join removed whose ON read `reads` of its
+/// outer side, beside what those removed before it read.
+pub(crate) fn with_joins_removed<R>(reads: &[(String, String)], f: impl FnOnce() -> R) -> R {
     let was = REMOVED.with(|r| r.replace(true));
+    let before = REMOVED_READS.with(|r| {
+        let mut r = r.borrow_mut();
+        let before = r.clone();
+        for read in reads {
+            if !r.contains(read) {
+                r.push(read.clone());
+            }
+        }
+        before
+    });
     let out = f();
+    REMOVED_READS.with(|r| *r.borrow_mut() = before);
     REMOVED.with(|r| r.set(was));
     out
 }
@@ -82,6 +111,8 @@ pub(crate) fn with_joins_removed<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) struct Candidate {
     pub(crate) table: String,
     pub(crate) fixed: Vec<String>,
+    /// What its ON reads of its outer side ([`removed_reads`]).
+    pub(crate) reads: Vec<(String, String)>,
     pub(crate) query: N,
     /// Removed with no index asked: its inner side is one row
     /// (`remove_useless_result_rtes`; `table` is empty).
@@ -125,8 +156,11 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
         let merged_reads_both = written
             .get(i)
             .is_some_and(|w| w.jointype == JoinType::JoinFull as i32);
-        let Some((table, fixed)) =
-            removable(&reduced, &joins, i, j, merged_reads_both, &ctes, lookup)
+        let Some(Removable {
+            table,
+            fixed,
+            reads,
+        }) = removable(&reduced, &joins, i, j, merged_reads_both, &ctes, lookup)
         else {
             continue;
         };
@@ -164,6 +198,7 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
         out.push(Candidate {
             table,
             fixed,
+            reads,
             query: N::SelectStmt(Box::new(rewritten)),
             always,
         });
@@ -786,9 +821,20 @@ fn literal_type(c: &pg_query::protobuf::AConst) -> Option<String> {
     }
 }
 
+/// What [`removable`] finds of a join.
+struct Removable {
+    /// The inner table; `None` when its inner side is one row.
+    table: Option<String>,
+    /// The table's columns the ON fixes ([`JoinRemoval::fixed`]).
+    fixed: Vec<String>,
+    /// What the ON reads of the outer side ([`removed_reads`]).
+    reads: Vec<(String, String)>,
+}
+
 /// Whether `j`, the `index`-th of `joins`, is a LEFT JOIN (or a RIGHT
-/// one, its sides swapped) that is removable: `Some((None, _))` whatever any index says (its inner side is
-/// one row), `Some((Some(table), fixed))` if `table` is unique on `fixed`.
+/// one, its sides swapped) that is removable: with no `table`, whatever
+/// any index says (its inner side is one row); with one, if that table is
+/// unique on `fixed`.
 /// `merged_reads_both` when the join was written FULL: its USING columns
 /// then read the inner side too.
 fn removable(
@@ -799,7 +845,7 @@ fn removable(
     merged_reads_both: bool,
     ctes: &[(&CommonTableExpr, usize)],
     lookup: &dyn Fn(&str) -> Option<TableDef>,
-) -> Option<(Option<String>, Vec<String>)> {
+) -> Option<Removable> {
     if j.is_natural || j.alias.is_some() || j.join_using_alias.is_some() {
         return None;
     }
@@ -856,7 +902,13 @@ fn removable(
     let (base, shown, restricted) = match pulled {
         // `remove_useless_result_rtes`: nothing reads a row that is always
         // there, so the join returns each outer row once.
-        Pulled::OneRow(_) => return Some((None, Vec::new())),
+        Pulled::OneRow(_) => {
+            return Some(Removable {
+                table: None,
+                fixed: Vec::new(),
+                reads: Vec::new(),
+            })
+        }
         Pulled::Table {
             def,
             shown,
@@ -919,7 +971,89 @@ fn removable(
     if fixed.is_empty() {
         return None;
     }
-    Some((Some(base.name.clone()), fixed))
+    let reads = outer_reads(j, &using, &refname, &def, &outer, outer_complete);
+    Some(Removable {
+        table: Some(base.name.clone()),
+        fixed,
+        reads,
+    })
+}
+
+/// What the ON of `j`, whose inner side is `refname`, reads of its outer
+/// side: each a relation's name and a column of it, a whole row all of
+/// them. A conjunct over the outer side alone counts too: it is evaluated
+/// at the join, so its columns are carried there
+/// (`distribute_qual_to_rels`). A bare name inside a subquery may be the
+/// subquery's own and is not taken.
+fn outer_reads(
+    j: &JoinExpr,
+    using: &[String],
+    refname: &str,
+    def: &TableDef,
+    outer: &[Rel],
+    outer_complete: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |rel: &str, col: &str| {
+        if !out.iter().any(|(r, c)| r == rel && c == col) {
+            out.push((rel.to_string(), col.to_string()));
+        }
+    };
+    // The one outer relation a bare name is a column of.
+    let owner = |name: &str| {
+        let mut hits = outer.iter().filter(|r| has_column(&r.def, name));
+        match (hits.next(), hits.next()) {
+            (Some(r), None) if outer_complete => Some(r),
+            _ => None,
+        }
+    };
+    for u in using {
+        if let Some(r) = owner(u) {
+            add(&r.refname, u);
+        }
+    }
+    let Some(quals) = j.quals.as_deref().and_then(|q| q.node.as_ref()) else {
+        return out;
+    };
+    let nodes = quals.nodes();
+    let in_subquery: Vec<i32> = nodes
+        .iter()
+        .filter_map(|(n, _, _, _)| match n {
+            pg_query::NodeRef::SubLink(s) => s.subselect.as_deref()?.node.as_ref(),
+            _ => None,
+        })
+        .flat_map(|sub| sub.nodes())
+        .filter_map(|(n, _, _, _)| match n {
+            pg_query::NodeRef::ColumnRef(c) => Some(c.location),
+            _ => None,
+        })
+        .collect();
+    for (n, _, _, _) in &nodes {
+        let pg_query::NodeRef::ColumnRef(c) = n else {
+            continue;
+        };
+        let Some(parts) = parts(c) else {
+            continue;
+        };
+        let whole = |add: &mut dyn FnMut(&str, &str), q: &str| {
+            if let Some(r) = outer.iter().find(|r| r.refname == q) {
+                for col in &r.def.columns {
+                    add(&r.refname, &col.name);
+                }
+            }
+        };
+        match parts.as_slice() {
+            [.., Some(q), Some(col)] if *q != refname => add(q, col),
+            [.., Some(q), None] => whole(&mut add, q),
+            [Some(name)] if !in_subquery.contains(&c.location) => match owner(name) {
+                Some(r) => add(&r.refname, name),
+                None if !has_column(def, name) => whole(&mut add, name),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    out
 }
 
 fn column<'a>(def: &'a TableDef, name: &str) -> Option<&'a Column> {
@@ -1358,6 +1492,88 @@ mod rp1060_join_removal {
             "select e.b from e full join k using (a)",
         ] {
             assert_eq!(removals(sql), Vec::new(), "{sql}");
+        }
+    }
+
+    /// What each candidate's ON reads of its outer side.
+    fn reads(sql: &str) -> Vec<Vec<(String, String)>> {
+        let lookup = |name: &str| -> Option<TableDef> {
+            let cols: &[&str] = match name {
+                "e" => &["a", "b", "c"],
+                "k" => &["a", "d"],
+                "h" => &["a", "f"],
+                _ => return None,
+            };
+            let cols = cols.iter();
+            Some(TableDef::new(
+                name,
+                cols.map(|c| secantus_pgcatalog::Column::new(c, "int4", false))
+                    .collect(),
+            ))
+        };
+        let tree = pg_query::parse(sql).unwrap();
+        let stmt = tree.protobuf.stmts[0].stmt.as_ref().unwrap();
+        candidates(stmt.node.as_ref().unwrap(), &lookup)
+            .into_iter()
+            .map(|c| c.reads)
+            .collect()
+    }
+
+    /// A removed join's ON leaves what it read of its outer side in that
+    /// side's target list (RP-1486): a conjunct over the outer side alone
+    /// and a USING column too, never the inner side's columns, and nothing
+    /// for a join to one row.
+    #[test]
+    fn a_removed_join_leaves_what_its_on_read_of_its_outer_side() {
+        let on = |cols: &[(&str, &str)]| {
+            vec![cols
+                .iter()
+                .map(|(r, c)| (r.to_string(), c.to_string()))
+                .collect::<Vec<_>>()]
+        };
+        for (sql, want) in [
+            (
+                "select x.a from e x left join k on k.a = x.b",
+                on(&[("x", "b")]),
+            ),
+            (
+                "select x.a from e x left join k on k.a = b",
+                on(&[("x", "b")]),
+            ),
+            (
+                "select x.a from e x left join k on k.a = x.b and x.c = 1 and k.d = 2",
+                on(&[("x", "b"), ("x", "c")]),
+            ),
+            (
+                "select x.b from e x left join k using (a)",
+                on(&[("x", "a")]),
+            ),
+            (
+                "select x.a from k right join e x on k.a = x.b",
+                on(&[("x", "b")]),
+            ),
+            (
+                "select x.a from e x join h on h.a = x.a left join k on k.a = x.b + h.f",
+                on(&[("x", "b"), ("h", "f")]),
+            ),
+            (
+                "select x.a from e x left join k on k.a = x.a and x is not null",
+                on(&[("x", "a"), ("x", "b"), ("x", "c")]),
+            ),
+            (
+                "select x.a from e x left join k on k.a = x.a and exists \
+                 (select from h where f = 1 and h.a = x.c)",
+                on(&[("x", "a"), ("h", "a"), ("x", "c")]),
+            ),
+            (
+                "select x.a from e x left join (select 1 q) k on x.b = 1",
+                on(&[]),
+            ),
+        ] {
+            let mut got = reads(sql);
+            let mut want = want;
+            got.iter_mut().chain(want.iter_mut()).for_each(|r| r.sort());
+            assert_eq!(got, want, "{sql}");
         }
     }
 }

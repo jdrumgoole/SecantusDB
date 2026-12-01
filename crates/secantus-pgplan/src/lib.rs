@@ -148,6 +148,7 @@ pub mod fdw;
 pub mod formatting;
 pub mod fts;
 mod func_cast;
+pub mod func_join;
 mod funcsig;
 mod named_args;
 pub mod nodetostring;
@@ -3949,6 +3950,10 @@ pub struct ExplainOptions {
     /// removed relation stays in the range table, so the keys print
     /// qualified (`show_sort_group_keys`'s `useprefix`).
     pub joins_removed: bool,
+    /// What the ONs of the removed joins read of the relations left, each
+    /// an alias and a column of it: still in that relation's target list,
+    /// so its scan reads it and nothing above it does (RP-1486).
+    pub removed_reads: Vec<(String, String)>,
     /// The uncorrelated scalar subqueries the scan's quals compare with,
     /// each an InitPlan run once (RP-440).
     pub init_plans: Vec<InitPlan>,
@@ -6467,6 +6472,7 @@ fn plan_query_node_inner(
     // read from the statement as written, before its subqueries run and
     // its FROM list is rewritten into them (RP-664).
     let write_domains = domain_scope::of_write(&node, lookup);
+    let _known = func_join::plan_for(params.len());
     let mut params = params.to_vec();
     cancel::check()?;
     materialize_dml_ctes(&mut node, lookup, &mut params, run)?;
@@ -12975,6 +12981,7 @@ fn plan_explain(
         semi_join: None,
         join_removals: Vec::new(),
         joins_removed: join_removal::joins_removed(),
+        removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
     };
     let (mut timing, mut summary) = (None, None);
@@ -13066,7 +13073,7 @@ fn plan_explain(
         if let Some(pulled) = dml_pullup::pull_up_select_constant_subqueries(&query) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(pulled) }));
-            return join_removal::with_joins_removed(|| plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
         }
     }
     // One with a FROM item left is planned as the join it is (RP-435).
@@ -13114,14 +13121,15 @@ fn plan_explain(
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query.clone()),
             }));
-            return join_removal::with_joins_removed(|| plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
         }
         for c in candidates.into_iter().take(3) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query),
             }));
-            let removed = join_removal::with_joins_removed(|| plan_explain(&alt, lookup, params))?;
+            let removed =
+                join_removal::with_joins_removed(&c.reads, || plan_explain(&alt, lookup, params))?;
             options.join_removals.push(JoinRemoval {
                 table: c.table,
                 fixed: c.fixed,
@@ -32741,6 +32749,26 @@ fn plan_join_select(
         [a, b] => (Some(a), Some(b), false, None),
         _ => return Err(Error::Unsupported("this subquery's FROM".into())),
     };
+    // This path reads each side's columns by their own names, so it would
+    // take a name the alias gives another column (`(select 1 as x, 2 as y)
+    // v(y, x)`), and find none the alias gives.
+    let renames = |n: Option<&pg_query::protobuf::Node>| {
+        match n.and_then(|x| x.node.as_ref()) {
+            Some(N::RangeVar(r)) => r.alias.as_ref(),
+            Some(N::RangeSubselect(rs)) => rs.alias.as_ref(),
+            _ => None,
+        }
+        .is_some_and(|a| !a.colnames.is_empty())
+    };
+    if renames(larg) || renames(rarg) {
+        return Err(Error::Unsupported(
+            "a JOIN side's column aliases on this path".into(),
+        ));
+    }
+    // The general join planner puts two VALUES lists in order (RP-1521).
+    if larg.is_some_and(func_join::is_values) && rarg.is_some_and(func_join::is_values) {
+        return Err(Error::Unsupported("a join of VALUES lists".into()));
+    }
     #[allow(clippy::type_complexity)]
     let side = |n: Option<&pg_query::protobuf::Node>| -> Result<((String, String), Option<Box<Statement>>)> {
         match n.and_then(|x| x.node.as_ref()) {
@@ -41831,6 +41859,44 @@ pub const INTERVAL_DAYS: &str = "__ivl_day";
 pub const INTERVAL_MICROS: &str = "__ivl_us";
 
 impl Interval {
+    /// `interval_pl`: each field added, 22008 where one overflows.
+    fn plus(&self, other: &Interval) -> Result<Interval> {
+        Self::in_range(
+            self.months.checked_add(other.months),
+            self.days.checked_add(other.days),
+            self.micros.checked_add(other.micros),
+        )
+    }
+
+    /// `interval_mi`.
+    fn minus(&self, other: &Interval) -> Result<Interval> {
+        Self::in_range(
+            self.months.checked_sub(other.months),
+            self.days.checked_sub(other.days),
+            self.micros.checked_sub(other.micros),
+        )
+    }
+
+    /// `interval_um`.
+    fn negated(&self) -> Result<Interval> {
+        Self::in_range(
+            self.months.checked_neg(),
+            self.days.checked_neg(),
+            self.micros.checked_neg(),
+        )
+    }
+
+    fn in_range(months: Option<i32>, days: Option<i32>, micros: Option<i64>) -> Result<Interval> {
+        match (months, days, micros) {
+            (Some(months), Some(days), Some(micros)) => Ok(Interval {
+                months,
+                days,
+                micros,
+            }),
+            _ => Err(Error::DatetimeFieldOverflow("interval out of range".into())),
+        }
+    }
+
     /// The value ordering and equality use: 30-day months, 24-hour days.
     /// Probed — `'1 mon'::interval = '30 days'::interval` is true.
     pub fn comparable_micros(&self) -> i128 {
@@ -41907,11 +41973,15 @@ pub fn interval_aggregate(values: &[&Bson], avg: bool) -> Option<Result<Bson>> {
     if !avg {
         return Some(Ok(total));
     }
-    Some(eval_binary(
-        "/",
+    Some(interval_mean(
         total,
-        Bson::Int64(i64::try_from(values.len()).unwrap_or(i64::MAX)),
+        i64::try_from(values.len()).unwrap_or(i64::MAX),
     ))
+}
+
+/// The mean of `count` intervals that add up to `total` (`interval_div`).
+pub fn interval_mean(total: Bson, count: i64) -> Result<Bson> {
+    eval_binary("/", total, Bson::Int64(count))
 }
 
 /// `bit_and` / `bit_or` / `bit_xor` over bit strings: `op` is `&`, `|` or
@@ -43417,8 +43487,8 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
         };
     }
     // `oid` is an UNSIGNED 32-bit integer: a negative literal wraps
-    // (`(-1)::oid` is 4294967295), a value past 2^32-1 is out of range, and a
-    // non-numeric string is invalid text. All measured on PG 14.
+    // (`(-1)::oid` is 4294967295), and a value past 2^32-1 is out of range
+    // (measured on PG 14). A string is read by `oidin`.
     if target == "oid" {
         let out_of_range = || Error::NumericOutOfRange("OID out of range".into());
         let from_i64 = |v: i64| -> Result<Bson> {
@@ -43438,14 +43508,7 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
                 Some(v) => from_i64(v),
                 None => Err(out_of_range()),
             },
-            Bson::String(text) => match text.trim().parse::<i64>() {
-                Ok(v) if (0..(1i64 << 32)).contains(&v) => Ok(Bson::Int64(v)),
-                Ok(_) => Err(out_of_range()),
-                Err(_) => Err(Error::InvalidText(format!(
-                    "invalid input syntax for type oid: \"{}\"",
-                    text.trim()
-                ))),
-            },
+            Bson::String(text) => vectors::oid_in(&text).map(|oid| Bson::Int64(i64::from(oid))),
             other => Err(Error::Unsupported(format!(
                 "a cast of {} to oid",
                 bson_kind(&other)
@@ -44274,6 +44337,14 @@ fn infer_param_types_uncached(sql: &str, declared: &[Option<String>]) -> Vec<Opt
     };
     let previous_types = PLAN_PARAM_TYPES.with(|t| t.replace(declared.to_vec()));
     for (node, _, _, _) in parsed.nodes() {
+        // `pg_get_userbyid($1)`: the type of the parameter it is given to
+        // (RP-1319).
+        if let pg_query::NodeRef::FuncCall(f) = node {
+            for i in unknown_args::oid_param_refs(f, &inferred) {
+                inferred[i] = Some("oid".to_string());
+            }
+            continue;
+        }
         // `$1::int4range`: a cast names the parameter's type outright, which
         // is how PostgreSQL types an unknown parameter under a cast. Only a
         // range-family target: that is the one family psycopg sends untyped.
@@ -46910,12 +46981,8 @@ pub(crate) fn eval_binary(op: &str, lhs: Bson, rhs: Bson) -> Result<Bson> {
         let sign = if op == "-" { -1 } else { 1 };
         match (Interval::from_bson(&lhs), Interval::from_bson(&rhs)) {
             (Some(a), Some(b)) => {
-                return Ok(Interval {
-                    months: a.months + sign as i32 * b.months,
-                    days: a.days + sign as i32 * b.days,
-                    micros: a.micros + sign * b.micros,
-                }
-                .to_bson());
+                let out = if op == "-" { a.minus(&b) } else { a.plus(&b) };
+                return out.map(Interval::to_bson);
             }
             (None, Some(iv)) if is_time_text(&lhs) => {
                 return datetime::time_plus(&lhs, &iv, sign);
@@ -52314,12 +52381,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 }
                 "-" if Interval::from_bson(&rhs).is_some() => {
                     let iv = Interval::from_bson(&rhs).expect("checked");
-                    return Ok(Interval {
-                        months: -iv.months,
-                        days: -iv.days,
-                        micros: -iv.micros,
-                    }
-                    .to_bson());
+                    return iv.negated().map(Interval::to_bson);
                 }
                 "-" => Bson::Int32(0),
                 "+" => return Ok(rhs),
