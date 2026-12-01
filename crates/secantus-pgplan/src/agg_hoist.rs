@@ -786,7 +786,12 @@ fn check_stray(
         }
     }
     if let Some(mut parts) = stray {
-        if parts.len() == 1 {
+        // A joined row's key holds its relation (`grouping_error_name`).
+        let keyed = parts.len() == 1 && parts[0].contains(joins::SEP);
+        if keyed {
+            parts[0] = parts[0].replace(joins::SEP, ".");
+        }
+        if parts.len() == 1 && !keyed {
             if let [only] = s.from_clause.as_slice() {
                 match only.node.as_ref() {
                     Some(N::RangeVar(rv)) => {

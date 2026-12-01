@@ -48991,11 +48991,12 @@ impl PgHandler {
                 }
                 // A LEFT JOIN nothing reads, to a table unique on its ON's
                 // columns: `remove_useless_joins` plans the query without
-                // it (RP-1060).
+                // it (RP-1060). One to a subquery distinct on them names
+                // no table and asks no index (RP-1106).
                 if let Some(r) = options
                     .join_removals
                     .iter()
-                    .find(|r| self.unique_index_fixed(&r.table, &r.fixed))
+                    .find(|r| r.table.is_empty() || self.unique_index_fixed(&r.table, &r.fixed))
                 {
                     return self.execute_statement((*r.removed).clone(), max_rows);
                 }

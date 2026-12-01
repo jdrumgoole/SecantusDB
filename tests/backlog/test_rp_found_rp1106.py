@@ -227,3 +227,90 @@ def test_alter_view_reset_is_as_transformreloptions_reads_it(pg: Any) -> None:
         "ALTER VIEW",
     )
     assert _view_reloptions(pg, "rp1336v") == ("ok", [(["security_barrier=TRUE"],)])
+
+
+def _rp1106_tables(pg: Any) -> None:
+    for t in ("rp1106e", "rp1106k"):
+        pg.execute(f"drop table if exists {t}")
+        pg.execute(f"create table {t} (a int primary key, b text)")
+        pg.execute(f"insert into {t} values (1, 'x'), (2, 'y')")
+
+
+@pytest.mark.backlog_fixed("RP-1684")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "with rp1106k as (select * from rp1106k) select a + 0 from rp1106k order by 1",
+        "with rp1106k as (select a from rp1106k) select a from rp1106k order by a",
+        "with x as (select a from rp1106k), rp1106k as (select a from x)"
+        " select a + 0 from rp1106k order by 1",
+    ],
+)
+def test_a_cte_named_as_the_table_it_reads(query: str, pg: Any) -> None:
+    """A plain WITH's query sees the CTEs before it, never itself
+    (`transformWithClause`), so it reads the table. `secantusd-pg` typed the
+    CTE by its own query without end: the stack overflowed and the server
+    aborted, every session with it."""
+    _rp1106_tables(pg)
+    assert pg_answer(pg, query) == ("ok", [(1,), (2,)])
+
+
+@pytest.mark.backlog_fixed("RP-1685")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select s.a, count(*) from rp1106e e cross join (select 1 as a) s group by e.b",
+        "select s.a, max(e.a) from rp1106e e cross join (select 1 as a) s",
+    ],
+)
+def test_explain_refuses_an_ungrouped_one_row_column(query: str, pg: Any) -> None:
+    """EXPLAIN put the one-row subquery's constant in its column's place
+    before the query was checked, so it planned what PostgreSQL 15.20
+    refuses."""
+    _rp1106_tables(pg)
+    assert pg_answer(pg, "explain " + query) == (
+        "err",
+        "42803",
+        'column "s.a" must appear in the GROUP BY clause or be used in an aggregate function',
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1686")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select k.b, count(*) from rp1106e e join rp1106k k on k.a = e.a group by e.b",
+        "select k.b, count(*) from rp1106e e, rp1106k k where k.a = e.a group by e.b",
+        "select upper(k.b), count(*) from rp1106e e join rp1106k k on k.a = e.a group by e.b",
+        "select count(*) from rp1106e e join rp1106k k on k.a = e.a group by e.b having k.b = 'x'",
+    ],
+)
+def test_an_ungrouped_column_of_a_join_is_named_by_its_relation(query: str, pg: Any) -> None:
+    """The message named the join's internal source (`column
+    ".join.0.k.b"`); PostgreSQL 15.20 names the relation."""
+    _rp1106_tables(pg)
+    assert pg_answer(pg, query) == (
+        "err",
+        "42803",
+        'column "k.b" must appear in the GROUP BY clause or be used in an aggregate function',
+    )
+
+
+@pytest.mark.backlog("RP-1687")
+def test_a_joins_condition_is_analysed(pg: Any) -> None:
+    """PostgreSQL 15.20 (a private cluster) refuses each of these;
+    `secantusd-pg` returns every row of the outer side (RP-1687)."""
+    _rp1106_tables(pg)
+    answers = [
+        pg_answer(pg, "select e.b from rp1106e e left join " + join)
+        for join in (
+            "(select distinct a from rp1106k) s on s.nosuch = e.a",
+            "rp1106k k on k.a",
+        )
+    ]
+    answers.append(pg_answer(pg, "select e.b from rp1106e e natural left join (select 'x' as a) s"))
+    assert answers == [
+        ("err", "42703", "column s.nosuch does not exist"),
+        ("err", "42804", "argument of JOIN/ON must be type boolean, not type integer"),
+        ("err", "42804", "JOIN/USING types integer and text cannot be matched"),
+    ]

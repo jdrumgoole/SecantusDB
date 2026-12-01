@@ -3804,7 +3804,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (2026-11-27): what
-    # RP-1106 leaves -- a subquery distinct on its ON's columns
+    # the first part of RP-1106 left -- a subquery distinct on its ON's columns
     # (`query_is_distinct_for`), a NATURAL join, and a one-row subquery
     # under ON TRUE whose column the query reads.
     "a left join to a distinct subquery nothing reads is removed": (
@@ -3824,6 +3824,218 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         _REMOVABLE,
         "explain (costs off) select e.b, s.a from e left join (select 1 as a) s on true",
         ["Seq Scan on e"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): the rest
+    # of RP-1106, and what it leaves.
+    "a left join to a subquery distinct on all its on's columns is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select distinct a, b from k) s on "
+        "s.a = e.a and s.b = e.b",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a distinct on subquery is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select distinct on (a) a, b from e) "
+        "s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a grouped subquery is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select b, count(*) as n from k group "
+        "by b) s on s.b = e.b",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to an aggregate is removed whatever its on": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select max(a) as n from k) s on s.n "
+        "> e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a union is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select a from k union select a from "
+        "h) s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a subquery over a distinct one is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select a from (select distinct a "
+        "from k) d where a > 5) s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to an inlined distinct cte is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) with d as (select distinct a from k) select e.b from e left join "
+        "d on d.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a removed distinct join is priced as its outer side": (
+        "RP-1106",
+        _PULLED,
+        "explain select e.b from e left join (select distinct a from e) s on s.a = e.a",
+        [
+            "Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a star over a natural left join lists its columns": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose, costs off) select * from e natural left join k",
+        [
+            "Seq Scan on public.e",
+            "  Output: e.a, e.b",
+        ],
+    ),
+    "a star over a using join to a distinct subquery lists the merged column first": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose, costs off) select * from e left join (select distinct b from k) s "
+        "using (b)",
+        [
+            "Seq Scan on public.e",
+            "  Output: e.b, e.a",
+        ],
+    ),
+    "a natural left join over a natural join is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e natural join k natural left join u",
+        [
+            "Hash Join",
+            "  Hash Cond: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
+    "a natural full join reduced to a left join is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b from e natural full join k where e.a = 3",
+        [
+            "Seq Scan on e",
+            "  Filter: (a = 3)",
+        ],
+    ),
+    "a one-row subquery's column is output at the scan": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose) select e.b, s.a from e left join (select 1 as a) s on true",
+        [
+            "Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  Output: e.b, 1",
+        ],
+    ),
+    "a one-row subquery's star is its columns": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select * from e left join (select 1 as a) s on true",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a one-row subquery is removed under an on its column makes true": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b, s.a from e left join (select 1 as a) s on s.a = 1",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "two one-row subqueries a query reads are both removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (verbose) select e.b, s.a, t.a from e left join (select 1 as a) s on true "
+        "left join (select 2 as a) t on true",
+        [
+            "Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=11)",
+            "  Output: e.b, 1, 2",
+        ],
+    ),
+    "a one-row values list a query reads is removed": (
+        "RP-1106",
+        _PULLED,
+        "explain (costs off) select e.b, s.a from e left join (values (1)) s(a) on true",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a one-row subquery sorted on is removed": (
+        "RP-1688",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select 1 as a) s on true order by s.a",
+        [
+            "Sort",
+            "  Sort Key: (1)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a left join to a one-row subquery grouped on is removed": (
+        "RP-1688",
+        _PULLED,
+        "explain (costs off) select s.a, count(*) from e left join (select 1 as a) s on true "
+        "group by s.a",
+        [
+            "HashAggregate",
+            "  Group Key: 1",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a left join to a one-row subquery a where reads is removed": (
+        "RP-1688",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select 1 as a) s on true where s.a = e.a",
+        [
+            "Seq Scan on e",
+            "  Filter: (1 = a)",
+        ],
+    ),
+    "a left join to a distinct lateral subquery is removed": (
+        "RP-1689",
+        _PULLED,
+        "explain (costs off) select e.b from e left join lateral (select distinct k.a from k "
+        "where k.b = e.b) s on s.a = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a left join to a distinct set-returning call is removed": (
+        "RP-1689",
+        _PULLED,
+        "explain (costs off) select e.b from e left join (select distinct generate_series(1, "
+        "2) as g from k) s on s.g = e.a",
+        [
+            "Seq Scan on e",
+        ],
+    ),
+    "a cte named as the table it reads is inlined": (
+        "RP-1690",
+        _PULLED,
+        "explain (costs off) with k as (select * from k) select k.a from k",
+        [
+            "Seq Scan on k",
+        ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1060).
@@ -21700,6 +21912,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1106",
         "RP-1322",
         "RP-1325",
         "RP-1552",

@@ -41,7 +41,25 @@
 //! `relation_has_unique_index_for`). One with no FROM and no WHERE pulls
 //! up to an `RTE_RESULT`, a single row, and a LEFT JOIN to that is removed
 //! whatever its ON says (`remove_useless_result_rtes`), before any unique
-//! index is asked.
+//! index is asked. One whose ON folds to TRUE is an inner join, removed
+//! even when its columns are read: each is then its expression, evaluated
+//! at the scan (a PlaceHolderVar `remove_result_refs` moves there). That
+//! is done here for what the select list alone reads, of a join that is
+//! the whole FROM ([`read_one_row`]): a PlaceHolderVar is not folded, sorted on
+//! or matched to an index as its expression would be.
+//!
+//! A subquery that is not pulled up needs no index: its own DISTINCT,
+//! GROUP BY, aggregate or set operation proves its rows distinct on the
+//! columns the ON equates to the outer side's (`query_is_distinct_for`,
+//! [`distinct_query`]). A restriction to a constant does not count there,
+//! as `rel_is_distinct_for` takes none of a subquery's.
+//!
+//! A NATURAL join is judged as the USING join it is, and a `*` as the
+//! columns it lists ([`from_columns::resolved`]), so a `*` reads only the
+//! inner columns that are not merged.
+//!
+//! `remove_useless_result_rtes` runs once, before `remove_useless_joins`,
+//! so a join to one row that a removed join's ON read stays ([`after`]).
 //!
 //! `remove_rel_from_query` takes the removed relation out of the others'
 //! `attr_needed`, never a column out of their target lists: what the
@@ -59,7 +77,8 @@ use pg_query::protobuf::{ColumnRef, CommonTableExpr, JoinExpr, JoinType, Node, S
 /// `fixed`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinRemoval {
-    /// The inner table, as the catalog names it.
+    /// The inner table, as the catalog names it; empty for a subquery
+    /// distinct on what its ON equates, which is removed with no index.
     pub table: String,
     /// The inner table's columns the join's ON fixes: each equated to a
     /// column of the outer side or to a constant.
@@ -68,7 +87,22 @@ pub struct JoinRemoval {
     pub removed: Box<Statement>,
 }
 
+/// Why a join is removable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    /// Its inner side is one row (`remove_useless_result_rtes`).
+    OneRow,
+    /// Its inner side is a subquery distinct on what its ON equates
+    /// (`query_is_distinct_for`).
+    Distinct,
+    /// Its inner side is a table, if an index makes it unique.
+    Index,
+}
+
 thread_local! {
+    /// Whether `remove_useless_joins` has removed a join of the EXPLAIN
+    /// being planned.
+    static JOINS_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REMOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REMOVED_READS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -106,6 +140,15 @@ pub(crate) fn with_joins_removed<R>(reads: &[(String, String)], f: impl FnOnce()
     out
 }
 
+/// `f`, planned as a query a join was removed from by `proof`: once
+/// `remove_useless_joins` has removed one, none to one row goes.
+pub(crate) fn after<R>(proof: Proof, f: impl FnOnce() -> R) -> R {
+    let was = JOINS_PHASE.with(|p| p.replace(p.get() || proof != Proof::OneRow));
+    let out = f();
+    JOINS_PHASE.with(|p| p.set(was));
+    out
+}
+
 /// A removable LEFT JOIN of `query`: the inner table, the columns its ON
 /// fixes, and the query without it.
 pub(crate) struct Candidate {
@@ -114,9 +157,8 @@ pub(crate) struct Candidate {
     /// What its ON reads of its outer side ([`removed_reads`]).
     pub(crate) reads: Vec<(String, String)>,
     pub(crate) query: N,
-    /// Removed with no index asked: its inner side is one row
-    /// (`remove_useless_result_rtes`; `table` is empty).
-    pub(crate) always: bool,
+    /// Why; only [`Proof::Index`] asks an index, and names a `table`.
+    pub(crate) proof: Proof,
 }
 
 /// Every LEFT JOIN of `query`'s FROM that is removable if its inner table
@@ -135,6 +177,8 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
         return Vec::new();
     }
     let ctes = statement_ctes(s);
+    let cte_exprs: Vec<&CommonTableExpr> = ctes.iter().map(|(c, _)| *c).collect();
+    let s = &from_columns::resolved(s, &cte_exprs, lookup);
     // A join is removable as `reduce_outer_joins` leaves it: a FULL join
     // the WHERE or a join above reduces to a LEFT join is one (RP-1118).
     // The reduced kinds keep the tree's shape, so its joins are numbered
@@ -160,14 +204,20 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
             table,
             fixed,
             reads,
+            proof,
+            targets,
         }) = removable(&reduced, &joins, i, j, merged_reads_both, &ctes, lookup)
         else {
             continue;
         };
-        let always = table.is_none();
-        let table = table.unwrap_or_default();
+        if proof == Proof::OneRow && JOINS_PHASE.with(std::cell::Cell::get) {
+            continue;
+        }
         let keep_right = j.jointype == JoinType::JoinRight as i32;
-        let mut rewritten: SelectStmt = (**s).clone();
+        let mut rewritten: SelectStmt = s.clone();
+        if let Some(targets) = targets {
+            rewritten.target_list = targets;
+        }
         let mut seen = 0;
         for item in &mut rewritten.from_clause {
             if replace_join(item, i, keep_right, &mut seen) {
@@ -200,7 +250,7 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
             fixed,
             reads,
             query: N::SelectStmt(Box::new(rewritten)),
-            always,
+            proof,
         });
     }
     out
@@ -388,15 +438,26 @@ enum Pulled {
         restricted: Vec<String>,
     },
     /// No FROM and no WHERE: one row, an `RTE_RESULT` once pulled up; the
-    /// names of the columns it shows.
-    OneRow(Vec<String>),
+    /// columns it shows, each with its expression (`None` when that is
+    /// not one that reads nothing).
+    OneRow(Vec<(String, Option<Node>)>),
+    /// A subquery that stays one, distinct on some of its columns: each
+    /// column the inner side shows, with the subquery's column it is (by
+    /// position, `None` for an expression), the subquery's columns'
+    /// types, and the sets of them it is distinct on.
+    Distinct {
+        shown: Vec<(String, Option<usize>)>,
+        types: Vec<String>,
+        proofs: Vec<Vec<usize>>,
+    },
 }
 
 impl Pulled {
     fn names(&self) -> Vec<String> {
         match self {
             Pulled::Table { shown, .. } => shown.iter().map(|(n, _)| n.clone()).collect(),
-            Pulled::OneRow(names) => names.clone(),
+            Pulled::OneRow(cols) => cols.iter().map(|(n, _)| n.clone()).collect(),
+            Pulled::Distinct { shown, .. } => shown.iter().map(|(n, _)| n.clone()).collect(),
         }
     }
 
@@ -414,9 +475,16 @@ impl Pulled {
                     secantus_pgcatalog::Column::new(n, t, false)
                 })
                 .collect(),
-            Pulled::OneRow(names) => names
+            Pulled::OneRow(cols) => cols
                 .iter()
-                .map(|n| secantus_pgcatalog::Column::new(n, "unknown", false))
+                .map(|(n, _)| secantus_pgcatalog::Column::new(n, "unknown", false))
+                .collect(),
+            Pulled::Distinct { shown, types, .. } => shown
+                .iter()
+                .map(|(n, at)| {
+                    let t = at.map_or("unknown", |at| types[at].as_str());
+                    secantus_pgcatalog::Column::new(n, t, false)
+                })
                 .collect(),
         };
         TableDef::new(refname, columns)
@@ -439,7 +507,12 @@ impl Pulled {
             }
             Pulled::OneRow(cols) => {
                 for (col, name) in cols.iter_mut().zip(names) {
-                    *col = name.clone();
+                    col.0 = name.clone();
+                }
+            }
+            Pulled::Distinct { shown, .. } => {
+                for (col, name) in shown.iter_mut().zip(names) {
+                    col.0 = name.clone();
                 }
             }
         }
@@ -481,11 +554,6 @@ fn pulled_item(n: &Node, scope: &Scope<'_>, depth: usize) -> Option<(String, Pul
                 pulled_select(body, &inner, depth + 1)?
                     .renamed(&string_names(&cte.aliascolnames))?
             } else if crate::is_view(&rv.relname) {
-                // A security barrier view is not pulled up
-                // (`is_simple_subquery`).
-                if crate::is_security_barrier_view(&rv.relname) {
-                    return None;
-                }
                 let N::SelectStmt(body) = parse_one(&crate::view_definition(&rv.relname)?).ok()?
                 else {
                     return None;
@@ -496,11 +564,14 @@ fn pulled_item(n: &Node, scope: &Scope<'_>, depth: usize) -> Option<(String, Pul
                     nested: true,
                     lookup: scope.lookup,
                 };
-                pulled_select(&body, &inner, depth + 1)?
-            } else {
-                if !colnames.is_empty() {
-                    return None;
+                // A security barrier view is not pulled up
+                // (`is_simple_subquery`).
+                if crate::is_security_barrier_view(&rv.relname) {
+                    distinct_select(&body, &inner)?
+                } else {
+                    pulled_select(&body, &inner, depth + 1)?
                 }
+            } else {
                 // A parent with children reads them too, which its own
                 // indexes do not cover (`get_relation_info` gives an
                 // inheritance parent none).
@@ -577,12 +648,120 @@ fn volatile_call(f: &pg_query::protobuf::FuncCall) -> bool {
     })
 }
 
+/// The subquery `sub` pulled up, or left a subquery that proves its rows
+/// distinct. `None` for any other.
+fn pulled_select(sub: &SelectStmt, scope: &Scope<'_>, depth: usize) -> Option<Pulled> {
+    simple_select(sub, scope, depth).or_else(|| distinct_select(sub, scope))
+}
+
+/// A subquery that stays one, with what it is distinct on
+/// (`query_is_distinct_for`). A query that proves anything has a clause
+/// `is_simple_subquery` refuses, so it is never pulled up.
+fn distinct_select(sub: &SelectStmt, scope: &Scope<'_>) -> Option<Pulled> {
+    let mut ctes: Vec<&CommonTableExpr> = scope.ctes.iter().map(|(c, _)| *c).collect();
+    let own = sub.with_clause.as_ref();
+    ctes.extend(
+        own.iter()
+            .flat_map(|w| &w.ctes)
+            .filter_map(|c| match c.node.as_ref() {
+                Some(N::CommonTableExpr(c)) => Some(&**c),
+                _ => None,
+            }),
+    );
+    let item = derived(sub.clone());
+    let columns = crate::optype::from_item_columns(&item, &ctes, scope.lookup)?;
+    let types = output_types(sub, columns.len(), &ctes, scope.lookup)
+        .unwrap_or_else(|| columns.iter().map(|c| c.pg_type.clone()).collect());
+    let mut from = sub.from_clause.clone();
+    let inner = from_columns::of_from(&mut from, &ctes, scope.lookup);
+    let proofs = distinct_query::proofs(sub, columns.len(), inner.as_deref());
+    if proofs.is_empty() {
+        return None;
+    }
+    // Two columns are equal under an ON's collation only as they are under
+    // the subquery's when both are deterministic
+    // (`collations_agree_on_equality`); which collation each has is not
+    // told here, so with a nondeterministic one about none is compared.
+    let nondeterministic = crate::collation::user_collations()
+        .iter()
+        .any(|c| !c.deterministic);
+    Some(Pulled::Distinct {
+        shown: columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.clone(), Some(i)))
+            .collect(),
+        types: types
+            .into_iter()
+            .map(|t| {
+                if nondeterministic && crate::collation::collatable(&t) {
+                    String::new()
+                } else {
+                    t
+                }
+            })
+            .collect(),
+        proofs,
+    })
+}
+
+/// A set operation's `width` column types: its arms' common ones, empty
+/// where there is none or it cannot be told. `None` for any other query.
+fn output_types(
+    sub: &SelectStmt,
+    width: usize,
+    ctes: &[&CommonTableExpr],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<Vec<String>> {
+    if sub.op == pg_query::protobuf::SetOperation::SetopNone as i32 {
+        return None;
+    }
+    let arm = |arm: &SelectStmt| -> Option<Vec<String>> {
+        let types = output_types(arm, width, ctes, lookup).or_else(|| {
+            let columns = crate::optype::from_item_columns(&derived(arm.clone()), ctes, lookup)?;
+            Some(columns.into_iter().map(|c| c.pg_type).collect())
+        })?;
+        (types.len() == width).then_some(types)
+    };
+    let (l, r) = (arm(sub.larg.as_deref()?)?, arm(sub.rarg.as_deref()?)?);
+    Some(
+        l.iter()
+            .zip(&r)
+            .map(|(l, r)| {
+                if l.is_empty() || r.is_empty() {
+                    String::new()
+                } else {
+                    crate::optype::select_common(l, r).unwrap_or_default()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// `sub` as a FROM item.
+fn derived(sub: SelectStmt) -> Node {
+    Node {
+        node: Some(N::RangeSubselect(Box::new(
+            pg_query::protobuf::RangeSubselect {
+                lateral: false,
+                subquery: Some(Box::new(Node {
+                    node: Some(N::SelectStmt(Box::new(sub))),
+                })),
+                alias: Some(pg_query::protobuf::Alias {
+                    aliasname: "s".into(),
+                    colnames: Vec::new(),
+                }),
+            },
+        ))),
+    }
+}
+
 /// The subquery `sub` pulled up (`is_simple_subquery`, then
 /// `pull_up_simple_subquery`): a plain SELECT of one FROM item that pulls
 /// up in turn, or of none, whose select list has no aggregate, window
 /// function, set-returning or volatile call. `None` when it stays a
 /// subquery.
-fn pulled_select(sub: &SelectStmt, scope: &Scope<'_>, depth: usize) -> Option<Pulled> {
+fn simple_select(sub: &SelectStmt, scope: &Scope<'_>, depth: usize) -> Option<Pulled> {
     let plain = sub.op == pg_query::protobuf::SetOperation::SetopNone as i32
         && sub.with_clause.is_none()
         && sub.group_clause.is_empty()
@@ -593,17 +772,35 @@ fn pulled_select(sub: &SelectStmt, scope: &Scope<'_>, depth: usize) -> Option<Pu
         && sub.sort_clause.is_empty()
         && sub.window_clause.is_empty()
         && sub.locking_clause.is_empty()
-        && sub.into_clause.is_none()
-        && sub.values_lists.is_empty();
+        && sub.into_clause.is_none();
     if !plain {
         return None;
     }
+    // A VALUES list of one row is a SELECT of it with no FROM
+    // (`is_simple_values`, `pull_up_simple_values`).
+    let mut items: Vec<(String, &Node)> = Vec::new();
+    match sub.values_lists.as_slice() {
+        [] => {
+            for t in &sub.target_list {
+                let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+                    return None;
+                };
+                items.push((rt.name.clone(), rt.val.as_deref()?));
+            }
+        }
+        [row] => {
+            let Some(N::List(row)) = row.node.as_ref() else {
+                return None;
+            };
+            let names = (1..).map(|i| format!("column{i}"));
+            items.extend(names.zip(&row.items));
+        }
+        _ => return None,
+    }
+    // A WHERE that folds to TRUE is none.
+    let where_clause = sub.where_clause.as_deref().filter(|w| !folds_true(w));
     let mut targets = Vec::new();
-    for t in &sub.target_list {
-        let Some(N::ResTarget(rt)) = t.node.as_ref() else {
-            return None;
-        };
-        let val = rt.val.as_deref()?;
+    for (name, val) in items {
         // A sublink in the select list is left to the planner: its own
         // aggregates are not this level's.
         let refused = val
@@ -624,21 +821,21 @@ fn pulled_select(sub: &SelectStmt, scope: &Scope<'_>, depth: usize) -> Option<Pu
         if refused {
             return None;
         }
-        targets.push((rt.name.clone(), val));
+        targets.push((name, val));
     }
     match sub.from_clause.as_slice() {
         [] => {
-            if sub.where_clause.is_some() {
+            if where_clause.is_some() {
                 return None;
             }
-            let mut names = Vec::new();
+            let mut cols = Vec::new();
             for (name, val) in targets {
                 if is_star(val) {
                     return None;
                 }
-                names.push(output_name(&name, val));
+                cols.push((output_name(&name, val), one_row_expr(val)));
             }
-            Some(Pulled::OneRow(names))
+            Some(Pulled::OneRow(cols))
         }
         [item] => {
             let (refname, inner) = pulled_item(item, scope, depth)?;
@@ -675,20 +872,37 @@ fn pulled_select(sub: &SelectStmt, scope: &Scope<'_>, depth: usize) -> Option<Pu
                 outputs.push((output_name(&name, val), None));
             }
             match inner {
-                Pulled::OneRow(_) => {
-                    if sub.where_clause.is_some() {
+                Pulled::OneRow(cols) => {
+                    if where_clause.is_some() {
                         return None;
                     }
                     Some(Pulled::OneRow(
-                        outputs.into_iter().map(|(n, _)| n).collect(),
+                        outputs
+                            .into_iter()
+                            .map(|(n, i)| (n, i.and_then(|i| cols[i].1.clone())))
+                            .collect(),
                     ))
                 }
+                // Its WHERE restricts the subquery under it, which
+                // `rel_is_distinct_for` does not consider.
+                Pulled::Distinct {
+                    shown,
+                    types,
+                    proofs,
+                } => Some(Pulled::Distinct {
+                    shown: outputs
+                        .into_iter()
+                        .map(|(n, i)| (n, i.and_then(|i| shown[i].1)))
+                        .collect(),
+                    types,
+                    proofs,
+                }),
                 Pulled::Table {
                     def,
                     shown,
                     mut restricted,
                 } => {
-                    if let Some(w) = sub.where_clause.as_deref() {
+                    if let Some(w) = where_clause {
                         let mut conjuncts = Vec::new();
                         and_conjuncts(w, &mut conjuncts);
                         for c in conjuncts {
@@ -723,7 +937,7 @@ fn is_star(n: &Node) -> bool {
 
 /// The name a select-list item shows: its alias, else the name
 /// `FigureColname` gives it.
-fn output_name(alias: &str, val: &Node) -> String {
+pub(crate) fn output_name(alias: &str, val: &Node) -> String {
     if !alias.is_empty() {
         return alias.to_string();
     }
@@ -751,6 +965,58 @@ fn output_name(alias: &str, val: &Node) -> String {
         }
     }
     figure(val).unwrap_or_else(|| "?column?".into())
+}
+
+/// A one-row subquery's column as the query around it reads it: its
+/// expression, which reads nothing and (`simple_select`) is not volatile,
+/// an untyped literal being `text` (`resolveTargetListUnknowns`). `None`
+/// for one that reads a column or a parameter.
+fn one_row_expr(n: &Node) -> Option<Node> {
+    use pg_query::protobuf::a_const::Val;
+    if let Some(N::AConst(c)) = n.node.as_ref() {
+        if c.isnull || matches!(c.val, Some(Val::Sval(_))) {
+            return Some(Node {
+                node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                    arg: Some(Box::new(n.clone())),
+                    type_name: Some(pg_query::protobuf::TypeName {
+                        names: vec![Node {
+                            node: Some(N::String(pg_query::protobuf::String {
+                                sval: "text".into(),
+                            })),
+                        }],
+                        typemod: -1,
+                        location: -1,
+                        ..Default::default()
+                    }),
+                    location: -1,
+                }))),
+            });
+        }
+        return Some(n.clone());
+    }
+    let reads = |n: &N| {
+        matches!(n, N::ColumnRef(_) | N::ParamRef(_))
+            || n.nodes().into_iter().any(|(r, _, _, _)| {
+                matches!(
+                    r,
+                    pg_query::NodeRef::ColumnRef(_) | pg_query::NodeRef::ParamRef(_)
+                )
+            })
+    };
+    (!reads(n.node.as_ref()?)).then(|| n.clone())
+}
+
+/// Whether a qual folds to TRUE (`eval_const_expressions`), as no qual at
+/// all.
+fn folds_true(n: &Node) -> bool {
+    let mut n = n.clone();
+    const_quals::fold_calls(&mut n).is_ok()
+        && matches!(
+            const_quals::simplify_where(&n),
+            Ok(const_quals::Simplified::Constant(
+                const_quals::ConstQual::True
+            ))
+        )
 }
 
 /// The table column a pulled-up WHERE conjunct `col = constant` fixes:
@@ -823,18 +1089,34 @@ fn literal_type(c: &pg_query::protobuf::AConst) -> Option<String> {
 
 /// What [`removable`] finds of a join.
 struct Removable {
-    /// The inner table; `None` when its inner side is one row.
-    table: Option<String>,
+    /// The inner table; empty when its inner side is not one.
+    table: String,
     /// The table's columns the ON fixes ([`JoinRemoval::fixed`]).
     fixed: Vec<String>,
     /// What the ON reads of the outer side ([`removed_reads`]).
     reads: Vec<(String, String)>,
+    proof: Proof,
+    /// The select list without the inner side, when it read it
+    /// ([`read_one_row`]).
+    targets: Option<Vec<Node>>,
+}
+
+impl Removable {
+    /// A join to one row: its ON leaves nothing read.
+    fn one_row(targets: Option<Vec<Node>>) -> Self {
+        Removable {
+            table: String::new(),
+            fixed: Vec::new(),
+            reads: Vec::new(),
+            proof: Proof::OneRow,
+            targets,
+        }
+    }
 }
 
 /// Whether `j`, the `index`-th of `joins`, is a LEFT JOIN (or a RIGHT
-/// one, its sides swapped) that is removable: with no `table`, whatever
-/// any index says (its inner side is one row); with one, if that table is
-/// unique on `fixed`.
+/// one, its sides swapped) that is removable: as its [`Proof`] says, and
+/// by an index if its table is unique on `fixed`.
 /// `merged_reads_both` when the join was written FULL: its USING columns
 /// then read the inner side too.
 fn removable(
@@ -893,45 +1175,94 @@ fn removable(
     // A USING column the outer side's alone, unless the join was written
     // FULL: then it is `COALESCE` of both sides.
     let outer_using: &[String] = if merged_reads_both { &[] } else { &using };
-    if probe.nodes().into_iter().any(|(r, _, _, _)| match r {
-        pg_query::NodeRef::ColumnRef(c) => may_read(c, &refname, &def, outer_using),
-        _ => false,
-    }) {
+    let read_by = |n: &N| {
+        n.nodes().into_iter().any(|(r, _, _, _)| match r {
+            pg_query::NodeRef::ColumnRef(c) => may_read(c, &refname, &def, outer_using),
+            _ => false,
+        })
+    };
+    // A column its ON names that a one-row or derived inner side does not
+    // show is the statement's error (42703), which planning it without
+    // the join would not raise. A table's may be a system column.
+    if !matches!(pulled, Pulled::Table { .. })
+        && j.quals
+            .as_deref()
+            .and_then(|q| q.node.as_ref())
+            .is_some_and(|q| {
+                q.nodes().into_iter().any(|(r, _, _, _)| match r {
+                    pg_query::NodeRef::ColumnRef(c) => matches!(
+                        parts(c).as_deref(),
+                        Some([Some(q), Some(col)]) if *q == refname && !has_column(&def, col)
+                    ),
+                    _ => false,
+                })
+            })
+    {
         return None;
+    }
+    if read_by(&probe) {
+        let Pulled::OneRow(cols) = &pulled else {
+            return None;
+        };
+        let targets = read_one_row(s, j, &refname, cols)?;
+        let N::SelectStmt(mut rest) = probe else {
+            return None;
+        };
+        rest.target_list = targets.clone();
+        return (!read_by(&N::SelectStmt(rest))).then(|| Removable::one_row(Some(targets)));
     }
     let (base, shown, restricted) = match pulled {
         // `remove_useless_result_rtes`: nothing reads a row that is always
         // there, so the join returns each outer row once.
-        Pulled::OneRow(_) => {
-            return Some(Removable {
-                table: None,
-                fixed: Vec::new(),
-                reads: Vec::new(),
-            })
-        }
+        Pulled::OneRow(_) => return Some(Removable::one_row(None)),
         Pulled::Table {
             def,
             shown,
             restricted,
-        } => (def, shown, restricted),
+        } => (Base::Table(def), shown, restricted),
+        // The subquery's columns, numbered, stand for a table's.
+        Pulled::Distinct {
+            shown,
+            types,
+            proofs,
+        } => {
+            let columns = types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| secantus_pgcatalog::Column::new(&i.to_string(), t, false))
+                .collect();
+            let shown = shown
+                .into_iter()
+                .map(|(n, at)| (n, at.map(|at| at.to_string())))
+                .collect();
+            let def = Box::new(TableDef::new(&refname, columns));
+            (Base::Subquery(def, proofs), shown, Vec::new())
+        }
     };
+    let (Base::Table(base_def) | Base::Subquery(base_def, _)) = &base;
     // The table's column an inner column the query reads is, and its type.
     let base_column = |inner: &str| -> Option<&Column> {
         let b = shown.iter().find(|(n, _)| n == inner)?.1.as_deref()?;
-        column(&base, b)
+        column(base_def, b)
     };
     let mut outer = Vec::new();
     let outer_complete = outer_rels(larg, &cte_names, lookup, &mut outer).is_some();
+    let cte_exprs: Vec<&CommonTableExpr> = ctes.iter().map(|(c, _)| *c).collect();
+    let outer_shown = from_columns::of_item(&mut larg.clone(), &cte_exprs, lookup);
     let mut fixed: Vec<String> = restricted;
     for u in &using {
         let Some(inner) = base_column(u) else {
             continue;
         };
-        let mut hits = outer.iter().filter_map(|r| column(&r.def, u));
-        if let (Some(o), None, true) = (hits.next(), hits.next(), outer_complete) {
-            if compatible(&o.pg_type, &inner.pg_type) && !fixed.contains(&inner.name) {
-                fixed.push(inner.name.clone());
-            }
+        // The outer side's one column of that name, a join's merged one
+        // included.
+        let outer_type = outer_shown
+            .as_deref()
+            .and_then(|o| from_columns::named(o, u));
+        if outer_type.is_some_and(|o| compatible(&o.pg_type, &inner.pg_type))
+            && !fixed.contains(&inner.name)
+        {
+            fixed.push(inner.name.clone());
         }
     }
     let mut conjuncts = Vec::new();
@@ -960,6 +1291,18 @@ fn removable(
                 larg,
                 lookup,
             };
+            // An equality to a constant restricts the inner side alone: it
+            // is no join clause, and only a table's uniqueness takes it.
+            let joins = matches!(base, Base::Table(_))
+                || other.node.as_ref().is_some_and(|n| {
+                    n.nodes()
+                        .iter()
+                        .any(|(r, _, _, _)| matches!(r, pg_query::NodeRef::ColumnRef(_)))
+                        || matches!(n, N::ColumnRef(_))
+                });
+            if !joins {
+                break;
+            }
             if let (Some(t), Some(b)) = (other_type(other, &side), base_column(&col.name)) {
                 if compatible(&t, &b.pg_type) && !fixed.contains(&b.name) {
                     fixed.push(b.name.clone());
@@ -968,15 +1311,176 @@ fn removable(
             break;
         }
     }
-    if fixed.is_empty() {
-        return None;
+    let (table, proof) = match &base {
+        Base::Table(_) if fixed.is_empty() => return None,
+        Base::Table(def) => (def.name.clone(), Proof::Index),
+        Base::Subquery(_, proofs) => {
+            let distinct = proofs
+                .iter()
+                .any(|p| p.iter().all(|at| fixed.contains(&at.to_string())));
+            if !distinct {
+                return None;
+            }
+            (String::new(), Proof::Distinct)
+        }
+    };
+    let mut reads = outer_reads(j, &using, &refname, &def, &outer, outer_complete);
+    // A merged column of the outer side's is the column it reads.
+    for u in &using {
+        let source = outer_shown
+            .as_deref()
+            .and_then(|o| from_columns::named(o, u))
+            .and_then(|c| c.source.clone());
+        if let Some(source) = source.filter(|s| !reads.contains(s)) {
+            reads.push(source);
+        }
     }
-    let reads = outer_reads(j, &using, &refname, &def, &outer, outer_complete);
     Some(Removable {
-        table: Some(base.name.clone()),
+        table,
         fixed,
         reads,
+        proof,
+        targets: None,
     })
+}
+
+/// What a join's inner side is once pulled up: a table, or a subquery (its
+/// columns named by position) and the sets of them it is distinct on.
+enum Base {
+    Table(Box<TableDef>),
+    Subquery(Box<TableDef>, Vec<Vec<usize>>),
+}
+
+/// The select list of `s` with the columns of `j`'s one-row inner side
+/// `refname` as their constants, when `j` is ON TRUE: then it is an inner
+/// join to a row that is always there, and `remove_result_refs` evaluates
+/// them at the outer side. `None` when its ON does not fold to TRUE, or
+/// where a constant would not plan as the PlaceHolderVar it is: under
+/// anything but a plain SELECT whose whole FROM is `j`, in a window or
+/// ordered call, or for an ORDER BY item that names such a column. (A reference
+/// anywhere else is left for the caller to find.)
+fn read_one_row(
+    s: &SelectStmt,
+    j: &JoinExpr,
+    refname: &str,
+    cols: &[(String, Option<Node>)],
+) -> Option<Vec<Node>> {
+    let [from] = s.from_clause.as_slice() else {
+        return None;
+    };
+    // `j` is the whole FROM, so nothing above it reads the PlaceHolderVar.
+    let whole = matches!(from.node.as_ref(), Some(N::JoinExpr(top)) if **top == *j);
+    if !whole
+        || !j.using_clause.is_empty()
+        || !s.group_clause.is_empty()
+        || !s.distinct_clause.is_empty()
+        || !s.window_clause.is_empty()
+        || s.having_clause.is_some()
+        || distinct_query::has_aggregate(s)
+    {
+        return None;
+    }
+    // Whether each reference to the inner side was a constant column.
+    let substitute = |n: &mut Node| -> Option<bool> {
+        let (mut ok, mut changed) = (true, false);
+        walk_expr(n, &mut |x| {
+            let Some(N::ColumnRef(c)) = x.node.as_ref() else {
+                return Ok(());
+            };
+            let name = match parts(c).as_deref() {
+                Some([Some(q), Some(name)]) if *q == refname => name.to_string(),
+                Some([Some(name)]) if cols.iter().any(|(n, _)| n == name) => name.to_string(),
+                _ => return Ok(()),
+            };
+            let mut hits = cols.iter().filter(|(n, _)| *n == name);
+            match (hits.next(), hits.next()) {
+                (Some((_, Some(constant))), None) => {
+                    *x = constant.clone();
+                    changed = true;
+                }
+                _ => ok = false,
+            }
+            Ok(())
+        })
+        .ok()?;
+        ok.then_some(changed)
+    };
+    let mut on = j.quals.as_deref()?.clone();
+    substitute(&mut on)?;
+    if !folds_true(&on) {
+        return None;
+    }
+    let mut targets = Vec::new();
+    // The output columns that read it, by position and name.
+    let mut read: Vec<(usize, String)> = Vec::new();
+    for t in &s.target_list {
+        let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+            return None;
+        };
+        let val = rt.val.as_deref()?;
+        // `s.*` is its columns.
+        if from_columns::star_of(val) == Some(Some(refname)) {
+            for (name, constant) in cols {
+                read.push((targets.len() + 1, name.clone()));
+                targets.push(target(name, constant.clone()?));
+            }
+            continue;
+        }
+        let mut val = val.clone();
+        let name = output_name(&rt.name, &val);
+        if !substitute(&mut val)? {
+            targets.push(t.clone());
+            continue;
+        }
+        let ordered = val.node.as_ref()?.nodes().iter().any(|(n, _, _, _)| {
+            matches!(n, pg_query::NodeRef::FuncCall(f)
+                if f.over.is_some() || !f.agg_order.is_empty() || crate::srf_place::is_srf(f))
+        });
+        if ordered {
+            return None;
+        }
+        read.push((targets.len() + 1, name.clone()));
+        targets.push(target(&name, val));
+    }
+    // A star of another relation moves the positions after it.
+    let moved = targets.iter().any(|t| {
+        matches!(t.node.as_ref(), Some(N::ResTarget(rt))
+            if rt.val.as_deref().and_then(from_columns::star_of).is_some())
+    });
+    for item in &s.sort_clause {
+        let Some(N::SortBy(sb)) = item.node.as_ref() else {
+            return None;
+        };
+        let key = sb.node.as_deref()?;
+        let named = from_columns::bare_name(key);
+        let position = match key.node.as_ref()? {
+            N::AConst(c) => match c.val.as_ref()? {
+                pg_query::protobuf::a_const::Val::Ival(i) => usize::try_from(i.ival).ok(),
+                _ => return None,
+            },
+            _ => None,
+        };
+        if (moved && position.is_some())
+            || read
+                .iter()
+                .any(|(at, name)| Some(*at) == position || named == Some(name))
+        {
+            return None;
+        }
+    }
+    Some(targets)
+}
+
+/// A select-list item named `name`.
+fn target(name: &str, val: Node) -> Node {
+    Node {
+        node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+            name: name.into(),
+            val: Some(Box::new(val)),
+            location: -1,
+            ..Default::default()
+        }))),
+    }
 }
 
 /// What the ON of `j`, whose inner side is `refname`, reads of its outer
@@ -1207,7 +1711,11 @@ fn other_type(n: &Node, side: &Side<'_>) -> Option<String> {
 
 /// Whether an equality of a `other` operand with an inner column of type
 /// `inner` is one of the inner column's B-tree operator family: the same
-/// type, an untyped literal, or a type of the same cross-type family.
+/// type, an untyped literal, a type of the same cross-type family, or one
+/// the operator chosen (`oper`) coerces to the inner column's, which is
+/// then compared as it is: an integer to `numeric`, and an integer or a
+/// `numeric` to `float8`. (An inner `real` is compared as `float8` then,
+/// by an operator of its own family, but that is `float84eq`.)
 fn compatible(other: &str, inner: &str) -> bool {
     let family = |t: &str| match t {
         "int2" | "int4" | "int8" => 1,
@@ -1215,7 +1723,15 @@ fn compatible(other: &str, inner: &str) -> bool {
         "text" | "varchar" => 3,
         _ => 0,
     };
-    other == "unknown" || other == inner || (family(other) != 0 && family(other) == family(inner))
+    let coerced = match inner {
+        "numeric" => family(other) == 1,
+        "float8" | "float4" => family(other) == 1 || other == "numeric",
+        _ => false,
+    };
+    other == "unknown"
+        || other == inner
+        || (family(other) != 0 && family(other) == family(inner))
+        || coerced
 }
 
 #[cfg(test)]
@@ -1292,6 +1808,17 @@ mod rp1060_join_removal {
             removals("select e.b from e left join k on e.a + 1 = k.a"),
             one("k", &["a"], removed)
         );
+        // An integer is cast to the inner numeric, whose index then serves
+        // (PostgreSQL 15.20, RP-1106).
+        assert_eq!(
+            removals("select e.b from e left join n on e.a = n.a"),
+            one("n", &["a"], removed)
+        );
+        // Its ON may read a system column of it.
+        assert_eq!(
+            removals("select e.b from e left join k on e.a = k.a and k.ctid is not null"),
+            one("k", &["a"], removed)
+        );
         assert_eq!(
             removals("select a from e left join k using (a)"),
             one("k", &["a"], "SELECT a FROM e")
@@ -1316,8 +1843,8 @@ mod rp1060_join_removal {
             "select e.b from e left join k on e.a < k.a",
             "select e.b from e left join k on k.a = e.a + k.a",
             "select e.b from e left join k on (random() * 10)::int = k.a",
-            // A numeric equality casts the inner column.
-            "select e.b from e left join n on e.a = n.a",
+            // A float8 equality casts the inner numeric.
+            "select e.b from e left join n on e.a::float8 = n.a",
             "select e.b from e left join k on k.a = 3.5",
             "select e.b from e left join k on e.a = k.a for update",
         ] {
@@ -1348,7 +1875,7 @@ mod rp1060_join_removal {
         };
         candidates(&q, &lookup)
             .into_iter()
-            .map(|c| c.always)
+            .map(|c| c.proof == Proof::OneRow)
             .collect()
     }
 
@@ -1402,8 +1929,6 @@ mod rp1060_join_removal {
             "select e.b from e left join (select a + 1 as a from k) s on s.a = e.a",
             "select e.b from e left join (select * from k limit 5) s on s.a = e.a",
             "select e.b from e left join (select * from k order by a) s on s.a = e.a",
-            "select e.b from e left join (select distinct a from k) s on s.a = e.a",
-            "select e.b from e left join (select max(a) as a from k) s on s.a = e.a",
             "select e.b from e left join (select random() as a) s on s.a = e.a",
             "select e.b from e left join (select generate_series(1, 2) as a) s on s.a = e.a",
             "select e.b from e left join (select 1 as a where false) s on s.a = e.a",
@@ -1493,6 +2018,174 @@ mod rp1060_join_removal {
         ] {
             assert_eq!(removals(sql), Vec::new(), "{sql}");
         }
+    }
+
+    /// Each candidate's proof and the query without it.
+    fn proved(sql: &str) -> Vec<(Proof, String)> {
+        let lookup = |name: &str| -> Option<TableDef> {
+            let cols: &[(&str, &str)] = match name {
+                "e" | "k" => &[("a", "int4"), ("b", "text")],
+                "c1" => &[("a", "int4"), ("b", "text"), ("c", "text")],
+                "kc" => &[("a", "int4"), ("c", "text")],
+                "h" => &[("a", "int8"), ("b", "text")],
+                _ => return None,
+            };
+            let column = |(c, t): &(&str, &str)| secantus_pgcatalog::Column::new(c, t, false);
+            Some(TableDef::new(name, cols.iter().map(column).collect()))
+        };
+        let tree = pg_query::parse(sql).unwrap();
+        let stmt = tree.protobuf.stmts[0].stmt.as_ref().unwrap();
+        candidates(stmt.node.as_ref().unwrap(), &lookup)
+            .into_iter()
+            .map(|c| {
+                let query = Node {
+                    node: Some(c.query),
+                };
+                (c.proof, query.deparse().unwrap())
+            })
+            .collect()
+    }
+
+    /// A subquery distinct on the columns its ON equates to the outer
+    /// side's needs no index (`query_is_distinct_for`, RP-1106;
+    /// PostgreSQL 15.20).
+    #[test]
+    fn a_subquery_distinct_on_its_on_is_removed() {
+        for sub in [
+            "(select distinct a from k) s on s.a = e.a",
+            "(select distinct a from k limit 5) s on s.a = e.a",
+            "(select distinct a, b from k) s on s.a = e.a and s.b = e.b",
+            "(select distinct * from k) s on s.a = e.a and s.b = e.b",
+            "(select distinct on (a) a, b from k) s on s.a = e.a",
+            "(select distinct on (1) a, b from k) s on s.a = e.a",
+            // DISTINCT ON reads an output name first.
+            "(select distinct on (b) a as b, b as c from k) s on s.b = e.a",
+            "(select k.a from k group by a) s on s.a = e.a",
+            "(select a, b from k group by (a, b)) s on s.a = e.a and s.b = e.b",
+            "(select a % 3 as m from k group by m) s on s.m = e.a",
+            "(select max(a) as n from k) s on s.n > e.a",
+            "(select count(*) as n from k group by (), ()) s on true",
+            "(select 1 as n from k having true) s on s.n = e.a",
+            "(select a from k union select a from h) s on s.a = e.a",
+            "(select a from (select distinct a from k) d where a > 5) s on s.a = e.a",
+        ] {
+            assert_eq!(
+                proved(&format!("select e.b from e left join {sub}")),
+                vec![(Proof::Distinct, "SELECT e.b FROM e".to_string())],
+                "{sub}"
+            );
+        }
+        for sub in [
+            "(select distinct a, b from k) s on s.a = e.a",
+            // A restriction to a constant is not a join clause.
+            "(select distinct a, b from k) s on s.a = e.a and s.b = 'v1'",
+            "(select distinct a from k) s on s.a + 0 = e.a",
+            "(select distinct a from k) s on s.a > e.a",
+            "(select distinct a from k) s on s.nosuch = e.a",
+            "(select distinct on (a) a, generate_series(1, 2) as g from k) s on s.a = e.a",
+            "(select distinct on (a, b) a from k) s on s.a = e.a",
+            // GROUP BY reads a FROM column first.
+            "(select a as b from k group by b, a) s on s.b = e.a",
+            "(select b, generate_series(1, 2) from k group by b) s on s.b = e.b",
+            "(select a from k group by rollup (a)) s on s.a = e.a",
+            "(select count(*) as n from k group by grouping sets (())) s on s.n = e.a",
+            "(select a from k union all select a from h) s on s.a = e.a",
+            "(select a from k union select a from k union all select a from h) s on s.a = e.a",
+        ] {
+            let sql = format!("select e.b from e left join {sub}");
+            assert_eq!(proved(&sql), Vec::new(), "{sql}");
+        }
+    }
+
+    /// A NATURAL join is the USING join of the columns both sides show,
+    /// and a `*` reads the inner side's only when it lists one of them
+    /// (RP-1106).
+    #[test]
+    fn a_natural_join_is_judged_as_the_using_join_it_is() {
+        for (sql, removed) in [
+            ("select e.b from e natural left join k", "SELECT e.b FROM e"),
+            (
+                "select * from c1 natural left join kc",
+                "SELECT c1.a, c1.c, c1.b FROM c1",
+            ),
+            (
+                "select e.b from e natural join k natural left join kc",
+                "SELECT e.b FROM e JOIN k USING (a, b)",
+            ),
+            (
+                "select e.b from e natural left join kc as k2(a, r)",
+                "SELECT e.b FROM e",
+            ),
+        ] {
+            let last = proved(sql).pop();
+            assert_eq!(last, Some((Proof::Index, removed.to_string())), "{sql}");
+        }
+        for sql in [
+            "select * from e natural left join kc",
+            "select k.b from e natural left join k",
+            // No column in common: no equality, so nothing is proved.
+            "select e.b from e natural left join kc as k2(q, r)",
+            // No type in common is PostgreSQL's 42804.
+            "select e.b from e natural left join (select 'x' as a) s",
+        ] {
+            assert_eq!(proved(sql), Vec::new(), "{sql}");
+        }
+    }
+
+    /// Under an ON that folds to TRUE a one-row subquery's columns are
+    /// their expressions, where only the select list reads them
+    /// (`remove_useless_results_recurse`, RP-1106).
+    #[test]
+    fn a_one_row_subquery_on_true_is_its_expressions() {
+        for (sql, removed) in [
+            (
+                "select e.b, s.a from e left join (select 1 as a) s on true",
+                "SELECT e.b, 1 AS a FROM e",
+            ),
+            (
+                "select e.b, s.a + 1 from e left join (select 1 as a) s on s.a = 1",
+                "SELECT e.b, 1 + 1 AS \"?column?\" FROM e",
+            ),
+            (
+                "select * from e left join (values (1)) s(x) on true",
+                "SELECT e.a, e.b, 1 AS x FROM e",
+            ),
+            (
+                "select s.*, e.b from (select 'q' as a) s right join e on true order by e.b",
+                "SELECT 'q'::text AS a, e.b FROM e ORDER BY e.b",
+            ),
+        ] {
+            assert_eq!(
+                proved(sql),
+                vec![(Proof::OneRow, removed.to_string())],
+                "{sql}"
+            );
+        }
+        for sql in [
+            "select e.b, s.a from e left join (select 1 as a) s on s.a = e.a",
+            "select e.b, s.a from e left join (select 1 as a) s on false",
+            "select e.b, s.a from e left join (select random() as a) s on true",
+            "select e.b, s from e left join (select 1 as a) s on true",
+            "select e.b, s.a from e left join (select 1 as a) s on true order by 2",
+            "select e.b, s.a as x from e left join (select 1 as a) s on true order by x",
+            "select distinct s.a from e left join (select 1 as a) s on true",
+            "select s.a, count(*) from e left join (select 1 as a) s on true group by e.b",
+            "select e.b, (select s.a) from e left join (select 1 as a) s on true",
+            "select e.b, s.a from e left join (select 1 as a) s on true join k on k.a = e.a",
+        ] {
+            assert_eq!(proved(sql), Vec::new(), "{sql}");
+        }
+    }
+
+    /// `remove_useless_result_rtes` runs before `remove_useless_joins`:
+    /// once that has removed a join, one to a single row stays.
+    #[test]
+    fn no_join_to_one_row_goes_after_another_join() {
+        let sql = "select e.b from e left join (select 1 as x) o on o.x = e.a";
+        assert_eq!(proved(sql).len(), 1);
+        assert_eq!(after(Proof::OneRow, || proved(sql)).len(), 1);
+        assert_eq!(after(Proof::Distinct, || proved(sql)), Vec::new());
+        assert_eq!(after(Proof::Index, || proved(sql)), Vec::new());
     }
 
     /// What each candidate's ON reads of its outer side.
