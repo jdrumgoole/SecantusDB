@@ -367,6 +367,11 @@ fn outer_rels(
             outer_rels(j.larg.as_deref()?, ctes, lookup, out)?;
             outer_rels(j.rarg.as_deref()?, ctes, lookup, out)
         }
+        // A table a pulled-up subquery filters is that table (RP-1328).
+        N::RangeSubselect(_) => {
+            let (item, _, _) = subquery_pullup::filtered_relation(n, lookup)?;
+            outer_rels(&item, ctes, lookup, out)
+        }
         _ => None,
     }
 }
@@ -1170,6 +1175,11 @@ fn removable(
         with.ctes.retain(
             |c| !matches!(c.node.as_ref(), Some(N::CommonTableExpr(c)) if c.ctename == rv.relname),
         );
+    }
+    // A table filtered below its join reads only its own columns, `*`
+    // included (RP-1328).
+    if let Some((plain, _)) = subquery_pullup::filtered_relations(&probe, lookup) {
+        probe = plain;
     }
     let probe = N::SelectStmt(Box::new(probe));
     // A USING column the outer side's alone, unless the join was written

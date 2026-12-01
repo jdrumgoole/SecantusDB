@@ -13443,6 +13443,13 @@ fn plan_explain_statement(
                 // printed as parse analysis writes them (RP-1167).
                 let using_on = using_on::using_as_on(s, lookup);
                 let s = using_on.as_ref().unwrap_or(s);
+                // A FULL join's side filtered below it prints as its table,
+                // the filter on its scan (RP-1328).
+                let filtered = subquery_pullup::filtered_relations(s, lookup);
+                let (s, mut scan_pushed) = match filtered.as_ref() {
+                    Some((plain, pushed)) => (plain, pushed.clone()),
+                    None => (s, Vec::new()),
+                };
                 // A constant TRUE ON conjunct is folded away (RP-394), and an
                 // inner join's one-table ON conjunct is printed on its table's
                 // scan, as the planner runs it (RP-391).
@@ -13492,8 +13499,9 @@ fn plan_explain_statement(
                 }
                 // Those go first: `deconstruct_jointree` distributes a join's
                 // own quals before the WHERE's.
-                if joined && !nullable_pushed.is_empty() {
-                    let mut first = nullable_side_scan_quals(nullable_pushed, &cat);
+                scan_pushed.extend_from_slice(nullable_pushed);
+                if joined && !scan_pushed.is_empty() {
+                    let mut first = nullable_side_scan_quals(&scan_pushed, &cat);
                     first.append(&mut options.join_where);
                     options.join_where = first;
                     ruleutils::order_merged_scan_quals(&mut options.join_where);
