@@ -194,8 +194,13 @@ fn untested(node: &Node) -> Node {
             keeps_metadata: *keeps_metadata,
             input: Box::new(untested(input)),
         },
-        Node::SortMerge { pattern, inputs } => Node::SortMerge {
+        Node::SortMerge {
+            pattern,
+            dedup,
+            inputs,
+        } => Node::SortMerge {
             pattern: pattern.clone(),
+            dedup: *dedup,
             inputs: inputs.iter().map(untested).collect(),
         },
         other => other.clone(),

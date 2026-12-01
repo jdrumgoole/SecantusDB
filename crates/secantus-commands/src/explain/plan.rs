@@ -1463,6 +1463,7 @@ fn explode(u: &IndexUse, sort: &Document, parts: &[Document]) -> Option<Node> {
             .collect();
         return Some(Node::SortMerge {
             pattern: sort.clone(),
+            dedup: u.index.is_multikey(),
             inputs,
         });
     }
@@ -1976,6 +1977,7 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
     }
     Some(Node::SortMerge {
         pattern: sort.clone(),
+        dedup: true,
         inputs: merged,
     })
 }

@@ -1023,16 +1023,18 @@ These are explicit non-goals. Don't add them without a reason.
       (RM-918).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_geo_near_of_a_time_series_collection_needs_its_key
       Backlog-ID: RM-1045
-- [ ] **A SORT_MERGE of an `$or`'s branches counts no duplicates tested.**
-      mongod 8.2.11's tests every result it merges for an `$or`, over plain
-      indexes too (`dupsTested: 35, dupsDropped: 5`); this server says 0 and
-      0, in `explain`'s `executionStats` and a profile entry's `execStats`,
-      a write's included. `stream::Merge` and `trial.rs` take the flag from
-      whether a child reads a multikey index, which is right for the scans
-      mongod explodes an `$in` into (0 and 0 there) and not for an `$or`:
-      the plan's `SortMerge` does not say which it is. Measured 2026-11-30.
-      Backlog-ID: RM-913
-      Verify: tests/backlog/test_rm_355_364.py::test_a_sort_merge_of_an_or_tests_for_duplicates
+- [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
+      mongod 8.2.11 explodes each branch's scan that needs it and merges
+      them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`
+      sorted on `b` over `a_1_b_1` and `c_1_b_1`. This server plans an `OR`
+      under a blocking `SORT`: `plan::merge_branches` gives up on a branch
+      whose scan does not give the sort itself, and `plan::explode` is asked
+      of a single scan only. Open to measure when building it: the cap of
+      200 scans across branches, a branch's FETCH filter over each of its
+      scans, and the order the scans are merged in. Found 2026-12-01
+      (RM-913).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm913.py::test_an_in_branch_of_an_or_is_exploded_for_the_sort
+      Backlog-ID: RM-1059
 - [ ] **A write's `Slow query` lines say how its plan was chosen in the
       wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
       `fromPlanCache` on the WRITE line of a contested update or delete and

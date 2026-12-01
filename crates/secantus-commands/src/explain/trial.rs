@@ -181,16 +181,6 @@ impl<'a> Stage<'a> {
         out
     }
 
-    /// Whether the stage reads a multikey index through its inputs, as
-    /// mongod's merge stages ask before deduplicating.
-    fn multikey(&self) -> bool {
-        match self.node {
-            Node::IxScan(ix) => ix.index.is_multikey(),
-            Node::Fetch { .. } | Node::Skip(..) => self.inputs[0].multikey(),
-            _ => false,
-        }
-    }
-
     /// `PlanStage::isEOF()`, which the score reads: a stage that passes
     /// documents along is done when its input is, a limit when it has
     /// handed over its documents, a merge when no child has any left.
@@ -438,7 +428,7 @@ impl<'a> Stage<'a> {
             // `MergeSortStage::doWork`: a child with no head is worked; else
             // the least head is handed over and its child goes to the back
             // of the line.
-            Node::SortMerge { pattern, .. } => {
+            Node::SortMerge { pattern, dedup, .. } => {
                 let mut queue = self
                     .queue
                     .take()
@@ -448,16 +438,13 @@ impl<'a> Stage<'a> {
                 } else if let Some(&child) = queue.front() {
                     match self.inputs[child].work(env) {
                         Work::Advanced(row) => {
-                            // `MergeSortStage` tests for a repeat only when a
-                            // child reads a multikey index (`_dedup`).
-                            let dedup = self.inputs.iter().any(Stage::multikey);
-                            if dedup {
+                            if *dedup {
                                 bump(&mut self.extra, "dupsTested");
                             }
                             if self.seen.insert(row) {
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
-                            } else if dedup {
+                            } else if *dedup {
                                 bump(&mut self.extra, "dupsDropped");
                             }
                         }
