@@ -1043,7 +1043,9 @@ fn time_series(
     else {
         return Ok(None);
     };
-    scan.run_in_sbe(sbe);
+    scan.run_in_sbe(crate::explain::time_series_in_sbe(
+        storage, ask.db, ask.coll, &hoisted, sbe,
+    ));
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
     // (a hint, `{$natural: 1}` among them, settles the access: RM-363)
@@ -1161,14 +1163,14 @@ fn time_series(
 }
 
 /// The first segment of dotted path `p`.
-fn root(p: &str) -> &str {
+pub(crate) fn root(p: &str) -> &str {
     p.split('.').next().unwrap_or(p)
 }
 
 /// Push the field paths `filter` names onto `out`, through `$and`, `$or`
 /// and `$nor`. False when it holds an operator that names fields some
 /// other way (`$expr`, `$where`, `$text`, ...), so no path list is sure.
-fn filter_paths(filter: &Document, out: &mut Vec<String>) -> bool {
+pub(crate) fn filter_paths(filter: &Document, out: &mut Vec<String>) -> bool {
     for (k, v) in filter {
         match k.as_str() {
             "$and" | "$or" | "$nor" => {
@@ -1467,7 +1469,7 @@ struct AggStream {
     per_bucket: bool,
 }
 
-fn stage_name(s: &Bson) -> &str {
+pub(crate) fn stage_name(s: &Bson) -> &str {
     s.as_document()
         .and_then(|d| d.keys().next())
         .map_or("", String::as_str)

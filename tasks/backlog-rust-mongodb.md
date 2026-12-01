@@ -945,13 +945,21 @@ These are explicit non-goals. Don't add them without a reason.
       and a read's error has its executor's prefix. Measured 2026-11-30.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_that_fails_in_the_trial_fails_a_write_of_one
       Backlog-ID: RM-937
-- [ ] **A time-series `$group`'s log line names the wrong plan and engine.** mongod
-      8.2.11 runs one after a `$limit`, `$skip` or most `$sort`s in the
-      classic engine; this server's line and profile entry say `sbe`, for
-      the DISTINCT_SCAN too, and `IXSCAN` for a `$sort` on `{m: 1, t: 1}`
-      whose read is a COLLSCAN. Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_time_series_group_names_its_plan_and_engine
-      Backlog-ID: RM-938
+- [ ] **A time-series read beside an index of its own names that index.** For
+      `{v: {$gt: 3}}` beside `v_1`, mongod 8.2.11's line and profile entry
+      say `COLLSCAN` (its planner sees the bucket-level filter), and
+      `CLUSTERED_IXSCAN` for a bound on the time field beside `t_1`. This
+      server's name an IXSCAN of the index: `summary::planned` plans the
+      measurement filter, not the buckets' (`explain::bucket_access`, which
+      the read itself uses). Measured 2026-12-01 (RM-938).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
+      Backlog-ID: RM-985
+- [ ] **A failed `aggregate`'s profile entry names no plan.** mongod 8.2.11's
+      entry for one that fails as it runs (`$mergeObjects` of a number)
+      names its `planSummary` and `queryFramework`; this server adds them
+      only when the command succeeds. Measured 2026-12-01 (RM-938).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_failed_aggregates_entry_names_its_plan
+      Backlog-ID: RM-986
 - [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
       `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
       sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads

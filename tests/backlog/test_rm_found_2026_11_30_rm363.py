@@ -104,7 +104,7 @@ def test_an_expr_that_fails_in_the_trial_fails_a_write_of_one(rust_mongo: Any, m
     assert _failing_expr_write(rust_mongo, 5, False) == want
 
 
-@pytest.mark.backlog("RM-938")
+@pytest.mark.backlog_fixed("RM-938")
 @pytest.mark.parametrize(
     "pipeline",
     [
@@ -117,7 +117,7 @@ def test_a_time_series_group_names_its_plan_and_engine(
     rust_mongo: Any, mongod: Any, pipeline: list
 ) -> None:
     """mongod 8.2.11's profile entry says `COLLSCAN` and `classic` for both
-    (measured 2026-11-30). This server says `sbe`, and `IXSCAN` for the
+    (measured 2026-11-30). This server said `sbe`, and `IXSCAN` for the
     `$sort`."""
     answers = []
     for client in (rust_mongo, mongod):
