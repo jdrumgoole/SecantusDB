@@ -3361,23 +3361,24 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **`collMod` changes a time-series collection's `timeseries` options
-      together with another option.** mongod 8.2.11 refuses the two in one
-      command (72, "Cannot combine timeseries option with other
-      modification options in a single collMod command. Send separate
-      collMod commands for timeseries and other options."); this server
-      applies both (measured 2026-11-30).
-      Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_timeseries_with_another_option
-      Backlog-ID: RM-905
+- [ ] **`collMod` does not check the types of its index's `name` and
+      `hidden`.** mongod 8.2.11 refuses a wrong type (14) as it parses the
+      command, so before it looks for the collection; this server goes on
+      to answer 26 for a missing one. `expireAfterSeconds` is checked
+      there since RM-905. `keyPattern`, `unique`, `prepareUnique` and
+      `forceNonUnique` were not measured (2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_the_types_of_its_index_fields
+      Backlog-ID: RM-997
 
-- [ ] **`collMod` changes the expiry of a time-series collection's TTL
-      index.** mongod 8.2.11 refuses it (72, "TTL indexes are not supported
-      for time-series collections. Please refer to the documentation and use
-      the top-level 'expireAfterSeconds' option instead"); this server
-      changes it and replies `expireAfterSeconds_old` / `_new` (measured
-      2026-11-30, on a partial TTL index over the time field).
-      Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_a_time_series_ttl_index_expiry
-      Backlog-ID: RM-906
+- [ ] **`collMod` checks some options in another order than mongod.** On a
+      time-series collection mongod 8.2.11 looks the index up, and refuses
+      its `prepareUnique`, before it refuses `validator` or a bad
+      `expireAfterSeconds`; this server does the reverse. On a view it
+      refuses `expireAfterSeconds` with "option not supported on a view:
+      expireAfterSeconds", where this server says it is only supported on
+      clustered collections (both 72; measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_its_options_in_mongods_order
+      Backlog-ID: RM-998
 
 - [ ] **A write's pre-images take no locks of their own.** Each pre-image
       mongod 8.2.11 stores takes the global, replication state transition,
