@@ -5475,8 +5475,11 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         },
     );
     if let Some(status) = status {
-        let txn_latency = txns.map(|t| (t.latency_micros, t.total_committed + t.total_aborted));
-        reply.insert("opLatencies", status.op_latencies(txn_latency));
+        let buckets = latency_buckets(doc, ctx);
+        reply.insert(
+            "opLatencies",
+            status.op_latencies(txns.map(|t| t.latency), buckets),
+        );
     }
     reply.insert("opcounters", opcounters);
     reply.insert(
@@ -5579,12 +5582,28 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
 }
 
 /// Whether `serverStatus` reports `section`: unless the command turns it off
-/// with a false value.
+/// with a false value, `null` included (mongod 8.2.11).
 fn section_wanted(doc: &Document, section: &str) -> bool {
-    !matches!(
-        doc.get(section),
-        Some(Bson::Boolean(false) | Bson::Int32(0) | Bson::Int64(0))
-    ) && !matches!(doc.get(section), Some(Bson::Double(d)) if *d == 0.0)
+    doc.get(section).is_none_or(crate::util::true_value)
+}
+
+/// The histograms `serverStatus`'s `opLatencies` asks for: only a document
+/// asks, its `histograms` and `slowBuckets` may be of any type, and
+/// `slowBuckets` says nothing without `histograms` (mongod 8.2.11).
+fn latency_buckets(doc: &Document, ctx: &CommandContext) -> crate::topstats::Buckets {
+    use crate::topstats::Buckets;
+    let Ok(options) = doc.get_document("opLatencies") else {
+        return Buckets::Omitted;
+    };
+    let asked = |name| options.get(name).is_some_and(crate::util::true_value);
+    if !asked("histograms") {
+        Buckets::Omitted
+    } else if asked("slowBuckets") {
+        let slow_ms = ctx.slow_ops.as_ref().map(|s| s.slow_ms());
+        Buckets::MergedFrom(slow_ms.unwrap_or(crate::slowop::DEFAULT_SLOW_MS))
+    } else {
+        Buckets::All
+    }
 }
 
 /// `queues`: the admission control pools' tickets and queues, as mongod's

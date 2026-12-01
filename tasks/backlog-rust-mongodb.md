@@ -1567,16 +1567,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Found while working RM-690, 2026-11-30.
       Verify: none -- a build failure on Linux arm64, which neither CI nor this Mac builds on
       Backlog-ID: RM-921
-- [ ] **`serverStatus` gives no `opLatencies` histograms.** mongod 8.2.11
-      answers `opLatencies: {histograms: true}` (and FTDC's sample, with
-      `diagnosticDataCollectionEnableLatencyHistograms` on) with a
-      `histogram` array of `{micros, count}` buckets under each of
-      `commands`, `reads`, `writes` and `transactions`, from its
-      `OperationLatencyHistogram` (power-of-two buckets, split finer above
-      1024 us; `slowBuckets` adds more); this server keeps only the totals.
-      Found while working RM-690, 2026-11-29.
-      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_server_status_latency_histograms
-      Backlog-ID: RM-895
 - [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
       `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
       mongod's settings, a read of their shape is refused (411) or planned

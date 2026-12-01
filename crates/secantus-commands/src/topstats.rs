@@ -21,6 +21,7 @@
 //! - a collection's record ends with it: dropped, renamed, or replaced.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::status::OpKind;
@@ -251,9 +252,19 @@ fn bucket_of(micros: i64) -> usize {
         .unwrap_or(0)
 }
 
-/// One of a collection's latency histograms.
-#[derive(Debug, Clone, Copy)]
-struct Latency {
+/// What a report of a [`Latency`] says of its buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Buckets {
+    Omitted,
+    All,
+    /// `slowBuckets`: the buckets at or above this `slowms` as one, which
+    /// says one more than the bound of the first of them that is filled.
+    MergedFrom(i32),
+}
+
+/// A latency histogram: a collection's, or a reading of a server-wide one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Latency {
     total: Slot,
     buckets: [i64; BUCKETS],
 }
@@ -268,13 +279,28 @@ impl Default for Latency {
 }
 
 impl Latency {
-    fn report(&self, histograms: bool) -> bson::Document {
+    pub fn report(&self, buckets: Buckets) -> bson::Document {
         let mut out = bson::Document::new();
-        if histograms {
-            let filled: Vec<bson::Document> = (0..BUCKETS)
-                .filter(|b| self.buckets[*b] > 0)
-                .map(|b| bson::doc! {"micros": bucket_bound(b), "count": self.buckets[b]})
-                .collect();
+        if buckets != Buckets::Omitted {
+            // mongod 8.2.11 compares unsigned: a negative `slowms` merges
+            // nothing.
+            let slow = match buckets {
+                Buckets::MergedFrom(ms) => u64::try_from(ms).map_or(u64::MAX, |ms| ms * 1000),
+                _ => u64::MAX,
+            };
+            let mut filled: Vec<bson::Document> = Vec::new();
+            let mut merged: Option<(i64, i64)> = None;
+            for (b, &count) in self.buckets.iter().enumerate().filter(|(_, n)| **n > 0) {
+                let bound = bucket_bound(b);
+                if (bound as u64) < slow {
+                    filled.push(bson::doc! {"micros": bound, "count": count});
+                } else {
+                    merged.get_or_insert((bound + 1, 0)).1 += count;
+                }
+            }
+            if let Some((micros, count)) = merged {
+                filled.push(bson::doc! {"micros": micros, "count": count});
+            }
             out.insert("histogram", filled);
         }
         out.insert("latency", self.total.micros);
@@ -286,6 +312,42 @@ impl Latency {
     }
 }
 
+/// A server-wide latency histogram, which commands add to without a lock.
+#[derive(Debug)]
+pub struct AtomicLatency {
+    micros: AtomicI64,
+    ops: AtomicI64,
+    buckets: [AtomicI64; BUCKETS],
+}
+
+impl Default for AtomicLatency {
+    fn default() -> Self {
+        AtomicLatency {
+            micros: AtomicI64::new(0),
+            ops: AtomicI64::new(0),
+            buckets: std::array::from_fn(|_| AtomicI64::new(0)),
+        }
+    }
+}
+
+impl AtomicLatency {
+    pub fn record(&self, micros: i64) {
+        self.micros.fetch_add(micros, Relaxed);
+        self.ops.fetch_add(1, Relaxed);
+        self.buckets[bucket_of(micros)].fetch_add(1, Relaxed);
+    }
+
+    pub fn read(&self) -> Latency {
+        Latency {
+            total: Slot {
+                micros: self.micros.load(Relaxed),
+                count: self.ops.load(Relaxed),
+            },
+            buckets: std::array::from_fn(|b| self.buckets[b].load(Relaxed)),
+        }
+    }
+}
+
 /// What is counted of one namespace.
 #[derive(Debug, Default)]
 struct Usage {
@@ -294,7 +356,7 @@ struct Usage {
     latency: [Latency; 3],
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
     pub micros: i64,
     pub count: i64,
@@ -472,11 +534,16 @@ pub fn latency_stats(namespace: &str, histograms: bool) -> bson::Document {
             map.get(namespace).map(|usage| usage.latency)
         })
         .unwrap_or_default();
+    let buckets = if histograms {
+        Buckets::All
+    } else {
+        Buckets::Omitted
+    };
     bson::doc! {
-        "commands": latency[2].report(histograms),
-        "reads": latency[0].report(histograms),
-        "writes": latency[1].report(histograms),
-        "transactions": Latency::default().report(histograms),
+        "commands": latency[2].report(buckets),
+        "reads": latency[0].report(buckets),
+        "writes": latency[1].report(buckets),
+        "transactions": Latency::default().report(buckets),
     }
 }
 
@@ -530,6 +597,46 @@ mod tests {
         assert_eq!(command_access("collMod"), write("commands"));
         assert_eq!(command_access("create"), Some(("commands", None)));
         assert_eq!(command_access("validate"), None);
+    }
+
+    /// `opLatencies: {slowBuckets: true}` as mongod 8.2.11 answered it for
+    /// these five reads at each `slowms`.
+    #[test]
+    fn slow_buckets_merge_as_mongods_do() {
+        let latency = AtomicLatency::default();
+        for micros in [600, 6500, 66000, 115000, 305000] {
+            latency.record(micros);
+        }
+        let report = |buckets| {
+            let d = latency.read().report(buckets);
+            d.get_array("histogram")
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    let b = b.as_document().unwrap();
+                    (b.get_i64("micros").unwrap(), b.get_i64("count").unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = vec![(512, 1), (6144, 1), (65536, 1), (98304, 1), (262144, 1)];
+        assert_eq!(report(Buckets::All), all);
+        assert_eq!(report(Buckets::MergedFrom(0)), [(513, 5)]);
+        assert_eq!(report(Buckets::MergedFrom(1)), [(512, 1), (6145, 4)]);
+        assert_eq!(
+            report(Buckets::MergedFrom(64)),
+            [(512, 1), (6144, 1), (65537, 3)]
+        );
+        assert_eq!(
+            report(Buckets::MergedFrom(66)),
+            [(512, 1), (6144, 1), (65536, 1), (98305, 2)]
+        );
+        assert_eq!(report(Buckets::MergedFrom(100))[4], (262145, 1));
+        assert_eq!(report(Buckets::MergedFrom(300)), all);
+        assert_eq!(report(Buckets::MergedFrom(-1)), all);
+        assert!(!latency
+            .read()
+            .report(Buckets::Omitted)
+            .contains_key("histogram"));
     }
 
     /// The bounds mongod 8.2.11 printed in a histogram, and the ends.

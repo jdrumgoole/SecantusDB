@@ -15,8 +15,8 @@
 //!   not count at all), `deleted` what a delete removed, `returned` the
 //!   documents a reply hands back (a cursor's batch, a `count`'s one, a
 //!   `distinct`'s values, a `findAndModify`'s document).
-//! - `opLatencies`: `find` / `getMore` / `aggregate` / `count` / `distinct`
-//!   are reads, the four write commands and `bulkWrite` are writes, the rest
+//! - `opLatencies`: `find` / `getMore` / `aggregate` / `count` / `distinct` /
+//!   `dbHash` are reads, the four write commands and `bulkWrite` are writes, the rest
 //!   are commands; microseconds, and one op per command.
 //! - `asserts.user` counts each error a client is told of: a failed command,
 //!   and each write error of one that did not fail. A command mongod does
@@ -50,6 +50,7 @@ use std::time::Duration;
 use bson::{doc, Bson, Document};
 
 use crate::mongod_commands::COMMANDS;
+use crate::topstats::{AtomicLatency, Buckets, Latency};
 
 /// The three kinds of operation `opLatencies` (and `activeClients`) splits
 /// commands into.
@@ -63,7 +64,9 @@ pub enum OpKind {
 impl OpKind {
     pub fn of(name: &str) -> OpKind {
         match name {
-            "find" | "getMore" | "aggregate" | "count" | "distinct" => OpKind::Read,
+            "find" | "getMore" | "aggregate" | "count" | "distinct" | "dbHash" | "dbhash" => {
+                OpKind::Read
+            }
             "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" => {
                 OpKind::Write
             }
@@ -105,8 +108,8 @@ const ASSERT_ROLLOVER: i64 = 1 << 30;
 pub struct StatusCounters {
     commands: Box<[CommandSlot]>,
     unknown: AtomicI64,
-    /// `(micros, ops)` for reads, writes, commands.
-    latency: [[AtomicI64; 2]; 3],
+    /// Reads, writes, commands.
+    latency: [AtomicLatency; 3],
     /// deleted, inserted, returned, updated.
     document: [AtomicI64; 4],
     asserts_user: AtomicI64,
@@ -227,8 +230,7 @@ impl StatusCounters {
             OpKind::Write => 1,
             OpKind::Command => 2,
         };
-        self.latency[kind][0].fetch_add(micros, Relaxed);
-        self.latency[kind][1].fetch_add(1, Relaxed);
+        self.latency[kind].record(micros);
 
         if !ok && code == 59 {
             self.unknown.fetch_add(1, Relaxed);
@@ -438,24 +440,15 @@ impl StatusCounters {
         }
     }
 
-    /// `opLatencies`, with the transactions' `(micros, ops)`.
-    pub fn op_latencies(&self, transactions: Option<(i64, i64)>) -> Document {
-        let entry = |slot: &[AtomicI64; 2]| {
-            doc! {
-                "latency": Bson::Int64(slot[0].load(Relaxed)),
-                "ops": Bson::Int64(slot[1].load(Relaxed)),
-            }
-        };
+    /// `opLatencies`, with the transactions' histogram.
+    pub fn op_latencies(&self, transactions: Option<Latency>, buckets: Buckets) -> Document {
         let mut out = doc! {
-            "commands": entry(&self.latency[2]),
-            "reads": entry(&self.latency[0]),
-            "writes": entry(&self.latency[1]),
+            "commands": self.latency[2].read().report(buckets),
+            "reads": self.latency[0].read().report(buckets),
+            "writes": self.latency[1].read().report(buckets),
         };
-        if let Some((micros, ops)) = transactions {
-            out.insert(
-                "transactions",
-                doc! { "latency": Bson::Int64(micros), "ops": Bson::Int64(ops) },
-            );
+        if let Some(transactions) = transactions {
+            out.insert("transactions", transactions.report(buckets));
         }
         out
     }
