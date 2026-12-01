@@ -1252,13 +1252,28 @@ one beside it.
       `query::matches` over every row of a table it built (+292, under
       `virtual_rows`); `publish_user_types` (+501), in which
       `set_relation_keys` drops the previous version's sorted names and
-      definitions (+183: `TableIds`' `Arc::make_mut` copies all of
-      `sorted`'s strings each version, because `RelationKeys` shares it)
-      and `object_comments_builder` collects every comment (+109).
+      definitions (+183) and `object_comments_builder` collects every
+      comment (+109). `TableIds`' `Arc::make_mut` copies all of `sorted`'s
+      strings each version, because `RelationKeys` shares it, but sharing
+      each name as an `Arc<str>` gained nothing (arm64 macOS, 2026-12-01,
+      60 interleaved rounds at 3,200 tables: -0.02 ms, quartiles -0.17 to
+      0.10), so it was not kept; measure the others before building one.
       PostgreSQL reads each through an index and invalidates only the
       entries a commit names. RP-715's first-against-warm failure (83 ms
       against 3 x 21 ms + 20 ms, PR #2992 at `47b7dbed4`) is a different
       comparison and was not looked at again.
+      It failed again on CI on 2026-12-01 (PR #3398, ratio medians of 1.14
+      and 1.16), and that was a regression, now fixed: `eba474be7`
+      (RP-1370) listed the composites' attribute comments in
+      `object_comments_builder`'s own reads, a walk over every table's row
+      type for each catalog version. An A/B of CI's backlog-long shard,
+      two attempts each, passed at its parent `d1bd1c093` both times and
+      failed at `eba474be7` both times, on this test alone, at 1.19. The
+      listing now runs in the deferred derivation. On arm64 macOS the pair
+      went from 1.09 to 1.12 (three runs) to 1.04 to 1.06, and the first
+      query at 3,200 tables took 0.89 ms less (60 interleaved rounds).
+      About 0.4 to 0.7 ms of 13 ms still grows there; what CI's runner
+      measures with the fix is not known yet.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
@@ -1283,6 +1298,31 @@ one beside it.
       Backlog-ID: RP-1619
 
 ## Found by a CI run (2026-12-01)
+
+- [ ] **An INSERT after a SIGKILL restart failed `WT_DUPLICATE_KEY`
+      inside WiredTiger, once, on Linux CI (2026-12-01).**
+      `tests/test_rust_crash_kill_loop.py::test_pg_kill_loop` (PR #3398 at
+      `7df34719`, run 46706965226, seed 907841292): a writer's
+      transaction of three single-row INSERTs into a table with only a
+      PRIMARY KEY (`('txn', [849, 853, 857])`) failed with `could not
+      insert: WiredTiger error -31801: WT_DUPLICATE_KEY`, 0.34 s before
+      the next kill, so the server was up. Every id the test writes is
+      fresh, so no user key repeats.
+      What has been ruled out from the code:
+        - the tuple-header table, whose cursor opens with WiredTiger's
+          default `overwrite=true`;
+        - the `_id` index, which maps a duplicate to `DuplicateId`.
+      That leaves the collection's own table, opened `overwrite=false` by
+      `Storage::insert`'s batch path: a RecordId the counter
+      (`mint_record_id`, which starts at the largest committed key plus
+      one) handed out was already there. PostgreSQL never fails an INSERT
+      of a new key this way.
+      Not reproduced on arm64 macOS: 15 runs, 144 kill cycles, the CI
+      seed among them. A Linux diagnostic (branch `diag-pg-kill-loop`)
+      runs the loop for 4 x 40 kills and names the table, the RecordId,
+      the counter and the largest committed key when it fails.
+      Verify: none -- one failure on a Linux runner, not reproduced; `test_pg_kill_loop` is where it shows
+      Backlog-ID: RP-1729
 
 - [ ] **NOT REPRODUCED -- left open as a watch item. A GIN scan of a
       never-measured `inet[]` table locked all of it, once, on Linux CI
@@ -1946,14 +1986,13 @@ a regression test.
       Verify: tests/backlog/test_rp_oid_literal.py::test_an_expression_argument_is_looked_up_by_its_type
       Backlog-ID: RP-1535
 - [ ] **A catalog function given the name of an object that does not exist
-      answers.** PostgreSQL 15.20: `pg_get_viewdef('nosuch')` is 42P01
-      `relation "nosuch" does not exist` and `pg_database_size('nosuchdb')`
-      3D000 `database "nosuchdb" does not exist`; here NULL and a size.
-      Each takes the `text` / `name` overload, whose lookup fails as the
-      function runs, so neither error has a position. The same lookups in
-      `has_table_privilege('nosuch', 'select')` and
-      `pg_has_role('nosuch', 'member')` give the right error here with a
-      position PostgreSQL does not send.
+      answers.** PostgreSQL 15.20: `pg_database_size('nosuchdb')` is 3D000
+      `database "nosuchdb" does not exist`; here a size. It takes the
+      `name` overload, whose lookup fails as the function runs, so the
+      error has no position. The same lookups in `pg_get_viewdef('nosuch')`
+      (42P01, NULL here until RP-798), `has_table_privilege('nosuch',
+      'select')` and `pg_has_role('nosuch', 'member')` give the right error
+      here with a position PostgreSQL does not send.
       Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
       Backlog-ID: RP-1536
 - [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
@@ -2456,16 +2495,13 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside another fixed one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key joined to two inner columns], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an indexed equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed varchar outer key and a text inner one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality under its order by]
       Backlog-ID: RP-1595
 
-- [ ] **A LEFT JOIN whose ON contradicts itself on its nullable side is
-      unpriced.** `explain select * from e left join k on e.a = k.a and
-      k.a = 3 and k.a = 4` prints PostgreSQL 15.20's plan (a private
-      cluster), the gated `Result` under the Hash, with every cost zero;
-      PostgreSQL prices it (`Hash Left Join (cost=8.30..25.94 rows=1000
-      width=14)`). Where the nullable side is itself a join, `e left join
-      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a`, the gate is
-      missing as well: both constants print as a `Join Filter`. Found
-      while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's contradictory on gates its priced nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
+- [ ] **A LEFT JOIN whose ON contradicts itself inside a nested nullable
+      join has no gate.** `explain (costs off) select * from e left join
+      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a` prints both
+      constants as a `Join Filter`; PostgreSQL 15.20 (a private cluster)
+      prints the gated `Result`. Over one table the gate was printed, and
+      is priced since RP-1327. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
       Backlog-ID: RP-1596
 
 - [ ] **A contradictory WHERE over a removed LEFT JOIN leaves the join's
@@ -2686,30 +2722,80 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_hash_memory_of_a_join_sorted_on_its_hashed_side
       Backlog-ID: RP-1676
 
-- [ ] **A join to a security barrier view keeps its Subquery Scan.**
-      `explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a
-      = e.a` (`kvs` the view `select * from k` marked `security_barrier`)
-      prints `Hash Left Join` with no `Hash Cond` over `Subquery Scan on
-      kvs`; a private PostgreSQL 15.20 cluster prints `Hash Right Join`,
-      `Hash Cond: (k.a = e.a)`, over `Seq Scan on k` and a hashed `e`.
-      The view is not pulled up (`is_simple_subquery`), but its Subquery
-      Scan, whose target list only passes `k`'s columns through, is
-      removed by `set_plan_references` (`trivial_subqueryscan`), and the
-      subquery's own path is costed as `k`'s. The rows are right. Found
-      while working RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a security barrier view scans its table]
-      Backlog-ID: RP-1326
+- [ ] **A join to a security barrier view is planned with its table in
+      place only for some shapes.** Since RP-1326 `barrier_join_of`
+      (`barrier_view.rs`) takes an inner, LEFT or RIGHT join of one table
+      and the view on one equality of columns of one type, its select list
+      bare columns and constants, its WHERE only on the table's other
+      columns. Any other query keeps the plan it had: no join condition,
+      mostly unpriced, over a Subquery Scan that PostgreSQL removes or a
+      scan named `k kvs`. A private PostgreSQL 15.20 cluster's plans are
+      in the gap tests: (1) a FULL join, `JOIN ... USING` or a third
+      table; (2) a Sort, a LIMIT or an aggregate above the join; (3) an
+      expression in the select list, or VERBOSE's lists; (4) a WHERE
+      constant on the join column, or a qual of the view's own column,
+      each pushed into the subquery where its operator is leakproof
+      (`subquery_push_qual`); (5) the view read under its table's own
+      name (`kvs k`), where the table's scan is `k k_1`. A `=` on the key
+      in the view's own WHERE, a WHERE on the nullable side and ANALYZE
+      (which runs the statement as written) are left too. Found while
+      working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a sort over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a join using to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an on qual of a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read under its table's name], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a join to a security barrier view]
+      Backlog-ID: RP-1703
 
-- [ ] **An outer join's ON constant on its nullable side is never an
-      index condition.** `explain (costs off) select e.b, u.b from e left
-      join u on u.a = e.a and u.a = 3` (`u` unique on `a`) prints `Seq
-      Scan on u` with `Filter: (a = 3)` under the Hash; a private
-      PostgreSQL 15.20 cluster prints `Index Scan using u_a on u` with
-      `Index Cond: (a = 3)`. The same holds for the view `uv` (`select *
-      from u where a = 3`), which RP-1157 pulls up into that ON. Found
-      while working RP-1157.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's constant on its nullable side is an index condition]
-      Backlog-ID: RP-1327
+- [ ] **A security barrier view read alone is an unpriced Subquery
+      Scan.** `explain select * from kvs` (`kvs` the view `select * from
+      k` marked `security_barrier`) prints `Subquery Scan on kvs` over
+      `Seq Scan on k`, all zeros; a private PostgreSQL 15.20 cluster
+      prints `Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)`, the
+      trivial scan removed. `select a from kvs` keeps it, `(cost=0.00..
+      25.00 rows=1000 width=4)` over a scan 36 wide (the unread `b` is a
+      NULL), and `where a = 3`, whose operator is leakproof, is pushed
+      into the subquery as `Index Cond: (a = 3)`. Found while working
+      RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read alone in part], tests/backlog/test_rp_explain_costs.py::test_plan[a leakproof qual is pushed into a security barrier view]
+      Backlog-ID: RP-1704
+
+- [ ] **A join of two very small tables on two equalities is a Hash
+      Join.** `explain select o.c, o2.c from o join o o2 on o2.a = o.a and
+      o2.c = o.c` (`o` one analysed row) prints an unpriced `Hash Join`
+      on both; a private PostgreSQL 15.20 cluster prints a `Nested Loop`
+      with both in its `Join Filter`. The same holds beside an inequality
+      (`and o2.c < o.c`), which PostgreSQL lists first. `hash_join_of`
+      declines where a nested loop comes within the fuzz factor of the
+      hash and merge paths beside further clauses or a join filter. Found
+      while working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop of two one-row tables on two equalities]
+      Backlog-ID: RP-1705
+
+- [ ] **EXPLAIN never prints a parallel plan.** `explain select big.b,
+      w.b from big join w on w.a = big.a` (20,000 analysed rows each, 600
+      and 900 bytes of text) prints a serial Hash Join, `(cost=3660.00..
+      12750.00 rows=20000 width=1508)`; a private PostgreSQL 15.20
+      cluster at its defaults prints `Gather  (cost=2931.71..7662.69
+      rows=20000 width=1508)`, `Workers Planned: 1`, over a Parallel Hash
+      Join of two Parallel Seq Scans. With
+      `max_parallel_workers_per_gather = 0` it prints the serial plan.
+      Partial paths (`create_partial_paths`, `generate_gather_paths`) are
+      not modelled. Found while working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join of two large tables is parallel]
+      Backlog-ID: RP-1706
+
+- [ ] **A LEFT join merging its nullable side's scan of its ON's constant
+      is unpriced.** Over `sm` (20 rows) and `kx` (1000 rows, `a` each of
+      0 to 99 ten times, `kx_a` on `a`), analysed, `explain select sm.b,
+      kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a <
+      2` prints an unpriced `Hash Left Join`; a private PostgreSQL 15.20
+      cluster prints `Merge Right Join  (cost=1.54..6.36 rows=1 width=5)`,
+      its outer the `Index Scan using kx_a on kx` with `Index Cond: (a =
+      3)`, its inner a Sort of `sm`. A merge of two filtered index scans
+      is unpriced too, a bound on the nullable key (`u.a < 4`) as its
+      constant (`k left join u on u.a = k.a and u.a = 3 where k.a < 4` is
+      a `Merge Left Join  (cost=0.55..16.64 rows=3 width=5)`). Which step
+      of `hash_join_of_with` declines them is not yet known. Found while
+      working RP-1327.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join reads its nullable constant in order]
+      Backlog-ID: RP-1714
 
 - [ ] **A FULL join to a filtered subquery prints no Filter.** `explain
       (costs off) select e.b, k.x from e full join (select a as x from k
@@ -3869,7 +3955,9 @@ rolls back.
       table ix rename to iy` (an index) work, `select * from ix` is 42809
       `"ix" is an index`, and `lock table ix` is 42809 `cannot lock
       relation "ix"`. Here each is 42P01, or 42809 for the composite's
-      LIKE. (A composite's `COMMENT ON COLUMN` is RP-1370.)
+      LIKE. `comment on column ix.a` of an index is 42809 `cannot set
+      comment on relation "ix"` there and 42P01 here (not in the gap
+      test).
       Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
       Backlog-ID: RP-1668
 - [ ] **A `pg_catalog.`-qualified missing relation loses its schema.**
@@ -3944,7 +4032,8 @@ rolls back.
       Backlog-ID: RP-1658
 - [ ] **`COMMENT ON TABLE` of a system catalog is 42P01.** `comment on table
       pg_class is 'x'` is `COMMENT` on PostgreSQL 15.20; here it is
-      `relation "pg_class" does not exist` at 18.
+      `relation "pg_class" does not exist` at 18. `comment on column
+      pg_class.relname` is the same (not in the gap test).
       Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
       Backlog-ID: RP-1659
 
@@ -3953,13 +4042,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1219.py`.
 
-- [ ] **`COMMENT ON COLUMN` of a composite type's attribute is 42P01.**
-      `create type c as (a int); comment on column c.a is 'x'` is
-      `COMMENT` on PostgreSQL 15.20 (a composite type is a relation of
-      relkind `c`, and `col_description` then reads it back); here it is
-      42P01 `relation "c" does not exist` at position 19.
-      Verify: tests/backlog/test_rp_found_rp1219.py::test_comment_on_composite_column
-      Backlog-ID: RP-1370
 - [ ] **A notice the planner raises is sent after the executor's.** With
       `public` off the path, `drop table if exists pt, s.nosuch` (and
       `drop type if exists c, s.nosuch`) sends `table "pt" does not
@@ -3970,6 +4052,55 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       queue, so an analysis-time notice (RP-011's, RP-1219's) comes last.
       Verify: tests/backlog/test_rp_found_rp1219.py::test_drop_if_exists_notices_in_order
       Backlog-ID: RP-1371
+
+## Found while working RP-1370 (2026-12-01)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1370.py`.
+
+- [ ] **A composite type and its relation share one oid.** After `create
+      type c as (a int)`, `pg_type.typrelid = pg_type.oid` is true here;
+      on PostgreSQL 15.20 the relation draws its own oid, before the
+      type's, as a table's does (RP-205). So `col_description` of the
+      type's oid answers the attribute's comment here, and NULL there.
+      `Statement::CreateComposite` mints one; `composite_relid` already
+      reads a `relid`.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
+      Backlog-ID: RP-1693
+- [ ] **`COMMENT ON COLUMN`'s missing column does not name the relation as
+      written, and a system column is missing.** `comment on column s.t.z
+      is 'x'` is 42703 `column "z" of relation "s.t" does not exist` on
+      PostgreSQL 15.20 (`NameListToString`, so `public.t` too, and for a
+      composite type or a sequence); here it is `relation "t"`, by
+      `unqualify_error`. `comment on column t.ctid is 'x'` of a table is
+      `COMMENT` there and 42703 here.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_comment_on_column_name_as_written
+      Backlog-ID: RP-1694
+- [ ] **A view's, materialized view's or sequence's comment is kept by its
+      name.** After `comment on view v is 'old'`, `drop view v` and a new
+      `create view v`, `obj_description('v'::regclass)` is `old` here and
+      NULL on PostgreSQL 15.20; a dropped materialized view's is on a new
+      table of its name too, and `alter view v rename to w` loses it
+      (`old` there). A sequence's is never read back: `relation_oids_of`,
+      which resolves the names in `COMMENT_COLLECTION`, lists none.
+      PostgreSQL keeps each by the relation's oid (`pg_description`), and
+      deletes it with the relation; an index's comment is kept so here
+      (RP-923). A user-defined type's (RP-1399) is in the same collection.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_sequence_comment_is_read_back, tests/backlog/test_rp_found_rp1370.py::test_comment_follows_its_relation
+      Backlog-ID: RP-1695
+- [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
+      `create type pg_temp.c as (a int)`, `'pg_temp.c'::regclass` is 42P01
+      `relation "pg_temp.c" does not exist` and `to_regclass('pg_temp.c')`
+      is NULL; PostgreSQL 15.20 finds it by each. `'c'::regclass` works
+      here, as does `pg_temp.t` of a table.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_temp_composite_regclass
+      Backlog-ID: RP-1696
+- [ ] **A system catalog has no system columns.** `select count(xmin) > 0
+      from pg_type` (or of `pg_class` or `pg_description`, or `ctid`) is
+      42703 `column "xmin" does not exist`; on PostgreSQL 15.20 a catalog
+      is a table with them.
+      Verify: tests/backlog/test_rp_found_rp1370.py::test_catalog_system_columns
+      Backlog-ID: RP-1697
 
 ## Found while working RP-1369 (2026-12-01)
 
@@ -4024,22 +4155,22 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1369.py::test_by_name_statement_of_a_missing_schema
       Backlog-ID: RP-1683
 
-## Found while working RP-1218 (2026-11-29)
+## Found while working RP-1365 (2026-12-01)
 
-Measured on PostgreSQL 15.20. The gap test is in
-`tests/backlog/test_rp_found_rp1218.py`.
+Measured on a private PostgreSQL 15.20 cluster. The tests are in
+`tests/backlog/test_rp_found_rp1365.py`.
 
-- [ ] **A `DROP TYPE` / `DROP DOMAIN` of a missing type carries a
-      position, and a `public.` qualifier is lost.** `drop domain nosuchd`
-      (and `drop type nosucht`, `drop domain s.nosuchd`) is 42704 with no
-      statement position on PostgreSQL 15.20; here it carries one (13 for
-      `DROP DOMAIN`, 11 for `DROP TYPE`). `drop domain public.nosuchd`
-      reads `type "public.nosuchd" does not exist` there, echoing the name
-      as written; here it is `type "nosuchd"`, the parser folding `public.`
-      into the bare key (`DropStmt` in `secantus-pgplan`), as it did for
-      relations before RP-1363.
-      Verify: tests/backlog/test_rp_found_rp1218.py::test_drop_missing_type_error
-      Backlog-ID: RP-1365
+- [ ] **An `ALTER` or a `COMMENT` of a missing `public.` type loses the
+      qualifier.** `alter domain public.nosuchd set not null`, `alter type
+      public.nosucht owner to postgres` and `comment on domain
+      public.nosuchd is 'x'` are 42704 `type "public.nosuchd" does not
+      exist` (`"public.nosucht"` for the type) with no position on
+      PostgreSQL 15.20 (`TypeNameToString`); here the name is bare, and the
+      COMMENT's has position 19. A DROP's keeps it since RP-1365, whose
+      `TypeTarget` carries the name as written. (`comment on type` is
+      RP-1399's.)
+      Verify: tests/backlog/test_rp_found_rp1365.py::test_alter_of_a_missing_public_type
+      Backlog-ID: RP-1702
 
 ## Found while working RP-1048 (2026-11-25)
 
@@ -4275,37 +4406,6 @@ with ICU) with the `_SETUP` in `tests/backlog/test_rp_found_rp782.py`:
 `xu782f` a domain over `text` `collate "und-x-icu"`, `xc782f` one
 `collate "C"`.
 
-- [ ] **`pg_get_viewdef` of 11 system views is NULL.** PostgreSQL
-      deparses every `pg_catalog` and `information_schema` view's rule.
-      Here `system_view_defs` prints `system_views.sql`'s and
-      `information_schema.sql`'s queries through `ruleutils`, which
-      reproduces 69 of the 75 `pg_catalog` views and 60 of the 65
-      `information_schema` views exactly (none printed wrong, measured
-      2026-11-28 in both print modes against PostgreSQL 15.20) and
-      leaves the rest NULL rather than print them as written. Remaining:
-      the 6 other `pg_catalog` views (`pg_policies`,
-      `pg_publication_tables`, `pg_seclabels`,
-      `pg_stat_replication_slots`, `pg_stats_ext`, `pg_stats_ext_exprs`),
-      which the printer refuses (`pg_stat_replication_slots`' query cannot
-      even be a user view here: `LATERAL
-      pg_stat_get_replication_slot(slot_name) s` gives `s` no columns,
-      42703 `column s.slot_name does not exist`; `pg_stats_ext` reads a
-      column named `values`; `pg_seclabels` a `rel.tableoid` system
-      column); and the 5 `information_schema` views calling
-      `_pg_expandarray` (`key_column_usage`, `parameters`,
-      `data_type_privileges`, `element_types`,
-      `triggered_update_columns`), an `information_schema` SQL function
-      returning `SETOF record` with a polymorphic OUT column `x` (the
-      argument array's element type) and `n int`. They need a
-      set-returning record call in a subquery's target list
-      (`information_schema._pg_expandarray(c.conkey) AS x`), field
-      selection on that column (`(ss.x).n`, `(ta0.tgat).x`), and a
-      subscript by it (`ss.confkey[(ss.x).n]`); the printer types none
-      of these. A user view over `generate_series(1, c.relnatts)` is
-      still refused: ruleutils casts the int2 argument to `integer`,
-      which the printer does not add.
-      Verify: tests/backlog/test_rp_found_rp782.py::test_pg_get_viewdef_of_the_remaining_system_views
-      Backlog-ID: RP-798
 
 ## Found while working RP-816 (2026-11-11)
 
@@ -5181,7 +5281,15 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       stand-in; which file, if any, is Joe's call (RP-112 decided only that
       a relation's file is WiredTiger's). Found working phase 6 of
       `tasks/mongod-storage-model-plan.md`.
-      **Decision needed (2026-11-26):** measured on this server: all 64
+      **Decided (Joe, 2026-12-01): option (1)** below. Each system
+      catalog becomes a relation of its own, read and written through its
+      own WiredTiger table as PostgreSQL reads its heaps, and
+      `pg_relation_filepath` names that file. Options (2) and (3) are not
+      to be taken. It rebuilds the catalog layer, so it is sequenced as its
+      own plan (`tasks/plan-rp1075-catalog-relations.md`) over several PRs.
+      The item stays open until every catalog table and catalog index has a
+      file, and no batch takes it before the plan exists.
+      Question was (2026-11-26) which file, if any; measured on this server: all 64
       `pg_catalog` tables (11 of them shared, which PostgreSQL keeps under
       `global/`) and all 122 catalog indexes answer NULL; the 75 catalog
       views answer NULL on both sides, as they should. The catalogs are
@@ -5309,6 +5417,14 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       collection. Of its 741 samples, 472 were in the table's create (164
       in `ftruncate`, 112 in `fcntl`, 92 in `open`, 73 in `pwrite`), so
       again moving, slowly. Alone the test passed in 4.0 s.
+      Perhaps again while working RP-1100 (2026-12-01, 19 backlog files at
+      `-n 3` beside another lane, load average 3-4): two servers of
+      `test_rp_catalog_reads.py`, pids 73879 and 73889, printed nothing in
+      30 s, 2 failures beside 377 passes. `sample` itself timed out after
+      60 s on both, so where they were stuck was not seen. The two tests
+      passed alone 3 of 3, their file passed at `-n 3` (69 of 69), and a
+      start took 2.79 s without RP-1100's change and 2.77 s with it
+      (medians of 12, interleaved).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
@@ -5722,9 +5838,14 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       PostgreSQL 15.20 prints `e` (`format_type_be`).
       Verify: tests/backlog/test_rp_found_rp1222.py::test_function_arguments_print_visible_type_bare
       Backlog-ID: RP-1398
-- [ ] **A comment on a type outside `public` is not read back.** After
+- [ ] **A comment on a user-defined type is not read back.** After
       `comment on type s.e is 'hi'`, `obj_description('s.e'::regtype,
-      'pg_type')` is NULL; PostgreSQL 15.20 answers `hi`.
+      'pg_type')` is NULL, for an enum or a composite type and in `public`
+      too; PostgreSQL 15.20 answers `hi`. `comment on type nosuch is 'x'`
+      is `COMMENT` here and 42704 `type "nosuch" does not exist` there
+      (not in the gap test). `COMMENT_COLLECTION` keys the comment by the
+      type's name, which neither a rename nor a drop moves; an enum's or a
+      composite's catalog document can hold it, as a domain's does.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_comment_on_a_schema_type_is_read_back
       Backlog-ID: RP-1399
 - [ ] **A shell type on a non-public path is missing to `regtype`.** With
@@ -6437,3 +6558,51 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       CTEs before it. Found while working RP-1106.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
+
+## Found while working RP-798 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
+C.UTF-8).
+
+- [ ] **`LIKE` and `ILIKE` are wrong for a text holding a newline.** Over the
+      rows 1 `E'a\nb'`, 2 `'a b'` and 3 `E'a b\n'`, PostgreSQL 15.20 answers
+      `t like '%b'`, `t like 'a_b'` and `t ilike 'A%B'` with 1 and 2, and
+      `t not like '%b'` with 3; here 2 and 3, and 1. So a multi-line value
+      is missed and one ending in a newline wrongly found, in a WHERE and
+      in an expression (`select E'a\nb' like '%b%'` is false here), except
+      that `E'a\n' like 'a'` is right in an expression. `%` and `_`
+      match any character in PostgreSQL's `MatchText`, and the pattern
+      spans the whole text. `like_to_regex` writes them as `.*` and `.`,
+      which stop at a newline, and ends the pattern with `$`, which the
+      `$regex` filter reads as PCRE (RP-1235 is the same `$` for `~`). The
+      lowered regex also reaches `ScanPattern` and the storage layer's
+      prefix scan, so a new spelling (`(?s)`, `\z`) has to keep those
+      reading its fixed prefix; `like_match::like_match` is already the port
+      of `MatchText` for the per-row path.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_like_matches_across_a_newline
+      Backlog-ID: RP-1709
+- [ ] **`pg_views` lists no system view.** PostgreSQL 15.20 has a row for
+      each of the 140 views of `pg_catalog` and `information_schema`, its
+      definition `pg_get_viewdef`'s; here only the database's own views
+      (`catalog_rows`' `"pg_views"` arm reads `VIEW_COLLECTION` alone, and
+      names every schema `public`). `PgHandler::system_viewdef` now prints
+      the definitions.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_pg_views_lists_the_system_views
+      Backlog-ID: RP-1710
+- [ ] **`pg_get_viewdef` of a user view over `generate_series(1, <int2
+      column>)` is as written.** For `select c.relname, g.n from pg_class c,
+      generate_series(1, c.relnatts) g(n)` PostgreSQL 15.20 prints `LATERAL
+      generate_series(1, (c.relnatts)::integer) g(n)`, the implicit cast to
+      the overload chosen; `ruleutils` does not add it and refuses the
+      view. The system views are printed from their analysed query
+      (`nodetostring::deparse`, a port of `get_query_def`), which prints
+      it: a user view's query printed the same way would close this.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_viewdef_of_a_series_to_a_smallint_column
+      Backlog-ID: RP-1711
+- [ ] **`pg_stat_get_replication_slot` is not supported.** `select
+      s.slot_name, s.spill_txns from pg_replication_slots r, lateral
+      pg_stat_get_replication_slot(slot_name) s` is no rows on PostgreSQL
+      15.20; here 0A000, and a view over it is 42703 `column s.slot_name
+      does not exist`, as `s` has no columns.
+      Verify: tests/backlog/test_rp_found_rp798.py::test_a_lateral_pg_stat_get_replication_slot
+      Backlog-ID: RP-1712

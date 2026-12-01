@@ -12,6 +12,15 @@ use std::sync::{Arc, OnceLock};
 /// ev_action)`, or nothing where the analysis refused.
 type SystemTrees = HashMap<(i64, String), (String, String)>;
 
+/// The system views' stored queries by relation oid, or why there is none.
+type SystemViewQueries = HashMap<
+    u32,
+    Result<
+        secantus_pgplan::nodetostring::nodes::Query,
+        secantus_pgplan::nodetostring::AnalysisError,
+    >,
+>;
+
 fn text_rows(h: &PgHandler, sql: &str) -> PgWireResult<Vec<Vec<Option<String>>>> {
     let (_, rows) = h.internal_query(sql)?;
     Ok(rows
@@ -451,6 +460,64 @@ impl PgHandler {
             }
         }
         Arc::clone(TREES.get_or_init(|| Arc::new(map)))
+    }
+
+    /// The system views' stored queries, analysed once per process as
+    /// [`Self::system_rule_trees`] analyses them.
+    fn system_view_queries(&self) -> PgWireResult<&'static SystemViewQueries> {
+        static QUERIES: OnceLock<SystemViewQueries> = OnceLock::new();
+        if let Some(q) = QUERIES.get() {
+            return Ok(q);
+        }
+        let cat = Catalog::new(self.system_rule_catalog()?.clone());
+        let queries = secantus_pgplan::nodetostring::system::system_view_queries(&cat);
+        Ok(QUERIES.get_or_init(|| queries.into_iter().collect()))
+    }
+
+    /// `pg_get_viewdef` of the system view `oid` (RP-798), `None` when there
+    /// is no such view: its stored query, printed over the catalog as the
+    /// statement sees it, since what is qualified depends on the session's
+    /// `search_path` and on what the schemas in it hold. `printing` keeps
+    /// that catalog for the statement.
+    pub(crate) fn system_viewdef(
+        &self,
+        oid: i64,
+        style: secantus_pgplan::nodetostring::deparse::Style,
+        printing: &std::cell::OnceCell<Catalog>,
+    ) -> Result<Option<String>, PlanError> {
+        let queries = self.system_view_queries().map_err(Self::to_plan_error)?;
+        let Some((relid, query)) = u32::try_from(oid)
+            .ok()
+            .and_then(|o| queries.get_key_value(&o))
+        else {
+            return Ok(None);
+        };
+        let cat = match printing.get() {
+            Some(c) => c,
+            None => {
+                let data = self
+                    .within_block(|| self.rule_catalog())
+                    .map_err(Self::to_plan_error)?;
+                printing.get_or_init(|| Catalog::new(data))
+            }
+        };
+        let ctx = secantus_pgplan::nodetostring::AnalysisContext {
+            catalog: cat,
+            search_path: self.rule_search_path(cat),
+            temp_namespace: self.rule_temp_namespace(cat),
+            allow_system_table_mods: false,
+        };
+        query
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|q| secantus_pgplan::nodetostring::deparse::viewdef(&ctx, *relid, q, style))
+            .map(Some)
+            .map_err(|e| {
+                PlanError::Sqlstate(
+                    "0A000",
+                    format!("the definition of system view {relid} cannot be printed: {e}"),
+                )
+            })
     }
 
     /// The session's temporary namespace, once it has one.

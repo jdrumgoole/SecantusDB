@@ -397,10 +397,11 @@ def test_pg_get_viewdef_of_user_views_over_the_system_view_shapes(dsn: str) -> N
     }
 
 
-# The system views the printer does not reproduce are still NULL: an
-# `information_schema` view over `_pg_expandarray`, and `pg_catalog`
-# views such as `pg_stats_ext`.
-@pytest.mark.backlog("RP-798")
+# The last system views whose definition was NULL here (RP-798): the
+# `information_schema` views over `_pg_expandarray`, and `pg_catalog`
+# views such as `pg_stats_ext`. Every view's text is compared in
+# test_rp_found_rp798.py.
+@pytest.mark.backlog_fixed("RP-798")
 def test_pg_get_viewdef_of_the_remaining_system_views(dsn: str) -> None:
     with _connect(dsn) as c:
         got = [

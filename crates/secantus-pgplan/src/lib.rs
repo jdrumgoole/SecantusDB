@@ -16,6 +16,7 @@ use bson::{doc, Bson, Document};
 pub mod acl;
 mod agg_hoist;
 mod agg_support;
+mod barrier_view;
 pub mod deferred;
 mod distinct_query;
 mod dml_pullup;
@@ -36,6 +37,7 @@ mod set_op_locations;
 mod sublink_join;
 mod subquery_pullup;
 mod using_on;
+pub use barrier_view::{BarrierJoin, BarrierSide};
 pub use domain_scope::{select_output_domains, select_target_domain};
 pub use initplan::{Coercion, InitPlan};
 pub use join_removal::JoinRemoval;
@@ -681,7 +683,7 @@ pub enum Statement {
     },
     /// `DROP TYPE [IF EXISTS] <names> [CASCADE]`.
     DropType {
-        names: Vec<String>,
+        targets: Vec<TypeTarget>,
         if_exists: bool,
         /// `CASCADE`: drop the functions that depend on the type too (a base
         /// type's I/O functions). RESTRICT -- the default -- refuses with
@@ -1026,7 +1028,7 @@ pub enum Statement {
     },
     /// `DROP DOMAIN [IF EXISTS] names [CASCADE]`.
     DropDomain {
-        names: Vec<String>,
+        targets: Vec<TypeTarget>,
         if_exists: bool,
         cascade: bool,
     },
@@ -3995,6 +3997,10 @@ pub struct ExplainOptions {
     /// the plan of the query without it. The server, which knows the
     /// unique indexes, takes the first whose table is.
     pub join_removals: Vec<JoinRemoval>,
+    /// A join to a `security_barrier` view, planned with the view's table
+    /// in its place (RP-1326). The server takes that plan where it prices
+    /// it.
+    pub barrier_join: Option<Box<BarrierJoin>>,
     /// This is the plan of a query with a join removed (RP-1060): the
     /// removed relation stays in the range table, so the keys print
     /// qualified (`show_sort_group_keys`'s `useprefix`).
@@ -4639,6 +4645,24 @@ pub(crate) fn func_name(f: &pg_query::protobuf::FuncCall) -> Option<String> {
         }
     }
     Some(name.to_string())
+}
+
+/// A type a `DROP TYPE` / `DROP DOMAIN` names, as `get_object_address_type`
+/// is given it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeTarget {
+    /// The catalog key the name resolves to, of the element for an array.
+    pub key: String,
+    /// The name as the statement wrote it (`TypeNameToString`), before the
+    /// search path or `pg_temp` was resolved: what its errors and notices
+    /// print.
+    pub written: String,
+    /// The schema the name gives, or the path found the type in.
+    pub schema: Option<String>,
+    /// The `typname` when the name is one of `pg_catalog`'s own types.
+    pub builtin: Option<String>,
+    /// `t[]`: the array type, which is never the element type itself.
+    pub array: bool,
 }
 
 /// A type name as PostgreSQL's `TypeNameToString` writes it: the name
@@ -12571,6 +12595,54 @@ pub fn set_view_defs_pretty(defs: Vec<(i64, String, String)>) {
     VIEW_DEFS_PRETTY.with(|d| *d.borrow_mut() = defs);
 }
 
+/// `pg_get_viewdef(view [, pretty | wrap_column])`, which the executor
+/// answers: the definition of the view an oid, a regclass or a name gives,
+/// NULL for a relation that is no view. A user's view is published with
+/// the catalog. `system` prints a system view's from its rule's tree, which
+/// takes the whole catalog: the executor reads that by running queries, and
+/// cannot while it publishes the catalog they plan against (RP-798).
+pub fn viewdef_call(
+    args: &[Bson],
+    system: &dyn Fn(i64, nodetostring::deparse::Style) -> Result<Option<String>>,
+) -> Result<Bson> {
+    let Some(view) = args.first().filter(|_| !args.contains(&Bson::Null)) else {
+        return Ok(Bson::Null);
+    };
+    let oid = match view {
+        Bson::Int32(i) => i64::from(*i),
+        Bson::Int64(i) => *i,
+        // The `text` form names the relation, as a regclass would.
+        Bson::String(name) => resolve_regclass(name)?,
+        other => regclass_oid(other).unwrap_or(0),
+    };
+    // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
+    let (pretty, wrap) = match args.get(1) {
+        Some(Bson::Boolean(b)) => (*b, None),
+        Some(Bson::Int32(w)) => (true, Some(i64::from(*w))),
+        Some(Bson::Int64(w)) => (true, Some(*w)),
+        _ => (false, None),
+    };
+    if (1..16384).contains(&oid) {
+        let wrap = wrap.map_or(0, |w| w.clamp(i32::MIN.into(), i32::MAX.into()) as i32);
+        let style = nodetostring::deparse::Style { pretty, wrap };
+        return Ok(system(oid, style)?.map_or(Bson::Null, Bson::String));
+    }
+    let table = match (pretty, wrap) {
+        (_, Some(_)) => &VIEW_DEFS_MARKED,
+        (true, None) => &VIEW_DEFS_PRETTY,
+        (false, None) => &VIEW_DEFS,
+    };
+    let text = table.with(|d| {
+        let d = d.borrow();
+        d.iter()
+            .find(|(o, _, _)| *o == oid)
+            .map(|(_, _, t)| t.clone())
+    });
+    Ok(text.map_or(Bson::Null, |t| {
+        Bson::String(wrap.map_or_else(|| t.clone(), |w| ruleutils::render_wrapped(&t, w)))
+    }))
+}
+
 /// Pretty ruleutils prints a cast's simple operand bare: `(0)::numeric` is
 /// `0::numeric`, `('-1'::integer)::numeric` is `'-1'::integer::numeric`.
 fn unparen_cast_operands(text: &str) -> String {
@@ -13056,6 +13128,7 @@ fn plan_explain_statement(
         function_scan_where: None,
         semi_join: None,
         join_removals: Vec::new(),
+        barrier_join: None,
         joins_removed: join_removal::joins_removed(),
         removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
@@ -13229,6 +13302,25 @@ fn plan_explain_statement(
             });
         }
     }
+    // A join to a `security_barrier` view, which is never pulled up: its
+    // table stands for its subquery's path (RP-1326). Under ANALYZE the
+    // statement runs as written, and VERBOSE's lists over such a plan are
+    // not modelled.
+    if !options.analyze && !options.verbose && options.modify_table.is_none() {
+        if let Some((joined, side)) = barrier_view::barrier_join_of(&query, lookup) {
+            let mut alt = e.clone();
+            alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(joined) }));
+            let mut joined = plan_explain(&alt, lookup, params)?;
+            // Its table's unique indexes prove nothing of the view.
+            if let Statement::Explain { options, .. } = &mut joined {
+                options.join_removals.clear();
+            }
+            options.barrier_join = Some(Box::new(BarrierJoin {
+                joined: Box::new(joined),
+                side,
+            }));
+        }
+    }
     // The WHERE's constants are simplified before anything is planned
     // (`eval_const_expressions`, `canonicalize_qual`; RP-409).
     options.dummy_relation = const_quals::simplify_statement(&mut query, lookup)?;
@@ -13291,7 +13383,6 @@ fn plan_explain_statement(
                     let cat = ruleutils::Catalog {
                         lookup,
                         view_sql: &none,
-                        home_schema: None,
                     };
                     ruleutils::explain_join_sort_keys(s, &cat)
                 }
@@ -13369,7 +13460,6 @@ fn plan_explain_statement(
                 let cat = ruleutils::Catalog {
                     lookup,
                     view_sql: &none,
-                    home_schema: None,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
                 // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),
@@ -13420,6 +13510,7 @@ fn plan_explain_statement(
             _ => Vec::new(),
         })
     })?;
+    let join_conds = barrier_view::in_from_order(&query, join_conds);
     // Without ANALYZE the statement is planned and not run.
     let inner = if options.analyze {
         plan_node(query, lookup, params)?
@@ -34800,7 +34891,6 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                 func_name(f).as_deref(),
                 Some(
                     "pg_get_constraintdef"
-                        | "pg_get_viewdef"
                         | "pg_get_indexdef"
                         | "pg_get_triggerdef"
                         | "pg_get_partkeydef"
@@ -36927,7 +37017,6 @@ fn plan_const_target(
                 || name == "to_regclass"
                 || regobj::to_reg_kind(&name).is_some()
                 || name == "pg_get_constraintdef"
-                || name == "pg_get_viewdef"
                 || name == "pg_get_indexdef"
                 || name == "pg_get_triggerdef"
                 || name == "pg_get_partkeydef"
@@ -39123,11 +39212,6 @@ pub fn set_system_relations(relations: Vec<(String, String, i64)>) {
 pub(crate) fn is_pg_catalog_relation(name: &str) -> bool {
     system_relation("pg_catalog", name).is_some()
         || CATALOG_RELATIONS.iter().any(|(n, _)| *n == name)
-}
-
-/// Is `name` one of `schema`'s system relations?
-pub(crate) fn system_relation_in(schema: &str, name: &str) -> bool {
-    system_relation(schema, name).is_some()
 }
 
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
@@ -48047,6 +48131,79 @@ fn plan_alter_system(a: &pg_query::protobuf::AlterSystemStmt) -> Result<Statemen
     Ok(Statement::AlterSystem { name, value })
 }
 
+/// One target of a `DROP TYPE` / `DROP DOMAIN`: a `TypeName`, or the pair
+/// `schemas::resolve_type_names` leaves of one it rewrote (the resolved
+/// `TypeName` and the name as written).
+fn drop_type_target(obj: &pg_query::protobuf::Node, domain: bool) -> Result<TypeTarget> {
+    let (tn, written) = match obj.node.as_ref() {
+        Some(N::TypeName(tn)) => (tn, type_name_to_string(tn)),
+        Some(N::List(l)) => match l.items.as_slice() {
+            [t, w] => match (t.node.as_ref(), w.node.as_ref()) {
+                (Some(N::TypeName(tn)), Some(N::String(w))) => (tn, w.sval.clone()),
+                _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+            },
+            _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+        },
+        _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
+    };
+    let parts: Vec<String> = tn
+        .names
+        .iter()
+        .filter_map(|n| match n.node.as_ref()? {
+            N::String(s) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect();
+    // `DeconstructQualifiedName`, IF EXISTS or not, and with no position.
+    let (schema, bare) = match parts.as_slice() {
+        [] => return Err(Error::Parse("DROP TYPE without a name".into())),
+        [bare] => (None, bare),
+        [schema, bare] => (Some(schema.clone()), bare),
+        [db, schema, bare] => {
+            let current = session_database();
+            if !current.is_empty() && *db != current {
+                set_error_unpositioned();
+                return Err(Error::FeatureNotSupported(format!(
+                    "cross-database references are not implemented: {}",
+                    parts.join(".")
+                )));
+            }
+            (Some(schema.clone()), bare)
+        }
+        _ => {
+            set_error_unpositioned();
+            return Err(Error::Sqlstate(
+                "42601",
+                format!(
+                    "improper qualified name (too many dotted names): {}",
+                    parts.join(".")
+                ),
+            ));
+        }
+    };
+    // Keep the qualifier: `testschema.t` drops the composite keyed on
+    // `testschema.t`, distinct from a bare `t`. `public.t` normalises to
+    // bare `t`, which is how an unqualified composite is stored, except
+    // that `public.uuid` (a type named after a built-in) stays qualified:
+    // its bare name is pg_catalog's.
+    let key = match schema.as_deref() {
+        None => pgtypes::user_type_key(bare),
+        Some("public") if domain || !pgtypes::shadowed_by_catalog(bare) => {
+            pgtypes::user_type_key(bare)
+        }
+        Some(s) => format!("{s}.{bare}"),
+    };
+    let builtin =
+        matches!(schema.as_deref(), None | Some("pg_catalog")) && pgtypes::catalog_holds_type(bare);
+    Ok(TypeTarget {
+        key,
+        written,
+        schema,
+        builtin: builtin.then(|| bare.clone()),
+        array: !tn.array_bounds.is_empty(),
+    })
+}
+
 fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectCast) {
         return user_casts::plan_drop(d);
@@ -48200,46 +48357,21 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     // name parts.
     let domain = ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectDomain);
     if ObjectType::try_from(d.remove_type) == Ok(ObjectType::ObjectType) || domain {
-        let mut names = Vec::new();
-        for obj in &d.objects {
-            let Some(N::TypeName(tn)) = obj.node.as_ref() else {
-                return Err(Error::Unsupported("this DROP TYPE target".into()));
-            };
-            // Keep the qualifier: `testschema.t` drops the composite keyed on
-            // `testschema.t`, distinct from a bare `t`. `public.t` normalises to
-            // bare `t`, which is how an unqualified composite is stored.
-            let parts: Vec<String> = tn
-                .names
-                .iter()
-                .filter_map(|n| match n.node.as_ref()? {
-                    N::String(s) => Some(s.sval.clone()),
-                    _ => None,
-                })
-                .collect();
-            let name = match parts.as_slice() {
-                [] => return Err(Error::Parse("DROP TYPE without a name".into())),
-                [bare] => pgtypes::user_type_key(bare),
-                // `public.uuid` (a type named after a built-in) stays
-                // qualified: its bare name is pg_catalog's.
-                [schema, bare]
-                    if schema == "public" && (domain || !pgtypes::shadowed_by_catalog(bare)) =>
-                {
-                    pgtypes::user_type_key(bare)
-                }
-                _ => parts.join("."),
-            };
-            names.push(name);
-        }
+        let targets = d
+            .objects
+            .iter()
+            .map(|o| drop_type_target(o, domain))
+            .collect::<Result<Vec<_>>>()?;
         let cascade = DropBehavior::try_from(d.behavior) == Ok(DropBehavior::DropCascade);
         if domain {
             return Ok(Statement::DropDomain {
-                names,
+                targets,
                 if_exists: d.missing_ok,
                 cascade,
             });
         }
         return Ok(Statement::DropType {
-            names,
+            targets,
             if_exists: d.missing_ok,
             cascade,
         });
@@ -51388,55 +51520,6 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                         };
                         Bson::String(text)
                     })
-            }));
-        }
-        // `pg_get_viewdef(view [, pretty])`: the view's definition, by oid,
-        // regclass or name; NULL for a relation that is no view.
-        if func_name(f).as_deref() == Some("pg_get_viewdef")
-            && !f.args.is_empty()
-            && !correlated::user_function_named("pg_get_viewdef")
-        {
-            let arg = const_value(&f.args[0], params)?;
-            let by_name = match &arg {
-                Bson::String(n) => Some(n.trim_matches('"').to_string()),
-                _ => None,
-            };
-            let oid = match &arg {
-                Bson::Int32(i) => Some(i64::from(*i)),
-                Bson::Int64(i) => Some(*i),
-                Bson::Null => return Ok(Bson::Null),
-                other => regclass_oid(other),
-            };
-            // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
-            let (pretty, wrap) = match f.args.get(1) {
-                Some(a) => match const_value(a, params)? {
-                    Bson::Boolean(b) => (b, None),
-                    Bson::Int32(w) => (true, Some(i64::from(w))),
-                    Bson::Int64(w) => (true, Some(w)),
-                    _ => (false, None),
-                },
-                None => (false, None),
-            };
-            if let Some(wrap) = wrap {
-                return Ok(VIEW_DEFS_MARKED.with(|d| {
-                    d.borrow()
-                        .iter()
-                        .find(|(o, n, _)| Some(*o) == oid || by_name.as_deref() == Some(n.as_str()))
-                        .map_or(Bson::Null, |(_, _, t)| {
-                            Bson::String(ruleutils::render_wrapped(t, wrap))
-                        })
-                }));
-            }
-            let table = if pretty {
-                &VIEW_DEFS_PRETTY
-            } else {
-                &VIEW_DEFS
-            };
-            return Ok(table.with(|d| {
-                d.borrow()
-                    .iter()
-                    .find(|(o, n, _)| Some(*o) == oid || by_name.as_deref() == Some(n.as_str()))
-                    .map_or(Bson::Null, |(_, _, t)| Bson::String(t.clone()))
             }));
         }
         // `pg_get_function_arguments(fn)` / `_identity_arguments` / `_result`:

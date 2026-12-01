@@ -1317,7 +1317,8 @@ pub(crate) fn param_index_inner(root: &mut PlanNode, p: &crate::scan_estimate::P
     let Some(inner) = root.children.get_mut(1) else {
         return;
     };
-    let Some(table) = inner.name.strip_prefix("Seq Scan on ") else {
+    // Drawn as an index scan where the side's own qual has one (RP-1327).
+    let Some(table) = scanned_table(&inner.name) else {
         return;
     };
     let kind = if p.index_only {
@@ -3197,6 +3198,114 @@ pub(crate) fn attach_function_scan(root: &mut PlanNode, scan: &Option<String>) {
         *n = PlanNode::new(name.clone());
         n.details = details;
         n.estimate = estimate;
+    }
+}
+
+/// Draw the scan that stands for a `security_barrier` view (RP-1326) as
+/// `set_plan_references` leaves its Subquery Scan, `scan` the estimate of
+/// the subquery's own plan. One given the physical target list
+/// (`use_physical_tlist`) passes every column through and is removed
+/// (`trivial_subqueryscan`), its plan in its place. Under a node that asks
+/// for a small one (`CP_SMALL_TLIST`) -- a Hash, a Sort, a Materialize, or
+/// a hash join of several batches -- it returns only what the join reads,
+/// and stays unless that is every column in order; the join's clause and
+/// sort keys then name the view's column.
+pub(crate) fn draw_barrier_scan(
+    root: &mut PlanNode,
+    side: &secantus_pgplan::BarrierSide,
+    scan: crate::scan_estimate::Estimate,
+) {
+    fn prop<'n>(n: &'n PlanNode, name: &str) -> Option<&'n str> {
+        n.props
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn reads(n: &PlanNode, alias: &str) -> bool {
+        prop(n, "Relation Name").is_some_and(|rel| {
+            let bare = || secantus_pgplan::schemas::split_key(rel).1;
+            prop(n, "Alias").map_or_else(|| bare() == alias, |a| a == alias)
+        })
+    }
+    /// Whether the scan is under `n`, and then whether it is kept.
+    fn place(
+        n: &mut PlanNode,
+        side: &secantus_pgplan::BarrierSide,
+        scan: crate::scan_estimate::Estimate,
+    ) -> Option<bool> {
+        let hash_join = n.name.starts_with("Hash ") && n.name.ends_with("Join");
+        let batches = match n.children.get(1).and_then(|hash| hash.estimate) {
+            Some((_, _, rows, width)) if hash_join => {
+                secantus_pgplan::joincost::hash_table_size(rows, width).1
+            }
+            _ => 1,
+        };
+        let small = matches!(n.name.as_str(), "Hash" | "Sort" | "Materialize") || batches > 1;
+        for i in 0..n.children.len() {
+            if !reads(&n.children[i], &side.alias) {
+                if let Some(kept) = place(&mut n.children[i], side, scan) {
+                    // Nothing proves a subquery's rows unique.
+                    if i == 1 {
+                        n.inner_unique = false;
+                    }
+                    return Some(kept);
+                }
+                continue;
+            }
+            if i == 1 {
+                n.inner_unique = false;
+            }
+            let kept = small && !side.all_in_order;
+            let child = &mut n.children[i];
+            let subquery = child.estimate.replace(scan);
+            if kept {
+                let mut table = std::mem::replace(child, PlanNode::new(""));
+                let rel = prop(&table, "Relation Name")
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(at) = table.props.iter().position(|(k, _)| k == "Alias") {
+                    let (_, alias) = table.props.remove(at);
+                    if let Some(name) = table.name.strip_suffix(&format!(" {alias}")) {
+                        table.name = name.to_string();
+                    }
+                }
+                if side.under != secantus_pgplan::schemas::split_key(&rel).1 {
+                    table.name = format!("{} {}", table.name, side.under);
+                    table.props.push(("Alias".into(), side.under.clone()));
+                }
+                let view = display_alias(&side.view);
+                let shown = secantus_pgplan::scalar::quote_identifier(&view);
+                let mut node = PlanNode::over(format!("Subquery Scan on {shown}"), table);
+                node.props.push(("Alias".into(), view));
+                node.estimate = subquery;
+                *child = node;
+            }
+            return Some(kept);
+        }
+        None
+    }
+    fn rename(n: &mut PlanNode, (view, table): &(String, String)) {
+        for (label, text) in &mut n.details {
+            match label.as_str() {
+                "Sort Key" if text == table => *text = view.clone(),
+                "Hash Cond" | "Merge Cond" | "Join Filter" => {
+                    if let Some((l, r)) = comparison_operands(text) {
+                        if l == *table {
+                            *text = format!("({view} = {r})");
+                        } else if r == *table {
+                            *text = format!("({l} = {view})");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &mut n.children {
+            rename(c, &(view.clone(), table.clone()));
+        }
+    }
+    if place(root, side, scan) == Some(true) {
+        rename(root, &side.key);
     }
 }
 
@@ -7382,6 +7491,7 @@ mod heap_fetches_tests {
             dummy_relation: false,
             semi_join: None,
             join_removals: Vec::new(),
+            barrier_join: None,
             joins_removed: false,
             removed_reads: Vec::new(),
             init_plans: Vec::new(),

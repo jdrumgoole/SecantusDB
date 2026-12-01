@@ -823,8 +823,23 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         N::DropStmt(d) if names_type(d.remove_type) => {
             let mut kept = Vec::with_capacity(d.objects.len());
             for mut o in std::mem::take(&mut d.objects) {
+                let sent = match o.node.as_ref() {
+                    Some(N::TypeName(tn)) => Some((tn.clone(), crate::type_name_to_string(tn))),
+                    _ => None,
+                };
                 match type_object(&mut o, &object) {
-                    Ok(()) => kept.push(o),
+                    // Errors and notices print the name as written, so a
+                    // rewritten one carries it (`drop_type_target`).
+                    Ok(()) => kept.push(match sent {
+                        Some((tn, written)) if o.node != Some(N::TypeName(tn.clone())) => {
+                            pg_query::protobuf::Node {
+                                node: Some(N::List(pg_query::protobuf::List {
+                                    items: vec![o, schema_node(&written)],
+                                })),
+                            }
+                        }
+                        _ => o,
+                    }),
                     Err(Error::UndefinedObject(m)) if d.missing_ok => {
                         crate::fts::planner_notice(&format!("{m}, skipping"));
                     }

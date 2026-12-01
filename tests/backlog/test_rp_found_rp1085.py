@@ -72,8 +72,7 @@ def test_rename_non_public_domain(dsn: str) -> None:
 @pytest.mark.backlog_fixed("RP-1218")
 def test_renamed_non_public_domain_follows_its_column(dsn: str) -> None:
     """A renamed non-public domain kept its check and its column, answered
-    to its new name only, and dropped by it. (A DROP of the old name is
-    left out: its 42704 carries a position PostgreSQL omits, RP-1365.)"""
+    to its new name only, and dropped by it, not by the old one."""
     got = answers(
         dsn,
         [
@@ -87,6 +86,7 @@ def test_renamed_non_public_domain_follows_its_column(dsn: str) -> None:
             "select 3::s85x.ddb",
             "select 3::s85x.dd",
             "alter domain s85x.ddb rename to ddb",
+            "drop domain s85x.dd",
             "drop domain s85x.ddb cascade",
         ],
     )
@@ -100,6 +100,7 @@ def test_renamed_non_public_domain_follows_its_column(dsn: str) -> None:
         [(3,)],
         ("42704", 'type "s85x.dd" does not exist', "11"),
         ("42710", 'type "ddb" already exists', None),
+        ("42704", 'type "s85x.dd" does not exist', None),
         "DROP DOMAIN",
     ]
 

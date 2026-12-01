@@ -191,10 +191,6 @@ pub struct Catalog<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<TableDef>,
     /// A view's definition SQL, by name.
     pub view_sql: &'a dyn Fn(&str) -> Option<String>,
-    /// The schema a system view was created in, when printing one:
-    /// initdb resolved its names with that schema first on the path, so a
-    /// relation found there is qualified (`generate_relation_name`).
-    pub home_schema: Option<&'a str>,
 }
 
 struct Printer<'a> {
@@ -2989,7 +2985,6 @@ impl<'a> Printer<'a> {
         let parts = names(&f.funcname);
         let name = match parts.as_slice() {
             [s, n] if s == "information_schema" => n,
-            [n] if self.cat.home_schema == Some("information_schema") => n,
             _ => return None,
         };
         let (params, ret) = information_schema_helper(name)?;
@@ -5030,14 +5025,7 @@ impl Printer<'_> {
                     // path (pg_dump sets it empty); `pg_catalog`'s are
                     // always found.
                     None => {
-                        if let Some(home) = self.cat.home_schema.filter(|h| {
-                            *h != "pg_catalog"
-                                && !crate::is_pg_catalog_relation(&rv.relname)
-                                && crate::system_relation_in(h, &rv.relname)
-                        }) {
-                            self.buf.push_str(&q(home));
-                            self.buf.push('.');
-                        } else if matches!(rv.schemaname.as_str(), "" | "public")
+                        if matches!(rv.schemaname.as_str(), "" | "public")
                             && !crate::is_pg_catalog_relation(&rv.relname)
                             && !crate::schemas::search_path().iter().any(|s| s == "public")
                         {
@@ -7206,7 +7194,6 @@ fn expr_node_printed_with(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
@@ -7248,7 +7235,6 @@ pub fn explain_sort_keys(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let targets: Vec<&Node> = s
         .target_list
@@ -7467,7 +7453,6 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -7513,7 +7498,6 @@ pub fn expr_def(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -7561,7 +7545,6 @@ pub fn statistics_expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -7834,7 +7817,6 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            home_schema: None,
         };
         viewdef(sql, written, &cat)
     }
@@ -7939,7 +7921,6 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            home_schema: None,
         };
         let cases = [
             (
@@ -8001,7 +7982,6 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            home_schema: None,
         };
         let want = " SELECT vd_u.id\n   FROM vd_u\n  WHERE (vd_u.id IN ( SELECT vd_u_1.id\n           FROM vd_u vd_u_1));";
         for sql in [
@@ -8310,7 +8290,6 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            home_schema: None,
         };
         join_where(s, &cat)
             .unwrap()
@@ -8329,7 +8308,6 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            home_schema: None,
         };
         class_ranks(s, &cat)
     }
@@ -8463,7 +8441,6 @@ pub fn explain_verbose_scan(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let printer = |unqualified: bool| {
         let mut p = Printer::new(&cat, 0);
@@ -8835,7 +8812,6 @@ pub fn explain_verbose_join(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        home_schema: None,
     };
     let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
         let (refname, def, _) = &sides[i];
@@ -9492,7 +9468,6 @@ mod out_parameter_function_tests {
         let cat = Catalog {
             lookup: &none_t,
             view_sql: &none_v,
-            home_schema: None,
         };
         let got = viewdef(
             "SELECT * FROM pg_show_all_settings() AS A(n, s)",
@@ -9848,7 +9823,6 @@ pub fn explain_verbose_chain(
         let cat = Catalog {
             lookup: &none_lookup,
             view_sql: &none_views,
-            home_schema: None,
         };
         let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
             let (refname, def, _) = &sides[i];

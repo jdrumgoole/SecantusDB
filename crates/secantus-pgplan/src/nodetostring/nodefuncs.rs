@@ -56,7 +56,7 @@ pub(crate) fn expr_type(cat: &Catalog, n: &Node) -> Oid {
 }
 
 /// `exprIsLengthCoercion`.
-fn is_length_coercion(n: &Node) -> Option<i32> {
+pub(crate) fn is_length_coercion(n: &Node) -> Option<i32> {
     match n {
         Node::FuncExpr(f) => {
             if f.funcformat != CoercionForm::ExplicitCast

@@ -19425,7 +19425,6 @@ impl PgHandler {
         let cat = secantus_pgplan::ruleutils::Catalog {
             lookup: &lookup,
             view_sql: &view_sql,
-            home_schema: None,
         };
         // Each one's `written_aliases`, where its document keeps them.
         let mut written: HashMap<String, Vec<bool>> = HashMap::new();
@@ -19463,52 +19462,7 @@ impl PgHandler {
                 .unwrap_or_else(|| format!(" {definition};"));
                 (oid, name, text)
             })
-            .chain(Self::system_view_defs(mode).iter().cloned())
             .collect()
-    }
-
-    /// Every `pg_catalog` and `information_schema` view's definition, as `view_defs_as` prints it
-    /// in `mode` (RP-798): `system_views.sql`'s queries printed by ruleutils over the
-    /// system relations alone, once per process, as they are the same
-    /// for every database. A view the printer does not reproduce is left
-    /// out (NULL), never printed as written.
-    fn system_view_defs(mode: u8) -> &'static [(i64, String, String)] {
-        static DEFS: [OnceLock<Vec<(i64, String, String)>>; 3] =
-            [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-        DEFS[usize::from(mode.min(2))].get_or_init(|| {
-            // The printer qualifies a relation of the view's own schema by
-            // the system relations, which may not be installed yet.
-            catalog_meta::install_system_relations();
-            let queries = secantus_pgplan::nodetostring::system::system_view_queries();
-            let lookup = |n: &str| Self::virtual_table(n);
-            let view_sql = |n: &str| {
-                queries
-                    .iter()
-                    .find(|(_, v, _)| v == n)
-                    .map(|(_, _, q)| q.clone())
-            };
-            catalog_meta::system_class_lines()
-                .filter_map(|line| {
-                    let mut f = line.split('\t');
-                    let oid: i64 = f.next()?.parse().ok()?;
-                    let name = f.next()?;
-                    let nsp = f.next()?;
-                    (f.next()? == "v").then_some(())?;
-                    let cat = secantus_pgplan::ruleutils::Catalog {
-                        lookup: &lookup,
-                        view_sql: &view_sql,
-                        home_schema: Some(nsp),
-                    };
-                    let (_, _, sql) = queries.iter().find(|(s, v, _)| s == nsp && v == name)?;
-                    let text = match mode {
-                        1 => secantus_pgplan::ruleutils::viewdef_pretty(sql, None, &cat),
-                        2 => secantus_pgplan::ruleutils::viewdef_marked(sql, None, &cat),
-                        _ => secantus_pgplan::ruleutils::viewdef(sql, None, &cat),
-                    }?;
-                    Some((oid, name.to_string(), text))
-                })
-                .collect()
-        })
     }
 
     fn views(&self) -> PgWireResult<Vec<(String, String)>> {
@@ -21791,22 +21745,58 @@ impl PgHandler {
                 .ok_or_else(|| missing_relation(&name))?;
             Ok((name, def))
         };
+        // `get_relation_by_qualified_name`: the relation is of the kind the
+        // statement names. A composite type is RP-1682's.
+        let check_kind = |name: &str, right: drop_kind::RelKind| -> PgWireResult<()> {
+            match self.relation_kind(name)? {
+                Some(kind) if kind != right && kind != drop_kind::RelKind::CompositeType => {
+                    let bare = secantus_pgplan::schemas::split_key(name).1;
+                    Err(Self::user_error("42809", right.nota_msg(&bare)))
+                }
+                _ => Ok(()),
+            }
+        };
         match kind {
             "table" => {
+                // A sequence has a definition here too: written back as a
+                // table's, it made a table of its name (RP-1691).
+                check_kind(&Self::comment_relation(names), drop_kind::RelKind::Table)?;
                 let (name, mut def) = table_of(names)?;
                 def.set_comment(comment);
                 self.rewrite_catalog(&name, &def)
             }
             "column" => {
                 let (col, rel) = names.split_last().expect("a column name");
+                // `get_object_address_attribute` looks the column up by
+                // name, outside any expression: no position (RP-1692).
+                let missing_column = |name: &str| {
+                    secantus_pgplan::set_error_unpositioned();
+                    Self::user_error(
+                        "42703",
+                        format!("column \"{col}\" of relation \"{name}\" does not exist"),
+                    )
+                };
+                let name = Self::comment_relation(rel);
+                if let Some(doc) = self.composite_type_doc(&name)? {
+                    return self
+                        .comment_on_attribute(&name, doc, col, comment)?
+                        .ok_or_else(|| missing_column(&name));
+                }
                 let (name, mut def) = table_of(rel)?;
                 let Some(c) = def.columns.iter_mut().find(|c| c.name == *col) else {
-                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".into(),
-                        "42703".into(),
-                        format!("column \"{col}\" of relation \"{name}\" does not exist"),
-                    ))));
+                    return Err(missing_column(&name));
                 };
+                // `CommentObject` checks the kind after the column is found.
+                if self.relation_kind(&name)? == Some(drop_kind::RelKind::Sequence) {
+                    let bare = secantus_pgplan::schemas::split_key(&name).1;
+                    let mut info = ErrorInfo::new(
+                        "ERROR".into(),
+                        "42809".into(), // wrong_object_type
+                        format!("cannot set comment on relation \"{bare}\""),
+                    );
+                    info.detail = Some(drop_kind::RelKind::Sequence.not_supported_detail());
+                    return Err(PgWireError::UserError(Box::new(info)));
+                }
                 match comment {
                     Some(text) => {
                         c.extra.insert("comment", text);
@@ -22041,6 +22031,12 @@ impl PgHandler {
             }
             _ => {
                 let name = Self::comment_relation(names);
+                match kind {
+                    "view" => check_kind(&name, drop_kind::RelKind::View)?,
+                    "materialized view" => check_kind(&name, drop_kind::RelKind::MatView)?,
+                    "sequence" => check_kind(&name, drop_kind::RelKind::Sequence)?,
+                    _ => {}
+                }
                 if kind == "view" && !self.views()?.iter().any(|(n, _)| *n == name) {
                     return Err(missing_relation(&name));
                 }
@@ -24495,8 +24491,21 @@ impl PgHandler {
             })
             .collect();
         Ok(Box::new(move || {
-            let oids = Self::relation_oids_of(comps, views);
             let mut out = head;
+            // A composite type's attributes, under its relation's oid
+            // (RP-1370). Listed here, not with the reads above: every table
+            // leaves its row type in this catalog, so a walk over it for
+            // each catalog version grew the first statement after any DDL
+            // with the schema (RP-1100).
+            for d in comps.iter() {
+                if let Some(relid) = Self::composite_relid(d) {
+                    out.extend(
+                        composite_alter::attribute_comments(d)
+                            .map(|(attnum, c)| (relid, attnum, c)),
+                    );
+                }
+            }
+            let oids = Self::relation_oids_of(comps, views);
             for def in defs.iter() {
                 fn column_comment(c: &Column) -> Option<&str> {
                     c.extra.get_str("comment").ok()
@@ -29691,23 +29700,23 @@ impl PgHandler {
     /// position PostgreSQL would point at when the statement names it.
     fn positioned(mut e: PgWireError, sql: &str) -> PgWireError {
         if let PgWireError::UserError(info) = &mut e {
-            // The type an ALTER TYPE / ALTER DOMAIN names, and the operator
-            // an ALTER OPERATOR does, are looked up without a location, so
-            // their 42704 / 42883 has no position (15.19).
+            // The type an ALTER or a DROP of a TYPE / DOMAIN names, and the
+            // operator an ALTER OPERATOR does, are looked up without a
+            // location, so their 42704 / 42883 has no position (15.19).
             let words: Vec<String> = sql
                 .split_whitespace()
                 .take(2)
                 .map(str::to_ascii_lowercase)
                 .collect();
-            let alter_type = matches!(
+            let names_type = matches!(
                 words
                     .iter()
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .as_slice(),
-                ["alter", "type" | "domain"]
+                ["alter" | "drop", "type" | "domain"]
             );
-            if alter_type && info.code == "42704" && info.message.starts_with("type ") {
+            if names_type && info.code == "42704" && info.message.starts_with("type ") {
                 return e;
             }
             let alter_operator = words.first().map(String::as_str) == Some("alter")
@@ -34222,6 +34231,7 @@ impl PgHandler {
             Statement::GrantRole { .. } => vec![Self::ROLE_MEMBER_COLLECTION.to_string()],
             Statement::Comment { .. } => vec![
                 CATALOG_COLLECTION.to_string(),
+                Self::COMPOSITE_COLLECTION.to_string(),
                 Self::INDEX_COMMENT_COLLECTION.to_string(),
                 Self::BUILTIN_PROC_COMMENT_COLLECTION.to_string(),
                 Self::COMMENT_COLLECTION.to_string(),
@@ -37319,6 +37329,9 @@ impl PgHandler {
     }
 
     pub(crate) fn with_executor_hooks<R>(&self, f: impl FnOnce() -> R) -> R {
+        // The catalog a system view's definition is printed over, read for
+        // the statement's first such call.
+        let printing = std::cell::OnceCell::new();
         let hook = |name: &str, args: &[Bson]| -> std::result::Result<Bson, PlanError> {
             // `nextval` / `setval` write the sequence, so a READ ONLY
             // transaction refuses them as it would an INSERT.
@@ -37327,6 +37340,11 @@ impl PgHandler {
                     "25006",
                     format!("cannot execute {name}() in a read-only transaction"),
                 ));
+            }
+            if name == "pg_get_viewdef" {
+                return secantus_pgplan::viewdef_call(args, &|oid, style| {
+                    self.system_viewdef(oid, style, &printing)
+                });
             }
             self.sequence_call(name, args).map_err(Self::to_plan_error)
         };
@@ -45831,9 +45849,11 @@ impl PgHandler {
             }
         };
         let types_dropped: Vec<String> = match &stmt {
-            Statement::DropType { names, .. } | Statement::DropDomain { names, .. } => {
-                names.clone()
-            }
+            Statement::DropType { targets, .. } | Statement::DropDomain { targets, .. } => targets
+                .iter()
+                .filter(|t| !t.array)
+                .map(|t| t.key.clone())
+                .collect(),
             _ => Vec::new(),
         };
         let temp_created = match &stmt {
@@ -48296,50 +48316,26 @@ impl PgHandler {
             }
 
             Statement::DropType {
-                names,
+                targets,
                 if_exists,
                 cascade,
             } => {
-                // A temp type is named `pg_temp.t`, or bare `t` while the
-                // session's temp namespace (first in the path) holds it.
-                let names: Vec<String> = names
-                    .into_iter()
-                    .map(|n| self.temp_type_key(&n).unwrap_or(n))
-                    .collect();
+                let found = self.find_drop_targets(&targets, false, if_exists)?;
+                self.refuse_undroppable_types(&found)?;
                 self.ensure_collection(Self::ENUM_COLLECTION)?;
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::RANGE_COLLECTION)?;
-                // The user types the statement names that exist: a DROP of
+                // The user types the statement names: a DROP of
                 // several goes through one dependency walk
                 // (`performMultipleDeletions`), so what depends on one of
                 // them is refused, or cascaded to, once, and one of them
                 // over another is not a dependent of it (RP-607).
                 let domains = self.domains()?;
-                let mut targets: Vec<String> = Vec::new();
-                for name in &names {
-                    let exists = domains.iter().any(|d| d.name == *name)
-                        || self.enums()?.iter().any(|(n, _, _)| n == name)
-                        || self.composites()?.iter().any(|(n, _, _)| n == name)
-                        || self.ranges()?.iter().any(|(n, _, _)| n == name);
-                    if exists && !targets.contains(name) {
-                        targets.push(name.clone());
-                    }
-                }
+                let targets: Vec<String> = found.iter().map(|t| t.key.clone()).collect();
                 if targets.len() > 1 {
                     self.drop_type_value_dependents(&targets, &targets, cascade)?;
                 }
-                for name in &names {
-                    // A bare built-in name is pg_catalog's type, even beside a
-                    // `public` one of that name (measured on 15.19).
-                    if secantus_pgplan::pgtypes::shadowed_by_catalog(name) {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "2BP01".into(), // dependent_objects_still_exist
-                            format!(
-                                "cannot drop type {name} because it is required by the database system"
-                            ),
-                        ))));
-                    }
+                for (name, written) in found.iter().map(|t| (&t.key, &t.written)) {
                     // A table's row type goes with the table, not on its own
                     // (measured on 16). `findDependentObjects` reads the
                     // type's own INTERNAL dependency on the table before any
@@ -48487,26 +48483,13 @@ impl PgHandler {
                         self.note_uncommitted_type(Self::RANGE_COLLECTION, name, None);
                     }
                     let removed = from_enum + from_comp + from_range + from_domain;
+                    // Found above and not there to remove: another session
+                    // dropped it in between.
                     if removed == 0 {
-                        if if_exists {
-                            self.notice(
-                                "00000",
-                                format!(
-                                    "type \"{}\" does not exist, skipping",
-                                    secantus_pgplan::pgtypes::user_type_catalog_name(name)
-                                ),
-                                None,
-                            );
-                            continue;
-                        }
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "42704".into(), // undefined_object
-                            format!(
-                                "type \"{}\" does not exist",
-                                secantus_pgplan::pgtypes::user_type_catalog_name(name)
-                            ),
-                        ))));
+                        return Err(Self::user_error(
+                            "42704", // undefined_object
+                            format!("type \"{written}\" does not exist"),
+                        ));
                     }
                 }
                 Ok(vec![Response::Execution(Tag::new("DROP TYPE"))])
@@ -49008,6 +48991,14 @@ impl PgHandler {
                     })
                 }) {
                     return self.execute_statement((**joined).clone(), max_rows);
+                }
+                // A join to a `security_barrier` view, its table standing
+                // for its subquery where that prices (RP-1326).
+                if let Some(b) = &options.barrier_join {
+                    let _side = scan_estimate::explain_barrier_side(&b.side);
+                    if self.barrier_join_priced(&b.joined) {
+                        return self.execute_statement((*b.joined).clone(), max_rows);
+                    }
                 }
                 // Only the CTEs this statement's trees draw (RP-1158).
                 drop(explain::take_cte_plans());
@@ -51531,6 +51522,9 @@ impl PgHandler {
                     ctes.append(&mut tree.init_plans);
                     tree.init_plans = ctes;
                 }
+                if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
+                    explain::draw_barrier_scan(&mut tree, &side, scan);
+                }
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {
                     (
@@ -52407,11 +52401,11 @@ impl PgHandler {
                 Ok(vec![Response::Execution(Tag::new("ALTER DOMAIN"))])
             }
             Statement::DropDomain {
-                names,
+                targets,
                 if_exists,
                 cascade,
             } => {
-                self.drop_domains(&names, if_exists, cascade)?;
+                self.drop_domains(&targets, if_exists, cascade)?;
                 Ok(vec![Response::Execution(Tag::new("DROP DOMAIN"))])
             }
             Statement::Grant {

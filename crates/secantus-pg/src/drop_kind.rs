@@ -26,7 +26,7 @@ pub(crate) enum RelKind {
 
 impl RelKind {
     /// `dropmsgstringarray`'s `nota_msg`, for the kind the DROP expected.
-    fn nota_msg(self, name: &str) -> String {
+    pub(crate) fn nota_msg(self, name: &str) -> String {
         match self {
             RelKind::Table => format!("\"{name}\" is not a table"),
             RelKind::Sequence => format!("\"{name}\" is not a sequence"),
@@ -49,6 +49,20 @@ impl RelKind {
             RelKind::CompositeType => "type",
             RelKind::ForeignTable => "foreign table",
         }
+    }
+
+    /// `errdetail_relkind_not_supported`.
+    pub(crate) fn not_supported_detail(self) -> String {
+        let what = match self {
+            RelKind::Table => "tables",
+            RelKind::View => "views",
+            RelKind::MatView => "materialized views",
+            RelKind::Sequence => "sequences",
+            RelKind::Index => "indexes",
+            RelKind::CompositeType => "composite types",
+            RelKind::ForeignTable => "foreign tables",
+        };
+        format!("This operation is not supported for {what}.")
     }
 
     /// `dropmsgstringarray`'s `drophint_msg`, for the kind the relation is.

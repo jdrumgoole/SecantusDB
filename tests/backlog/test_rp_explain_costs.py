@@ -242,6 +242,31 @@ _PULLED = _REMOVABLE + [
     "alter view kvs set (security_barrier)",
 ]
 
+# Those, two small tables, one of a single row, and security barrier
+# views that rename, filter and bound what they show (RP-1326).
+_BARRIER = _PULLED + [
+    "create table s (a int, c int)",
+    "insert into s select g * 3, g % 10 from generate_series(1, 60) g",
+    "create table o (a int, c int)",
+    "insert into o select 5, 6",
+    "create view kw1 with (security_barrier) as select a as x, b from k where b = 'v1'",
+    "create view kr with (security_barrier) as select * from k where a < 10",
+    "create view sv with (security_barrier) as select a, c from s",
+    'create view "Q v" with (security_barrier) as select a, b as "X y" from k',
+    "analyze s",
+    "analyze o",
+]
+
+# Two tables large enough that PostgreSQL scans them in parallel.
+_LARGE = _ANALYSED + [
+    "create table w (a int, b text)",
+    "insert into w select g, repeat('x', 900) from generate_series(1, 20000) g",
+    "create table big (a int, b text)",
+    "insert into big select g, repeat('y', 600) from generate_series(1, 20000) g",
+    "analyze w",
+    "analyze big",
+]
+
 # Those, and tables keyed on a bigint column, unique (`h`) and not (`g`),
 # and one of a float8 (`f`), for comparisons across types (RP-411, RP-1307).
 _CROSS_TYPE = _ANALYSED + [
@@ -504,6 +529,13 @@ _ANALYSED_ANTI = _ANALYSED + [
     "analyze k9",
     "analyze kx",
     "analyze sm",
+]
+
+# Those, and a table of one row (RP-1327).
+_ANALYSED_ANTI_ONE = _ANALYSED_ANTI + [
+    "create table o (a int, c int)",
+    "insert into o select 5, 6",
+    "analyze o",
 ]
 
 # Those, twenty and thirty analysed rows, the second's key its primary key,
@@ -3774,6 +3806,114 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = 3)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): an ON's
+    # constant on a LEFT or anti join's nullable key leaves its join clause
+    # (`ec_below_outer_join`) and restricts that side's cheapest scan
+    # (RP-1327); and a merge join over such a scan, still unpriced.
+    "a left join's constant on its nullable side is priced": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b, u.b from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=5)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=6)",
+            "        ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join to a view fixing its nullable key": (
+        "RP-1327",
+        _PULLED,
+        "explain select e.b, uv.b from e left join uv on uv.a = e.a",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=5)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=6)",
+            "        ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's nullable constant is read index-only": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b, u.a from e left join u on u.a = e.a and u.a = 3",
+        [
+            "Hash Left Join  (cost=8.30..25.94 rows=1000 width=7)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=4)",
+            "        ->  Index Only Scan using u_a on u  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's constant on a repeated nullable key is a bitmap": (
+        "RP-1327",
+        _ANALYSED_ANTI,
+        "explain select e.b, kx.b from e left join kx on kx.a = e.a and kx.a = 3",
+        [
+            "Hash Right Join  (cost=31.85..37.12 rows=1000 width=6)",
+            "  Hash Cond: (kx.a = e.a)",
+            "  ->  Bitmap Heap Scan on kx  (cost=4.35..9.48 rows=10 width=7)",
+            "        Recheck Cond: (a = 3)",
+            "        ->  Bitmap Index Scan on kx_a  (cost=0.00..4.35 rows=10 width=0)",
+            "              Index Cond: (a = 3)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a merge right join reads its nullable constant in order": (
+        "RP-1714",
+        _ANALYSED_ANTI,
+        "explain select sm.b, kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a < 2",
+        [
+            "Merge Right Join  (cost=1.54..6.36 rows=1 width=5)",
+            "  Merge Cond: (kx.a = sm.a)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..24.28 rows=10 width=7)",
+            "        Index Cond: (a = 3)",
+            "  ->  Sort  (cost=1.26..1.26 rows=1 width=6)",
+            "        Sort Key: sm.a",
+            "        ->  Seq Scan on sm  (cost=0.00..1.25 rows=1 width=6)",
+            "              Filter: (a < 2)",
+        ],
+    ),
+    "a left join probes its nullable index beside its constant": (
+        "RP-1327",
+        _ANALYSED_ANTI_ONE,
+        "explain select o.c, kx.b from o left join kx on kx.a = o.a and kx.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..9.31 rows=1 width=7)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: ((a = o.a) AND (a = 3))",
+        ],
+    ),
+    "a left join probes its nullable index-only beside its constant": (
+        "RP-1327",
+        _ANALYSED_ANTI_ONE,
+        "explain select o.c, kx.a from o left join kx on kx.a = o.a and kx.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..9.31 rows=1 width=8)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Index Only Scan using kx_a on kx  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: ((a = o.a) AND (a = 3))",
+        ],
+    ),
+    "an anti join's constant on its nullable side is an index condition": (
+        "RP-1327",
+        _REMOVABLE,
+        "explain select e.b from e left join u on u.a = e.a and u.a = 3 where u.a is null",
+        [
+            "Hash Anti Join  (cost=8.30..35.92 rows=999 width=3)",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.29..8.29 rows=1 width=4)",
+            "        ->  Index Only Scan using u_a on u  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
     "a full join to a filtered subquery filters its table": (
         "RP-1328",
         _REMOVABLE,
@@ -3786,6 +3926,411 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash",
             "        ->  Seq Scan on k",
             "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-01): a join
+    # to a security barrier view is priced as one to its subquery, with
+    # none of its table's statistics, indexes or unique keys, and the
+    # Subquery Scan is drawn where it is not trivial (RP-1326); and what
+    # was found beside it.
+    "a left join to a security barrier view is priced as its subquery": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an inner join to a security barrier view": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from e join kvs on kvs.a = e.a",
+        [
+            "Hash Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a comma join to a security barrier view under a where": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from kvs, e where e.a = kvs.a and e.b = 'v1'",
+        [
+            "Hash Join  (cost=18.75..48.50 rows=100 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a right join to a security barrier view": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.b from e right join kvs on kvs.a = e.a",
+        [
+            "Hash Left Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view's unread column is a null": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kvs.a from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=7)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view proves no join removable": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=3)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a sorted security barrier view keeps its subquery scan": (
+        "RP-1326",
+        _BARRIER,
+        "explain select k.b, kvs.b from k join kvs on k.b = kvs.b",
+        [
+            "Merge Join  (cost=139.66..219.66 rows=5000 width=6)",
+            "  Merge Cond: (k.b = kvs.b)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: k.b",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=74.83..77.33 rows=1000 width=3)",
+            "        Sort Key: kvs.b",
+            "        ->  Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=3)",
+            "              ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a hashed security barrier view keeps its subquery scan": (
+        "RP-1326",
+        _BARRIER,
+        "explain select k.b, sv.c from k left join sv on k.a = sv.a",
+        [
+            "Hash Left Join  (cost=2.95..22.30 rows=1000 width=7)",
+            "  Hash Cond: (k.a = sv.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=2.20..2.20 rows=60 width=8)",
+            "        ->  Subquery Scan on sv  (cost=0.00..2.20 rows=60 width=8)",
+            "              ->  Seq Scan on s  (cost=0.00..1.60 rows=60 width=8)",
+        ],
+    ),
+    "a hashed security barrier view read whole in order is its table": (
+        "RP-1326",
+        _BARRIER,
+        "explain select k.b, sv.a, sv.c from k join sv on k.a = sv.a",
+        [
+            "Hash Join  (cost=2.95..22.30 rows=60 width=11)",
+            "  Hash Cond: (k.a = s.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=2.20..2.20 rows=60 width=8)",
+            "        ->  Seq Scan on s  (cost=0.00..1.60 rows=60 width=8)",
+        ],
+    ),
+    "a security barrier view's where filters its table": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kw1.b from kw1 left join e on e.a = kw1.x",
+        [
+            "Hash Right Join  (cost=19.75..39.50 rows=100 width=6)",
+            "  Hash Cond: (e.a = kw1.x)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=7)",
+            "        ->  Subquery Scan on kw1  (cost=0.00..18.50 rows=100 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a security barrier view's bound is its index's": (
+        "RP-1326",
+        _BARRIER,
+        "explain select e.b, kr.b from e join kr on kr.a = e.a",
+        [
+            "Hash Join  (cost=8.63..27.48 rows=9 width=6)",
+            "  Hash Cond: (e.a = kr.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.52..8.52 rows=9 width=7)",
+            "        ->  Subquery Scan on kr  (cost=0.28..8.52 rows=9 width=7)",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=7)",
+            "                    Index Cond: (a < 10)",
+        ],
+    ),
+    "a security barrier view's name is quoted": (
+        "RP-1326",
+        _BARRIER,
+        'explain select e.b, "Q v"."X y" from e join "Q v" on "Q v"."X y" = e.b',
+        [
+            "Merge Join  (cost=139.66..219.66 rows=5000 width=6)",
+            '  Merge Cond: (e.b = "Q v"."X y")',
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=74.83..77.33 rows=1000 width=3)",
+            '        Sort Key: "Q v"."X y"',
+            '        ->  Subquery Scan on "Q v"  (cost=0.00..25.00 rows=1000 width=3)',
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an inner nested loop's join filter is in from order": (
+        "RP-1707",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.a = o.a",
+        [
+            "Nested Loop  (cost=0.00..2.03 rows=1 width=8)",
+            "  Join Filter: (o.a = o2.a)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "an inner nested loop's join filter is in from order with its second table outer": (
+        "RP-1707",
+        _NEVER_ANALYSED,
+        "explain select e.b, k.b from e join k on k.a = e.a order by k.a limit 3",
+        [
+            "Limit  (cost=0.15..57.52 rows=3 width=68)",
+            "  ->  Nested Loop  (cost=0.15..24286.58 rows=1270 width=68)",
+            "        Join Filter: (e.a = k.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.15..67.20 rows=1270 width=36)",
+            "        ->  Materialize  (cost=0.00..29.05 rows=1270 width=36)",
+            "              ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    "an inner nested loop's join filter follows a swapped from": (
+        "RP-1707",
+        _NEVER_ANALYSED,
+        "explain select e.b, k.b from k join e on e.a = k.a order by k.a limit 3",
+        [
+            "Limit  (cost=0.15..57.52 rows=3 width=68)",
+            "  ->  Nested Loop  (cost=0.15..24286.58 rows=1270 width=68)",
+            "        Join Filter: (k.a = e.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.15..67.20 rows=1270 width=36)",
+            "        ->  Materialize  (cost=0.00..29.05 rows=1270 width=36)",
+            "              ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    "a left nested loop's join filter is as written": (
+        "RP-1707",
+        _BARRIER,
+        "explain select o.c, o2.c from o left join o o2 on o2.a = o.a",
+        [
+            "Nested Loop Left Join  (cost=0.00..2.03 rows=1 width=8)",
+            "  Join Filter: (o2.a = o.a)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a full join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e full join kvs on kvs.a = e.a",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a sort over a join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a = e.a order by e.b",
+        [
+            "Sort",
+            "  Sort Key: e.b",
+            "  ->  Hash Right Join",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on e",
+        ],
+    ),
+    "an aggregate over a join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select count(*) from e left join kvs on kvs.b = e.b",
+        [
+            "Aggregate",
+            "  ->  Merge Left Join",
+            "        Merge Cond: (e.b = kvs.b)",
+            "        ->  Sort",
+            "              Sort Key: e.b",
+            "              ->  Seq Scan on e",
+            "        ->  Sort",
+            "              Sort Key: kvs.b",
+            "              ->  Subquery Scan on kvs",
+            "                    ->  Seq Scan on k",
+        ],
+    ),
+    "a join using to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e join kvs using (a)",
+        [
+            "Hash Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a constant on the key joined to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a = e.a where e.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (k.a = e.a)",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "an on qual of a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b from e left join kvs on kvs.a = e.a and kvs.b = 'v1'",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = kvs.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Subquery Scan on kvs",
+            "              ->  Seq Scan on k",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a security barrier view read under its table's name": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, k.b from e join kvs k on e.b = k.b",
+        [
+            "Merge Join",
+            "  Merge Cond: (e.b = k.b)",
+            "  ->  Sort",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e",
+            "  ->  Sort",
+            "        Sort Key: k.b",
+            "        ->  Subquery Scan on k",
+            "              ->  Seq Scan on k k_1",
+        ],
+    ),
+    "an expression over a joined security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.a + 1 from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a security barrier view beside a third table": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kvs.b, u.b from e left join kvs on kvs.a = e.a "
+        "join u on u.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = u.a)",
+            "  ->  Hash Right Join",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on u",
+        ],
+    ),
+    "verbose of a join to a security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off, verbose) select e.b, kvs.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join",
+            "  Output: e.b, k.b",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on public.k",
+            "        Output: k.a, k.b",
+            "  ->  Hash",
+            "        Output: e.b, e.a",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.b, e.a",
+        ],
+    ),
+    "a security barrier view read alone is its table": (
+        "RP-1704",
+        _BARRIER,
+        "explain select * from kvs",
+        [
+            "Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view read alone in part": (
+        "RP-1704",
+        _BARRIER,
+        "explain select a from kvs",
+        [
+            "Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=4)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+        ],
+    ),
+    "a leakproof qual is pushed into a security barrier view": (
+        "RP-1704",
+        _BARRIER,
+        "explain select * from kvs where a = 3",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: (a = 3)",
+        ],
+    ),
+    "a nested loop of two one-row tables on two equalities": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.a = o.a and o2.c = o.c",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o.a = o2.a) AND (o.c = o2.c))",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a join of two large tables is parallel": (
+        "RP-1706",
+        _LARGE,
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=2931.71..7662.69 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=1931.71..4662.69 rows=11765 width=1508)",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w  (cost=0.00..2617.65 rows=11765 width=908)",
+            "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
+            "              ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
         ],
     ),
     "a materialized cte is a cte scan": (
@@ -8866,7 +9411,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's contradictory on gates its priced nullable side": (
-        "RP-1596",
+        "RP-1596:fixed",
         _ANALYSED,
         "explain select * from e left join k on e.a = k.a and k.a = 3 and k.a = 4",
         [
@@ -21912,7 +22457,10 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1327",
         "RP-1106",
+        "RP-1326",
+        "RP-1707",
         "RP-1322",
         "RP-1325",
         "RP-1552",

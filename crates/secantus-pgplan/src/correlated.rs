@@ -2635,6 +2635,8 @@ pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[
     // An object's description reads every catalog (RP-199), and so does
     // whether a name finds it (RP-210).
     "pg_describe_object",
+    // So does printing a system view's definition (RP-798).
+    "pg_get_viewdef",
     "pg_identify_object",
     "pg_identify_object_as_address",
     "pg_get_object_address",
@@ -2724,7 +2726,7 @@ pub fn executor_function_type(name: &str) -> Option<&'static str> {
         "set_limit" => "float4",
         "set_config" => "text",
         "pg_my_temp_schema" => "oid",
-        "pg_get_serial_sequence" | "pg_describe_object" => "text",
+        "pg_get_serial_sequence" | "pg_describe_object" | "pg_get_viewdef" => "text",
         "pg_identify_object" | "pg_identify_object_as_address" | "pg_get_object_address" => {
             "record"
         }
@@ -2763,7 +2765,8 @@ pub(crate) fn call_sequence(name: &str, args: &[Bson]) -> Result<Bson> {
     // `oid`, to which every object-identifier type is binary coercible
     // (`pg_stat_get_numscans('pg_class'::regclass)`), so it keeps the
     // value and its oid: a name resolves only a user relation (RP-1143).
-    let by_oid = name.starts_with("pg_stat_");
+    // `pg_get_viewdef` has a form of its own for a name.
+    let by_oid = name.starts_with("pg_stat_") || name == "pg_get_viewdef";
     let args: Vec<Bson> = args
         .iter()
         .map(|a| match crate::regclass_oid(a) {

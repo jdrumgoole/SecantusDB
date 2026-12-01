@@ -188,21 +188,12 @@ impl PgHandler {
         if allowed.contains(&kind) {
             return Ok(());
         }
-        let what = match kind {
-            RelKind::Table => "tables",
-            RelKind::View => "views",
-            RelKind::MatView => "materialized views",
-            RelKind::Sequence => "sequences",
-            RelKind::Index => "indexes",
-            RelKind::CompositeType => "composite types",
-            RelKind::ForeignTable => "foreign tables",
-        };
         let mut info = ErrorInfo::new(
             "ERROR".into(),
             "42809".into(),
             format!("relation \"{bare}\" cannot have rules"),
         );
-        info.detail = Some(format!("This operation is not supported for {what}."));
+        info.detail = Some(kind.not_supported_detail());
         Err(PgWireError::UserError(Box::new(info)))
     }
 
@@ -720,7 +711,6 @@ impl PgHandler {
         let cat = secantus_pgplan::ruleutils::Catalog {
             lookup: &lookup,
             view_sql: &view_sql,
-            home_schema: None,
         };
         self.rule_docs()
             .iter()

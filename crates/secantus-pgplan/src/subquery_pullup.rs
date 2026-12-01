@@ -13,7 +13,7 @@
 use super::*;
 use pg_query::protobuf::{BoolExpr, BoolExprType, ColumnRef, Node, SelectStmt};
 
-fn string_fields(c: &ColumnRef) -> Option<Vec<String>> {
+pub(crate) fn string_fields(c: &ColumnRef) -> Option<Vec<String>> {
     c.fields
         .iter()
         .map(|f| match f.node.as_ref() {
@@ -118,7 +118,7 @@ fn simple(
     Some((name, cols))
 }
 
-fn and_args(n: Node, out: &mut Vec<Node>) {
+pub(crate) fn and_args(n: Node, out: &mut Vec<Node>) {
     if let Some(N::BoolExpr(b)) = n.node.as_ref() {
         if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::AndExpr) {
             out.extend(b.args.iter().cloned());
@@ -323,14 +323,14 @@ fn side_relations(
 
 /// What a JOIN side's body pulls up to: its FROM item, each column it
 /// shows, and its WHERE.
-type Body = (Node, Vec<(String, (String, String))>, Option<Node>);
+pub(crate) type Body = (Node, Vec<(String, (String, String))>, Option<Node>);
 
 /// The body of a JOIN side as `is_simple_subquery` takes it, and what it
 /// pulls up to: a plain SELECT of one FROM item of plain relations, whose
 /// outputs are bare column references, renamed by `names`. A WHERE only
 /// where `allow_where`: its quals become the JOIN's own, which is the same
 /// query for an inner join's side and an outer join's nullable one.
-fn pulled_body(
+pub(crate) fn pulled_body(
     sub: &SelectStmt,
     names: &[String],
     allow_where: bool,
@@ -654,7 +654,7 @@ fn blank_subqueries(n: &mut Node, lateral: &mut bool) {
 }
 
 /// The AND of `args`, or the one of them.
-fn and_of(mut args: Vec<Node>) -> Node {
+pub(crate) fn and_of(mut args: Vec<Node>) -> Node {
     if args.len() == 1 {
         return args.remove(0);
     }
@@ -825,7 +825,7 @@ fn walk_join_quals(n: &mut Node, visit: &mut dyn FnMut(&mut Node) -> Result<()>)
 }
 
 /// One JOIN side of `s` pulled up, or `None` when none is.
-fn pull_up_one_side(
+pub(crate) fn pull_up_one_side(
     s: &SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<SelectStmt> {

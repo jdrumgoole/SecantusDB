@@ -30,6 +30,7 @@ mod coerce;
 mod collate;
 mod cte_walk;
 mod datum;
+pub mod deparse;
 mod expr;
 mod func;
 mod funcapi;
@@ -134,5 +135,5 @@ pub struct RuleTrees {
 
 pub use parse::{
     analyze_create_matview, analyze_create_rule, analyze_create_view, analyze_select,
-    is_system_relation, split_initdb_file, AnalysisContext,
+    analyze_view_query, is_system_relation, split_initdb_file, AnalysisContext,
 };

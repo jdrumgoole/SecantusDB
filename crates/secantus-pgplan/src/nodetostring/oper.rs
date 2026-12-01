@@ -144,7 +144,7 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `left_oper`.
-    fn left_oper(&self, names: &[String], arg: Oid) -> R<Oid> {
+    pub fn left_oper(&self, names: &[String], arg: Oid) -> R<Oid> {
         let exact = self.opername_get_oprid(names, 0, arg)?;
         if exact != 0 {
             return Ok(exact);
