@@ -2429,27 +2429,64 @@ a regression test.
       Backlog-ID: RP-1573
 
 - [ ] **A LEFT JOIN whose WHERE fixes its outer key is still unpriced
-      beside a further ON clause, as an anti join, over keys of two types
-      or under two different constants.** Each prints a join with every
-      cost zero here, with no implied filter on the nullable side.
-      Measured on a private PostgreSQL 15.20 cluster (`e`, `k` analysed,
-      1000 rows; `k.a` the primary key), `select * from e left join k on
-      ...`: `e.a = k.a and e.b = k.b where e.a = 3` is the `Nested Loop
-      Left Join (cost=0.28..25.81 ...)` over `Index Cond: (a = 3)`, `Join
-      Filter: ((e.a = k.a) AND (e.b = k.b))`; `e.a = k.a and e.b < k.b
-      where e.a = 3` is the same loop, its `Join Filter` the thrown-back
-      equality last (`((e.b < k.b) AND (e.a = k.a))`); `e.a = k.a where
-      e.a = 3 and k.a is null` is a `Nested Loop Anti Join
-      (cost=0.28..25.80 ...)` over the same scans; an `int` outer key and a
-      `bigint` inner one is the loop with the cross-type `Index Cond: (a =
-      3)`; and `where e.a = 3 and e.a = 4` is a `Result` with `One-Time
-      Filter: false`. `carry_outer_constant`, which carries the constant
-      for joined rows, is called for one join clause and no anti join, and
-      declines keys of two types and several constants;
-      `hash_join_of_with` prices no join filter beside a redundant clause.
-      Found while working RP-1149.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key of another type], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's outer key fixed to two constants]
-      Backlog-ID: RP-1495
+      where two clauses are fixed, an index offers another path, the keys
+      are varchar and text, or an ORDER BY reads a further join key.**
+      Each prints a hash join with every cost zero here. Measured on a
+      private PostgreSQL 15.20 cluster (`e`, `k` analysed, 1000 rows;
+      `k.a` the primary key): `e.a = k.a and e.b = k.b where e.a = 3 and
+      e.b = 'v3'` and `t.a = u.a and t.a = u.c where t.a = 3` filter the
+      nullable side by both constants (`carry_outer_constants` declines
+      several fixed clauses, and a scan holds one `implied_filter`); an
+      index on a further clause's key (`... where e.b = 'v3'` over
+      `k_pkey`) or, where the constant leaves more than one row, on the
+      fixed one (`n_a`, 100 rows a key) makes merges and parameterized
+      scans `fixed_outer_join_of` does not weigh, so it prices nothing; a
+      `varchar` key joined to a `text` one is a Nested Loop Left Join over
+      both filtered scans; and `order by e.b` over `e.a = k.a and e.b =
+      k.b` is a Sort over the loop. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside another fixed one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key joined to two inner columns], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an indexed equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed varchar outer key and a text inner one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality under its order by]
+      Backlog-ID: RP-1595
+
+- [ ] **A LEFT JOIN whose ON contradicts itself on its nullable side is
+      unpriced.** `explain select * from e left join k on e.a = k.a and
+      k.a = 3 and k.a = 4` prints PostgreSQL 15.20's plan (a private
+      cluster), the gated `Result` under the Hash, with every cost zero;
+      PostgreSQL prices it (`Hash Left Join (cost=8.30..25.94 rows=1000
+      width=14)`). Where the nullable side is itself a join, `e left join
+      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a`, the gate is
+      missing as well: both constants print as a `Join Filter`. Found
+      while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's contradictory on gates its priced nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
+      Backlog-ID: RP-1596
+
+- [ ] **A contradictory WHERE over a removed LEFT JOIN leaves the join's
+      key out of the scan's width.** `explain select e.b from e left join
+      k on e.a = k.a where e.a = 3 and e.a = 4` prints `Seq Scan on e
+      (... width=3)` under its `Result`; a private PostgreSQL 15.20
+      cluster prints `width=7`, the removed ON's `e.a` still in the scan's
+      target list (RP-1486's rule, not applied under a gate). `count(*)`
+      over it is width 0 here, 4 there. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a removed join's key is in a contradictory scan's width]
+      Backlog-ID: RP-1597
+
+- [ ] **A LEFT JOIN hashed with a join filter returns each row's matches
+      in another order.** `select (array_agg(m2.b))[1:3] from m left join m
+      m2 on m.a = m2.a and m.b < m2.b where m.a = 3` (`m` analysed, 1000
+      rows, ten keys) is `v993, v983, v973` on a private PostgreSQL 15.20
+      cluster, its Hash Left Join's bucket newest first; here `v33, v43,
+      v53`. The same beside `<>`. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash left join with a join filter come newest first], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash left join with a not-equal filter come newest first]
+      Backlog-ID: RP-1598
+
+- [ ] **`pg_get_expr` of a bigint or smallint column default prints a bare
+      number.** After `alter table v alter a set default 5000000000` (`a`
+      a `bigint`), `select pg_get_expr(adbin, adrelid) from pg_attrdef` is
+      `'5000000000'::bigint` on PostgreSQL 15.20 and `5000000000` here; a
+      `smallint` default of `'7'` is `'7'::smallint` there and `7` here.
+      Views, constraints and index predicates print as PostgreSQL does.
+      Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bigint column default prints as its type], tests/backlog/test_rp_explain_costs.py::test_plan[a smallint column default prints as its type]
+      Backlog-ID: RP-1599
 
 - [ ] **A LEFT JOIN whose preserved side a WHERE range cuts to a few rows
       is an unpriced Hash Left Join, not a nested loop into the nullable

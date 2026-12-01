@@ -13157,7 +13157,10 @@ impl PgHandler {
             self.lookup(table)
                 .and_then(|d| d.column(col).map(|c| c.pg_type.clone()))
         };
-        if ty(&join.left.0, &lc)? != ty(&join.right.0, &rc)? {
+        // A LEFT join's keys may be two types of one operator family, whose
+        // `=` with the constant crosses them (RP-1495).
+        let (lt, rt) = (ty(&join.left.0, &lc)?, ty(&join.right.0, &rc)?);
+        if lt != rt && !(join.left_join && scan_estimate::one_equality_family(&lt, &rt)) {
             return None;
         }
         let mut implied = join.as_ref().clone();
@@ -49919,6 +49922,7 @@ impl PgHandler {
                                 if let Some((implied, from)) = self.joined_left_implied(&sel) {
                                     explain::mark_implied_filters(join_node, &implied, &from);
                                 }
+                                join_node.fixed_clause = self.joined_fixed_clause(&sel);
                                 explain::apply_join_pick(
                                     join_node,
                                     &sel,
@@ -49997,6 +50001,7 @@ impl PgHandler {
                             {
                                 explain::mark_implied_filters(&mut tree, &implied, &from);
                             }
+                            tree.fixed_clause = self.joined_fixed_clause(sel);
                             explain::apply_join_pick(
                                 &mut tree,
                                 sel,
@@ -51108,11 +51113,23 @@ impl PgHandler {
                         && tree.children.len() == 1
                         && tree.children[0].name == "Result"
                     {
-                        if let Some(w) = self.dummy_target_width(inner.as_ref()) {
+                        // A dummy join's Result already has its columns'
+                        // widths (RP-1600).
+                        let joined = width.filter(|w| *w > 0);
+                        if let Some(w) = self.dummy_target_width(inner.as_ref()).or(joined) {
                             tree.estimate = Some(scan_estimate::sort_estimate(
                                 (0.0, 0.0, 0.0, w),
                                 self.kb_setting("work_mem", 4096),
                             ));
+                        }
+                    }
+                    // `adjust_limit_rows_costs` clamps the rows to one,
+                    // over an input that costs nothing (RP-1600).
+                    if let (Some(w), "Limit", [below]) =
+                        (width, tree.name.as_str(), tree.children.as_slice())
+                    {
+                        if w > 0 && below.name == "Result" {
+                            tree.estimate = Some((0.0, 0.0, 1.0, w));
                         }
                     }
                     if let Some(node) = explain::dummy_result_mut(&mut tree) {

@@ -586,6 +586,29 @@ pub fn hash_semi_join(
     )
 }
 
+/// An outer join hashing an `inner_unique` `inner` (RP-1495):
+/// `final_cost_hashjoin` with `compute_semi_anti_join_factors`' `factors`
+/// given, where [`hash_join_stats_filtered`] takes them from the inner
+/// selectivity. `qp` is the join filters' cost a matched tuple.
+pub fn hash_join_inner_unique(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    sel: f64,
+    factors: (f64, f64),
+    qp: f64,
+    inner_keys: &[KeyStats<'_>],
+) -> (f64, f64) {
+    hash_join_core(
+        outer,
+        inner,
+        qp,
+        sel,
+        1.0,
+        inner_keys,
+        Some((factors, false, false)),
+    )
+}
+
 /// The inner join of `outer` to a `UniquePath` of the inner relation
 /// hashed (`create_unique_path`, RP-411): priced with the inner relation's
 /// semi-join `factors`, as `final_cost_hashjoin` prices an `inner_unique`

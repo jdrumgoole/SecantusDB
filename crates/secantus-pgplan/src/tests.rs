@@ -8900,7 +8900,8 @@ fn a_set_operation_records_each_leaf_sides_column_locations() {
 /// A LEFT join's class is judged as `reduce_outer_joins` leaves the join
 /// (RP-1148): a strict WHERE conjunct on the nullable side makes it inner,
 /// so its ON's equality joins the class and two constants contradict. A
-/// LEFT join the WHERE does not reduce keeps its ON out of the classes.
+/// LEFT join the WHERE does not reduce keeps its ON out of the classes,
+/// but two constants on its preserved side make it dummy (RP-1495).
 #[test]
 fn join_const_contradiction_reads_the_reduced_join() {
     let lookup = |name: &str| {
@@ -8925,6 +8926,21 @@ fn join_const_contradiction_reads_the_reduced_join() {
     assert!(!contradicts(&format!(
         "{left} where e.a = 3 and (k.a = 4 or k.b is null)"
     )));
+    assert!(contradicts(&format!("{left} where e.a = 3 and e.a = 4")));
+    assert!(!contradicts(&format!("{left} where e.a = 3 and e.a = 3")));
+    assert!(contradicts(
+        "select * from k right join e on e.a = k.a where e.a = 3 and e.a = 4"
+    ));
+    assert!(!contradicts(
+        "select * from e left join k on e.a = k.a and k.a = 3 and k.a = 4"
+    ));
+    assert!(!contradicts(
+        "select * from e left join (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a"
+    ));
+    // The WHERE makes the FULL join a LEFT one preserving `e`.
+    assert!(contradicts(
+        "select * from e full join k on e.a = k.a where e.b = 'x' and e.b = 'y'"
+    ));
 }
 
 /// The select an aggregate's joined rows are filtered in is told from a

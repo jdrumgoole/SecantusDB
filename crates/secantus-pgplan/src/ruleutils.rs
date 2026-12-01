@@ -1727,17 +1727,19 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_const_expr` for a number: bare when it reads back as its type,
-    /// quoted and labelled otherwise.
+    /// quoted and labelled otherwise (a `bigint`, `smallint` or integral
+    /// `numeric` too, RP-1601).
     fn const_number(&mut self, text: &str, t: &str) {
         let label = display_type(t);
-        if text.starts_with('-') {
+        let bare = match t {
+            "int4" => true,
+            "numeric" => text.contains(['.', 'e', 'E']),
+            _ => false,
+        };
+        if bare && !text.starts_with('-') {
+            self.buf.push_str(text);
+        } else {
             self.buf.push_str(&format!("'{text}'::{label}"));
-            return;
-        }
-        match t {
-            "int4" => self.buf.push_str(text),
-            "numeric" if text.contains(['.', 'e', 'E']) => self.buf.push_str(text),
-            _ => self.buf.push_str(&format!("{text}::{label}")),
         }
     }
 

@@ -56380,9 +56380,9 @@ fn reduce_left_join_on_classes(
     Some((rname, gates))
 }
 
-/// A join of relations reached through inner joins only, one of whose
-/// equivalence classes holds two distinct constants (RP-400, RP-1102,
-/// RP-1148). The
+/// A join of relations, one of whose equivalence classes over the
+/// relations no outer join null-extends holds two distinct constants
+/// (RP-400, RP-1102, RP-1148, RP-1495). The
 /// WHERE's and every inner ON's `column = column` equalities merge their
 /// columns' classes (`process_equivalence`, an int2/int4/int8 member with
 /// another of the integer opfamily, a text one with text), and each
@@ -56402,7 +56402,11 @@ fn reduce_left_join_on_classes(
 /// The joins are judged as `reduce_outer_joins` leaves them (RP-1148): a
 /// LEFT join whose nullable side a strict WHERE conjunct proves non-NULL
 /// is an inner join by the time the classes are built, so its ON's
-/// equalities join the classes as an inner join's do.
+/// equalities join the classes as an inner join's do. One left outer keeps
+/// its ON's clauses, and everything below its nullable side, out of the
+/// classes; its preserved side's are read as an inner join's are, for a
+/// dummy preserved side makes the outer join dummy too
+/// (`populate_joinrel_with_paths`, RP-1495).
 fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> bool {
     use pg_query::protobuf::JoinType as J;
     use pg_query::protobuf::Node as PNode;
@@ -56412,7 +56416,7 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
     let reduced = joins::reduced_join_kinds(s, lookup);
     let s = &reduced;
     // (name the query refers to it by, its definition); each inner ON's
-    // quals into `quals`.
+    // quals into `quals`, but none below a nullable side.
     fn relations<'a>(
         n: &'a PNode,
         lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -56433,12 +56437,25 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
                 true
             }
             Some(N::JoinExpr(j)) => {
-                if J::try_from(j.jointype) != Ok(J::JoinInner) {
-                    return false;
-                }
                 let (Some(l), Some(r)) = (j.larg.as_deref(), j.rarg.as_deref()) else {
                     return false;
                 };
+                // The nullable side's relations are named, so that a bare
+                // column is resolved among them too; its quals, and the
+                // outer join's own, hold no class of the whole join.
+                let mut below = Vec::new();
+                match J::try_from(j.jointype) {
+                    Ok(J::JoinInner) => {}
+                    Ok(J::JoinLeft) => {
+                        return relations(l, lookup, out, quals)
+                            && relations(r, lookup, out, &mut below);
+                    }
+                    Ok(J::JoinRight) => {
+                        return relations(l, lookup, out, &mut below)
+                            && relations(r, lookup, out, quals);
+                    }
+                    _ => return false,
+                }
                 if !(relations(l, lookup, out, quals) && relations(r, lookup, out, quals)) {
                     return false;
                 }

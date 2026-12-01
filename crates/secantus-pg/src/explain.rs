@@ -73,6 +73,9 @@ pub(crate) struct PlanNode {
     /// column, (alias, key column) whose WHERE fixed the other key)`. Its
     /// `Filter` takes the other scan's constant, over this column.
     pub implied_filter: Option<ImpliedFilter>,
+    /// A LEFT or anti join's clause whose outer key the WHERE fixes, which
+    /// orders the clauses the join prints (RP-1495).
+    pub fixed_clause: Option<FixedClause>,
     /// Under ANALYZE, an index-only scan's `Heap Fetches`
     /// (`ioss_HeapFetches`), printed after its quals (RP-360).
     pub heap_fetches: Option<usize>,
@@ -267,6 +270,7 @@ impl PlanNode {
             memo: None,
             skip_cond: false,
             implied_filter: None,
+            fixed_clause: None,
             param_cond: None,
             param_above: false,
             init_plans: Vec::new(),
@@ -3720,6 +3724,40 @@ pub(crate) fn attach_scan_filters(
     }
 }
 
+/// The join clause of a LEFT or anti join whose outer key a WHERE
+/// constant fixes (RP-1495): its two keys, each `alias.column`, and
+/// whether the ON's other conjuncts cost more than an equality.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FixedClause {
+    pub keys: (String, String),
+    pub filters_last: bool,
+}
+
+/// An outer join's clauses in the order PostgreSQL holds them:
+/// `reconsider_outer_join_clauses` throws back the one a constant fixes
+/// before those nothing does, each kept in the ON's order.
+fn fixed_clause_first(cond: &str, fixed: &FixedClause) -> Vec<String> {
+    // A varchar key is compared as text.
+    let bare = |c: &str| c.replace(['(', ')'], "").replace("::text", "");
+    let (l, r) = &fixed.keys;
+    let (one, other) = (format!("{l} = {r}"), format!("{r} = {l}"));
+    let (mut first, rest): (Vec<String>, Vec<String>) =
+        split_conjuncts(cond).into_iter().partition(|c| {
+            let c = bare(c);
+            c == one || c == other
+        });
+    first.extend(rest);
+    first
+}
+
+/// One conjunct as it is, several as `((x) AND (y))`.
+fn and_conjuncts(parts: &[String]) -> String {
+    match parts {
+        [one] => one.clone(),
+        many => format!("({})", many.join(" AND ")),
+    }
+}
+
 /// Put each join's ON condition on its join node (post-order, as
 /// `join_conditions` lists them): `Hash Cond` on a hash join, `Join Filter`
 /// on a nested loop. A hash or merge join whose ON also holds conjuncts
@@ -3750,6 +3788,30 @@ pub(crate) fn attach_join_conds(
             return;
         };
         let split = splits.get(*next).and_then(Option::as_ref);
+        // An outer join whose outer key is fixed (RP-1495): its join
+        // clauses, the fixed one first, after the ON's other conjuncts in
+        // a Join Filter -- distributed before any outer-join clause is --
+        // unless those cost more (`order_qual_clauses`).
+        let ordered = n.fixed_clause.as_ref().and_then(|fixed| {
+            let keys = fixed_clause_first(split.map_or(conds.get(*next)?, |(k, _)| k), fixed);
+            Some(match (split, label) {
+                (Some((_, rest)), "Join Filter") => {
+                    let rest = split_conjuncts(rest);
+                    let all = if fixed.filters_last {
+                        [keys, rest].concat()
+                    } else {
+                        [rest, keys].concat()
+                    };
+                    (and_conjuncts(&all), None)
+                }
+                (Some((_, rest)), _) => (String::new(), Some((and_conjuncts(&keys), rest.clone()))),
+                (None, _) => (and_conjuncts(&keys), None),
+            })
+        });
+        let split = match &ordered {
+            Some((_, split)) => split.as_ref(),
+            None => split,
+        };
         if let (Some((hash, rest)), "Hash Cond" | "Merge Cond") = (split, label) {
             if !n.skip_cond {
                 let c = switched_clauses(n, hash);
@@ -3764,7 +3826,7 @@ pub(crate) fn attach_join_conds(
             *next += 1;
             return;
         }
-        if let Some(c) = conds.get(*next) {
+        if let Some(c) = ordered.as_ref().map(|(c, _)| c).or(conds.get(*next)) {
             if !c.is_empty() && !n.skip_cond {
                 let c = if label == "Join Filter" {
                     joininfo_order(n, c)
@@ -5238,6 +5300,57 @@ mod join_type_tests {
         root.children.push(rel("e", "e2"));
         attach_join_conds(&mut root, std::slice::from_ref(&on), &[]);
         assert_eq!(root.details[0].1, on);
+    }
+
+    /// A LEFT join's clause whose outer key is fixed comes before its other
+    /// equalities, and in a nested loop's `Join Filter` after the ON's
+    /// other conjuncts, unless those cost more (RP-1495).
+    #[test]
+    fn a_fixed_clause_orders_an_outer_joins_conditions() {
+        let keys = "((e.b = k.b) AND (k.a = e.a))".to_string();
+        let filter = "(e.b < k.b)".to_string();
+        let on = "((e.b = k.b) AND (e.b < k.b) AND (k.a = e.a))".to_string();
+        let split = Some((keys.clone(), filter.clone()));
+        let details = |name: &str, split: &Option<(String, String)>, filters_last| {
+            let mut root = PlanNode::new(name);
+            root.fixed_clause = Some(FixedClause {
+                keys: ("e.a".into(), "k.a".into()),
+                filters_last,
+            });
+            let cond = if split.is_some() { &on } else { &keys };
+            attach_join_conds(
+                &mut root,
+                std::slice::from_ref(cond),
+                std::slice::from_ref(split),
+            );
+            root.details
+        };
+        let line = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            details("Nested Loop Left Join", &None, false),
+            [line("Join Filter", "((k.a = e.a) AND (e.b = k.b))")]
+        );
+        assert_eq!(
+            details("Nested Loop Anti Join", &split, false),
+            [line(
+                "Join Filter",
+                "((e.b < k.b) AND (k.a = e.a) AND (e.b = k.b))"
+            )]
+        );
+        assert_eq!(
+            details("Nested Loop Left Join", &split, true),
+            [line(
+                "Join Filter",
+                "((k.a = e.a) AND (e.b = k.b) AND (e.b < k.b))"
+            )]
+        );
+        assert_eq!(
+            details("Hash Left Join", &split, false),
+            [
+                line("Hash Cond", "((k.a = e.a) AND (e.b = k.b))"),
+                line("Join Filter", "(e.b < k.b)"),
+            ]
+        );
     }
 
     /// An ON split into its join clauses and its join filter gives a merge
