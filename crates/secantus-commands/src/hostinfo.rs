@@ -161,6 +161,9 @@ mod platform {
         if let Some(v) = sysctl_int("hw.pagesize") {
             extra.insert("pageSize", v as i32);
         }
+        if let Some(v) = sysctl_string("kern.sched") {
+            extra.insert("scheduler", v);
+        }
         Host {
             hostname: nodename,
             machine,

@@ -1780,10 +1780,6 @@ Still different:
       mongod lists each resource and its actions. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_connection_status_lists_a_users_privileges
       Backlog-ID: RM-925
-- [ ] **`hostInfo.extra` lacks `scheduler` on macOS.** mongod 8.2.11 says
-      `edge`. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_host_info_extra_fields
-      Backlog-ID: RM-926
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
   `/proc/self/mountinfo` line does not match mongod's pattern (a private
