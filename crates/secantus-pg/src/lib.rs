@@ -237,6 +237,10 @@ pub struct BackendEntry {
     /// `NotificationResponse`s it delivers before its next `ReadyForQuery`,
     /// or straight away when it is idle.
     inbox: Mutex<VecDeque<Notification>>,
+    /// `notifyInterruptPending`: a transaction that notified committed while
+    /// this backend was listening, on whatever channel. It reads the queue
+    /// when it is next outside a transaction (`ProcessIncomingNotify`).
+    notify_pending: AtomicBool,
     /// Wakes the connection's idle wait when the inbox fills or `terminate`
     /// is set, so an idle client hears without sending anything.
     wake: tokio::sync::Notify,
@@ -464,6 +468,7 @@ impl BackendEntry {
             stream_failed: AtomicBool::new(false),
             listening: Mutex::new(Vec::new()),
             inbox: Mutex::new(VecDeque::new()),
+            notify_pending: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             deadline: Mutex::new(None),
             tls: OnceLock::new(),
@@ -3181,6 +3186,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
 
     fn subtxn_end(&self, token: u64, rollback: bool) -> Result<(), plpgsql_fn::PlError> {
         let name = Self::subtxn_name(token);
+        let messages = self.h.client_min_messages();
         if rollback {
             self.h
                 .savepoint_op(&TransactionControl::RollbackTo(name.clone()))
@@ -3189,7 +3195,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         self.h
             .savepoint_op(&TransactionControl::Release(name))
             .map_err(|e| pl_error(&e))?;
-        self.h.xact(|x, env| {
+        self.h.xact_from(Some(messages), |x, env| {
             if rollback {
                 x.rollback_current_sub(env)
             } else {
@@ -5248,6 +5254,10 @@ pub struct PgHandler {
     /// `in_transaction` stays false, so `DECLARE` and `SAVEPOINT` still
     /// answer `25P01`, and a `BEGIN` inside the group turns it into one.
     implicit_extended: AtomicBool,
+    /// A statement outside any transaction is running as one of its own
+    /// that checks what it deferred before it commits
+    /// (`run_autocommit_write`).
+    autocommit_defers: AtomicBool,
     /// Messages of one cycle are being processed: set by the first message
     /// after a `ReadyForQuery`, cleared when the next one is sent. See
     /// `begin_message_cycle`.
@@ -5946,6 +5956,7 @@ impl PgHandler {
             transition_rows: Mutex::new(HashMap::new()),
             commit_failed: AtomicBool::new(false),
             implicit_extended: AtomicBool::new(false),
+            autocommit_defers: AtomicBool::new(false),
             cycle_open: Arc::new(AtomicBool::new(false)),
             message_cycle: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             virtual_cache: Mutex::new(HashMap::new()),
@@ -21147,6 +21158,229 @@ impl PgHandler {
         self.put_comment_doc(Self::RELSTATS_COLLECTION, table, Some(doc))
     }
 
+    /// vacuum.c's `vacuum`: VACUUM and ANALYZE over `tables` (every table
+    /// when none is named), each relation in turn.
+    ///
+    /// A VACUUM, and an ANALYZE of more than one relation outside a
+    /// transaction block, uses transactions of its own (`use_own_xacts`):
+    /// it commits its caller's, runs each relation's VACUUM, its toast
+    /// table's and its ANALYZE in one apiece, and starts a last one for its
+    /// caller to commit. The storage transaction is the statement's
+    /// throughout; what moves is PostgreSQL's account of it ([`xact`]): the
+    /// DEBUG5 trace, each transaction's xid and its command counter.
+    fn vacuum(
+        &self,
+        command: &str,
+        tables: &[(String, Vec<String>)],
+        analyze: bool,
+        full: bool,
+        process_toast: bool,
+    ) -> PgWireResult<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let vacuum = command == "VACUUM";
+        let named: Vec<(String, Vec<String>)> = if tables.is_empty() {
+            self.all_table_defs()?
+                .into_iter()
+                .map(|d| (d.name, Vec::new()))
+                .collect()
+        } else {
+            tables.to_vec()
+        };
+        // `expand_vacuum_rel`: a partitioned table brings its partitions,
+        // each a relation of its own. (Every table already is, when none
+        // was named.)
+        let mut relations: Vec<(String, Vec<String>)> = Vec::new();
+        for (t, columns) in named {
+            let partitions = match self.lookup(&t) {
+                Some(d) if !tables.is_empty() && partition::is_partitioned(&d) => {
+                    self.all_partitions(&t)?
+                }
+                _ => Vec::new(),
+            };
+            relations.push((t, columns.clone()));
+            relations.extend(partitions.into_iter().map(|p| (p, Vec::new())));
+        }
+        let in_outer_xact =
+            self.in_transaction.load(Relaxed) || self.statement_depth.load(Relaxed) > 1;
+        let own_xacts = vacuum || (!in_outer_xact && relations.len() > 1);
+        let next_xact = || {
+            if own_xacts {
+                self.vacuum_next_transaction();
+            }
+        };
+        for (t, columns) in &relations {
+            if vacuum {
+                next_xact();
+                self.vacuum_rel(t, full)?;
+                // `vacuum_rel` goes on to the relation's toast table, in a
+                // transaction of its own; VACUUM FULL rebuilt it with the
+                // table.
+                let toasted = self
+                    .lookup(t)
+                    .is_some_and(|d| !partition::is_partitioned(&d) && Self::has_toast_table(&d));
+                if toasted && process_toast && !full {
+                    next_xact();
+                    self.catalog_write();
+                }
+            }
+            if analyze {
+                next_xact();
+                self.analyze_rel(t, columns, vacuum)?;
+            }
+        }
+        next_xact();
+        // A database-wide ANALYZE (`get_all_vacuum_rels`) takes the
+        // catalogs too (RP-313).
+        if analyze && !full && tables.is_empty() {
+            self.analyze_catalogs()?;
+        }
+        Ok(())
+    }
+
+    /// `CommitTransactionCommand(); StartTransactionCommand();` between
+    /// the relations of a VACUUM or ANALYZE: the transaction so far is
+    /// over, its xid complete, and the next starts at command 0.
+    fn vacuum_next_transaction(&self) {
+        self.xact(|x, env| x.finish(env));
+        xids::end(
+            &self.storage,
+            self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        self.xact(|x, env| x.start(env));
+    }
+
+    /// `table`'s partitions at every level, a level at a time
+    /// (`find_all_inheritors`).
+    fn all_partitions(&self, table: &str) -> PgWireResult<Vec<String>> {
+        let mut out = Vec::new();
+        let mut level = vec![table.to_string()];
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for t in &level {
+                let mut children: Vec<String> =
+                    self.partitions_of(t)?.into_iter().map(|d| d.name).collect();
+                children.sort_by_key(|c| self.relation_oid(c).unwrap_or(0));
+                next.extend(children);
+            }
+            out.extend(next.iter().cloned());
+            level = next;
+        }
+        Ok(out)
+    }
+
+    /// Does the relation have a toast table? One of PostgreSQL's own has
+    /// as `pg_class` says; a table, when a column of it could need one.
+    fn has_toast_table(def: &TableDef) -> bool {
+        catalog_meta::system_class_lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|c| c.get(1) == Some(&def.name.as_str()) && c.get(2) == Some(&"pg_catalog"))
+            .map_or_else(
+                || Self::needs_toast(def),
+                |c| c.get(9).is_some_and(|toast| *toast != "0"),
+            )
+    }
+
+    /// `vacuum_rel`: VACUUM one relation. A partitioned table has nothing
+    /// to vacuum, its partitions being relations of their own.
+    fn vacuum_rel(&self, t: &str, full: bool) -> PgWireResult<()> {
+        let Some(def) = self.lookup(t) else {
+            return Ok(());
+        };
+        if partition::is_partitioned(&def) {
+            // VACUUM FULL takes its xid before it finds nothing to rewrite.
+            if full {
+                xids::assign_top_level(
+                    &self.storage,
+                    self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+            return Ok(());
+        }
+        let rel = self.relation_oid(t).unwrap_or(0);
+        let db = self.stats().db;
+        if full {
+            // `pg_stat_progress_cluster`: VACUUM FULL (param1 2), writing
+            // the new heap (phase 4).
+            let slot =
+                progress::Running::start(self.progress(), progress::Command::Cluster, db, rel);
+            slot.set(0, 2);
+            slot.set(1, 4);
+            self.vacuum_full(t)?;
+            self.record_relstats(t, true)?;
+            self.btree_reindex(t)?;
+            // `cluster_rel` rewrites the table under an xid: a new heap
+            // and the swap (six command ids), as many again for a toast
+            // table, and two for each index rebuilt.
+            xids::assign_top_level(
+                &self.storage,
+                self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let indexes = self
+                .index_relations()
+                .iter()
+                .filter(|ix| ix.table.name == def.name)
+                .count();
+            let toast = usize::from(Self::has_toast_table(&def));
+            self.catalog_steps(6 + 6 * toast + 2 * indexes);
+            return Ok(());
+        }
+        // `pg_stat_progress_vacuum`: scanning the heap (phase 1), its
+        // blocks the total.
+        let slot = progress::Running::start(self.progress(), progress::Command::Vacuum, db, rel);
+        slot.set(0, 1);
+        slot.set(1, i64::from(self.heap_blocks(t).unwrap_or(0)));
+        // The heap's dead tuples removed (RP-193).
+        self.vacuum_heap(t)?;
+        self.record_vacuum(t)?;
+        self.stat_maintained(t, false)?;
+        // `vac_update_relstats` writes `pg_class` in place, under the
+        // command id it leaves used.
+        self.catalog_write();
+        Ok(())
+    }
+
+    /// `analyze_rel`: ANALYZE one relation, `columns` of it when any are
+    /// named.
+    fn analyze_rel(&self, t: &str, columns: &[String], after_vacuum: bool) -> PgWireResult<()> {
+        let Some(def) = self.lookup(t) else {
+            return Ok(());
+        };
+        for c in columns {
+            if def.column(c).is_none() {
+                return Err(Self::user_error(
+                    "42703",
+                    format!("column \"{c}\" of relation \"{t}\" does not exist"),
+                ));
+            }
+        }
+        // `pg_stat_progress_analyze`: acquiring sample rows (phase 1).
+        let slot = progress::Running::start(
+            self.progress(),
+            progress::Command::Analyze,
+            self.stats().db,
+            self.relation_oid(t).unwrap_or(0),
+        );
+        slot.set(0, 1);
+        slot.set(1, i64::from(self.heap_blocks(t).unwrap_or(0)));
+        self.record_analyze(t, columns)?;
+        // A plain ANALYZE records its indexes too; after a VACUUM, the
+        // VACUUM did (RP-196).
+        if !after_vacuum {
+            self.btree_analyzed(t)?;
+        }
+        self.heap_invalidate(t)?;
+        self.stat_maintained(t, true)?;
+        // `pg_class` is updated in place, a command every ANALYZE ends
+        // (`update_attstats`' rows, where there are any, were one before
+        // it: `record_analyze`).
+        xids::advance_command(
+            &self.storage,
+            self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+        );
+        Ok(())
+    }
+
     /// ANALYZE of `table` (`do_analyze_rel`), or of the `columns` named:
     /// `pg_class`'s `relpages` and `reltuples` as the table stands, and for
     /// each column analysed its `pg_statistic` row
@@ -21167,7 +21401,11 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
-        let docs = self.table_docs(table)?;
+        // A partition's rows are read from its tree's root.
+        let docs = match self.partition_rows(&def)? {
+            Some((_, rows)) => rows,
+            None => self.table_docs(table)?,
+        };
         let target = self
             .settings
             .lock()
@@ -21186,6 +21424,7 @@ impl PgHandler {
                 &self.storage,
                 self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
             );
+            self.catalog_steps(1);
         }
         let modelled = Self::heap_pages_modelled(&def);
         if !modelled && !self.has_heap(table) {
@@ -39876,7 +40115,22 @@ impl PgHandler {
             self.stats().rewind(counted.clone());
             let out = self
                 .storage
-                .with_user_transaction(&mut handle, || self.execute(stmt.clone(), max_rows))
+                .with_user_transaction(&mut handle, || {
+                    // What the statement defers is checked as its
+                    // transaction commits, after the commit's trace.
+                    self.clear_deferred();
+                    self.autocommit_defers
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let out = self.execute(stmt.clone(), max_rows);
+                    self.autocommit_defers
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    let out = out?;
+                    if self.deferred.queued() {
+                        self.xact_finish_statement(1);
+                        self.run_deferred_checks()?;
+                    }
+                    Ok(out)
+                })
                 .map_err(|e| Self::storage_err("transaction failed", e))
                 .and_then(|r| r)
                 .and_then(|r| {
@@ -39951,6 +40205,7 @@ impl PgHandler {
             .storage
             .rollback_user_transaction(&mut handle)
             .map_err(|re| eprintln!("secantusd-pg: rolling back a failed statement: {re}"));
+        self.clear_deferred();
         if out.is_ok() {
             self.xact_finish_statement(1);
         }
@@ -41588,8 +41843,9 @@ impl PgHandler {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let registry = backend_registry().lock().unwrap_or_else(|e| e.into_inner());
         for entry in registry.values() {
-            let mut delivered = false;
-            {
+            // `SignalBackends`: every listening backend is told, whatever
+            // it listens for, and reads the queue for what is its own.
+            let signalled = {
                 let listening = entry.listening.lock().unwrap_or_else(|e| e.into_inner());
                 let mut inbox = entry.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 for (channel, payload) in &notifies {
@@ -41599,11 +41855,14 @@ impl PgHandler {
                             channel: channel.clone(),
                             payload: payload.clone(),
                         });
-                        delivered = true;
                     }
                 }
-            }
-            if delivered {
+                !listening.is_empty()
+            };
+            if signalled {
+                entry
+                    .notify_pending
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 entry.wake.notify_one();
             }
         }
@@ -41620,15 +41879,47 @@ impl PgHandler {
         {
             return Vec::new();
         }
-        let mut inbox = self.backend.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        inbox
-            .drain(..)
-            .map(|n| {
-                PgWireBackendMessage::NotificationResponse(NotificationResponse::new(
-                    n.pid, n.channel, n.payload,
-                ))
-            })
-            .collect()
+        // `ProcessIncomingNotify` reads the queue in a transaction of its
+        // own, which the DEBUG5 trace shows around what it sends.
+        let signalled = self
+            .backend
+            .notify_pending
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let traced = |move_state: &dyn Fn(&mut xact::Xact, &mut dyn xact::Env)| {
+            if !signalled {
+                return Vec::new();
+            }
+            self.xact(|x, env| move_state(x, env));
+            self.take_notices()
+                .into_iter()
+                .map(|info| PgWireBackendMessage::NoticeResponse(info.into()))
+                .collect::<Vec<_>>()
+        };
+        let idle = std::cell::Cell::new(false);
+        let mut out = traced(&|x, env| {
+            idle.set(x.idle());
+            if idle.get() {
+                x.start(env);
+            }
+        });
+        out.extend(
+            self.backend
+                .inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .map(|n| {
+                    PgWireBackendMessage::NotificationResponse(NotificationResponse::new(
+                        n.pid, n.channel, n.payload,
+                    ))
+                }),
+        );
+        out.extend(traced(&|x, env| {
+            if idle.get() {
+                x.finish(env);
+            }
+        }));
+        out
     }
 
     /// The rows of a FROM-less SELECT: one, of its resolved columns -- or
@@ -41709,10 +42000,13 @@ impl PgHandler {
                 format!("{word} can only be used in transaction blocks"),
             ))));
         }
+        // A ROLLBACK TO puts the settings back here; PostgreSQL as each
+        // level aborts, which the trace follows from the level before.
+        let messages = self.client_min_messages();
         let out = self.savepoint_op(control)?;
         // The statement's finish is what starts, commits or aborts the
         // subtransactions, before any command after it runs.
-        self.xact(|x, env| {
+        self.xact_from(Some(messages), |x, env| {
             match control {
                 TransactionControl::Savepoint(name) => x.define_savepoint(name),
                 TransactionControl::Release(name) => x.release_savepoint(name),
@@ -53201,22 +53495,23 @@ impl PgHandler {
                 outside_block,
                 analyze,
                 full,
+                process_toast,
                 schema,
             } => {
                 if outside_block {
                     self.refuse_in_transaction_block(&command)?;
                 }
-                for (table, columns) in &tables {
-                    let def = self
-                        .lookup(table)
-                        .ok_or_else(|| Self::relation_missing(table))?;
-                    for c in columns {
-                        if def.column(c).is_none() {
-                            return Err(Self::user_error(
-                                "42703",
-                                format!("column \"{c}\" of relation \"{table}\" does not exist"),
-                            ));
-                        }
+                if full && !process_toast {
+                    return Err(Self::user_error(
+                        "0A000",
+                        "PROCESS_TOAST required with VACUUM FULL".into(),
+                    ));
+                }
+                // `expand_vacuum_rel`: the relations are looked up before
+                // anything runs; a column list is `analyze_rel`'s to check.
+                for (table, _) in &tables {
+                    if self.lookup(table).is_none() {
+                        return Err(Self::relation_missing(table));
                     }
                 }
                 // An index named by its key: `name` in `public`, `s.name` in
@@ -53285,90 +53580,7 @@ impl PgHandler {
                     }
                 }
                 if command == "VACUUM" || command == "ANALYZE" {
-                    let named: Vec<(String, Vec<String>)> = if tables.is_empty() {
-                        self.all_table_defs()?
-                            .into_iter()
-                            .map(|d| (d.name, Vec::new()))
-                            .collect()
-                    } else {
-                        tables.clone()
-                    };
-                    for (t, columns) in &named {
-                        // VACUUM FULL rewrites the table, which is not
-                        // modelled; `VACUUM (ANALYZE)` vacuums, then
-                        // analyses.
-                        let rel = self.relation_oid(t).unwrap_or(0);
-                        let db = self.stats().db;
-                        if full {
-                            // `pg_stat_progress_cluster`: VACUUM FULL
-                            // (param1 2), writing the new heap (phase 4).
-                            let slot = progress::Running::start(
-                                self.progress(),
-                                progress::Command::Cluster,
-                                db,
-                                rel,
-                            );
-                            slot.set(0, 2);
-                            slot.set(1, 4);
-                            self.vacuum_full(t)?;
-                            self.record_relstats(t, true)?;
-                            self.btree_reindex(t)?;
-                            continue;
-                        }
-                        if command == "VACUUM" {
-                            // `pg_stat_progress_vacuum`: scanning the heap
-                            // (phase 1), its blocks the total.
-                            let slot = progress::Running::start(
-                                self.progress(),
-                                progress::Command::Vacuum,
-                                db,
-                                rel,
-                            );
-                            slot.set(0, 1);
-                            slot.set(1, i64::from(self.heap_blocks(t).unwrap_or(0)));
-                            // The heap's dead tuples removed (RP-193). A
-                            // partitioned table is its leaves: they are
-                            // counted, it is not (RP-196).
-                            self.vacuum_heap(t)?;
-                            match self.lookup(t) {
-                                Some(d) if partition::is_partitioned(&d) => {
-                                    for leaf in self.leaf_partitions(t)? {
-                                        self.record_vacuum(&leaf)?;
-                                        self.stat_maintained(&leaf, false)?;
-                                    }
-                                }
-                                _ => {
-                                    self.record_vacuum(t)?;
-                                    self.stat_maintained(t, false)?;
-                                }
-                            }
-                        }
-                        if analyze {
-                            // `pg_stat_progress_analyze`: acquiring sample
-                            // rows (phase 1).
-                            let slot = progress::Running::start(
-                                self.progress(),
-                                progress::Command::Analyze,
-                                db,
-                                rel,
-                            );
-                            slot.set(0, 1);
-                            slot.set(1, i64::from(self.heap_blocks(t).unwrap_or(0)));
-                            self.record_analyze(t, columns)?;
-                            // A plain ANALYZE records its indexes too; after
-                            // a VACUUM, the VACUUM did (RP-196).
-                            if command != "VACUUM" {
-                                self.btree_analyzed(t)?;
-                            }
-                            self.heap_invalidate(t)?;
-                            self.stat_maintained(t, true)?;
-                        }
-                    }
-                    // A database-wide ANALYZE (`get_all_vacuum_rels`) takes
-                    // the catalogs too (RP-313).
-                    if analyze && !full && tables.is_empty() {
-                        self.analyze_catalogs()?;
-                    }
+                    self.vacuum(&command, &tables, analyze, full, process_toast)?;
                 }
                 if command == "CHECKPOINT" {
                     sequences::checkpoint(Arc::as_ptr(&self.storage) as usize);
@@ -55662,13 +55874,16 @@ impl PgHandler {
         Ok(())
     }
 
-    /// Is the constraint `name` checked at COMMIT right now? Only inside a
-    /// transaction block, and `SET CONSTRAINTS` overrides the declaration for
-    /// a DEFERRABLE one.
+    /// Is the constraint `name` checked at COMMIT right now? In a
+    /// transaction whose commit runs the deferred checks -- a block, an
+    /// extended-protocol statement group (its `Sync`), or a lone statement
+    /// that is its own -- and `SET CONSTRAINTS` overrides the declaration
+    /// for a DEFERRABLE one.
     pub(crate) fn deferred_now(&self, name: &str, deferrable: bool, initially: bool) -> bool {
-        if !self
-            .in_transaction
-            .load(std::sync::atomic::Ordering::Relaxed)
+        if !self.transaction_handle_open()
+            && !self
+                .autocommit_defers
+                .load(std::sync::atomic::Ordering::Relaxed)
         {
             return false;
         }

@@ -738,10 +738,10 @@ def test_the_debug_messages_still_missing(wire: Wire) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1421")
+@pytest.mark.backlog_fixed("RP-1421")
 def test_a_command_with_transactions_of_its_own_traces_each(traced: Wire) -> None:
     """On PostgreSQL 15.19 VACUUM traces the transaction it was called in,
-    one for the table and one more to end in. Here one."""
+    one for the table and one more to end in. This server traced one."""
     traced.run("create table if not exists v1230 (a int)")
     assert traced.run("vacuum v1230") == [
         START,
@@ -753,11 +753,11 @@ def test_a_command_with_transactions_of_its_own_traces_each(traced: Wire) -> Non
     ]
 
 
-@pytest.mark.backlog("RP-1421")
+@pytest.mark.backlog_fixed("RP-1421")
 def test_a_savepoints_settings_go_between_its_abort_and_cleanup(traced: Wire) -> None:
     """On PostgreSQL 15.19 `AbortSubTransaction` puts the settings back, so
     of a ROLLBACK TO that undoes a `SET client_min_messages = notice` the
-    abort's lines are withheld and the rest sent. Here all are sent."""
+    abort's lines are withheld and the rest sent. This server sent all."""
     traced.run("begin", "savepoint a", "set client_min_messages = notice")
     got = traced.run("rollback to a")
     traced.run("rollback")
@@ -767,3 +767,235 @@ def test_a_savepoints_settings_go_between_its_abort_and_cleanup(traced: Wire) ->
         "StartSubTransaction(1) unnamed INPROGRESS INPROGRESS 0/1/0",
         "StartSubTransaction(2) a SUBBEGIN INPROGRESS 0/3/0",
     ]
+
+
+def _trace(lines: list[object]) -> list[object]:
+    """The transaction trace and the errors, less the other DEBUG and INFO
+    messages a command sends (RP-1420's)."""
+    return [x for x in lines if isinstance(x, str) or x[0] not in ("DEBUG", "INFO")]
+
+
+def _committed(xid: str, cid: str) -> str:
+    return f"CommitTransaction(1) unnamed STARTED INPROGRESS {xid}/1/{cid}"
+
+
+@pytest.mark.backlog_fixed("RP-1421")
+def test_vacuum_and_analyze_trace_a_transaction_for_each_relation(wire: Wire) -> None:
+    """vacuum.c's `use_own_xacts`, on PostgreSQL 15.20: a VACUUM commits its
+    caller's transaction, runs each table's VACUUM, its toast table's and
+    its ANALYZE in one apiece, and starts a last one. The table's is at
+    command 0, used and without an xid; an ANALYZE ends one command on, two
+    and under an xid where it wrote statistics. An ANALYZE of one table, or
+    in a block, stays in its caller's."""
+    wire.run(
+        "drop table if exists w1421, x1421, y1421",
+        "create table w1421 (a int)",
+        "create table x1421 (a int, b text)",
+        "create table y1421 (a int primary key)",
+        "insert into x1421 values (1, 'x')",
+    )
+    wire.run("set client_min_messages = debug5")
+    used, unused = COMMIT + " (used)", COMMIT
+    expected: dict[str, list[object]] = {
+        "vacuum x1421": [START, unused, START, used, START, used, START, unused],
+        "vacuum (process_toast false) x1421": [START, unused, START, used, START, unused],
+        "vacuum w1421, y1421": [START, unused, START, used, START, used, START, unused],
+        "vacuum analyze w1421": [
+            *[START, unused, START, used],
+            *[START, _committed("0", "1"), START, unused],
+        ],
+        "vacuum (analyze false) w1421": [START, unused, START, used, START, unused],
+        "analyze w1421": [START, _committed("0", "1")],
+        "analyze x1421": [START, _committed("X+0", "2")],
+        "analyze w1421, x1421": [
+            *[START, unused, START, _committed("0", "1")],
+            *[START, _committed("X+1", "2"), START, unused],
+        ],
+        # `cluster_rel`: six commands, and two for the index it rebuilds.
+        "vacuum full y1421": [START, unused, START, _committed("X+2", "8"), START, unused],
+        # With the toast table, twelve.
+        "vacuum full x1421": [START, unused, START, _committed("X+3", "12"), START, unused],
+        "vacuum analyze w1421 (nosuch)": [
+            *[START, unused, START, used, START],
+            ("42703", 'column "nosuch" of relation "w1421" does not exist'),
+        ],
+        "vacuum (full, process_toast false) x1421": [
+            START,
+            ("0A000", "PROCESS_TOAST required with VACUUM FULL"),
+        ],
+        "vacuum (analyze 2) w1421": [START, ("42601", "analyze requires a Boolean value")],
+    }
+    assert {sql: _trace(list(wire.run(sql))) for sql in expected} == expected
+    assert _trace(wire.run("begin", "analyze w1421", "analyze x1421", "commit")) == [
+        START,
+        "CommitTransaction(1) unnamed END INPROGRESS X+4/1/3",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1421")
+def test_a_partitioned_table_is_vacuumed_and_analyzed_with_its_partitions(wire: Wire) -> None:
+    """`expand_vacuum_rel` on PostgreSQL 15.20: a partitioned table's
+    partitions are relations of the command's own, each with its
+    transactions and, after an ANALYZE, its statistics. This server
+    analysed the parent alone, leaving the partitions' `reltuples` at -1."""
+    wire.run(
+        "drop table if exists q1421",
+        "create table q1421 (a int) partition by range (a)",
+        "create table q1421a partition of q1421 for values from (0) to (10)",
+        "create table q1421b partition of q1421 for values from (10) to (20)",
+        "insert into q1421 values (1), (2), (11)",
+    )
+    wire.run("set client_min_messages = debug5")
+    used, unused = COMMIT + " (used)", COMMIT
+    assert _trace(wire.run("vacuum analyze q1421")) == [
+        *[START, unused],
+        # The parent has nothing to vacuum.
+        *[START, unused, START, _committed("X+0", "2")],
+        *[START, used, START, _committed("X+1", "2")],
+        *[START, used, START, _committed("X+2", "2")],
+        *[START, unused],
+    ]
+    wire.run("reset client_min_messages")
+    assert (
+        wire.value(
+            "select string_agg(relname || ' ' || reltuples, ', ' order by relname) "
+            "from pg_class where relname like 'q1421%'"
+        )
+        == "q1421 3, q1421a 2, q1421b 1"
+    )
+    assert (
+        wire.value(
+            "select string_agg(tablename, ', ' order by tablename) from pg_stats "
+            "where tablename like 'q1421%'"
+        )
+        == "q1421, q1421a, q1421b"
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1421")
+def test_a_listening_session_reads_a_notify_in_a_transaction_of_its_own(traced: Wire) -> None:
+    """`ProcessIncomingNotify` on PostgreSQL 15.20: a backend that listens,
+    for whatever channel, is signalled by any transaction that notified,
+    its own included, and reads the queue in a transaction of its own once
+    it is outside one."""
+    assert traced.run("listen c1421") == [START, COMMIT]
+    assert traced.run("notify c1421") == [START, COMMIT, START, COMMIT]
+    assert traced.run("notify other1421") == [START, COMMIT, START, COMMIT]
+    assert traced.run("begin", "notify c1421", "commit") == [
+        START,
+        "CommitTransaction(1) unnamed END INPROGRESS 0/1/0",
+        START,
+        COMMIT,
+    ]
+    assert traced.run("begin", "notify c1421", "rollback") == [START]
+    assert traced.run("unlisten c1421", "notify c1421") == [START, COMMIT, START, COMMIT]
+
+
+@pytest.mark.backlog_fixed("RP-1421")
+def test_an_aborted_level_has_its_settings_back_before_its_cleanup(wire: Wire) -> None:
+    """`AbortSubTransaction`'s `AtEOSubXact_GUC` on PostgreSQL 15.20, level
+    by level: of a ROLLBACK out of two savepoints, the inner one having set
+    `client_min_messages = notice`, the inner abort's lines are withheld
+    and the rest sent; the other way about, only the first abort's are. An
+    error's abort puts the settings back at once, and a PL/pgSQL block's
+    exception does."""
+    debug5 = "set client_min_messages = debug5"
+    wire.run(debug5, "begin", "savepoint a", "savepoint b", "set client_min_messages = notice")
+    assert wire.run("rollback") == [
+        "CleanupSubTransaction(1) unnamed ABORT_PENDING INPROGRESS 0/1/0",
+        "CleanupSubTransaction(2) a SUBABORT_PENDING INPROGRESS 0/2/0",
+        "CleanupSubTransaction(3) b SUBABORT_PENDING ABORT 0/3/0",
+        "AbortSubTransaction(1) unnamed ABORT_PENDING INPROGRESS 0/1/0",
+        "AbortSubTransaction(2) a SUBABORT_PENDING INPROGRESS 0/2/0",
+        "CleanupSubTransaction(1) unnamed ABORT_PENDING INPROGRESS 0/1/0",
+        "CleanupSubTransaction(2) a SUBABORT_PENDING ABORT 0/2/0",
+    ]
+    wire.run("reset client_min_messages", "begin", "savepoint a", debug5)
+    assert wire.run("rollback") == [
+        "AbortSubTransaction(1) unnamed ABORT_PENDING INPROGRESS 0/1/0",
+        "AbortSubTransaction(2) a SUBABORT_PENDING INPROGRESS 0/2/0",
+    ]
+    wire.run(debug5, "begin", "savepoint a", "set client_min_messages = notice")
+    assert wire.run("select 1/0", "rollback to a") == [
+        ("22012", "division by zero"),
+        "CleanupSubTransaction(1) unnamed INPROGRESS INPROGRESS 0/1/0",
+        "CleanupSubTransaction(2) unnamed SUBABORT_RESTART ABORT 0/2/0",
+        "StartSubTransaction(1) unnamed INPROGRESS INPROGRESS 0/1/0",
+        "StartSubTransaction(2) a SUBBEGIN INPROGRESS 0/3/0",
+    ]
+    wire.run("rollback")
+    assert wire.run(
+        "do $$ begin set client_min_messages = notice; perform 1/0; "
+        "exception when others then null; end $$"
+    ) == [
+        START,
+        "StartSubTransaction(1) unnamed STARTED INPROGRESS 0/1/0",
+        "StartSubTransaction(2) unnamed SUBBEGIN INPROGRESS 0/2/0",
+        "CleanupSubTransaction(1) unnamed STARTED INPROGRESS 0/1/0",
+        "CleanupSubTransaction(2) unnamed SUBINPROGRESS ABORT 0/2/0",
+        COMMIT,
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1421")
+def test_a_deferred_constraint_is_checked_as_its_transaction_commits(wire: Wire) -> None:
+    """On PostgreSQL 15.20 a deferred constraint is checked by the commit,
+    after its trace, whatever the transaction: a lone statement's, or an
+    extended-protocol group's, whose `Sync` is what fails -- the statements
+    before it having answered. This server checked it as the statement
+    ended, so a pipelined INSERT failed at its Execute."""
+    wire.run(
+        "drop table if exists c1421, p1421",
+        "create table p1421 (a int primary key)",
+        "create table c1421 (a int references p1421 deferrable initially deferred)",
+    )
+    wire.run("set client_min_messages = debug5")
+    refused = (
+        "23503",
+        'insert or update on table "c1421" violates foreign key constraint "c1421_a_fkey"',
+    )
+    assert wire.run("insert into c1421 values (1)") == [
+        START,
+        _committed("X+0", "0 (used)"),
+        refused,
+    ]
+    assert _trace(wire.run("insert into c1421 values (1)", extended=True)) == [
+        START,
+        _committed("X+1", "1"),
+        refused,
+    ]
+    pg = wire.pg
+    pg.enter_pipeline_mode()
+    pg.send_query_params(b"insert into c1421 values (1)", None)
+    pg.send_query_params(b"select 1", None)
+    pg.pipeline_sync()
+    pg.flush()
+    answers = []
+    while len(answers) < 4:
+        res = pg.get_result()
+        if res is not None:
+            sqlstate = (res.error_field(pq.DiagnosticField.SQLSTATE) or b"").decode()
+            answers.append((pq.ExecStatus(res.status).name, sqlstate))
+    pg.exit_pipeline_mode()
+    assert answers == [
+        ("COMMAND_OK", ""),
+        ("TUPLES_OK", ""),
+        ("FATAL_ERROR", "23503"),
+        ("PIPELINE_SYNC", ""),
+    ]
+    assert wire.value("select count(*) from c1421") == "0"
+
+
+@pytest.mark.backlog("RP-1741")
+def test_a_database_wide_analyze_traces_a_transaction_for_each_catalog(wire: Wire) -> None:
+    """`get_all_vacuum_rels` on PostgreSQL 15.20: a bare ANALYZE takes every
+    table, materialized view and partitioned table in `pg_class`, the
+    catalogs included, each in a transaction of its own between the
+    caller's and the last (89 for a database of 87). Here the catalogs are
+    analysed in the last one."""
+    relations = wire.value("select count(*) from pg_class where relkind in ('r', 'm', 'p')")
+    wire.run("set client_min_messages = debug5")
+    started = [
+        x for x in wire.run("analyze") if isinstance(x, str) and x.startswith("StartTransaction")
+    ]
+    assert len(started) == int(relations or 0) + 2

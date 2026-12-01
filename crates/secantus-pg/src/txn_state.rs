@@ -164,6 +164,11 @@ impl DeferredChecks {
         self.modes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Is a check waiting for the commit?
+    pub(crate) fn queued(&self) -> bool {
+        !self.fks().is_empty() || !self.triggers().is_empty()
+    }
+
     /// The transaction ended, committed or not: forget every queued check
     /// and every `SET CONSTRAINTS` mode. A COMMIT runs its checks first.
     pub(crate) fn clear(&self) {

@@ -586,7 +586,12 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
         | S::Transaction(_) => 0,
         // What these run counts for itself.
         S::Explain { .. } | S::SqlExecute { .. } | S::Call { .. } | S::Do { .. } => 0,
-        S::Maintenance { command, .. } if command == "CHECKPOINT" => 0,
+        // VACUUM and ANALYZE count each relation's (`PgHandler::vacuum`).
+        S::Maintenance { command, .. }
+            if matches!(command.as_str(), "CHECKPOINT" | "VACUUM" | "ANALYZE") =>
+        {
+            0
+        }
         S::CreateView { .. } => 2,
         _ if counts_its_steps(stmt) => 0,
         _ => 1,

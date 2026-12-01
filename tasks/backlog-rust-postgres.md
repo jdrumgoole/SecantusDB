@@ -4592,23 +4592,30 @@ answers all pass on that cluster.
         index are not reported, having no catalog rows (RP-1140);
       - a DROP of a function, trigger, rule, policy, extension or any
         other kind than a relation, type, domain or schema, or a column
-        or constraint of a table, does not run the walk.
+        or constraint of a table, does not run the walk;
+      - ANALYZE's DEBUG2 lines (`analyzing "public.t"`, then `"t": scanned
+        0 of 0 pages, containing 0 live rows and 0 dead rows; 0 rows in
+        sample, 0 estimated total rows`) and VACUUM FULL's (`vacuuming
+        "public.t"`, `"public.t": found 0 removable, 0 nonremovable row
+        versions in 0 pages`, and its transient heap's `drop auto-cascades
+        to type pg_temp_NNN`) are not sent.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_the_debug_messages_still_missing
       Backlog-ID: RP-1420
 
-- [ ] **The DEBUG5 trace misses some moves of the transaction state.** On
-      PostgreSQL 15.19: VACUUM traces three transactions (its caller's,
-      the table's, whose command id is used, and a last one), here one; a
-      NOTIFY the session itself listens for traces another as it is
-      delivered; `AbortSubTransaction` restores the settings between its
-      own lines and `CleanupSubTransaction`'s, so a `client_min_messages`
-      set in a savepoint withholds only the first of them, where here the
-      level before (ROLLBACK) or after (ROLLBACK TO) decides for all; and
-      an extended-protocol statement whose deferred constraint fails
-      traces the commit its Sync tried, where here it fails at the
-      Execute.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_command_with_transactions_of_its_own_traces_each, tests/backlog/test_rp_found_rp1230.py::test_a_savepoints_settings_go_between_its_abort_and_cleanup
-      Backlog-ID: RP-1421
+- [ ] **A database-wide VACUUM or ANALYZE has no transaction for a
+      catalog.** On PostgreSQL 15.20 `get_all_vacuum_rels` lists every
+      table, materialized view and partitioned table in `pg_class`,
+      PostgreSQL's own included, and each is a relation of the command
+      with transactions of its own (`use_own_xacts`): in a database of 87
+      a bare `ANALYZE` traces 89 at DEBUG5, and a bare `VACUUM` one more
+      for each of the 45 with a toast table (134). Here a user's tables
+      have theirs (`PgHandler::vacuum`, RP-1421) and the catalogs are
+      analysed in the last one (`analyze_catalogs`), so the same commands
+      trace 18 and 23. The fix takes each catalog through `vacuum_rel` /
+      `analyze_rel` in `pg_class`'s order, under the xid and command ids
+      its statistics take.
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_database_wide_analyze_traces_a_transaction_for_each_catalog
+      Backlog-ID: RP-1741
 
 ## Found while working RP-1228 (2026-11-30)
 
@@ -5548,6 +5555,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       passed alone 3 of 3, their file passed at `-n 3` (69 of 69), and a
       start took 2.79 s without RP-1100's change and 2.77 s with it
       (medians of 12, interleaved).
+      And while working RP-1421 (2026-12-01, 1,415 tests of 60 files at
+      `-n 3`, load average 2-3): two servers of
+      `test_rust_pgserver_differential.py`, pids 37623 and 37625, printed
+      nothing in 30 s, 2 errors beside 1,413 passes, and `sample` timed
+      out after 60 s on both again. The two tests passed alone 3 of 3.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

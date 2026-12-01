@@ -156,4 +156,19 @@ impl PgHandler {
             self.note_reportable_guc(&k, &v);
         }
     }
+
+    /// A subtransaction aborted at an error: its settings go back now
+    /// (`AbortSubTransaction`'s `AtEOSubXact_GUC`), not at the ROLLBACK TO
+    /// that cleans it up.
+    pub(crate) fn restore_aborted_savepoint_settings(&self) {
+        let saved = self
+            .savepoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|sp| (sp.settings.clone(), sp.txn_gucs.clone()));
+        if let Some((settings, gucs)) = saved {
+            self.restore_savepoint_settings(settings, gucs);
+        }
+    }
 }
