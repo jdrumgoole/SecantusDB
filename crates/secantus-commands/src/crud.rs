@@ -810,6 +810,50 @@ fn insert_raw_path(
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
 
+/// [`text_query_problem`] for a `find` or a `distinct`, which mongod parses
+/// against the namespace it names, before it resolves a view or a
+/// time-series collection: neither is a collection there, so each is named
+/// as missing (measured 8.2.11, 2026-12-01).
+pub(crate) fn parsed_text_problem(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) -> Option<(i32, String)> {
+    let resolved = storage
+        .get_collection_options(db, coll)
+        .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"));
+    if resolved && crate::aggregate::filter_has_text(filter) {
+        return Some((
+            27,
+            format!("text index required for $text query (no such collection '{db}.{coll}')"),
+        ));
+    }
+    text_query_problem(storage, db, coll, filter)
+}
+
+/// [`text_query_problem`] for a `count`: of a view or a time-series
+/// collection it is the aggregation's, and of a collection that does not
+/// exist it is none (the count is 0).
+pub(crate) fn count_text_problem(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) -> Result<Option<(i32, String)>, CommandError> {
+    if storage
+        .get_collection_options(db, coll)
+        .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"))
+    {
+        let pipeline = [Bson::Document(doc! { "$match": filter.clone() })];
+        return crate::aggregate::text_match_problem(storage, db, coll, &pipeline);
+    }
+    if !storage.collection_exists(db, coll).unwrap_or(false) {
+        return Ok(None);
+    }
+    Ok(text_query_problem(storage, db, coll, filter))
+}
+
 /// A `$text` query needs a text index, and this server builds none: mongod's
 /// answer where there is none is 27 (measured 8.2.11, 2026-10-12).
 pub(crate) fn text_query_problem(
@@ -818,17 +862,17 @@ pub(crate) fn text_query_problem(
     coll: &str,
     filter: &Document,
 ) -> Option<(i32, String)> {
-    fn asks(filter: &Document) -> bool {
-        filter.iter().any(|(key, value)| match key.as_str() {
-            "$text" => true,
-            "$and" | "$or" | "$nor" => matches!(value, Bson::Array(subs) if subs
-                .iter()
-                .any(|sub| matches!(sub, Bson::Document(d) if asks(d)))),
-            _ => false,
-        })
-    }
-    if !asks(filter) {
+    if !crate::aggregate::filter_has_text(filter) {
         return None;
+    }
+    // Only a write names a time-series collection here: mongod splits its
+    // filter over the buckets, where `$text` is not allowed (measured
+    // 8.2.11, 2026-12-01).
+    if storage
+        .get_collection_options(db, coll)
+        .is_ok_and(|o| o.contains_key("timeseries"))
+    {
+        return Some((2, "$text is not allowed in this context".to_string()));
     }
     if !storage.collection_exists(db, coll).unwrap_or(false) {
         return Some((
@@ -1753,15 +1797,12 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if !exists {
         crate::explain::plans_nothing();
     }
-    // A `$text` count of a collection that does not exist is 0.
-    if exists {
-        if let Some((code, msg)) = text_query_problem(storage, &ctx.db_name, &coll, &filter) {
-            return Err(CommandError::new(
-                code,
-                crate::util::error_code_name(code),
-                msg,
-            ));
-        }
+    if let Some((code, msg)) = count_text_problem(storage, &ctx.db_name, &coll, &filter)? {
+        return Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            msg,
+        ));
     }
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());

@@ -115,7 +115,7 @@ def test_a_tailable_read_of_a_capped_collection_scans_it(
     assert _answers(rust_mongo, [find], plain_too=True) == want
 
 
-@pytest.mark.backlog("RM-951")
+@pytest.mark.backlog_fixed("RM-951")
 @pytest.mark.parametrize(
     "find",
     [
@@ -129,7 +129,7 @@ def test_explain_of_a_text_find_names_its_own_collection(
     rust_mongo: Any, mongod: Any, find: dict
 ) -> None:
     """mongod's 27 names the find's collection, or none when it exists; this
-    server's explain names its dry run's, `explain.dry.run`."""
+    server's explain named its dry run's, `explain.dry.run`."""
     asked = {**find, "filter": {"$text": {"$search": "a"}}}
     want = _answers(mongod, [asked])
     assert want[0][:2] == ("err", 27), want

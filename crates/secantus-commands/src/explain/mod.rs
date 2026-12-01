@@ -4132,6 +4132,27 @@ fn dry(inner: &Document, name: &str) -> Document {
     out
 }
 
+/// The outcome of a dry run whose `$text` was refused naming [`DRY`]: the
+/// refusal (`problem`) of the namespace the command reads (RM-951).
+fn naming_the_namespace(
+    outcome: Result<(), CommandError>,
+    problem: impl FnOnce() -> Result<Option<(i32, String)>, CommandError>,
+) -> Result<(), CommandError> {
+    match outcome {
+        Err(e) if e.code == 27 && e.errmsg.ends_with(&format!(".{DRY}')")) => {
+            // No plan is made up for a text index, which is not searched.
+            let (code, message) =
+                problem()?.unwrap_or_else(|| (27, "text index required for $text query".into()));
+            Err(text_error((code, message)))
+        }
+        other => other,
+    }
+}
+
+fn text_error((code, message): (i32, String)) -> CommandError {
+    err(code, &crate::util::error_code_name(code), message)
+}
+
 /// `explain`.
 /// `explain`, with the explained query's `queryShapeHash` after its plan
 /// (`queryPlanner`, `executionStats` or `stages`), where mongod 8.2.1 puts
@@ -4382,10 +4403,20 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let shape = match name.as_str() {
         "find" => {
             let coll = collection(&inner, "find", &db)?;
-            validate(crate::find::find, &dry(&inner, "find"), ctx)?;
-            // `dry` left these out, and no plan need look at them.
+            let outcome = validate(crate::find::find, &dry(&inner, "find"), ctx);
+            // `dry` left these out, and no plan need look at them. A find is
+            // parsed (`find::parse`) and its `$natural` hint checked ahead of
+            // what else its run refuses.
+            crate::find::parse(&inner, &db)?;
             crate::find::require_same_bounds(&inner)?;
             crate::argtypes::require_natural_hint(crate::argtypes::given_hint(&inner))?;
+            let storage = ctx.storage()?;
+            naming_the_namespace(outcome, || {
+                let filter = crate::util::doc_field(&inner, "filter");
+                Ok(crate::crud::parsed_text_problem(
+                    storage, &db, &coll, &filter,
+                ))
+            })?;
             let mut s = shape::find(&coll, &inner)?;
             s.plan_tailable(ctx.storage()?, &db)
                 .map_err(command_error)?;
@@ -4394,13 +4425,41 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         "count" => {
             let coll = collection(&inner, "count", &db)?;
+            // `dry` left the hint out, and its collection is not there, so
+            // it counted 0. mongod checks a `$natural` hint first; of a
+            // view or a time-series collection it explains the count
+            // whatever the hint's value, but refuses the hint ahead of a
+            // `$text`'s 27 (measured 8.2.11, 2026-12-01).
+            let natural =
+                || crate::argtypes::require_natural_hint(crate::argtypes::given_hint(&inner));
+            let resolved = ctx
+                .storage()?
+                .get_collection_options(&db, &coll)
+                .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"));
+            if !resolved {
+                natural()?;
+            }
             validate(crate::crud::count, &dry(&inner, "count"), ctx)?;
-            shape::count(&coll, &inner)?
+            let s = shape::count(&coll, &inner)?;
+            let refused = crate::crud::count_text_problem(ctx.storage()?, &db, &coll, &s.filter)?;
+            if let Some(refused) = refused {
+                if refused.0 == 27 {
+                    natural()?;
+                }
+                return Err(text_error(refused));
+            }
+            s
         }
         "distinct" => {
             let coll = collection(&inner, "distinct", &db)?;
             let s = shape::distinct(&coll, &inner)?;
-            validate(crate::distinct::distinct, &dry(&inner, "distinct"), ctx)?;
+            let outcome = validate(crate::distinct::distinct, &dry(&inner, "distinct"), ctx);
+            let storage = ctx.storage()?;
+            naming_the_namespace(outcome, || {
+                Ok(crate::crud::parsed_text_problem(
+                    storage, &db, &coll, &s.filter,
+                ))
+            })?;
             note_views(ctx);
             s
         }
@@ -4442,6 +4501,14 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         other => return Err(unexplainable(other)),
     };
     let storage = ctx.storage()?;
+    // A write has no dry run to refuse its `$text`.
+    if matches!(shape.kind, Kind::Update { .. } | Kind::Delete { .. }) {
+        if let Some(refused) =
+            crate::crud::text_query_problem(storage, &db, &shape.coll, &shape.filter)
+        {
+            return Err(text_error(refused));
+        }
+    }
     // A `find` of a view or a time-series collection becomes an aggregation,
     // and what that does not take is refused as the `find` itself is.
     if matches!(shape.kind, Kind::Find)
@@ -4544,7 +4611,16 @@ fn aggregate(
     {
         secantus_core::query::check_sample_rates(filter).map_err(crate::ts_store::match_error)?;
     }
-    match validate(crate::aggregate::aggregate, &checked, ctx) {
+    let outcome = validate(crate::aggregate::aggregate, &checked, ctx);
+    let storage = ctx.storage()?;
+    let outcome = naming_the_namespace(outcome, || match &target_coll {
+        Some(coll) => {
+            let whole: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+            crate::aggregate::text_match_problem(storage, &ctx.db_name, coll, &whole)
+        }
+        None => Ok(None),
+    });
+    match outcome {
         // The dry run's namespace is not there, which is all a `$collStats`
         // stage is saying when it cannot read its count or its sizes.
         Err(e) if e.code == 26 && e.errmsg.contains("in $collStats stage") => {}
