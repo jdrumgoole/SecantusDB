@@ -428,9 +428,10 @@ pub struct TransactionRegistry {
     /// while the server runs.
     lifetime: std::sync::atomic::AtomicU64,
     clock: Clock,
-    /// Started, committed, aborted, and the microseconds the ended ones ran:
-    /// `serverStatus.transactions` and `opLatencies.transactions`.
-    counts: [std::sync::atomic::AtomicI64; 4],
+    /// Started, committed, aborted: `serverStatus.transactions`.
+    counts: [std::sync::atomic::AtomicI64; 3],
+    /// How long the ended ones ran: `opLatencies.transactions`.
+    latency: crate::topstats::AtomicLatency,
     /// The sessions a command has checked out, and the thread running it:
     /// mongod runs one command with a `txnNumber` on a session at a time, and
     /// the next waits for it to check the session back in.
@@ -474,7 +475,7 @@ pub struct TxnCounts {
     pub total_committed: i64,
     pub total_started: i64,
     /// How long the ended transactions ran, from their first statement.
-    pub latency_micros: i64,
+    pub latency: crate::topstats::Latency,
 }
 
 impl TransactionRegistry {
@@ -492,6 +493,7 @@ impl TransactionRegistry {
             lifetime: std::sync::atomic::AtomicU64::new(lifetime_seconds.to_bits()),
             clock,
             counts: Default::default(),
+            latency: Default::default(),
             checked_out: Mutex::new(HashMap::new()),
             checked_in: std::sync::Condvar::new(),
         }
@@ -559,14 +561,13 @@ impl TransactionRegistry {
         self.release_locks(t);
         self.counts[if committed { 1 } else { 2 }].fetch_add(1, Relaxed);
         let micros = (((self.clock)() - t.started_at) * 1e6).max(0.0) as i64;
-        self.counts[3].fetch_add(micros, Relaxed);
+        self.latency.record(micros);
     }
 
     /// The counts `serverStatus.transactions` reports.
     pub fn counts(&self) -> TxnCounts {
         use std::sync::atomic::Ordering::Relaxed;
-        let [started, committed, aborted, micros] =
-            std::array::from_fn(|i| self.counts[i].load(Relaxed));
+        let [started, committed, aborted] = std::array::from_fn(|i| self.counts[i].load(Relaxed));
         // A transaction running a statement holds its own lock.
         let active = self
             .inner
@@ -587,7 +588,7 @@ impl TransactionRegistry {
             total_aborted: aborted,
             total_committed: committed,
             total_started: started,
-            latency_micros: micros,
+            latency: self.latency.read(),
         }
     }
 
