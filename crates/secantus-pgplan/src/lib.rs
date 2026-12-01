@@ -2778,6 +2778,9 @@ pub struct CteScan {
     pub id: u64,
     /// The planned body.
     pub plan: Box<Statement>,
+    /// The body as SQL, which EXPLAIN plans on its own to draw and price
+    /// the InitPlan `CTE <name>` (RP-1330); empty when it does not deparse.
+    pub sql: String,
 }
 
 thread_local! {
@@ -2834,6 +2837,13 @@ fn as_cte_scan(body: &pg_query::protobuf::SelectStmt, plan: Statement) -> Statem
             name,
             id,
             plan: Box::new(plan),
+            sql: pg_query::protobuf::Node {
+                node: Some(pg_query::protobuf::node::Node::SelectStmt(Box::new(
+                    body.clone(),
+                ))),
+            }
+            .deparse()
+            .unwrap_or_default(),
         })),
         None => plan,
     }

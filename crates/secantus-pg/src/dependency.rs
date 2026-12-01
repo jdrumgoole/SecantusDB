@@ -1,0 +1,472 @@
+//! The objects a DROP takes with it, as dependency.c finds and reports
+//! them (RP-1420).
+//!
+//! `performDeletion` hands the objects named to `findDependentObjects`,
+//! which walks `pg_depend` into a list of everything to delete, each entry
+//! flagged by how it was reached, and then to `reportDependentObjects`,
+//! which tells the client about each: `drop auto-cascades to X` at DEBUG2
+//! for one reached by an automatic or internal dependency, `drop cascades
+//! to X` (NOTICE) or an error for the others. This module is that walk
+//! over the `pg_depend` rows this server serves, and the DEBUG2 half of
+//! the report; the NOTICE and the error are still raised by each DROP's
+//! own code.
+//!
+//! What the report lacks is what `pg_depend` lacks here: a table's toast
+//! table and its index (RP-1140), so a table with a toastable
+//! column reports two lines fewer than PostgreSQL.
+
+use std::collections::HashMap;
+
+use bson::{Bson, Document};
+use pgwire::error::PgWireResult;
+
+use crate::client_messages::DEBUG2;
+use crate::PgHandler;
+
+/// `ObjectAddress`: `(classId, objectId, objectSubId)`.
+pub(crate) type Address = (i64, i64, i64);
+
+const DEPFLAG_ORIGINAL: u32 = 0x0001;
+const DEPFLAG_NORMAL: u32 = 0x0002;
+const DEPFLAG_AUTO: u32 = 0x0004;
+const DEPFLAG_INTERNAL: u32 = 0x0008;
+const DEPFLAG_PARTITION: u32 = 0x0010;
+const DEPFLAG_EXTENSION: u32 = 0x0020;
+const DEPFLAG_REVERSE: u32 = 0x0040;
+const DEPFLAG_SUBOBJECT: u32 = 0x0100;
+
+/// One `pg_depend` row.
+#[derive(Clone, Copy)]
+struct Depend {
+    object: Address,
+    referenced: Address,
+    deptype: u8,
+}
+
+/// `pg_depend`, as its two indexes are scanned: by the depending object and
+/// by the referenced one. Equal keys keep the order the rows are served in.
+pub(crate) struct DependRows {
+    by_object: HashMap<(i64, i64), Vec<Depend>>,
+    by_referenced: HashMap<(i64, i64), Vec<Depend>>,
+}
+
+impl DependRows {
+    fn new(rows: impl IntoIterator<Item = Depend>) -> Self {
+        let mut by_object: HashMap<(i64, i64), Vec<Depend>> = HashMap::new();
+        let mut by_referenced: HashMap<(i64, i64), Vec<Depend>> = HashMap::new();
+        for d in rows {
+            by_object
+                .entry((d.object.0, d.object.1))
+                .or_default()
+                .push(d);
+            by_referenced
+                .entry((d.referenced.0, d.referenced.1))
+                .or_default()
+                .push(d);
+        }
+        Self {
+            by_object,
+            by_referenced,
+        }
+    }
+}
+
+/// `object_address_comparator`: the oid descending, then the class and the
+/// sub-object ascending.
+fn address_order(a: &Address, b: &Address) -> std::cmp::Ordering {
+    b.1.cmp(&a.1).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2))
+}
+
+/// `stack_address_present_add_flags`: is `object` already being visited?
+/// A sub-object is, when its whole object is.
+fn stack_present(object: &Address, flags: u32, stack: &mut [(Address, u32)]) -> bool {
+    for (this, this_flags) in stack.iter_mut().rev() {
+        if object.0 == this.0 && object.1 == this.1 {
+            if object.2 == this.2 {
+                *this_flags |= flags;
+                return true;
+            }
+            if this.2 == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `object_address_present_add_flags`: is `object` already a target?
+fn target_present(object: &Address, flags: u32, targets: &mut [(Address, u32)]) -> bool {
+    let mut found = false;
+    for (this, this_flags) in targets.iter_mut().rev() {
+        if object.0 == this.0 && object.1 == this.1 {
+            if object.2 == this.2 {
+                *this_flags |= flags;
+                found = true;
+            } else if this.2 == 0 {
+                // A column of a table already going: nothing more to drop,
+                // and its flags are not the table's.
+                found = true;
+            } else if object.2 == 0 && flags != 0 {
+                // The whole table, one of whose columns is a target: the
+                // column goes with it.
+                *this_flags |= flags | DEPFLAG_SUBOBJECT;
+            }
+        }
+    }
+    found
+}
+
+/// `findDependentObjects`: add `object` and everything depending on it to
+/// `targets`, dependents first. An object PostgreSQL refuses to drop on
+/// its own (an index its constraint owns) adds nothing: the DROP's own
+/// code raises that error.
+fn find_dependent_objects(
+    object: Address,
+    objflags: u32,
+    stack: &mut Vec<(Address, u32)>,
+    targets: &mut Vec<(Address, u32)>,
+    depend: &DependRows,
+) {
+    if stack_present(&object, objflags, stack) || target_present(&object, objflags, targets) {
+        return;
+    }
+    // What the object itself depends on: one that is part of another's
+    // implementation is dropped by dropping its owner.
+    let own = depend.by_object.get(&(object.0, object.1));
+    for d in own.into_iter().flatten() {
+        if object.2 != 0 && d.object.2 != object.2 {
+            continue;
+        }
+        if !matches!(d.deptype, b'i' | b'e') {
+            continue;
+        }
+        let owner = d.referenced;
+        if stack.is_empty() {
+            return;
+        }
+        if stack_present(&owner, 0, stack) {
+            continue;
+        }
+        // The owner is not being dropped: drop it instead, which takes
+        // this object with it.
+        find_dependent_objects(owner, DEPFLAG_REVERSE, stack, targets, depend);
+        target_present(&object, objflags, targets);
+        return;
+    }
+    // What depends on the object.
+    let mut dependents: Vec<(Address, u32)> = Vec::new();
+    let referencing = depend.by_referenced.get(&(object.0, object.1));
+    for d in referencing.into_iter().flatten() {
+        if object.2 != 0 && d.referenced.2 != object.2 {
+            continue;
+        }
+        // The object's own sub-object: implicit.
+        if d.object.0 == object.0 && d.object.1 == object.1 && object.2 == 0 {
+            continue;
+        }
+        let subflags = match d.deptype {
+            b'n' => DEPFLAG_NORMAL,
+            b'a' | b'x' => DEPFLAG_AUTO,
+            b'i' => DEPFLAG_INTERNAL,
+            b'P' | b'S' => DEPFLAG_PARTITION,
+            b'e' => DEPFLAG_EXTENSION,
+            _ => continue,
+        };
+        dependents.push((d.object, subflags));
+    }
+    dependents.sort_by(|a, b| address_order(&a.0, &b.0));
+    stack.push((object, objflags));
+    for (other, subflags) in dependents {
+        find_dependent_objects(other, subflags, stack, targets, depend);
+    }
+    let (_, flags) = stack.pop().expect("the entry pushed above");
+    targets.push((object, flags));
+}
+
+/// The targets of dropping `originals`, in the order `targetObjects`
+/// holds them.
+fn drop_targets(originals: &[Address], depend: &DependRows) -> Vec<(Address, u32)> {
+    let mut targets = Vec::new();
+    for o in originals {
+        find_dependent_objects(*o, DEPFLAG_ORIGINAL, &mut Vec::new(), &mut targets, depend);
+    }
+    targets
+}
+
+/// `reportDependentObjects`' walk, last target first: the objects reported
+/// as `drop auto-cascades to`.
+fn auto_cascades(targets: &[(Address, u32)]) -> impl Iterator<Item = Address> + '_ {
+    const AUTO: u32 = DEPFLAG_AUTO | DEPFLAG_INTERNAL | DEPFLAG_PARTITION | DEPFLAG_EXTENSION;
+    targets
+        .iter()
+        .rev()
+        .filter(|(_, flags)| {
+            flags & (DEPFLAG_ORIGINAL | DEPFLAG_SUBOBJECT) == 0 && flags & AUTO != 0
+        })
+        .map(|(object, _)| *object)
+}
+
+thread_local! {
+    /// How many DROP statements are running, one inside another.
+    static DELETIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A DROP statement in flight. One a DROP runs as part of itself (a
+/// materialized view's relation, a schema's tables) is the same deletion
+/// to PostgreSQL, which walks and reports once, for the objects the
+/// statement names.
+pub(crate) struct Deletion(bool);
+
+impl Deletion {
+    pub(crate) fn enter(stmt: &secantus_pgplan::Statement) -> Self {
+        use secantus_pgplan::Statement as S;
+        let drops = matches!(
+            stmt,
+            S::DropTable(_)
+                | S::DropView { .. }
+                | S::DropMatView { .. }
+                | S::DropIndex { .. }
+                | S::DropSequence { .. }
+                | S::DropType { .. }
+                | S::DropDomain { .. }
+                | S::DropSchema { .. }
+                | S::DropOwned { .. }
+                | S::DropExtension { .. }
+        );
+        if drops {
+            DELETIONS.with(|d| d.set(d.get() + 1));
+        }
+        Self(drops)
+    }
+
+    /// Is the DROP running now one the client sent, or one a function it
+    /// called ran, rather than a part of another DROP?
+    fn outermost() -> bool {
+        DELETIONS.with(|d| d.get()) <= 1
+    }
+}
+
+impl Drop for Deletion {
+    fn drop(&mut self) {
+        if self.0 {
+            DELETIONS.with(|d| d.set(d.get() - 1));
+        }
+    }
+}
+
+impl PgHandler {
+    fn depend_rows(&self) -> DependRows {
+        let def = Self::virtual_table("pg_depend").expect("pg_depend is served");
+        let field = |name: &str| def.field_of(name).expect("a pg_depend column");
+        let columns = [
+            field("classid"),
+            field("objid"),
+            field("objsubid"),
+            field("refclassid"),
+            field("refobjid"),
+            field("refobjsubid"),
+        ];
+        let deptype = field("deptype");
+        let int = |row: &Document, column: &str| match row.get(column) {
+            Some(Bson::Int64(v)) => *v,
+            Some(Bson::Int32(v)) => i64::from(*v),
+            _ => 0,
+        };
+        let rows = self
+            .virtual_rows("pg_depend", &Document::new())
+            .unwrap_or_default();
+        DependRows::new(rows.iter().map(|row| {
+            let n = |i: usize| int(row, &columns[i]);
+            Depend {
+                object: (n(0), n(1), n(2)),
+                referenced: (n(3), n(4), n(5)),
+                deptype: row
+                    .get_str(&deptype)
+                    .ok()
+                    .and_then(|t| t.bytes().next())
+                    .unwrap_or(b'n'),
+            }
+        }))
+    }
+
+    /// `reportDependentObjects`' DEBUG2 lines for a DROP of `originals`:
+    /// one for each object that goes with them by an automatic or internal
+    /// dependency. Asked before anything is dropped, while the catalogs
+    /// still describe the objects; `originals` is looked up only when the
+    /// lines would reach the client.
+    pub(crate) fn report_auto_cascades(
+        &self,
+        originals: impl FnOnce() -> Vec<Address>,
+    ) -> PgWireResult<()> {
+        if !Deletion::outermost() || !self.debug_reaches_client(DEBUG2) {
+            return Ok(());
+        }
+        let originals = originals();
+        let targets = drop_targets(&originals, &self.depend_rows());
+        for (class, oid, sub) in auto_cascades(&targets) {
+            if let Some(what) = self.describe_object(class, oid, sub)? {
+                self.debug(DEBUG2, format!("drop auto-cascades to {what}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The address of each object in `keys` (catalog keys, `schema.name`
+    /// outside `public`) that `catalog` holds; one it does not hold has
+    /// none.
+    fn named_addresses(
+        &self,
+        (class, catalog, name_column, schema_column): (i64, &str, &str, &str),
+        keys: &[String],
+    ) -> Vec<Address> {
+        let lit = secantus_pgplan::scalar::quote_literal;
+        keys.iter()
+            .filter_map(|key| {
+                let (schema, bare) = secantus_pgplan::schemas::split_key(key);
+                let rows = self
+                    .run_sql_rows(
+                        &format!(
+                            "select o.oid::int8 from pg_catalog.{catalog} o \
+                             join pg_catalog.pg_namespace n on n.oid = o.{schema_column} \
+                             where o.{name_column}::text = {} and n.nspname::text = {}",
+                            lit(&bare),
+                            lit(&schema)
+                        ),
+                        &[],
+                    )
+                    .ok()?;
+                match rows.first()?.first()? {
+                    Bson::Int64(oid) => Some((class, *oid, 0)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The `pg_class` address of each relation in `keys`.
+    pub(crate) fn relation_addresses(&self, keys: &[String]) -> Vec<Address> {
+        self.named_addresses((1259, "pg_class", "relname", "relnamespace"), keys)
+    }
+
+    /// The `pg_type` address of each type in `keys`.
+    pub(crate) fn type_addresses(&self, keys: &[String]) -> Vec<Address> {
+        self.named_addresses((1247, "pg_type", "typname", "typnamespace"), keys)
+    }
+
+    /// The address of column number `column` of the table `key`.
+    pub(crate) fn column_addresses(&self, key: &str, column: i64) -> Vec<Address> {
+        self.relation_addresses(&[key.to_string()])
+            .into_iter()
+            .map(|(class, oid, _)| (class, oid, column))
+            .collect()
+    }
+
+    /// The `pg_constraint` address of the constraint `name` of the table
+    /// `key`.
+    pub(crate) fn constraint_addresses(&self, key: &str, name: &str) -> Vec<Address> {
+        let lit = secantus_pgplan::scalar::quote_literal;
+        self.relation_addresses(&[key.to_string()])
+            .into_iter()
+            .filter_map(|(_, table, _)| {
+                let rows = self
+                    .run_sql_rows(
+                        &format!(
+                            "select oid::int8 from pg_catalog.pg_constraint \
+                             where conrelid = {table} and conname::text = {}",
+                            lit(name)
+                        ),
+                        &[],
+                    )
+                    .ok()?;
+                match rows.first()?.first()? {
+                    Bson::Int64(oid) => Some((2606, *oid, 0)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The `pg_namespace` address of each schema in `names`.
+    pub(crate) fn schema_addresses<S: AsRef<str>>(&self, names: &[S]) -> Vec<Address> {
+        names
+            .iter()
+            .map(|name| (2615, self.namespace_oid(name.as_ref()), 0))
+            .filter(|(_, oid, _)| *oid != 0)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(object: Address, referenced: Address, deptype: u8) -> Depend {
+        Depend {
+            object,
+            referenced,
+            deptype,
+        }
+    }
+
+    const TABLE: Address = (1259, 100, 0);
+    const ROW_TYPE: Address = (1247, 99, 0);
+    const ARRAY_TYPE: Address = (1247, 98, 0);
+    const SEQUENCE: Address = (1259, 90, 0);
+    const DEFAULT: Address = (2604, 101, 0);
+    const CONSTRAINT: Address = (2606, 103, 0);
+    const INDEX: Address = (1259, 102, 0);
+    const VIEW: Address = (1259, 110, 0);
+    const RULE: Address = (2618, 112, 0);
+
+    /// A table with a serial column and a primary key, and a view over it.
+    fn catalog() -> DependRows {
+        DependRows::new([
+            row(ROW_TYPE, TABLE, b'i'),
+            row(ARRAY_TYPE, ROW_TYPE, b'i'),
+            row(SEQUENCE, (1259, 100, 1), b'a'),
+            row(DEFAULT, (1259, 100, 1), b'a'),
+            row(DEFAULT, SEQUENCE, b'n'),
+            row(CONSTRAINT, (1259, 100, 1), b'a'),
+            row(INDEX, CONSTRAINT, b'i'),
+            row(RULE, VIEW, b'i'),
+            row(RULE, (1259, 100, 1), b'n'),
+        ])
+    }
+
+    #[test]
+    fn a_tables_own_objects_are_reported_in_oid_order_parents_first() {
+        let targets = drop_targets(&[TABLE], &catalog());
+        assert_eq!(
+            auto_cascades(&targets).collect::<Vec<_>>(),
+            [SEQUENCE, ROW_TYPE, ARRAY_TYPE, DEFAULT, CONSTRAINT, INDEX, RULE]
+        );
+    }
+
+    #[test]
+    fn a_normal_dependent_is_reached_through_its_owner_and_not_auto() {
+        let targets = drop_targets(&[TABLE], &catalog());
+        // The rule depends on the column, and belongs to the view: the view
+        // is the target, reached in reverse, and its rule goes with it.
+        let view = targets.iter().find(|(o, _)| *o == VIEW).expect("the view");
+        assert_eq!(view.1, DEPFLAG_REVERSE);
+        assert!(!auto_cascades(&targets).any(|o| o == VIEW));
+        assert!(auto_cascades(&targets).any(|o| o == RULE));
+    }
+
+    #[test]
+    fn an_object_its_owner_implements_is_not_dropped_alone() {
+        assert!(drop_targets(&[INDEX], &catalog()).is_empty());
+    }
+
+    #[test]
+    fn several_originals_report_the_last_ones_first() {
+        let other: Address = (1259, 200, 0);
+        let other_type: Address = (1247, 199, 0);
+        let depend = DependRows::new([row(ROW_TYPE, TABLE, b'i'), row(other_type, other, b'i')]);
+        let targets = drop_targets(&[TABLE, other], &depend);
+        assert_eq!(
+            auto_cascades(&targets).collect::<Vec<_>>(),
+            [other_type, ROW_TYPE]
+        );
+    }
+}

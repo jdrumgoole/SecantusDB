@@ -2814,27 +2814,65 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a subquery of no rows], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery of no rows]
       Backlog-ID: RP-1730
 
-- [ ] **A CTE Scan is unpriced, and the join over two is chosen without
-      its estimate.** `explain with c as materialized (select a from k)
-      select * from c` (`k` 1,000 rows, analysed) prints zeros on `CTE
-      Scan on c` and on its CTE's `Seq Scan on k`; PostgreSQL (a private
-      15.20 cluster) prints `CTE Scan on c  (cost=15.00..35.00 rows=1000
-      width=4)` over `Seq Scan on k  (cost=0.00..15.00 rows=1000
-      width=4)`: `cost_ctescan` over the rows `set_cte_size_estimates`
-      takes from the CTE's plan, and the InitPlan's cost added to the top
-      node's (`SS_attach_initplans`). `explain (costs off) with c as
-      (select a from k) select * from c x, c y where x.a = y.a` prints a
-      `Hash Join` with no condition; PostgreSQL prints a `Merge Join` on
-      `(x.a = y.a)` over a Sort of each CTE Scan, the path those estimates
-      make cheapest. For the same reason a join of a table to one hashes
-      the other side: `select e.b, c.b from e left join c on c.a = e.a`
-      (`c` a MATERIALIZED `select a, b from k`) prints `Hash Left Join`
-      hashing the CTE Scan where PostgreSQL prints `Hash Right Join` on
-      `(c.a = e.a)` hashing `e`. The plan was priced as two Seq Scans of
-      `k` while the CTE was inlined, which was the wrong plan. Found while
-      working RP-1158.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_two_cte_scans_is_a_merge_join
-      Backlog-ID: RP-1330
+- [ ] **A CTE Scan under a Filter, a Sort or an Aggregate is unpriced.**
+      `explain with c as materialized (select a from k) select * from c
+      where a = 1` (`k` 1,000 rows, analysed) prints zeros on the `CTE Scan
+      on c`; PostgreSQL (a private 15.20 cluster) prints `CTE Scan on c
+      (cost=15.00..37.50 rows=5 width=4)`: `cost_ctescan` with the qual's
+      cost a tuple, and its selectivity `DEFAULT_EQ_SEL`, a CTE's output
+      having no statistics. `select count(*) from c` prints zeros on the
+      `Aggregate` and its scan for PostgreSQL's `Aggregate
+      (cost=37.50..37.51 rows=1 width=8)` over `CTE Scan on c
+      (cost=0.00..20.00 rows=1000 width=0)`, and `select a from c order by
+      a` on its `Sort` (`cost=84.83..87.33 rows=1000 width=4`). RP-1330
+      priced the CTE's plan, a select that is the scan alone
+      (`price_cte_scan`) and a two-sided join over one
+      (`cte_join_estimate`); the nodes that price a table's scan under
+      them match a `Seq Scan` by name. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_under_a_filter_or_an_aggregate_is_priced
+      Backlog-ID: RP-1735
+
+- [ ] **A CTE that reads another CTE is unpriced, and a WITH inside a
+      CTE is drawn beside it.** `explain with c as materialized (select a
+      from k), d as materialized (select a from c) select * from d`
+      prints zeros on `CTE Scan on d` and on `d`'s plan, `CTE Scan on c`;
+      PostgreSQL (a private 15.20 cluster) prints `CTE Scan on d
+      (cost=35.00..55.00 rows=1000 width=4)` over `CTE Scan on c
+      (cost=0.00..20.00 rows=1000 width=4)`. RP-1330 prices a CTE's plan
+      by planning its body's SQL on its own (`price_cte_plans`), which a
+      body naming a CTE of the statement around it cannot be, so such a
+      body is left as drawn. `with c as materialized (with d as
+      materialized (select a from k) select a from d) select * from c`
+      prints `CTE d` beside `CTE c` under the top node; PostgreSQL prints
+      it under `c`'s own plan, `CTE Scan on d  (cost=15.00..35.00
+      rows=1000 width=4)`. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_reading_another_cte_is_priced
+      Backlog-ID: RP-1736
+
+- [ ] **EXPLAIN does not number a CTE's relation after the query's own
+      of the same name.** `explain (costs off) with c as materialized
+      (select a, b from k) select c.b, k.b from c join k on c.a = k.a`
+      prints `Seq Scan on k` for both; PostgreSQL (a private 15.20
+      cluster) prints `Seq Scan on k k_1` in `CTE c`: `select_rtable_names_for_explain`
+      names every range table entry of the plan, its InitPlans' too, the
+      query's own first. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_bodys_relation_is_numbered_after_the_querys
+      Backlog-ID: RP-1737
+
+- [ ] **A join of CTE Scans returns its rows in the scan's order, not
+      its plan's.** `with c as materialized (select a, b from k order by
+      b, a) select x.a from c x, c y where x.a = y.a` (`k` 1,000 rows,
+      `b` `'v' || (a % 10)`) returns 10, 20, 30, ...: the first side's
+      rows in the CTE's order. PostgreSQL (a private 15.20 cluster)
+      returns 1, 2, 3, ...: its plan is the `Merge Join` on `(x.a = y.a)`
+      over a Sort of each CTE Scan, which EXPLAIN here now prints too
+      (RP-1330), and a merge join returns rows in its key's order. The
+      executor picks a join's method to return a table join's rows in
+      PostgreSQL's order (`general_join_method`, RP-028) only where both
+      sides are plain tables (`plain_leaf_table`). The rows are the same
+      set. Found while working RP-1330.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_merge_join_of_cte_scans_returns_rows_in_key_order
+      Backlog-ID: RP-1738
 
 - [ ] **EXPLAIN over a CTE Scan prints a Sort Key unqualified, and an
       outer join's ON conjunct over the CTE alone not on its scan.**
@@ -2846,8 +2884,12 @@ a regression test.
       e left join c x on x.a = e.a and x.a > 0` (`c` a MATERIALIZED
       `select 1 as a`) leaves out `Filter: (a > 0)` on `CTE Scan on c x`,
       where PostgreSQL pushes the nullable side's conjunct (RP-395 pushes
-      it to a relation scan only). Found while working RP-1158.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_qualifies_its_key, tests/backlog/test_rp_cte_scan.py::test_an_on_conjunct_over_a_cte_alone_filters_its_scan
+      it to a relation scan only). Found while working RP-1158. A Sort
+      inside the CTE is unqualified too: `with c as materialized (select
+      a, b from k order by b, a) select a from c` prints `Sort Key: b, a`
+      in `CTE c` for PostgreSQL's `Sort Key: k.b, k.a`, the CTE's plan
+      being drawn as the statement its body is on its own (RP-1330).
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_qualifies_its_key, tests/backlog/test_rp_cte_scan.py::test_an_on_conjunct_over_a_cte_alone_filters_its_scan, tests/backlog/test_rp_cte_scan.py::test_a_sort_in_a_cte_qualifies_its_key
       Backlog-ID: RP-1331
 
 - [ ] **EXPLAIN of a scalar subquery in the select list leaves out its
@@ -4539,13 +4581,33 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_alter_and_refresh_take_the_command_ids_their_steps_do
       Backlog-ID: RP-1734
 
-- [ ] **The backend's own DEBUG messages are mostly missing.** The
-      transaction trace (DEBUG5) and the Parse and Bind messages (DEBUG2)
-      are sent; PostgreSQL 15.19 also sends, among others, DROP's implicit
-      drops at DEBUG2 (`drop auto-cascades to type t`, and one for `t[]`)
-      and a missing relation's `relation "x" does not exist` at DEBUG1
-      ahead of an extended-protocol Parse's 42P01.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_the_backends_other_debug_messages
+- [ ] **Some of the backend's own DEBUG messages are missing.** Sent: the
+      transaction trace (DEBUG5), the Parse and Bind messages (DEBUG2),
+      `RangeVarGetRelidExtended`'s `relation "x" does not exist` (DEBUG1)
+      for a query's relation and a DROP's, and `reportDependentObjects`'
+      `drop auto-cascades to X` (DEBUG2), from `findDependentObjects`'
+      walk of `pg_depend` (`dependency.rs`). Still different from
+      PostgreSQL 15.20:
+      - an index build's lines at DEBUG1 (`CREATE TABLE / PRIMARY KEY will
+        create implicit index "t_pkey" for table "t"`, `building index
+        "t_pkey" on table "t" serially`, `index "t_pkey" can safely use
+        deduplication`), a serial column's `CREATE TABLE will create
+        implicit sequence "t_a_seq" for serial column "t.a"`, and ALTER
+        TABLE's `verifying table "t"` are not sent;
+      - `to_regclass('nosuch')` and `ALTER TABLE IF EXISTS nosuch` report
+        the relation at DEBUG1 there and not here, and so does a statement
+        a PL/pgSQL block or function runs, with that statement as the
+        report's internal query and the block's CONTEXT;
+      - a DROP's objects are reported in oid order, and this server
+        derives the oids of defaults (`attrdef_oid`), of some constraints
+        and of the RI triggers from names, so those lines come out of
+        place (`drop table t` of `(a int default 1 check (a > 0))`: the
+        default after the constraint); a table's toast table and its
+        index are not reported, having no catalog rows (RP-1140);
+      - a DROP of a function, trigger, rule, policy, extension or any
+        other kind than a relation, type, domain or schema, or a column
+        or constraint of a table, does not run the walk.
+      Verify: tests/backlog/test_rp_found_rp1230.py::test_the_debug_messages_still_missing
       Backlog-ID: RP-1420
 
 - [ ] **The DEBUG5 trace misses some moves of the transaction state.** On
@@ -6362,13 +6424,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       Verify: tests/backlog/test_rp_found_rp1313.py::test_a_symmetric_or_any_range_is_priced
       Backlog-ID: RP-1591
 
-- [ ] **EXPLAIN leaves out the Filter of a materialized CTE's scan.** `with q as
-      materialized (select b from a where b >= 1900) select * from q`
-      prints the CTE's `Seq Scan on a` with nothing below it; 15.20 prints
-      `Filter: (b >= 1900)` there. Its costs are RP-1330's.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_materialized_ctes_scan_prints_its_filter
-      Backlog-ID: RP-1592
-
 - [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
       with a Bind value, `explain select b from t where c >= $1` prints
       the `Seq Scan` alone, priced; 15.20 prints the value below it,
@@ -6681,3 +6736,31 @@ C.UTF-8).
       does not exist`, as `s` has no columns.
       Verify: tests/backlog/test_rp_found_rp798.py::test_a_lateral_pg_stat_get_replication_slot
       Backlog-ID: RP-1712
+
+## Found while working RP-1420 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1420.py`.
+
+- [ ] **ALTER TABLE DROP COLUMN drops a column a view reads.** `create
+      view v as select a from t; alter table t drop column a` is 2BP01
+      `cannot drop column a of table t because other objects depend on
+      it` on PostgreSQL 15.20, DETAIL `view v depends on column a of
+      table t`, and the view still answers. Here the column goes and
+      `select * from v` is 42703 from then on; with CASCADE PostgreSQL
+      drops the view (`drop cascades to view v`). `dependency.rs`' walk
+      (RP-1420) already finds the view from the column: the targets it
+      reaches by a normal dependency are the ones to refuse or cascade
+      to, as `reportDependentObjects` does.
+      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_column_a_view_reads_is_not_dropped_without_cascade
+      Backlog-ID: RP-1739
+
+- [ ] **A dropped column's UNIQUE index stays in `pg_index`.** `create
+      table t (a int, c int unique); alter table t drop column c`: on
+      PostgreSQL 15.20 the constraint and its index go with the column
+      and `pg_index` has no row for the table. Here `pg_constraint` and
+      `pg_class` lose theirs and `pg_index` still lists `t_c_key`, so
+      `pg_depend` has the index depending on the table and a later DROP
+      TABLE reports `drop auto-cascades to index t_c_key`.
+      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_dropped_columns_index_leaves_pg_index
+      Backlog-ID: RP-1740

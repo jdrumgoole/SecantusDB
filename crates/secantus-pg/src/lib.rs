@@ -66,6 +66,7 @@ mod database_ddl;
 mod db_settings;
 mod default_acl;
 mod depend;
+mod dependency;
 mod distinct_set;
 mod do_block;
 mod drop_kind;
@@ -8138,10 +8139,12 @@ impl PgHandler {
             {
                 let e = PgWireError::UserError(info);
                 let map = self.string_map(sql);
-                Err(Self::restore_position(
+                let e = Self::restore_position(
                     self.column_hinted(Self::syntax_positioned(e, sql), sql),
                     map.as_ref(),
-                ))
+                );
+                self.debug_parser_relation_missing(&e, sql);
+                Err(e)
             }
             // A cancel (or a terminate) is the statement's answer, at once:
             // swallowed here, it was taken and lost, and the statement ran to
@@ -35014,12 +35017,14 @@ impl PgHandler {
                 }
             }
             A::DropColumn { name, if_exists } => {
-                if def.column(name).is_none() {
+                let Some(at) = def.columns.iter().position(|c| c.name == *name) else {
                     if *if_exists {
                         return Ok(None);
                     }
                     return Err(missing_column(name));
-                }
+                };
+                let column = i64::from(def.attnum(at));
+                self.report_auto_cascades(|| self.column_addresses(table, column))?;
             }
             A::SetDefault { column, .. }
             | A::SetNotNull { column, .. }
@@ -35059,6 +35064,7 @@ impl PgHandler {
                         format!("constraint \"{name}\" of relation \"{table}\" does not exist"),
                     ))));
                 }
+                self.report_auto_cascades(|| self.constraint_addresses(table, name))?;
                 // A foreign key over the key depends on its index
                 // (`reportDependentObjects`, 15.19).
                 let dependents = self.key_dependents(table, def, name)?;
@@ -38272,10 +38278,12 @@ impl PgHandler {
                     .collect()
             })
             .map_err(|e| {
-                Self::restore_position(
+                let e = Self::restore_position(
                     self.column_hinted(Self::positioned(e, query), query),
                     map.as_ref(),
-                )
+                );
+                self.debug_parser_relation_missing(&e, query);
+                e
             })
     }
 
@@ -46324,6 +46332,7 @@ impl PgHandler {
     }
 
     fn execute_inner(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
+        let _deletion = dependency::Deletion::enter(&stmt);
         self.execute_inner_keys(stmt, max_rows)
             .map_err(|e| self.unqualify_error(e))
     }
@@ -47276,6 +47285,7 @@ impl PgHandler {
                         ))));
                     }
                 }
+                self.report_auto_cascades(|| self.schema_addresses(&present))?;
                 // What each schema holds. The schemas are one deletion, as
                 // in PostgreSQL: one notice, or one refusal, naming the
                 // members of the last schema named first (measured on
@@ -48535,6 +48545,7 @@ impl PgHandler {
                 // over another is not a dependent of it (RP-607).
                 let domains = self.domains()?;
                 let targets: Vec<String> = found.iter().map(|t| t.key.clone()).collect();
+                self.report_auto_cascades(|| self.type_addresses(&targets))?;
                 if targets.len() > 1 {
                     self.drop_type_value_dependents(&targets, &targets, cascade)?;
                 }
@@ -49215,6 +49226,9 @@ impl PgHandler {
                 }
                 // Only the CTEs this statement's trees draw (RP-1158).
                 drop(explain::take_cte_plans());
+                // Each CTE it scans is planned and priced on its own first
+                // (RP-1330), before this statement's own settings are set.
+                self.price_cte_plans(&inner);
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _bounds = scan_estimate::explain_bpchar_bounds(&options.bpchar_bounds);
@@ -50259,6 +50273,23 @@ impl PgHandler {
                                 &mut tree,
                                 sel,
                                 (a, b, join, pick, indexes),
+                                &options.join_key_conds(),
+                            );
+                        }
+                    }
+                }
+                // A join with a CTE Scan for a side (RP-1330): the same
+                // paths weighed, that side priced from its CTE's plan.
+                if tree.estimate.is_none() {
+                    if let Statement::Select(sel) = stmt {
+                        if let Some(est) = self
+                            .cte_join_estimate(sel)
+                            .or_else(|| self.cte_join_select_estimate(sel))
+                        {
+                            explain::apply_join_pick(
+                                &mut tree,
+                                sel,
+                                est,
                                 &options.join_key_conds(),
                             );
                         }
@@ -51730,6 +51761,15 @@ impl PgHandler {
                 }
                 // A CTE PostgreSQL does not inline is an InitPlan of the
                 // top node, ahead of the sublinks' (RP-1158).
+                if let Statement::Select(sel) = inner.as_ref() {
+                    self.price_cte_scan(sel, &mut tree);
+                }
+                // `SS_charge_for_initplans`: the top node pays for each
+                // CTE's plan, in its startup cost too (RP-1330).
+                if let (Some(cost), Some(e)) = (explain::cte_plans_cost(), tree.estimate.as_mut()) {
+                    e.0 += cost;
+                    e.1 += cost;
+                }
                 let mut ctes = explain::take_cte_plans();
                 if !ctes.is_empty() {
                     ctes.append(&mut tree.init_plans);
@@ -51737,6 +51777,10 @@ impl PgHandler {
                 }
                 if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
                     explain::draw_barrier_scan(&mut tree, &side, scan);
+                }
+                // Another EXPLAIN asked for this plan (RP-1330).
+                if explain::capture_tree(&tree) {
+                    return Ok(Vec::new());
                 }
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {
