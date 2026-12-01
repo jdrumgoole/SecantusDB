@@ -1120,7 +1120,7 @@ fn op_matches(
         }
         "$exists" => {
             let present = values.iter().any(|c| c.value.is_some());
-            Ok(present == truthy(arg)?)
+            Ok(present == true_value(arg))
         }
         "$not" => {
             match arg {
@@ -1807,31 +1807,19 @@ fn compare_values(
 
 // --- $exists / truthiness ----------------------------------------------
 
-fn truthy(arg: &Bson) -> Result<bool, Fallback> {
-    Ok(match arg {
+pub fn true_value(arg: &Bson) -> bool {
+    match arg {
         Bson::Boolean(b) => *b,
         Bson::Int32(n) => *n != 0,
         Bson::Int64(n) => *n != 0,
-        Bson::Double(d) => *d != 0.0, // NaN -> true (matches Python bool(nan))
-        Bson::Null => false,
-        // mongod truthiness: only false / 0 / null are falsy. An empty string,
-        // array, or document is TRUTHY (unlike Python's bool()).
-        // mongod reads a Decimal128 NUMERICALLY: zero (and negative zero) are
-        // falsy, NaN is truthy. This deferred, which on the standalone server
-        // made `{n: {$exists: Decimal128("1.5")}}` an error.
-        Bson::Decimal128(d) => {
-            let text = d.to_string();
-            if text.eq_ignore_ascii_case("nan") || text.eq_ignore_ascii_case("-nan") {
-                true
-            } else {
-                // Numerically, not structurally: `-0` parses to a Dec whose
-                // sign differs from `0`'s, so a structural compare called it
-                // truthy where mongod says falsy.
-                text.parse::<f64>().is_ok_and(|f| f != 0.0)
-            }
-        }
+        Bson::Double(d) => *d != 0.0, // NaN is true
+        // Read as a decimal, not through a double: `1E-400` is not zero,
+        // `-0` is, and NaN is true (measured 8.2.11).
+        Bson::Decimal128(_) => !crate::decimal::from_bson(arg).is_some_and(|d| d.is_zero()),
+        Bson::Null | Bson::Undefined => false,
+        // An empty string, array or document is true.
         _ => true,
-    })
+    }
 }
 
 // --- $type --------------------------------------------------------------

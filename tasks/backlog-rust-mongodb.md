@@ -2382,15 +2382,35 @@ What is left, all on the RUST MongoDB server:
       RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
       Backlog-ID: RM-929
-- [ ] **`explain` prints a non-boolean `$exists` as the command gave it.**
-      mongod 8.2.11 canonicalises `{c: {$exists: 1}}` to `$exists: true`
-      and a falsy value to `$not: {$exists: true}` in `parsedQuery` and the
-      plan's `filter`, a string such as `"x"` being truthy; this server
-      echoes `$exists: 1` (so an aggregate over it stays the classic
-      `$cursor` shape rather than SBE) and prints `$exists: "x"` as `$not`.
-      The rows returned match. Found 2026-11-28 working RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_28_rm071.py::test_explain_canonicalises_a_non_boolean_exists
-      Backlog-ID: RM-845
+- [ ] **`explain` prints the `$not` of a negation as a nested `$not`.**
+      mongod 8.2.11 prints `{c: {$not: {$ne: 3}}}` as `{$nor: [{c: {$not:
+      {$eq: 3}}}]}`, and so the `$not` of a `$nin`, a `$not` or a falsy
+      `$exists`, a `$nor` of one such clause, and any of them in an `$and`
+      or `$or`. This server prints `{c: {$not: {$ne: 3}}}` or `{c: {$not:
+      {$not: ...}}}`. `not_of` and `negate` (`secantus-core`'s
+      `explain.rs`) and `field_clauses`' `$not` build them; inside a value
+      `$elemMatch` mongod does nest the `$not`s. The rows match.
+      Found 2026-12-01 working RM-845.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_not_of_a_negation_prints_a_nor
+      Backlog-ID: RM-1022
+- [ ] **`explain` echoes `$ne` and `$nin` in a value `$elemMatch`.**
+      mongod 8.2.11 prints `{$elemMatch: {$ne: 3}}` as `{$elemMatch: {$not:
+      {$eq: 3}}}`, and a `$nin` as the `$not` of its `$in`. Two negations in
+      one `$elemMatch` (`{$exists: false, $ne: 3}`) print two `$not` keys,
+      which pymongo shows as one and a `bson::Document` cannot hold, so
+      do not let one replace the other in a tree that is matched with. The
+      rows match.
+      Found 2026-12-01 working RM-845.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_value_elem_match_prints_ne_as_its_not
+      Backlog-ID: RM-1023
+- [ ] **A negated `$exists` in a value `$elemMatch` is read from a sparse
+      index.** mongod 8.2.11 scans the collection for `{c: {$elemMatch:
+      {$exists: false, $gt: 0}}}` with a sparse `c_1` (multikey); this
+      server scans the index and fetches. Only this filter was measured, and
+      no rows matched it on either server.
+      Found 2026-12-01 working RM-845.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_negated_exists_in_an_elem_match_skips_a_sparse_index
+      Backlog-ID: RM-1024
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
