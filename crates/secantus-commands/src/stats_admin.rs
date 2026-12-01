@@ -742,7 +742,7 @@ pub fn list_databases(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
         .get("filter")
         .and_then(Bson::as_document)
         .filter(|d| !d.is_empty());
-    if let Some((code, msg)) = filter.and_then(argtypes::unknown_operator_in_filter) {
+    if let Some((code, msg)) = filter.and_then(secantus_core::query::parse_refusal) {
         return Err(err(code, &crate::util::error_code_name(code), msg));
     }
     let storage = ctx.storage()?;

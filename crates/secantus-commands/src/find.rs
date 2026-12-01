@@ -1509,6 +1509,13 @@ fn validate_empty_result(
                     format!("Failed to optimize expression :: caused by :: {errmsg}"),
                 ))
             }
+            (None, Some((code, errmsg))) => {
+                return Err(CommandError::new(
+                    code,
+                    crate::util::error_code_name(code),
+                    errmsg,
+                ))
+            }
             _ => return Err(query_filter_error(filter)),
         }
     }

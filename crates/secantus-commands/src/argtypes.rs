@@ -1749,48 +1749,6 @@ fn problem_in_reduce(arg: &Bson, bound: &[String]) -> Option<(i32, String)> {
 /// filter, and an undefined variable in one answered the storage layer's
 /// generic `BadValue` (2) `query uses a construct the Rust server does not
 /// support` instead of mongod's 17276.
-/// The matcher's own refusal of an operator it does not know, found without
-/// a document: each clause is tried alone against an empty one, so no clause
-/// is skipped because an earlier one already decided the match.
-pub fn unknown_operator_in_filter(filter: &Document) -> Option<(i32, String)> {
-    for (key, value) in filter {
-        if matches!(key.as_str(), "$and" | "$or" | "$nor") {
-            if let Bson::Array(subs) = value {
-                for sub in subs.iter().filter_map(Bson::as_document) {
-                    if let Some(found) = unknown_operator_in_filter(sub) {
-                        return Some(found);
-                    }
-                }
-            }
-            continue;
-        }
-        // mongod translates a `$jsonSchema` while it parses the filter, so a
-        // malformed one is refused before any document is read.
-        if key == "$jsonSchema" {
-            if let Some((code, _, msg)) = secantus_core::query::json_schema_keyword_error(value) {
-                return Some((code, msg));
-            }
-            continue;
-        }
-        let mut clause = Document::new();
-        clause.insert(key.clone(), value.clone());
-        let tried = secantus_core::query::matches(&Document::new(), &clause, &Vars::new(), None);
-        if let Err(refusal) = tried {
-            if let Some((2, msg)) = refusal.as_mongo() {
-                if msg.starts_with("unknown operator") || msg.starts_with("unknown top level") {
-                    return Some((2, msg.to_string()));
-                }
-            }
-        }
-        // A `$`-prefixed document in a `$in` / `$nin`, wherever it sits: the
-        // empty document above reaches only the clauses it evaluates (RM-420).
-        if let Some(found) = secantus_core::query::nested_in_error(&clause) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 pub fn expression_problem_in_filter(filter: &Document, bound: &[String]) -> Option<(i32, String)> {
     expression_problem_in_filter_with(filter, bound, &Vars::new())
 }
@@ -1805,47 +1763,26 @@ pub fn expression_problem_in_filter_with(
     bound: &[String],
     vars: &Vars,
 ) -> Option<(i32, String)> {
-    if let Some(found) = unknown_operator_in_filter(filter) {
-        return Some(found);
-    }
-    for (key, value) in filter {
-        match key.as_str() {
-            "$expr" => {
-                // An operator mongod does not have is 168, on every command
-                // that takes a filter (measured 8.2.11, 2026-10-12). It
-                // reached the storage layer and came back as a generic 2.
-                if let Some(op) = secantus_core::expressions::first_unknown_expr_operator(value) {
-                    return Some((168, format!("Unrecognized expression '{op}'")));
-                }
-                if let Some(found) = expression_problem(value, bound) {
-                    return Some(found);
-                }
-                // A constant sub-expression that fails, failing while mongod
-                // optimizes the query -- before it reads a document, so on
-                // an empty collection too (RM-176).
-                let mut alone = Document::new();
-                alone.insert("$expr", value.clone());
-                if let Some(found) =
-                    secantus_core::expr_rewrite::constant_expr_error_in_filter_with(&alone, vars)
-                {
-                    return Some(found);
-                }
-            }
-            "$and" | "$or" | "$nor" => {
-                if let Bson::Array(subs) = value {
-                    for sub in subs {
-                        if let Bson::Document(d) = sub {
-                            if let Some(found) = expression_problem_in_filter_with(d, bound, vars) {
-                                return Some(found);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+    use secantus_core::fallback::Fallback;
+    let expr = |value: &Bson| {
+        // An operator mongod does not have is 168, on every command that
+        // takes a filter (measured 8.2.11, 2026-10-12).
+        if let Some(op) = secantus_core::expressions::first_unknown_expr_operator(value) {
+            return Err(Fallback::mongo(
+                168,
+                format!("Unrecognized expression '{op}'"),
+            ));
         }
-    }
-    None
+        match expression_problem(value, bound) {
+            Some((code, msg)) => Err(Fallback::mongo(code, msg)),
+            None => Ok(()),
+        }
+    };
+    // Once the filter has parsed, a constant sub-expression that fails,
+    // failing while mongod optimizes the query -- before it reads a
+    // document, so on an empty collection too (RM-176).
+    secantus_core::query::parse_refusal_with(filter, &expr)
+        .or_else(|| secantus_core::expr_rewrite::constant_expr_error_in_filter_with(filter, vars))
 }
 
 /// The first `$$name` that names nothing in an UPDATE, whether it is an
