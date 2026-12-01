@@ -1372,16 +1372,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       2026-11-29 working RM-838.
       Verify: tests/backlog/test_rm_db_check_decimal_batch.py::test_a_fraction_past_two_to_the_53_hashes_as_mongod
       Backlog-ID: RM-892
-- [ ] **A nested loop `$lookup` under a collation is explained as a classic
-      stage.** mongod 8.2.11 joins by `NestedLoopJoin` under the command's
-      collation (or a local collection's default) when no index serves and
-      no hash join is possible (`allowDiskUse: false`, or a foreign
-      collection past 10,000 documents), explained as SBE; this server's
-      builder (`lookup.rs`) declines a nested loop join under a collator, as
-      its plan's text there was not measured (the hash and indexed loop joins
-      under one were built for RM-839). Found 2026-11-29 working RM-839.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
-      Backlog-ID: RM-859
+- [ ] **A `$lookup` behind a query under a collation is explained as a
+      classic stage.** mongod 8.2.11 explains a `$lookup` under the
+      command's collation as SBE with a `$match`, `$limit`, `$skip` or
+      `$sort` in front of it too; this server's builder (`lookup.rs`'s
+      `build`) declines a filter, an index seek, paging, a sort or a
+      projection under a collation, whichever join follows, and explains a
+      classic `$cursor` and `$lookup`. Measured: the engine and strategy
+      (`HashJoin`) only. The text and slots of each front under the
+      collator are still to measure. Found 2026-12-01 working RM-859.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_query_under_a_collation_is_explained_as_sbe
+      Backlog-ID: RM-1062
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
       in front, and with an inclusion `$project`, `$group` or `$count`
