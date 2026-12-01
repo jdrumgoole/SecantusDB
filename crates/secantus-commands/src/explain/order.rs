@@ -1360,7 +1360,7 @@ pub(super) fn tried(
         let Some(matched) = storage.matching_rows(
             ask.db,
             ask.coll,
-            ask.filter,
+            &super::stream::expr_last(ask.filter),
             ask.hint,
             ask.collation,
             ask.vars,
@@ -1540,7 +1540,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     let Some(matched) = storage.matching_rows(
         ask.db,
         ask.coll,
-        ask.filter,
+        &super::stream::expr_last(ask.filter),
         store_hint,
         ask.collation,
         ask.vars,
@@ -2927,7 +2927,7 @@ fn tried_by_cache(
         match storage.matching_rows(
             ask.db,
             ask.coll,
-            ask.filter,
+            &super::stream::expr_last(ask.filter),
             ask.hint,
             ask.collation,
             ask.vars,
