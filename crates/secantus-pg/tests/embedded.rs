@@ -132,19 +132,29 @@ fn acknowledged_writes_survive_stop_and_reopen() {
 /// TELL it to finish rather than wait for it. Before the shutdown watch, an
 /// open connection made every `stop()` block for the full drain timeout --
 /// measured at 10.8s from Python, which is not a one-or-two-line ergonomic.
+///
+/// What is timed is how soon the server hangs up on the connection. The rest
+/// of `stop()` is nearly all the store's close-checkpoint, 0.3 to 2.3 s on a
+/// debug build on the M1 where the drain took 15 ms or less; one 3 s bound
+/// over both kept failing with the drain working (RP-1132). The whole of `stop()` has only to
+/// be shorter than the drain's timeout, which a drain that waits it out
+/// cannot be, even if the socket closed early.
 #[test]
 fn stop_does_not_wait_on_an_idle_connection() {
+    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let dir = TempDir::new().expect("tempdir");
     let rt = Runtime::new().expect("runtime");
     let mut server = start(dir.path());
 
-    // A connection deliberately left OPEN across the stop.
+    // A connection deliberately left OPEN across the stop, and when it ended.
+    let (ended, hung_up) = std::sync::mpsc::channel();
     let client = rt.block_on(async {
         let (client, connection) = tokio_postgres::connect(&server.dsn(), tokio_postgres::NoTls)
             .await
             .expect("connect");
         tokio::spawn(async move {
             let _ = connection.await;
+            let _ = ended.send(std::time::Instant::now());
         });
         client
             .simple_query("CREATE TABLE held (n int)")
@@ -160,10 +170,19 @@ fn stop_does_not_wait_on_an_idle_connection() {
     let started = std::time::Instant::now();
     server.stop();
     let elapsed = started.elapsed();
+    // Before the client is dropped, which would end the connection itself.
+    let drained = hung_up
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("stop() left the connection open")
+        .duration_since(started);
     drop(client);
     assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "stop() waited {elapsed:?} on an idle connection"
+        drained < std::time::Duration::from_secs(3),
+        "stop() took {drained:?} to end an idle connection"
+    );
+    assert!(
+        elapsed < DRAIN_TIMEOUT,
+        "stop() took {elapsed:?}, as long as the drain's timeout"
     );
 
     // And it still checkpointed on the way out.

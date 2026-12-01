@@ -431,7 +431,7 @@ fn bitmap_heap_cost(
     rows: f64,
 ) -> Option<(f64, f64)> {
     let (_, index_total, sel) = index_cost(rel, index, quals, colsel, false)?;
-    let startup = index_total + 0.1 * CPU_OPERATOR_COST * rows;
+    let startup = bitmap_index_total(index_total, rows);
     Some(bitmap_heap_from(rel, startup, sel, quals))
 }
 
@@ -443,13 +443,28 @@ fn bitmap_heap_from(rel: &Rel, startup: f64, sel: f64, quals: &[(String, Qual)])
     let tuples_fetched = clamp_row_est(sel * rel.tuples);
     let t = if rel.pages > 1.0 { rel.pages } else { 1.0 };
     let pages = index_pages_fetched(tuples_fetched, rel.pages);
+    let cpu = (CPU_TUPLE_COST + qual_cost(quals.iter().map(|(_, q)| q))) * tuples_fetched;
+    (startup, startup + bitmap_heap_run(pages, t, cpu))
+}
+
+/// `cost_bitmap_heap_scan`'s run cost: `pages` of the heap's `t` fetched,
+/// nearer sequential the more of them, then `cpu`. It is summed apart from
+/// the startup, which is added to it last, and its page cost is fused, so
+/// a total on a rounding boundary prints as PostgreSQL's (RP-1301).
+fn bitmap_heap_run(pages: f64, t: f64, cpu: f64) -> f64 {
     let per_page = if pages >= 2.0 {
-        RANDOM_PAGE_COST - (RANDOM_PAGE_COST - SEQ_PAGE_COST) * (pages / t).sqrt()
+        (-(RANDOM_PAGE_COST - SEQ_PAGE_COST)).mul_add((pages / t).sqrt(), RANDOM_PAGE_COST)
     } else {
         RANDOM_PAGE_COST
     };
-    let cpu = (CPU_TUPLE_COST + qual_cost(quals.iter().map(|(_, q)| q))) * tuples_fetched;
-    (startup, startup + pages * per_page + cpu)
+    pages * per_page + cpu
+}
+
+/// `cost_bitmap_tree_node` over one index scan costing `index_total`: a
+/// tenth of an operator for each of the `rows` the relation yields, fused
+/// as PostgreSQL's is.
+fn bitmap_index_total(index_total: f64, rows: f64) -> f64 {
+    (0.1 * CPU_OPERATOR_COST).mul_add(rows, index_total)
 }
 
 /// `cost_index` for a plain index scan: `(startup, total)`.
@@ -734,7 +749,7 @@ pub fn param_bitmap_heap_scan(
         loop_count,
         arg_ops * CPU_OPERATOR_COST,
     )?;
-    let startup = index_total + 0.1 * CPU_OPERATOR_COST * rows;
+    let startup = bitmap_index_total(index_total, rows);
     let startup = startup + qual_startup(all.iter().map(|(_, q)| q));
     let tuples_fetched = clamp_row_est(sel * rel.tuples);
     let t = if rel.pages > 1.0 { rel.pages } else { 1.0 };
@@ -743,13 +758,8 @@ pub fn param_bitmap_heap_scan(
         pages = index_pages_fetched(tuples_fetched * loop_count, rel.pages) / loop_count;
     }
     let pages = if pages >= t { t } else { pages.ceil() };
-    let per_page = if pages >= 2.0 {
-        RANDOM_PAGE_COST - (RANDOM_PAGE_COST - SEQ_PAGE_COST) * (pages / t).sqrt()
-    } else {
-        RANDOM_PAGE_COST
-    };
     let cpu = (CPU_TUPLE_COST + qual_cost(all.iter().map(|(_, q)| q))) * tuples_fetched;
-    Some((startup, startup + pages * per_page + cpu))
+    Some((startup, startup + bitmap_heap_run(pages, t, cpu)))
 }
 
 /// The cheapest total cost of reading `rel` through `quals`: a sequential
@@ -964,7 +974,7 @@ pub fn bitmap_index_path(
 ) -> Option<BitmapPath> {
     let (_, total, selectivity) = index_cost(rel, index, quals, colsel, false)?;
     Some(BitmapPath {
-        cost: total + 0.1 * CPU_OPERATOR_COST * rows,
+        cost: bitmap_index_total(total, rows),
         selectivity,
         clauses,
         index: true,
@@ -1400,12 +1410,7 @@ pub fn bitmap_heap_over(
     rows: f64,
     quals: &[(String, Qual)],
 ) -> (f64, f64) {
-    bitmap_heap_from(
-        rel,
-        index_total + 0.1 * CPU_OPERATOR_COST * rows,
-        sel,
-        quals,
-    )
+    bitmap_heap_from(rel, bitmap_index_total(index_total, rows), sel, quals)
 }
 
 /// `cost_index` with no correlation over an index scan costing

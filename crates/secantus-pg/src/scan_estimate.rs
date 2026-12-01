@@ -4038,17 +4038,9 @@ impl PgHandler {
             add_key_constant(p, value.clone());
         }
         // A side its WHERE also filters by expression comparisons (RP-423)
-        // is its sequential scan running them per row, priced where no
-        // index path competes (RP-1147): the class's constant is on its
-        // key, so an index of its table would.
-        let scan = |p: &JoinedSide| {
-            if p.exprs.is_empty() {
-                return self.cheapest_filtered_scan(&p.table, &p.filter, &p.read);
-            }
-            let est =
-                self.residual_scan_beside(&p.table, &p.filter, &p.exprs, &p.read, &[], None)?;
-            Some((est, None))
-        };
+        // runs them on each row its scan fetches, whichever path that is
+        // (RP-1147, RP-1301).
+        let scan = |p: &JoinedSide| self.cheapest_side_scan(&p.table, &p.filter, &p.exprs, &p.read);
         let (sa, ia) = scan(&a)?;
         let (sb, ib) = scan(&b)?;
         let width =
@@ -4164,6 +4156,24 @@ impl PgHandler {
             (s, None) => Some((s, None)),
             _ => None,
         }
+    }
+
+    /// [`Self::cheapest_filtered_scan`] of a join's side its WHERE also
+    /// filters by the expression comparisons `exprs`, where it has any
+    /// ([`Self::residual_scan_path`], RP-1301); a BitmapOr is declined
+    /// there too.
+    fn cheapest_side_scan(
+        &self,
+        table: &str,
+        filter: &Document,
+        exprs: &[secantus_pgplan::ExprQual],
+        read: &[String],
+    ) -> Option<(Estimate, Option<ScanIndex>)> {
+        if exprs.is_empty() {
+            return self.cheapest_filtered_scan(table, filter, read);
+        }
+        self.residual_scan_path(table, filter, exprs, read, &[])
+            .filter(|(_, index)| index.as_ref().is_none_or(|ix| ix.or_arms.is_empty()))
     }
 
     /// The narrow path's ORDER BY (RP-1056), one column: the join's own
@@ -5265,9 +5275,7 @@ impl PgHandler {
     /// [`Self::hash_side_with`] of a side the join key's constant filters,
     /// its key's equality in `filter` (RP-1149): no path of it is ordered
     /// or parameterized by the join clause, so its scan is its cheapest
-    /// one, of whatever kind ([`Self::cheapest_filtered_scan`]). Beside
-    /// `exprs` that is the sequential scan, only over a table with no
-    /// index, as [`Self::joined_implied_estimate`] has it.
+    /// one, of whatever kind ([`Self::cheapest_side_scan`]).
     fn fixed_side(
         &self,
         table: &str,
@@ -5277,14 +5285,7 @@ impl PgHandler {
         read: &[String],
         above: &[String],
     ) -> Option<HashSide> {
-        let scan = if exprs.is_empty() {
-            self.cheapest_filtered_scan(table, filter, read)?
-        } else {
-            (
-                self.residual_scan_beside(table, filter, exprs, read, &[], None)?,
-                None,
-            )
-        };
+        let scan = self.cheapest_side_scan(table, filter, exprs, read)?;
         self.hash_side_over(scan, table, filter, exprs, field, above)
     }
 
@@ -6078,7 +6079,7 @@ impl PgHandler {
             return None;
         }
         match self
-            .user_paths(table, filter, &[], fields, reads, &PathWant::default())?
+            .user_paths(table, filter, &[], &[], fields, reads, &PathWant::default())?
             .chosen
         {
             Some(chosen) => Some(chosen),
@@ -6104,7 +6105,7 @@ impl PgHandler {
         let def = defs.iter().find(|d| d.name == table)?;
         let fields: Vec<String> = def.columns.iter().map(|c| c.field()).collect();
         Some(
-            self.user_paths(table, filter, &[], &fields, &[], &PathWant::default())?
+            self.user_paths(table, filter, &[], &[], &fields, &[], &PathWant::default())?
                 .chosen
                 .and_then(|(_, index)| index),
         )
@@ -6117,7 +6118,7 @@ impl PgHandler {
         fields: &[String],
         reads: &[String],
     ) -> Option<ScanEstimate> {
-        self.user_paths(table, filter, &[], fields, reads, &PathWant::default())?
+        self.user_paths(table, filter, &[], &[], fields, reads, &PathWant::default())?
             .chosen
     }
 
@@ -6141,7 +6142,7 @@ impl PgHandler {
         {
             return None;
         }
-        let mut path = self.user_paths(table, filter, &[], fields, &[], want)?;
+        let mut path = self.user_paths(table, filter, &[], &[], fields, &[], want)?;
         if path.chosen.is_none() {
             path.chosen = Some((self.user_seq_scan(table, filter, fields)?, None));
         }
@@ -6152,12 +6153,17 @@ impl PgHandler {
     /// comparisons with the outputs of `inits` (RP-440), as
     /// [`Self::user_index_path`] describes them. A scan reading an
     /// InitPlan is priced over a table never analysed too, from
-    /// PostgreSQL's defaults and an index correlation of 0.
+    /// PostgreSQL's defaults and an index correlation of 0. The expression
+    /// comparisons `exprs` are no index's quals, so every path filters the
+    /// rows it fetches by them (RP-1301): the caller has declined a table
+    /// with an index that could match one.
+    #[allow(clippy::too_many_arguments)]
     fn user_paths(
         &self,
         table: &str,
         filter: &Document,
         inits: &[secantus_pgplan::InitPlan],
+        exprs: &[secantus_pgplan::ExprQual],
         fields: &[String],
         reads: &[String],
         want: &PathWant,
@@ -6236,6 +6242,7 @@ impl PgHandler {
             .chain(reads)
             .chain(coerced.iter())
             .chain(removed.iter())
+            .chain(exprs.iter().flat_map(|q| &q.fields))
             .collect();
         let mut serving: Vec<(String, costsize::Index)> = Vec::new();
         let mut index_only: Vec<bool> = Vec::new();
@@ -6356,13 +6363,18 @@ impl PgHandler {
                 index_only.push(only);
             }
         }
-        let rows = costsize::clamp_row_est(pt.tuples * w.selectivity);
+        let mut selectivity = w.selectivity;
+        let mut quals = with_in_lengths(w.quals.clone());
+        if !exprs.is_empty() {
+            selectivity *= expr_selectivity(exprs, pt.tuples)?;
+            quals.extend(exprs.iter().map(expr_filter));
+        }
+        let rows = costsize::clamp_row_est(pt.tuples * selectivity);
         let rel = costsize::Rel {
             pages: pt.pages,
             tuples: pt.tuples,
         };
         let colsel = |f: &str| costsize::ColSel::Given(index_sel(f).unwrap_or(1.0));
-        let quals = with_in_lengths(w.quals.clone());
         // An index-only scan reads `visible` of the heap's pages less; a
         // bitmap scan never is one.
         let plain = |ix: &costsize::Index| costsize::Index {
@@ -6738,7 +6750,7 @@ impl PgHandler {
     /// expression `DEFAULT_RANGE_INEQ_SEL`, an equality the reciprocal of
     /// `get_variable_numdistinct`'s guess (the table's rows under 200, else
     /// 200) -- times the lowered filter's selectivity. `None` where an
-    /// index path competes, which is not modelled with such a filter: an
+    /// index path competes, which [`Self::residual_scan_path`] weighs: an
     /// index on an expression (whose statistics ANALYZE keeps), a lowered
     /// filter over a table with any index, or an index holding every column
     /// the scan reads (an index-only scan).
@@ -6751,6 +6763,58 @@ impl PgHandler {
         reads: &[String],
     ) -> Option<Estimate> {
         self.residual_scan_beside(table, filter, exprs, fields, reads, None)
+    }
+
+    /// [`Self::residual_scan_estimate`], or, where an index path competes
+    /// with that sequential scan, the path `set_cheapest` keeps
+    /// ([`Self::user_paths`], RP-1301): every path filters the rows it
+    /// fetches by `exprs`. `None` over a table with an index on an
+    /// expression or a partial one, either of which a comparison of an
+    /// expression could match (`match_clause_to_index`,
+    /// `predicate_implied_by`), and where the choice is not modelled.
+    pub(crate) fn residual_scan_path(
+        &self,
+        table: &str,
+        filter: &Document,
+        exprs: &[secantus_pgplan::ExprQual],
+        fields: &[String],
+        reads: &[String],
+    ) -> Option<ScanEstimate> {
+        if let Some(est) = self.residual_scan_estimate(table, filter, exprs, fields, reads) {
+            return Some((est, None));
+        }
+        if exprs.is_empty()
+            || self.has_partial_index(table)?
+            || !self
+                .shared_table_defs()
+                .ok()?
+                .iter()
+                .any(|d| d.name == table)
+            || self
+                .index_relations()
+                .iter()
+                .any(|r| r.table.name == table && r.keys.contains(&0))
+        {
+            return None;
+        }
+        match self
+            .user_paths(
+                table,
+                filter,
+                &[],
+                exprs,
+                fields,
+                reads,
+                &PathWant::default(),
+            )?
+            .chosen
+        {
+            Some(chosen) => Some(chosen),
+            None => Some((
+                self.user_seq_scan_with(table, filter, fields, &[], exprs, &[])?,
+                None,
+            )),
+        }
     }
 
     /// [`Self::residual_scan_estimate`] of a join's side keyed on the
@@ -7174,7 +7238,8 @@ impl PgHandler {
         if own.any(|ix| ix.keys.contains(&0)) {
             return None;
         }
-        let paths = |want: &PathWant| self.user_paths(table, filter, inits, fields, reads, want);
+        let paths =
+            |want: &PathWant| self.user_paths(table, filter, inits, &[], fields, reads, want);
         let (path, floor) = match paths(want) {
             Some(path) => (path, false),
             None if want.order.is_empty() => return None,
@@ -7349,12 +7414,7 @@ impl PgHandler {
         }
         if !expr_quals.is_empty() {
             sel *= expr_selectivity(expr_quals, pt.tuples)?;
-            for q in expr_quals {
-                quals.push((
-                    String::new(),
-                    costsize::Qual::Filter(f64::from(q.operators)),
-                ));
-            }
+            quals.extend(expr_quals.iter().map(expr_filter));
         }
         let width = output_width(&pt.def, pt.analyzed.as_ref(), fields)?;
         let rel = costsize::Rel {
@@ -9783,6 +9843,15 @@ pub(crate) fn explain_pattern(
             })
             .map(|p| (p.pattern.clone(), p.insensitive, p.is_regex))
     })
+}
+
+/// An expression comparison as a scan's cost model sees it: on no column
+/// an index holds, so a filter of each row the scan fetches.
+fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
+    (
+        String::new(),
+        costsize::Qual::Filter(f64::from(q.operators)),
+    )
 }
 
 /// `clauselist_selectivity` over comparisons of expressions with

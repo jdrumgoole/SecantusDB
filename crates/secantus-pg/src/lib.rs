@@ -48961,16 +48961,13 @@ impl PgHandler {
                                             )?,
                                             None,
                                         ),
-                                        (None, Some(exprs)) => (
-                                            self.residual_scan_estimate(
-                                                &sel.table,
-                                                scan_filter,
-                                                exprs,
-                                                &fields,
-                                                &scan_estimate::computed_reads(sel),
-                                            )?,
-                                            None,
-                                        ),
+                                        (None, Some(exprs)) => self.residual_scan_path(
+                                            &sel.table,
+                                            scan_filter,
+                                            exprs,
+                                            &fields,
+                                            &scan_estimate::computed_reads(sel),
+                                        )?,
                                         // A computed select list's reads count
                                         // towards an index-only scan (RP-378).
                                         (None, None) => self.scan_estimate_reading(
@@ -50705,6 +50702,39 @@ impl PgHandler {
                                 }
                             }
                         }
+                        // The same beside comparisons of expressions with
+                        // constants, which run per row of that path
+                        // (RP-1301).
+                        let exprs = options.scan_expr_quals.as_deref().filter(|_| {
+                            sel.residual.is_some()
+                                && options.scan_array_quals.is_none()
+                                && options.scan_array_cmp_filter.is_none()
+                        });
+                        if let Some(exprs) = exprs.filter(|_| {
+                            tree.estimate.is_none()
+                                && sel.sub.is_none()
+                                && sel.series.is_none()
+                                && sel.join.is_none()
+                                && sel.windows.is_empty()
+                        }) {
+                            let priced = scan_estimate::target_cost(sel).and_then(
+                                |(cost, width, fields)| {
+                                    let ((startup, total, rows, w), index) = self
+                                        .residual_scan_path(
+                                            &sel.table,
+                                            &sel.filter,
+                                            exprs,
+                                            &fields,
+                                            &scan_estimate::computed_reads(sel),
+                                        )?;
+                                    Some(((startup, total + cost * rows, rows, w + width), index))
+                                },
+                            );
+                            if let Some((estimate, index)) = priced {
+                                tree.estimate = Some(estimate);
+                                explain::scan_path_node(&mut tree, index, &sel.table);
+                            }
+                        }
                     }
                 }
                 let relations = self.index_relations();
@@ -50896,7 +50926,7 @@ impl PgHandler {
                     let kept: Vec<_> = options
                         .join_where
                         .iter()
-                        .filter(|(text, home, _, rels)| {
+                        .filter(|(text, home, _, rels, _)| {
                             home.is_some() || rels.len() < 2 || !class.contains(text)
                         })
                         .cloned()
@@ -50916,11 +50946,20 @@ impl PgHandler {
                         .and_then(|(_, q)| q.as_ref())
                         .map_or(0, Vec::len)
                 };
+                // What each conjunct of a scan costs (RP-1300).
+                let cost = |alias: &str, text: &str| {
+                    options
+                        .join_where
+                        .iter()
+                        .find(|q| q.1.as_deref() == Some(alias) && q.0 == text)
+                        .and_then(|q| q.4)
+                };
                 explain::apply_implied_filters(
                     &mut tree,
                     &index_columns,
                     &options.class_ranks,
                     &costly,
+                    &cost,
                 );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
                 explain::attach_verbose(&mut tree, &options.verbose_scan);

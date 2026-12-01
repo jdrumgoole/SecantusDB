@@ -5929,6 +5929,22 @@ pub fn explain_conjuncts(
     where_clause: &pg_query::protobuf::Node,
     def: &TableDef,
 ) -> Option<Vec<(String, Option<String>)>> {
+    Some(
+        explain_conjuncts_costed(where_clause, def)?
+            .into_iter()
+            .map(|(printed, _)| printed)
+            .collect(),
+    )
+}
+
+/// A conjunct as [`explain_conjuncts`] prints it, with its [`qual_cost`].
+pub type CostedConjunct = ((String, Option<String>), Option<f64>);
+
+/// [`explain_conjuncts`], each conjunct with its [`qual_cost`].
+pub fn explain_conjuncts_costed(
+    where_clause: &pg_query::protobuf::Node,
+    def: &TableDef,
+) -> Option<Vec<CostedConjunct>> {
     let mut parts = Vec::new();
     and_clauses(where_clause, &mut parts);
     parts
@@ -5941,7 +5957,21 @@ pub fn explain_conjuncts(
             Some((text, column))
         })
         .collect::<Option<Vec<_>>>()
-        .map(|printed| qual_order(&parts, printed, &def_types(def)))
+        .map(|printed| {
+            let types = def_types(def);
+            let costs: Vec<Option<f64>> = parts
+                .iter()
+                .zip(&printed)
+                .map(|(p, (text, _))| qual_cost(p, text, &types))
+                .collect();
+            let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
+            let order = qual_permutation(&parts, &texts, &types)
+                .unwrap_or_else(|| (0..printed.len()).collect());
+            order
+                .into_iter()
+                .map(|i| (printed[i].clone(), costs[i]))
+                .collect()
+        })
 }
 
 /// Each top-level `OR` conjunct of a WHERE, by the text
@@ -6066,6 +6096,38 @@ fn qual_permutation(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<usize>> {
+    let mut keyed = Vec::with_capacity(texts.len());
+    let mut classes: Vec<String> = Vec::new();
+    for (i, (p, text)) in parts.iter().zip(texts.iter()).enumerate() {
+        let (cost, class) = qual_cost_and_class(p, text, types)?;
+        if let Some(c) = &class {
+            if classes.contains(c) {
+                return None;
+            }
+            classes.push(c.clone());
+        }
+        keyed.push((class.is_some(), cost, i));
+    }
+    // The classes' clauses after the rest, then a stable sort by cost.
+    keyed.sort_by_key(|k| k.0);
+    keyed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Some(keyed.into_iter().map(|(_, _, i)| i).collect())
+}
+
+/// A printed clause's per-row cost (`cost_qual_eval`) in operators, each
+/// one `cpu_operator_cost`; `None` where it is not modelled.
+fn qual_cost(part: &Node, text: &str, types: &dyn Fn(&str) -> Option<String>) -> Option<f64> {
+    let (cost, _) = qual_cost_and_class(part, text, types)?;
+    Some(cost / crate::costsize::CPU_OPERATOR_COST)
+}
+
+/// A clause's per-row cost, and the column or expression of the
+/// equivalence class it joins.
+fn qual_cost_and_class(
+    part: &Node,
+    text: &str,
+    types: &dyn Fn(&str) -> Option<String>,
+) -> Option<(f64, Option<String>)> {
     use crate::costsize::CPU_OPERATOR_COST as OP;
     let literal = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(N::AConst(_)) => true,
@@ -6165,22 +6227,7 @@ fn qual_permutation(
         })()
         .or_else(|| priced(n, text))
     };
-    let mut keyed = Vec::with_capacity(texts.len());
-    let mut classes: Vec<String> = Vec::new();
-    for (i, (p, text)) in parts.iter().zip(texts.iter()).enumerate() {
-        let (cost, class) = classify(p, text)?;
-        if let Some(c) = &class {
-            if classes.contains(c) {
-                return None;
-            }
-            classes.push(c.clone());
-        }
-        keyed.push((class.is_some(), cost, i));
-    }
-    // The classes' clauses after the rest, then a stable sort by cost.
-    keyed.sort_by_key(|k| k.0);
-    keyed.sort_by(|a, b| a.1.total_cmp(&b.1));
-    Some(keyed.into_iter().map(|(_, _, i)| i).collect())
+    classify(part, text)
 }
 
 /// A table's column types by name, for [`qual_order`].
@@ -6527,7 +6574,7 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
             text
         };
         let column = home.as_ref().and_then(|_| qual_column(part));
-        out.push((text, home, column, rels));
+        out.push((text, home, column, rels, None));
     }
     let types = |home: &str, col: &str| {
         p.scopes
@@ -6539,6 +6586,11 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
             .find(|c| c.0 == col)
             .map(|c| c.1.clone())
     };
+    for (qual, part) in out.iter_mut().zip(&parts) {
+        if let Some(home) = &qual.1 {
+            qual.4 = qual_cost(part, &qual.0, &|c| types(home, c));
+        }
+    }
     order_scan_quals(&mut out, &parts, &types);
     Some(out)
 }
@@ -6923,8 +6975,17 @@ fn qual_operators(n: &Node) -> crate::Result<usize> {
 /// A joined SELECT's WHERE conjunct for EXPLAIN: its text, the relation
 /// whose scan it filters (`None`: the top join's), and the column an index
 /// scan there could take it on (RP-369), and the relations it reads
-/// (RP-919: a conjunct over several is the lowest join holding them all).
-pub type JoinQual = (String, Option<String>, Option<String>, Vec<String>);
+/// (RP-919: a conjunct over several is the lowest join holding them all),
+/// and, for a scan's, its per-row cost in operators (`cost_qual_eval`),
+/// which a class's generated equality is sorted against (RP-1300); `None`
+/// where that is not modelled.
+pub type JoinQual = (
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Option<f64>,
+);
 
 /// An expression node over one table, printed as `pg_get_expr` does.
 pub fn expr_node_def(n: &Node, def: &TableDef) -> Option<String> {
@@ -8080,7 +8141,13 @@ mod comma_join_conds_tests {
     }
 
     fn q(text: &str, home: Option<&str>) -> JoinQual {
-        (text.to_string(), home.map(str::to_string), None, Vec::new())
+        (
+            text.to_string(),
+            home.map(str::to_string),
+            None,
+            Vec::new(),
+            None,
+        )
     }
 
     #[test]

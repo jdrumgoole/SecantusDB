@@ -428,31 +428,6 @@ one beside it.
   latency question.)
   Verify: none -- intermittent on Linux CI; RP-911's regression test is the check
   Backlog-ID: RP-1078
-- [ ] **`stop_does_not_wait_on_an_idle_connection` overruns its 3 s bound
-  under contention (2026-11-24).** `crates/secantus-pg/tests/embedded.rs`
-  (the embedded server's `stop` with an idle client connected) took 3.7 s,
-  5.0 s and 3.96 s in three `gate_pg.sh --storage --fast` runs of the
-  `pgserver-test` step on this Mac at a load average of about 10. At
-  cargo's default test-thread count it failed 3 of 3 on the RM-732 branch
-  and 2 of 3 with `crates/` restored to `5bfb9fb82`, so it predates that
-  change; it passes with `--test-threads=4`. Its sibling
-  `tests/test_pgserver_embedded.py::test_stop_does_not_wait_on_an_open_connection`
-  took 3.05 s against 3.0 s once in the same session. Seen again on
-  2026-11-30 (RM-040's `gate_pg.sh --storage --fast`): 3.66 s; the whole
-  step passed on its rerun, same commit, not diagnosed. A stop that waits on
-  an idle connection is the behaviour the test forbids, so find what the
-  stop path waits for under contention (a poll interval, a join on the
-  connection thread, a checkpoint) before touching the bound. Filed by the
-  MongoDB session; nothing on the PG side was changed. Again on
-  2026-11-27: 3.23 s in a `gate_pg.sh --fast` `pgserver-test` step at a
-  load average of about 4, beside a 4-worker pytest run, on RP-1120's
-  branch (a change to the executor's scan choice, which this test's
-  CREATE / INSERT never reaches). It passed on a rerun with that pytest
-  run done.
-  Seen again on 2026-11-30 (3.98 s, RM-688's `gate_pg.sh --storage --fast`,
-  which had started at load 6.5); the step then passed when rerun.
-  Verify: none -- intermittent under load; the test itself is the check
-  Backlog-ID: RP-1079
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
   a transaction block cost over twice the first ones, once, on Linux CI
   (2026-11-30).** RP-1112's regression test
@@ -2304,49 +2279,86 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a descending limit over a range reads the index backward]
       Backlog-ID: RP-1544
 
-- [ ] **A range beside an expression filter does not read the index.**
-      `explain select a from k1000 where a < 20 and length(c) > 1`
-      (analysed, `a` the primary key) is an unpriced Seq Scan; a private
-      PostgreSQL 15.20 cluster prints `Index Scan using k1000_pkey
-      (cost=0.28..8.70 rows=6 width=4)` with `Filter: (length(c) > 1)`.
-      `residual_scan_beside` (scan_estimate.rs) declines a filtered table
-      with an index. Found while working RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range beside an expression filter reads the index]
-      Backlog-ID: RP-1545
+- [ ] **A LEFT JOIN's generated equality goes after its ON's own
+      constant.** `explain (costs off) select e2.b, e.b from e2 left join e
+      on e.a = e2.a and e.b = 'v3' where e2.a = 3` (two tables of 1000
+      rows, no index) prints `Filter: ((b = 'v3'::text) AND (a = 3))` on
+      `e`; a private PostgreSQL 15.20 cluster prints `((a = 3) AND (b =
+      'v3'::text))`. With the ON's conjuncts the other way round both put
+      `b` first, so the order is the ON's. `class_ranks` (ruleutils.rs)
+      gives no class order for a LEFT JOIN whose ON has more than one
+      conjunct, so the equality goes last of those costing one operator.
+      Found while working RP-1300.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's class equality goes before its ON's constant]
+      Backlog-ID: RP-1548
 
-- [ ] **A scan's class equality goes after a costlier IN list.**
-      `explain (costs off) select e.b, k.b from e join k on e.a = k.a
-      where k.a = 3 and e.b in ('v1', 'v3', 'v5')` (`e`, `k` analysed,
-      1000 rows) prints `Filter: ((b = ANY ('{v1,v3,v5}'::text[])) AND (a =
-      3))` on `e`; a private PostgreSQL 15.20 cluster prints `((a = 3) AND
-      (b = ANY (...)))`: the class's generated equality is appended after
-      the scan's own quals, then `order_qual_clauses` sorts them by cost,
-      and an IN list of three costs one and a half operators
-      (`cost_qual_eval`'s ScalarArrayOpExpr) against the equality's one.
-      `apply_implied_filters` (explain.rs) places the equality before the
-      side's expression comparisons only (`costly`, from
-      `join_expr_quals`, RP-1147); it needs each printed conjunct's cost,
-      which `ruleutils::qual_permutation` computes but `ExplainOptions`
-      does not carry. Found while working RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class equality goes before a costlier IN list]
-      Backlog-ID: RP-1300
+- [ ] **A LEFT JOIN whose WHERE fixes its outer key stays a Hash Left Join
+      beside an expression qual on its nullable side.** `explain (costs
+      off) select e2.b, e.b from e2 left join e on e.a = e2.a and
+      length(e.b) > 1 where e2.a = 3` (two tables of 1000 rows, no index)
+      prints a `Hash Left Join`, `e`'s Filter only `(length(b) > 1)`; a
+      private PostgreSQL 15.20 cluster prints `Nested Loop Left Join` with
+      `Join Filter: (e.a = e2.a)` and `Filter: ((a = 3) AND (length(b) >
+      1))`. An expression on the preserved side matches (RP-1149). Found
+      while working RP-1300.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression on its nullable side]
+      Backlog-ID: RP-1549
 
-- [ ] **A join a class constant fixes stays a Hash Join beside an
-      expression qual on the indexed side.** `explain select e.b, k.b from
-      e join k on e.a = k.a where e.a = 3 and length(k.b) > 1` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) prints an unpriced `Hash
-      Join` whose Hash is over `Index Scan using k_pkey on k` with only
-      `Filter: (length(b) > 1)`; a private PostgreSQL 15.20 cluster prints
-      `Nested Loop (cost=0.28..25.81 rows=1 width=6)` over that Index Scan
-      (`cost=0.28..8.30`) with `Index Cond: (a = 3)` and the Filter.
-      `joined_implied_estimate` (scan_estimate.rs) prices a side with
-      expression comparisons as its sequential scan
-      (`residual_scan_beside`), which declines a filtered table with an
-      index; no index path here takes expression quals
-      (`user_scan_path_reading`, `index_scan_estimate`). Found while
-      working RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an expression qual on the indexed side]
-      Backlog-ID: RP-1301
+- [ ] **A join a class constant fixes stays a Hash Join beside a `NOT` of
+      a boolean column.** `explain (costs off) select d.b, k.b from d join
+      k on d.a = k.a where k.a = 3 and not d.t` (1000 rows each, `k.a` the
+      primary key, `d.t` boolean) prints a `Hash Join` over `Filter: (NOT
+      t)` and a Seq Scan on `k`; a private PostgreSQL 15.20 cluster prints
+      `Nested Loop` over `Filter: ((NOT t) AND (a = 3))` and `Index Scan
+      using k_pkey on k`. With `and d.t` both print the Nested Loop. Found
+      while working RP-1300.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a NOT of a boolean column]
+      Backlog-ID: RP-1550
+
+- [ ] **An expression filter beside an index range is unpriced under a
+      Sort, a LIMIT or an Aggregate.** `explain select a from k1000 where
+      a < 20 and length(c) > 1 limit 2` (analysed, `a` the primary key)
+      prints an unpriced `Limit` over `Seq Scan on k1000`; a private
+      PostgreSQL 15.20 cluster prints `Limit (cost=0.28..3.08 rows=2
+      width=4)` over `Index Scan using k1000_pkey`. `... order by b` is an
+      unpriced Sort over a Seq Scan, and `select count(*) ...` an unpriced
+      Aggregate over a Subquery Scan, each over that Index Scan there.
+      Without `length(c) > 1` all three are right, and the scan alone is
+      right since RP-1301: `user_paths` takes the expression comparisons,
+      but `user_upper_path`, which plans these, passes it none. Found while
+      working RP-1301.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under an aggregate]
+      Backlog-ID: RP-1551
+
+- [ ] **A class-constant join with a further equality stays a Hash Join
+      beside an expression qual on the indexed side.** `explain select
+      e.b, k.b from e join k on e.a = k.a and e.b = k.b where e.a = 3 and
+      length(k.b) > 1` prints an unpriced `Hash Join`; a private PostgreSQL
+      15.20 cluster prints `Nested Loop (cost=0.28..25.81 rows=1 width=6)`
+      with `Join Filter: (e.b = k.b)`. Without the expression (RP-1138), or
+      without the further equality (RP-1301), it is right.
+      `joined_implied_estimate` weighs the further equality's hash and
+      merge paths over `hash_side_with`, whose scan beside expression
+      comparisons is `residual_scan_beside`'s, which declines a filtered
+      table with an index that does not lead with that key. Found while
+      working RP-1301.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join with a further equality beside an expression qual]
+      Backlog-ID: RP-1552
+
+- [ ] **A never-analysed table's filtered scan is never an index path.**
+      With `u (a int primary key, b text)` of 100 rows never analysed,
+      `explain select b from u where a < 20` prints `Seq Scan on u
+      (cost=0.00..25.88 rows=423 width=32)`, a wrong plan and not an
+      unpriced one; a private PostgreSQL 15.20 cluster prints `Bitmap Heap
+      Scan on u (cost=7.43..22.72 rows=423 width=32)` over `Bitmap Index
+      Scan on u_pkey`. A join to it whose WHERE fixes the key (`select w.b,
+      u.b from w join u on w.a = u.a where w.a = 3`) is an unpriced Hash
+      Join, a Nested Loop over `Index Scan using u_pkey` there.
+      `user_paths` declines a table with no statistics unless it reads an
+      InitPlan, though it has PostgreSQL's defaults for that case. Found
+      while working RP-1301.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range over a never analysed table is a bitmap scan], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join over never analysed tables]
+      Backlog-ID: RP-1553
 
 - [ ] **A plain aggregate over a class-constant join beside an
       expression qual prints a Subquery Scan with no name.** `explain
@@ -3460,34 +3472,6 @@ Measured on a private PostgreSQL 15.19 cluster with the `_SETUP` in
 `tests/backlog/test_rp_found_rp670.py`: `t687(a d687, v varchar(3), w
 dv687, c char(3))`, `d687` an `int` with `check (value > 0)` and `dv687` a
 `varchar(3)`.
-
-- [ ] **OPEN -- `stop()` with an idle connection open took 3.8 s once
-      under load.** `crates/secantus-pg/tests/embedded.rs::stop_does_not_wait_on_an_idle_connection`
-      failed in a local `scripts/gate_pg.sh --fast` run on 2026-11-09
-      (`stop() waited 3.826650542s on an idle connection`, against its 3 s
-      budget) while the machine's load average was 21 on 12 cores, two
-      gates running, and the `embedded` tests running four at a time. The
-      same commit passed the step before the rebase that preceded it, and
-      the test alone passed five times running at load 17-20 (2.0-2.6 s
-      for the whole test, reopen included). Not diagnosed: whether the time
-      is the shutdown watch telling the connection to finish, the drain, or
-      the closing checkpoint under disk contention; the next step is the
-      three phases' durations from a slow run. Seen a second time on
-      2026-11-10 (RP-831's `--fast` gate, again the run after a rebase):
-      `4.21637575s`, with the load average at 15-17 and a second lane's
-      gate running; the test alone then passed six times running at load
-      8-10. A third time on 2026-11-23, through the Python handle
-      (`tests/test_pgserver_embedded.py::test_stop_does_not_wait_on_an_open_connection`,
-      `stop() waited 3.4s`, in RM-729's `gate_rm.py` storage-engine step
-      at load 8.6-9.6); alone it then passed three times at load ~14.
-      A fourth on 2026-11-26 (RP-1058's `--fast` gate, a change to EXPLAIN
-      pricing only, at load ~9): `3.322904625s`. Then, at load ~2, the
-      test alone passed five times and `stop()` itself, timed inside the
-      whole `embedded` binary at `--test-threads=4`, took 1.23-1.56 s in
-      three runs: the budget's margin is under 2x at rest. RP-1079 is the
-      same overrun.
-      Backlog-ID: RP-690
-      Verify: none -- seen once, under load; a timing that does not fail on demand
 
 
 ## Found while working RP-750 (2026-11-14)
@@ -4744,36 +4728,28 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found on another session's gate (2026-11-26)
 
-- [ ] **`stop()` takes about 2.7 s with nothing to wait for, and the test
-      that it does not wait on an idle connection is bounded at 3 s.**
-      `tests/embedded.rs::stop_does_not_wait_on_an_idle_connection` failed
-      once in a `gate_pg.sh --storage --fast` run at a load average over 20
-      on the arm64 M1 ("stop() waited 4.26s"; the stage took 661 s, against
-      172 s on the passing rerun, 2026-11-26, the MongoDB session's RM-811
-      gate, a change to `secantus-storage` `adopt.rs` only). Alone it takes
-      about 2.7 s, 90% of its bound. The test exists to catch a stop that
-      waits out `DRAIN_TIMEOUT` (10 s) on an open connection, but its bound
-      also carries everything `Teardown::run` does after the drain: the
-      heaps' flush (`heap::flush_store`), the statistics' save
-      (`pgstat::save_store`) and the store's close-checkpoint. Not yet
-      split: which of those takes the 2.7 s on a debug build, and what
-      PostgreSQL 15.20's fast shutdown of an idle cluster takes beside it.
-      The test should time the drain (connections at zero) on its own, or
-      compare a stop with an open connection against one without.
-      Not only under load: on 2026-11-28 (RP-1092's `--fast` gate, a change
-      to notice delivery only) it took 3.44 s at a load average of about 3
-      on the 12-core Mac; the whole `embedded` file at `--test-threads=4`
-      then overran once in three runs (3.05 s) at load 2.5, and the test
-      alone passed three of three. Again on 2026-11-28 (RP-1127's
-      `--fast` gate, a planner rewrite of a join's quals that this test's
-      CREATE / INSERT never reaches): 3.01 s, beside a 2-worker pytest run
-      at a load average of about 5; alone it then passed five of five at
-      load ~3. Again on 2026-11-28 (RP-1059's full gate, a change to the
-      three-table join search, which this test never reaches): 3.70 s at a
-      load average of about 3-4, the other lane's pytest run beside it;
-      alone it then passed three of three, and the gate's rerun of the
-      step passed.
-      Verify: none -- an intermittent wall-clock bound under load; crates/secantus-pg/tests/embedded.rs::stop_does_not_wait_on_an_idle_connection is the check
+- [ ] **The Python test that `stop()` does not wait on an open connection
+      times the close-checkpoint too.**
+      `tests/test_pgserver_embedded.py::test_stop_does_not_wait_on_an_open_connection`
+      bounds the whole of `stop()` at 3 s, and has failed at 3.05 s and
+      3.4 s under load. `Teardown::run` (server.rs) timed by phase on a
+      debug build on the M1 (2026-12-01, 20 stops: alone, in the whole
+      `embedded` file at `--test-threads=4`, and beside six processes
+      using a CPU each): the drain took 15 ms or less in every one, the
+      runtime, heaps and statistics under 10 ms together, and the store's
+      close-checkpoint 0.28 to 2.3 s. The 2.3 s was the test alone, with
+      another lane at work on the machine (load about 3); the CPU load did
+      not slow it, so its cost is probably the disk's, which was not
+      measured. The Rust test of the same name in `tests/embedded.rs`
+      overran the same bound about a dozen times, on changes that never
+      reach `stop()`; it now times how soon the server hangs up, and fails
+      with the shutdown watch disabled. The Python one needs the same:
+      time when its connection's socket reads end of file (`stop` releases
+      the GIL), and bound the whole of `stop()` by the 10 s drain timeout
+      only. Left because it needs the `_secantus_server` extension, which
+      the session that fixed the Rust one had not built. (This was RP-690
+      and RP-1079 too.)
+      Verify: none -- an intermittent wall-clock bound; the Python test is the check
       Backlog-ID: RP-1132
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
