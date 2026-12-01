@@ -113,7 +113,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let filter = doc_field(doc, "query");
     if let Some((code, msg)) =
-        crate::crud::text_query_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
+        crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
     {
         return Err(CommandError::new(
             code,

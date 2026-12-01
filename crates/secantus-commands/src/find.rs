@@ -301,6 +301,17 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     if let Some((code, name, msg)) = json_schema_error_in_filter(&filter) {
         return Ok(Some(CommandError::new(code, name, msg).into_reply()));
     }
+    // `$text` needs a text index, which this server cannot search: mongod's
+    // 27, as the filter is parsed, so before the projection, the sort and
+    // what an aggregation does not take (measured 8.2.11, 2026-12-01).
+    let coll = coll_arg(doc, "find")?;
+    if let Some((code, errmsg)) =
+        crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
+    {
+        return Ok(Some(
+            CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
+        ));
+    }
     // Before the projection is parsed, and whatever the collection is: a
     // view, one that is not capped, or none (measured 8.2.11, 2026-12-01).
     if bool_field(doc, "tailable", false) && matches!(crate::near::find_near(&filter), Ok(Some(_)))
@@ -624,15 +635,12 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let coll = coll_arg(doc, "find")?;
     // `{$natural: ±1}` is storage order, which `find` runs as the `$natural`
     // hint; any other spec is an ordinary sort, checked as the query is
-    // canonicalised (measured 8.2.11: `sort: {a: "x"}` runs, and counts).
+    // canonicalised (measured 8.2.11: `sort: {a: "x"}` runs, and counts),
+    // after the filter and the projection. A `$natural` hint is checked
+    // before all three (2026-12-01).
+    argtypes::require_natural_hint(argtypes::given_hint(doc))?;
     let natural_hint = match doc.get("sort") {
-        Some(Bson::Document(sort)) => {
-            let natural = argtypes::natural_sort(sort, doc.get("hint"))?;
-            if natural.is_none() {
-                argtypes::require_sort_spec(sort)?;
-            }
-            natural
-        }
+        Some(Bson::Document(sort)) => argtypes::natural_sort(sort, doc.get("hint"))?,
         _ => None,
     };
     argtypes::require_let_names(doc)?;
@@ -662,6 +670,9 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // (measured 8.2.11, RM-483).
     if let Some(refused) = parse_problem(doc, ctx)? {
         return Ok(refused);
+    }
+    if let (None, Some(Bson::Document(sort))) = (&natural_hint, doc.get("sort")) {
+        argtypes::require_sort_spec(sort)?;
     }
     // A view: translate the find into the equivalent aggregate over the base
     // collection (the find options become pipeline stages after the view's own
@@ -712,15 +723,6 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
 
     let filter = doc_field(doc, "filter");
-    // `$text` needs a text index, which this server cannot search: mongod's
-    // 27 (measured 8.2.11).
-    if let Some((code, errmsg)) =
-        crate::crud::text_query_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
-    {
-        return Ok(
-            CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
-        );
-    }
     let skip = doc.get("skip").and_then(as_i64).unwrap_or(0).max(0) as usize;
     let limit = doc.get("limit").and_then(as_i64).unwrap_or(0).max(0) as usize; // 0 ⇒ no limit
                                                                                 // Validated above; normalised so a decimal or fractional direction reaches

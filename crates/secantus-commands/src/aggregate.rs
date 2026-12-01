@@ -663,16 +663,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     {
         return Err(e);
     }
-    // A leading `$match` on `$text` needs a text index, which this server
-    // cannot search: mongod's 27 (measured 8.2.11).
-    if let (Some(c), Some(Bson::Document(m))) = (
-        &coll,
-        pipeline
-            .first()
-            .and_then(Bson::as_document)
-            .and_then(|d| d.get("$match")),
-    ) {
-        if let Some((code, errmsg)) = crate::crud::text_query_problem(storage, &ctx.db_name, c, m) {
+    if let Some(c) = &coll {
+        if let Some((code, errmsg)) = text_match_problem(storage, &ctx.db_name, c, &pipeline)? {
             return Err(CommandError::new(
                 code,
                 crate::util::error_code_name(code),
@@ -4759,6 +4751,40 @@ pub(crate) fn resolve_view(
     Ok((coll, combined))
 }
 
+/// mongod's refusal of a leading `$match` on `$text`, which needs a text
+/// index this server cannot search: 27, naming the collection a view
+/// resolves to when there is none, and 17313 when the view's own stages, or
+/// a time-series collection's unpacking, come first (measured 8.2.11,
+/// 2026-12-01).
+pub(crate) fn text_match_problem(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+) -> Result<Option<(i32, String)>, CommandError> {
+    let Some(filter) = pipeline
+        .first()
+        .and_then(Bson::as_document)
+        .and_then(|stage| stage.get_document("$match").ok())
+        .filter(|filter| filter_has_text(filter))
+    else {
+        return Ok(None);
+    };
+    let (base, whole) = resolve_view(storage, db, coll, pipeline.to_vec())?;
+    let series = storage
+        .get_collection_options(db, &base)
+        .is_ok_and(|o| o.contains_key("timeseries"));
+    // A namespace this server derives is a view of itself, and a collection
+    // of mongod's.
+    if series || (base != coll && whole.len() > pipeline.len()) {
+        return Ok(Some((
+            17313,
+            "$match with $text is only allowed as the first pipeline stage".to_string(),
+        )));
+    }
+    Ok(crate::crud::text_query_problem(storage, db, &base, filter))
+}
+
 /// The documents of `db.coll` matching `filter` -- a collection's own, or a
 /// view's: its pipeline's output over the collection it is defined on. Every
 /// stage that reads ANOTHER namespace (`$lookup`, `$graphLookup`,
@@ -7672,7 +7698,7 @@ fn pipeline_fold_error(pipeline: &Bson, vars: &Vars) -> Option<(i32, String)> {
 
 /// Whether a filter holds `$text`, at the top or inside `$and` / `$or` /
 /// `$nor`.
-fn filter_has_text(filter: &Document) -> bool {
+pub(crate) fn filter_has_text(filter: &Document) -> bool {
     filter.iter().any(|(k, v)| match (k.as_str(), v) {
         ("$text", _) => true,
         ("$and" | "$or" | "$nor", Bson::Array(a)) => a

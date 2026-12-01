@@ -3543,17 +3543,31 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
       Backlog-ID: RM-949
 
-## Found working RM-823, explain of a tailable find (2026-12-01)
+## Found working RM-951, `$text` refusals (2026-12-01)
 
-- [ ] **Explain of a `$text` find names the dry run's collection.** On a
-      collection with no text index, mongod 8.2.11 answers 27 "text index
-      required for $text query", and for one that does not exist adds
-      "(no such collection '<db>.<coll>')"; this server's explain always
-      adds "(no such collection '<db>.explain.dry.run')". A tailable
-      `$text` find of a view or a time-series collection is mongod's 27
-      naming it, and this server's 168 (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm823.py::test_explain_of_a_text_find_names_its_own_collection
-      Backlog-ID: RM-951
+- [ ] **A `$text` is not parsed, and not refused in its place in the
+      filter.** mongod 8.2.11 refuses `{$text: {}}` with 4 "Missing expected
+      field "$search"" and `{$text: 1}` with 2 "$text expects an object",
+      where this server answers 27 (or counts 0). mongod answers 27 as it
+      meets the `$text`, so a fault after it in the filter (an unknown
+      operator, an undefined variable) is not reached; this server reports
+      the fault. Its 27 also comes before "index hint not allowed with
+      $natural sort order", which this server reports first, and a `count`
+      with a hint of a view, a time-series collection or none is mongod's 2
+      "text and hint not allowed in same query" (measured 2026-12-01). It
+      needs the filter parsed in order.
+      Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
+      Backlog-ID: RM-1016
+
+- [ ] **Explain of an update of a time-series collection is not refused.**
+      mongod 8.2.11 refuses it as it refuses the update: 72 "Cannot perform a
+      non-multi update on a time-series collection", or with `multi` and no
+      `metaField` "Cannot perform an update on a time-series collection that
+      does not have a metaField". This server explains it, or with a `$text`
+      filter answers 2 (measured with a `$text` filter, 2026-12-01; the test
+      asks without one).
+      Verify: tests/backlog/test_rm_found_rm951.py::test_explain_of_a_time_series_update_is_refused
+      Backlog-ID: RM-1017
 
 ## Found working RM-950, a tailable find's plan (2026-12-01)
 
