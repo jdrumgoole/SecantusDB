@@ -127,6 +127,11 @@ impl PgHandler {
                 format!("cursor \"{name}\" is not positioned on a row"),
             ));
         };
-        Ok(bson::doc! {"_id": id.clone()})
+        // A key document named `$x` is read as operators beside a bare `_id`,
+        // and as a value in `$eq` (RP-1612).
+        Ok(match id {
+            Bson::Document(_) => bson::doc! {"_id": {"$eq": id.clone()}},
+            _ => bson::doc! {"_id": id.clone()},
+        })
     }
 }

@@ -2177,6 +2177,7 @@ pub struct LockTarget {
     pub table: String,
     pub lock: RowLock,
     /// `(key in the select's source rows, the table's stored field)`: the
+    /// stored row id where the rows carry it ([`LOCK_ROW_ID`]). Otherwise the
     /// primary key when the table has one and the select carries it, else
     /// every column it carries (a row equal in all of them is locked too).
     pub ident: Vec<(String, String)>,
@@ -2192,12 +2193,13 @@ pub fn lock_targets(sel: &Select, lookup: &dyn Fn(&str) -> Option<TableDef>) -> 
 }
 
 /// The key a FROM-subquery's materialised rows carry the stored row id of
-/// a table WITHOUT a primary key under, while a locking select reads them
+/// their base table's row under, while a locking select reads them
 /// (`with_lock_row_ids` in the server): it is in no column list, so no
 /// projection reads it, and it lets the lock find exactly the base row
-/// behind each returned one. Without it such a row could only be matched
-/// by the columns the subquery carries, which locked every row equal in
-/// those columns.
+/// behind each returned one, as the ctid in PostgreSQL's row marks does.
+/// Without it a row could only be matched by the columns the subquery
+/// carries: every row equal in them was locked, or, for a composite key
+/// not all of which was carried, none (RP-1618).
 pub const LOCK_ROW_ID: &str = "\u{1f}lockrow";
 
 /// `lock_targets`, where `carry` says the subquery rows on this chain carry
@@ -2318,9 +2320,9 @@ fn output_lock_targets(
             .filter(|c| c.pk)
             .map(|c| c.field())
             .collect();
-        let fields = if pk.is_empty() && carry {
+        let fields = if carry {
             // Identified by its stored row id, carried out of the subquery
-            // under `LOCK_ROW_ID`.
+            // under `LOCK_ROW_ID`, whatever key the table has (RP-1618).
             vec!["_id".to_string()]
         } else if pk.is_empty() {
             def.columns.iter().map(|c| c.field()).collect()
@@ -4303,11 +4305,11 @@ pub struct Update {
     /// (RP-686). PostgreSQL joins once and returns from the joined tuple; a
     /// lookup after the write saw the rows the write had changed.
     pub joined: JoinedValues,
-    /// The field of the table's written-`bpchar` PRIMARY KEY column, if it
-    /// has one (`Column::is_written_bpchar_key`): a value assigned to it
-    /// keeps its trailing blanks, and `_id` is derived from it trimmed
-    /// (RP-693).
-    pub bpchar_key: Option<String>,
+    /// The fields of the table's written-`bpchar` PRIMARY KEY columns
+    /// (`Column::is_written_bpchar_key`), each with the field it is keyed by
+    /// (`Column::key_field`): a value assigned to one keeps its trailing
+    /// blanks, and its key field is derived from it trimmed (RP-693).
+    pub bpchar_keys: Vec<(String, String)>,
     /// The fields of the columns that keep an unsized `bpchar` value as
     /// written (`Column::keeps_written_bpchar`), the key's among them: a
     /// value a row expression assigns to one keeps its blanks (RP-693).
@@ -11188,8 +11190,15 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             ..
         } => {
             if let Some(c) = def.columns.iter_mut().find(|c| c.name == *column) {
+                let key = c.pk.then(|| c.key_field());
                 c.pg_type = pg_type.clone();
                 c.typmod = *typmod;
+                // Only an unsized `bpchar` key keeps its value outside its
+                // key field, so the layout follows the type; the executor
+                // moves every stored row's value to match.
+                if let Some(key) = key {
+                    c.set_key_field(&key);
+                }
                 c.set_ndims(*ndims);
                 match collation {
                     Some(name) => c.extra.insert("collation", name.clone()),
@@ -11287,19 +11296,17 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             // stored row's values to match.
             let composite = columns.len() > 1;
             for c in def.columns.iter_mut().filter(|c| columns.contains(&c.name)) {
-                // A column keeping its `bpchar` value as written takes the
-                // written-key layout, as a CREATE TABLE key does: the row
-                // keeps the value under the column's name and `_id` is it
-                // trimmed (RP-693). One stored trimmed moves into `_id`.
-                let written =
-                    !composite && c.keeps_written_bpchar() && c.takes_written_bpchar_key();
+                // An unsized `bpchar` takes the written-key layout, as a
+                // CREATE TABLE key does: the row keeps the value under the
+                // column's name and its key field is it trimmed (RP-693).
                 c.pk = true;
                 c.nullable = false;
-                c.field_override = if composite {
-                    Some(format!("_id.{}", c.name))
+                let key = if composite {
+                    format!("_id.{}", c.name)
                 } else {
-                    written.then(|| c.name.clone())
+                    "_id".to_string()
                 };
+                c.set_key_field(&key);
             }
         }
         AlterTableAction::AddForeignKey { fk, .. } => def.foreign_keys.push(fk.clone()),
@@ -11313,7 +11320,7 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
                 // every stored row's values to match.
                 for c in def.columns.iter_mut().filter(|c| c.pk) {
                     c.pk = false;
-                    c.field_override = None;
+                    c.clear_key_field();
                 }
                 for k in ["pk_name", "pk_include", "pk_oid", "pk_column_order"] {
                     def.extra.remove(k);
@@ -14441,18 +14448,19 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     // columns, in TABLE-column order -- the Python server's layout, so the
     // two share a store, and a fixed order so the same key is always the same
     // `_id` (a document's equality depends on its key order).
-    if columns.iter().filter(|c| c.pk).count() > 1 {
-        for c in columns.iter_mut().filter(|c| c.pk) {
-            c.field_override = Some(format!("_id.{}", c.name));
-        }
-    } else if let Some(c) = columns
-        .iter_mut()
-        .find(|c| c.pk && c.takes_written_bpchar_key())
-    {
-        // An unsized `bpchar` key: the row keeps the value as written under
-        // the column's name, and `_id` is that value with its trailing
-        // blanks trimmed, which is what `bpchareq` compares (RP-693).
-        c.field_override = Some(c.name.clone());
+    //
+    // An unsized `bpchar` key column, alone or in a composite key: the row
+    // keeps the value as written under the column's name, and its key field
+    // is that value with its trailing blanks trimmed, which is what
+    // `bpchareq` compares (`Column::set_key_field`; RP-693, RP-1341).
+    let composite = columns.iter().filter(|c| c.pk).count() > 1;
+    for c in columns.iter_mut().filter(|c| c.pk) {
+        let key = if composite {
+            format!("_id.{}", c.name)
+        } else {
+            "_id".to_string()
+        };
+        c.set_key_field(&key);
     }
     let mut def = TableDef::new(&table, columns);
     if let Some(name) = pk_name {
@@ -16449,26 +16457,9 @@ pub fn insert_row_typed(
         let stored = carry_subms(&mut d, &field, value);
         d.insert(field, stored);
     }
+    // The key, in the order it is stored (`canonical_key_order`).
     def.derive_bpchar_keys(&mut d);
-    Ok(canonical_key_order(def, d))
-}
-
-/// A composite primary key's `_id.<name>` fields in TABLE-column order, so the
-/// `_id` subdocument they become on write is the same document however the
-/// INSERT listed its columns.
-pub fn canonical_key_order(def: &TableDef, mut d: Document) -> Document {
-    let key_fields: Vec<String> = def
-        .columns
-        .iter()
-        .filter(|c| c.is_composite_key_member())
-        .map(|c| c.field())
-        .collect();
-    for f in key_fields {
-        if let Some(v) = d.remove(&f) {
-            d.insert(f, v);
-        }
-    }
-    d
+    Ok(d)
 }
 
 /// Does this target list contain an aggregate call?
@@ -48999,11 +48990,12 @@ fn plan_update(
         residual,
         returning,
         joined,
-        bpchar_key: def
+        bpchar_keys: def
             .columns
             .iter()
-            .find(|c| c.is_written_bpchar_key())
-            .map(|c| c.field()),
+            .filter(|c| c.is_written_bpchar_key())
+            .map(|c| (c.field(), c.key_field()))
+            .collect(),
         written_bpchar: def
             .columns
             .iter()
@@ -49234,10 +49226,10 @@ pub fn update_row_sets(upd: &Update, row: &Document) -> Result<(Document, Vec<St
         let value = cast_value(apply_subscript_assign(a, row, current)?, &a.pg_type)?;
         set_stored_value(&mut set, &mut unset, a.field.clone(), value);
     }
-    if let Some(key) = &upd.bpchar_key {
-        if let Some(Bson::String(v)) = set.get(key) {
-            let id = Bson::String(v.trim_end_matches(' ').to_string());
-            set.insert("_id", id);
+    for (field, key) in &upd.bpchar_keys {
+        if let Some(Bson::String(v)) = set.get(field) {
+            let trimmed = Bson::String(v.trim_end_matches(' ').to_string());
+            set.insert(key.clone(), trimmed);
         }
     }
     Ok((set, unset))
@@ -49457,7 +49449,7 @@ fn bpchar_default_as_written(column: &Column, raw: &pg_query::protobuf::Node, v:
 fn keeps_bpchar_blanks(def: &TableDef, c: &Column) -> bool {
     (def.system_columns.is_empty() && c.pg_type == "bpchar" && c.typmod <= 4)
         // So does a stored one (RP-693): a PRIMARY KEY in its own field,
-        // `_id` holding the trimmed key; any other in its cell. Not the
+        // its key field holding it trimmed; any other in its cell. Not the
         // trimmed key field an index rewrite reads (`expr_where::rewrite`).
         || (c.keeps_written_bpchar() && !c.extra.get_bool(TRIMMED_BPCHAR_KEY).unwrap_or(false))
 }
@@ -56390,9 +56382,9 @@ fn reduce_left_join_on_classes(
     Some((rname, gates))
 }
 
-/// A join of relations reached through inner joins only, one of whose
-/// equivalence classes holds two distinct constants (RP-400, RP-1102,
-/// RP-1148). The
+/// A join of relations, one of whose equivalence classes over the
+/// relations no outer join null-extends holds two distinct constants
+/// (RP-400, RP-1102, RP-1148, RP-1495). The
 /// WHERE's and every inner ON's `column = column` equalities merge their
 /// columns' classes (`process_equivalence`, an int2/int4/int8 member with
 /// another of the integer opfamily, a text one with text), and each
@@ -56412,7 +56404,11 @@ fn reduce_left_join_on_classes(
 /// The joins are judged as `reduce_outer_joins` leaves them (RP-1148): a
 /// LEFT join whose nullable side a strict WHERE conjunct proves non-NULL
 /// is an inner join by the time the classes are built, so its ON's
-/// equalities join the classes as an inner join's do.
+/// equalities join the classes as an inner join's do. One left outer keeps
+/// its ON's clauses, and everything below its nullable side, out of the
+/// classes; its preserved side's are read as an inner join's are, for a
+/// dummy preserved side makes the outer join dummy too
+/// (`populate_joinrel_with_paths`, RP-1495).
 fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> bool {
     use pg_query::protobuf::JoinType as J;
     use pg_query::protobuf::Node as PNode;
@@ -56422,7 +56418,7 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
     let reduced = joins::reduced_join_kinds(s, lookup);
     let s = &reduced;
     // (name the query refers to it by, its definition); each inner ON's
-    // quals into `quals`.
+    // quals into `quals`, but none below a nullable side.
     fn relations<'a>(
         n: &'a PNode,
         lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -56443,12 +56439,25 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
                 true
             }
             Some(N::JoinExpr(j)) => {
-                if J::try_from(j.jointype) != Ok(J::JoinInner) {
-                    return false;
-                }
                 let (Some(l), Some(r)) = (j.larg.as_deref(), j.rarg.as_deref()) else {
                     return false;
                 };
+                // The nullable side's relations are named, so that a bare
+                // column is resolved among them too; its quals, and the
+                // outer join's own, hold no class of the whole join.
+                let mut below = Vec::new();
+                match J::try_from(j.jointype) {
+                    Ok(J::JoinInner) => {}
+                    Ok(J::JoinLeft) => {
+                        return relations(l, lookup, out, quals)
+                            && relations(r, lookup, out, &mut below);
+                    }
+                    Ok(J::JoinRight) => {
+                        return relations(l, lookup, out, &mut below)
+                            && relations(r, lookup, out, quals);
+                    }
+                    _ => return false,
+                }
                 if !(relations(l, lookup, out, quals) && relations(r, lookup, out, quals)) {
                     return false;
                 }

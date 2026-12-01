@@ -2599,17 +2599,36 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         over: Option<&JoinedRel>,
     ) -> Option<JoinEstimate> {
-        let (mut a, mut b, more, filter, left_join, target_width, full_join) =
+        let (mut a, mut b, mut more, filter, left_join, target_width, full_join) =
             self.joined_sides_of(sel, over.is_none())?;
         let anti = left_join && Self::left_anti_key(sel).is_some();
         // A LEFT join whose WHERE fixes its outer key: the nullable side
-        // is filtered by the constant too, and the ON is a redundant join
-        // clause (`reconsider_outer_join_clauses`, RP-1149).
+        // is filtered by the constant too, and that ON clause is a
+        // redundant join clause (`reconsider_outer_join_clauses`,
+        // RP-1149), beside further ones and as an anti join too (RP-1495).
         let redundant = left_join
-            && !anti
             && over.is_none()
-            && more.is_empty()
-            && self.carry_outer_constant(&mut a, &mut b)?.is_some();
+            && self
+                .carry_outer_constants(&mut a, &mut b, &mut more)?
+                .is_some();
+        if redundant && (anti || !more.is_empty() || filter.ops != 0.0) {
+            if more.len() > MORE_HASH_CLAUSES || !self.no_further_index(&a, &b, &more) {
+                return None;
+            }
+            let side = |p: &JoinedSide| {
+                if p.key_expr.is_some() {
+                    return None;
+                }
+                self.fixed_side(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above)
+            };
+            let more: Vec<(HashSide, HashSide)> = more
+                .iter()
+                .map(|(l, r)| Some((side(l)?, side(r)?)))
+                .collect::<Option<_>>()?;
+            let mut est = fixed_outer_join_of(side(&a)?, side(&b)?, &more, anti, filter)?;
+            est.2 .3 += target_width;
+            return Some(est);
+        }
         // A WHERE conjunct pushed into a side's scan (RP-365) is priced as
         // that scan's filter, through an index where that is the cheaper
         // path (RP-369, in `hash_side`). Not where it names the join key: a
@@ -2702,9 +2721,8 @@ impl PgHandler {
     /// and the outer key, as [`Self::join_select_left_implied`] does for
     /// the narrow path; `Some(None)` where nothing fixes the key, and
     /// `None` where something may but it is not modelled: a key that is an
-    /// expression or keys of two types (the generated equality crosses
-    /// them), several constants, or a nullable side its ON sets equal to
-    /// another one.
+    /// expression or keys of two types that are not both integers, several
+    /// constants, or a nullable side its ON sets equal to another one.
     fn carry_outer_constant(
         &self,
         a: &mut JoinedSide,
@@ -2724,7 +2742,10 @@ impl PgHandler {
         let (ca, cb) = (column(a)?, column(b)?);
         // `a = 5.0` over an integer is `(a)::numeric = 5.0`: no member of
         // the key's class, a restriction that leaves the join clause.
-        if ca.pg_type != cb.pg_type || !constant_in_class(&ca.pg_type, &value) {
+        // Keys of two types are compared with the constant by their
+        // family's operator across them (`select_equality_operator`).
+        if !one_equality_family(&ca.pg_type, &cb.pg_type) || !constant_in_class(&ca.pg_type, &value)
+        {
             return None;
         }
         let mut added = Vec::new();
@@ -2743,14 +2764,98 @@ impl PgHandler {
         Some(Some((added, (a.alias.clone(), ca.name.clone()))))
     }
 
+    /// [`Self::carry_outer_constant`] over every join clause of the ON
+    /// (RP-1495): the one whose outer key the WHERE fixes becomes the
+    /// first pair, as `reconsider_outer_join_clauses` throws it back ahead
+    /// of those nothing fixes, and each pair's nullable side is the one
+    /// scan its constant filters. `None` too where several clauses are
+    /// fixed, or another reads the key the constant is carried to.
+    fn carry_outer_constants(
+        &self,
+        a: &mut JoinedSide,
+        b: &mut JoinedSide,
+        more: &mut Vec<(JoinedSide, JoinedSide)>,
+    ) -> Option<Option<LeftImplied>> {
+        let fixed: Vec<usize> = std::iter::once(&*a)
+            .chain(more.iter().map(|(l, _)| l))
+            .enumerate()
+            .filter(|(_, l)| key_constant(&l.filter, &l.field).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        match fixed.as_slice() {
+            [] => return Some(None),
+            [0] => {}
+            [i] => {
+                let (l, r) = more.remove(i - 1);
+                more.insert(0, (std::mem::replace(a, l), std::mem::replace(b, r)));
+            }
+            _ => return None,
+        }
+        if more.iter().any(|(_, r)| r.field == b.field) {
+            return None;
+        }
+        let implied = self.carry_outer_constant(a, b)?;
+        for (_, r) in more.iter_mut() {
+            r.filter = std::rc::Rc::clone(&b.filter);
+        }
+        Some(implied)
+    }
+
+    /// Whether no index reads a column of `more`, the join clauses beside
+    /// a fixed one (RP-1495): such an index makes a scan parameterized by
+    /// the outer row, or a merge's presorted input, neither weighed by
+    /// [`fixed_outer_join_of`]. An expression key may read any column.
+    fn no_further_index(
+        &self,
+        a: &JoinedSide,
+        b: &JoinedSide,
+        more: &[(JoinedSide, JoinedSide)],
+    ) -> bool {
+        let indexes = self.index_relations();
+        let reads = |table: &str, field: &str| {
+            indexes.iter().any(|ix| {
+                ix.table.name == table
+                    && ix.keys.iter().any(|k| {
+                        usize::try_from(*k)
+                            .ok()
+                            .and_then(|k| k.checked_sub(1))
+                            .and_then(|i| ix.table.columns.get(i))
+                            .is_none_or(|c| c.field() == field)
+                    })
+            })
+        };
+        !more
+            .iter()
+            .any(|(l, r)| reads(&a.table, &l.field) || reads(&b.table, &r.field))
+    }
+
     /// [`Self::join_select_left_implied`] for a LEFT join planned as
     /// joined rows (RP-1149).
     pub(crate) fn joined_left_implied(&self, sel: &secantus_pgplan::Select) -> Option<LeftImplied> {
-        let (mut a, mut b, more, _, left_join, _) = self.joined_sides(sel)?;
-        if !left_join || !more.is_empty() || Self::left_anti_key(sel).is_some() {
+        let (mut a, mut b, mut more, _, left_join, _) = self.joined_sides(sel)?;
+        if !left_join {
             return None;
         }
-        self.carry_outer_constant(&mut a, &mut b)?
+        self.carry_outer_constants(&mut a, &mut b, &mut more)?
+    }
+
+    /// The redundant clause of a LEFT or anti join planned as joined rows
+    /// whose WHERE fixes its outer key, for the order its join clauses
+    /// print in (RP-1495).
+    pub(crate) fn joined_fixed_clause(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<explain::FixedClause> {
+        let (mut a, mut b, mut more, filter, left_join, _) = self.joined_sides(sel)?;
+        if !left_join {
+            return None;
+        }
+        self.carry_outer_constants(&mut a, &mut b, &mut more)??;
+        let dotted = |k: &str| k.replace(secantus_pgplan::joins::SEP, ".");
+        Some(explain::FixedClause {
+            keys: (dotted(&a.key), dotted(&b.key)),
+            filters_last: filter.costly?,
+        })
     }
 
     /// The plan of `s LEFT JOIN (x JOIN y)` whose ON reads the pair's key
@@ -3565,6 +3670,12 @@ impl PgHandler {
             selectivity,
             pushed_selectivity,
             anti_selectivity,
+            costly: match filters.split_first() {
+                None => Some(false),
+                Some(_) if filters.iter().all(|f| f.ops <= 1.0) => Some(false),
+                Some((f, rest)) if f.ops > 1.0 && rest.iter().all(|g| g.ops == f.ops) => Some(true),
+                _ => None,
+            },
         };
         Some((a, b, more, filter, left_join, target_width, full_join))
     }
@@ -5591,6 +5702,8 @@ impl PgHandler {
         key_quals: bool,
         pick: impl Fn(&costsize::Index) -> (bool, bool),
     ) -> Option<KeyIndex> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         let count = self
             .storage
             .count_matching(self.db(), table, &Document::new(), None)
@@ -6045,6 +6158,8 @@ impl PgHandler {
         fields: &[String],
         key: &[String],
     ) -> Option<Estimate> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         if filter.is_empty()
             || !self
                 .shared_table_defs()
@@ -6270,6 +6385,8 @@ impl PgHandler {
         reads: &[String],
         want: &PathWant,
     ) -> Option<UserPath> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         // With no WHERE only an ORDER BY makes an index worth a path
         // (`build_index_paths`' useful pathkeys, RP-1066).
         if filter.is_empty() && inits.is_empty() && want.order.is_empty() {
@@ -6772,6 +6889,30 @@ impl PgHandler {
             Some(total)
         };
         match stmt {
+            // The narrow path's join: each side's columns in the select
+            // list, where every entry of it is one (RP-1600).
+            Statement::Select(sel) if sel.join.is_some() => {
+                let j = sel.join.as_ref()?;
+                if j.left_sub.is_some()
+                    || j.right_sub.is_some()
+                    || j.exprs.iter().any(Option::is_some)
+                {
+                    return None;
+                }
+                let mut total = 0;
+                for (table, alias) in [&j.left, &j.right] {
+                    let def = self.lookup(table)?;
+                    let mut fields: Vec<String> = Vec::new();
+                    for (_, _, c) in j.columns.iter().filter(|(_, side, _)| side == alias) {
+                        let f = def.field_of(c)?;
+                        if !fields.contains(&f) {
+                            fields.push(f);
+                        }
+                    }
+                    total += width(table, &fields)?;
+                }
+                Some(total)
+            }
             Statement::Select(sel) => match sel.sub.as_ref().map(|s| s.plan.as_ref()) {
                 Some(Statement::JoinRows(j)) => join_width(j),
                 Some(_) => None,
@@ -7482,6 +7623,8 @@ impl PgHandler {
         expr_quals: &[secantus_pgplan::ExprQual],
         param_quals: &[secantus_pgplan::InitPlan],
     ) -> Option<Estimate> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
         let count = || {
             *counted.get_or_init(|| {
@@ -7592,6 +7735,8 @@ impl PgHandler {
         table: &str,
         filter: &Document,
     ) -> Option<HashMap<String, f64>> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
         let count = || {
             *counted.get_or_init(|| {
@@ -7642,6 +7787,8 @@ impl PgHandler {
         filter: &Document,
         count: &dyn Fn() -> Option<usize>,
     ) -> Option<(f64, Vec<(String, costsize::Qual)>)> {
+        let planned = self.planner_filter(table, filter);
+        let filter: &Document = &planned;
         if filter.is_empty() {
             return Some((1.0, Vec::new()));
         }
@@ -10608,6 +10755,13 @@ fn constant_in_class(pg_type: &str, value: &bson::Bson) -> bool {
     }
 }
 
+/// Whether columns of these two types are of one type, or are two integer
+/// types, which `integer_ops` compares with neither cast (RP-1495).
+pub(crate) fn one_equality_family(a: &str, b: &str) -> bool {
+    let both = |family: &[&str]| family.contains(&a) && family.contains(&b);
+    a == b || both(&["int2", "int4", "int8"])
+}
+
 /// Filter `p`'s scan by its join key's equality to `value`, the constant
 /// of the key's equivalence class.
 fn add_key_constant(p: &mut JoinedSide, value: bson::Bson) {
@@ -12379,23 +12533,46 @@ fn hash_join_of_with(
             ));
         }
     }
-    let nest = joincost::cheapest_nest_loop_semi(
-        a.scan,
-        b.scan,
-        costsize::CPU_OPERATOR_COST
-            * (1.0 + more.len() as f64 + filter.ops + a.key_ops + b.key_ops),
-        [semi(&a, unique_a), semi(&b, unique_b)],
-    );
-    if !left_fixed && nest.total <= t0 * 1.01 {
-        // An inner join's nested loops are `match_unsorted_outer`'s, each
-        // direction's added after its merge paths and before its hash
+    // A LEFT join's nested loop has its preserved side outer only
+    // (`match_unsorted_outer` builds none for JOIN_RIGHT).
+    let nest_qual = costsize::CPU_OPERATOR_COST
+        * (1.0 + more.len() as f64 + filter.ops + a.key_ops + b.key_ops);
+    let nest = if left_join {
+        joincost::cheapest_nest_loop_left_semi(a.scan, b.scan, nest_qual, semi(&b, unique_b))
+    } else {
+        joincost::cheapest_nest_loop_semi(
+            a.scan,
+            b.scan,
+            nest_qual,
+            [semi(&a, unique_a), semi(&b, unique_b)],
+        )
+    };
+    // The merges and nested loops over a unique key's index (RP-377).
+    let other_paths = if unique_key && !left_fixed {
+        Some(unique_key_other_paths(
+            &a, &b, &outer, &inner, rows, left_join, filter,
+        ))
+    } else {
+        None
+    };
+    // A LEFT join whose preserved side is cut to a few rows probes the
+    // nullable side's index (RP-1317). `unique_key_other_paths` weighed
+    // the plain nested loops beside it, so where it wins there and beats
+    // the hash and merge paths beyond the fuzz factor it is the plan,
+    // however near the plain loop comes to those.
+    let left_param =
+        left_join && matches!(&other_paths, Some(Some((other, _, Some(_)))) if other * 1.01 < t0);
+    if !left_fixed && !left_param && nest.total <= t0 * 1.01 {
+        // The nested loops are `match_unsorted_outer`'s, each direction's
+        // (a LEFT join's one, RP-1613) added after its merge paths and
+        // before its hash
         // paths: the nest is kept where it beats every merge `add_path`
         // already holds and no hash path then replaces it
         // (`compare_path_costs_fuzzily`, RP-1171). Over a unique key, its
         // index's merge and parameterized loop are weighed first. Beside
         // further clauses, a join filter or an expression key, not
         // modelled.
-        if left_join || multi || filter.count != 0 || expr_key {
+        if multi || filter.count != 0 || expr_key {
             return None;
         }
         let n = (nest.startup, nest.total);
@@ -12409,9 +12586,8 @@ fn hash_join_of_with(
         if !kept_nest {
             return None;
         }
-        if unique_key {
-            let (other, merge, nest_param) =
-                unique_key_other_paths(&a, &b, &outer, &inner, rows, left_join, filter)?;
+        if let Some(paths) = other_paths {
+            let (other, merge, nest_param) = paths?;
             if merge.is_some() || nest_param.is_some() || other * 1.01 < nest.total {
                 return None;
             }
@@ -12425,9 +12601,8 @@ fn hash_join_of_with(
             [first.index.clone(), second.index.clone()],
         ));
     }
-    if unique_key && !left_fixed {
-        let (other, merge, nest_param) =
-            unique_key_other_paths(&a, &b, &outer, &inner, rows, left_join, filter)?;
+    if let Some(paths) = other_paths {
+        let (other, merge, nest_param) = paths?;
         // The parameterized nested loop, cheaper beyond the fuzz factor and
         // with no join filter left to check on each pair, is the plan.
         if let Some((b_outer, index_only, param, startup)) = nest_param
@@ -12496,6 +12671,203 @@ fn hash_join_of_with(
         (a.scan, b.scan, [a.index, b.index])
     };
     Some((o, i, (s0, t0, rows, width), pick, indexes))
+}
+
+/// A LEFT join, or with `anti` the anti join it was reduced to, whose
+/// WHERE fixes the outer key of its first clause (`a`'s and `b`'s keys),
+/// beside further clauses `more` or a join filter (RP-1495): both sides
+/// are filtered by the constant, and the clause is thrown back redundant,
+/// its selectivity 1 for any join type (`norm_selec` above 1).
+///
+/// The paths, in the order `add_paths_to_joinrel` makes them: the nested
+/// loop of the preserved side over the nullable side's cheapest path, or
+/// a Material of it, every clause and filter checked on each pair; then
+/// the hash join on every clause, and for a LEFT join the one hashing the
+/// preserved side. An `inner_unique` side, and an anti join, take
+/// `compute_semi_anti_join_factors` over every joinqual at JOIN_SEMI.
+///
+/// Two kinds of path are not weighed, and nothing is priced where one
+/// could be the plan. A merge join on `more` (the redundant clause is
+/// never a merge clause) costs at least both sides' sorts, so the plan
+/// must come in under those. A scan of the nullable side parameterized by
+/// the outer row applies the filter and `more` below the join, and an anti
+/// join stops reading it at the first match: over an index on the key
+/// that is no gain only where the constant leaves one row
+/// ([`PgHandler::no_further_index`] excludes an index on another key).
+fn fixed_outer_join_of(
+    a: HashSide,
+    b: HashSide,
+    more: &[(HashSide, HashSide)],
+    anti: bool,
+    filter: JoinFilterCost,
+) -> Option<JoinEstimate> {
+    use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
+    filter.costly?;
+    if !hash_key_types_match(&a, &b)
+        || more.iter().any(|(x, y)| !hash_key_types_match(x, y))
+        || (b.key_indexed && b.scan.2 > 1.0)
+    {
+        return None;
+    }
+    fn key(s: &HashSide) -> KeyStats<'_> {
+        KeyStats {
+            ndistinct: s.stats.0,
+            default_ndistinct: s.default_nd,
+            null_frac: s.stats.1,
+            mcv: &s.stats.2,
+        }
+    }
+    let side = |s: &HashSide, unique: bool| JoinSide {
+        rows: s.scan.2,
+        tuples: s.tuples,
+        scan: (s.scan.0, s.scan.1),
+        startup_scan: (s.scan.0, s.scan.1),
+        ordered: None,
+        scan_ordered: false,
+        unique,
+        ndistinct: s.stats.0,
+        default_ndistinct: s.default_nd,
+        key_ops: 0.0,
+        rel_rows: s.rel_rows,
+        width: Some(s.scan.3),
+        extra: joincost::ExtraKeys {
+            n: more.len(),
+            ..joincost::ExtraKeys::default()
+        },
+        null_frac: 0.0,
+        mcv_freq: 0.0,
+        markable: true,
+    };
+    let (outer, inner) = (
+        side(&a, a.one_row || a.unique),
+        side(&b, b.one_row || b.unique),
+    );
+    let keys_a: Vec<KeyStats<'_>> = std::iter::once(key(&a))
+        .chain(more.iter().map(|(x, _)| key(x)))
+        .collect();
+    let keys_b: Vec<KeyStats<'_>> = std::iter::once(key(&b))
+        .chain(more.iter().map(|(_, y)| key(y)))
+        .collect();
+    // The join clauses' selectivity, the first one's 1.
+    let selectivity: f64 = more
+        .iter()
+        .map(|(x, y)| joincost::eqjoinsel_inner(&key(x), &key(y)))
+        .product();
+    // `compute_semi_anti_join_factors` with `inner_rows` rows inside: each
+    // clause's selectivity at JOIN_SEMI or JOIN_ANTI, the filter's too.
+    let factors = |pairs: &mut dyn Iterator<Item = (KeyStats<'_>, KeyStats<'_>)>,
+                   inner_rows: f64|
+     -> Option<(f64, f64)> {
+        let clauses: f64 = pairs
+            .map(|(x, y)| {
+                joincost::clamp_semi_selec(
+                    joincost::eqjoinsel_semi(&x, &y, inner_rows),
+                    joincost::eqjoinsel_inner(&x, &y),
+                    inner_rows,
+                )
+            })
+            .product();
+        let semi = clauses * filter.anti_selectivity?;
+        let inner = selectivity * filter.selectivity;
+        let count = if semi > 0.0 {
+            (inner * inner_rows / semi).max(1.0)
+        } else {
+            1.0
+        };
+        Some((semi, count))
+    };
+    let qp = filter.ops * costsize::CPU_OPERATOR_COST;
+    let qual = costsize::CPU_OPERATOR_COST * (1.0 + more.len() as f64) + qp;
+    let forward = || factors(&mut more.iter().map(|(x, y)| (key(x), key(y))), inner.rows);
+    let (rows, plan, mut costs);
+    if anti {
+        let f = forward()?;
+        rows = outer.rows * (1.0 - f.0);
+        plan = joincost::cheapest_nest_loop_anti(a.scan, b.scan, qual, f);
+        costs = vec![(plan.startup, plan.total)];
+        costs.push(joincost::hash_anti_join(
+            &outer,
+            &inner,
+            selectivity * filter.selectivity,
+            f,
+            qp,
+            &keys_b,
+        ));
+    } else {
+        let f = if inner.unique { Some(forward()?) } else { None };
+        rows = (outer.rows * inner.rows * selectivity * filter.selectivity).max(outer.rows);
+        plan = joincost::cheapest_nest_loop_left_semi(a.scan, b.scan, qual, f);
+        costs = vec![(plan.startup, plan.total)];
+        let hash =
+            |o: &JoinSide, i: &JoinSide, f: Option<(f64, f64)>, keys: &[KeyStats<'_>]| match f {
+                Some(f) => joincost::hash_join_inner_unique(o, i, selectivity, f, qp, keys),
+                None => joincost::hash_join_stats_filtered(
+                    o,
+                    i,
+                    selectivity,
+                    filter.selectivity,
+                    qp,
+                    keys,
+                ),
+            };
+        costs.push(hash(&outer, &inner, f, &keys_b));
+        let back = if outer.unique {
+            Some(factors(
+                &mut more.iter().map(|(x, y)| (key(y), key(x))),
+                outer.rows,
+            )?)
+        } else {
+            None
+        };
+        costs.push(hash(&inner, &outer, back, &keys_a));
+    }
+    let rows = costsize::clamp_row_est(rows * filter.pushed_selectivity);
+    let paths: Vec<InPath> = costs
+        .iter()
+        .map(|&(s, t)| InPath::scan(s, t, rows, None))
+        .collect();
+    let (kept, cheapest, _) = joincost::base_pathlist(&paths, false)?;
+    let won = *kept.get(cheapest)?;
+    let (startup, total) = costs[won];
+    if !more.is_empty() {
+        let sort =
+            |s: &HashSide| joincost::cost_sort(s.scan.1, s.scan.2.max(1.0), s.scan.3, None).0;
+        let sorts = sort(&a) + sort(&b);
+        // The nested loop, fuzzily as cheap as the merge added before it,
+        // is kept for its startup; a hash join must cost less.
+        let beaten = if won == 0 {
+            total <= sorts * 1.01 && startup * 1.01 < sorts
+        } else {
+            total * 1.01 < sorts
+        };
+        if !beaten {
+            return None;
+        }
+    }
+    let join = (startup, total, rows, a.above + b.above);
+    Some(match won {
+        0 => (
+            a.scan,
+            b.scan,
+            join,
+            JoinPick::Nest { plan },
+            [a.index, b.index],
+        ),
+        1 => (
+            a.scan,
+            b.scan,
+            join,
+            JoinPick::Hash { swap: false },
+            [a.index, b.index],
+        ),
+        _ => (
+            b.scan,
+            a.scan,
+            join,
+            JoinPick::Hash { swap: true },
+            [b.index, a.index],
+        ),
+    })
 }
 
 /// A join key's column as `mergejoinscansel` reads it.
@@ -12982,9 +13354,10 @@ fn unique_key_other_paths(
     // A nested loop whose inner is the parameterized index scan, with no
     // Memoize over it: the plan `explain::price_param_nest_loop` draws,
     // index-only where the inner reads no column but its key
-    // (`check_index_only`).
+    // (`check_index_only`). A LEFT join's has the preserved side, `a`,
+    // outer (RP-1317).
     let nest_param = match best.method {
-        JoinMethod::Other | JoinMethod::NestOuterB if !best.memoized && !left_join => {
+        JoinMethod::Other | JoinMethod::NestOuterB if !best.memoized => {
             let b_outer = matches!(best.method, JoinMethod::NestOuterB);
             let (inner, paths, side) = if b_outer {
                 (a, &pa, best.a_path)
@@ -13033,6 +13406,10 @@ pub(crate) struct JoinFilterCost {
     /// Their selectivity at JOIN_ANTI, as `compute_semi_anti_join_factors`
     /// takes it (RP-1237); `None` where one is not modelled there.
     pub(crate) anti_selectivity: Option<f64>,
+    /// Whether they cost more than an equality's one operator, so that
+    /// `order_qual_clauses` puts them after the join clauses: `None` where
+    /// only some do, or they cost differently (RP-1495).
+    pub(crate) costly: Option<bool>,
 }
 
 impl Default for JoinFilterCost {
@@ -13043,6 +13420,7 @@ impl Default for JoinFilterCost {
             selectivity: 1.0,
             pushed_selectivity: 1.0,
             anti_selectivity: Some(1.0),
+            costly: Some(false),
         }
     }
 }

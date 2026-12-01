@@ -1092,6 +1092,14 @@ impl<'a> Printer<'a> {
             }
             N::AIndirection(ind) => {
                 let t = self.typ(ind.arg.as_deref()?)?;
+                // A jsonb subscript's result is jsonb, and it takes no slice.
+                if t == "jsonb" {
+                    return ind
+                        .indirection
+                        .iter()
+                        .all(|i| matches!(i.node.as_ref(), Some(N::AIndices(x)) if !x.is_slice))
+                        .then_some(t);
+                }
                 let elem = t.strip_suffix("[]")?.to_string();
                 let mut slice = false;
                 for i in &ind.indirection {
@@ -1410,6 +1418,30 @@ impl<'a> Printer<'a> {
         self.child(n, want, Parent::Direct)
     }
 
+    /// One subscript of `printSubscripts`, coerced to `want`: the coercion
+    /// is an implicit cast, which `get_rule_expr(.., false)` leaves out
+    /// (`arr[s]` over a smallint, where an operator's shows). A constant is
+    /// of the wanted type: an untyped literal always, a number once
+    /// `eval_const_expressions` has folded its cast.
+    fn subscript(&mut self, n: &Node, want: &str) -> Option<()> {
+        if self.typ_dom(n)? == "unknown" {
+            return self.const_as(n, want);
+        }
+        if self.fold_consts && want == "int4" {
+            let constant = match n.node.as_ref() {
+                Some(N::TypeCast(tc)) if matches!(self.typ(n)?.as_str(), "int2" | "int8") => {
+                    tc.arg.as_deref()?
+                }
+                _ => n,
+            };
+            if let Some(text) = folded_numeric_cast(constant, want) {
+                self.const_number(&text, want);
+                return Some(());
+            }
+        }
+        self.expr(n)
+    }
+
     /// `get_rule_expr_paren`: `n` inside `parent`, coerced to `want`.
     fn child(&mut self, n: &Node, want: &str, parent: Parent<'_>) -> Option<()> {
         if !want.is_empty() {
@@ -1695,17 +1727,19 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_const_expr` for a number: bare when it reads back as its type,
-    /// quoted and labelled otherwise.
+    /// quoted and labelled otherwise (a `bigint`, `smallint` or integral
+    /// `numeric` too, RP-1601).
     fn const_number(&mut self, text: &str, t: &str) {
         let label = display_type(t);
-        if text.starts_with('-') {
+        let bare = match t {
+            "int4" => true,
+            "numeric" => text.contains(['.', 'e', 'E']),
+            _ => false,
+        };
+        if bare && !text.starts_with('-') {
+            self.buf.push_str(text);
+        } else {
             self.buf.push_str(&format!("'{text}'::{label}"));
-            return;
-        }
-        match t {
-            "int4" => self.buf.push_str(text),
-            "numeric" if text.contains(['.', 'e', 'E']) => self.buf.push_str(text),
-            _ => self.buf.push_str(&format!("{text}::{label}")),
         }
     }
 
@@ -1967,6 +2001,7 @@ impl<'a> Printer<'a> {
             N::AIndirection(ind) => {
                 let arg = ind.arg.as_deref()?;
                 self.typ(n)?;
+                let jsonb = self.typ(arg)? == "jsonb";
                 let bare = matches!(arg.node.as_ref(), Some(N::ColumnRef(_)));
                 if !bare {
                     self.buf.push('(');
@@ -1982,14 +2017,18 @@ impl<'a> Printer<'a> {
                     self.buf.push('[');
                     if x.is_slice {
                         if let Some(lo) = x.lidx.as_deref() {
-                            self.expr_as(lo, "int4")?;
+                            self.subscript(lo, "int4")?;
                         }
                         self.buf.push(':');
                         if let Some(hi) = x.uidx.as_deref() {
-                            self.expr_as(hi, "int4")?;
+                            self.subscript(hi, "int4")?;
                         }
                     } else {
-                        self.expr_as(x.uidx.as_deref()?, "int4")?;
+                        use crate::jsonb_subs::{subscript_kind, SubscriptKind};
+                        let sub = x.uidx.as_deref()?;
+                        let text =
+                            jsonb && subscript_kind(&self.typ(sub)?).ok()? == SubscriptKind::Text;
+                        self.subscript(sub, if text { "text" } else { "int4" })?;
                     }
                     self.buf.push(']');
                 }
@@ -3702,6 +3741,9 @@ fn figure_colname(n: &Node) -> String {
             }
         }
         Some(N::AArrayExpr(_)) => "array".into(),
+        // The last field selected, else the name beneath the subscripts:
+        // `arr[1]` is `arr`, `(array[1, 2])[1]` is `array` (RP-1602).
+        Some(N::AIndirection(_)) => crate::nodetostring::target::figure_colname(n),
         Some(N::AExpr(e)) if e.kind == AExprKind::AexprNullif as i32 => "nullif".into(),
         Some(N::SubLink(s)) => match SubLinkType::try_from(s.sub_link_type) {
             Ok(SubLinkType::ExistsSublink) => "exists".into(),
@@ -8594,10 +8636,13 @@ pub struct VerboseJoin {
     pub sort_keys: Vec<String>,
     /// The query has a LIMIT or an OFFSET: a `Limit` node tops the plan.
     pub limit: bool,
+    /// A RIGHT join: only its nested loop is printed from here (RP-1317),
+    /// its hash and merge joins from [`VerboseChain`].
+    pub right: bool,
 }
 
-/// [`VerboseJoin`] for `SELECT <columns or *> FROM a [LEFT] JOIN b ON
-/// a.x = b.y [AND ...]`; `None` for any other shape.
+/// [`VerboseJoin`] for `SELECT <columns or *> FROM a [LEFT | RIGHT] JOIN b
+/// ON a.x = b.y [AND ...]`; `None` for any other shape.
 pub fn explain_verbose_join(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -8624,7 +8669,9 @@ pub fn explain_verbose_join(
     // A FULL join with no WHERE (RP-1297): its ON restricts neither side,
     // and a WHERE could reduce it (`reduce_outer_joins`).
     let full = jt == pg_query::protobuf::JoinType::JoinFull && s.where_clause.is_none();
+    let right = jt == pg_query::protobuf::JoinType::JoinRight;
     if !full
+        && !right
         && !matches!(
             jt,
             pg_query::protobuf::JoinType::JoinInner | pg_query::protobuf::JoinType::JoinLeft
@@ -9052,6 +9099,7 @@ pub fn explain_verbose_join(
             let carries = |i: usize| match jt {
                 pg_query::protobuf::JoinType::JoinInner => true,
                 pg_query::protobuf::JoinType::JoinLeft => i == 0,
+                pg_query::protobuf::JoinType::JoinRight => i == 1,
                 _ => false,
             };
             let keyed = commuted_constant_equality(part);
@@ -9107,6 +9155,7 @@ pub fn explain_verbose_join(
         expr_key,
         sort_keys,
         limit,
+        right,
     })
 }
 

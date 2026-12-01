@@ -1262,6 +1262,26 @@ one beside it.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
+## Found while working RP-1612 (2026-12-01)
+
+- [ ] **FOR UPDATE / FOR SHARE over a view or FROM-subquery whose body is a
+      join locks no row, and an outer join there is not refused.** `create
+      view vi as select s.n, r.m from s join r on s.a = r.x`, then `select *
+      from vi where n = 0 for update` (or the same join as a FROM-subquery):
+      PostgreSQL 15.20 locks the rows of both tables, this server returns the
+      row and locks nothing, whatever key the tables have. Over a LEFT JOIN
+      body PostgreSQL raises `0A000 FOR UPDATE cannot be applied to the
+      nullable side of an outer join`; this server raises it only for a join
+      in the locking select itself. `output_lock_targets`
+      (`secantus-pgplan`) returns no target for a body that is not a plain
+      one-table SELECT, and `materialise_with_row_ids` carries one row id per
+      row where a joined body needs one per table. PostgreSQL puts the
+      clause on the body's own tables (`transformLockingClause` recurses into
+      a subquery, the rewriter's `markQueryForLocking` into a view), and the
+      planner then refuses one on a nullable side (`make_outerjoininfo`).
+      Verify: tests/backlog/test_rp_found_rp1612.py::test_for_update_over_a_join_body_locks_its_rows, tests/backlog/test_rp_found_rp1612.py::test_for_update_over_an_outer_join_body_is_refused
+      Backlog-ID: RP-1619
+
 ## Found by a CI run (2026-11-28)
 
 - [ ] **A failed catalog read while publishing the planner's tables
@@ -2406,49 +2426,116 @@ a regression test.
       Backlog-ID: RP-1573
 
 - [ ] **A LEFT JOIN whose WHERE fixes its outer key is still unpriced
-      beside a further ON clause, as an anti join, over keys of two types
-      or under two different constants.** Each prints a join with every
-      cost zero here, with no implied filter on the nullable side.
-      Measured on a private PostgreSQL 15.20 cluster (`e`, `k` analysed,
-      1000 rows; `k.a` the primary key), `select * from e left join k on
-      ...`: `e.a = k.a and e.b = k.b where e.a = 3` is the `Nested Loop
-      Left Join (cost=0.28..25.81 ...)` over `Index Cond: (a = 3)`, `Join
-      Filter: ((e.a = k.a) AND (e.b = k.b))`; `e.a = k.a and e.b < k.b
-      where e.a = 3` is the same loop, its `Join Filter` the thrown-back
-      equality last (`((e.b < k.b) AND (e.a = k.a))`); `e.a = k.a where
-      e.a = 3 and k.a is null` is a `Nested Loop Anti Join
-      (cost=0.28..25.80 ...)` over the same scans; an `int` outer key and a
-      `bigint` inner one is the loop with the cross-type `Index Cond: (a =
-      3)`; and `where e.a = 3 and e.a = 4` is a `Result` with `One-Time
-      Filter: false`. `carry_outer_constant`, which carries the constant
-      for joined rows, is called for one join clause and no anti join, and
-      declines keys of two types and several constants;
-      `hash_join_of_with` prices no join filter beside a redundant clause.
-      Found while working RP-1149.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key of another type], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's outer key fixed to two constants]
-      Backlog-ID: RP-1495
+      where two clauses are fixed, an index offers another path, the keys
+      are varchar and text, or an ORDER BY reads a further join key.**
+      Each prints a hash join with every cost zero here. Measured on a
+      private PostgreSQL 15.20 cluster (`e`, `k` analysed, 1000 rows;
+      `k.a` the primary key): `e.a = k.a and e.b = k.b where e.a = 3 and
+      e.b = 'v3'` and `t.a = u.a and t.a = u.c where t.a = 3` filter the
+      nullable side by both constants (`carry_outer_constants` declines
+      several fixed clauses, and a scan holds one `implied_filter`); an
+      index on a further clause's key (`... where e.b = 'v3'` over
+      `k_pkey`) or, where the constant leaves more than one row, on the
+      fixed one (`n_a`, 100 rows a key) makes merges and parameterized
+      scans `fixed_outer_join_of` does not weigh, so it prices nothing; a
+      `varchar` key joined to a `text` one is a Nested Loop Left Join over
+      both filtered scans; and `order by e.b` over `e.a = k.a and e.b =
+      k.b` is a Sort over the loop. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside another fixed one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key joined to two inner columns], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an indexed equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed varchar outer key and a text inner one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality under its order by]
+      Backlog-ID: RP-1595
 
-- [ ] **A LEFT JOIN whose preserved side a WHERE range cuts to a few rows
-      is an unpriced Hash Left Join, not a nested loop into the nullable
-      side's index.** `explain select e.b, k.b from e left join k on e.a =
-      k.a where e.a < 3` (`e`, `k` analysed, 1000 rows, `k.a` the primary
-      key) prints a `Hash Left Join` with every cost zero here; a private
-      PostgreSQL 15.20 cluster prints `Nested Loop Left Join
-      (cost=0.28..34.10 rows=2 width=6)` over `Seq Scan on e` (`Filter: (a
-      < 3)`) and `Index Scan using k_pkey on k`, `Index Cond: (a = e.a)`:
-      the parameterised inner path `match_unsorted_outer` builds for a
-      LEFT join, which wins over two outer rows. With `e.a < 30` both
-      print the Hash Left Join. The inner join's `where e.a < 3` matches.
-      Found while working RP-1137. A test of the preserved side's other
-      column does the same: `explain select * from e left join k on e.a =
-      k.a where e.b is null` is 15.20's `Nested Loop Left Join
-      (cost=0.28..23.31 rows=1 width=14)` over `e`'s one-row scan and
-      `Index Scan using k_pkey on k`; here, since RP-1238 prices such a
-      WHERE over two plain scans, it is still the unpriced Hash Left
-      Join, as no path into the index is compared (found while working
-      RP-1238).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to a few rows probes the nullable index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved side cut to one row by a null test probes the nullable index]
-      Backlog-ID: RP-1317
+- [ ] **A LEFT JOIN whose ON contradicts itself on its nullable side is
+      unpriced.** `explain select * from e left join k on e.a = k.a and
+      k.a = 3 and k.a = 4` prints PostgreSQL 15.20's plan (a private
+      cluster), the gated `Result` under the Hash, with every cost zero;
+      PostgreSQL prices it (`Hash Left Join (cost=8.30..25.94 rows=1000
+      width=14)`). Where the nullable side is itself a join, `e left join
+      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a`, the gate is
+      missing as well: both constants print as a `Join Filter`. Found
+      while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's contradictory on gates its priced nullable side], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
+      Backlog-ID: RP-1596
+
+- [ ] **A contradictory WHERE over a removed LEFT JOIN leaves the join's
+      key out of the scan's width.** `explain select e.b from e left join
+      k on e.a = k.a where e.a = 3 and e.a = 4` prints `Seq Scan on e
+      (... width=3)` under its `Result`; a private PostgreSQL 15.20
+      cluster prints `width=7`, the removed ON's `e.a` still in the scan's
+      target list (RP-1486's rule, not applied under a gate). `count(*)`
+      over it is width 0 here, 4 there. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a removed join's key is in a contradictory scan's width]
+      Backlog-ID: RP-1597
+
+- [ ] **A LEFT JOIN hashed with a join filter returns each row's matches
+      in another order.** `select (array_agg(m2.b))[1:3] from m left join m
+      m2 on m.a = m2.a and m.b < m2.b where m.a = 3` (`m` analysed, 1000
+      rows, ten keys) is `v993, v983, v973` on a private PostgreSQL 15.20
+      cluster, its Hash Left Join's bucket newest first; here `v33, v43,
+      v53`. The same beside `<>`. Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash left join with a join filter come newest first], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash left join with a not-equal filter come newest first]
+      Backlog-ID: RP-1598
+
+- [ ] **`pg_get_expr` of a bigint or smallint column default prints a bare
+      number.** After `alter table v alter a set default 5000000000` (`a`
+      a `bigint`), `select pg_get_expr(adbin, adrelid) from pg_attrdef` is
+      `'5000000000'::bigint` on PostgreSQL 15.20 and `5000000000` here; a
+      `smallint` default of `'7'` is `'7'::smallint` there and `7` here.
+      Views, constraints and index predicates print as PostgreSQL does.
+      Found while working RP-1495.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bigint column default prints as its type], tests/backlog/test_rp_explain_costs.py::test_plan[a smallint column default prints as its type]
+      Backlog-ID: RP-1599
+
+- [ ] **A LEFT JOIN that probes its nullable side's primary key is
+      unpriced beside another ON clause, an `IS NULL` test, an ORDER BY
+      or a LIMIT, on an expression key, and through a Memoize.** RP-1317
+      draws the `Nested Loop Left Join` into `k_pkey` for one column
+      equality. With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a
+      private PostgreSQL 15.20 cluster draws the same loop, `Index Cond:
+      (a = e.a)`, where this server prints every cost zero: `on e.a = k.a
+      and k.b <> e.b` (the scan's `Filter: (b <> e.b)`), `and e.b = k.b`
+      (`Filter: (e.b = b)`), `on e.a + 1 = k.a` (`Index Cond: (a = (e.a +
+      1))`), `and k.b is null` in the WHERE (the loop's `Filter`),
+      `order by e.a` (a Sort over it) and `limit 1`. `m left join big on
+      m.a = big.a` (1000 rows of ten keys, a 20,000-row primary key) is
+      there the loop into a Memoize, `Cache Mode: logical`.
+      `hash_join_of_with` takes a parameterized loop only with no further
+      clause, join filter or expression key, and `unique_key_other_paths`
+      answers none for a memoized one; which step declines the `IS NULL`
+      test, the Sort and the Limit is not yet known. Found while working
+      RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
+      Backlog-ID: RP-1615
+
+- [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
+      where PostgreSQL probes the index by a bitmap.** `ix (a int, b
+      text)` holds 1000 rows, `a` each of 0 to 99 ten times, `ix_a` on
+      `a`, analysed: `explain select e.b, ix.b from e left join ix on e.a
+      = ix.a where e.b is null` prints a priced `Hash Right Join
+      (cost=15.01..34.77 ...)`; a private PostgreSQL 15.20 cluster prints
+      `Nested Loop Left Join (cost=4.35..25.58 rows=1 width=7)` over `e`
+      and a `Bitmap Heap Scan on ix`, `Recheck Cond: (e.a = a)`, its
+      `Bitmap Index Scan on ix_a` with `Index Cond: (a = e.a)`.
+      `hash_join_of_with` weighs an index's parameterized paths only
+      where a key is unique (`unique_key`), and no plan draws a
+      parameterized bitmap scan. Found while working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing a repeated index by a bitmap]
+      Backlog-ID: RP-1616
+
+- [ ] **A two-table LEFT JOIN planned as a right join returns its rows
+      grouped by the preserved side.** Over `n (a int, b text)` of 20
+      rows, every odd one's `a` NULL, `select n.b, k.b from n left join k
+      on n.a = k.a` is a Merge Right Join on both servers: PostgreSQL
+      15.20 (a private cluster) returns the ten matched rows in key
+      order, then the NULL keys' rows as its sort leaves them; here the
+      rows are `n`'s, in scan order. `select e.b, ix.b from e left join
+      ix on e.a = ix.a where e.a < 3` (`ix` as in RP-1616) is a
+      Hash Right Join on both, which probes in `ix`'s scan order, so the
+      two keys alternate; here all ten matches of the first key come
+      first. EXPLAIN agrees on both plans; which step of the general
+      join's ordering declines each is not yet known (RP-1335 is a hash
+      table that outgrows its buckets). Found while working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
+      Backlog-ID: RP-1617
 
 - [ ] **A join's ON equality written twice is two hash clauses.**
       `explain select e.b, k.b from e join k on e.a = k.a and e.a = k.a`
@@ -3356,28 +3443,83 @@ test is in `tests/backlog/test_rp_found_rp693.py`.
       Verify: tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
       Backlog-ID: RP-1070
 
-## Found while working RP-693 step 5 (2026-11-29)
+## Found while working RP-1341 (2026-12-01)
 
-Measured on PostgreSQL 15.20 (port 5415) and the Rust server over the
-same statements. The gap tests are in `tests/backlog/test_rp_found_rp693.py`.
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
+Rust server over the same statements. The gap tests are in
+`tests/backlog/test_rp_found_rp1341.py`.
 
-- [ ] **OPEN -- a member of a composite PRIMARY KEY over an unsized
-      `bpchar` loses its blanks.** `create table c (a bpchar, b bpchar,
-      primary key (a, b))`, then `insert into c values ('k', 'a ')`:
-      `octet_length(b)` is 2 on 15.20, 1 here; an `ALTER TABLE ... ADD
-      PRIMARY KEY (a, b)` over rows holding `'k  '` trims them as it moves
-      them into the key. A composite key's members are stored only inside
-      the `_id` subdocument (`_id.<name>`), so the value IS the key, and the
-      key must be trimmed (`bcTruelen`); keeping the value as written needs
-      the written-key layout for a composite: the members in their own
-      fields as written, `_id` derived from them trimmed
-      (`TableDef::derive_bpchar_keys`), as RP-693 step 1 did for one
-      column. A 23505's DETAIL shows the trimmed member for the same reason
-      (`Key (a, b)=(k, a)`, 15.20 `(k  , a)`): the row is trimmed before it
-      is written, so `shown_key` (RP-1340) has no value as written to show,
-      and will need to read the new fields. Keys and comparisons are right.
-      Verify: tests/backlog/test_rp_found_rp693.py::test_a_composite_key_member_keeps_its_blanks
-      Backlog-ID: RP-1341
+- [ ] **A failed ALTER TABLE leaves its rows rewritten.** Outside a
+      transaction block, an ALTER TABLE whose later action fails keeps what
+      its earlier ones did to the rows, while the catalog keeps the old
+      shape. `create table c (a int, b int, v int, primary key (a, b))`
+      with two rows of `v = 3`, then `alter table c drop constraint c_pkey,
+      add primary key (v)`: 23505 on both, but here `a` and `b` then read
+      NULL in every row and a duplicate key is admitted; 15.20 changes
+      nothing. This loses data. Each `apply_alter_rows` rewrite is atomic
+      on its own (`replace_table_rows`), the statement is not. The fix runs
+      the whole statement as one transaction, as a block does; the pending
+      catalog entries (`note_uncommitted`), the heap and B-tree models and
+      the write-conflict retry have to follow its rollback. Other
+      multi-write DDL has the same shape (not measured).
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_failed_alter_table_leaves_the_rows_alone
+      Backlog-ID: RP-1579
+
+- [ ] **ON UPDATE CASCADE into a column of the child's PRIMARY KEY is
+      XX000.** With `ch (x int references p on update cascade, n int,
+      primary key (x, n))`, updating the parent's key re-keys the child's
+      row on 15.20, and goes on to the tables that reference `ch`. Here it
+      is `Performing an update on the path '_id.x' would modify the
+      immutable field '_id'` and nothing changes (an int key, composite or
+      not, and a `bpchar` one). `apply_referential_action`'s `reset` writes
+      the key with `update_rows`; it needs `rekey_rows`, and then
+      `check_referencing_updates` on the child's old and new rows. The
+      action runs BEFORE the parent's row is written, so a key that
+      references itself, or two tables that reference each other, would
+      recurse without end: the order of the writes has to be PostgreSQL's
+      (the row first, then the triggers).
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_cascade_reaches_a_child_primary_key_column
+      Backlog-ID: RP-1580
+
+- [ ] **A parent key changed only in its trailing blanks fires no ON UPDATE
+      action.** `update p set a = 'k    '` over a `bpchar` key holding
+      `'k  '` cascades the new value to the child on 15.20, and under ON
+      UPDATE RESTRICT is 23503: `ri_KeysEqual` compares the parent's key
+      bytewise. Here `check_referencing_updates` compares the trimmed keys
+      and stops. NO ACTION must still pass, as the new key still matches
+      the child (`ri_Check_Pk_Match`). Do the item above first: a cascade
+      into a child's key column would turn from a no-op into its XX000.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_parent_key_changed_only_in_its_blanks_cascades, tests/backlog/test_rp_found_rp1341.py::test_a_restricted_key_changed_only_in_its_blanks_is_refused
+      Backlog-ID: RP-1581
+
+- [ ] **MERGE's WHEN MATCHED misses a `bpchar` row whose blanks differ.**
+      `merge into c using d on c.a = d.a when matched then update ...` over
+      `'m'` and `'m  '` is `MERGE 1` on 15.20 and changes nothing here, on
+      a plain column and on a single-column key; the same join in a SELECT
+      or an UPDATE ... FROM matches. A composite key whose blanks differ
+      was matched (one case measured). The cause is not traced.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_merge_updates_a_row_matched_without_its_blanks
+      Backlog-ID: RP-1582
+
+- [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
+      blanks.** `create table c ("x.y" bpchar, b bpchar, primary key
+      ("x.y", b))` keeps `b`'s blanks and not `"x.y"`'s; 15.20 keeps both.
+      Such a name cannot be a field a filter addresses, so the column is
+      stored only in its key field, trimmed
+      (`Column::takes_written_bpchar_key`), and renaming a key column to
+      such a name drops its values' blanks. It needs a field name of its
+      own, apart from the column's. The DETAIL of its 23505 also prints
+      `x.y` where 15.20 prints `"x.y"`.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks
+      Backlog-ID: RP-1583
+
+- [ ] **pg_get_constraintdef leaves out a PRIMARY KEY's INCLUDE.** Over
+      `primary key (a) include (v)`, in CREATE TABLE or ALTER TABLE, it is
+      `PRIMARY KEY (a) INCLUDE (v)` on 15.20 and `PRIMARY KEY (a)` here.
+      The columns an ALTER TABLE records are in `pk_include`, which the
+      constraint's text does not read; CREATE TABLE's were not traced.
+      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_primary_keys_definition_prints_its_include
+      Backlog-ID: RP-1585
 
 ## Found while working RP-1340 (2026-12-01)
 
@@ -3589,16 +3731,6 @@ Measured on PostgreSQL 15.20 (port 5415, a scratch database) over
 `create domain dint1226 as int` and `u1226 (k int, dd dint1226)`. The gap
 tests are in `tests/backlog/test_rp_found_rp1226.py`.
 
-- [ ] **A view over a subscripted `ARRAY[...]` cannot be created.**
-      `select (array[1, 2])[1]` runs, but `create view s as select
-      (array[1, 2])[1] as x` is 42601 `syntax error at or near "["`;
-      PostgreSQL 15.20 creates it, `pg_get_viewdef` prints `(ARRAY[1,
-      2])[1]`, and the view reads 1. The view's stored text loses the
-      parentheses an `A_Indirection` over an `A_ArrayExpr` needs (a
-      subscript straight after `ARRAY[...]` does not parse); not yet
-      traced to the step that writes it.
-      Verify: tests/backlog/test_rp_found_rp1226.py::test_view_over_a_subscripted_array_expression
-      Backlog-ID: RP-1352
 - [ ] **A view column over an array of a domain has no `pg_attribute`
       row.** `create view a as select array[dd, dd] as x from u` gives
       `x` as `dint1226[]` in `pg_attribute` on PostgreSQL 15.20; here the
@@ -5865,3 +5997,60 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       prints `Seq Scan on t` and `Filter: (a = 5)`.
       Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_execute_prints_the_prepared_plan
       Backlog-ID: RP-1594
+
+## Found while working RP-1352 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
+`create type ct as (a int, b int[])` and `t (k int, s smallint, txt text,
+arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
+`tests/backlog/test_rp_found_rp1352.py`.
+
+- [ ] **A field of a composite value cannot be subscripted in one step.**
+      `select (c).b[2] from t` is 0A000 `this field selection is not
+      supported yet`, as are `(c).b[1:1]` and `(row(1, array[2,
+      3])::ct).b[1]`; PostgreSQL 15.20 answers 7, `{6}` and 2 (`((c).b)[2]`
+      works here). A view over it is created, with the column typed
+      `integer[]` where 15.20 says `integer`, and fails when read.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_a_subscripted_field_of_a_composite
+      Backlog-ID: RP-1605
+- [ ] **`pg_get_viewdef` prints a composite column's field as written.**
+      Over `select (c).a as x from t` it answers ` SELECT (c).a AS x FROM
+      t;`; 15.20 prints ` SELECT (t.c).a AS x` and the FROM on its own
+      line. The printer types only a built-in call's field
+      (`field_of_call`), so any other field selection falls back to the
+      stored text.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_composite_field
+      Backlog-ID: RP-1606
+- [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
+      collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
+      FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no
+      `CollateClause` arm).
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_collate
+      Backlog-ID: RP-1607
+- [ ] **`pg_get_viewdef` prints a call of a user's function as written.**
+      Over `select fi(k) as x from t`, with `fi(int)` a SQL function, it
+      answers ` SELECT fi(k) AS x FROM t;`; 15.20 prints `fi(t.k)`.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_users_function
+      Backlog-ID: RP-1608
+- [ ] **An untyped literal is not an array subscript.** `select arr['1']
+      from t` is 42804 `array subscript must have type integer`; 15.20
+      coerces the literal to `integer` and answers the element, and
+      `arr['x']` is 22P02 `invalid input syntax for type integer: "x"` at
+      the literal. Both are decided from the value here
+      (`arrays::subscript_index`), not from the subscript's type.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_an_untyped_literal_array_subscript
+      Backlog-ID: RP-1609
+- [ ] **`pg_get_expr` of a DEFAULT that was folded prints its value.**
+      `default (array[4, 5])[2]` reads back as `5`, `default array[4, 5]`
+      as `'{4,5}'::integer[]` and `default coalesce(null, 3)` as `3`;
+      15.20 prints the expression: `(ARRAY[4, 5])[2]`, `ARRAY[4, 5]`,
+      `COALESCE(NULL::integer, 3)`.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_expr_of_a_constant_expression_default
+      Backlog-ID: RP-1610
+- [ ] **EXPLAIN puts a subscripted qual before a cheaper one.** `where
+      arr[1] = 5 and txt is null` prints `Filter: ((arr[1] = 5) AND (txt
+      IS NULL))`; 15.20 sorts the cheaper qual first (`order_qual_clauses`),
+      `((txt IS NULL) AND (arr[1] = 5))`, as this server does for
+      `k = 5 and txt is null`.
+      Verify: tests/backlog/test_rp_found_rp1352.py::test_explain_orders_a_subscripted_qual_by_cost
+      Backlog-ID: RP-1611

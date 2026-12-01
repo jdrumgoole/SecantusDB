@@ -2390,10 +2390,7 @@ impl PgHandler {
         let exhausted = tail.exhausted;
         if !docs.is_empty() {
             if let Some(c) = cursor.current_of.as_mut() {
-                c.ids.extend(
-                    docs.iter()
-                        .map(|d| d.get("_id").cloned().unwrap_or(Bson::Null)),
-                );
+                c.ids.extend(docs.iter().map(crate::row_id));
             }
             let tail = cursor.tail.as_ref().expect("checked");
             let (rows, typed) = self.encode_cursor_docs(tail, docs)?;

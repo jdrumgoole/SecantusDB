@@ -56,6 +56,27 @@ impl Key {
             Key::Time(_) => Family::Time,
         }
     }
+
+    /// A text key without its trailing blanks.
+    fn trimmed(self) -> Key {
+        match self {
+            Key::Text(s) => Key::Text(s.trim_end_matches(' ').to_string()),
+            k => k,
+        }
+    }
+}
+
+/// Whether the inner column's value, and the outer `$N`'s, are compared
+/// without their trailing blanks by the `=` their types resolve to, as
+/// `bpchar_compared_operands` compares them per row: `bpchar` against
+/// `bpchar`, `varchar` or an untyped value is `bpchareq`, which ignores the
+/// blanks of both; against `text` it is `texteq`, the `bpchar` side cast by
+/// `rtrim1`. `inner` is `pg_typeof(col)::text`, `outer` the declared type.
+fn bpchar_key_trims(inner: &str, outer: Option<&str>) -> (bool, bool) {
+    let bp = |t: &str| t == "character" || is_bpchar_type(t);
+    let vc = |t: &str| t == "character varying" || is_varchar_type(t);
+    let (ib, ob) = (bp(inner), outer.is_some_and(bp));
+    (ib || (ob && vc(inner)), ob || (ib && outer.is_none_or(vc)))
 }
 
 fn key_of(v: &Bson) -> Option<Key> {
@@ -159,6 +180,9 @@ type Groups = HashMap<Vec<Key>, Vec<(Vec<Bson>, Vec<Bson>)>>;
 struct Index {
     /// For each key column, which `$N` (0-based) it is compared with.
     params: Vec<usize>,
+    /// Per key column, whether its `$N` is compared without its trailing
+    /// blanks (`bpchar_key_trims`).
+    trim_outer: Vec<bool>,
     /// An aggregate subquery: a key with no group is not "no rows" but the
     /// aggregate of nothing (`count` 0, `sum` NULL), which the per-row path
     /// answers.
@@ -718,6 +742,7 @@ pub(crate) fn lookup(sql: &str, params: &[Bson], run: Runner) -> Result<Option<V
             let Some(k) = key_of(v) else {
                 return Ok(None);
             };
+            let k = if ix.trim_outer[i] { k.trimmed() } else { k };
             // A comparison across families (text against a number) is the
             // per-row path's error or coercion, never a quiet miss here.
             if ix.families[i].is_some_and(|f| f != k.family()) || ix.kinds[i].clashes(&k) {
@@ -838,6 +863,9 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
     let mut sum_of: Option<SumOf> = None;
     let mut families: Vec<Option<Family>> = vec![None; nkeys];
     let mut kinds: Vec<Kinds> = vec![Kinds::default(); nkeys];
+    let outer_types: Vec<Option<String>> =
+        params.iter().map(|p| declared_param_type(p + 1)).collect();
+    let mut trim_outer = vec![false; nkeys];
     let nfilters = filters.len();
     let text_ok = crate::collation::text_is_byte_ordered();
     // Per filter, once learned: the column's collation (`Some(None)` for
@@ -854,6 +882,18 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
             .any(|t| matches!(t, Bson::String(t) if t == "jsonb"))
         {
             return Ok(Entry::No);
+        }
+        let mut trim_inner = vec![false; nkeys];
+        for (i, t) in ktypes.iter().enumerate() {
+            let Bson::String(t) = t else { continue };
+            let (inner, outer) = bpchar_key_trims(t, outer_types[i].as_deref());
+            // Grouped by a `varchar`, rows one trimmed key would take are
+            // apart: the aggregate over them is the per-row path's.
+            if aggregate && inner && !(t == "character" || is_bpchar_type(t)) {
+                return Ok(Entry::No);
+            }
+            trim_inner[i] = inner;
+            trim_outer[i] = outer;
         }
         // A late min / max orders its argument here, so the argument must be
         // orderable as a filter column is (its type is the last column).
@@ -941,6 +981,7 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
             let Some(k) = key_of(v) else {
                 return Ok(Entry::No);
             };
+            let k = if trim_inner[i] { k.trimmed() } else { k };
             // A nondeterministic collation (only `CREATE COLLATION ...
             // deterministic = false` makes one) calls unequal bytes equal,
             // which a hash cannot see.
@@ -961,6 +1002,7 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
     }
     Ok(Entry::Built(Index {
         params,
+        trim_outer,
         aggregate,
         late,
         // No rows at all: every sum / avg is NULL whatever the type.
@@ -1864,6 +1906,20 @@ mod tests {
                 .is_none()
         );
         assert!(rewrite("SELECT 1 FROM t, random() r WHERE t.x = $1").is_none());
+    }
+
+    #[test]
+    fn a_bpchar_key_trims_the_sides_its_operator_does() {
+        // (inner, outer): `bpchareq` trims both, `texteq` the bpchar side.
+        let t = bpchar_key_trims;
+        assert_eq!(t("character", Some("bpchar")), (true, true));
+        assert_eq!(t("character", Some("varchar")), (true, true));
+        assert_eq!(t("character", None), (true, true));
+        assert_eq!(t("character", Some("text")), (true, false));
+        assert_eq!(t("text", Some("bpchar")), (false, true));
+        assert_eq!(t("character varying", Some("bpchar")), (true, true));
+        assert_eq!(t("text", Some("text")), (false, false));
+        assert_eq!(t("text", None), (false, false));
     }
 
     #[test]

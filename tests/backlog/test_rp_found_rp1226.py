@@ -92,9 +92,10 @@ def test_pg_get_viewdef_of_an_array_cast_to_an_array_type(dsn: str) -> None:
     ]
 
 
-# `select (array[1, 2])[1]` runs, but a view over it is 42601 `syntax error
-# at or near "["`; PostgreSQL 15.20 creates it and reads 1 back.
-@pytest.mark.backlog("RP-1352")
+# `select (array[1, 2])[1]` ran, but a view over it was 42601 `syntax error
+# at or near "["`: the deparsed text had lost the parentheses. PostgreSQL
+# 15.20 creates it and reads 1 back.
+@pytest.mark.backlog_fixed("RP-1352")
 def test_view_over_a_subscripted_array_expression(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop view if exists s1226")

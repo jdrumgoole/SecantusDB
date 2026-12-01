@@ -275,11 +275,11 @@ def test_a_unique_violation_shows_the_new_value_as_written(dsn: str) -> None:
             c.execute(f"drop table {table}")
 
 
-@pytest.mark.backlog("RP-1341")
+@pytest.mark.backlog_fixed("RP-1341")
 def test_a_composite_key_member_keeps_its_blanks(dsn: str) -> None:
     """A member of a composite PRIMARY KEY over an unsized `bpchar` keeps
     its value as written on 15.20 (`octet_length` 2 for `'a '`), while the
-    key ignores the blanks. Here the member is stored trimmed inside `_id`."""
+    key ignores the blanks. Here the member was stored trimmed inside `_id`."""
     table = f"ck_bp_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"create table {table} (a bpchar, b bpchar, primary key (a, b))")
