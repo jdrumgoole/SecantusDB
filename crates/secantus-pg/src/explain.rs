@@ -397,7 +397,13 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             node
         }
         Statement::Aggregate(agg) => {
-            let source = if let Some(sub) = &agg.sub {
+            // The select the planner filters a join's rows in is no node of
+            // PostgreSQL's plan: its join is the aggregate's input (RP-1302).
+            let source_sub = match agg.filtered_join() {
+                Some(sel) => &sel.sub,
+                None => &agg.sub,
+            };
+            let source = if let Some(sub) = source_sub {
                 match sub.plan.as_ref() {
                     Statement::JoinRows(j) => join_tree(&j.tree, scan),
                     Statement::CteScan(c) => cte_scan(c, &sub.alias, scan),

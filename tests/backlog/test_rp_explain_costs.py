@@ -5953,7 +5953,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Found likewise: under a plain Aggregate the join beside an
-    # expression qual is drawn under a Subquery Scan with no name.
+    # expression qual was drawn under a Subquery Scan with no name
+    # (RP-1302, fixed).
     "a plain aggregate over a class constant join beside an expression qual": (
         "RP-1302",
         _ANALYSED,
@@ -5965,6 +5966,246 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: ((a = 3) AND (length(b) > 1))",
             "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
             "              Index Cond: (a = 3)",
+        ],
+    ),
+    # The same wrapper over other joins: the select the planner filters a
+    # join's rows in is no node of the plan (measured on a private
+    # PostgreSQL 15.20 cluster).
+    "a plain aggregate over a hash join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where length(e.b) > 1",
+        [
+            "Aggregate  (cost=47.08..47.09 rows=1 width=8)",
+            "  ->  Hash Join  (cost=24.16..46.24 rows=333 width=0)",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+            "        ->  Hash  (cost=20.00..20.00 rows=333 width=4)",
+            "              ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=4)",
+            "                    Filter: (length(b) > 1)",
+        ],
+    ),
+    "a plain aggregate of both sides beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(k.b), max(e.b) from e join k on e.a = k.a"
+        " where e.a = 3 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=30.81..30.82 rows=1 width=40)",
+            "  ->  Nested Loop  (cost=0.28..30.80 rows=1 width=6)",
+            "        ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "              Filter: ((a = 3) AND (length(b) > 1))",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a plain aggregate beside an expression qual on the indexed side": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select sum(k.a) from e join k on e.a = k.a where e.a = 3 and length(k.b) > 1",
+        [
+            "Aggregate  (cost=25.81..25.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..25.81 rows=1 width=4)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a plain aggregate over a comma join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e, k where e.a = k.a and e.a = 3 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=30.80..30.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..30.80 rows=1 width=0)",
+            "        ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=4)",
+            "              Filter: ((a = 3) AND (length(b) > 1))",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a plain aggregate over a join filter of two expressions": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where length(e.b) > length(k.b)",
+        [
+            "Aggregate  (cost=45.96..45.97 rows=1 width=8)",
+            "  ->  Hash Join  (cost=27.50..45.12 rows=333 width=0)",
+            "        Hash Cond: (e.a = k.a)",
+            "        Join Filter: (length(e.b) > length(k.b))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a plain aggregate over a dummy join beside an expression qual": (
+        "RP-1302",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a"
+        " where e.a = 3 and k.a = 4 and length(e.b) > 1",
+        [
+            "Aggregate  (cost=0.00..0.01 rows=1 width=8)",
+            "  ->  Result  (cost=0.00..0.00 rows=0 width=0)",
+            "        One-Time Filter: false",
+        ],
+    ),
+    # Found while working RP-1302, each measured likewise.
+    "a cross join beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e cross join k where length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.00..4198.33 rows=333000 width=3)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=0)",
+            "  ->  Materialize  (cost=0.00..21.66 rows=333 width=3)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=3)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a not-equal join beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a <> k.a where length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.00..5030.83 rows=332667 width=3)",
+            "  Join Filter: (e.a <> k.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Materialize  (cost=0.00..21.66 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "an inequality join beside an expression qual reads the index": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a < k.a where length(e.b) > 1",
+        [
+            "Nested Loop  (cost=0.28..3201.02 rows=111000 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "        Filter: (length(b) > 1)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..6.22 rows=333 width=4)",
+            "        Index Cond: (a > e.a)",
+        ],
+    ),
+    "a join of an index range beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a where e.b || 'x' = 'v1x' and k.a < 50",
+        [
+            "Merge Join  (cost=20.33..29.35 rows=1 width=3)",
+            "  Merge Cond: (e.a = k.a)",
+            "  ->  Sort  (cost=20.06..20.07 rows=5 width=7)",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: ((b || 'x'::text) = 'v1x'::text)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..9.13 rows=49 width=4)",
+            "        Index Cond: (a < 50)",
+        ],
+    ),
+    "a left join's is null filter beside an expression qual is priced": (
+        "RP-1565",
+        _ANALYSED,
+        "explain select e.b from e left join k on e.a = k.a where length(e.b) > 1 and k.b is null",
+        [
+            "Hash Right Join  (cost=24.16..46.24 rows=1 width=3)",
+            "  Hash Cond: (k.a = e.a)",
+            "  Filter: (k.b IS NULL)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "a having prints its filter": (
+        "RP-1566",
+        _ANALYSED,
+        "explain (costs off) select count(*) from e having count(*) > 0",
+        [
+            "Aggregate",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a grouped having prints its filter": (
+        "RP-1566",
+        _ANALYSED,
+        "explain (costs off) select e.b, count(*) from e group by e.b having count(*) > 0",
+        [
+            "HashAggregate",
+            "  Group Key: b",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "an aggregate over a joined subquery prints the join": (
+        "RP-1567",
+        _ANALYSED,
+        "explain (costs off) select count(*) from (select e.b from e join k on e.a = k.a) s",
+        [
+            "Aggregate",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    "an aggregate over a three-table chain is searched": (
+        "RP-1568",
+        _EXPR_INDEXED,
+        "explain (costs off) select count(*) from e join k on e.a = k.a join x on x.a = k.a",
+        [
+            "Aggregate",
+            "  ->  Hash Join",
+            "        Hash Cond: (x.a = e.a)",
+            "        ->  Seq Scan on x",
+            "        ->  Hash",
+            "              ->  Hash Join",
+            "                    Hash Cond: (e.a = k.a)",
+            "                    ->  Seq Scan on e",
+            "                    ->  Hash",
+            "                          ->  Seq Scan on k",
+        ],
+    ),
+    "an aggregate of an expression over a join is priced": (
+        "RP-1569",
+        _ANALYSED,
+        "explain select sum(e.a + k.a) from e join k on e.a = k.a",
+        [
+            "Aggregate  (cost=50.14..50.15 rows=1 width=8)",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=8)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "an aggregate over a join of an index range is priced": (
+        "RP-1569",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.b = 'v1' and k.a < 50",
+        [
+            "Aggregate  (cost=27.52..27.53 rows=1 width=8)",
+            "  ->  Hash Join  (cost=9.75..27.51 rows=5 width=0)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=4)",
+            "              Filter: (b = 'v1'::text)",
+            "        ->  Hash  (cost=9.13..9.13 rows=49 width=4)",
+            "              ->  Index Only Scan using k_pkey on k"
+            "  (cost=0.28..9.13 rows=49 width=4)",
+            "                    Index Cond: (a < 50)",
+        ],
+    ),
+    "a lone expression filter under an aggregate": (
+        "RP-1570",
+        _ANALYSED,
+        "explain select count(*) from e where length(b) > 1",
+        [
+            "Aggregate  (cost=20.83..20.84 rows=1 width=8)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=0)",
+            "        Filter: (length(b) > 1)",
         ],
     ),
     # Found likewise: the Nested Loop a class's constant leaves counts its
@@ -18895,6 +19136,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1302",
+        "RP-1159",
         "RP-1301",
         "RP-1545",
         "RP-1554",

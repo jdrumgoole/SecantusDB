@@ -8926,3 +8926,38 @@ fn join_const_contradiction_reads_the_reduced_join() {
         "{left} where e.a = 3 and (k.a = 4 or k.b is null)"
     )));
 }
+
+/// The select an aggregate's joined rows are filtered in is told from a
+/// subquery the query wrote, and is absent where the WHERE is a filter
+/// (RP-1302).
+#[test]
+fn filtered_join_is_only_the_planners_own_select() {
+    let lookup = |name: &str| {
+        matches!(name, "e" | "k").then(|| {
+            TableDef::new(
+                name,
+                vec![
+                    Column::new("a", "int4", true),
+                    Column::new("b", "text", false),
+                ],
+            )
+        })
+    };
+    let filtered = |sql: &str| match plan(sql, &lookup).expect("should plan") {
+        Statement::Aggregate(agg) => agg
+            .filtered_join()
+            .map(|sel| (!sel.filter.is_empty(), sel.residual.is_some())),
+        other => panic!("wrong statement: {other:?}"),
+    };
+    let join = "from e join k on e.a = k.a";
+    let own = filtered(&format!("select count(*) {join} where length(e.b) > 1"));
+    assert!(matches!(own, Some((_, true))), "{own:?}");
+    assert!(filtered("select count(*) from e, k where e.a = k.a").is_some());
+    for sql in [
+        format!("select count(*) {join} where e.a = 3"),
+        format!("select count(*) from (select e.b {join} where length(e.b) > 1) s"),
+        "select count(*) from e where length(b) > 1".to_string(),
+    ] {
+        assert_eq!(filtered(&sql), None, "{sql}");
+    }
+}

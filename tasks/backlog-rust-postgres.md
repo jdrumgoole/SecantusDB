@@ -2360,21 +2360,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range over a never analysed table is a bitmap scan], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join over never analysed tables]
       Backlog-ID: RP-1553
 
-- [ ] **A plain aggregate over a class-constant join beside an
-      expression qual prints a Subquery Scan with no name.** `explain
-      select count(*) from e join k on e.a = k.a where e.a = 3 and
-      length(e.b) > 1` prints `Aggregate` over `Subquery Scan on ` (an
-      empty alias) over an unpriced Hash Join; a private PostgreSQL 15.20
-      cluster prints `Aggregate (cost=30.80..30.82 rows=1 width=8)` over
-      the Nested Loop RP-1147 draws, its inner `Index Only Scan using
-      k_pkey on k`. Without the expression (`where e.a = 3`) the
-      aggregate is drawn right (RP-1104): the expression's residual keeps
-      the join under a subquery, which the RP-1104 rewrite
-      (`aggregate_join_select`) does not reach. Found while working
-      RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a plain aggregate over a class constant join beside an expression qual]
-      Backlog-ID: RP-1302
-
 - [ ] **EXPLAIN ANALYZE of a class-constant join counts no rows below
       it.** `explain (analyze, costs off, timing off, summary off) select
       e.b, k.b from e join k on e.a = k.a where e.a = 3` prints `Nested
@@ -5044,16 +5029,6 @@ from 15.19): every statement is VALUES-only. The gap tests are in
 
 ## Found while working RP-1107 (2026-11-27)
 
-- [ ] **An aggregate over a comma join prints an unnamed Subquery Scan.**
-      `explain (costs off) select e.b, count(*) from e, k where e.a = k.a
-      group by e.b` (`e`, `k` analysed, 1000 rows) prints `HashAggregate`,
-      `Group Key: e\x1Fb`, then `Subquery Scan on ` (no name) over the
-      `Hash Join`; a private PostgreSQL 15.20 cluster prints the `Hash
-      Join` straight under `Group Key: e.b`, as for the explicit JOIN
-      RP-1151 measures (whose joined-row key is this one's too).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a comma join prints the join]
-      Backlog-ID: RP-1159
-
 - [ ] **A GROUP BY over the one row a WHERE equality leaves is a
       HashAggregate.** `explain (costs off) select e.b, count(*) from e
       where e.a = 3 group by e.b` (`e` analysed, 1000 rows, the filter
@@ -5725,3 +5700,73 @@ analysed tables.
       not exist`); found while working RP-1521.
       Verify: tests/backlog/test_rp_function_join_order.py::test_a_from_functions_arguments_are_resolved_first
       Backlog-ID: RP-1528
+
+## Found while working RP-1302 (2026-12-01)
+
+All measured on a private PostgreSQL 15.20 cluster (`e`, `k` analysed, 1000
+rows each, `k.a` the primary key).
+
+- [ ] **A join beside an expression comparison is unpriced as a nested
+      loop, over an index range, and as a LEFT JOIN with an `IS NULL`
+      filter.** `explain select e.b from e cross join k where length(e.b) >
+      1` prints every cost zero; PostgreSQL prints `Nested Loop
+      (cost=0.00..4198.33 rows=333000 width=3)` over `k` and a Materialize
+      of `e`. `e join k on e.a <> k.a` is the same with its Join Filter;
+      `on e.a < k.a` reads `k` by `Index Only Scan using k_pkey`, `Index
+      Cond: (a > e.a)`; `on e.a = k.a where e.b || 'x' = 'v1x' and k.a <
+      50` is a Merge Join; and `e left join k on e.a = k.a where
+      length(e.b) > 1 and k.b is null` is a Hash Right Join. Each is an
+      unpriced join in its written order here, under an aggregate too.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cross join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a not-equal join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an inequality join beside an expression qual reads the index], tests/backlog/test_rp_explain_costs.py::test_plan[a join of an index range beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
+      Backlog-ID: RP-1565
+
+- [ ] **A HAVING prints no `Filter`.** `explain (costs off) select count(*)
+      from e having count(*) > 0` prints `Aggregate` over `Seq Scan on e`;
+      PostgreSQL prints `Filter: (count(*) > 0)` under the Aggregate, and
+      under a HashAggregate's `Group Key` for `group by e.b having count(*)
+      > 0`. With costs on, the plan is unpriced too.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a having prints its filter], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped having prints its filter]
+      Backlog-ID: RP-1566
+
+- [ ] **An aggregate over a subquery that joins prints a `Result`.**
+      `explain (costs off) select count(*) from (select e.b from e join k
+      on e.a = k.a) s` prints `Aggregate` over `Result`, with no join or
+      scan; PostgreSQL pulls the subquery up and prints the `Hash Join` on
+      `(e.a = k.a)` of both scans. Such a source is `Aggregate::join`,
+      which `plan_tree` does not draw. With `where length(e.b) > 1` in the
+      subquery it is drawn as `Subquery Scan on s` instead.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a joined subquery prints the join]
+      Backlog-ID: RP-1567
+
+- [ ] **An aggregate over a chain of three tables keeps its written
+      order.** `explain (costs off) select count(*) from e join k on e.a =
+      k.a join x on x.a = k.a` (setup in the gap test) hashes `x` onto the
+      pair on `(k.a = x.a)`; PostgreSQL hashes the pair and probes it with
+      `x`, on `(x.a = e.a)`. The same chain under a plain select (`select
+      e.b, k.b, x.c`) is right: the join search runs for `Statement::Select`
+      alone, as does the class-constant chain (`chain_class_constant`)
+      where the WHERE fixes the key.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a three-table chain is searched]
+      Backlog-ID: RP-1568
+
+- [ ] **An aggregate over a join is unpriced where it reads an expression,
+      or the join an index range.** `explain select sum(e.a + k.a) from e
+      join k on e.a = k.a` prices the Hash Join but prints the Aggregate at
+      zero, `(cost=50.14..50.15 rows=1 width=8)` there:
+      `agg_clause_costs` declines an expression argument. `select count(*)
+      ... where e.b = 'v1' and k.a < 50` prices no node, and reads `k` by a
+      Seq Scan rather than the Index Only Scan PostgreSQL hashes.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate of an expression over a join is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join of an index range is priced]
+      Backlog-ID: RP-1569
+
+- [ ] **An aggregate over one table filtered by an expression prints a
+      Subquery Scan.** `explain select count(*) from e where length(b) > 1`
+      (no index) prints an unpriced `Aggregate` over `Subquery Scan on e`
+      over the Seq Scan; PostgreSQL prints `Aggregate (cost=20.83..20.84
+      rows=1 width=8)` straight over the filtered Seq Scan.
+      `plan_aggregate_direct` filters the table in a select of its own, as
+      `aggregate_where_as_subquery` does a join (RP-1302), but under the
+      table's own name, and `init_plan_count_agg` reads that shape. RP-1551
+      is the same aggregate over an index range.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a lone expression filter under an aggregate]
+      Backlog-ID: RP-1570
