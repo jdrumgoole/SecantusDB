@@ -18739,7 +18739,7 @@ impl PgHandler {
             .map_err(|e| Self::storage_err(context, e))?;
         if let Some(first) = errors.first() {
             return Err(match self.lookup(coll) {
-                Some(def) => Self::write_error(coll, &def, first),
+                Some(def) => self.write_error(coll, &def, first, None),
                 None => Self::storage_err(
                     context,
                     first.get_str("errmsg").unwrap_or("a document was rejected"),
@@ -29684,7 +29684,7 @@ impl PgHandler {
                     if computed.is_some() {
                         // The arbiter found no row, so the duplicate was on
                         // another constraint.
-                        return Err(Self::write_error(table, def, err));
+                        return Err(self.write_error(table, def, err, Some(&row)));
                     }
                     let is_dup = err.get_i32("code").unwrap_or(0) == 11000
                         || err
@@ -29692,7 +29692,7 @@ impl PgHandler {
                             .unwrap_or_default()
                             .starts_with("E11000");
                     if !is_dup {
-                        return Err(Self::write_error(table, def, err));
+                        return Err(self.write_error(table, def, err, Some(&row)));
                     }
                     self.release_inserted(table, def, &row)?;
                     let empty = Document::new();
@@ -29714,12 +29714,12 @@ impl PgHandler {
                             Self::fill_expr_fields(indexes, &mut filled)?;
                             match filled.get(field) {
                                 Some(v) => bson::doc! { field.clone(): v.clone() },
-                                None => return Err(Self::write_error(table, def, err)),
+                                None => return Err(self.write_error(table, def, err, Some(&row))),
                             }
                         }
                         None => match Self::arbiter_key(def, oc.target.as_ref(), &row, &reported) {
                             Some(p) => p,
-                            None => return Err(Self::write_error(table, def, err)),
+                            None => return Err(self.write_error(table, def, err, Some(&row))),
                         },
                     };
                     let probe = match &index_filter {
@@ -29733,7 +29733,7 @@ impl PgHandler {
                     let Some(bytes) = existing.first() else {
                         // Nothing holds the ARBITER key, so the duplicate was on a
                         // different constraint: PostgreSQL raises it.
-                        return Err(Self::write_error(table, def, err));
+                        return Err(self.write_error(table, def, err, Some(&row)));
                     };
                     decode_doc(bytes).map_err(|e| Self::storage_err("could not decode a row", e))?
                 }
@@ -30189,7 +30189,16 @@ impl PgHandler {
     /// ERROR:  duplicate key value violates unique constraint "dupt_pkey"
     /// DETAIL:  Key (id)=(1) already exists.
     /// ```
-    fn write_error(table: &str, def: &TableDef, err: &Document) -> PgWireError {
+    ///
+    /// `row` is the row refused, where the caller has it: its key is shown as
+    /// written, which the stored key may not be (RP-1340).
+    fn write_error(
+        &self,
+        table: &str,
+        def: &TableDef,
+        err: &Document,
+        row: Option<&Document>,
+    ) -> PgWireError {
         let msg = err.get_str("errmsg").unwrap_or_default();
         if err.get_i32("code").unwrap_or(0) == 11000 || msg.starts_with("E11000") {
             let empty = Document::new();
@@ -30201,9 +30210,118 @@ impl PgHandler {
                 .split_once(" index: ")
                 .and_then(|(_, rest)| rest.split_once(" dup key"))
                 .map(|(name, _)| name);
-            return Self::unique_violation(table, def, key_pattern, key_value, index);
+            return self.unique_violation(table, def, key_pattern, key_value, index, row);
         }
         Self::storage_err("could not insert", msg)
+    }
+
+    /// The values of a violated key as `BuildIndexValueDescription` shows
+    /// them: `row`'s, as it was written. The storage index's own key
+    /// (`key_value`) is what is compared, so an unsized `bpchar` in it has
+    /// lost its trailing blanks (RP-1340); it is shown only where there is no
+    /// row, or the key is the value itself. A `char(n)` is padded to its
+    /// width, as `bpcharout` prints it, and a NULL is `null`.
+    fn shown_key(
+        &self,
+        def: &TableDef,
+        key_pattern: &Document,
+        key_value: &Document,
+        row: Option<&Document>,
+    ) -> PgWireResult<String> {
+        let show = |column: Option<&Column>, v: Option<&Bson>| match v {
+            None | Some(Bson::Null) => "null".to_string(),
+            Some(Bson::String(v)) => match column {
+                Some(c) if c.pg_type == "bpchar" && c.typmod > 4 => {
+                    format!("{v:<width$}", width = (c.typmod - 4) as usize)
+                }
+                _ => v.clone(),
+            },
+            Some(v) => secantus_pgplan::value_text(v),
+        };
+        let mut shown = Vec::with_capacity(key_pattern.len());
+        for f in key_pattern.keys() {
+            if expr_index::field_index(f).is_some() {
+                // A partition's rows, and its indexes, are its root's.
+                let root = self.partition_root(def);
+                let written = match row {
+                    Some(row) => self.expr_key_as_written(&root, f, row)?,
+                    None => None,
+                };
+                match (written, key_value.get(f)) {
+                    (Some(values), _) => shown.extend(values.iter().map(|v| show(None, Some(v)))),
+                    (None, Some(Bson::Document(d))) => {
+                        shown.extend(d.values().map(|v| show(None, Some(v))));
+                    }
+                    (None, v) => shown.push(show(None, v)),
+                }
+                continue;
+            }
+            // A written-`bpchar` key is `_id`, trimmed, its value as written
+            // under the column's own name (RP-693).
+            let column = def
+                .columns
+                .iter()
+                .find(|c| &c.field() == f || (f == "_id" && c.is_written_bpchar_key()));
+            let written = column
+                .filter(|c| c.is_written_bpchar_key())
+                .and_then(|c| row.and_then(|row| row.get(&c.name)));
+            shown.push(show(column, written.or_else(|| key_value.get(f))));
+        }
+        Ok(shown.join(", "))
+    }
+
+    /// `errtableconstraint`'s fields. A temp or schema-qualified table's key
+    /// carries its schema, as its constraints' names do: the table and
+    /// constraint fields name each alone, the schema field the namespace
+    /// (RP-1564). Only that schema is taken off a constraint's name, which
+    /// may hold a dot of its own (`t_dot.s_key`).
+    fn set_constraint_fields(info: &mut ErrorInfo, table: &str, def: &TableDef, name: &str) {
+        let (schema, bare) = if def.temp {
+            let bare = table.split_once('.').map_or(table, |(_, n)| n);
+            (Self::schema_of(def), bare.to_string())
+        } else {
+            secantus_pgplan::schemas::split_key(table)
+        };
+        let own = name
+            .strip_prefix(schema.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(name);
+        info.constraint = Some(own.to_string());
+        info.schema = Some(schema);
+        info.table = Some(bare);
+    }
+
+    /// The DETAIL of an exclusion violation, with the existing key read from
+    /// the row that holds it: equal keys need not print alike (`k` and
+    /// `k  ` in a `bpchar`, 1.0 and 1.00; RP-1340). When this transaction
+    /// cannot see that row, the DETAIL shows neither key, as
+    /// `check_exclusion_or_unique_constraint` does when it has no
+    /// description of one.
+    fn exclusion_detail(
+        &self,
+        def: &TableDef,
+        cols: &str,
+        shown: &str,
+        key_pattern: &Document,
+        key_value: &Document,
+    ) -> PgWireResult<String> {
+        let held: Document = key_pattern
+            .keys()
+            .filter_map(|f| Some((f.clone(), bson::bson!({ "$eq": key_value.get(f)?.clone() }))))
+            .collect();
+        let root = self.partition_root(def);
+        let found = self
+            .storage
+            .find_matching(self.db(), &root.name, &held)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        let Some(raw) = found.first() else {
+            return Ok("Key conflicts with existing key.".to_string());
+        };
+        let holder = decode_doc(raw).map_err(|e| Self::storage_err("could not decode a row", e))?;
+        let existing = self.shown_key(def, key_pattern, &holder, Some(&holder))?;
+        Ok(format!(
+            "Key ({cols})=({shown}) conflicts with existing key ({cols})=({existing})."
+        ))
     }
 
     /// PostgreSQL's 23505 for a violation of ANY unique constraint.
@@ -30222,24 +30340,21 @@ impl PgHandler {
     ///
     /// and for a multi-column one, `Key (a, b)=(1, 2) already exists.`
     fn unique_violation(
+        &self,
         table: &str,
         def: &TableDef,
         key_pattern: &Document,
         key_value: &Document,
         index: Option<&str>,
+        row: Option<&Document>,
     ) -> PgWireError {
         // An expression index's hidden field: its index name and key SQL,
         // with the computed value (`Key (lower(t))=(x) already exists.`).
         if let [field] = key_pattern.keys().collect::<Vec<_>>().as_slice() {
             if let Some((name, keys)) = expr_index::field_index(field) {
-                let shown = match key_value.get(field.as_str()) {
-                    Some(Bson::Document(d)) => d
-                        .values()
-                        .map(secantus_pgplan::value_text)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    Some(v) => secantus_pgplan::value_text(v),
-                    None => String::new(),
+                let shown = match self.shown_key(def, key_pattern, key_value, row) {
+                    Ok(shown) => shown,
+                    Err(e) => return e,
                 };
                 // An all-`=` EXCLUDE over a column keyed through an
                 // expression index (an unsized `bpchar`, RP-693) is reported
@@ -30262,18 +30377,16 @@ impl PgHandler {
                         format!("duplicate key value violates unique constraint \"{name}\""),
                     )
                 };
-                let keys = error_key_columns(&keys);
+                let cols = error_key_columns(&keys).join(", ");
                 info.detail = Some(if exclusion {
-                    format!(
-                        "Key ({cols})=({shown}) conflicts with existing key ({cols})=({shown}).",
-                        cols = keys.join(", ")
-                    )
+                    match self.exclusion_detail(def, &cols, &shown, key_pattern, key_value) {
+                        Ok(detail) => detail,
+                        Err(e) => return e,
+                    }
                 } else {
-                    format!("Key ({})=({shown}) already exists.", keys.join(", "))
+                    format!("Key ({cols})=({shown}) already exists.")
                 });
-                info.schema = Some(Self::schema_of(def));
-                info.table = Some(table.split_once('.').map_or(table, |(_, n)| n).to_string());
-                info.constraint = Some(name);
+                Self::set_constraint_fields(&mut info, table, def, &name);
                 return PgWireError::UserError(Box::new(info));
             }
         }
@@ -30292,7 +30405,7 @@ impl PgHandler {
                 pattern.insert(c.field(), 1_i32);
                 value.insert(c.field(), id.get(&c.name).cloned().unwrap_or(Bson::Null));
             }
-            let mut info = Self::unique_violation(table, def, &pattern, &value, None);
+            let mut info = self.unique_violation(table, def, &pattern, &value, None, None);
             if let PgWireError::UserError(i) = &mut info {
                 let name = pk_constraint_name(def);
                 i.message = format!("duplicate key value violates unique constraint \"{name}\"");
@@ -30328,17 +30441,10 @@ impl PgHandler {
                 .map(|u| u.name.clone())
                 .unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")))
         };
-        let values: Vec<String> = key_pattern
-            .keys()
-            .map(|f| match key_value.get(f) {
-                Some(Bson::String(v)) => v.clone(),
-                Some(b) if secantus_pgplan::is_numeric(b) => {
-                    secantus_pgplan::numeric_text(b).unwrap_or_default()
-                }
-                Some(Bson::Null) | None => "null".to_string(),
-                Some(b) => b.to_string().trim_matches('"').to_string(),
-            })
-            .collect();
+        let shown = match self.shown_key(def, key_pattern, key_value, row) {
+            Ok(shown) => shown,
+            Err(e) => return e,
+        };
         // An all-`=` EXCLUDE is enforced by the same unique index, but it is
         // reported as the exclusion constraint it is (23P01).
         let exclusion = def
@@ -30359,18 +30465,14 @@ impl PgHandler {
             )
         };
         if !columns.is_empty() {
+            let cols = columns.join(", ");
             info.detail = Some(if exclusion {
-                format!(
-                    "Key ({cols})=({vals}) conflicts with existing key ({cols})=({vals}).",
-                    cols = columns.join(", "),
-                    vals = values.join(", ")
-                )
+                match self.exclusion_detail(def, &cols, &shown, key_pattern, key_value) {
+                    Ok(detail) => detail,
+                    Err(e) => return e,
+                }
             } else {
-                format!(
-                    "Key ({})=({}) already exists.",
-                    columns.join(", "),
-                    values.join(", ")
-                )
+                format!("Key ({cols})=({shown}) already exists.")
             });
         }
         // pgwire 0.39 added the protocol's schema/table/column/constraint
@@ -30378,19 +30480,7 @@ impl PgHandler {
         // recorded limitation). Real PostgreSQL sends them on a 23505, and
         // pgjdbc surfaces them as
         // `PSQLException.getServerErrorMessage().getConstraint()`.
-        // A temp table's key carries its `pg_temp_N` schema: the table field
-        // names the relation alone, the schema field the namespace.
-        match table.split_once('.') {
-            Some((schema, bare)) => {
-                info.table = Some(bare.to_string());
-                info.schema = Some(schema.to_string());
-            }
-            None => {
-                info.table = Some(table.to_string());
-                info.schema = Some("public".to_string());
-            }
-        }
-        info.constraint = Some(name);
+        Self::set_constraint_fields(&mut info, table, def, &name);
         // `column` stays UNSET: PostgreSQL identifies the offending column
         // through the constraint on a 23505, not through this field
         // (probed 14 -- it sends None). Populating it looked more helpful
@@ -46466,10 +46556,11 @@ impl PgHandler {
                 if let Some(dup) =
                     self.wide_numeric_pk_conflict(&ins.table, &def, &ins.rows, &[])?
                 {
-                    return Err(Self::write_error(
+                    return Err(self.write_error(
                         &ins.table,
                         &def,
                         &bson::doc! { "code": 11000, "keyPattern": { "_id": 1 }, "keyValue": { "_id": dup } },
+                        None,
                     ));
                 }
                 self.check_foreign_keys(&def, &ins.rows)?;
@@ -46490,11 +46581,14 @@ impl PgHandler {
                     // need not decode what was just encoded (RP-014). The rows
                     // are moved there when nothing reads them after: no
                     // RETURNING, no AFTER trigger, and a duplicate's error
-                    // needs neither its row for SSI nor its partition.
+                    // needs its row neither for SSI, nor its partition, nor
+                    // a key stored otherwise than as written (RP-1340).
                     let keep_rows = ins.returning.is_some()
                         || triggered
                         || partition::is_partitioned(&def)
-                        || self.ssi_tracking();
+                        || self.ssi_tracking()
+                        || def.has_bpchar_key()
+                        || self.has_expr_index(&def)?;
                     let docs = if keep_rows {
                         self.stored_rows(&ins.table, &ins.rows)?
                     } else {
@@ -46505,13 +46599,14 @@ impl PgHandler {
                         .insert_documents(self.db(), &ins.table, docs, true)
                         .map_err(|e| Self::storage_err("could not insert", e))?;
                     if let Some(first) = errors.first() {
+                        let at = first.get_i32("index").unwrap_or(0).max(0) as usize;
+                        let row = ins.rows.get(at);
                         if first.get_i32("code").unwrap_or(0) == 11000 {
-                            let at = first.get_i32("index").unwrap_or(0).max(0) as usize;
-                            if let Some(row) = ins.rows.get(at) {
+                            if let Some(row) = row {
                                 self.ssi_duplicate(&ins.table, row)?;
                             }
                         }
-                        let err = Self::write_error(&ins.table, &def, first);
+                        let err = self.write_error(&ins.table, &def, first, row);
                         return Err(self.relabel_partition_error(&def, &ins.rows, err));
                     }
                     debug_assert_eq!(written, n);
@@ -53828,10 +53923,11 @@ impl PgHandler {
                         if let Some(dup) =
                             self.wide_numeric_pk_conflict(&upd.table, def, &new_rows, &replacing)?
                         {
-                            return Err(Self::write_error(
+                            return Err(self.write_error(
                                 &upd.table,
                                 def,
                                 &bson::doc! { "code": 11000, "keyPattern": { "_id": 1 }, "keyValue": { "_id": dup } },
+                                None,
                             ));
                         }
                     }
@@ -54221,7 +54317,7 @@ impl PgHandler {
         // are read before the update.
         let versioned = def.is_some() && !table.starts_with("__");
         if !has_expr && !versioned {
-            return self.update_rows_raw(table, filter, set, unset);
+            return self.update_rows_raw(table, filter, set, unset, None);
         }
         // In the order the UPDATE's scan reads them -- a sequential one in
         // heap order, an index one in the index's -- which is the order
@@ -54238,7 +54334,7 @@ impl PgHandler {
                 Some((d.get("_id").cloned()?, d))
             })
             .collect();
-        let matched = self.update_rows_raw(table, filter, set, unset)?;
+        let matched = self.update_rows_raw(table, filter, set, unset, None)?;
         if before.is_empty() {
             return Ok(matched);
         }
@@ -54307,13 +54403,15 @@ impl PgHandler {
         Ok(())
     }
 
-    /// `update_rows` without the expression index upkeep.
+    /// `update_rows` without the expression index upkeep. `row` is the one
+    /// row written, when the caller has it, for a duplicate's DETAIL.
     pub(crate) fn update_rows_raw(
         &self,
         table: &str,
         filter: &Document,
         set: &Document,
         unset: &[String],
+        row: Option<&Document>,
     ) -> PgWireResult<usize> {
         let literal = set
             .keys()
@@ -54387,12 +54485,13 @@ impl PgHandler {
             // persona leaking through the PostgreSQL one, with no SQLSTATE
             // a client could branch on.
             secantus_storage::StorageError::DuplicateKey(c) => match self.lookup(table) {
-                Some(def) => Self::unique_violation(
+                Some(def) => self.unique_violation(
                     table,
                     &def,
                     &c.key_pattern,
                     &c.key_value,
                     Some(c.index.as_str()),
+                    row,
                 ),
                 None => Self::storage_err("could not update", e),
             },
@@ -54690,7 +54789,7 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("could not read", e))?
                 .is_empty();
             if added.contains(&key(&id)) || (stored && !removed.contains(&key(&id))) {
-                return Err(Self::write_error(
+                return Err(self.write_error(
                     table,
                     def,
                     &bson::doc! {
@@ -54698,6 +54797,7 @@ impl PgHandler {
                         "keyPattern": { "_id": 1 },
                         "keyValue": { "_id": id },
                     },
+                    Some(new),
                 ));
             }
             added.insert(key(&id));
@@ -54739,7 +54839,7 @@ impl PgHandler {
                 let bytes =
                     encode_doc(old).map_err(|e| Self::storage_err("could not encode a row", e))?;
                 self.insert_checked(table, vec![bytes], "could not restore a row")?;
-                return Err(Self::write_error(table, def, first));
+                return Err(self.write_error(table, def, first, Some(new)));
             }
         }
         Ok(rekeys.len())
@@ -63053,7 +63153,7 @@ impl PgHandler {
                         .map_err(|e| with_where_context(e, row_context(line)))?;
                 }
                 if check_only {
-                    return Ok((0, Vec::new(), Vec::new()));
+                    return Ok(0);
                 }
                 self.check_expression_unique(&def, &rows, &[])?;
                 self.check_partition_unique(&def, &rows, &[])?;
@@ -63067,7 +63167,7 @@ impl PgHandler {
                         stash.extend(rows.iter().cloned());
                     }
                 }
-                let mut out = (0, Vec::new());
+                let mut written_now = 0;
                 if !rows.is_empty() {
                     let (table, _, mut rows) = self.copy_target(&def, rows.clone())?;
                     self.stamp_inserted(&table, &def, &mut rows)?;
@@ -63077,12 +63177,29 @@ impl PgHandler {
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| Self::storage_err("could not encode a COPY row", e))?;
                     let docs = self.with_expr_fields(&table, docs)?;
-                    out = self
+                    let (n, errors) = self
                         .storage
                         .insert(self.db(), &table, docs, true)
                         .map_err(|e| Self::storage_err("could not insert COPY rows", e))?;
+                    if let Some(first) = errors.first() {
+                        // The row the storage refused, by its place in the
+                        // batch. Reported here, inside the transaction: an
+                        // exclusion's DETAIL reads the row holding the key,
+                        // which this COPY may have written (RP-1340).
+                        let at = first
+                            .get("index")
+                            .and_then(bson_i64)
+                            .and_then(|i| usize::try_from(i).ok());
+                        let row = at.and_then(|i| rows.get(i));
+                        let e = self.write_error(&state.table, &def, first, row);
+                        return Err(match at.and_then(|i| kept_lines.get(i)) {
+                            Some(line) => with_where_context(e, flush_context(line)),
+                            None => e,
+                        });
+                    }
+                    written_now = n;
                 }
-                if triggered && out.1.is_empty() {
+                if triggered {
                     if last {
                         after_rows.extend(rows);
                         self.after_insert_rows(&def, &after_rows)?;
@@ -63091,13 +63208,13 @@ impl PgHandler {
                         after_stash.extend(rows);
                     }
                 }
-                Ok((out.0, out.1, kept_lines))
+                Ok(written_now)
             };
             let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
             // Outside a block the COPY is its own transaction, held across
             // its CopyData messages and committed at CopyDone: a row refused
             // midway leaves none of the rows before it loaded.
-            let (_, errors, inserted_lines) = match guard.as_mut() {
+            match guard.as_mut() {
                 Some(handle) => self
                     .storage
                     .with_user_transaction(self.with_isolation(handle)?, load)
@@ -63113,19 +63230,6 @@ impl PgHandler {
                 }
             };
             drop(guard);
-            if let Some(first) = errors.first() {
-                let e = Self::write_error(&state.table, &def, first);
-                // The row the storage refused, by its place in the batch.
-                let line = first
-                    .get("index")
-                    .and_then(bson_i64)
-                    .and_then(|i| usize::try_from(i).ok())
-                    .and_then(|i| inserted_lines.get(i));
-                return Err(match line {
-                    Some(line) => with_where_context(e, flush_context(line)),
-                    None => e,
-                });
-            }
             state.fk_rows.extend(stash);
             state.after_rows.extend(after_stash);
         }

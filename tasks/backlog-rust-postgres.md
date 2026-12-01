@@ -3344,19 +3344,6 @@ test is in `tests/backlog/test_rp_found_rp693.py`.
 Measured on PostgreSQL 15.20 (port 5415) and the Rust server over the
 same statements. The gap tests are in `tests/backlog/test_rp_found_rp693.py`.
 
-- [ ] **OPEN -- a unique violation's DETAIL shows the key trimmed, not the
-      new row's value as written.** Over an unsized `bpchar` holding `'k'`,
-      inserting `'k  '` into a UNIQUE column, a PRIMARY KEY or an all-`=`
-      EXCLUDE is refused rightly, but 15.20's DETAIL is `Key (a)=(k  )
-      already exists.` (the EXCLUDE's `Key (a)=(k  ) conflicts with
-      existing key (a)=(k).`), and here `Key (a)=(k)`: the message is
-      built from the storage index's key, which is trimmed
-      (`unique_violation`), not from the row the statement wrote. The fix
-      carries the attempted row's value into the report. Only the DETAIL
-      differs: the refusal and its SQLSTATE are right.
-      Verify: tests/backlog/test_rp_found_rp693.py::test_a_unique_violation_shows_the_new_value_as_written
-      Backlog-ID: RP-1340
-
 - [ ] **OPEN -- a member of a composite PRIMARY KEY over an unsized
       `bpchar` loses its blanks.** `create table c (a bpchar, b bpchar,
       primary key (a, b))`, then `insert into c values ('k', 'a ')`:
@@ -3368,10 +3355,81 @@ same statements. The gap tests are in `tests/backlog/test_rp_found_rp693.py`.
       the written-key layout for a composite: the members in their own
       fields as written, `_id` derived from them trimmed
       (`TableDef::derive_bpchar_keys`), as RP-693 step 1 did for one
-      column. Only the stored value differs: keys and comparisons are
-      right.
+      column. A 23505's DETAIL shows the trimmed member for the same reason
+      (`Key (a, b)=(k, a)`, 15.20 `(k  , a)`): the row is trimmed before it
+      is written, so `shown_key` (RP-1340) has no value as written to show,
+      and will need to read the new fields. Keys and comparisons are right.
       Verify: tests/backlog/test_rp_found_rp693.py::test_a_composite_key_member_keeps_its_blanks
       Backlog-ID: RP-1341
+
+## Found while working RP-1340 (2026-12-01)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
+Rust server over the same statements. The gap tests are in
+`tests/backlog/test_rp_found_rp1340.py`.
+
+- [ ] **A UNIQUE over an array column refuses rows that only share an
+      element.** With `a int[] unique` holding `{1,2}`, inserting `{1,3}`
+      is 23505 here and accepted on 15.20; so are an all-`=` EXCLUDE
+      (23P01), a UNIQUE over `(a, b)`, `text[]`, and `create unique index`
+      over rows already holding both (`Key (a)=(1) is duplicated.`). A
+      PRIMARY KEY is right. The constraint is a plain storage unique index,
+      which is MULTIKEY over an array as `mongod`'s is: one key per element,
+      where `array_eq` / `array_cmp` compare the whole value. The fix keys
+      the whole array: the hidden expression field `unique_needs_expression`
+      gives an unsized `bpchar` would be multikey too unless it wraps the
+      array. The DETAIL shows one element (`Key (a)=(1)`) for the same
+      reason.
+      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_array_compares_the_whole_value
+      Backlog-ID: RP-1556
+
+- [ ] **A UNIQUE admits equal intervals and equal wide numerics that are
+      stored differently.** `'1 day'` then `'24:00'` in an `interval`
+      UNIQUE, PRIMARY KEY or all-`=` EXCLUDE is 23505 (23P01) on 15.20 and
+      accepted here: the stored `{mon, day, us}` documents differ where
+      `interval_eq` compares the span. So are `1e41::numeric` and the same
+      value at `numeric(60,2)` in a UNIQUE or an EXCLUDE, since a numeric
+      too wide for Decimal128 is stored by its text; a PRIMARY KEY catches
+      that one (`wide_numeric_pk_conflict`). Duplicates are stored. The fix
+      keys each by its comparison value.
+      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_intervals, tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_wide_numerics
+      Backlog-ID: RP-1557
+
+- [ ] **A partition's 23505 names the root's constraint from COPY and
+      UPDATE.** Over `t` partitioned with a UNIQUE `(a, b)` and leaf `t1`,
+      a duplicate from `COPY t`, `COPY t1` or `UPDATE t1` names
+      `t1_a_b_key` on 15.20 and `t_a_b_key` here. INSERT is relabelled
+      (`relabel_partition_error`); these paths do not call it.
+      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_partitions_violation_names_the_leafs_constraint
+      Backlog-ID: RP-1558
+
+- [ ] **A 23505 from MERGE, PL/pgSQL or an index build has no schema, table
+      or constraint field.** 15.20 sends `public`, `t` and `t_a_key` from a
+      MERGE and a `DO` block, and the index's name from `create unique
+      index` (plain or over an expression), `add unique` and `add primary
+      key`; here all three fields are missing. `PlError` carries none of
+      them, so a SQL error crossing it (and `merge_rows`, which runs its
+      writes through it) loses them; the index builds' `could not create
+      unique index` errors never set them (`errtableconstraint`).
+      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_violation_through_merge_or_plpgsql_keeps_its_fields, tests/backlog/test_rp_found_rp1340.py::test_an_index_builds_violation_names_its_index
+      Backlog-ID: RP-1559
+
+- [ ] **A unique violation prints an expression key unpretty.** Over a
+      unique index on `((a::bpchar))`, 15.20's DETAIL is
+      `Key ((a::bpchar))=(k) already exists.` and here
+      `Key (((a)::bpchar))=(k)`: `BuildIndexValueDescription` prints the
+      keys with `pg_get_indexdef_columns(indexrelid, true)`, the pretty
+      form, and `sqlKeys` holds `pg_get_indexdef`'s.
+      Verify: tests/backlog/test_rp_found_rp1340.py::test_an_expression_key_is_printed_pretty
+      Backlog-ID: RP-1560
+
+- [ ] **CREATE TABLE (LIKE) finds no table outside `public`.** With
+      `create schema s1; set search_path to s1` and `p` there, `create
+      table l (like p)` and `(like s1.p)` are 42P01 `relation "p" does not
+      exist`; 15.20 runs both. An INSERT resolves both spellings. MERGE has
+      the same answer (RP-1460), perhaps from the same cause (not traced).
+      Verify: tests/backlog/test_rp_found_rp1340.py::test_like_resolves_a_schema
+      Backlog-ID: RP-1563
 
 ## Found while working RP-1070 (2026-11-29)
 
@@ -4036,8 +4094,11 @@ gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
       partition of relation`'s detail too. PostgreSQL calls each type's
       output function (`ExecBuildSlotValueDescription`,
       `ExecBuildSlotPartitionKeyDescription`); `failing_row_detail` and
-      `check_partition_route` call `value_text`.
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_failing_rows_detail_uses_the_types_output
+      `check_partition_route` call `value_text`. A violated key's DETAIL
+      does the same (`BuildIndexValueDescription`, here `shown_key`): a
+      `bool` is `true` for `t`, a `timestamptz` has no zone, an `inet` shows
+      its `/32` (a key's `char(n)` is padded, RP-1562).
+      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_failing_rows_detail_uses_the_types_output, tests/backlog/test_rp_found_rp1340.py::test_a_violated_key_uses_the_types_output
       Backlog-ID: RP-1438
 
 ## Found while working RP-1054 (2026-11-25)

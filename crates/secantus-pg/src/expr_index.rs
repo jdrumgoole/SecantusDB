@@ -103,6 +103,40 @@ impl ExprIndex {
 }
 
 impl PgHandler {
+    /// Whether `table` has an expression index, without planning it.
+    pub(crate) fn has_expr_index(&self, def: &TableDef) -> PgWireResult<bool> {
+        Ok(self
+            .storage
+            .list_indexes_shared(self.db(), &def.name)
+            .map_err(|e| Self::storage_err("could not list the indexes", e))?
+            .iter()
+            .any(|ix| Self::index_expressions(ix).is_some()))
+    }
+
+    /// `row`'s key in the expression index that `field` holds, as an error
+    /// shows it: the values `FormIndexDatum` computes, a `bpchar` keeping the
+    /// trailing blanks its stored key drops (RP-1340). `None` when no index
+    /// of `def` has that field.
+    pub(crate) fn expr_key_as_written(
+        &self,
+        def: &TableDef,
+        field: &str,
+        row: &Document,
+    ) -> PgWireResult<Option<Vec<Bson>>> {
+        self.expr_indexes(def)?
+            .iter()
+            .find(|ix| ix.field == field)
+            .map(|ix| {
+                ix.exprs
+                    .iter()
+                    .map(|e| {
+                        secantus_pgplan::apply_row_expr(e, row).map_err(|e| PgHandler::err(&e))
+                    })
+                    .collect()
+            })
+            .transpose()
+    }
+
     /// `table`'s expression indexes, planned.
     pub(crate) fn expr_indexes(&self, def: &TableDef) -> PgWireResult<Vec<ExprIndex>> {
         let indexes = self
@@ -321,6 +355,7 @@ impl PgHandler {
                 &bson::doc! { "_id": { "$eq": id.clone() } },
                 &set,
                 &unset,
+                Some(&new),
             )?;
         }
         Ok(())
@@ -353,6 +388,7 @@ impl PgHandler {
             &bson::doc! { field: { "$exists": true } },
             &Document::new(),
             &[field.to_string()],
+            None,
         )
         .map(|_| ())
     }
