@@ -10139,7 +10139,10 @@ impl PgHandler {
     /// index on a key or a WHERE column is not modelled: an index holding
     /// a key not first, partial, not a B-tree, with INCLUDE columns or
     /// descending; a heap with all-visible pages; a WHERE quals of which
-    /// two indexes serve, or one an index on a join key serves.
+    /// two indexes serve, or one an index on a join key serves. An analysed
+    /// table only where `measured` (RP-1099), with no WHERE: its distinct
+    /// counts and its indexes' correlations then those ANALYZE measured,
+    /// `None` where one a path reads was not.
     pub(crate) fn limit_base_paths(
         &self,
         table: &str,
@@ -10147,6 +10150,7 @@ impl PgHandler {
         columns: &[(String, String)],
         keys: &[(usize, String, u32, f64, secantus_pgplan::joincost::MemoKey)],
         order_col: Option<(usize, String)>,
+        measured: bool,
     ) -> Option<Vec<(secantus_pgplan::joincost::InPath, Option<String>, bool)>> {
         let planned = self.planner_filter(table, filter);
         let filter: &Document = &planned;
@@ -10157,7 +10161,8 @@ impl PgHandler {
             .count_matching(self.db(), table, &Document::new(), None)
             .ok()?;
         let pt = self.planner_table(table, count)?;
-        if pt.analyzed.is_some() || pt.allvisfrac > 0.0 {
+        let analysed = pt.analyzed.is_some();
+        if (analysed && (!measured || !filter.is_empty())) || pt.allvisfrac > 0.0 {
             return None;
         }
         let key_fields: Vec<String> = keys
@@ -10265,8 +10270,29 @@ impl PgHandler {
                 return None;
             }
         }
+        // Over an analysed table, the distinct counts and correlations
+        // ANALYZE measured of every column a path reads in order.
+        let mut measured_nd: HashMap<String, f64> = HashMap::new();
+        if let Some(stats) = &pt.analyzed {
+            let correlations = self.stats_correlations(&pt.def, stats);
+            for ix in &mut indexes {
+                let read =
+                    key_fields.contains(&ix.field) || order_field.as_ref() == Some(&ix.field);
+                if !read {
+                    continue;
+                }
+                let c = correlations.get(&ix.field).copied().flatten()?;
+                ix.correlation = Some(if ix.columns.len() > 1 { c * 0.75 } else { c });
+                if !measured_nd.contains_key(&ix.field) {
+                    let nd = self.analysed_ndistinct(table, &ix.field)?;
+                    measured_nd.insert(ix.field.clone(), nd);
+                }
+            }
+        }
         let column_nd = |f: &str| {
-            if pt.unique.iter().any(|u| u == f) {
+            if let Some(nd) = measured_nd.get(f) {
+                *nd
+            } else if pt.unique.iter().any(|u| u == f) {
                 pt.tuples
             } else if pt
                 .def

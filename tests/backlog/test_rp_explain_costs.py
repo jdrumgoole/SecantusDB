@@ -2874,10 +2874,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on PostgreSQL 15.20 (2026-11-25, a private cluster; found
-    # while working RP-966): the merge in the ORDER BY's order beats a
-    # bounded Sort over the hash join under a LIMIT.
+    # while working RP-966): the merge in the ORDER BY's order beat a
+    # bounded Sort over the hash join under a LIMIT, which the LIMIT's
+    # search plans over analysed tables since RP-1099.
     "an order by under a limit over a join is a merge join": (
-        "RP-1099",
+        "RP-1099:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a order by k.a limit 10",
         [
@@ -2888,6 +2889,80 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Sort",
             "              Sort Key: e.a",
             "              ->  Seq Scan on e",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (2026-12-02, a private cluster): the
+    # LIMIT's search over two analysed tables, priced from their statistics
+    # (`eqjoinsel`, `mergejoinscansel`, `stawidth`, the index's measured
+    # correlation) (RP-1099).
+    "an order by under a limit over analysed tables is a priced merge join": (
+        "RP-1099:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a order by k.a limit 10",
+        [
+            "Limit  (cost=65.10..65.71 rows=10 width=10)",
+            "  ->  Merge Join  (cost=65.10..125.60 rows=1000 width=10)",
+            "        Merge Cond: (k.a = e.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: e.a",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a descending order by under a limit over analysed tables scans backward": (
+        "RP-1099:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a order by k.a desc limit 10",
+        [
+            "Limit  (cost=65.10..65.71 rows=10 width=10)",
+            "  ->  Merge Join  (cost=65.10..125.60 rows=1000 width=10)",
+            "        Merge Cond: (k.a = e.a)",
+            "        ->  Index Scan Backward using k_pkey on k"
+            "  (cost=0.28..43.27 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: e.a DESC",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an analysed self join under a limit merges two index scans": (
+        "RP-1099:fixed",
+        _ANALYSED,
+        "explain select k.b, k2.b from k join k k2 on k.a = k2.a order by k.a limit 10",
+        [
+            "Limit  (cost=0.55..1.56 rows=10 width=10)",
+            "  ->  Merge Join  (cost=0.55..101.55 rows=1000 width=10)",
+            "        Merge Cond: (k.a = k2.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "        ->  Index Scan using k_pkey on k k2  (cost=0.28..43.27 rows=1000 width=7)",
+        ],
+    ),
+    "an analysed left join under a limit is a merge left join": (
+        "RP-1099:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from k left join e on e.a = k.a order by k.a limit 10",
+        [
+            "Limit  (cost=65.10..65.71 rows=10 width=10)",
+            "  ->  Merge Left Join  (cost=65.10..125.60 rows=1000 width=10)",
+            "        Merge Cond: (k.a = e.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: e.a",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an analysed join under a limit with an offset sorts the hash join": (
+        "RP-1099:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a order by k.a limit 3 offset 2",
+        [
+            "Limit  (cost=61.75..61.76 rows=3 width=10)",
+            "  ->  Sort  (cost=61.75..64.25 rows=1000 width=10)",
+            "        Sort Key: k.a",
+            "        ->  Hash Join  (cost=27.50..45.14 rows=1000 width=10)",
+            "              Hash Cond: (e.a = k.a)",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "              ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "                    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on PostgreSQL 15.20 (2026-11-25, a private cluster; found

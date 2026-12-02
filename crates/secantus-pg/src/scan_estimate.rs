@@ -5917,6 +5917,28 @@ impl PgHandler {
         stats.map_or(0.005, |s| f64::from(s.null_frac))
     }
 
+    /// The widths of `fields` of user table `table` as a scan of it reads
+    /// them once ANALYZE measured it (`stawidth`; a column it did not
+    /// measure, its type's): `None` for a table never analysed (RP-1099).
+    pub(crate) fn analysed_field_widths(&self, table: &str, fields: &[String]) -> Option<Vec<i64>> {
+        let count = self
+            .storage
+            .count_matching(self.db(), table, &Document::new(), None)
+            .ok()?;
+        let pt = self.planner_table(table, count)?;
+        let stats = pt.analyzed.as_ref()?;
+        fields
+            .iter()
+            .map(|f| output_width(&pt.def, Some(stats), std::slice::from_ref(f)))
+            .collect()
+    }
+
+    /// `get_variable_numdistinct` of column `field` of analysed user table
+    /// `table` ([`Self::analysed_key`]): `None` where it was not measured.
+    pub(crate) fn analysed_ndistinct(&self, table: &str, field: &str) -> Option<f64> {
+        Some(self.analysed_key(table, field)?.ndistinct)
+    }
+
     fn analysed_key(&self, table: &str, field: &str) -> Option<AnalysedKey> {
         let count = self
             .storage
