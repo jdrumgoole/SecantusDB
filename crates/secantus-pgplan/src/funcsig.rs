@@ -1052,6 +1052,38 @@ pub(crate) fn selected_result_type(name: &str, args: &[String]) -> Option<String
     }
 }
 
+/// The declared parameter types and the result type of the one overload
+/// a call of `name` over `args` resolves to (`unknown` for an untyped
+/// literal): [`select_candidates`]' pick when every argument is typed,
+/// else `func_select_candidate`'s reading of the unknown positions. `None`
+/// for a variadic, polymorphic or set-returning overload, or when the
+/// choice is not settled here (RP-423: the overload whose `procost` a
+/// scan's qual is charged).
+pub(crate) fn call_overload(name: &str, args: &[String]) -> Option<(Vec<String>, String)> {
+    let s: &Sig = if args.iter().any(|a| a == "unknown") {
+        resolved_sig(name, args)?
+    } else {
+        match select_candidates(name, args)?.as_slice() {
+            [s] => s,
+            _ => return None,
+        }
+    };
+    if s.variadic
+        || s.retset
+        || s.ret.starts_with("any")
+        || s.args.iter().any(|p| {
+            p.starts_with("any") || matches!(p.as_str(), "record" | "internal" | "cstring")
+        })
+        || matches!(
+            s.ret.as_str(),
+            "record" | "void" | "internal" | "trigger" | "unknown"
+        )
+    {
+        return None;
+    }
+    Some((s.args.clone(), s.ret.clone()))
+}
+
 /// The result type of a call with no arguments, where exactly one
 /// overload takes none and returns one concrete, non-set type
 /// (`getdatabaseencoding()` is `name`).

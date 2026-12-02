@@ -8350,15 +8350,19 @@ fn a_cast_of_a_column_is_an_expression_with_its_functions_cost() {
     // A folded constant cast on the other side costs nothing.
     let q = scan_expr_quals("select * from t where n::int2 = 5::int2").expect("priced");
     assert_eq!((q[0].op, q[0].operators), (colstats::Op::Eq, 2));
+    // A cast of an expression is its operators and the cast (RP-423):
+    // `(n + 1)::text <> '5'` is `cost=0.00..25.00` over 1,000 rows of five
+    // pages on PostgreSQL 15.20, four operators a row.
+    let q = scan_expr_quals("select * from t where (n + 1)::text <> '5'").expect("priced");
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Ne, 4));
     // Not priced as an expression: a binary-coercible cast (a RelabelType
-    // stripped before planning, RP-912, so a column qual), a
-    // cast with a type modifier, a cast to a type outside the integer and
-    // string families, and a cast of an expression.
+    // stripped before planning, RP-912, so a column qual), a cast with a
+    // type modifier, and a comparison outside the integer and string
+    // families (RP-423, open).
     for sql in [
         "select * from t where name::varchar <> 'x'",
         "select * from t where n::varchar(3) <> '5'",
         "select * from t where n::numeric > 5",
-        "select * from t where (n + 1)::text <> '5'",
     ] {
         assert_eq!(scan_expr_quals(sql), None, "{sql}");
     }
@@ -9007,4 +9011,41 @@ fn an_indirection_deparses_to_text_that_parses() {
         let again = pg_query::parse(&text).expect("the deparsed text parses");
         assert_eq!(again.deparse().expect("deparses again"), text);
     }
+}
+
+/// RP-423: a call's `procost` is its resolved overload's, as PostgreSQL
+/// 15.19's `pg_proc` has it: `ts_rewrite(tsquery, text)` is 100 and its
+/// three-argument form 1, and an untyped literal resolves the overload
+/// as `func_select_candidate` reads it.
+#[test]
+fn a_call_costs_its_resolved_overloads_procost() {
+    let s = |t: &[&str]| t.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        sort_input::builtin_overload_procost("ts_rewrite", &s(&["tsquery", "text"])),
+        Some(100.0)
+    );
+    assert_eq!(
+        sort_input::builtin_overload_procost("ts_rewrite", &s(&["tsquery", "tsquery", "tsquery"])),
+        Some(1.0)
+    );
+    assert_eq!(
+        sort_input::builtin_overload_procost("abs", &s(&["float8"])),
+        Some(1.0)
+    );
+    assert_eq!(
+        sort_input::builtin_overload_procost("ts_rewrite", &s(&["text"])),
+        None
+    );
+    assert_eq!(
+        funcsig::call_overload("ts_rewrite", &s(&["tsquery", "unknown"])),
+        Some((s(&["tsquery", "text"]), "tsquery".to_string()))
+    );
+    assert_eq!(
+        funcsig::call_overload("numnode", &s(&["tsquery"])),
+        Some((s(&["tsquery"]), "int4".to_string()))
+    );
+    assert_eq!(
+        funcsig::call_overload("lpad", &s(&["text", "int4", "unknown"])),
+        Some((s(&["text", "int4", "text"]), "text".to_string()))
+    );
 }

@@ -36479,9 +36479,11 @@ fn pg_typeof(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Result<Bson> 
     // A REGTYPE value, not its display text: `pg_typeof(x)::oid` reads the
     // oid and `::text` the name, and a bare read renders the name -- the
     // string alone could only do the last. A type the catalog cannot number
-    // (`unknown`, mostly) still answers its name as text.
+    // (`unknown`, mostly) still answers its name as text. A user type's
+    // array is numbered too, so it renders as `format_type` prints it:
+    // `"S"."Arr"[]`, each part quoted, not the bare internal key (RP-1470).
     Ok(
-        match pgtypes::oid_of_name(&internal).or_else(|| user_type_oid(&internal)) {
+        match pgtypes::oid_of_name(&internal).or_else(|| user_type_or_array_oid(&internal)) {
             Some(oid) => regtype_value(oid),
             None => Bson::String(display_type(&internal)),
         },
@@ -56119,10 +56121,12 @@ pub struct ExprQual {
 /// arithmetic (`+`, `-`, `*`, `/`, `%`) over integer columns and integer
 /// literals, or `||` over `text` / `varchar` columns and string literals:
 /// operators that are each one function of `procost` 1, with no implicit
-/// cast between them; or an explicit cast of a column to an integer or
-/// string type (`a::text`, its function's cost, [`pg_casts::explicit_cast_cost`]);
-/// or a call of a built-in of one `procost` over columns and literals
-/// (RP-423). Any other call, cast or node is declined.
+/// cast between them; or an explicit cast of an expression to a built-in
+/// type (`a::text`, `c::tsquery`: its function's cost, or its I/O
+/// functions', [`pg_casts::explicit_cast_cost`]); or a call of a built-in,
+/// the `procost` of the overload its arguments' types resolve (RP-423).
+/// Those two may take and give any built-in type; the comparison is of an
+/// integer or a string. Any other call, cast or node is declined.
 fn explain_scan_expr_quals(
     query: &N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -56260,13 +56264,36 @@ fn explain_join_expr_quals(
 }
 
 /// An expression side of an [`ExprQual`]: its text, its operators, its
-/// type family (`true` for an integer, `false` for a string) and the
-/// stored fields it reads.
+/// type as PostgreSQL's parse analysis types it (`int4`, `text`,
+/// `tsquery`; `unknown` for an untyped string literal) and the stored
+/// fields it reads.
 struct ExprSide {
     text: String,
     operators: u32,
-    integer: bool,
+    ty: String,
     fields: Vec<String>,
+}
+
+impl ExprSide {
+    /// The family a comparison or an operator of [`expr_side`] takes:
+    /// `Some(true)` for an integer, `Some(false)` for a string (an untyped
+    /// literal reads as one), `None` for any other type, which only a
+    /// call's or a cast's argument may be.
+    fn family(&self) -> Option<bool> {
+        match self.ty.as_str() {
+            "int2" | "int4" | "int8" => Some(true),
+            "text" | "varchar" | "unknown" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// A built-in type's internal name (`int4`, `varchar`, `tsquery`), for
+/// the type of a column or a cast's target as the catalog spells it.
+fn builtin_type_name(t: &str) -> Option<String> {
+    let oid = pgtypes::oid_of_name(t.trim_start_matches("pg_catalog."))?;
+    (oid < 16384).then_some(())?;
+    pgtypes::type_name_of_oid(oid)
 }
 
 fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
@@ -56280,15 +56307,10 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 return None;
             };
             let col = def.column(&name.sval)?;
-            let integer = match col.pg_type.trim_start_matches("pg_catalog.") {
-                "int2" | "int4" | "int8" => true,
-                "text" | "varchar" | "character varying" => false,
-                _ => return None,
-            };
             ExprSide {
                 text: name.sval.clone(),
                 operators: 0,
-                integer,
+                ty: builtin_type_name(&col.pg_type)?,
                 fields: vec![col.field()],
             }
         }
@@ -56296,13 +56318,13 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             Val::Ival(i) => ExprSide {
                 text: i.ival.to_string(),
                 operators: 0,
-                integer: true,
+                ty: "int4".to_string(),
                 fields: Vec::new(),
             },
             Val::Sval(s) => ExprSide {
                 text: format!("'{}'", s.sval.replace('\'', "''")),
                 operators: 0,
-                integer: false,
+                ty: "unknown".to_string(),
                 fields: Vec::new(),
             },
             _ => return None,
@@ -56321,9 +56343,18 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 None if op == "-" => None,
                 None => return None,
             };
-            if r.integer != integer || l.as_ref().is_some_and(|l| l.integer != integer) {
+            if r.family() != Some(integer)
+                || l.as_ref().is_some_and(|l| l.family() != Some(integer))
+            {
                 return None;
             }
+            // The operator's result: an integer one's by its operands'
+            // types (`int4 + int8` is `int8`), a concatenation's `text`.
+            let ty = match (&l, integer) {
+                (Some(l), true) => funcsig::binary_operator_result(op, &l.ty, &r.ty)?,
+                (None, true) => r.ty.clone(),
+                (_, false) => "text".to_string(),
+            };
             let mut fields = l.as_ref().map(|l| l.fields.clone()).unwrap_or_default();
             for f in &r.fields {
                 if !fields.contains(f) {
@@ -56338,61 +56369,79 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 },
                 // A subtree reading no column is folded to a constant.
                 operators: if fields.is_empty() { 0 } else { below + 1 },
-                integer,
+                ty,
                 fields,
             }
         }
-        // A call of a built-in over columns and literals whose every
-        // overload is of one `procost` (RP-423): that cost a row
-        // (`cost_qual_eval` of a FuncExpr), its result type the overload
-        // its arguments' types select. A call reading no column is folded.
+        // A call of a built-in (RP-423): `cost_qual_eval` charges a
+        // FuncExpr the `procost` of the overload its arguments' types
+        // select (`ts_rewrite(tsquery, text)` 100, its three-argument
+        // form 1), its arguments' own operators, and the cast an argument
+        // takes to its parameter's type (`make_fn_arguments`; none for a
+        // binary-coercible one, a RelabelType). A call reading no column
+        // is folded, unless it is VOLATILE, which is not modelled here.
         N::FuncCall(f) => {
-            let procost = joins::plain_call_procost(f)?;
-            let name = func_name(f)?;
-            let mut types = Vec::with_capacity(f.args.len());
-            let mut texts = Vec::with_capacity(f.args.len());
-            let mut fields: Vec<String> = Vec::new();
-            for a in &f.args {
-                let side = expr_side(a, def)?;
-                let ty = match a.node.as_ref()? {
-                    N::ColumnRef(_) => def
-                        .column(&side.text)?
-                        .pg_type
-                        .trim_start_matches("pg_catalog.")
-                        .to_string(),
-                    N::AConst(_) if side.integer => "int4".to_string(),
-                    N::AConst(_) => "unknown".to_string(),
-                    _ => return None,
-                };
-                types.push(ty);
-                texts.push(side.text);
-                for g in side.fields {
-                    if !fields.contains(&g) {
-                        fields.push(g);
-                    }
-                }
+            if f.agg_star
+                || f.agg_distinct
+                || f.func_variadic
+                || f.over.is_some()
+                || f.agg_filter.is_some()
+                || !f.agg_order.is_empty()
+            {
+                return None;
             }
-            let integer = match funcsig::selected_result_type(&name, &types)?.as_str() {
-                "int2" | "int4" | "int8" => true,
-                "text" | "varchar" => false,
-                _ => return None,
-            };
+            let name = func_name(f)?;
+            if !funcsig::is_builtin_function_name(&name)
+                || correlated::user_function_for(&name, &f.args).is_some()
+            {
+                return None;
+            }
+            let mut args = Vec::with_capacity(f.args.len());
+            for a in &f.args {
+                args.push(expr_side(a, def)?);
+            }
+            let types: Vec<String> = args.iter().map(|a| a.ty.clone()).collect();
+            let (params, ret) = funcsig::call_overload(&name, &types)?;
+            let procost = sort_input::builtin_overload_procost(&name, &params)?;
             if procost.fract() != 0.0 {
                 return None;
             }
+            let mut fields: Vec<String> = Vec::new();
+            let mut below = 0;
+            for (a, p) in args.iter().zip(&params) {
+                if a.fields.is_empty() {
+                    continue;
+                }
+                below += a.operators
+                    + pg_casts::coercion_cost(
+                        pgtypes::oid_of_name(&a.ty)?,
+                        pgtypes::oid_of_name(p)?,
+                    )? as u32;
+                for g in &a.fields {
+                    if !fields.contains(g) {
+                        fields.push(g.clone());
+                    }
+                }
+            }
+            if fields.is_empty() && correlated::volatile_builtin(&name, f.args.len()) {
+                return None;
+            }
+            let texts: Vec<&str> = args.iter().map(|a| a.text.as_str()).collect();
             ExprSide {
                 text: format!("{name}({})", texts.join(", ")),
-                operators: if fields.is_empty() { 0 } else { procost as u32 },
-                integer,
+                operators: if fields.is_empty() {
+                    0
+                } else {
+                    below + procost as u32
+                },
+                ty: ret,
                 fields,
             }
         }
-        // A cast of a column to an integer or string type (RP-354): the
-        // cast's function, or its output and input functions where it is
-        // an I/O conversion, each of `procost` 1 (`cost_qual_eval` of a
-        // FuncExpr or CoerceViaIO). A binary-coercible cast is a
-        // RelabelType PostgreSQL strips (RP-912), not priced here; a cast
-        // of anything but a column is declined.
+        // A cast (RP-354, RP-423): the cast's function, or its output and
+        // input functions where it is an I/O conversion (`c::tsquery`),
+        // each of `procost` 1 (`cost_qual_eval` of a FuncExpr or
+        // CoerceViaIO), over its argument's own operators.
         N::TypeCast(tc) => {
             let tn = tc.type_name.as_ref()?;
             if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
@@ -56402,24 +56451,29 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 return None;
             };
             let target = pgtypes::oid_of_name(&name.sval)?;
-            let integer = match pgtypes::name_of_oid(target)? {
-                "int2" | "int4" | "int8" => true,
-                "text" | "varchar" => false,
-                _ => return None,
-            };
+            let ty = builtin_type_name(&name.sval)?;
             let arg = tc.arg.as_deref()?;
-            match arg.node.as_ref()? {
-                N::ColumnRef(_) => {}
-                // A cast of a constant is folded (`eval_const_expressions`).
-                N::AConst(_) => {
-                    return expr_side(arg, def).filter(|c| c.integer == integer);
-                }
-                _ => return None,
-            }
             let arg = expr_side(arg, def)?;
-            let source = pgtypes::oid_of_name(&def.column(&arg.text)?.pg_type)?;
-            let cast = pg_casts::explicit_cast_cost(source, target)?;
-            let target_name = match pgtypes::name_of_oid(target)? {
+            // A cast of a constant is folded (`eval_const_expressions`):
+            // an integer or string one to its own family, or a string
+            // literal to any other type, which is that type's constant
+            // (`'a'::tsquery`).
+            if arg.fields.is_empty() {
+                let literal = arg.ty == "unknown";
+                let family = arg.family()?;
+                let side = ExprSide { ty, ..arg };
+                let typed = match side.family() {
+                    Some(f) => side.ty != "unknown" && f == family,
+                    None => literal,
+                };
+                return typed.then_some(side);
+            }
+            // Over the same type, or a binary-coercible one, the cast is a
+            // RelabelType (or nothing) and costs nothing; a bare column
+            // under it stays a statistics-backed clause, which the
+            // callers leave alone as they do the column (RP-912).
+            let cast = pg_casts::coercion_cost(pgtypes::oid_of_name(&arg.ty)?, target)?;
+            let target_name = match ty.as_str() {
                 "int2" => "smallint",
                 "int4" => "integer",
                 "int8" => "bigint",
@@ -56429,7 +56483,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             ExprSide {
                 text: format!("({})::{target_name}", arg.text),
                 operators: arg.operators + cast as u32,
-                integer,
+                ty,
                 fields: arg.fields,
             }
         }
@@ -56466,7 +56520,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
             return None;
         };
         // A bare column is a statistics-backed clause, not this one.
-        if expr.integer || expr.operators == 0 || expr.fields.is_empty() {
+        if expr.family() != Some(false) || expr.operators == 0 || expr.fields.is_empty() {
             return None;
         }
         return Some(ExprQual {
@@ -56492,7 +56546,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     };
     let l = expr_side(e.lexpr.as_deref()?, def)?;
     let r = expr_side(e.rexpr.as_deref()?, def)?;
-    if l.integer != r.integer {
+    if l.family().is_none() || l.family() != r.family() {
         return None;
     }
     // The expression on the left; the other side a constant.

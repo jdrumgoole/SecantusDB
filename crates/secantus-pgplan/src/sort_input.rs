@@ -360,35 +360,91 @@ pub(crate) fn builtin_uniform_procost(name: &str) -> Option<f64> {
     (max.get(name) == Some(low)).then_some(*low)
 }
 
+/// The `procost` of one overload of a built-in: `name` over the declared
+/// parameter types `params` (as `pg_proc_sigs.tsv` spells them, `int4`;
+/// `pg_regprocedure.tsv` spells them as `format_type` does, `integer`,
+/// and both are read as type oids). `None` for an overload PostgreSQL
+/// 15.19's catalog does not have. `ts_rewrite(tsquery, text)` is 100,
+/// `ts_rewrite(tsquery, tsquery, tsquery)` 1 (RP-423).
+pub(crate) fn builtin_overload_procost(name: &str, params: &[String]) -> Option<f64> {
+    type Key = (String, Vec<String>);
+    static COSTS: std::sync::OnceLock<std::collections::HashMap<Key, f64>> =
+        std::sync::OnceLock::new();
+    fn type_key(t: &str) -> String {
+        match crate::pgtypes::oid_of_name(t) {
+            Some(oid) => oid.to_string(),
+            None => t.trim().to_string(),
+        }
+    }
+    let costs = COSTS.get_or_init(|| {
+        let by_oid: std::collections::HashMap<&str, f64> = function_costs_by_oid().collect();
+        let mut out = std::collections::HashMap::new();
+        for line in include_str!("pg_regprocedure.tsv").lines() {
+            let Some((oid, sig)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some((name, args)) = sig.split_once('(') else {
+                continue;
+            };
+            let Some(cost) = by_oid.get(oid) else {
+                continue;
+            };
+            let args = args.strip_suffix(')').unwrap_or(args);
+            let args: Vec<String> = if args.is_empty() {
+                Vec::new()
+            } else {
+                args.split(',').map(type_key).collect()
+            };
+            out.insert((name.trim_matches('"').to_string(), args), *cost);
+        }
+        out
+    });
+    let key = (
+        name.to_string(),
+        params.iter().map(|p| type_key(p)).collect::<Vec<_>>(),
+    );
+    costs.get(&key).copied()
+}
+
 /// Every built-in function's `(name, procost)`, an overload a row.
 fn function_costs() -> Vec<(String, f64)> {
-    let mut out = Vec::new();
-    for line in include_str!("pg15_function_defs.tsv").lines() {
-        let Some((_, def)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some(rest) = def.split_once("FUNCTION pg_catalog.").map(|(_, r)| r) else {
-            continue;
-        };
-        let Some(name) = rest.split_once('(').map(|(n, _)| n.trim_matches('"')) else {
-            continue;
-        };
-        let language = def
-            .split_once(" LANGUAGE ")
-            .and_then(|(_, r)| r.split(['\\', ' ']).next())
-            .unwrap_or("internal");
-        let cost = def
-            .split_once(" COST ")
-            .and_then(|(_, r)| r.split(['\\', ' ']).next())
-            .and_then(|c| c.parse::<f64>().ok())
-            .unwrap_or(if matches!(language, "sql" | "plpgsql") {
-                100.0
-            } else {
-                1.0
-            });
-        out.push((name.to_string(), cost));
-    }
-    out
+    function_def_rows()
+        .map(|(_, name, cost)| (name.to_string(), cost))
+        .collect()
+}
+
+/// Every built-in function's `(oid, procost)`, an overload a row.
+fn function_costs_by_oid() -> impl Iterator<Item = (&'static str, f64)> {
+    function_def_rows().map(|(oid, _, cost)| (oid, cost))
+}
+
+/// `pg15_function_defs.tsv`'s rows as `(oid, name, procost)`: its `COST`,
+/// else the language's default -- 1 for `internal` / `c`, 100 for `sql`
+/// and `plpgsql`.
+fn function_def_rows() -> impl Iterator<Item = (&'static str, &'static str, f64)> {
+    include_str!("pg15_function_defs.tsv")
+        .lines()
+        .filter_map(function_def_row)
+}
+
+fn function_def_row(line: &'static str) -> Option<(&'static str, &'static str, f64)> {
+    let (oid, def) = line.split_once('\t')?;
+    let rest = def.split_once("FUNCTION pg_catalog.").map(|(_, r)| r)?;
+    let name = rest.split_once('(').map(|(n, _)| n.trim_matches('"'))?;
+    let language = def
+        .split_once(" LANGUAGE ")
+        .and_then(|(_, r)| r.split(['\\', ' ']).next())
+        .unwrap_or("internal");
+    let cost = def
+        .split_once(" COST ")
+        .and_then(|(_, r)| r.split(['\\', ' ']).next())
+        .and_then(|c| c.parse::<f64>().ok())
+        .unwrap_or(if matches!(language, "sql" | "plpgsql") {
+            100.0
+        } else {
+            1.0
+        });
+    Some((oid, name, cost))
 }
 
 fn procosts() -> &'static std::collections::HashMap<String, f64> {

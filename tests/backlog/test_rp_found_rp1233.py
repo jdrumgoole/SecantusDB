@@ -341,9 +341,9 @@ def test_into_a_list_with_the_first_parameter(conn: psycopg.Connection[Any]) -> 
     assert got == [[("5,6",)], [("5",)]]
 
 
-@pytest.mark.backlog("RP-1470")
+@pytest.mark.backlog_fixed("RP-1470")
 def test_pg_typeof_quotes_an_array_element(conn: psycopg.Connection[Any]) -> None:
-    """`"S1233"."Arr"[]` on 15.20; `secantusd-pg` says `S1233.Arr[]`."""
+    """`"S1233"."Arr"[]` on 15.20; `secantusd-pg` said `S1233.Arr[]`."""
     got = _answer(conn, 'select pg_typeof(null::"S1233"."Arr"[])::text')
     assert got == [('"S1233"."Arr"[]',)]
 

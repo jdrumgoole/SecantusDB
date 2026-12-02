@@ -15,7 +15,12 @@
   fixed: it is spelled out as lookarounds);
 - `regexp_split_to_array` and `regexp_split_to_table` refused a lookaround
   or a back reference (RP-1488, fixed);
-- an empty match just after a match was skipped (RP-1489, fixed).
+- an empty match just after a match was skipped (RP-1489, fixed);
+- planning a statement whose expression casts a column to `tsquery` sends
+  `text-search query doesn't contain lexemes: ""` NOTICEs, from EXPLAIN and
+  PREPARE alike, which run nothing; PostgreSQL 15.20 sends none (RP-1783,
+  open; measured on a private 15.20 cluster, as the statement needs a
+  table).
 
 An answer is the rows and the column names, or `(sqlstate, message,
 position)` for an error. Measured on PostgreSQL 15.19 (the shared reference
@@ -25,6 +30,7 @@ is VALUES-only.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import psycopg
@@ -393,3 +399,41 @@ def test_a_word_boundary_in_a_where(dsn: str) -> None:
         c.execute("drop table r1487")
     assert where == WHERE_BOUNDARIES
     assert select == WHERE_BOUNDARIES
+
+
+@pytest.fixture(scope="module")
+def rp1783_dsn(rust_pg: object) -> Iterator[str]:
+    base = _dsn(rust_pg)
+    with psycopg.connect(base + " dbname=postgres", autocommit=True) as c:
+        c.execute("drop database if exists rp1783_notices")
+        c.execute("create database rp1783_notices")
+    yield base + " dbname=rp1783_notices"
+
+
+def notices_of(dsn: str, statement: str) -> list[str]:
+    """The NOTICEs `statement` sends over a small text table `w`."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists w")
+        c.execute("create table w (a int, c text)")
+        c.execute(
+            "insert into w select g, 'w' || lpad(g::text, 4, '0') from generate_series(1, 10) g"
+        )
+        seen: list[str] = []
+        c.add_notice_handler(lambda d: seen.append(d.message_primary or ""))
+        c.execute(statement)
+        return seen
+
+
+@pytest.mark.backlog("RP-1783")
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "explain select * from w where numnode(c::tsquery) = 1",
+        "explain select numnode(c::tsquery) from w",
+        "prepare q as select * from w where numnode(c::tsquery) = 1",
+    ],
+)
+def test_planning_a_cast_to_tsquery_sends_no_notice(rp1783_dsn: str, statement: str) -> None:
+    """Nothing is executed, so no tsquery is parsed: 15.20 sends no
+    NOTICE. Here the planner parses an empty one, four times."""
+    assert notices_of(rp1783_dsn, statement) == []

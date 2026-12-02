@@ -17615,7 +17615,17 @@ def test_concurrent_acknowledged_commits_survive_a_kill_in_durable_mode(
             threads.append(threading.Thread(target=read))
             for t in threads:
                 t.start()
+            # Kill once the writers are well under way, not after a fixed
+            # second: durable commits on a slow runner disk managed only 80
+            # acknowledgements in one second (PR #3461), so the test stopped
+            # at "never got going" without checking durability. The deadline
+            # keeps a writer that truly stalls a failure below.
+            deadline = time.monotonic() + 60
             time.sleep(1.0)
+            while time.monotonic() < deadline and (
+                sum(len(ids) for ids in acked) <= 400 or not seen
+            ):
+                time.sleep(0.05)
             assert server.proc is not None
             server.proc.kill()
             server.proc.wait(timeout=10)
