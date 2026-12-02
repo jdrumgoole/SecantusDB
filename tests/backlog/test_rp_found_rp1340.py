@@ -507,7 +507,7 @@ def test_an_expression_key_is_printed_pretty(conn: psycopg.Connection) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1438")
+@pytest.mark.backlog_fixed("RP-1438")
 @pytest.mark.parametrize(
     ("ty", "value", "shown"),
     [
@@ -519,7 +519,7 @@ def test_an_expression_key_is_printed_pretty(conn: psycopg.Connection) -> None:
 def test_a_violated_key_uses_the_types_output(
     conn: psycopg.Connection, ty: str, value: str, shown: str
 ) -> None:
-    """A violated key goes through its type's output function. Here it is
+    """A violated key goes through its type's output function. It was
     `value_text`: `true`, no zone, and a stored `/32`."""
     conn.execute("set timezone to 'UTC'")
     conn.execute(f"create table t (a {ty} unique)")
@@ -528,3 +528,21 @@ def test_a_violated_key_uses_the_types_output(
         "23505",
         f"Key (a)=({shown}) already exists.",
     )
+
+
+@pytest.mark.backlog_fixed("RP-1438")
+@pytest.mark.parametrize(
+    "build",
+    [
+        "create unique index t_x on t (b, c, i)",
+        "create unique index t_x on t (b, c, i) where c is not null",
+        "alter table t add constraint t_x unique (b, c, i)",
+    ],
+)
+def test_a_duplicated_key_uses_the_types_output(conn: psycopg.Connection, build: str) -> None:
+    """A UNIQUE index built over rows that collide shows the key by its
+    types' output functions: a `bool` as `t`, a `char(n)` padded, an `inet`
+    without its `/32`. Measured on PostgreSQL 15.20."""
+    conn.execute("create table t (b bool, c char(4), i inet)")
+    conn.execute("insert into t values (true, 'a', '8.0.0.1'), (true, 'a', '8.0.0.1')")
+    assert _answer(conn, build) == ("23505", "Key (b, c, i)=(t, a   , 8.0.0.1) is duplicated.")

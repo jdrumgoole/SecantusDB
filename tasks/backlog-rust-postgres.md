@@ -4791,19 +4791,6 @@ gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
       Verify: tests/backlog/test_rp_found_rp1228.py::test_a_hash_key_hashes_under_its_collation
       Backlog-ID: RP-1436
 
-- [ ] **A failing row's detail prints stored values, not their types'
-      output.** `Failing row contains (8.0.0.1).` for an `inet` column is
-      `(8.0.0.1/32)` here, and a `char(3)`'s padding is dropped, in `no
-      partition of relation`'s detail too. PostgreSQL calls each type's
-      output function (`ExecBuildSlotValueDescription`,
-      `ExecBuildSlotPartitionKeyDescription`); `failing_row_detail` and
-      `check_partition_route` call `value_text`. A violated key's DETAIL
-      does the same (`BuildIndexValueDescription`, here `shown_key`): a
-      `bool` is `true` for `t`, a `timestamptz` has no zone, an `inet` shows
-      its `/32` (a key's `char(n)` is padded, RP-1562).
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_failing_rows_detail_uses_the_types_output, tests/backlog/test_rp_found_rp1340.py::test_a_violated_key_uses_the_types_output
-      Backlog-ID: RP-1438
-
 ## Found while working RP-1054 (2026-11-25)
 
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
