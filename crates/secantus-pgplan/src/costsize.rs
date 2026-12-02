@@ -128,17 +128,54 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
     Some(out)
 }
 
+thread_local! {
+    /// The stored fields that hold an expression's value (an expression
+    /// index's hidden field), each with the operators evaluating the
+    /// expression costs a row (`note_computed_field`).
+    static COMPUTED: std::cell::RefCell<std::collections::HashMap<String, f64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record that stored field `field` holds the value of an expression
+/// costing `ops` operators a row (`None`: it holds none). A qual on it that
+/// is evaluated on the heap evaluates the expression too, as PostgreSQL's
+/// does (`cost_qual_eval` of `lower(t) = 'x'` is the call and the `=`); an
+/// index condition on it is not evaluated (`genericcostestimate`).
+pub fn note_computed_field(field: &str, ops: Option<f64>) {
+    COMPUTED.with(|c| {
+        let mut c = c.borrow_mut();
+        match ops {
+            Some(ops) => c.insert(field.to_string(), ops),
+            None => c.remove(field),
+        }
+    });
+}
+
+/// The operators evaluating the expression stored field `field` holds
+/// costs a row ([`note_computed_field`]); 0 for any other field.
+pub fn computed_ops(field: &str) -> f64 {
+    if !field.starts_with("__sqlexpr_") {
+        return 0.0;
+    }
+    COMPUTED.with(|c| c.borrow().get(field).copied().unwrap_or(0.0))
+}
+
 /// `cost_qual_eval` per row of these quals: one operator each, an `IN` /
 /// `NOT IN` list half its length (`ScalarArrayOpExpr`'s estimate) -- or,
-/// hashed, one hash and one comparison -- and a null test nothing.
-fn qual_cost<'a>(quals: impl Iterator<Item = &'a Qual>) -> f64 {
+/// hashed, one hash and one comparison -- and a null test nothing; each
+/// on a computed field its expression's operators besides
+/// ([`note_computed_field`]).
+fn qual_cost<'a>(quals: impl Iterator<Item = &'a (String, Qual)>) -> f64 {
     quals
-        .map(|q| match q {
-            Qual::In(n, _) | Qual::NotIn(n) if *n >= HASHED_SAOP => 2.0 * CPU_OPERATOR_COST,
-            Qual::In(n, _) | Qual::NotIn(n) => CPU_OPERATOR_COST * *n as f64 * 0.5,
-            Qual::Filter(ops) => CPU_OPERATOR_COST * ops,
-            Qual::IsNull(_) => 0.0,
-            _ => CPU_OPERATOR_COST,
+        .map(|(f, q)| {
+            let own = match q {
+                Qual::In(n, _) | Qual::NotIn(n) if *n >= HASHED_SAOP => 2.0 * CPU_OPERATOR_COST,
+                Qual::In(n, _) | Qual::NotIn(n) => CPU_OPERATOR_COST * *n as f64 * 0.5,
+                Qual::Filter(ops) => CPU_OPERATOR_COST * ops,
+                Qual::IsNull(_) => 0.0,
+                _ => CPU_OPERATOR_COST,
+            };
+            own + CPU_OPERATOR_COST * computed_ops(f)
         })
         .sum()
 }
@@ -443,7 +480,7 @@ fn bitmap_heap_from(rel: &Rel, startup: f64, sel: f64, quals: &[(String, Qual)])
     let tuples_fetched = clamp_row_est(sel * rel.tuples);
     let t = if rel.pages > 1.0 { rel.pages } else { 1.0 };
     let pages = index_pages_fetched(tuples_fetched, rel.pages);
-    let cpu = (CPU_TUPLE_COST + qual_cost(quals.iter().map(|(_, q)| q))) * tuples_fetched;
+    let cpu = (CPU_TUPLE_COST + qual_cost(quals.iter())) * tuples_fetched;
     (startup, startup + bitmap_heap_run(pages, t, cpu))
 }
 
@@ -565,12 +602,7 @@ fn index_scan_loops(
         None if min_io == max_io => max_io,
         None => return None,
     };
-    let others = || {
-        quals
-            .iter()
-            .filter(|(f, q)| !index.index_qual(f, q))
-            .map(|(_, q)| q)
-    };
+    let others = || quals.iter().filter(|(f, q)| !index.index_qual(f, q));
     // Summed in `cost_index`'s order: the index's run cost, then the heap
     // I/O, then the per-tuple CPU, onto the startup -- floating point, so
     // the order moves the last digit EXPLAIN prints (RP-371: `8.345` is
@@ -578,7 +610,7 @@ fn index_scan_loops(
     // `x += a * b` is one fused multiply-add, as clang contracts it in
     // PostgreSQL's arm64 build (RP-354: a nested loop over two index scans
     // totalled `.525` a ULP low and printed a cent under PostgreSQL's).
-    let startup_cost = startup + qual_startup(others());
+    let startup_cost = startup + qual_startup(others().map(|(_, q)| q));
     let mut run_cost = index_total - startup;
     run_cost += io;
     run_cost += (CPU_TUPLE_COST + qual_cost(others())) * tuples_fetched;
@@ -758,7 +790,7 @@ pub fn param_bitmap_heap_scan(
         pages = index_pages_fetched(tuples_fetched * loop_count, rel.pages) / loop_count;
     }
     let pages = if pages >= t { t } else { pages.ceil() };
-    let cpu = (CPU_TUPLE_COST + qual_cost(all.iter().map(|(_, q)| q))) * tuples_fetched;
+    let cpu = (CPU_TUPLE_COST + qual_cost(all.iter())) * tuples_fetched;
     Some((startup, startup + bitmap_heap_run(pages, t, cpu)))
 }
 
@@ -789,7 +821,7 @@ pub fn seq_scan_path(rel: &Rel, quals: &[(String, Qual)]) -> (f64, f64) {
         startup,
         startup
             + SEQ_PAGE_COST * rel.pages
-            + (CPU_TUPLE_COST + qual_cost(quals.iter().map(|(_, q)| q))) * rel.tuples,
+            + (CPU_TUPLE_COST + qual_cost(quals.iter())) * rel.tuples,
     )
 }
 
@@ -797,7 +829,7 @@ pub fn seq_scan_path(rel: &Rel, quals: &[(String, Qual)]) -> (f64, f64) {
 /// returns `tuples` rows; the quals are evaluated on each (RP-328).
 pub fn subquery_scan_path(sub: (f64, f64), tuples: f64, quals: &[(String, Qual)]) -> (f64, f64) {
     let startup = qual_startup(quals.iter().map(|(_, q)| q));
-    let run = (CPU_TUPLE_COST + qual_cost(quals.iter().map(|(_, q)| q))) * tuples;
+    let run = (CPU_TUPLE_COST + qual_cost(quals.iter())) * tuples;
     (sub.0 + startup, sub.1 + startup + run)
 }
 
@@ -1463,10 +1495,7 @@ pub fn index_scan_over(
     let qs = qual_startup(others.iter().map(|(_, q)| q));
     (
         index_startup + qs,
-        index_total
-            + qs
-            + io
-            + (CPU_TUPLE_COST + qual_cost(others.iter().map(|(_, q)| q))) * tuples_fetched,
+        index_total + qs + io + (CPU_TUPLE_COST + qual_cost(others.iter())) * tuples_fetched,
     )
 }
 

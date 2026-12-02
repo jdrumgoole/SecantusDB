@@ -209,6 +209,7 @@ pub mod pgp;
 pub mod pgp_pub;
 pub mod privileges;
 mod prune_outputs;
+pub use nodetostring::target::index_column_names;
 pub use prune_outputs::figure_colname;
 mod pullup;
 pub mod read_apart;
@@ -49990,7 +49991,7 @@ fn keeps_bpchar_blanks(def: &TableDef, c: &Column) -> bool {
 
 /// `Column::extra`'s mark on a planning-only column that reads a `bpchar`
 /// key's trimmed field (`expr_where::rewrite`): its cells hold no blanks.
-pub(crate) const TRIMMED_BPCHAR_KEY: &str = "trimmed_bpchar_key";
+pub const TRIMMED_BPCHAR_KEY: &str = "trimmed_bpchar_key";
 
 /// Whether `node` reads a column of `def` whose `bpchar` cells keep their
 /// trailing blanks (`keeps_bpchar_blanks`). Such a predicate is refused
@@ -56606,6 +56607,37 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
         }
         _ => return None,
     })
+}
+
+/// The operators `cost_qual_eval` charges a row for evaluating expression
+/// `sql` (an index's key) over `def`'s columns, as an [`ExprQual`] counts
+/// its expression's; `None` for an expression that is not modelled there,
+/// or that reads no column.
+pub fn expression_operators(sql: &str, def: &TableDef) -> Option<u32> {
+    let side = index_expression_side(sql, def)?;
+    (!side.fields.is_empty()).then_some(side.operators)
+}
+
+/// Expression `sql` (an index's key) as [`ExprQual::expr`] prints it, so
+/// that a comparison of the same expression is found by its text; `None`
+/// for an expression that is not modelled there.
+pub fn expression_text(sql: &str, def: &TableDef) -> Option<String> {
+    Some(index_expression_side(sql, def)?.text)
+}
+
+fn index_expression_side(sql: &str, def: &TableDef) -> Option<ExprSide> {
+    let tree = pg_query::parse(&format!("select {sql}")).ok()?;
+    let stmt = tree.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()?;
+    let N::SelectStmt(s) = stmt else {
+        return None;
+    };
+    let [target] = s.target_list.as_slice() else {
+        return None;
+    };
+    let Some(N::ResTarget(rt)) = target.node.as_ref() else {
+        return None;
+    };
+    expr_side(rt.val.as_deref()?, def)
 }
 
 fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {

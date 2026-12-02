@@ -1083,16 +1083,66 @@ impl PgHandler {
             let Some(doc) = self.relstats(&t.name) else {
                 continue;
             };
-            let Ok(columns) = doc.get_document("columns") else {
-                continue;
-            };
-            for (i, c) in t.columns.iter().enumerate() {
-                let Ok(entry) = columns.get_document(c.field()) else {
-                    continue;
-                };
-                if let Some(d) = Self::statistic_row(def, rel, t.attnum(i), c, entry) {
+            if let Ok(columns) = doc.get_document("columns") {
+                for (i, c) in t.columns.iter().enumerate() {
+                    let Ok(entry) = columns.get_document(c.field()) else {
+                        continue;
+                    };
+                    if let Some(d) = Self::statistic_row(def, rel, t.attnum(i), c, entry) {
+                        out.push(d);
+                    }
+                }
+            }
+            // Its indexes' expressions' rows, under each index
+            // (`compute_index_stats`).
+            for (index, attnum, c, entry) in self.index_expression_statistics(t, &doc) {
+                if let Some(d) = Self::statistic_row(def, index, attnum, &c, &entry) {
                     out.push(d);
                 }
+            }
+        }
+        out
+    }
+
+    /// The statistics ANALYZE kept of `table`'s index expressions (its
+    /// relstats row `doc`), of the indexes that still exist as measured:
+    /// `(index oid, attnum, column, entry)`.
+    pub(crate) fn index_expression_statistics(
+        &self,
+        table: &TableDef,
+        doc: &Document,
+    ) -> Vec<(i64, i16, secantus_pgcatalog::Column, Document)> {
+        let Ok(stored) = doc.get_document("expressions") else {
+            return Vec::new();
+        };
+        if stored.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for ix in self.index_expression_columns(table) {
+            let Ok(kept) = stored.get_document(&ix.name) else {
+                continue;
+            };
+            if kept.get_i64("oid") != Ok(ix.oid) {
+                continue;
+            }
+            let Ok(columns) = kept.get_document("columns") else {
+                continue;
+            };
+            for col in &ix.columns {
+                let Ok(entry) = columns.get_document(col.attnum.to_string()) else {
+                    continue;
+                };
+                if entry.get_str("name") != Ok(col.attname.as_str())
+                    || entry.get_str("type") != Ok(col.pg_type.as_str())
+                {
+                    continue;
+                }
+                let Ok(attnum) = i16::try_from(col.attnum) else {
+                    continue;
+                };
+                let c = secantus_pgcatalog::Column::new(&col.attname, &col.pg_type, false);
+                out.push((ix.oid, attnum, c, entry.clone()));
             }
         }
         out

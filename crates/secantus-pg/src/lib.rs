@@ -419,6 +419,25 @@ struct IndexRelation {
     origin: Option<(String, String)>,
 }
 
+impl IndexRelation {
+    /// Its key's stored fields, in key order: each column's own, or for an
+    /// index keyed on one expression alone, the hidden field holding the
+    /// expression's value (`expr_where`). `None` for an index whose keys
+    /// mix expressions, or several.
+    fn key_fields(&self) -> Option<Vec<String>> {
+        if self.keys.as_slice() == [0] {
+            return Some(vec![PgHandler::expression_index_field(&self.name)]);
+        }
+        self.keys
+            .iter()
+            .map(|k| {
+                let i = usize::try_from(*k).ok()?.checked_sub(1)?;
+                Some(self.table.columns.get(i)?.field())
+            })
+            .collect()
+    }
+}
+
 /// One set-operation node's column types (`PgHandler::set_op_types`).
 struct SetOpTypes {
     /// The output columns: the left side's names, the unified types.
@@ -1432,15 +1451,22 @@ fn param_operators(coercion: secantus_pgplan::Coercion) -> Option<f64> {
 fn clause_operators(items: &[WhereClause]) -> Option<f64> {
     items
         .iter()
-        .map(|c| match c {
-            WhereClause::Cmp(..) => Some(1.0),
-            WhereClause::Param(_, _, coercion) => param_operators(*coercion),
-            WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
-            WhereClause::In(_, v) | WhereClause::NotIn(_, v) => Some(v.len() as f64 * 0.5),
-            WhereClause::Null(..) => Some(0.0),
-            // `textlike`, `textregexeq` and their kin, `procost` 1.
-            WhereClause::Pattern(..) => Some(1.0),
-            WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
+        .map(|c| {
+            // A field holding an expression's value evaluates the
+            // expression too (an expression index's hidden field).
+            let computed = secantus_pgplan::costsize::computed_ops;
+            match c {
+                WhereClause::Cmp(f, ..) => Some(1.0 + computed(f)),
+                WhereClause::Param(_, _, coercion) => param_operators(*coercion),
+                WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
+                WhereClause::In(f, v) | WhereClause::NotIn(f, v) => {
+                    Some(v.len() as f64 * 0.5 + computed(f))
+                }
+                WhereClause::Null(..) => Some(0.0),
+                // `textlike`, `textregexeq` and their kin, `procost` 1.
+                WhereClause::Pattern(f, ..) => Some(1.0 + computed(f)),
+                WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
+            }
         })
         .sum()
 }
@@ -9819,19 +9845,7 @@ impl PgHandler {
                             entry.get_str("name") == Ok(c.name.as_str())
                                 && entry.get_str("type") == Ok(c.pg_type.as_str())
                         });
-                        let stats = (same && !entry.get_bool("unmodelled").unwrap_or(false))
-                            .then(|| {
-                                Some(AnalyzedColumn {
-                                    stats: hashagg::ColumnStats {
-                                        null_frac: entry.get_f64("null_frac").ok()? as f32,
-                                        distinct: entry.get_f64("distinct").ok()? as f32,
-                                        width: entry.get_i32("width").ok()?,
-                                    },
-                                    slots: Self::stored_slots(entry),
-                                    elements: Self::stored_element_slots(entry),
-                                })
-                            })
-                            .flatten();
+                        let stats = same.then(|| Self::analyzed_column(entry)).flatten();
                         Some((field.clone(), stats))
                     })
                     .collect::<HashMap<_, _>>()
@@ -9892,7 +9906,9 @@ impl PgHandler {
         };
         // A vacuumed table is priced from what was measured, defaults
         // standing in for statistics it has none of.
-        let analyzed = analyzed.or_else(|| (allvisfrac > 0.0).then(HashMap::new));
+        let mut analyzed = analyzed.or_else(|| (allvisfrac > 0.0).then(HashMap::new));
+        let mut def = def;
+        self.index_expression_fields(&mut def, relstats.as_ref(), analyzed.as_mut());
         Some(PlannerTable {
             def,
             unique,
@@ -9900,6 +9916,78 @@ impl PgHandler {
             tuples,
             analyzed,
             allvisfrac,
+        })
+    }
+
+    /// Each index keyed on one expression alone and with no predicate, as
+    /// a column of `def`: its hidden field, which a WHERE comparing the
+    /// expression with a constant reads (`expr_where`), of the
+    /// expression's type, with the statistics ANALYZE kept of the
+    /// expression where it kept any (`examine_variable` matching an index
+    /// expression). Added after the table's width is summed, which is its
+    /// columns' alone.
+    fn index_expression_fields(
+        &self,
+        def: &mut secantus_pgcatalog::TableDef,
+        relstats: Option<&Document>,
+        analyzed: Option<&mut HashMap<String, Option<AnalyzedColumn>>>,
+    ) {
+        if !self.has_expr_index(def).unwrap_or(false) {
+            return;
+        }
+        let measured = relstats
+            .map(|doc| self.index_expression_statistics(def, doc))
+            .unwrap_or_default();
+        let mut added = Vec::new();
+        for ix in self.index_expression_columns(def) {
+            let [col] = ix.columns.as_slice() else {
+                continue;
+            };
+            if !ix.single || ix.predicate.is_some() || def.column(&ix.field).is_some() {
+                continue;
+            }
+            // What evaluating it costs a qual on the heap; one whose cost
+            // is not modelled leaves its comparisons unpriced.
+            let ops = secantus_pgplan::expression_operators(&col.sql, def);
+            secantus_pgplan::costsize::note_computed_field(&ix.field, ops.map(f64::from));
+            if ops.is_none() {
+                continue;
+            }
+            let mut c = secantus_pgcatalog::Column::new(&ix.field, &col.pg_type, false);
+            if col.pg_type == "bpchar" {
+                c.extra.insert(secantus_pgplan::TRIMMED_BPCHAR_KEY, true);
+            }
+            let stats = measured
+                .iter()
+                .find(|(oid, attnum, _, _)| *oid == ix.oid && i32::from(*attnum) == col.attnum)
+                .and_then(|(_, _, _, entry)| Self::analyzed_column(entry));
+            added.push((c, stats));
+        }
+        let mut analyzed = analyzed;
+        for (c, stats) in added {
+            // An expression ANALYZE has not measured (the index is newer)
+            // has no `pg_statistic` row: no entry, as a column has none.
+            if let (Some(a), Some(stats)) = (analyzed.as_deref_mut(), stats) {
+                a.insert(c.field(), Some(stats));
+            }
+            def.columns.push(c);
+        }
+    }
+
+    /// A `pg_statistic` row `record_analyze` kept, as the planner reads it;
+    /// `None` for one whose type's statistics are not modelled.
+    fn analyzed_column(entry: &Document) -> Option<AnalyzedColumn> {
+        if entry.get_bool("unmodelled").unwrap_or(false) {
+            return None;
+        }
+        Some(AnalyzedColumn {
+            stats: secantus_pgplan::hashagg::ColumnStats {
+                null_frac: entry.get_f64("null_frac").ok()? as f32,
+                distinct: entry.get_f64("distinct").ok()? as f32,
+                width: entry.get_i32("width").ok()?,
+            },
+            slots: Self::stored_slots(entry),
+            elements: Self::stored_element_slots(entry),
         })
     }
 
@@ -11396,11 +11484,10 @@ impl PgHandler {
             "vacuum_pages": pages as i64,
             "statistics": statistics,
         };
-        if let Some(columns) = previous
-            .as_ref()
-            .and_then(|d| d.get_document("columns").ok())
-        {
-            doc.insert("columns", columns.clone());
+        for kept in ["columns", "expressions"] {
+            if let Some(stored) = previous.as_ref().and_then(|d| d.get_document(kept).ok()) {
+                doc.insert(kept, stored.clone());
+            }
         }
         self.put_comment_doc(Self::RELSTATS_COLLECTION, table, Some(doc))
     }
@@ -22039,11 +22126,10 @@ impl PgHandler {
             doc.insert("relpages", pages as i64);
         }
         // `pg_statistic` is ANALYZE's alone: what it stored stays.
-        if let Some(columns) = previous
-            .as_ref()
-            .and_then(|d| d.get_document("columns").ok())
-        {
-            doc.insert("columns", columns.clone());
+        for kept in ["columns", "expressions"] {
+            if let Some(stored) = previous.as_ref().and_then(|d| d.get_document(kept).ok()) {
+                doc.insert(kept, stored.clone());
+            }
         }
         // CREATE INDEX stores the visibility map's count too
         // (`index_update_stats`).
@@ -22350,6 +22436,18 @@ impl PgHandler {
                 stats.insert(field, entry);
             }
         }
+        // The expressions its indexes key, which ANALYZE measures only
+        // when no column list is given (`do_analyze_rel`'s `va_cols ==
+        // NIL`); otherwise those it measured last stay.
+        let mut expressions = previous
+            .as_ref()
+            .and_then(|d| d.get_document("expressions").ok())
+            .cloned()
+            .unwrap_or_default();
+        if columns.is_empty() && !docs.is_empty() {
+            expressions =
+                self.analyze_index_expressions(&def, &docs, target as usize, totalrows)?;
+        }
         let statistics = !modelled
             || previous
                 .as_ref()
@@ -22361,6 +22459,9 @@ impl PgHandler {
             "statistics": statistics,
             "columns": stats,
         };
+        if !expressions.is_empty() {
+            doc.insert("expressions", expressions);
+        }
         if !self.carry_visibility(table, &def, previous.as_ref(), totalrows as usize, &mut doc) {
             doc.insert("statistics", true);
         }
@@ -22743,6 +22844,30 @@ impl PgHandler {
         for f in fields {
             columns.remove(f);
         }
+        self.put_comment_doc(Self::RELSTATS_COLLECTION, table, Some(doc))
+    }
+
+    /// Drop the `pg_statistic` rows ANALYZE recorded for the expressions of
+    /// `table`'s index whose hidden field is `field`.
+    pub(crate) fn forget_expression_statistics(
+        &self,
+        table: &str,
+        field: &str,
+    ) -> PgWireResult<()> {
+        let Some(mut doc) = self.relstats(table) else {
+            return Ok(());
+        };
+        let Ok(expressions) = doc.get_document_mut("expressions") else {
+            return Ok(());
+        };
+        let Some(name) = expressions
+            .keys()
+            .find(|n| Self::expression_index_field(n) == field)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        expressions.remove(&name);
         self.put_comment_doc(Self::RELSTATS_COLLECTION, table, Some(doc))
     }
 
@@ -29639,7 +29764,28 @@ impl PgHandler {
                     .into_iter()
                     .filter(|ix| wanted(ix.oid))
                 {
+                    // An expression key's attribute takes its name and type
+                    // from the expression (`ConstructTupleDescriptor`).
+                    let expressions = if ix.keys.contains(&0) {
+                        self.index_expression_columns(&ix.table)
+                    } else {
+                        Vec::new()
+                    };
                     for (i, key) in ix.keys.iter().enumerate() {
+                        if *key == 0 {
+                            let Some(e) = expressions
+                                .iter()
+                                .filter(|e| e.oid == ix.oid)
+                                .flat_map(|e| &e.columns)
+                                .find(|e| e.attnum == i as i32 + 1)
+                            else {
+                                continue;
+                            };
+                            if let Some(atttypid) = self.type_oid_by_name(&e.pg_type) {
+                                rows.push(plain(ix.oid, &e.attname, atttypid, i + 1));
+                            }
+                            continue;
+                        }
                         let Some(c) = usize::try_from(*key)
                             .ok()
                             .filter(|k| *k > 0)
@@ -52677,15 +52823,7 @@ impl PgHandler {
                             .index_relations()
                             .into_iter()
                             .find(|ix| ix.name == index)
-                            .and_then(|ix| {
-                                ix.keys
-                                    .iter()
-                                    .map(|k| {
-                                        let i = usize::try_from(*k).ok()?.checked_sub(1)?;
-                                        Some(ix.table.columns.get(i)?.field())
-                                    })
-                                    .collect()
-                            });
+                            .and_then(|ix| ix.key_fields());
                         if let Some(key) = key.filter(|_| {
                             sel.residual.is_none()
                                 && sel.sub.is_none()
@@ -52766,6 +52904,11 @@ impl PgHandler {
                         .iter()
                         .find(|ix| ix.name == name)
                         .map(|ix| {
+                            // Keyed on one expression: its hidden field,
+                            // which a qual over the expression names.
+                            if ix.keys.as_slice() == [0] {
+                                return vec![Self::expression_index_field(&ix.name)];
+                            }
                             ix.keys
                                 .iter()
                                 .filter_map(|k| usize::try_from(*k).ok()?.checked_sub(1))

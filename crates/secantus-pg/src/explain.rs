@@ -3763,7 +3763,61 @@ fn index_key_left(text: &str, column: &str) -> String {
         }
         None
     };
+    // An expression's key (an expression index's hidden field): the
+    // constant written first, commuted onto the expression's right.
+    if column.starts_with("__sqlexpr_") {
+        if let Some(c) = commute_literal_first(text) {
+            return c;
+        }
+    }
     commuted().unwrap_or_else(|| text.to_string())
+}
+
+/// `(constant op expression)` as `(expression op' constant)`, the
+/// operator commuted (`CommuteOpExpr`): the constant a string literal
+/// (with any cast), a number or a parameter. `None` for any other text.
+fn commute_literal_first(text: &str) -> Option<String> {
+    let body = text.strip_prefix('(')?.strip_suffix(')')?;
+    // Where the constant ends.
+    let end = if let Some(rest) = body.strip_prefix('\'') {
+        let mut chars = rest.char_indices().peekable();
+        let mut close = None;
+        while let Some((i, c)) = chars.next() {
+            if c == '\'' {
+                if chars.peek().is_some_and(|(_, n)| *n == '\'') {
+                    chars.next();
+                    continue;
+                }
+                close = Some(i + 2);
+                break;
+            }
+        }
+        close?
+    } else if body.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '$') {
+        body.find(' ')?
+    } else {
+        return None;
+    };
+    let rest = &body[end..];
+    // A cast's type runs to the operator: no type name holds one.
+    let (at, op, flipped) = [
+        ("<=", ">="),
+        (">=", "<="),
+        ("<>", "<>"),
+        ("=", "="),
+        ("<", ">"),
+        (">", "<"),
+    ]
+    .into_iter()
+    .filter_map(|(op, flipped)| Some((rest.find(&format!(" {op} "))?, op, flipped)))
+    .min_by_key(|(at, op, _)| (*at, std::cmp::Reverse(op.len())))?;
+    let typed = &rest[..at];
+    if !(typed.is_empty() || typed.starts_with("::")) || typed.contains(['(', '\'']) {
+        return None;
+    }
+    let lhs = &body[..end + at];
+    let rhs = &rest[at + op.len() + 2..];
+    Some(format!("({rhs} {flipped} {lhs})"))
 }
 
 /// Make `tree`, one relation's scan, the index path `index` names: an
@@ -8103,5 +8157,35 @@ mod merge_chain_joins_tests {
             qualify_keys_by_scan(&mut n);
             assert_eq!(key(&n), text);
         }
+    }
+}
+
+#[cfg(test)]
+mod rp1070_commuted_expression_keys {
+    use super::*;
+
+    /// An expression index's condition written constant first prints with
+    /// the expression on the left, its operator commuted (RP-1070).
+    #[test]
+    fn a_constant_first_is_commuted_onto_the_right() {
+        let f = "__sqlexpr_i";
+        assert_eq!(
+            index_key_left("('x1'::text = lower(t))", f),
+            "(lower(t) = 'x1'::text)"
+        );
+        assert_eq!(index_key_left("(10 < (a + 1))", f), "((a + 1) > 10)");
+        assert_eq!(
+            index_key_left("('a = b'''::character varying <= lower(t))", f),
+            "(lower(t) >= 'a = b'''::character varying)"
+        );
+        // Already the expression first, and an IN list: as written.
+        assert_eq!(
+            index_key_left("(lower(t) = 'x1'::text)", f),
+            "(lower(t) = 'x1'::text)"
+        );
+        assert_eq!(
+            index_key_left("(lower(t) = ANY ('{x1,x2}'::text[]))", f),
+            "(lower(t) = ANY ('{x1,x2}'::text[]))"
+        );
     }
 }

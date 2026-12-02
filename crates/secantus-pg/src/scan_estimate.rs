@@ -4267,6 +4267,43 @@ impl PgHandler {
         })
     }
 
+    /// Whether an index of `table` keyed on expressions could serve one
+    /// of `exprs` (`match_clause_to_index`), which is not modelled: one
+    /// whose keys mix expressions or several, or one keyed on the same
+    /// expression as a comparison `expr_where` did not read as its hidden
+    /// field (`lower(x.t)` over an alias), or on an expression whose text
+    /// is not known. One keyed on another expression alone serves none,
+    /// and is an index like any other to the paths `exprs` filter.
+    fn expression_index_could_match(
+        &self,
+        table: &str,
+        exprs: &[secantus_pgplan::ExprQual],
+    ) -> bool {
+        let relations = self.planner_index_relations();
+        let mut keyed = relations
+            .iter()
+            .filter(|r| r.table.name == table && r.keys.contains(&0));
+        let Some(first) = keyed.next() else {
+            return false;
+        };
+        if std::iter::once(first)
+            .chain(keyed)
+            .any(|r| r.keys.len() > 1)
+        {
+            return true;
+        }
+        let Some(def) = self.lookup(table) else {
+            return true;
+        };
+        self.index_expression_columns(&def)
+            .iter()
+            .flat_map(|ix| &ix.columns)
+            .any(|c| match secantus_pgplan::expression_text(&c.sql, &def) {
+                Some(text) => exprs.iter().any(|q| q.expr == text),
+                None => true,
+            })
+    }
+
     /// Whether an index of `table` has a key that could be an operand over
     /// its columns stored as `fields` (`match_index_to_operand`): one of
     /// them where the operand may be a `column`, else any expression.
@@ -7158,22 +7195,15 @@ impl PgHandler {
             relations
                 .iter()
                 .filter(|r| r.table.name == table)
-                .find(|r| {
-                    let keys: Vec<String> = r
-                        .keys
-                        .iter()
-                        .filter_map(|k| usize::try_from(*k).ok()?.checked_sub(1))
-                        .filter_map(|i| r.table.columns.get(i))
-                        .filter_map(|c| r.table.field_of(&c.name))
-                        .collect();
-                    keys == columns
-                })
+                .find(|r| r.key_fields().as_deref() == Some(columns))
                 .map(|r| r.name.clone())
         };
         let index_sel = |f: &str| w.index_selectivity.get(f).copied();
         let correlations = self.stats_correlations(&pt.def, stats);
         let correlation_of = |f: &str| -> Option<Option<f64>> {
-            if pt.analyzed.is_none() {
+            // No `pg_statistic` row (an index expression ANALYZE has not
+            // measured): `btcostestimate` takes no correlation, 0.
+            if pt.analyzed.is_none() || !stats.contains_key(f) {
                 return Some(Some(0.0));
             }
             correlations.get(f).copied()
@@ -7764,10 +7794,7 @@ impl PgHandler {
                 .ok()?
                 .iter()
                 .any(|d| d.name == table)
-            || self
-                .planner_index_relations()
-                .iter()
-                .any(|r| r.table.name == table && r.keys.contains(&0))
+            || self.expression_index_could_match(table, exprs)
         {
             return None;
         }
@@ -7818,8 +7845,18 @@ impl PgHandler {
             read.extend(q.fields.iter().cloned());
         }
         read.extend(single_removed_reads(table, &self.lookup(table)?));
+        let partial = std::cell::OnceCell::new();
         for r in relations.iter().filter(|r| r.table.name == table) {
-            if r.keys.contains(&0) {
+            // An index keyed on one expression alone, with no predicate,
+            // serves a comparison of it as its hidden field (`expr_where`),
+            // never as one of `exprs`: an index like any other here. One
+            // whose keys mix expressions, or a partial one, could match
+            // one of `exprs` (`match_clause_to_index`), which is not
+            // modelled.
+            if r.keys.contains(&0)
+                && (*partial.get_or_init(|| self.has_partial_index(table).unwrap_or(true))
+                    || self.expression_index_could_match(table, exprs))
+            {
                 return None;
             }
             let leads_with_key = r

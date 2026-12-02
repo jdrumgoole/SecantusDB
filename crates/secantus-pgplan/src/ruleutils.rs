@@ -6035,6 +6035,13 @@ pub fn explain_conjuncts_costed(
             let text = expr_node_planned(p, def)?;
             // A column compared through a call's coercion is no index key.
             let column = qual_column(p).filter(|_| column_coercions(&text, &def_types(def)) == 0);
+            // An indexed expression compared with a constant: the hidden
+            // field of the index keyed on it (`expr_where`), which is that
+            // index's key (`match_index_to_operand`).
+            let column = column.or_else(|| {
+                let (rewritten, _) = crate::expr_where::rewrite(p, def)?;
+                qual_column(&rewritten).filter(|f| f.starts_with("__sqlexpr_"))
+            });
             Some((text, column))
         })
         .collect::<Option<Vec<_>>>()
