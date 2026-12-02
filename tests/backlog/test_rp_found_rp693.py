@@ -9,8 +9,8 @@ keyed with its trailing blanks trimmed):
   CopyInResponse, before its rows loaded, so they took the next
   statement's.
 - EXPLAIN showed a Seq Scan for an indexed `=` ANDed with another filter
-  (RP-1070). A text key's `=`, unique or not, and a `bpchar` key's are
-  fixed; an expression index remains.
+  (RP-1070, fixed): a text key's `=`, unique or not, a `bpchar` key's, and
+  an expression index's, whose statistics ANALYZE now keeps.
 
 The expected answers were measured on PostgreSQL 15.19 (2026-11-18), on
 the same statements over a scratch table; the in-block command ids on a
@@ -189,11 +189,11 @@ def test_explain_bpchar_key_with_a_filter(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1070")
+@pytest.mark.backlog_fixed("RP-1070")
 def test_explain_expression_index_with_a_filter(dsn: str) -> None:
-    """An index on `lower(t)`: the `=` alone is printed as the scan's
-    Filter rather than its Index Cond, and ANDed with a filter the scan is
-    a Seq Scan (ANALYZE keeps no statistics for the index's expression)."""
+    """An index on `lower(t)`: the `=` alone was printed as the scan's
+    Filter rather than its Index Cond, and ANDed with a filter the scan was
+    a Seq Scan (ANALYZE kept no statistics for the index's expression)."""
     t = f"ix_ex_{uuid.uuid4().hex[:8]}"
     setup = [
         f"create table {t} (a int, b int, t text)",
@@ -213,6 +213,129 @@ def test_explain_expression_index_with_a_filter(dsn: str) -> None:
         "  Index Cond: (lower(t) = 'x1'::text)",
         "  Filter: (b < 0)",
     ]
+
+
+def _expression_index_table(c: psycopg.Connection, t: str) -> None:
+    c.execute(f"create table {t} (a int, b int, t text)")
+    c.execute(f"create index {t}_l on {t}(lower(t))")
+    c.execute(f"insert into {t} select i, i, 'x'||i from generate_series(1, 2000) i")
+    c.execute(f"analyze {t}")
+
+
+@pytest.mark.backlog_fixed("RP-1070")
+def test_explain_prices_an_expression_index(dsn: str) -> None:
+    """Comparisons of an indexed `lower(t)` were unpriced. They are priced
+    from the statistics ANALYZE keeps of the expression, each clause
+    evaluated on the heap charged the call as well as the comparison
+    (15.20: the OR's 46.00, a bitmap scan's recheck)."""
+    t = f"ix_ep_{uuid.uuid4().hex[:8]}"
+    queries = [
+        "select b from {t} where lower(t) = 'x1'",
+        "select b from {t} where 'x1' = lower(t)",
+        "select b from {t} where lower(t) > 'x99' and b < 0",
+        "select b from {t} where lower(t) in ('x1', 'x2')",
+        "select b from {t} where lower(t) = 'x1' or b = 3",
+        "select b from {t} where upper(t) = 'X1'",
+    ]
+    with psycopg.connect(dsn, autocommit=True) as c:
+        _expression_index_table(c, t)
+        try:
+            plans = [
+                [r[0] for r in c.execute(f"explain {q.format(t=t)}").fetchall()] for q in queries
+            ]
+        finally:
+            c.execute(f"drop table {t}")
+    # 15.20, C.UTF-8.
+    assert plans == [
+        [
+            f"Index Scan using {t}_l on {t}  (cost=0.28..8.29 rows=1 width=4)",
+            "  Index Cond: (lower(t) = 'x1'::text)",
+        ],
+        [
+            f"Index Scan using {t}_l on {t}  (cost=0.28..8.29 rows=1 width=4)",
+            "  Index Cond: (lower(t) = 'x1'::text)",
+        ],
+        [
+            f"Bitmap Heap Scan on {t}  (cost=4.29..9.77 rows=1 width=4)",
+            "  Recheck Cond: (lower(t) > 'x99'::text)",
+            "  Filter: (b < 0)",
+            f"  ->  Bitmap Index Scan on {t}_l  (cost=0.00..4.29 rows=2 width=0)",
+            "        Index Cond: (lower(t) > 'x99'::text)",
+        ],
+        [
+            f"Bitmap Heap Scan on {t}  (cost=8.57..14.04 rows=2 width=4)",
+            "  Recheck Cond: (lower(t) = ANY ('{x1,x2}'::text[]))",
+            f"  ->  Bitmap Index Scan on {t}_l  (cost=0.00..8.57 rows=2 width=0)",
+            "        Index Cond: (lower(t) = ANY ('{x1,x2}'::text[]))",
+        ],
+        [
+            f"Seq Scan on {t}  (cost=0.00..46.00 rows=2 width=4)",
+            "  Filter: ((lower(t) = 'x1'::text) OR (b = 3))",
+        ],
+        [
+            f"Seq Scan on {t}  (cost=0.00..41.00 rows=10 width=4)",
+            "  Filter: (upper(t) = 'X1'::text)",
+        ],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1070")
+def test_analyze_keeps_an_expression_index_statistics(dsn: str) -> None:
+    """ANALYZE kept no statistics of an index's expressions, and an
+    expression's index column had no `pg_attribute` row. 15.20 names the
+    columns as `ChooseIndexColumnNames` does, keeps a `pg_statistic` row
+    under the index for each expression (none for a plain column), shows
+    them in `pg_stats`, and drops them with the index."""
+    t = f"ix_es_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        _expression_index_table(c, t)
+        try:
+            c.execute(f"create index {t}_m on {t}(a, lower(t), (a+1), upper(t), lower(t))")
+            c.execute(f"analyze {t}")
+            attributes = c.execute(
+                "select attrelid::regclass::text, attname, atttypid::regtype::text, attnum "
+                f"from pg_attribute where attrelid in ('{t}_l'::regclass, '{t}_m'::regclass) "
+                "order by 1, 4"
+            ).fetchall()
+            stats = c.execute(
+                "select tablename, attname, null_frac, avg_width, n_distinct, correlation "
+                f"from pg_stats where tablename in ('{t}_l', '{t}_m') order by 1, 2"
+            ).fetchall()
+            statistic = c.execute(
+                "select starelid::regclass::text, staattnum, stawidth, stakind1, stakind2, "
+                f"staop1, stacoll1 from pg_statistic where starelid in ('{t}_l'::regclass, "
+                f"'{t}_m'::regclass) order by 1, 2"
+            ).fetchall()
+            c.execute(f"drop index {t}_m")
+            left = c.execute(f"select count(*) from pg_stats where tablename = '{t}_m'").fetchone()
+        finally:
+            c.execute(f"drop table {t}")
+    # 15.20, C.UTF-8.
+    m = f"{t}_m"
+    assert attributes == [
+        (f"{t}_l", "lower", "text", 1),
+        (m, "a", "integer", 1),
+        (m, "lower", "text", 2),
+        (m, "expr", "integer", 3),
+        (m, "upper", "text", 4),
+        (m, "lower1", "text", 5),
+    ]
+    corr = pytest.approx(-0.38968256, abs=1e-7)
+    assert stats == [
+        (f"{t}_l", "lower", 0.0, 8, -1.0, corr),
+        (m, "expr", 0.0, 4, -1.0, 1.0),
+        (m, "lower", 0.0, 8, -1.0, corr),
+        (m, "lower1", 0.0, 8, -1.0, corr),
+        (m, "upper", 0.0, 8, -1.0, corr),
+    ]
+    assert statistic == [
+        (f"{t}_l", 1, 8, 2, 3, 664, 100),
+        (m, 2, 8, 2, 3, 664, 100),
+        (m, 3, 4, 2, 3, 97, 0),
+        (m, 4, 8, 2, 3, 664, 100),
+        (m, 5, 8, 2, 3, 664, 100),
+    ]
+    assert left == (0,)
 
 
 @pytest.mark.backlog_fixed("RP-1342")

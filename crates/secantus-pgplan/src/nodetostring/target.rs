@@ -467,6 +467,47 @@ pub(crate) fn figure_colname_strength(node: &pb::Node) -> (String, i32) {
     (name.unwrap_or_else(|| "?column?".to_string()), strength)
 }
 
+/// An index's `pg_attribute` names, from its key SQL (`ChooseIndexColumnNames`):
+/// a bare column its own name, an expression `FigureIndexColname`'s (a
+/// call's function, a cast's type) or `expr` where that gives none, each one
+/// a name before it already took suffixed `1`, `2`, ... until it is new.
+pub fn index_column_names(keys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(keys.len());
+    for sql in keys {
+        let expr = pg_query::parse(&format!("select {sql}"))
+            .ok()
+            .and_then(|t| {
+                let stmt = t.protobuf.stmts.first()?.stmt.as_ref()?.node.clone()?;
+                let N::SelectStmt(s) = stmt else {
+                    return None;
+                };
+                let Some(N::ResTarget(rt)) = s.target_list.first()?.node.clone() else {
+                    return None;
+                };
+                rt.val.map(|v| *v)
+            });
+        let mut name = None;
+        if let Some(e) = &expr {
+            figure_colname_internal(e, &mut name);
+        }
+        let orig = name.unwrap_or_else(|| "expr".to_string());
+        let mut cur = orig.clone();
+        let mut i = 1;
+        while out.contains(&cur) {
+            // Clipped to stay under NAMEDATALEN (`pg_mbcliplen`).
+            let suffix = i.to_string();
+            let mut keep = orig.len().min(63 - suffix.len());
+            while !orig.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            cur = format!("{}{suffix}", &orig[..keep]);
+            i += 1;
+        }
+        out.push(cur);
+    }
+    out
+}
+
 fn figure_colname_internal(node: &pb::Node, name: &mut Option<String>) -> i32 {
     let Some(n) = node.node.as_ref() else {
         return 0;
@@ -1420,5 +1461,34 @@ impl<'a> Analyzer<'a> {
         }
         self.ps().next_resno = save;
         Ok(rlist)
+    }
+}
+
+#[cfg(test)]
+mod rp1070_index_column_names {
+    use super::index_column_names;
+
+    /// `ChooseIndexColumnNames` (15.20): a column its name, a call its
+    /// function's, a cast its argument's or else its type's, anything else
+    /// `expr`, a repeat suffixed until it is new.
+    #[test]
+    fn index_columns_are_named_as_postgresql_names_them() {
+        let keys: Vec<String> = [
+            "a",
+            "lower(t)",
+            "(a + 1)",
+            "upper(t)",
+            "lower(t)",
+            "(a + 2)",
+            "(t)::integer",
+            "((a + 1))::text",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            index_column_names(&keys),
+            ["a", "lower", "expr", "upper", "lower1", "expr1", "t", "text"]
+        );
     }
 }

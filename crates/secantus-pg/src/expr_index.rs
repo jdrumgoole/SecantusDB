@@ -55,6 +55,31 @@ pub(crate) fn is_bpchar_key(def: &TableDef, sql: &str, expr: &secantus_pgplan::C
 /// (`check_only`): it has no field, and a write evaluates its predicate
 /// only for the error it may raise, as `ExecInsertIndexTuples` evaluates
 /// every partial index's predicate for every row it inserts (RP-1455).
+/// An index keying expressions, as ANALYZE measures it
+/// ([`PgHandler::index_expression_columns`]).
+pub(crate) struct IndexExpressions {
+    pub name: String,
+    pub oid: i64,
+    /// Its hidden field (`__sqlexpr_<name>`).
+    pub field: String,
+    /// Keyed on one expression alone: the field holds its value, which a
+    /// WHERE over the expression reads (`expr_where`).
+    pub single: bool,
+    pub predicate: Option<secantus_pgplan::ColumnExpr>,
+    pub columns: Vec<IndexExpression>,
+}
+
+/// One expression column of an index.
+pub(crate) struct IndexExpression {
+    /// Its position in the index, from 1 (`staattnum`).
+    pub attnum: i32,
+    pub attname: String,
+    pub pg_type: String,
+    /// Its SQL, as the index keeps it.
+    pub sql: String,
+    expr: secantus_pgplan::ColumnExpr,
+}
+
 pub(crate) struct ExprIndex {
     pub field: String,
     /// A plain-column partial index's predicate, evaluated for its errors.
@@ -415,8 +440,142 @@ impl PgHandler {
         Ok(())
     }
 
-    /// Remove a dropped expression index's field from every row.
+    /// `def`'s indexes that key an expression, each with its expression
+    /// columns as ANALYZE measures them (`compute_index_stats`): a column
+    /// whose key is an expression (`indkey` 0), its `pg_attribute` name
+    /// ([`secantus_pgplan::index_column_names`]) and type. An expression
+    /// whose type is not known, or which does not plan, is left out.
+    pub(crate) fn index_expression_columns(&self, def: &TableDef) -> Vec<IndexExpressions> {
+        let mut out = Vec::new();
+        let stored = self
+            .storage
+            .list_indexes_shared(self.db(), &def.name)
+            .unwrap_or_default();
+        for ix in self.table_index_relations_of(&def.name) {
+            if !ix.ready || ix.origin.is_some() || !ix.keys.contains(&0) {
+                continue;
+            }
+            let Some(doc) = stored
+                .iter()
+                .find(|d| d.get_str("name") == Ok(ix.name.as_str()))
+            else {
+                continue;
+            };
+            let Some((exprs, _)) = Self::index_expressions(doc) else {
+                continue;
+            };
+            if exprs.len() != ix.keys.len() {
+                continue;
+            }
+            let predicate = doc
+                .get_str("sqlPredicate")
+                .ok()
+                .or_else(|| {
+                    doc.get_document("options")
+                        .ok()
+                        .and_then(|o| o.get_str("sqlPredicate").ok())
+                })
+                .map(|p| secantus_pgplan::plan_check_expression(p, def));
+            let predicate = match predicate {
+                Some(Ok(p)) => Some(p),
+                Some(Err(_)) => continue,
+                None => None,
+            };
+            let names = secantus_pgplan::index_column_names(&exprs);
+            let mut columns = Vec::new();
+            for (i, (sql, key)) in exprs.iter().zip(&ix.keys).enumerate() {
+                if *key != 0 {
+                    continue;
+                }
+                let Ok(expr) = secantus_pgplan::plan_check_expression(sql, def) else {
+                    continue;
+                };
+                let ty = secantus_pgplan::column_expr_type(&expr).to_string();
+                if ty.is_empty() {
+                    continue;
+                }
+                columns.push(IndexExpression {
+                    attnum: i as i32 + 1,
+                    attname: names[i].clone(),
+                    pg_type: ty,
+                    sql: sql.clone(),
+                    expr,
+                });
+            }
+            if columns.is_empty() {
+                continue;
+            }
+            out.push(IndexExpressions {
+                name: ix.name.clone(),
+                oid: ix.oid,
+                field: Self::expression_index_field(&ix.name),
+                single: exprs.len() == 1,
+                predicate,
+                columns,
+            });
+        }
+        out
+    }
+
+    /// ANALYZE's statistics of `def`'s index expressions over its sample
+    /// `rows` of a table estimated at `totalrows` (`compute_index_stats`):
+    /// per index, the rows its predicate admits, and over them each
+    /// expression's values as [`Self::stats_entry`] measures a column's,
+    /// computed ones (a 4-byte varlena header). Kept by index name, each
+    /// with the index's oid, so a later index of the name reads none.
+    pub(crate) fn analyze_index_expressions(
+        &self,
+        def: &TableDef,
+        rows: &[Document],
+        target: usize,
+        totalrows: f64,
+    ) -> PgWireResult<Document> {
+        let mut out = Document::new();
+        if rows.is_empty() {
+            return Ok(out);
+        }
+        for ix in self.index_expression_columns(def) {
+            let mut admitted: Vec<&Document> = Vec::with_capacity(rows.len());
+            for row in rows {
+                let keep = match &ix.predicate {
+                    Some(p) => {
+                        secantus_pgplan::apply_row_expr(p, row).map_err(|e| Self::err(&e))?
+                            == Bson::Boolean(true)
+                    }
+                    None => true,
+                };
+                if keep {
+                    admitted.push(row);
+                }
+            }
+            // `tupleFract`: the share of the sample the index holds.
+            let indexrows = (admitted.len() as f64 / rows.len() as f64 * totalrows).ceil();
+            let mut columns = Document::new();
+            if !admitted.is_empty() {
+                for col in &ix.columns {
+                    let values = admitted
+                        .iter()
+                        .map(|r| secantus_pgplan::apply_row_expr(&col.expr, r))
+                        .collect::<Result<Vec<Bson>, _>>()
+                        .map_err(|e| Self::err(&e))?;
+                    let refs: Vec<Option<&Bson>> = values.iter().map(Some).collect();
+                    let c = secantus_pgcatalog::Column::new(&col.attname, &col.pg_type, false);
+                    let entry = Self::stats_entry(&c, &refs, target, true, indexrows);
+                    columns.insert(col.attnum.to_string(), entry);
+                }
+            }
+            out.insert(
+                ix.name.clone(),
+                bson::doc! {"oid": ix.oid, "columns": columns},
+            );
+        }
+        Ok(out)
+    }
+
+    /// Remove a dropped expression index's field from every row, and the
+    /// statistics ANALYZE kept of its expressions (`RemoveStatistics`).
     pub(crate) fn clear_expr_field(&self, table: &str, field: &str) -> PgWireResult<()> {
+        self.forget_expression_statistics(table, field)?;
         self.update_rows_raw(
             table,
             &bson::doc! { field: { "$exists": true } },

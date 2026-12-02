@@ -3968,39 +3968,6 @@ its domain through a join, a WITH, a FROM subquery and a set operation all
 of whose branches are of the domain (`domain_scope.rs`).
 
 
-## Found while working RP-693 (2026-11-18)
-
-Measured on PostgreSQL 15.19 (port 5415) over a scratch table. The gap
-test is in `tests/backlog/test_rp_found_rp693.py`.
-
-- [ ] **OPEN -- EXPLAIN prints an expression index's condition as a
-      `Filter`, and a Seq Scan when it is ANDed with another clause.** A
-      text, `varchar` and `char(n)` key is fixed (2026-11-30: ANALYZE's
-      correlation is read wherever the keys order as the column does,
-      `column_key_order`). What remains, on `e1(a int, b int, t text)`
-      with `e1_l` on `lower(t)`, 2,000 analysed rows `'x'||i`:
-      `lower(t) = 'x1'` is `Index Scan using e1_l` with `Index Cond:` at
-      `cost=0.28..8.29 rows=1` on 15.20, and here `Filter:` at
-      `cost=0.00..0.00 rows=0`; ANDed with `b < 0` it is an Index Scan
-      (`0.28..8.30`) there and an unpriced Seq Scan here; `lower(t) >
-      'x99' and b < 0` and an `IN` list are Bitmap Heap Scans there.
-      ANALYZE keeps no statistics for an index's expression
-      (`compute_index_stats`): 15.20 has a `pg_statistic` row whose
-      `starelid` is the index, shown in `pg_stats` as tablename `e1_l`,
-      attname `lower`, width 8, n_distinct -1, correlation -0.38968256;
-      here there is none. The fix: evaluate each index expression over
-      ANALYZE's sample (`extstats.rs` does so for CREATE STATISTICS,
-      `stats_entry` with `computed`), keep the rows and show them in both
-      catalogs, dropped with the index; carry the constant in `ExprQual`
-      (which keeps only the operator), match its expression to an
-      index's, and price its index, bitmap and sequential paths
-      (`user_paths` takes a stored field per key); print the clause as
-      the scan's `Index Cond` / `Recheck Cond`.
-      Only the plan text and the catalog rows differ: the rows a query
-      returns are right.
-      Verify: tests/backlog/test_rp_found_rp693.py::test_explain_expression_index_with_a_filter
-      Backlog-ID: RP-1070
-
 ## Found while working RP-1341 (2026-12-01)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
@@ -4213,6 +4180,71 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       costs differ.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_group_by_of_indexed_text
       Backlog-ID: RP-1503
+
+## Found while working RP-1070 (2026-12-02)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
+EXPLAIN with costs, over analysed tables `(a int, b int, t text)` of 2,000
+rows `(i, i, 'x'||i)` unless an item says otherwise. The gap tests are in
+`tests/backlog/test_rp_found_rp1070_expr.py`. Since RP-1070 ANALYZE keeps
+each index expression's statistics (`analyze_index_expressions`), and a
+comparison of an expression an index keys alone is priced as its hidden
+field (`index_expression_fields`).
+
+- [ ] **OPEN -- A comparison of an indexed expression written through an
+      alias does not read the index.** With `x_l` on `lower(t)`, `select *
+      from x x where lower(x.t) = 'x5'` is `Index Scan using x_l on x x`
+      (`cost=0.28..8.29`, `Index Cond: (lower(t) = 'x5'::text)`) on 15.20,
+      and here an unpriced Seq Scan filtering every row; a join's `where
+      lower(f1.t) = 'x5'` is the same (15.20: the Index Scan under a Hash
+      Join, `cost=8.31..63.57`). `expr_where::rewrite` compares the
+      deparsed operand with the index's expression, and `lower(x.t)` is
+      not `lower(t)`. The rows are right; the scan reads the whole table.
+      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_qualified_indexed_expression_reads_its_index
+      Backlog-ID: RP-1792
+- [ ] **OPEN -- A comparison of an indexed expression the index cannot
+      serve is not estimated from the expression's statistics.** `lower(t)
+      like 'x1%'` (in C.UTF-8 no B-tree serves LIKE) is a Seq Scan at
+      `rows=1111` on 15.20, `examine_variable` finding the index's
+      `pg_statistic` row for `lower(t)`; here it is unpriced, since
+      `expression_index_could_match` declines an `ExprQual` over an
+      indexed expression. The fix gives `ExprQual` the expression's stored
+      statistics where an index keys it.
+      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_pattern_over_an_indexed_expression_reads_its_statistics
+      Backlog-ID: RP-1793
+- [ ] **OPEN -- An index expression that returns a column's own datum is
+      measured with a 4-byte header.** With an index on `coalesce(t, '')`,
+      `pg_stats.avg_width` is 5 on 15.20 and 8 here: `coalesce` (like
+      `nullif`, `greatest`, a CASE branch, a binary-coercible cast)
+      returns the heap's datum with its 1-byte header, where a call such
+      as `lower` makes a new value. `analyze_index_expressions` takes
+      every value as computed.
+      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_passed_through_index_expression_keeps_its_width
+      Backlog-ID: RP-1794
+- [ ] **OPEN -- A comparison of an indexed `coalesce(t, '')` is unpriced.**
+      `coalesce(t, '') = 'x5'` is an Index Scan at `cost=0.28..8.29` on
+      15.20 and unpriced here: `expression_operators` (`expr_side`) does
+      not model COALESCE, so the expression's cost is unknown and the
+      hidden field is not offered to the cost model.
+      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_coalesce_index_condition_is_priced
+      Backlog-ID: RP-1795
+- [ ] **OPEN -- An expression index's `relpages` is not its B-tree's.**
+      Over 5,000 rows inserted after the indexes were made, `pg_class`
+      holds 24 pages for an index on `lower(t)` and 16 for one on `(a *
+      2)` on 15.20, and 15 for each here: the B-tree model
+      (`btree_shape`) finds no type for the hidden field it keys, and the
+      size it records is not the model's. Plans over these indexes match
+      at these sizes; a scan reading many of their pages would not.
+      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_expression_index_has_its_pages
+      Backlog-ID: RP-1796
+- [ ] **OPEN -- An index keying a column and an expression serves
+      neither.** Over an index on `(a, lower(t))`, `a = 5` is an Index Only
+      Scan (`cost=0.28..8.29`) on 15.20 and a Seq Scan here, and `lower(t)
+      = 'x50'` a Seq Scan at `cost=0.00..41.00` there and unpriced here.
+      `key_fields` maps only an index keyed on one expression alone to its
+      hidden field, which holds a document of every key for this one.
+      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_index_keying_a_column_and_an_expression_serves_both
+      Backlog-ID: RP-1797
 
 ## Found while working RP-665 (2026-11-10)
 
