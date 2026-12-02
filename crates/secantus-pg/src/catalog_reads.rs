@@ -1445,8 +1445,12 @@ impl<'a> Model<'a> {
                                 a == lead && *o == RELATION_RELATION && *oa == 1 && *o != rel.oid
                             })
                         }) {
-                            self.param_scans
-                                .push((self.exec.len(), rel.clone(), ix.clone(), *other));
+                            self.param_scans.push((
+                                self.exec.len(),
+                                rel.clone(),
+                                ix.clone(),
+                                *other,
+                            ));
                         }
                     }
                     if *covering {
@@ -2966,7 +2970,9 @@ impl<'a> Model<'a> {
                 .map(|(oid, _, _)| {
                     let mut eq = needs.eq_consts.clone();
                     eq.push((lead, Bson::Int64(*oid)));
-                    let n = self.h.cr_catalog_matches(&rel, &ix, &eq, &needs.range_consts);
+                    let n = self
+                        .h
+                        .cr_catalog_matches(&rel, &ix, &eq, &needs.range_consts);
                     Scan::Index(ix.oid, vec![K::O(*oid)], n)
                 })
                 .collect();

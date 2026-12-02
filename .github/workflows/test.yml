@@ -1933,6 +1933,9 @@ jobs:
           # PostgreSQL 15.19's (tools/probes/pg_rule_trees.expected.json).
           # Binary only.
           files="$files tests/test_rust_pg_rule_trees.py"
+          # Joins of system catalogs (RP-1768), held to PostgreSQL 15.20's
+          # answers, unprepared and prepared. Binary only.
+          files="$files tests/test_rust_pg_catalog_joins.py"
           fi
           echo "oracle suites: $files"
           test -n "$files"

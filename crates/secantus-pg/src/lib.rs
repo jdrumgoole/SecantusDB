@@ -13768,7 +13768,14 @@ impl PgHandler {
             if probe_right {
                 (&join.left.0, &lf, &left_preds, left_pin, &join.right.0, &rf)
             } else {
-                (&join.right.0, &rf, &right_preds, right_pin, &join.left.0, &lf)
+                (
+                    &join.right.0,
+                    &rf,
+                    &right_preds,
+                    right_pin,
+                    &join.left.0,
+                    &lf,
+                )
             };
         // The pin is one of the WHERE's own predicates, applied again by the
         // join: reading through it drops only rows the join would drop.
@@ -13779,7 +13786,10 @@ impl PgHandler {
             None => self.table_docs(other_table)?,
         };
         let mut key: Option<Option<i64>> = Some(None);
-        for row in other.iter().filter(|d| other_preds.iter().all(|keep| keep(d))) {
+        for row in other
+            .iter()
+            .filter(|d| other_preds.iter().all(|keep| keep(d)))
+        {
             let k = match row.get(other_field) {
                 None | Some(Bson::Null) => continue,
                 Some(Bson::Int32(n)) => i64::from(*n),

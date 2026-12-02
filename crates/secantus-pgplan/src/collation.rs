@@ -470,7 +470,8 @@ pub fn icu_collations() -> impl Iterator<Item = (i64, &'static str, &'static str
 /// The recorded ICU collations by name: `(locale, collversion)`. Read once:
 /// `pg_collation`'s rows ask for every built-in's version, and a scan of the
 /// table per name made each read of the catalog quadratic in it (RP-1768).
-fn icu_by_name() -> &'static std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)> {
+fn icu_by_name(
+) -> &'static std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)> {
     static BY_NAME: std::sync::OnceLock<
         std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)>,
     > = std::sync::OnceLock::new();
