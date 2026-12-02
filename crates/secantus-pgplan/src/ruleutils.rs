@@ -7255,6 +7255,18 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
                     s
                 }
             },
+            // `namein` keeps at most `NAMEDATALEN - 1` bytes, clipped at a
+            // character boundary (`pg_mbcliplen`); `nameout` prints them.
+            ("name", Val::Sval(v)) => {
+                let mut end = 0;
+                for (at, ch) in v.sval.char_indices() {
+                    if at + ch.len_utf8() > 63 {
+                        break;
+                    }
+                    end = at + ch.len_utf8();
+                }
+                v.sval[..end].to_string()
+            }
             _ => return None,
         };
         out.push(Some(text));

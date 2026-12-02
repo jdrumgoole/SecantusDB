@@ -404,13 +404,16 @@ impl Column<'_> {
     }
 
     /// `var_eq_const` (negated for `<>`). `None` where the MCV list's
-    /// contents depend on an order this module does not reproduce.
+    /// contents depend on an order this module does not reproduce: more
+    /// values repeat than the list holds, and its keys do not order as the
+    /// column compares (neither `numeric` nor `ordered`), so which of the
+    /// values tied in count `compute_scalar_stats` kept is unknown.
     pub fn eq_sel(&self, key: &[u8], negate: bool) -> Option<f64> {
         let nullfrac = self.null_frac();
         let mut selec = if self.unique && self.tuples >= 1.0 {
             1.0 / self.tuples
         } else if let Some((_, slots)) = self.stats {
-            if !self.numeric && !slots.mcv_complete {
+            if !self.numeric && !self.ordered && !slots.mcv_complete {
                 return None;
             }
             match slots.mcv.iter().find(|(v, _)| v.as_slice() == key) {
@@ -1760,6 +1763,41 @@ mod tests {
             rows(g.clause_sel(Op::Eq, &int_key(3)).unwrap(), 300.0),
             28.0
         );
+    }
+
+    /// PostgreSQL 15.20's estimate of `n = 'n1'` over 2,000 analysed rows
+    /// `'n'||(i%200)` of a `name` (or a `text` in `C.UTF-8`): 10 rows. Two
+    /// hundred values repeat, more than the MCV list holds, but a bytewise
+    /// column's keys order as `compute_scalar_stats` sorts them, so which
+    /// of the tied values it kept is known (RP-1499); in an order not
+    /// reproduced it is not.
+    #[test]
+    fn an_ordered_string_equality_reads_an_incomplete_mcv_list() {
+        let values: Vec<Sampled> = (1..=2000)
+            .map(|i| Some((format!("n{}", i % 200).into_bytes(), 0)))
+            .collect();
+        let stats = crate::hashagg::analyze_column(&values, -1);
+        let slots = scalar_slots(&values, 100);
+        assert!(!slots.mcv_complete);
+        let column = |ordered: bool| Column {
+            stats: Some((stats, &slots)),
+            unique: false,
+            boolean: false,
+            numeric: false,
+            ordered,
+            string: true,
+            c_collation: false,
+            actual: None,
+            pad: 0,
+            tuples: 2000.0,
+        };
+        let rows = |sel: f64| crate::costsize::clamp_row_est(sel * 2000.0);
+        assert_eq!(rows(column(true).clause_sel(Op::Eq, b"n1").unwrap()), 10.0);
+        assert_eq!(
+            rows(column(true).clause_sel(Op::Ne, b"n1").unwrap()),
+            1990.0
+        );
+        assert_eq!(column(false).clause_sel(Op::Eq, b"n1"), None);
     }
 
     /// PostgreSQL 15.19's row estimates over 300 analysed rows: `g in (1, 2,
