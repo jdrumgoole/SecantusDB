@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 struct Deps {
     fields: BTreeSet<String>,
-    id: bool,
+    /// `_id`, or the paths inside it.
+    id: BTreeSet<String>,
     /// Paths an earlier stage wrote: a later read of them reads no source
     /// field.
     written: Vec<String>,
@@ -34,7 +35,7 @@ impl Deps {
                 continue;
             }
             if path == "_id" || path.starts_with("_id.") {
-                self.id = true;
+                self.id.insert(path);
             } else {
                 self.fields.insert(path);
             }
@@ -58,76 +59,92 @@ impl Deps {
                 kept.push(f.clone());
             }
         }
-        if kept.is_empty() && !self.id {
+        if kept.is_empty() && self.id.is_empty() {
             return None;
         }
         let mut out = Document::new();
-        if self.id {
+        if self.id.contains("_id") {
             out.insert("_id", 1_i32);
+        } else {
+            for path in &self.id {
+                if !out.keys().any(|k| path.starts_with(&format!("{k}."))) {
+                    out.insert(path.clone(), 1_i32);
+                }
+            }
         }
         for f in kept {
             out.insert(f, 1_i32);
         }
-        if !self.id {
+        if self.id.is_empty() {
             out.insert("_id", 0_i32);
         }
         Some(out)
     }
 }
 
-/// An inclusion or computed `$project`'s reads: whether `_id` is kept, and
-/// what the other fields read. `None`: an exclusion, which passes the rest
-/// of the document along.
+/// An inclusion or computed `$project`'s reads. `_id` is kept unless the
+/// stage says otherwise, a value of its own included. A field computed
+/// inside another reads the top-level field it is put in (measured 8.2.11,
+/// 2026-12-01, RM-920: `{"b.c.k": "$a"}` reads `a` and `b`). `None`: an
+/// exclusion, which passes the rest of the document along, or a read of
+/// the whole document.
 fn project_reads(spec: &Document, deps: &mut Deps) -> Option<()> {
-    let mut id = true;
+    let keeps_id = match spec.get("_id") {
+        Some(v) => is_on(v) == Some(true),
+        None => !spec.keys().any(|k| k.starts_with("_id.")),
+    };
     let mut included = false;
     for (field, value) in spec {
-        let on = match value {
-            Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => {
-                Some(truthy(value))
-            }
-            _ => None,
-        };
-        if field == "_id" {
-            match on {
-                Some(keep) => id = keep,
-                None => deps.expr(value)?,
-            }
+        if field == "_id" && is_on(value).is_some() {
             continue;
         }
-        match on {
-            Some(true) => {
-                included = true;
-                deps.read(vec![field.clone()]);
-            }
-            Some(false) => return None,
-            None => {
-                included = true;
-                // A nested inclusion (`{n: {k: 1}}`) or an expression.
-                match value {
-                    Bson::Document(d) if !d.keys().any(|k| k.starts_with('$')) => {
-                        let mut nested = Deps::default();
-                        project_reads(d, &mut nested)?;
-                        deps.read(
-                            nested
-                                .fields
-                                .into_iter()
-                                .map(|f| format!("{field}.{f}"))
-                                .collect(),
-                        );
-                    }
-                    other => deps.expr(other)?,
-                }
-            }
+        included = true;
+        let nested = field.contains('.');
+        if field_reads(field, value, nested, deps)? {
+            let top = field.split('.').next().unwrap_or(field);
+            deps.read(vec![top.to_string()]);
         }
     }
-    if !included && !id {
+    if !included && !keeps_id {
         return None;
     }
-    if id {
+    if keeps_id {
         deps.read(vec!["_id".to_string()]);
     }
     Some(())
+}
+
+/// The flag a projection value is, if it is one.
+fn is_on(v: &Bson) -> Option<bool> {
+    match v {
+        Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => Some(truthy(v)),
+        _ => None,
+    }
+}
+
+/// What the projection value at `path` reads, and whether it computes a
+/// field inside another (`nested`: `path` is inside one). `None` as
+/// [`project_reads`].
+fn field_reads(path: &str, value: &Bson, nested: bool, deps: &mut Deps) -> Option<bool> {
+    match (is_on(value), value) {
+        (Some(true), _) => {
+            deps.read(vec![path.to_string()]);
+            Some(false)
+        }
+        (Some(false), _) => None,
+        // A nested projection (`{n: {k: 1}}`).
+        (None, Bson::Document(d)) if !d.keys().any(|k| k.starts_with('$')) => {
+            let mut computes = false;
+            for (k, v) in d {
+                computes |= field_reads(&format!("{path}.{k}"), v, true, deps)?;
+            }
+            Some(computes)
+        }
+        (None, expr) => {
+            deps.expr(expr)?;
+            Some(nested)
+        }
+    }
 }
 
 /// What a run of stages reads of each document.
@@ -296,9 +313,7 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
                 match reads(&stages) {
                     Reads::Fields(inner) => {
                         deps.read(inner.fields.into_iter().collect());
-                        if inner.id {
-                            deps.read(vec!["_id".to_string()]);
-                        }
+                        deps.read(inner.id.into_iter().collect());
                     }
                     Reads::Whole => whole = true,
                     Reads::Unknown => return Step::Unknown,
@@ -417,6 +432,40 @@ mod tests {
             ]),
             Some(doc! { "_id": 1, "t": 1 })
         );
+    }
+
+    /// What a computed `$project` left in the pipeline reads (8.2.11,
+    /// 2026-12-01; RM-920).
+    #[test]
+    fn a_computed_project_reads_its_paths() {
+        let cases = [
+            (doc! { "_id": "$a" }, Some(doc! { "a": 1, "_id": 0 })),
+            (doc! { "_id": { "$literal": 1 } }, None),
+            (
+                doc! { "_id": { "z": "$a" } },
+                Some(doc! { "_id": 1, "a": 1 }),
+            ),
+            (doc! { "_id": "$_id.q" }, Some(doc! { "_id.q": 1 })),
+            (
+                doc! { "_id": { "x": 1 }, "k": "$a" },
+                Some(doc! { "_id.x": 1, "a": 1 }),
+            ),
+            (
+                doc! { "b.c.k": "$a", "b.d": 1 },
+                Some(doc! { "_id": 1, "a": 1, "b": 1 }),
+            ),
+            (
+                doc! { "b": { "c": { "k": "$a" } } },
+                Some(doc! { "_id": 1, "a": 1, "b": 1 }),
+            ),
+            (
+                doc! { "b": { "_id": 1 }, "k": "$a" },
+                Some(doc! { "_id": 1, "a": 1, "b._id": 1 }),
+            ),
+        ];
+        for (spec, want) in cases {
+            assert_eq!(p(vec![doc! { "$project": spec.clone() }]), want, "{spec}");
+        }
     }
 
     #[test]

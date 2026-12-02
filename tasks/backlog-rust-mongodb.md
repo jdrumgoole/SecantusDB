@@ -1433,17 +1433,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       RM-941.
       Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_set_moves_into_both_sides_of_a_union
       Backlog-ID: RM-1007
-- [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
-      the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
-      constant or an `$add`, the `$skip` or `$limit` before or after it)
-      mongod 8.2.11 explains a `$cursor` of the fields read and a
-      `$project`, and keeps a `$lookup` after them classic; this server
-      explains one `PROJECTION_DEFAULT` (`shape.rs`), and its push-down rule
-      (`secantus-core`'s `sbe.rs`) counts the `$project` as taken. A
-      `$project` of a path is taken behind paging on both. Found 2026-11-30
-      working RM-827.
-      Verify: tests/backlog/test_rm_computed_project_paging.py::test_a_computed_project_behind_paging_stays_in_the_pipeline
-      Backlog-ID: RM-920
 - [ ] **A null match on an array position matches an array without it.**
       `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
       nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
@@ -3712,6 +3701,30 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       2026-12-01).
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
+
+- [ ] **A `$project` that computes `_id` puts it first.** For
+      `[{$project: {_id: "$a", a: 1}}]` mongod 8.2.11 returns `{a: 1, _id:
+      1}`, the computed `_id` after the included field, and this server
+      `{_id: 1, a: 1}`. Measured 2026-12-01 working RM-920.
+      Verify: tests/backlog/test_rm_found_rm920.py::test_a_computed_id_follows_the_included_fields
+      Backlog-ID: RM-1070
+
+- [ ] **`explain` lists `$toString` as written.** mongod 8.2.11 prints
+      `{$toString: "$a"}` in a `$project` as the `$convert` it parses it
+      into (`{$convert: {input: "$a", to: {$const: "string"}, format:
+      {$const: "auto"}}}`); this server prints `{$toString: ["$a"]}`. The
+      other `$to...` operators were not measured. Measured 2026-12-01
+      working RM-920.
+      Verify: tests/backlog/test_rm_found_rm920.py::test_to_string_is_listed_as_a_convert
+      Backlog-ID: RM-1071
+
+- [ ] **`explain` plans a `textScore` read with no `$text`.** mongod
+      8.2.11 refuses `[{$limit: 2}, {$project: {k: {$meta: "textScore"}}}]`
+      with 40218 (query requires text score metadata, but it is not
+      available); this server's `explain` answers a plan. Measured
+      2026-12-01 working RM-920.
+      Verify: tests/backlog/test_rm_found_rm920.py::test_explain_refuses_text_score_without_text
+      Backlog-ID: RM-1072
 
 ## Found working RM-1048, oplog scans (2026-12-01)
 
