@@ -974,13 +974,6 @@ These are explicit non-goals. Don't add them without a reason.
       and one above the `OR` (not checked). Found 2026-12-01 (RM-939).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_counts_the_fetch_in_each_branch
       Backlog-ID: RM-972
-- [ ] **An `$or` whose branches an `$expr` beside it empties names two
-      scans.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
-      4]}}` over `a_1` and `b_1`, mongod 8.2.11 says `IXSCAN { b: 1 }`; this
-      server says it twice. Both examine no key, in a `find` or a write.
-      Found 2026-12-01 (RM-939).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_branch_an_expr_empties_names_one_scan
-      Backlog-ID: RM-973
 - [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
       `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
       0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
