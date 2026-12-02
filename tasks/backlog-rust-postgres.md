@@ -137,8 +137,9 @@ one beside it.
   `SECANTUS_PG_REFERENCE_INITDB=1` makes a new store numbered so; the
   corpora's recorded answers (`tests/test_rust_pg_corpora.py`) were
   measured on the reference clusters and run so. One process serves
-  stores of one numbering: a second store numbered otherwise is refused
-  when it opens.
+  stores of one set of `initdb` collations: a second store whose
+  collations differ (by numbering, name or oid) is refused by name when
+  it opens.
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -2200,13 +2201,23 @@ a regression test.
       5, where this server reports 23, 11 and 6, and `collname`'s
       `n_distinct` is -1 there, -0.9197194 here. A recorded oid in those
       models whose collation this host did not make keeps its place in
-      the model's order (`initdb::key`). The fix builds the two heaps
-      and their indexes from the rows made, as `initdb`'s inserts and
-      its closing VACUUM FREEZE and ANALYZE leave them. Also not
-      measured: a host ICU locale ICU4X cannot build is refused by name
-      (0A000) when used; `kok-IN-x-icu` (ICU 74 here, not in the
-      reference) is collated as ICU4X collates `kok-IN`, unmeasured
-      against ICU.
+      the model's order (`initdb::key`), and a collation only this host
+      made (`kok-IN-x-icu` here) has no place in them at all. The fix
+      builds the two heaps and their indexes from the rows made, as
+      `initdb`'s inserts and its closing VACUUM FREEZE and ANALYZE leave
+      them. Also measured (2026-12-02, same host): ordering follows ICU4X
+      and the reference's ICU (collversion 153.136.48), not the host's
+      ICU 74 (153.121.44.8). 13 of 14 collations sampled order alike
+      (`da`, `de-AT`, `sv`, `ru`, `ja`, `zh`, `ko`, `tr`, `es`, `cs`,
+      `und`, `hi`, `as`), but the Devanagari conjunct rule
+      (`collation.rs`, CONJUNCT_TAILORINGS) does not: for `kok`,
+      `kok-IN` and `mr` PostgreSQL here orders `... स ह ळ क्ष` and
+      `ख ज्ञ ञ`, this server `... ह क्ष ज्ञ ळ`. Following the host
+      ICU's version is Joe's call (his 2026-12-02 decision kept ordering
+      on ICU4X). A host-only collation is refused by name (0A000) when
+      ICU4X cannot build its locale, or tailors it where the host's ICU
+      does not or the other way round (`kok-IN-x-icu` passes: both
+      tailor it).
       Verify: tests/backlog/test_rp_catalog_reads.py::test_the_host_dependent_catalogs_pages_and_statistics
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since

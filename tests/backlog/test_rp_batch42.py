@@ -50,6 +50,9 @@ SCENARIOS: dict[str, tuple[str, bool, list[str]]] = {
         False,
         [
             "begin",
+            # The literal names `danish`'s map before the drop, so its
+            # count after it is not vacuous.
+            "select count(*) from pg_ts_config_map where mapcfg = {initdb:13632}",
             "drop text search configuration danish",
             "select count(*) from pg_ts_config where cfgname = 'danish'",
             "select count(*) from pg_ts_config_map where mapcfg = {initdb:13632}",
@@ -83,6 +86,7 @@ SCENARIOS: dict[str, tuple[str, bool, list[str]]] = {
 EXPECTED: dict[str, Any] = {
     "a built-in configuration dropped": [
         "BEGIN",
+        [("19",)],
         "DROP TEXT SEARCH CONFIGURATION",
         [("0",)],
         [("0",)],
