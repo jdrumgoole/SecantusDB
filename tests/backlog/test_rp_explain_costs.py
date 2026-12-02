@@ -22494,9 +22494,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on s  (cost=0.00..1.30 rows=30 width=20)",
         ],
     ),
-    # Still open: no counts below the loop (RP-978).
+    # ANALYZE's counts below a nested loop into a hash join over a
+    # parameterized index scan, which printed none below the loop (RP-978,
+    # fixed): every loop rebuilds the Hash for its row's key.
     "analyze of a nested loop into a parameterized hash join": (
-        "RP-978",
+        "RP-978:fixed",
         _ANALYSED_TWO,
         "explain (analyze, costs off, timing off, summary off)"
         " select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
@@ -22509,6 +22511,56 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Hash (actual rows=1 loops=2)",
             "              Buckets: 1024  Batches: 1  Memory Usage: 9kB",
             "              ->  Index Scan using k_pkey on k (actual rows=1 loops=2)",
+            "                    Index Cond: (a = s2.a)",
+        ],
+    ),
+    # The first loop's key finds nothing: the probe row fetched before
+    # the build is all that loop reads of `e` (`ExecHashJoinImpl`), and
+    # the next loop, a probe row seen, reads it whole (RP-978, fixed).
+    "analyze of a nested loop into a parameterized hash join that misses first": (
+        "RP-978:fixed",
+        _ANALYSED
+        + [
+            "create table s2 (a int, c text)",
+            "insert into s2 values (5000, 'z'), (1, 'y')",
+            "analyze s2",
+        ],
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
+        [
+            "Nested Loop Left Join (actual rows=2 loops=1)",
+            "  ->  Seq Scan on s2 (actual rows=2 loops=1)",
+            "  ->  Hash Join (actual rows=0 loops=2)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e (actual rows=500 loops=2)",
+            "        ->  Hash (actual rows=0 loops=2)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 9kB",
+            "              ->  Index Scan using k_pkey on k (actual rows=0 loops=2)",
+            "                    Index Cond: (a = s2.a)",
+        ],
+    ),
+    # Every key finds nothing: one probe row read in all, and no loop's
+    # table holds a tuple, so its peak is the bucket array alone (RP-978,
+    # fixed).
+    "analyze of a nested loop into a parameterized hash join that never hashes": (
+        "RP-978:fixed",
+        _ANALYSED
+        + [
+            "create table s2 (a int, c text)",
+            "insert into s2 values (5000, 'z'), (6000, 'y')",
+            "analyze s2",
+        ],
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from s2 left join (e join k on k.a = e.a) on s2.a = k.a",
+        [
+            "Nested Loop Left Join (actual rows=2 loops=1)",
+            "  ->  Seq Scan on s2 (actual rows=2 loops=1)",
+            "  ->  Hash Join (actual rows=0 loops=2)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        ->  Hash (actual rows=0 loops=2)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 8kB",
+            "              ->  Index Scan using k_pkey on k (actual rows=0 loops=2)",
             "                    Index Cond: (a = s2.a)",
         ],
     ),
