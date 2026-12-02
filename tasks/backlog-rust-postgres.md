@@ -2590,8 +2590,8 @@ a regression test.
       Hash Right Join on both, which probes in `ix`'s scan order, so the
       two keys alternate; here all ten matches of the first key come
       first. EXPLAIN agrees on both plans; which step of the general
-      join's ordering declines each is not yet known (RP-1335 is a hash
-      table that outgrows its buckets). Found while working RP-1317.
+      join's ordering declines each is not yet known (RP-1335, fixed, was a
+      hash table that outgrows its buckets). Found while working RP-1317.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
       Backlog-ID: RP-1617
 
@@ -3090,40 +3090,51 @@ a regression test.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
-- [ ] **A two-table hash right join whose table outgrows its buckets
-      returns its rows in another order.** `select x.c, z.c from u1 x left
-      join t5 z on z.b = x.a` (never analysed, 3,000 rows each; setup in
-      the gap test) is a Hash Right Join hashing `x` on both servers, whose
-      3,000 rows outgrow the 2,048 buckets the estimate of 2,040 sized
-      (`Buckets: 4096 (originally 2048)` on a private PostgreSQL 15.20
-      cluster). PostgreSQL returns the probes in `z`'s scan order, then the
-      2,994 rows nothing matched in the grown table's order; here
-      `hash_table_order_on` declines a table holding more rows than its
-      buckets, and `order_general_join_inputs` then keeps the inputs as
-      written, so the rows come out grouped by `x` (`u1` with every `z` it
-      matches first). The three-table chain sizes such a table's tuples
-      (`hash_batches`, RP-1114); the two-table general join carries no
-      hashed-tuple layout. Found while working RP-1170.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres_order
-      Backlog-ID: RP-1335
+- [ ] **EXPLAIN of a LEFT join on two equalities over never analysed
+      tables is unpriced and drawn as written.** `explain select x.c, z.c
+      from u1 x left join t5 z on z.b = x.a and z.a = x.b` (300 rows each,
+      never analysed; setup in the gap test) is `Hash Right Join
+      (cost=40.00..68.30 rows=1200 width=64)` hashing `x` in PostgreSQL
+      15.20 (a private cluster); here `Hash Left Join  (cost=0.00..0.00
+      rows=0 width=0)` hashing `z`, every cost zero. The rows are joined by
+      the right plan (`general_join_method` picks the Hash Right Join, and
+      its rows match PostgreSQL's, RP-1335's regression tests): only what
+      EXPLAIN draws differs. Found while working RP-1335.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two equalities over never analysed tables is priced]
+      Backlog-ID: RP-1757
 
-- [ ] **A FULL chain over a large hashed pair is planned and ordered
-      differently.** `select x.c, y.c, z.c from t5 z full join (u1 x join
-      t4 y on x.b = y.b) on z.b = x.a` (never analysed: `t4` 3,000 rows,
-      `t5` 300, `u1` 1,000; RP-1169's setup) returns the same 536,908 rows
-      as a private PostgreSQL 15.20 cluster in another order. PostgreSQL
-      hashes a Merge Join of `x` and `y` (with `enable_mergejoin` off, a
-      Hash Join hashing `x`), whose 428,800 rows split the Hash Full Join's
-      table into batches (`Buckets: 262144 (originally 16384)  Batches: 4
-      (originally 1)`), so each batch's unmatched pair rows come out after
-      that batch's probes, the first at row 36,895; here the pair is a Hash
-      Join hashing `y`, and the chain's FULL step carries no hashed-tuple
-      layout (`Step::hash_tuple` is `None`), so its table is never split
-      (`hash_batches`) and every unmatched row comes last. Two parts: the
-      pair's plan, and the FULL step's tuple layout. Found while working
-      RP-1169.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
-      Backlog-ID: RP-1333
+- [ ] **A LIMIT over a FULL join of a table and a pair returns other
+      rows.** `select x.c, y.c, z.c from t4 y full join (u1 x join t5 z on
+      x.a = z.b) on y.b = x.b limit 7` (never analysed: `t4` and `t5` 60
+      rows, `u1` 100; `_setup(60, 60, 100)` of the gap test) is a Limit over
+      a Hash Full Join hashing `y` in PostgreSQL 15.20 (a private cluster),
+      its outer the pair as a Nested Loop of `z` and a Materialize of `x`
+      with `Join Filter: (x.a = z.b)`, cheapest to start: `('u1', 'x57',
+      'zw1')`, `('u1', 'x50', 'zw1')`, ... Here the pair is a Hash Join and
+      the rows differ: `('u1', 'x1', 'zw1')`, `('u6', 'x1', 'zwwwwww6')`,
+      ... for `y` written first, `('u1', 'x1', 'zw1')`, `('u1', 'x8',
+      'zw1')`, ... for the pair written first (PostgreSQL returns the same
+      seven for both). The LIMIT search (`join_order.rs`) does not weigh
+      the nested loop under a FULL join for its startup cost. Found while
+      working RP-1333.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_limit_over_a_full_join_to_a_pair_returns_postgres_rows
+      Backlog-ID: RP-1761
+
+- [ ] **A FULL join of a table and a pair whose ON holds a filter returns
+      its rows in another order.** `select x.c, y.c, z.c from t5 z full
+      join (u1 x join t4 y on x.b = y.b) on z.b = x.a and z.a > 0` (never
+      analysed, `_setup(60, 60, 100)`) is a Hash Full Join hashing the Merge
+      Join of `x` and `y` (`Join Filter: (z.a > 0)`) in PostgreSQL 15.20 (a
+      private cluster); here the pair is a Hash Join hashing `y`, so the
+      Hash Full Join's table holds the pair's rows in another order: the
+      same 1,154 rows, `('u1', 'x1', 'zw1')`, `('u1', 'x57', 'zw1')`, ...
+      against `('u1', 'x36', 'zw1')`, `('u1', 'x29', 'zw1')`, ... The
+      three-table search declines a FULL join with a join filter
+      (`three_table_plan`: a Hash Full Join only, not weighed alone), and
+      the general search's pair is not PostgreSQL's. Found while working
+      RP-1333.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
+      Backlog-ID: RP-1762
 
 - [ ] **A Sort of an ORDER BY on a join key over a two-table join is
       unpriced.** With no LIMIT, `e`, `k` analysed (1000 rows, `k.a` the
@@ -4750,6 +4761,25 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_a_database_wide_analyze_traces_a_transaction_for_each_catalog
       Backlog-ID: RP-1741
 
+## Found while working RP-1437 (2026-12-02)
+
+Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
+gap tests are in `tests/backlog/test_rp_found_rp1437.py`.
+
+- [ ] **A partition bound is not coerced to the key's type modifier.**
+      `transformPartitionBoundValue` coerces each datum to the key column's
+      type AND typmod (`COERCION_ASSIGNMENT`), so under a `numeric(10,1)`
+      key `from (1.54) to (2)` is stored as `(1.5) TO (2.0)` and a row of
+      `1.5` routes into it; here the datum is cast to the bare type
+      (`prepare_partition`'s `canonical`), the bound stays `1.54`, and the
+      row is refused 23514 `no partition of relation "tm" found for row`.
+      The same coercion raises 22001 for an over-long `varchar(n)` /
+      `char(n)` datum (an explicit cast would truncate instead) and rounds
+      a `timestamp(p)`: the fix needs assignment coercion, not a cast to
+      `format_type_text(ty, typmod)`.
+      Verify: tests/backlog/test_rp_found_rp1437.py::test_a_bound_is_coerced_to_the_keys_typmod
+      Backlog-ID: RP-1758
+
 ## Found while working RP-1228 (2026-11-30)
 
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
@@ -4765,13 +4795,6 @@ gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
       before choosing.
       Verify: tests/backlog/test_rp_found_rp1228.py::test_a_hash_key_hashes_under_its_collation
       Backlog-ID: RP-1436
-
-- [ ] **`pg_get_partition_constraintdef` is refused (0A000).** PostgreSQL
-      prints the partition's constraint as `get_partition_qual_relid`
-      builds it, each comparison under the key's collation:
-      `((t IS NOT NULL) AND (t = ANY (ARRAY['a'::text, 'b'::text])))`.
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_pg_get_partition_constraintdef_prints_the_constraint
-      Backlog-ID: RP-1437
 
 - [ ] **A failing row's detail prints stored values, not their types'
       output.** `Failing row contains (8.0.0.1).` for an `inet` column is

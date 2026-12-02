@@ -411,6 +411,9 @@ pub(crate) fn explicit_opclass(method: &str, parts: &[String], pg_type: &str) ->
     let intype = o.intype;
     let accepts = Some(intype) == type_oid
         || intype == 25 && matches!(ty.as_str(), "varchar" | "character varying")
+        // `cidr` is binary-coercible to `inet` (`IsBinaryCoercible`), so
+        // `inet_ops` is its default class too (RP-1437).
+        || intype == 869 && ty == "cidr"
         || intype == 2277 && ty.ends_with("[]")
         || intype == 3500 && crate::user_enum(&ty).is_some()
         || intype == 3831 && crate::range::is_range_type(&ty)
