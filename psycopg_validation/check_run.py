@@ -48,6 +48,11 @@ _BAD = ("failed", "error")
 #: which a hosted runner fails now and then on its own: (what the test id
 #: holds, why). Measured on `ubuntu-latest`, 2026-10-12, two runs of the suite
 #: in the clear against one tree: 6 failures, then 31, where a Mac has none.
+#: On a quiet Linux machine (Ubuntu 24.04 on WSL2, 16 cores, load under 1.5;
+#: a release build of `8db35e7a8`, 2026-12-02) every one of them passed in
+#: both transports, each NOTIFY within its window (0.50 to 0.51 s where 0.25
+#: plus 0.25 is due): so the lateness is the shared runner and its debug
+#: build, not Linux and not the server's delivery path (RP-014).
 #:
 #: What leaving them out of `--shared-runner` loses: a change that delays or
 #: drops NOTIFY delivery over TLS only would not fail that lane. The same

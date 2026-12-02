@@ -205,6 +205,8 @@ one beside it.
       followed the runner rather than its pytest child).
       **If it recurs, capture the exception text and errno before theorising** —
       that names the failure and distinguishes the remaining possibilities.
+      Not seen on Linux (2026-12-02, Ubuntu 24.04 on WSL2, RP-014's run):
+      it passed in both transports, 4.02 s sync and 4.02 s async.
       Backlog-ID: RP-006
       Verify: none -- client-side psycopg test flake connecting to reserved addresses; never touches the server
 
@@ -401,33 +403,51 @@ one beside it.
   "Canceled on identification as a pivot, during commit attempt", where
   PostgreSQL commits. So the false pivot is found at commit too, not only
   during a write.
+  **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+  debug build of `0fc38048a`):** the `predicate-gin` case 40 times,
+  alone and then beside the other Phase 1 loops (load 7 to 13), each
+  run also taking RP-1652's `inet-analyze` case; none raised 40001.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
-- [ ] **RP-911's regression test failed twice on `main`'s Linux CI on
-  2026-11-23; regression or noise not yet known.**
-  `tests/backlog/test_rp_catalog_latency.py::test_the_first_catalog_query_after_ddl_costs_the_same_at_800_tables_within_a_tenth`
-  (the `pg-oracle (backlog)` job) asserts that the first catalog query
-  after DDL on a server with 800 more tables costs no more than 1.1 times
-  its pair's plus 1 ms, as the median of 15 paired rounds. Its 2026-11-17
-  rewrite (paired rounds instead of each server's minimum) followed four
-  PRs whose verdicts CI noise had flipped. On 2026-11-23 it failed on two
-  consecutive MongoDB-only merges to `main`, which do not reach the PG
-  server's catalog code: run 45100149143 (`daad5bf1d`, PR #2958), median
-  42.3 ms with no other table against 53.7 ms with 800; and run
-  45150181851 (`4953e53be`, PR #2963), 31.6 ms against 37.3 ms. That is
-  18-27% over, not a borderline miss, and both were in the same job. The
-  run between them (`fc60922b9`) passed. Next step: run the test 20 times
-  on Linux x86_64 (or on CI with `workflow_dispatch`) against the PG
-  server built at `cce0bb9cd` and at the current `main`, to tell whether
-  the first query after DDL now grows with the schema again (a real
-  RP-911 regression) or the bound sits inside the runner's noise. If it
-  is noise, the fix is the measurement, not the bound. Filed by the
-  MongoDB session; nothing on the PG side was changed. (The same tests'
-  `relation "..." does not exist` failures of 2026-11-24 were RP-1080, a
-  catalog version moved before its commit, fixed: they are not this
-  latency question.)
-  Verify: none -- intermittent on Linux CI; RP-911's regression test is the check
-  Backlog-ID: RP-1078
+- [ ] **A join of `pg_attribute` to `pg_class` by a relation's name reads
+  every relation's attributes: it costs 70 times PostgreSQL's and grows
+  with the schema.** `SELECT a.attname, coll.collname FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_collation coll ON
+  coll.oid = a.attcollation WHERE c.relname = 't' AND a.attnum > 0`, the
+  shape `psql`'s `\d` family and ORM introspection write: PostgreSQL 15.20
+  (throwaway private cluster, 2026-12-02) 0.3 ms with no other table and
+  0.4 ms with 3,200, through `pg_class_relname_nsp_index` and then
+  `pg_attribute_relid_attnum_index` for the one relation found. A release
+  `secantusd-pg` on Linux (`8db35e7a8`) 21.9 ms and 483.9 ms; a debug one
+  5.7 s at 3,733 relations, 66 ms against 251 ms at 400 in the gap test.
+  The catalog statements that name a relation by `regclass` (RP-1100's
+  pairs) are within a tenth; this join by name is not. Found working the
+  Linux plan (RP-1081's probe, which used this query).
+  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_catalog_join_by_relation_name_costs_the_same_at_400_tables
+  Backlog-ID: RP-1768
+- [ ] **A `CREATE TABLE` inside a transaction block costs more the more
+  tables the database has; in autocommit it does not.** A debug
+  `secantusd-pg` on Linux (Ubuntu 24.04 / WSL2, `8db35e7a8`,
+  2026-12-02), eight `CREATE TABLE`s in autocommit and then eight in one
+  block, four times: with no other table 35.2 ms in autocommit, 36.0 ms
+  for a block's first, 41.4 ms for the rest; with 400 tables 35.9 ms,
+  76.6 ms and 141.6 ms. PostgreSQL 15.20 (private cluster, same
+  measurement) 4.9 / 3.4 / 3.0 ms and 4.4 / 3.3 / 3.2 ms. The gap test
+  measures 23.7 ms against 111.6 ms for the last four of sixteen. The
+  likely cause, read from the code and not yet profiled: in a
+  block that has written the catalog, `install_user_types` neither
+  reuses nor records the catalog view it publishes
+  (`block_wrote_catalog` moves `serial` off 0, and a read on the
+  block's own session may not fill a shared cache), so each later
+  statement rebuilds it from every table: migration tools (Alembic,
+  Django) run their DDL this way. PostgreSQL reads its own transaction's
+  catalog rows through the same caches and indexes, invalidating only
+  the entries a command names (`CommandCounterIncrement`). RP-1112 fixed
+  growth with the block's length, not with the schema; this may be what
+  RP-1530's late statements met on a module server already holding
+  hundreds of tables. Found working the Linux plan's Phase 2.
+  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables
+  Backlog-ID: RP-1765
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
   a transaction block cost over twice the first ones, once, on Linux CI
   (2026-11-30).** RP-1112's regression test
@@ -441,6 +461,14 @@ one beside it.
   were flat at about 35 to 59 ms a statement. The cause is not known:
   runner load over the end of both blocks, or a cost that grows there. On
   another sighting, time longer blocks on Linux before touching the limit.
+  **Timed on Linux (2026-12-02, Ubuntu 24.04 on WSL2, debug build of
+  `8db35e7a8`):** within one block the cost barely grows, the last
+  quarter against the first 34.6 to 34.3 ms at 16 statements, 46.0 to
+  43.2 at 32, 69.4 to 62.1 at 64. But each larger block ran on a schema
+  the smaller ones had grown (0, 48, then 144 tables), and its
+  statements cost more with every table: that is RP-1765, a block's
+  DDL growing with the SCHEMA, which a module-scoped server holding
+  hundreds of tables would show as late statements costing twice.
   Verify: none -- one failure on a Linux runner, not reproduced; the regression test stays in CI
   Backlog-ID: RP-1530
 - [ ] **NOT REPRODUCED -- left open as a watch item. A cancel during the
@@ -491,6 +519,10 @@ one beside it.
   What remains is the CPU the parse threads abandoned BEFORE the cancel
   take until they finish, since libpg_query cannot be stopped mid-parse.
   Left open as a watch item until the lane stays green.
+  **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+  debug build of `8db35e7a8`, `SECANTUS_PG_CANCEL_TRACE=1`):** both
+  tests 60 times at load 7 to 13 (the other Phase 1 loops beside them),
+  none late.
   Backlog-ID: RP-571
   Verify: none -- intermittent, Linux CI only, not reproduced on macOS; RP-002's two regression tests are the check, and print the cancel trace on a miss
 - [ ] **RUST pgserver: the planner's choices that decide row order are only
@@ -1106,6 +1138,33 @@ one beside it.
       once in two tries; `./inv validate-psycopg-rust --tls` on a
       developer's machine holds every test to one run. Nothing gates the
       plain number on Linux.
+
+      - **Measured 2026-12-02 on a quiet Linux machine** (Ubuntu 24.04 on
+        WSL2, 16 cores, load 0.7 to 1.5 throughout; a release build of
+        `8db35e7a8`; `./inv validate-psycopg-rust --tls`): 5,788 started
+        and 5,788 reported in each transport, 5,657 passed both ways.
+        **Every NOTIFY test passed, in both transports**: `test_notify`
+        0.509 / 0.511 s, `test_notify_timeout` 0.506 / 0.505 s, the async
+        twins 0.502 to 0.513 s, all eight `test_notify_query_notify` cases,
+        `test_notifies` 0.514 / 0.516 s. `test_leak` 72 of 72 in both
+        files. **`test_type_error_shadow` passed in 13.2 s** (plain and
+        TLS) against its 20 s. So the plan's step 3: on Linux itself the
+        server is on time; what fails on `ubuntu-latest` is that runner
+        and the lane's debug build, and `SHARED_RUNNER_NOISE` keeps its
+        carve-out with this measurement in its reason. The latest CI run
+        before it (2026-12-01, run 46555081992) failed only
+        `test_type_error_shadow`, at the 20 s timeout, in both transports.
+        The 13 other failures here were the gauge's own proxy, not the
+        server: `pproxy` installs uvloop when it can import it, and
+        uvloop 0.22 under Python 3.12 has no loop for its
+        `get_event_loop()`, so it exits before listening (every
+        `test_cancel_safe_*`, `test_remote_closed` and
+        `test_wait_remote_closed` case). The `admin` extra brings uvloop
+        (`uvicorn[standard]`); CI syncs `--extra dev` only and passes them.
+        Run the gauge from a venv without `admin`, or expect those 13.
+        **Left for Joe**: whether the plain Linux number gets a gate. On
+        that runner it would fail on `test_type_error_shadow` every run,
+        which PostgreSQL itself does not fit there (above).
       Backlog-ID: RP-014
       Verify: none -- CI-runner timing flakes in psycopg's own suite on Linux
 
@@ -1235,6 +1294,12 @@ one beside it.
       with it, all reached their timing assertion. PostgreSQL makes a
       committed `CREATE TABLE` visible to its own session's next statement
       every time.
+      **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+      debug build of `8db35e7a8`):** a server grown to 3,200 tables, then
+      2,000 `CREATE TABLE`s each followed at once by the test's collation
+      query on the same connection: every one found its table. The test
+      itself passed 3 of 3 alone. (A first probe that joined `pg_class`
+      by name instead found RP-1768.)
       Verify: none -- intermittent (2 of 11 runs), not reproducible on demand; the test named above is where it shows
       Backlog-ID: RP-1081
 
@@ -1283,6 +1348,18 @@ one beside it.
       query at 3,200 tables took 0.89 ms less (60 interleaved rounds).
       About 0.4 to 0.7 ms of 13 ms still grows there; what CI's runner
       measures with the fix is not known yet.
+      **Measured on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2, a
+      quiet box, debug build of `8db35e7a8`):** the 3,200-table pair at
+      ratio medians of 1.04, 1.04 and 1.03 (18.2 to 18.4 ms with no other
+      table, 18.7 to 19.1 with 3,200), and the 800-table pair at 1.04,
+      1.02 and 1.00, then 20 runs more at 1.01 to 1.03, all passing.
+      About 0.5 to 0.9 ms of 18 ms still grows at 3,200 tables here too.
+      (This was RP-1078: RP-911's 800-table pair failed twice on `main`
+      on 2026-11-23, at 42.3 against 53.7 ms and 31.6 against 37.3 ms, on
+      MongoDB-only merges. Those failures came before this item's
+      2026-11-27 fixes, which measured real growth on CI's runner, so
+      the old tree, `cce0bb9cd`, was not rebuilt to time again: the 20
+      Linux runs above are the current tree's answer.)
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
@@ -1335,6 +1412,17 @@ one beside it.
           transaction that holds a higher RecordId than any committed one;
         - a record replayed from the oplog after `largest_record_id` read
           the table.
+      **Not reproduced on Linux x86_64 either (2026-12-02, Ubuntu 24.04 on
+      WSL2, `0fc38048a`):** 12 runs of 40 kills with a debug build (CI's
+      seed first, then 11 random seeds) and 8 runs of 100 kills with the
+      PGO release build, 1,280 kill cycles, none failed and no
+      `WT_DUPLICATE_KEY`. Read against both leads, the counter itself
+      holds: every write to a collection's table takes its RecordId from
+      `mint_record_id` (the replay's inserts too), the first mint reads
+      `largest_record_id` under the counter's own lock, and only a drop
+      or a rename resets a counter. So the duplicate needs a key in the
+      table that no mint handed out, or a counter reset while another
+      transaction held a higher RecordId; the kill loop runs neither DDL.
       Verify: none -- one failure on a Linux runner, not reproduced; `test_pg_kill_loop` is where it shows
       Backlog-ID: RP-1729
 
@@ -1360,6 +1448,10 @@ one beside it.
       worker still RUNNING while a round's scan is planned (a slow Linux
       runner stretches it), and the CI worker's test order on the shared
       module-scoped server. On another sighting, start there.
+      **Not reproduced on Linux x86_64 either (2026-12-02):** the
+      `inet-analyze` case 40 times beside RP-848's (see there), every
+      result PostgreSQL's. Still not tried: an autovacuum worker running
+      while a round's scan is planned.
       **Second sighting (2026-12-02):** snapshot PR #3434 (run 46808613488,
       job 143212971869, `fe2ede83`, RP-1454's unready indexes; its new
       `ready` filter cannot drop this index, since `index_ready` is false
@@ -1512,6 +1604,20 @@ per query.
       server's whole life, a second session reading the catalog beside
       every connection, so a fix should prove the catalog caches cannot
       take that session's view as the connection's.
+      **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+      debug build of `0fc38048a`, a private PostgreSQL 15.20 as the
+      reference):** the corpus test 575 times, 200 serially, 75 two at a
+      time and 300 three at a time at load 7 to 13, none wrong. A probe
+      aimed at the lead (release build, four connections each running
+      `COMMENT ON INDEX` then `obj_description` at once, two more running
+      DDL to move the catalog version, `autovacuum_naptime = 1`) answered
+      489 of 489 right in 60 s. Read against the lead: the planner
+      thread's publication is keyed by store, database, catalog version,
+      serial and `search_path`, and one assembled under a user
+      transaction's own session is never recorded, so a launcher's view
+      could only be reused by a statement of the same database at the
+      same version, which both read committed; a stale view would need a
+      catalog version visible before its write.
       Backlog-ID: RP-499
       Verify: none -- seen twice in Linux CI (2026-11-07, 2026-11-09), 600 + ~2,000 local runs never reproduced it
 
