@@ -39,12 +39,13 @@ on its own: per decision 4, a non-reproduction here only adds counts.
 | 5 | RP-1546 built (the host's libc collations, as `initdb` imports them) and RP-1763 fixed; RP-1546 stays open for the per-host oid renumbering. RP-312: no `cow-root` run found among 276 jobs; left open to wait for one (Joe, 2026-12-02) | #3432 |
 
 RP-1768 fixed in #3460 (the join costs the same at 400 tables; twelve join
-shapes match PostgreSQL 15.20). RP-1765 fixed on branch
-`rp-1765-block-catalog-defs` (a block's `CREATE TABLE` 32.8 ms with no other
-table, 35.8 ms with 400, debug build; was 41 and 142): a block reads what it
-did not write from the shared caches, in `secantus-storage` too.
+shapes match PostgreSQL 15.20). RP-1765 improved by #3462 and still open. In a block,
+`CREATE TABLE` now reads what it did not write from the shared caches,
+`secantus-storage` included. A debug build measured 32.8 ms with no other
+table and 35.8 ms with 400, against 41 and 142 before. Linux CI still
+measured 10.1 against 13.6 ms, over the gap test's limit.
 
-What is left: the rest of RP-007's list and RP-1546's renumbering. The
+What is left: RP-1765's remaining growth, the rest of RP-007's list and RP-1546's renumbering. The renumbering is built on branch `rp-1546-initdb-oid-shift`, with no PR yet: it is being fixed after a review, and three scope points await Joe. The
 renumbering's size, from an inventory (2026-12-02): every `initdb` oid from
 12341 up sits in about 15 separately parsed data files (`pg15_catalog_rows`,
 `_indexes`, `_statistics`, `pg_type_identity`, `pg_class_system`,

@@ -1,4 +1,4 @@
-### Rust PG server: DDL in a transaction block no longer slows as the schema grows
+### Rust PG server: DDL in a transaction block slows far less as the schema grows
 
 Before this fix, a `CREATE TABLE` inside a transaction block got slower the more tables the database held; in autocommit it did not. This is how migration tools such as Alembic and Django run their DDL. Once a block had written the catalog, each later statement decoded every table definition and every table's index list again through the block's own transaction. In a debug build that was 41 ms a statement with no other table and 142 ms with 400. Now a block reads what it has not written from the shared caches and reads only its own changes through its transaction, as PostgreSQL's relation cache serves any relation the transaction has not invalidated. The same statements now take 33 ms and 36 ms.
 
@@ -10,7 +10,7 @@ Before this fix, a `CREATE TABLE` inside a transaction block got slower the more
 - **A block's statements share one list of table definitions.** The overlaid list is now kept against the committed definitions and a generation of the block's own, which every change to them moves. So what is kept against a list, the index relations first of all, holds from one statement to the next. Inside a transaction, the index relations are now kept under a stamp of the transaction's own planner writes. The storage gives that stamp only while no other session's planner write has started or finished since the transaction's snapshot.
 - **Placing a new table in the catalog page model reads only that table's index list.** Before, it derived every table's index relations, outside the transaction's session where no shared cache serves. That meant a full read of the index catalog and a registration check for every collection after each statement. A partition still takes the full derivation, since its list carries copies of its ancestors' indexes.
 
-Fixes RP-1765 (`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables`). The new `tests/test_rust_pg_block_ddl_catalog.py` checks a block against PostgreSQL 15.20's answers, step by step:
+This works toward RP-1765 (`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables`), which stays open. On Linux CI, the last of sixteen statements still costs 13.6 ms with 400 tables against 10.1 ms with none. The new `tests/test_rust_pg_block_ddl_catalog.py` checks a block against PostgreSQL 15.20's answers, step by step:
 - unique enforcement through a committed table's index and through the block's own;
 - an index another session commits while the block is open;
 - the other session's view of the block's tables;

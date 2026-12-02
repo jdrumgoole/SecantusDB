@@ -431,6 +431,26 @@ one beside it.
   GIN test 40 of 40 each.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
+- [ ] **A `CREATE TABLE` inside a transaction block still costs more the
+  more tables the database has, though far less than it did.** Found by
+  the Linux plan's Phase 2: a debug `secantusd-pg` (Ubuntu 24.04 / WSL2,
+  `8db35e7a8`, 2026-12-02) took 23.7 ms against 111.6 ms for the last
+  four of sixteen in a block, with no other table and with 400.
+  PostgreSQL 15.20 takes 3.0 and 3.2 ms. PR #3462 made a block's reads of
+  what it has not written come from the shared caches. Those are the
+  table definitions with its own laid over them, the type catalogs, and
+  the storage's index lists, descriptions and options. Placing a new
+  table in the page model now reads only that table's index list. After
+  it, the same build measured 32.8 ms against 35.8 ms on WSL2 (the gap
+  test passes there). Linux CI's backlog-long lane (run 46905183233,
+  2026-12-02) measured 10.1 ms against 13.6 ms, over the test's limit of
+  a tenth more plus 2 ms. What still grows is not yet traced. A WT
+  lookup count per statement, the method the earlier growth was found
+  with (`secantus_collections`, `secantus_indexes`, `secantus_idents`
+  lookups at 0 and 400 tables), is the next step. Migration tools
+  (Alembic, Django) run their DDL this way.
+  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables
+  Backlog-ID: RP-1765
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
   a transaction block cost over twice the first ones, once, on Linux CI
   (2026-11-30).** RP-1112's regression test
