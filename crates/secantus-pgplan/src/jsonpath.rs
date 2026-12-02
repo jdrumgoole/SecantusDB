@@ -567,13 +567,27 @@ impl Parser<'_> {
                     return Err(self.err());
                 };
                 self.pos += 1;
+                // `makeItemLikeRegex`: every flag character is read before
+                // any is acted on, so `"xz"` is refused for its `z`.
                 for ch in f.chars() {
                     if !"ismxq".contains(ch) {
                         return Err(Error::Sqlstate(
                             "42601",
-                            format!("invalid input syntax for type jsonpath\nunrecognized flag character \"{ch}\" in LIKE_REGEX predicate"),
+                            format!(
+                                "invalid input syntax for type jsonpath\nDetail: Unrecognized \
+                                 flag character \"{ch}\" in LIKE_REGEX predicate."
+                            ),
                         ));
                     }
+                }
+                // `jspConvertRegexFlags`: XQuery's `x` is not Spencer's
+                // expanded mode, and PostgreSQL refuses it -- unless `q`
+                // is given too, which makes it ignored.
+                if f.contains('x') && !f.contains('q') {
+                    return Err(Error::FeatureNotSupported(
+                        "XQuery \"x\" flag (expanded regular expressions) is not implemented"
+                            .into(),
+                    ));
                 }
                 flags = f;
             }
@@ -2445,13 +2459,11 @@ fn execute(
     Ok(Some((r, found)))
 }
 
+/// A `jsonb` argument's text, read by `jsonb_in`: its refusal is
+/// `json_ereport_error`'s, which quotes none of the input and names the
+/// token in DETAIL (`jsonb_path_query('x', '$')` on 15.20).
 fn parse_json(v: &str) -> Result<Json> {
-    crate::json::parse(v).map_err(|_| {
-        sqlerr(
-            "22P02",
-            format!("invalid input syntax for type json: \"{v}\""),
-        )
-    })
+    crate::json::parse(v).map_err(|e| crate::json_input_error(v, true, e))
 }
 
 /// Evaluate a `jsonb_path_*` function over its SQL arguments' texts.

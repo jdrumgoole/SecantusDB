@@ -227,9 +227,9 @@ def test_invalid_regexes_elsewhere(query: str, dsn: str) -> None:
 
 
 # A jsonpath's `like_regex` is compiled as the path is read. PostgreSQL
-# also points at the literal, which this server's jsonpath errors do not
-# yet (RP-1236); the code and the message are this item's. Measured on
-# PostgreSQL 15.20.
+# also points at the literal (RP-1236's, pinned in
+# `test_rp_jsonpath_input_errors.py`); the code and the message are this
+# item's. Measured on PostgreSQL 15.20.
 INVALID_JSONPATH = {
     """select '$ ? (@ like_regex "(")'::jsonpath as p""": _PAREN[:2],
     """select jsonb_path_query('"a"', '$ ? (@ like_regex "a{2,1}")') as p""": (

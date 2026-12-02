@@ -177,6 +177,13 @@ fn input_literal(sql: &str, toks: &[Tok], value: &str) -> Option<usize> {
         .iter()
         .position(|t| t.text == lit || t.decoded.as_deref() == Some(lit.as_str()))
         .or_else(|| element_literal(toks, value))?;
+    read_while_parsing(sql, toks, i).then(|| toks[i].start)
+}
+
+/// Whether the literal `toks[i]` is read by its target's input function
+/// while the statement is parsed, under the literal's parser error position
+/// -- rather than as a text value at execution, where there is none.
+fn read_while_parsing(sql: &str, toks: &[Tok], i: usize) -> bool {
     // A literal cast to a string type first is a text VALUE when the
     // target's input function reads it, at execution, where there is
     // no position (`int8('x'::text)`, measured on 15.19).
@@ -189,20 +196,87 @@ fn input_literal(sql: &str, toks: &[Tok], value: &str) -> Option<usize> {
         && toks.get(i + 2).is_some_and(|t| string_type(t.text))
         && !toks.get(i + 3).is_some_and(|t| t.text.starts_with('['))
     {
-        return None;
+        return false;
     }
     if resolved_to_text(sql, toks[i].start) {
-        return None;
+        return false;
     }
     // The argument of an input function called by name (`int4in('x')`) is
     // read when the call runs, where there is no position (15.19, RP-953).
-    if i >= 2
+    !(i >= 2
         && toks[i - 1].text == "("
-        && crate::builtin_alias::is_input_function(&unquote_ident(toks[i - 2].text))
-    {
+        && crate::builtin_alias::is_input_function(&unquote_ident(toks[i - 2].text)))
+}
+
+/// The string a literal token spells: `'...'` (its `''` as `'`), an escape
+/// literal by what it decodes to, or a dollar-quoted body.
+fn literal_value(t: &Tok) -> Option<String> {
+    let quoted = t.decoded.as_deref().unwrap_or(t.text);
+    if let Some(body) = quoted.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return Some(body.replace("''", "'"));
+    }
+    let end = t.text.strip_prefix('$')?.find('$')?;
+    let tag = &t.text[..end + 2];
+    (t.text.len() >= 2 * tag.len() && t.text.ends_with(tag))
+        .then(|| t.text[tag.len()..t.text.len() - tag.len()].to_string())
+}
+
+/// The literal `jsonb_in` / `json_in` refused, found as [`jsonpath_literal`]
+/// finds a path: the message quotes none of the input, so the literal is the
+/// one whose read as json fails with this very error (DETAIL included). An
+/// untyped literal a jsonb parameter or operand takes is read while parsing,
+/// at the literal (`select '{}'::jsonb @> 'x'` is 22P02 at 23, and
+/// `jsonb_path_query('{}', '$', 'x')` at 39, on 15.20).
+fn json_literal(sql: &str, toks: &[Tok], sqlstate: &str, message: &str) -> Option<usize> {
+    let first = message.split('\n').next().unwrap_or("");
+    let json_message = match sqlstate {
+        "22P02" => first == "invalid input syntax for type json",
+        "22P05" => first == "unsupported Unicode escape sequence",
+        _ => false,
+    };
+    if !json_message {
         return None;
     }
-    Some(toks[i].start)
+    let i = toks.iter().position(|t| {
+        let Some(value) = literal_value(t) else {
+            return false;
+        };
+        let Err(e) = crate::json::parse(&value) else {
+            return false;
+        };
+        let text = crate::json_input_error(&value, true, e).to_string();
+        text == message || (!message.contains('\n') && text.split('\n').next() == Some(first))
+    })?;
+    read_while_parsing(sql, toks, i).then(|| toks[i].start)
+}
+
+/// The literal `jsonpath_in` refused: an error `jsonpath_in` raises quotes
+/// none of its input (`syntax error at or near "?" of jsonpath input`), so
+/// the literal is the one whose read as a jsonpath fails with this very
+/// error. An untyped literal a jsonpath parameter or operand takes is read
+/// while the statement is parsed, under the literal's parser error position
+/// (`jsonb_path_query('{}', '$ ?? x')` and `'{}'::jsonb @? '$ ?? x'` point at
+/// the path on 15.20, RP-1236); a value of another type cast to jsonpath at
+/// execution (`'$ ?? x'::text::jsonpath`) has none.
+fn jsonpath_literal(sql: &str, toks: &[Tok], sqlstate: &str, message: &str) -> Option<usize> {
+    // The classes `jsonpath_in` raises with a message that does not quote
+    // its input (a 22P02 that does is found by its value).
+    if !matches!(sqlstate, "42601" | "2201B" | "0A000") {
+        return None;
+    }
+    let first = |s: &str| s.split('\n').next().unwrap_or("").to_string();
+    let i = toks.iter().position(|t| {
+        let Some(value) = literal_value(t) else {
+            return false;
+        };
+        let Err(e) = crate::jsonpath::parse(&value) else {
+            return false;
+        };
+        let text = e.to_string();
+        e.sqlstate() == sqlstate
+            && (text == message || (!message.contains('\n') && first(&text) == message))
+    })?;
+    read_while_parsing(sql, toks, i).then(|| toks[i].start)
 }
 
 /// Whether the literal at byte `start` is an arm of a CASE, COALESCE,
@@ -539,6 +613,11 @@ pub fn error_position(sql: &str, sqlstate: &str, message: &str) -> Option<usize>
         }
     }
     let ident_at = |name: &str| toks.iter().position(|t| unquote_ident(t.text) == name);
+    if let Some(at) = jsonpath_literal(sql, &toks, sqlstate, message)
+        .or_else(|| json_literal(sql, &toks, sqlstate, message))
+    {
+        return pos(at);
+    }
     let m = message.split('\n').next().unwrap_or("");
     // A statistics type's input function refuses its literal, there.
     if sqlstate == "0A000" && m.starts_with("cannot accept a value of type ") {
@@ -1034,6 +1113,53 @@ fn regtype_literal_names(tok: &str, full: &str) -> bool {
 #[cfg(test)]
 mod escape_literal_tests {
     use super::*;
+
+    /// RP-1236: a jsonpath error quotes none of its input, so the literal
+    /// is the one whose read as a jsonpath fails alike -- at the literal
+    /// when an argument or operand takes it untyped, nowhere when it is
+    /// read as text first (15.20).
+    #[test]
+    fn a_jsonpath_error_is_at_the_literal_that_raised_it() {
+        let msg = "syntax error at or near \"?\" of jsonpath input";
+        let at = |sql: &str| error_position(sql, "42601", msg);
+        assert_eq!(at("select 1, jsonb_path_query('{}', '$ ?? x')"), Some(34));
+        assert_eq!(
+            at("select 1, '{}'::jsonb @? '$.a', '{}'::jsonb @? '$ ?? x'"),
+            Some(48)
+        );
+        assert_eq!(
+            at("select 1, jsonb_path_query('{}', $p$$ ?? x$p$)"),
+            Some(34)
+        );
+        assert_eq!(at("select 1, '$ ?? x'::text::jsonpath"), None);
+        let flag = "invalid input syntax for type jsonpath\nDetail: Unrecognized flag \
+                    character \"z\" in LIKE_REGEX predicate.";
+        assert_eq!(
+            error_position(
+                "select jsonb_path_exists('{}', '$ ? (@ like_regex \"a\" flag \"y\")'), \
+                 jsonb_path_exists('{}', '$ ? (@ like_regex \"a\" flag \"z\")')",
+                "42601",
+                flag
+            ),
+            Some(92)
+        );
+    }
+
+    /// RP-1812: `jsonb_in`'s error names the token in DETAIL, which tells
+    /// two bad literals apart.
+    #[test]
+    fn a_json_error_is_at_the_literal_that_raised_it() {
+        let msg = "invalid input syntax for type json\nDetail: Token \"x\" is invalid.\n\
+                   Context: JSON data, line 1: x";
+        assert_eq!(
+            error_position("select 'y' as a, '{}'::jsonb @> 'x'", "22P02", msg),
+            Some(33)
+        );
+        assert_eq!(
+            error_position("select '{}'::jsonb @> 'x'::text::jsonb", "22P02", msg),
+            None
+        );
+    }
 
     /// RP-746: arms that are all untyped literals resolve to text, read by
     /// the cast at execution with no position; a typed arm coerces the
