@@ -877,12 +877,13 @@ def test_what_an_invalid_index_is_refused_for(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1455")
+@pytest.mark.backlog_fixed("RP-1455")
 def test_a_partial_index_predicate_that_errors_is_raised(dsn: str) -> None:
     """A partial index's predicate is evaluated for every row the build
     reads and every row written after it, and an error in it is raised, on
-    PostgreSQL 15.20 (a private cluster). Here an index over plain columns
-    raises neither. Found while working RP-1232."""
+    PostgreSQL 15.20 (a private cluster). An index over plain columns
+    raised neither: the index was made and both writes went in. Found
+    while working RP-1232."""
     failed = ("error", "22012", "division by zero", None)
     create = "create index d1232z on d1232 (a) where 10 / (a - 1) > 0"
     assert _script(
@@ -911,6 +912,104 @@ def test_a_partial_index_predicate_that_errors_is_raised(dsn: str) -> None:
         "CREATE INDEX",
         failed,
         failed,
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1455")
+def test_a_unique_or_concurrent_partial_index_predicate_that_errors_is_raised(
+    dsn: str,
+) -> None:
+    """The same predicate under a UNIQUE index, a CONCURRENTLY build, ON
+    CONFLICT DO NOTHING, an UPDATE that is undone, and COPY, as PostgreSQL
+    15.20 (the reference on port 5415) answers each: 22012 every time, a
+    CONCURRENTLY build leaving its index invalid and not ready. A UNIQUE
+    index's predicate counted an error as "does not hold", and nothing
+    else evaluated it."""
+    failed = ("error", "22012", "division by zero", None)
+    predicate = "where 10 / (a - 1) > 0"
+    assert _script(
+        dsn,
+        [
+            "drop table if exists u1455",
+            "create table u1455 (a int, b int)",
+            "insert into u1455 values (3, 1), (1, 1)",
+            f"create unique index u1455z on u1455 (b) {predicate}",
+            f"create index concurrently c1455z on u1455 (b) {predicate}",
+            "select indexrelid::regclass::text, indisvalid, indisready from pg_index"
+            " where indrelid = 'u1455'::regclass",
+            "drop index c1455z",
+            "delete from u1455 where a = 1",
+            f"create unique index u1455z on u1455 (b) {predicate}",
+            "insert into u1455 values (1, 2)",
+            "insert into u1455 values (1, 3) on conflict do nothing",
+            "update u1455 set b = 7 where a = 3",
+            "update u1455 set a = 1",
+            "select * from u1455 order by a",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 2",
+        failed,
+        failed,
+        [("c1455z", False, False)],
+        "DROP INDEX",
+        "DELETE 1",
+        "CREATE INDEX",
+        failed,
+        failed,
+        "UPDATE 1",
+        failed,
+        [(3, 7)],
+    ]
+    with psycopg.connect(dsn, autocommit=True) as c:
+        with (
+            pytest.raises(psycopg.errors.DivisionByZero),
+            c.cursor().copy("copy u1455 from stdin") as copy,
+        ):
+            copy.write_row((1, 9))
+        assert c.execute("select * from u1455 order by a").fetchall() == [(3, 7)]
+        c.execute("drop table u1455")
+
+
+@pytest.mark.backlog_fixed("RP-1770")
+def test_a_partial_index_predicate_quotes_its_columns(dsn: str) -> None:
+    """A partial index's predicate prints a column `quote_identifier`
+    would quote with its quotes, in `pg_indexes` on PostgreSQL 15.20 (the
+    reference on port 5415). It was printed bare -- `(Mixed Col > 0)` --
+    and that text, planned again to evaluate the predicate on a write
+    (RP-1455), did not parse. Found while working RP-1455."""
+    assert _script(
+        dsn,
+        [
+            "drop table if exists q1770",
+            'create table q1770 (id int, "Mixed Col" int, "user" text, "x""y" int)',
+            'create index q1770a on q1770 (id) where "Mixed Col" > 0',
+            'create index q1770b on q1770 (id) where "user" is not null',
+            'create index q1770c on q1770 (id) where "x""y" in (1, 2)',
+            'create index q1770d on q1770 (id) where "Mixed Col" > 0 and "x""y" = 3',
+            "insert into q1770 values (1, 1, 'u', 1)",
+            'update q1770 set "Mixed Col" = 2',
+            "select substr(indexdef, strpos(indexdef, 'WHERE')) from pg_indexes"
+            " where tablename = 'q1770' order by indexname",
+            "drop table q1770",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "CREATE INDEX",
+        "CREATE INDEX",
+        "CREATE INDEX",
+        "CREATE INDEX",
+        "INSERT 0 1",
+        "UPDATE 1",
+        [
+            ('WHERE ("Mixed Col" > 0)',),
+            ('WHERE ("user" IS NOT NULL)',),
+            ('WHERE ("x""y" = ANY (ARRAY[1, 2]))',),
+            ('WHERE (("Mixed Col" > 0) AND ("x""y" = 3))',),
+        ],
         "DROP TABLE",
     ]
 

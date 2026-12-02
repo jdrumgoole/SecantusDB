@@ -12957,6 +12957,10 @@ pub fn check_constraint_text(expression: &str, def: &TableDef) -> String {
 /// exactly; the caller then falls back to the parenthesised deparse.
 fn render_index_predicate(node: &pg_query::protobuf::Node, def: &TableDef) -> Option<String> {
     use pg_query::protobuf::{a_const::Val, BoolExprType, NullTestType};
+    // A column as ruleutils prints it, quoted where `quote_identifier`
+    // would: the text is also planned again, per row, to evaluate the
+    // predicate (RP-1455), where a bare `Mixed Col` is a syntax error.
+    let shown = |c: &str| scalar::quote_identifier(c);
     let column = |n: &pg_query::protobuf::Node| -> Option<String> {
         let N::ColumnRef(c) = n.node.as_ref()? else {
             return None;
@@ -12985,12 +12989,12 @@ fn render_index_predicate(node: &pg_query::protobuf::Node, def: &TableDef) -> Op
         N::NullTest(t) => {
             let col = column(t.arg.as_deref()?)?;
             match NullTestType::try_from(t.nulltesttype).ok()? {
-                NullTestType::IsNull => Some(format!("({col} IS NULL)")),
-                NullTestType::IsNotNull => Some(format!("({col} IS NOT NULL)")),
+                NullTestType::IsNull => Some(format!("({} IS NULL)", shown(&col))),
+                NullTestType::IsNotNull => Some(format!("({} IS NOT NULL)", shown(&col))),
                 _ => None,
             }
         }
-        N::ColumnRef(_) => column(node),
+        N::ColumnRef(_) => column(node).map(|c| shown(&c)),
         N::AExpr(a) if a.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
             let op = match a.name.last()?.node.as_ref()? {
                 N::String(s) => s.sval.clone(),
@@ -13033,7 +13037,7 @@ fn render_index_predicate(node: &pg_query::protobuf::Node, def: &TableDef) -> Op
                 Val::Sval(v) => predicate_string_literal(&v.sval, &ty)?,
                 _ => return None,
             };
-            Some(format!("({col} {op} {lit})"))
+            Some(format!("({} {op} {lit})", shown(&col)))
         }
         // `col IN (...)` / `col NOT IN (...)`: an array comparison, as the
         // parser rewrites it (`= ANY (ARRAY[...])`, `<> ALL (...)`).
@@ -13067,10 +13071,11 @@ fn render_index_predicate(node: &pg_query::protobuf::Node, def: &TableDef) -> Op
             let lits = lits?;
             // One value is a plain comparison (`transformAExprIn`).
             if let [one] = lits.as_slice() {
-                return Some(format!("({col} {cmp} {one})"));
+                return Some(format!("({} {cmp} {one})", shown(&col)));
             }
             Some(format!(
-                "({col} {cmp} {quant} (ARRAY[{}]))",
+                "({} {cmp} {quant} (ARRAY[{}]))",
+                shown(&col),
                 lits.join(", ")
             ))
         }

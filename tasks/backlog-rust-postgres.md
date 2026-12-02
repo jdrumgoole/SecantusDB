@@ -4798,20 +4798,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A partial index over plain columns ignores an error in its
-      predicate.** With rows 3 and 1, `create index dz on d (a) where 10 /
-      (a - 1) > 0` is 22012 `division by zero` on PostgreSQL 15.20 (a
-      private cluster) and leaves no index; with only row 3 it is made, and
-      `insert into d values (1)` and `update d set a = 1` are then 22012.
-      Here the index is made and both writes go in, UNIQUE or not: a
-      predicate kept as SQL (`sqlPredicate`) is evaluated only for a UNIQUE
-      index, and there an error counts as "does not hold"
-      (`ComputedUnique::admits`). An expression index's predicate is
-      evaluated, and does raise. The fix evaluates it at the build and at
-      every write of a table with such an index.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_partial_index_predicate_that_errors_is_raised
-      Backlog-ID: RP-1455
 - [ ] **A write that reaches a table indirectly takes no lock on it.**
       PostgreSQL 15.20 (a private cluster) takes RowExclusiveLock on every
       table a statement writes, so a CREATE INDEX on one waits (55P03 under

@@ -20924,6 +20924,19 @@ impl PgHandler {
             options.insert("sqlOpclasses", ci.opclasses.clone());
         }
         options.insert("sqlOid", self.mint_index_oid()?);
+        // A predicate kept as SQL is computed for every row before the
+        // index is made, as the build's heap scan does: one that errors
+        // leaves no index (RP-1455), or, after CONCURRENTLY, an unready one.
+        if ci.predicate_sql.is_some() {
+            let mut ix = options.clone();
+            ix.insert("name", name.as_str());
+            if let Err(e) = self.check_expr_keys(&def, &ix) {
+                if ci.concurrent {
+                    self.leave_unready_index(&def.name, &name, &key_spec, &options)?;
+                }
+                return Err(e);
+            }
+        }
         if computed_unique {
             let mut ix = options.clone();
             ix.insert("name", name.as_str());
