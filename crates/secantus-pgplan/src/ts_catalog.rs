@@ -15,11 +15,52 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-/// The recorded catalogs, every oid in them (each column that holds a
-/// number is an oid or a token type, a sequence number below 12341) read
-/// at this host's numbering (RP-1546).
+/// The recorded catalogs, their oid columns read at this host's numbering
+/// (RP-1546): every column but the names, `dictinitoption` and the map's
+/// token types and sequence numbers.
 fn data() -> &'static str {
-    crate::initdb_tsv!(include_str!("pg_ts_catalog.tsv"), [0, 1, 2, 3, 4, 5, 6, 7])
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| remap_oid_columns(include_str!("pg_ts_catalog.tsv")))
+}
+
+/// The columns of a `[catalog] col ...` section that hold no oid.
+const NOT_OIDS: [&str; 7] = [
+    "cfgname",
+    "dictname",
+    "prsname",
+    "tmplname",
+    "dictinitoption",
+    "maptokentype",
+    "mapseqno",
+];
+
+/// Each section's rows with the integers of its oid columns read through
+/// `initdb::key`.
+fn remap_oid_columns(text: &str) -> String {
+    if crate::initdb::is_reference() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut oid_columns: Vec<usize> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('#') {
+            out.push_str(line);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let columns = rest.split_once(']').map_or("", |(_, c)| c);
+            oid_columns = columns
+                .split_whitespace()
+                .enumerate()
+                .filter(|(_, c)| !NOT_OIDS.contains(c))
+                .map(|(i, _)| i)
+                .collect();
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&crate::initdb::remap_tsv(line, &oid_columns));
+    }
+    out
 }
 
 /// The default parser, the only one (`pg_ts_parser`).

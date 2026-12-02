@@ -394,12 +394,23 @@ impl PgHandler {
 
         // An extension's objects are its members (`e`): here, its types.
         let extensions = self.extensions().unwrap_or_default();
+        // Read beside `extensions` from the same documents, so by name.
+        let ext_oids = self.extension_oids().unwrap_or_default();
+        let oid_of = |name: &str| {
+            extensions
+                .iter()
+                .position(|(n, _, _)| n == name)
+                .and_then(|i| ext_oids.get(i).copied())
+        };
         // Each extension lives in its schema (plpgsql's is pinned).
-        for (i, (name, schema)) in self.extension_schemas().into_iter().enumerate() {
+        for (name, schema) in self.extension_schemas() {
+            let Some(ext_oid) = oid_of(&name) else {
+                continue;
+            };
             if name != "plpgsql" {
                 push(
                     PG_EXTENSION,
-                    crate::extension_oid(i),
+                    ext_oid,
                     0,
                     PG_NAMESPACE,
                     self.namespace_oid(&schema),
@@ -412,26 +423,18 @@ impl PgHandler {
             let Some(ext) = &b.extension else {
                 continue;
             };
-            if let Some(i) = extensions.iter().position(|(n, _, _)| n == ext) {
-                push(
-                    PG_TYPE,
-                    b.oid,
-                    0,
-                    PG_EXTENSION,
-                    crate::extension_oid(i),
-                    0,
-                    "e",
-                );
+            if let Some(ext_oid) = oid_of(ext) {
+                push(PG_TYPE, b.oid, 0, PG_EXTENSION, ext_oid, 0, "e");
             }
         }
 
         // The rest of each extension's members (RP-105); plpgsql's are
         // `initdb`'s.
         for (ext, members) in self.extension_members() {
-            if let Some(i) = extensions.iter().position(|(n, _, _)| *n == ext) {
+            if let Some(ext_oid) = oid_of(&ext) {
                 // Its types this server makes itself are listed above.
                 for (class, oid) in members {
-                    push(class, oid, 0, PG_EXTENSION, crate::extension_oid(i), 0, "e");
+                    push(class, oid, 0, PG_EXTENSION, ext_oid, 0, "e");
                 }
             }
         }

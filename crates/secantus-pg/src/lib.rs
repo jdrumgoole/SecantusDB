@@ -3295,15 +3295,18 @@ impl plpgsql_fn::Host for PlHost<'_> {
     }
 }
 
-/// The oid of the `i`th extension `extensions()` lists: `plpgsql`'s is
-/// `initdb`'s (14031 on the reference cluster, moved with the host's
-/// collations: RP-1546); the others follow the built-in band.
-pub(crate) fn extension_oid(i: usize) -> i64 {
-    if i == 0 {
-        secantus_pgplan::initdb::shifted(14_031)
-    } else {
-        13_826 + i as i64
-    }
+/// `plpgsql`'s extension oid: `initdb`'s (14031 on the reference cluster,
+/// moved with the host's collations: RP-1546).
+pub(crate) fn plpgsql_extension_oid() -> i64 {
+    secantus_pgplan::initdb::shifted(14_031)
+}
+
+/// Where servers before minted extension oids put the `i`th extension
+/// `extensions()` lists (`i` from 1): a stand-in inside `initdb`'s band,
+/// kept for an extension such a server created, whose dependencies may
+/// already name it.
+fn legacy_extension_oid(i: usize) -> i64 {
+    13_826 + i as i64
 }
 
 fn bson_i64(v: &Bson) -> Option<i64> {
@@ -16247,6 +16250,24 @@ impl PgHandler {
     /// The installed extensions as `(name, version, relocatable)`:
     /// `plpgsql` first, always present as on PostgreSQL, then the installed
     /// ones by name.
+    /// The oid of each extension `extensions()` lists, in its order:
+    /// `plpgsql`'s `initdb`'s, the others minted by their `CREATE
+    /// EXTENSION`, as PostgreSQL's are.
+    pub(crate) fn extension_oids(&self) -> PgWireResult<Vec<i64>> {
+        let mut out = vec![crate::plpgsql_extension_oid()];
+        for (i, d) in self
+            .type_catalog_docs(Self::EXTENSION_COLLECTION)?
+            .iter()
+            .enumerate()
+        {
+            out.push(
+                d.get_i64("oid")
+                    .unwrap_or_else(|_| crate::legacy_extension_oid(i + 1)),
+            );
+        }
+        Ok(out)
+    }
+
     fn extensions(&self) -> PgWireResult<Vec<(String, String, bool)>> {
         let mut out = vec![("plpgsql".to_string(), "1.0".to_string(), false)];
         for d in self.type_catalog_docs(Self::EXTENSION_COLLECTION)?.iter() {
@@ -25504,9 +25525,10 @@ impl PgHandler {
     fn object_comments_builder(&self) -> PgWireResult<CommentsDerivation> {
         let mut head = Vec::new();
         // An extension's description is its control file's `comment`.
-        for (i, (name, _, _)) in self.extensions()?.into_iter().enumerate() {
+        let oids = self.extension_oids()?;
+        for (oid, (name, _, _)) in oids.into_iter().zip(self.extensions()?) {
             if let Some(c) = catalog_fill::extension_description(&name) {
-                head.push((crate::extension_oid(i), 0, c.to_string()));
+                head.push((oid, 0, c.to_string()));
             }
         }
         let defs = self.shared_table_defs()?;
@@ -29262,14 +29284,12 @@ impl PgHandler {
             }
             "pg_extension" => {
                 let mut rows = Vec::new();
-                for (i, (name, version, relocatable)) in
-                    self.extensions().ok()?.into_iter().enumerate()
+                let oids = self.extension_oids().ok()?;
+                for (oid, (name, version, relocatable)) in
+                    oids.into_iter().zip(self.extensions().ok()?)
                 {
                     let mut d = Document::new();
-                    d.insert(
-                        def.field_of("oid").expect("column"),
-                        Bson::Int64(crate::extension_oid(i)),
-                    );
+                    d.insert(def.field_of("oid").expect("column"), Bson::Int64(oid));
                     d.insert(def.field_of("extname").expect("column"), name);
                     d.insert(def.field_of("extversion").expect("column"), version);
                     d.insert(
@@ -53924,6 +53944,10 @@ impl PgHandler {
                 }
                 self.ensure_collection(Self::EXTENSION_COLLECTION)?;
                 self.ensure_collection(Self::BASE_TYPE_COLLECTION)?;
+                // `CreateExtensionInternal` inserts the `pg_extension` row,
+                // its oid the counter's next, before the script makes
+                // anything.
+                let extension_oid = self.mint_global_oids(1)?;
                 let mut made: Vec<(String, i64)> = Vec::new();
                 for ty in types {
                     let oid = self.mint_base_type_oid()?;
@@ -53961,6 +53985,7 @@ impl PgHandler {
                     "version": version,
                     "relocatable": relocatable,
                     "schema": &schema,
+                    "oid": extension_oid,
                 };
                 self.insert_type_doc(Self::EXTENSION_COLLECTION, &name, doc)?;
                 Ok(vec![Response::Execution(Tag::new("CREATE EXTENSION"))])

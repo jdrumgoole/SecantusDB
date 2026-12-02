@@ -10934,6 +10934,46 @@ def test_truncate_matches_postgres(home: Path) -> None:
         assert conn.execute("select count(*) from tc").fetchone() == (0,)
 
 
+def test_a_reference_numbered_store_has_the_reference_clusters_initdb_oids(home: Path) -> None:
+    """RP-1546: `initdb` numbers its objects after the host's collations, so
+    each host has its own; `SECANTUS_PG_REFERENCE_INITDB=1` makes a store
+    numbered as the reference cluster the recorded catalogs come from
+    (PostgreSQL 15.19 on macOS: 372 libc imports, 907 ICU collations), on
+    any host. Its oids are that cluster's."""
+    sql = (
+        "select 'und-x-icu'::regcollation::oid::int8,"
+        " 'information_schema'::regnamespace::oid::int8,"
+        " (select oid::int8 from pg_language where lanname = 'plpgsql'),"
+        " (select oid::int8 from pg_extension where extname = 'plpgsql'),"
+        " 'english'::regconfig::oid::int8,"
+        " (select count(*) from pg_collation where collprovider = 'i')"
+    )
+    env = {"SECANTUS_PG_REFERENCE_INITDB": "1"}
+    with _Server(home, env=env) as server, server.connect() as conn:
+        assert conn.execute(sql).fetchone() == (12713, 13679, 14035, 14031, 13636, 907)
+    # The numbering is the store's, not the process's: reopened without
+    # the variable, the store keeps it.
+    with _Server(home) as server, server.connect() as conn:
+        assert conn.execute(sql).fetchone() == (12713, 13679, 14035, 14031, 13636, 907)
+
+
+def test_an_extension_takes_the_next_oid_before_its_types(home: Path) -> None:
+    """`CREATE EXTENSION` inserts its `pg_extension` row before its script
+    makes anything, its oid the OID counter's next, from 16384 (RP-1546:
+    it was a number inside `initdb`'s band, 13827, `routine_privileges`'
+    row type's)."""
+    with _Server(home) as server, server.connect() as conn:
+        conn.execute("create extension hstore")
+        ext, typ = conn.execute(
+            "select (select oid::int8 from pg_extension where extname = 'hstore'),"
+            " 'hstore'::regtype::oid::int8"
+        ).fetchone()
+        assert 16384 <= ext < typ
+        assert conn.execute(
+            "select refobjid::int8 from pg_depend where objid = 'hstore'::regtype and deptype = 'e'"
+        ).fetchone() == (ext,)
+
+
 def test_create_extension_hstore_installs_the_type_and_its_io(home: Path) -> None:
     """`CREATE EXTENSION hstore` brings the `hstore` type with PostgreSQL's
     text I/O and binary send/recv, a `pg_extension` row, and refusals shaped
