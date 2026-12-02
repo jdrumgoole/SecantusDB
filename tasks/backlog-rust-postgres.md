@@ -3245,6 +3245,17 @@ a regression test.
       60 s, so there is no stack. All 20 of its cases then pass, and 40
       starts alone on empty stores took 2.83 s (median) and 3.25 s (the
       longest).
+      Seen a ninth time while working RP-1234 (2026-12-02, the M1, the
+      slice and corpora files at `-n 3` beside the other lane, load
+      average about 2.5-3): THREE servers, started together (pids 89413,
+      89415, 89417), all printed nothing in 30 s, and `sample` timed out
+      after 60 s on each, so there are no stacks:
+      `test_typed_parameter_compares_equal_in_both_formats[select 'abc' =
+      %s-abc-binary]`, `test_timestamp_sub_millisecond_invariant` and
+      `test_binary_result_columns[select 'x'::varchar-x]`, 3 failures
+      beside 1,190 passes. The three pass alone (9.4 s). RP-1234's change
+      runs only inside CREATE FUNCTION. Three stuck at once suggests
+      something they wait on together, not a slow start each.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
@@ -5028,23 +5039,28 @@ Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp833.py`.
 
 
-## Found while working RP-1090 (2026-11-28)
+## Found while working RP-1234 (2026-12-02)
 
-Measured on PostgreSQL 15.20 (a private, freshly initdb'd cluster; the
-box's 15.19 is now 15.20). The gap tests are in
-`tests/backlog/test_rp_found_rp1090.py`.
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+test is in `tests/backlog/test_rp_found_rp1234.py`.
 
-- [ ] **A function's CONTEXT label takes the search path of its first
-      call, not that of the CREATE FUNCTION that validated it.** `plpgsql_validator` compiles a
-      function at CREATE and the session keeps that compile, its
-      `fn_signature` (`format_procedure` under the search path of the
-      moment) with it: a function made with `s1090` on the path, called in
-      the same session with the path back to `public`, is `f(ty,integer[],ty[])`
-      on PostgreSQL; `secantusd-pg` compiles at the call and labels it
-      `s1090.f(s1090.ty,integer[],s1090.ty[])`, which is what PostgreSQL
-      gives a second session. Found while working RP-1090.
-      Verify: tests/backlog/test_rp_found_rp1090.py::test_a_label_is_fixed_when_create_function_validates_it
-      Backlog-ID: RP-1234
+- [ ] **The session's PL/pgSQL compile cache is keyed by the routine
+      alone, not by `compute_function_hashkey`.** PostgreSQL keeps one
+      compile per key -- the routine, the trigger (`trigOid`), the call's
+      input collation and the polymorphic arguments' resolved types -- and
+      each new key compiles, labelling the function under the search path
+      of the moment. Here every call after the first reuses the first
+      label: one trigger function behind two triggers, `f(text)` called
+      with `COLLATE "C"` after a default-collation call, and
+      `fp(anyelement)` called with an enum after an int, are each
+      relabelled on PostgreSQL once the path has moved. RP-1234 keeps the
+      compile CREATE FUNCTION made only where the validator's key is every
+      call's (no trigger, no collatable or polymorphic input), so a
+      polymorphic function called with `int4` (the type `plpgsql_validator`
+      resolves `anyelement` to) misses it here. A call would need its
+      input collation and its arguments' resolved types to key it.
+      Verify: tests/backlog/test_rp_found_rp1234.py::test_each_compile_key_labels_its_own_compile
+      Backlog-ID: RP-1779
 
 ## Found while working RP-1233 (2026-11-30)
 
