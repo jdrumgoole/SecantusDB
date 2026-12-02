@@ -122,11 +122,15 @@ one beside it.
   table refuses reads and writes with PostgreSQL's own `55000` for a
   handler-less wrapper; `postgres_fdw` / `file_fdw` are contrib modules this
   server does not ship.
-- **Scope decision — libc collations**: only `C` / `POSIX` exist here
-  (`COLLATE "en_US"` is 42704); which libc locales a server offers is the
-  host's locale list, and a single-node surrogate does not reproduce the
-  host's. ICU collations cover the locale-ordering need: all 907 of
-  PostgreSQL 15.19's are served (RP-005, 2026-10-18).
+- **Scope decision — libc collations: SUPERSEDED (Joe, 2026-12-02).** It
+  read: only `C` / `POSIX` exist here (`COLLATE "en_US"` is 42704), since
+  which libc locales a server offers is the host's list. Joe has since
+  decided the other way: a new store imports the host's locales as
+  `initdb` does (`pg_import_system_collations`), and that is open work,
+  RP-1546. Until it lands the old behaviour stands. A libc collation
+  should then order through the host's own `strcoll_l`, which is in
+  reach, not through ICU as `CREATE COLLATION (provider = libc)` does
+  today (`libc_to_icu`).
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -2028,6 +2032,36 @@ a regression test.
       recorded set -- is not settled: probe `pg_import_system_collations` on
       macOS and Linux first (found while working RP-1144; this was part of
       RP-1329).
+      **Measured on Linux (2026-12-02, Ubuntu 24.04 / WSL2, private
+      PostgreSQL 15.20 `initdb --locale=en_US.UTF-8` on a host whose
+      `locale -a` is `C`, `C.utf8`, `POSIX`, `en_US.utf8`):** `pg_collation`
+      holds 6 libc rows -- `C` 950, `POSIX` 951, `ucs_basic` **12340**,
+      `C.utf8` 12341, `en_US.utf8` 12342, `en_US` 12343 (the alias, made
+      after every `locale -a` name) -- and 852 ICU rows, oids 12344 to
+      13195 (Ubuntu's ICU). `collversion` is `2.39` (glibc's version) for
+      the two `en_US` rows and NULL for the C ones. A fresh `secantusd-pg`
+      of `0fc38048a` on the same host holds 3 libc rows (`ucs_basic` as
+      **962**, which is PostgreSQL 16's fixed oid, not 15's) and the
+      recorded 907 ICU rows at 12713 to 13619, and its `pg_collation` has
+      no `collversion` column at all.
+      **What the faithful build is** (`collationcmds.c`
+      `pg_import_system_collations`, read in 15.20's source): run
+      `locale -a`; skip a name that is not ASCII, whose encoding
+      (`pg_get_encoding_from_locale`: `nl_langinfo(CODESET)` under that
+      locale, through `chklocale.c`'s `encoding_match_list`) is unknown or
+      client-only, or that is SQL_ASCII; create a libc collation of each
+      remaining name (quietly skipping one that exists), then sort the
+      encoding-stripped aliases (`normalize_libc_locale_name`:
+      `en_US.utf8` -> `en_US`) by locale name and add each that does not
+      clash. `ucs_basic` is 12340 and the imports take the next oids, so
+      **the ICU rows' oids start after the libc ones and move with the
+      host** (12713 = 12341 + the Mac's 372). `collversion` is
+      `gnu_get_libc_version()` on glibc, NULL for `C` / `POSIX` / `C.*`,
+      and NULL off glibc. `pg_collation` is per database: `initdb` imports
+      into `template1`, and `CREATE DATABASE` copies it, so the import
+      runs once when the store is created and is persisted there, never
+      re-read from the host at start. libc collations still ORDER through
+      ICU here (`libc_to_icu`), which is a separate gap.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
