@@ -443,8 +443,11 @@ one beside it.
   table in the page model now reads only that table's index list. After
   it, the same build measured 32.8 ms against 35.8 ms on WSL2 (the gap
   test passes there). Linux CI's backlog-long lane (run 46905183233,
-  2026-12-02) measured 10.1 ms against 13.6 ms, over the test's limit of
-  a tenth more plus 2 ms. What still grows is not yet traced. A WT
+  2026-12-02) measured 10.1 ms against 13.6 ms, just over the test's
+  then limit of a tenth more plus 2 ms (13.1 ms), so the gap test flipped
+  either way on CI (main's run 46916864555 passed it). The bound is now
+  a twentieth more plus 0.5 ms (11.1 ms there), which PostgreSQL's
+  3.0 / 3.2 ms meets. What still grows is not yet traced. A WT
   lookup count per statement, the method the earlier growth was found
   with (`secantus_collections`, `secantus_indexes`, `secantus_idents`
   lookups at 0 and 400 tables), is the next step. Migration tools
