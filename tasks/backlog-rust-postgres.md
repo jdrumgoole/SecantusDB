@@ -3560,23 +3560,25 @@ a regression test.
       arithmetic over a type other than an integer or a string.** Calls
       and casts of any built-in type are priced since 2026-12-02
       (`expr_side` in `secantus-pgplan/src/lib.rs` types its nodes, and a
-      call costs its resolved overload's `procost`), but `expr_qual`
-      still compares only an integer or a string expression with a
-      constant, and `expr_side`'s operators are integer arithmetic and
-      `||`. So over the gap test's table `w`, `(a + 1)::numeric > 5` and
-      `(a * 1.5) > 3` print zeros; PostgreSQL 15.20 prints
-      `Seq Scan on w (cost=0.00..23.50 rows=333 width=10)` for each, and
-      `c::tsquery = 'a'::tsquery` is `cost=0.00..23.50 rows=5`. The fix
-      resolves the operator over the two sides' types as
-      `oper_select_candidate` does (`funcsig::operator_inputs`,
-      `unknown_operand_type`), charges the cast it adds to a side that
-      reads a column (`pg_casts::coercion_cost`) and the operator's
-      `procost`, reads a numeric literal as `numeric`, and takes the
-      operator's restriction estimator (`eqsel` / `scalarltsel` here).
+      call costs its resolved overload's `procost`). Since 2026-12-02
+      (RP-411) arithmetic with a float4, float8 or numeric operand, and a
+      comparison of such an expression with an integer constant, are
+      priced (`inexact_arithmetic`, `coerce_side`: the operator
+      `funcsig::operator_inputs` resolves, an integer constant folded to
+      the input type's): `(a + 1)::numeric > 5` is `cost=0.00..23.50
+      rows=333`. Still zeros: a decimal literal, which `expr_side` does
+      not read (`(a * 1.5) > 3`, PostgreSQL 15.20's `Seq Scan on w
+      (cost=0.00..23.50 rows=333 width=10)` over `(((a)::numeric * 1.5) >
+      '3'::numeric)`; read it as `numeric`, and a float8 one as its
+      `float8out` text), and a comparison of any other type with a
+      constant (`c::tsquery = 'a'::tsquery` is `cost=0.00..23.50 rows=5`;
+      `expr_qual` compares only integers, strings, floats and numerics,
+      where it needs `unknown_operand_type` and the operator's
+      restriction estimator, `eqsel` / `scalarltsel` here).
       (The regex estimates this item was first about are done; a regex
       whose NFA is past the port's size caps still prints zeros, which is
       RP-1305.) Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a numeric comparison of an expression], tests/backlog/test_rp_explain_costs.py::test_plan[estimate of numeric arithmetic compared with a constant]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of numeric arithmetic compared with a constant]
       Backlog-ID: RP-423
 - [ ] **EXPLAIN prints a tsquery constant as written, not as its
       type's output.** `explain select * from w where
@@ -3667,14 +3669,20 @@ a regression test.
       unpriced `Hash Semi Join` is still drawn: `select * from f where a in
       (select a from e) and b = 'v1'` is 15.20's `Hash Join
       (cost=37.25..53.25 rows=50 width=11)` with the `HashAggregate` outer.
-      A numeric column's values have no statistics here, so `a in (select a
-      from n)` draws 15.20's `Hash Semi Join (cost=27.50..51.38 rows=500
-      width=7)` unpriced. (2)
-      Wider shapes still print the scan: arithmetic over a float8 or
-      numeric column (`a in (select a + 1 from f)`, 15.20's `Hash Join
-      (cost=41.00..65.56 rows=500 width=7)` on `((e.a)::double precision =
-      (f.a + '1'::double precision))`; `expr_side` takes integers and
-      strings), a pair only a merge join takes (`t in (select a from dz)`
+      A table with a numeric column is unpriced once analysed (RP-1785),
+      so `a in (select a from n)` draws 15.20's `Hash Semi Join
+      (cost=27.50..51.38 rows=500 width=7)` unpriced, and `a in (select a
+      + 1 from n)` (since 2026-12-02 a key, as below) 15.20's `Hash Join
+      (cost=40.00..64.56 rows=500 width=7)` over its `HashAggregate` as an
+      unpriced `Hash Semi Join`. Since 2026-12-02 arithmetic with a float4,
+      float8 or numeric operand is a key expression
+      (`inexact_arithmetic`), each operand coerced to the input of the
+      operator `oper_select_candidate` resolves: `a in (select a + 1 from
+      f)` is 15.20's `Hash Join (cost=41.00..65.56 rows=500 width=7)` on
+      `((e.a)::double precision = (f.a + '1'::double precision))`, and a
+      real stays bare under the cross-type `float48pl` (`r.a + '1'::double
+      precision`). A decimal constant (`a + 1.5`) is not read yet. (2)
+      Wider shapes still print the scan: a pair only a merge join takes (`t in (select a from dz)`
       over a timestamp and a timestamptz is a `Merge Semi Join`), a name
       against a text, an expression over two columns, an EXISTS whose correlation compares an
       expression (`not exists (select 1 from e e2 where e2.a + 0 = e.a)`,
@@ -3685,7 +3693,7 @@ a regression test.
       scan (`sublink_join::split_where`); one that does not lower is priced
       as an `ExprQual` (`SemiJoin::outer_exprs`).
       Backlog-ID: RP-411
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over a numeric column is a priced hash semi join], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over float8 arithmetic is a hash join over its aggregate]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over a numeric column is a priced hash semi join], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate]
 - [ ] **A grouping read sorted above an InitPlan's scan is unpriced.** An
       uncorrelated FROM-less scalar subquery a column is
       compared with is an InitPlan (`secantus-pgplan/src/initplan.rs`), and
@@ -7152,3 +7160,20 @@ tests are in `tests/backlog/test_rp_found_rp1454.py`.
       mechanism in a unique violation's DETAIL.
       Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
       Backlog-ID: RP-1767
+
+## Found while working RP-411 (2026-12-02)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, over the
+gap tests' `_COERCED` tables.
+
+- [ ] **A scan of an analysed table with a numeric column is unpriced.**
+      `explain select * from n` over an analysed `n (a numeric, b text)`
+      of 1,000 rows is in PostgreSQL `Seq Scan on n (cost=0.00..15.00
+      rows=1000 width=8)`; here every cost is zero, and so is every plan
+      over it (`where b = 'v1'`, 17.50 rows=100; `where a + 1 > 5`, 20.00
+      rows=333; `a in (select a from n)`, RP-411's numeric case). Never
+      analysed, the same table is priced (18.80 rows=880 there, 22.56
+      rows=1056 here, the heap density RP-028 names). The analysed
+      path declines somewhere for the numeric column's statistics.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan of an analysed table with a numeric column]
+      Backlog-ID: RP-1785

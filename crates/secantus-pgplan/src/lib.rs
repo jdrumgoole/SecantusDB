@@ -56121,12 +56121,16 @@ pub struct ExprQual {
 /// arithmetic (`+`, `-`, `*`, `/`, `%`) over integer columns and integer
 /// literals, or `||` over `text` / `varchar` columns and string literals:
 /// operators that are each one function of `procost` 1, with no implicit
-/// cast between them; or an explicit cast of an expression to a built-in
-/// type (`a::text`, `c::tsquery`: its function's cost, or its I/O
-/// functions', [`pg_casts::explicit_cast_cost`]); or a call of a built-in,
-/// the `procost` of the overload its arguments' types resolve (RP-423).
-/// Those two may take and give any built-in type; the comparison is of an
-/// integer or a string. Any other call, cast or node is declined.
+/// cast between them; or arithmetic with a `float4`, `float8` or
+/// `numeric` operand, each operand coerced to the operator's input
+/// ([`inexact_arithmetic`], RP-411); or an explicit cast of an expression
+/// to a built-in type (`a::text`, `c::tsquery`: its function's cost, or
+/// its I/O functions', [`pg_casts::explicit_cast_cost`]); or a call of a
+/// built-in, the `procost` of the overload its arguments' types resolve
+/// (RP-423). Those two may take and give any built-in type; the comparison
+/// is of an integer, a string, or a float or numeric with an integer
+/// constant, coerced as the arithmetic's operands are (RP-1784). Any
+/// other call, cast or node is declined.
 fn explain_scan_expr_quals(
     query: &N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -56267,6 +56271,7 @@ fn explain_join_expr_quals(
 /// type as PostgreSQL's parse analysis types it (`int4`, `text`,
 /// `tsquery`; `unknown` for an untyped string literal) and the stored
 /// fields it reads.
+#[derive(Clone)]
 struct ExprSide {
     text: String,
     operators: u32,
@@ -56286,6 +56291,17 @@ impl ExprSide {
             _ => None,
         }
     }
+
+    /// Of `float4`, `float8` or `numeric`, the numeric category's types
+    /// other than the integers (RP-411).
+    fn inexact(&self) -> bool {
+        matches!(self.ty.as_str(), "float4" | "float8" | "numeric")
+    }
+
+    /// Of the numeric category: an integer or [`Self::inexact`].
+    fn numeric(&self) -> bool {
+        self.inexact() || self.family() == Some(true)
+    }
 }
 
 /// A built-in type's internal name (`int4`, `varchar`, `tsquery`), for
@@ -56294,6 +56310,83 @@ fn builtin_type_name(t: &str) -> Option<String> {
     let oid = pgtypes::oid_of_name(t.trim_start_matches("pg_catalog."))?;
     (oid < 16384).then_some(())?;
     pgtypes::type_name_of_oid(oid)
+}
+
+/// `s` under the cast to `to` that an operator's input adds
+/// (`make_fn_arguments`): itself where it is of that type, an integer
+/// constant folded to the input type's constant (`'1'::double
+/// precision`), otherwise the cast over it, one operator more where the
+/// cast has a function.
+fn coerce_side(s: &ExprSide, to: &str) -> Option<ExprSide> {
+    if s.ty == to {
+        return Some(s.clone());
+    }
+    if s.fields.is_empty() {
+        // Only an integer literal (`expr_side` reads no other constant
+        // of these families) or an expression of them, folded already.
+        let value: i64 = s.text.parse().ok()?;
+        return Some(ExprSide {
+            text: format!("'{value}'::{}", display_type(to)),
+            operators: 0,
+            ty: to.to_string(),
+            fields: Vec::new(),
+        });
+    }
+    let cast = pg_casts::coercion_cost(pgtypes::oid_of_name(&s.ty)?, pgtypes::oid_of_name(to)?)?;
+    Some(ExprSide {
+        text: format!("({})::{}", s.text, display_type(to)),
+        operators: s.operators + cast as u32,
+        ty: to.to_string(),
+        fields: s.fields.clone(),
+    })
+}
+
+/// Arithmetic with a `float4`, `float8` or `numeric` operand (RP-411):
+/// `Some` once an operand is of one of those types, holding the side, or
+/// `None` where it is not modelled; `None` for integer arithmetic, which
+/// the caller types itself. The operator is the one `oper_select_candidate`
+/// resolves (`float8 + int4` is `float8pl`), each operand coerced to its
+/// input: an integer constant folded to the input type's constant
+/// (`'1'::double precision`), an expression under the cast, one operator
+/// more where the cast has a function.
+fn inexact_arithmetic(op: &str, l: Option<&ExprSide>, r: &ExprSide) -> Option<Option<ExprSide>> {
+    if !r.inexact() && !l.is_some_and(ExprSide::inexact) {
+        return None;
+    }
+    if !r.numeric() || l.is_some_and(|l| !l.numeric()) {
+        return Some(None);
+    }
+    Some((|| {
+        let (l, r, ty) = match l {
+            Some(l) => {
+                let (lt, rt) = funcsig::operator_inputs(op, &l.ty, &r.ty)?;
+                let ty = funcsig::binary_operator_result(op, &lt, &rt)?;
+                (Some(coerce_side(l, &lt)?), coerce_side(r, &rt)?, ty)
+            }
+            None => (None, coerce_side(r, &r.ty)?, r.ty.clone()),
+        };
+        let mut fields = l.as_ref().map(|l| l.fields.clone()).unwrap_or_default();
+        for f in &r.fields {
+            if !fields.contains(f) {
+                fields.push(f.clone());
+            }
+        }
+        // A subtree reading no column is folded to a constant, which is
+        // not modelled for these types.
+        if fields.is_empty() {
+            return None;
+        }
+        let below = r.operators + l.as_ref().map_or(0, |l| l.operators);
+        Some(ExprSide {
+            text: match &l {
+                Some(l) => format!("({} {op} {})", l.text, r.text),
+                None => format!("(- {})", r.text),
+            },
+            operators: below + 1,
+            ty,
+            fields,
+        })
+    })())
 }
 
 fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
@@ -56343,6 +56436,11 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 None if op == "-" => None,
                 None => return None,
             };
+            if integer {
+                if let Some(side) = inexact_arithmetic(op, l.as_ref(), &r) {
+                    return side;
+                }
+            }
             if r.family() != Some(integer)
                 || l.as_ref().is_some_and(|l| l.family() != Some(integer))
             {
@@ -56546,9 +56644,17 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     };
     let l = expr_side(e.lexpr.as_deref()?, def)?;
     let r = expr_side(e.rexpr.as_deref()?, def)?;
-    if l.family().is_none() || l.family() != r.family() {
+    // A float or numeric side and an integer or inexact other: the
+    // comparison `oper_select_candidate` resolves, each side coerced to
+    // its input (`(a + '1'::double precision) > '5'::double precision`).
+    let (l, r) = if (l.inexact() || r.inexact()) && l.numeric() && r.numeric() {
+        let (lt, rt) = funcsig::operator_inputs(operator_name(e).ok()?, &l.ty, &r.ty)?;
+        (coerce_side(&l, &lt)?, coerce_side(&r, &rt)?)
+    } else if l.family().is_none() || l.family() != r.family() {
         return None;
-    }
+    } else {
+        (l, r)
+    };
     // The expression on the left; the other side a constant.
     let (expr, op) = match (l.fields.is_empty(), r.fields.is_empty()) {
         (false, true) => (l, op),

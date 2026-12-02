@@ -8355,14 +8355,18 @@ fn a_cast_of_a_column_is_an_expression_with_its_functions_cost() {
     // pages on PostgreSQL 15.20, four operators a row.
     let q = scan_expr_quals("select * from t where (n + 1)::text <> '5'").expect("priced");
     assert_eq!((q[0].op, q[0].operators), (colstats::Op::Ne, 4));
+    // A numeric comparison with an integer constant, which is folded to a
+    // numeric one (RP-411): the cast and `numeric_gt`, two operators a row
+    // (`a::numeric > 5` is `cost=0.00..20.00 rows=333` over 1,000 rows of
+    // five pages on PostgreSQL 15.20).
+    let q = scan_expr_quals("select * from t where n::numeric > 5").expect("priced");
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Gt, 2));
     // Not priced as an expression: a binary-coercible cast (a RelabelType
-    // stripped before planning, RP-912, so a column qual), a cast with a
-    // type modifier, and a comparison outside the integer and string
-    // families (RP-423, open).
+    // stripped before planning, RP-912, so a column qual), and a cast with
+    // a type modifier.
     for sql in [
         "select * from t where name::varchar <> 'x'",
         "select * from t where n::varchar(3) <> '5'",
-        "select * from t where n::numeric > 5",
     ] {
         assert_eq!(scan_expr_quals(sql), None, "{sql}");
     }

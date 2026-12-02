@@ -128,8 +128,8 @@ fn column_cast(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Vec
 }
 
 /// `n`, every column of which is `def`'s (printed as `name`), as a
-/// [`KeyExpr`] with the one column it reads: an integer or string
-/// expression `expr_side` prices or a [`column_cast`], reading exactly one
+/// [`KeyExpr`] with the one column it reads: an integer, string, float or
+/// numeric expression `expr_side` prices or a [`column_cast`], reading exactly one
 /// column and evaluating at least one operator (a bare column, or a cast
 /// PostgreSQL strips, is not one).
 fn key_expr(n: &pg_query::protobuf::Node, name: &str, def: &TableDef) -> Option<(String, KeyExpr)> {
