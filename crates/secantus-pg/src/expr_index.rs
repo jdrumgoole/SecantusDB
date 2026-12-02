@@ -50,9 +50,15 @@ pub(crate) fn is_bpchar_key(def: &TableDef, sql: &str, expr: &secantus_pgplan::C
     )
 }
 
-/// One expression index, its expressions planned once.
+/// One expression index, its expressions planned once -- or a partial
+/// index over plain columns whose predicate is kept as SQL
+/// (`check_only`): it has no field, and a write evaluates its predicate
+/// only for the error it may raise, as `ExecInsertIndexTuples` evaluates
+/// every partial index's predicate for every row it inserts (RP-1455).
 pub(crate) struct ExprIndex {
     pub field: String,
+    /// A plain-column partial index's predicate, evaluated for its errors.
+    check_only: bool,
     exprs: Vec<secantus_pgplan::ColumnExpr>,
     /// Per expression, whether its key is a `bpchar`: keyed with its
     /// trailing blanks trimmed (`bcTruelen`), as `bpcharcmp` compares
@@ -64,7 +70,8 @@ pub(crate) struct ExprIndex {
 }
 
 impl ExprIndex {
-    /// The value this row's index field takes; `None` for no field.
+    /// The value this row's index field takes; `None` for no field, and
+    /// always for a `check_only` index, once its predicate computes.
     fn value(&self, row: &Document) -> PgWireResult<Option<Bson>> {
         if let Some(p) = &self.predicate {
             if secantus_pgplan::apply_row_expr(p, row).map_err(|e| PgHandler::err(&e))?
@@ -72,6 +79,9 @@ impl ExprIndex {
             {
                 return Ok(None);
             }
+        }
+        if self.check_only {
+            return Ok(None);
         }
         // Every expression is computed, as `FormIndexDatum` does: one after a
         // NULL may still error (RP-1458).
@@ -155,10 +165,31 @@ impl PgHandler {
         Ok(out)
     }
 
-    /// The index `ix` describes, planned; `None` for one without expressions.
+    /// The index `ix` describes, planned; `None` for one without
+    /// expressions and without a predicate kept as SQL.
     fn plan_expr_index(def: &TableDef, ix: &Document) -> PgWireResult<Option<ExprIndex>> {
+        let sql_predicate = ix.get_str("sqlPredicate").ok().or_else(|| {
+            ix.get_document("options")
+                .ok()
+                .and_then(|o| o.get_str("sqlPredicate").ok())
+        });
+        let plan_predicate =
+            |p: &str| secantus_pgplan::plan_check_expression(p, def).map_err(|e| Self::err(&e));
         let Some((exprs, keys)) = Self::index_expressions(ix) else {
-            return Ok(None);
+            // A partial index over plain columns: its predicate, which a
+            // storage filter may not express, is evaluated for its errors.
+            return sql_predicate
+                .map(|p| {
+                    Ok(ExprIndex {
+                        field: String::new(),
+                        check_only: true,
+                        exprs: Vec::new(),
+                        bpchar: Vec::new(),
+                        predicate: Some(plan_predicate(p)?),
+                        nulls_not_distinct: false,
+                    })
+                })
+                .transpose();
         };
         let name = ix.get_str("name").unwrap_or_default().to_string();
         FIELDS.with(|f| {
@@ -176,18 +207,10 @@ impl PgHandler {
             .zip(&planned)
             .map(|(sql, e)| is_bpchar_key(def, sql, e))
             .collect();
-        let predicate = ix
-            .get_str("sqlPredicate")
-            .ok()
-            .or_else(|| {
-                ix.get_document("options")
-                    .ok()
-                    .and_then(|o| o.get_str("sqlPredicate").ok())
-            })
-            .map(|p| secantus_pgplan::plan_check_expression(p, def).map_err(|e| Self::err(&e)))
-            .transpose()?;
+        let predicate = sql_predicate.map(plan_predicate).transpose()?;
         Ok(Some(ExprIndex {
             field: Self::expression_index_field(&name),
+            check_only: false,
             exprs: planned,
             bpchar,
             predicate,
@@ -197,6 +220,7 @@ impl PgHandler {
 
     /// Compute the key of every row of `def` for the index `ix` describes,
     /// which is not made yet: the first that errors is the build's error.
+    /// For a plain-column partial index that is its predicate (RP-1455).
     pub(crate) fn check_expr_keys(&self, def: &TableDef, ix: &Document) -> PgWireResult<()> {
         let Some(index) = Self::plan_expr_index(def, ix)? else {
             return Ok(());
@@ -215,6 +239,10 @@ impl PgHandler {
     /// Set (or clear) every expression index's field on `row`.
     pub(crate) fn fill_expr_fields(indexes: &[ExprIndex], row: &mut Document) -> PgWireResult<()> {
         for ix in indexes {
+            if ix.check_only {
+                ix.value(row)?;
+                continue;
+            }
             match ix.value(row)? {
                 Some(v) => {
                     row.insert(ix.field.clone(), v);
@@ -339,7 +367,7 @@ impl PgHandler {
             Self::fill_expr_fields(&indexes, &mut new)?;
             let mut set = Document::new();
             let mut unset = Vec::new();
-            for ix in &indexes {
+            for ix in indexes.iter().filter(|ix| !ix.check_only) {
                 match (old.get(&ix.field), new.get(&ix.field)) {
                     (a, Some(b)) if a != Some(b) => {
                         set.insert(ix.field.clone(), b.clone());
@@ -371,8 +399,10 @@ impl PgHandler {
     /// no field and is reported, since the data already violates it.
     pub(crate) fn refresh_all_expression_indexes(&self) -> PgWireResult<()> {
         for def in self.shared_table_defs()?.iter() {
+            // A predicate-only index keeps no field to rebuild: its rows
+            // were checked as they were written.
             let indexes = self.expr_indexes(def)?;
-            if indexes.is_empty() {
+            if indexes.iter().all(|ix| ix.check_only) {
                 continue;
             }
             if let Err(e) = self.refresh_expr_fields(&def.name, &Document::new()) {

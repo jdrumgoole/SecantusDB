@@ -172,6 +172,10 @@ impl crate::PgHandler {
         // The checks the build makes before it writes anything.
         let checked = if expression {
             self.check_expression_build(def, shown, &Self::expression_index_doc(&name, &options))
+        } else if let Err(e) = self.check_expr_keys(def, ix) {
+            // A plain-column partial index's predicate, for every row
+            // (RP-1455).
+            Err(e)
         } else if Self::computed_unique(ix) {
             let rows = self.table_docs(&def.name)?;
             match self.computed_unique_clash(def, ix, &[], &rows)? {
