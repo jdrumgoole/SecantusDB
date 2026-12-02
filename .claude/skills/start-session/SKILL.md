@@ -42,11 +42,20 @@ stale one points at code that has moved. Refresh it every session, after
 step 1, with the main checkout at `origin/main`:
 
 ```bash
-cd /Users/jdrumgoole/GIT/SecantusDB
+cd "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"  # main checkout
 git status --short          # clean (submodule noise aside)? then:
 git pull --ff-only -q
-graphify update .           # ~/.local/bin/graphify (uv tool graphifyy)
+command -v graphify || uv tool install graphifyy   # ~/.local/bin/graphify
+graphify update .
 ```
+
+- **A machine with no `graphify-out/` yet** (a fresh clone, a new box)
+  builds the whole graph with the same `graphify update .`; it reads
+  `.graphifyignore` (vendor, website, scratch) and takes several minutes
+  rather than seconds. The checkout's path differs between machines
+  (`/Users/jdrumgoole/GIT/SecantusDB` on the Macs,
+  `/home/jdrumgoole/projects/GIT/SecantusDB` on Linux), so never write it
+  out: derive it from `git rev-parse --git-common-dir` as above.
 
 - **Code only, no LLM, no tokens.** It re-extracts the changed files' ASTs
   and rebuilds the graph: 43 s for 515 files after three weeks' drift
@@ -58,7 +67,7 @@ graphify update .           # ~/.local/bin/graphify (uv tool graphifyy)
   label` would rename them with the LLM; the session does not need it.
 - **Run it in the main checkout only**, never a worktree, where the graph
   would be a second 160 MB copy. From a worktree, query the main one:
-  `graphify query "..." --graph /Users/jdrumgoole/GIT/SecantusDB/graphify-out/graph.json`.
+  `graphify query "..." --graph "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/graphify-out/graph.json"`.
 - **If the update fails, say so and work from grep.** Do not query a graph
   you could not refresh as though it were current.
 
