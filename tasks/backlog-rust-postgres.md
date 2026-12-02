@@ -1274,6 +1274,14 @@ one beside it.
       query at 3,200 tables took 0.89 ms less (60 interleaved rounds).
       About 0.4 to 0.7 ms of 13 ms still grows there; what CI's runner
       measures with the fix is not known yet.
+      Seen again on 2026-12-02 (PR #3466 at `79640034`, run 46893338354,
+      backlog-long): a ratio median of 1.14 (30.3 ms with no other table,
+      33.1 ms with 3,200, rounds 0.87 to 1.44), a median excess of 1.04 ms
+      against the 1 ms bound. Not that snapshot's commit (`796400343`,
+      RP-440, which changes only EXPLAIN's costing); the snapshots before it
+      (#3459 to #3465) passed. So CI's runner still sits at the bound after
+      `eba474be7`'s fix: the growth listed above (`publish_user_types`,
+      `CatalogRows::filtered`) is what is left to remove.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
