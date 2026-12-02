@@ -204,6 +204,10 @@ lane() {
             # a smaller disk, which can set both caps lower.
             local lane_gb
             lane_gb=$(du -sg "$wt" 2>/dev/null | awk '{print $1}')
+            # One line per item, so a batch shows how fast a real lane grows
+            # and which part grows (du counts a hard link once; summed file
+            # sizes over-count a cargo target, 2026-12-02).
+            echo "$(date '+%F %T') lane $k: item $n starts at ${lane_gb:-?} GB, ${inc_gb} GB incremental" >>"$out/summary.txt"
             if [[ ${lane_gb:-0} -gt ${SECANTUS_LANE_MAX_GB:-92} ]]; then
                 rm -rf "$wt"/crates/target "$wt"/crates/*/target
                 echo "$(date '+%F %T') lane $k: ${lane_gb} GB over SECANTUS_LANE_MAX_GB (${SECANTUS_LANE_MAX_GB:-92}): cargo targets wiped" >>"$out/summary.txt"
