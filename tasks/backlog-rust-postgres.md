@@ -3194,7 +3194,11 @@ a regression test.
       not known: time the shutdown's phases (the final checkpoint, the
       dropped databases' tables) on a store that has seen a few hundred
       cycles. Found while working RP-1332, whose change is to EXPLAIN's
-      planning and touches no storage or shutdown path.
+      planning and touches no storage or shutdown path. Seen again
+      2026-12-02 working RP-1312 (a change to EXPLAIN's printing only): a
+      3-worker run of 20 files, load average 3-3.5, the same file's module
+      server held past 30 s and then 10 s more after SIGTERM, 1 teardown
+      error beside 3,662 passes; the test alone stops in 0.5 s.
       Verify: none -- a stop time under load; no test can hold a budget on a shared machine
       Backlog-ID: RP-1756
 
@@ -4107,22 +4111,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1340.py::test_an_expression_key_is_printed_pretty
       Backlog-ID: RP-1560
 
-
-## Found while working RP-1070 (2026-11-29)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
-`cr(c char(5), b int)`, 2,000 analysed rows `'x'||i`. The gap tests are
-in `tests/backlog/test_rp_found_rp1070.py`.
-
-- [ ] **OPEN -- EXPLAIN prints `= any(array['x1','x2']::bpchar[])`
-      unfolded.** 15.20 prints `Filter: (c = ANY ('{x1,x2}'::bpchar[]))`;
-      here `(c = ANY ((ARRAY['x1'::text, 'x2'::text])::bpchar[]))`.
-      `eval_const_expressions` folds the cast of an ARRAY of constants
-      to one array constant; `ruleutils`' `folded_array_literal` folds an
-      `IN` list's array but not an `ARRAY[...]` written with a cast. Only
-      the plan text differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_folds_an_array_cast_to_bpchar
-      Backlog-ID: RP-1312
 
 ## Found while working RP-1070 (2026-11-30)
 
@@ -7236,3 +7224,20 @@ gap tests' `_COERCED` tables.
       path declines somewhere for the numeric column's statistics.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan of an analysed table with a numeric column]
       Backlog-ID: RP-1785
+
+## Found while working RP-1312 (2026-12-02)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8. The gap
+tests are in `tests/backlog/test_rp_found_rp1312.py`.
+
+- [ ] **A WHERE comparing an `ARRAY[...]` of one column is refused.**
+      `select x from t where array[x] = array[1]` over `t (x int, b int)`
+      is 42883 `operator does not exist: text[] = integer[]`, and so are
+      `array[1, 2] @> array[x]`, `array[b] <@ array[1, 2]`, and the same
+      WHERE in an UPDATE or a DELETE; 15.20 compares two `integer[]`s.
+      The same comparison is accepted ANDed with another (`1 = 1 and
+      ...`), in the select list, over `array[x, 1]` or `array[x]::int[]`:
+      some path that types a lone WHERE comparison reads a one-column
+      `ARRAY[...]` as `text[]`. Not diagnosed.
+      Verify: tests/backlog/test_rp_found_rp1312.py::test_a_where_of_an_array_of_one_column
+      Backlog-ID: RP-1801

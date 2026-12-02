@@ -1852,6 +1852,9 @@ impl<'a> Printer<'a> {
                     }
                     return self.const_as(arg, &target);
                 }
+                if self.folded_array_const(n)? {
+                    return Some(());
+                }
                 // `transformTypeCast` hands an `ARRAY[...]` cast to an array
                 // type the target's element type, to which
                 // `transformArrayExpr` coerces each member: there is no
@@ -2008,6 +2011,9 @@ impl<'a> Printer<'a> {
             N::CaseExpr(c) => self.case_expr(c)?,
             N::SubLink(s) => self.sublink(s)?,
             N::AArrayExpr(a) => {
+                if self.folded_array_const(n)? {
+                    return Some(());
+                }
                 // An array of one domain keeps its members as they are.
                 let t = self.typ_dom(n)?;
                 self.array_expr(a, &t, false)?;
@@ -2090,6 +2096,53 @@ impl<'a> Printer<'a> {
             let (a, b, _) = Self::arith_result(op, lt, rt)?;
             Some((a, b))
         }
+    }
+
+    /// An `ARRAY[...]` of constants, bare or under a cast to a
+    /// one-dimensional array type, as the members `eval_const_expressions`
+    /// folds it to (RP-1312): its element type, the cast's typmod and the
+    /// members' output text. `Some(None)` for any other shape, or when
+    /// constants are not folded.
+    #[allow(clippy::type_complexity)]
+    fn folded_array(&mut self, n: &Node) -> Option<Option<(String, i32, Vec<Option<String>>)>> {
+        if !self.fold_consts {
+            return Some(None);
+        }
+        let (a, elem, typmod) = match n.node.as_ref() {
+            Some(N::AArrayExpr(a)) => (a, self.typ(n)?.strip_suffix("[]").map(str::to_string), -1),
+            Some(N::TypeCast(tc)) => {
+                let tn = tc.type_name.as_ref()?;
+                let target = base_type(&crate::type_name_of(tn));
+                let Some(N::AArrayExpr(a)) = tc.arg.as_deref().and_then(|x| x.node.as_ref()) else {
+                    return Some(None);
+                };
+                (
+                    a,
+                    target.strip_suffix("[]").map(str::to_string),
+                    crate::declared_typmod_public(tn),
+                )
+            }
+            _ => return Some(None),
+        };
+        let Some(elem) = elem else {
+            return Some(None);
+        };
+        if multidims(a) || elem.ends_with("[]") {
+            return Some(None);
+        }
+        Some(folded_array_values(&a.elements, &elem, typmod).map(|v| (elem, typmod, v)))
+    }
+
+    /// Prints `n` as the array constant [`Self::folded_array`] folds it
+    /// to, `'{x1,x2}'::bpchar[]`; false when it does not fold.
+    fn folded_array_const(&mut self, n: &Node) -> Option<bool> {
+        let Some((elem, typmod, values)) = self.folded_array(n)? else {
+            return Some(false);
+        };
+        let label = crate::scalar::format_type_text_public(&format!("{elem}[]"), Some(typmod));
+        self.buf
+            .push_str(&format!("{}::{label}", array_literal(&values)));
+        Some(true)
     }
 
     /// `ARRAY[...]` of `array_type` (`transformArrayExpr`): each member
@@ -2381,10 +2434,17 @@ impl<'a> Printer<'a> {
                 let at = self.typ(r)?;
                 let elem = at.strip_suffix("[]")?.to_string();
                 let (lw, ew) = Self::compare_coercion(&lt, &elem)?;
-                // A cast of the whole array is not modelled.
-                if !ew.is_empty() {
-                    return None;
-                }
+                // An array coerced whole to the operator's input type, an
+                // ArrayCoerceExpr ruleutils shows as a cast, is folded with
+                // its constants: `n = any(array[1, 2])` over a numeric is
+                // `'{1,2}'::numeric[]`, and `(ARRAY[1, b])::numeric[]`
+                // unfolded (RP-1312).
+                let folded = if ew.is_empty() {
+                    None
+                } else {
+                    self.folded_array(r)?
+                        .and_then(|(from, _, values)| coerce_folded(values, &from, &ew))
+                };
                 let lw = self.coerced(l, &lw)?;
                 let op = if op == "!=" { "<>".to_string() } else { op };
                 let quant = if kind == AExprKind::AexprOpAny {
@@ -2401,9 +2461,17 @@ impl<'a> Printer<'a> {
                 // An array of a domain is coerced to its base's array type,
                 // the operator's right input, and ruleutils shows the
                 // coercion: `= ANY ((ARRAY[u.dd, u.dd])::integer[])`.
-                match domain_array_base(&self.typ_dom(r)?) {
-                    Some(base) => self.expr_as(r, &base)?,
-                    None => self.expr(r)?,
+                if let Some(values) = folded {
+                    let label = crate::scalar::format_type_text_public(&format!("{ew}[]"), None);
+                    self.buf
+                        .push_str(&format!("{}::{label}", array_literal(&values)));
+                } else if !ew.is_empty() {
+                    self.expr_as(r, &format!("{ew}[]"))?;
+                } else {
+                    match domain_array_base(&self.typ_dom(r)?) {
+                        Some(base) => self.expr_as(r, &base)?,
+                        None => self.expr(r)?,
+                    }
                 }
                 self.buf.push(')');
                 if open {
@@ -7086,14 +7154,6 @@ pub fn expr_node_def(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_printed(n, def, false)
 }
 
-/// [`expr_node_def`] as EXPLAIN prints the planned expression, its
-/// constants folded.
-/// An `IN` list of constants of type `elem` as the array constant the
-/// planner folds it to, quoted as a SQL literal: `array_out`'s text
-/// (`'{1,2,3}'`, an element quoted when it is empty, `NULL`, or holds a
-/// space, a brace, a comma, a quote or a backslash). `None` for an element
-/// that is not a bare literal, or a type whose output is not reproduced
-/// here.
 /// The output text of an integer constant cast to `target`, as
 /// `eval_const_expressions` folds it (RP-370). `None` for any other shape,
 /// which then prints unfolded: a non-integer constant, a target this does
@@ -7128,52 +7188,195 @@ fn folded_numeric_cast(arg: &Node, target: &str) -> Option<String> {
     fits.then(|| v.to_string())
 }
 
+/// An `IN` list of constants of type `elem` as the array constant the
+/// planner folds it to, quoted as a SQL literal: `array_out`'s text
+/// (`'{1,2,3}'`). `None` for an element that is not a bare literal, or a
+/// type whose output is not reproduced here.
 fn folded_array_literal(items: &[Node], elem: &str) -> Option<String> {
-    let mut out = String::from("{");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    Some(array_literal(&folded_array_values(items, elem, -1)?))
+}
+
+/// The members of an `ARRAY[...]` of constants coerced to `elem` (with
+/// `typmod`, as an explicit cast applies it), in their output form, as
+/// `eval_const_expressions` folds them (RP-1312); `None` for NULL. A member
+/// cast to `elem` itself is the same constant. `None` for a member that is
+/// not a bare literal, a type or modifier whose input and output are not
+/// reproduced here, or a value the type would refuse (PostgreSQL raises
+/// that while planning).
+fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Option<String>>> {
+    // A length modifier is reproduced for the string types only: a
+    // `numeric(p,s)` rounds, which is not.
+    let length = match elem {
+        "bpchar" | "varchar" if typmod >= 4 => Some(usize::try_from(typmod - 4).ok()?),
+        _ if typmod >= 0 => return None,
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut item = item;
+        if let Some(N::TypeCast(tc)) = item.node.as_ref() {
+            let tn = tc.type_name.as_ref()?;
+            if base_type(&crate::type_name_of(tn)) != elem || crate::declared_typmod_public(tn) >= 0
+            {
+                return None;
+            }
+            item = tc.arg.as_deref()?;
         }
         let Some(N::AConst(c)) = item.node.as_ref() else {
             return None;
         };
         if c.isnull {
-            out.push_str("NULL");
+            out.push(None);
             continue;
         }
         let text = match (elem, c.val.as_ref()?) {
-            ("int2" | "int4" | "int8" | "numeric", Val::Ival(v)) => v.ival.to_string(),
+            ("int2", Val::Ival(v)) => i16::try_from(v.ival).ok()?.to_string(),
+            ("int4" | "int8" | "numeric", Val::Ival(v)) => v.ival.to_string(),
             ("int8", Val::Fval(f)) => f.fval.parse::<i64>().ok()?.to_string(),
-            // An unsized `bpchar` constant keeps its blanks, which
-            // `array_out` quotes as it does a text's.
-            ("text" | "bpchar", Val::Sval(v)) => {
-                let s = &v.sval;
-                let quote = s.is_empty()
-                    || s.eq_ignore_ascii_case("NULL")
-                    || s.chars().any(|ch| {
-                        matches!(ch, '"' | '\\' | '{' | '}' | ',')
-                            || matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
-                    });
-                if quote {
-                    let mut q = String::from("\"");
-                    for ch in s.chars() {
-                        if matches!(ch, '"' | '\\') {
-                            q.push('\\');
-                        }
-                        q.push(ch);
+            ("numeric", Val::Fval(f)) => numeric_text(&f.fval)?,
+            ("float8", Val::Ival(v)) => float8_text(v.ival.into()),
+            ("float8", Val::Fval(f)) => float8_value(&f.fval)?,
+            // A string read by the integer types' input functions, which
+            // allow surrounding blanks and a sign.
+            ("int2", Val::Sval(v)) => v.sval.trim().parse::<i16>().ok()?.to_string(),
+            ("int4", Val::Sval(v)) => v.sval.trim().parse::<i32>().ok()?.to_string(),
+            ("int8", Val::Sval(v)) => v.sval.trim().parse::<i64>().ok()?.to_string(),
+            // An unsized `bpchar` constant keeps its blanks. An explicit
+            // cast to a length truncates to it (`bpchar` / `varchar` with
+            // `isExplicit`), and a `char(n)` is blank-padded to it.
+            ("text" | "bpchar" | "varchar", Val::Sval(v)) => match length {
+                None => v.sval.clone(),
+                Some(n) => {
+                    let mut s: String = v.sval.chars().take(n).collect();
+                    if elem == "bpchar" {
+                        let have = s.chars().count();
+                        s.extend(std::iter::repeat_n(' ', n - have));
                     }
-                    q.push('"');
-                    q
-                } else {
-                    s.clone()
+                    s
                 }
-            }
+            },
             _ => return None,
         };
-        out.push_str(&text);
+        out.push(Some(text));
+    }
+    Some(out)
+}
+
+/// Folded array members of type `from` coerced to `to`, an operator's input
+/// type, as the coercion's constant folds them: the same text for an
+/// integer read as a numeric, a `varchar` relabelled to `text`, and a
+/// `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for a coercion not
+/// reproduced here.
+fn coerce_folded(values: Vec<Option<String>>, from: &str, to: &str) -> Option<Vec<Option<String>>> {
+    let convert = |v: &str| -> Option<String> {
+        Some(match (from, to) {
+            ("int2" | "int4" | "int8", "numeric" | "int8") | ("varchar", "text") => v.to_string(),
+            ("bpchar", "text") => v.trim_end_matches(' ').to_string(),
+            ("int2" | "int4" | "int8" | "numeric", "float8") => float8_value(v)?,
+            _ => return None,
+        })
+    };
+    values
+        .into_iter()
+        .map(|v| match v {
+            None => Some(None),
+            Some(v) => convert(&v).map(Some),
+        })
+        .collect()
+}
+
+/// A numeric literal as `numeric_out` prints it: leading zeros dropped,
+/// the scale as written (`1.50`), an exponent applied to it (`1.5e1` is
+/// `15`, `1e-2` is `0.01`: `numeric_in`'s `dscale - exponent`).
+fn numeric_text(lit: &str) -> Option<String> {
+    let (neg, rest) = match lit.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, lit),
+    };
+    let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int.is_empty() && frac.is_empty()
+        || !int.chars().chain(frac.chars()).all(|c| c.is_ascii_digit())
+        || exp.unsigned_abs() > 1000
+    {
+        return None;
+    }
+    // The digits with the decimal point moved by the exponent.
+    let digits = format!("{int}{frac}");
+    let point = i64::try_from(int.len()).ok()? + i64::from(exp);
+    let (int, frac) = if point <= 0 {
+        let pad = usize::try_from(-point).ok()?;
+        (String::new(), format!("{}{digits}", "0".repeat(pad)))
+    } else {
+        let point = usize::try_from(point).ok()?;
+        if point >= digits.len() {
+            (
+                format!("{digits}{}", "0".repeat(point - digits.len())),
+                String::new(),
+            )
+        } else {
+            (digits[..point].to_string(), digits[point..].to_string())
+        }
+    };
+    let int = int.trim_start_matches('0');
+    let int = if int.is_empty() { "0" } else { int };
+    let zero = int == "0" && frac.chars().all(|c| c == '0');
+    let mut out = String::new();
+    if neg && !zero {
+        out.push('-');
+    }
+    out.push_str(int);
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(&frac);
+    }
+    Some(out)
+}
+
+/// A number's text as `float8out` prints the double it reads; `None` out
+/// of range (PostgreSQL refuses it).
+fn float8_value(lit: &str) -> Option<String> {
+    let v: f64 = lit.parse().ok()?;
+    v.is_finite().then(|| float8_text(v))
+}
+
+/// One-dimensional array members as `array_out` prints them, quoted as a
+/// SQL literal: `'{1,2,3}'`, a member quoted when it is empty, `NULL`, or
+/// holds a blank, a brace, a comma, a quote or a backslash.
+fn array_literal(values: &[Option<String>]) -> String {
+    let mut out = String::from("{");
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let Some(s) = v else {
+            out.push_str("NULL");
+            continue;
+        };
+        let quote = s.is_empty()
+            || s.eq_ignore_ascii_case("NULL")
+            || s.chars().any(|ch| {
+                matches!(ch, '"' | '\\' | '{' | '}' | ',')
+                    || matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+            });
+        if quote {
+            out.push('"');
+            for ch in s.chars() {
+                if matches!(ch, '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+        } else {
+            out.push_str(s);
+        }
     }
     out.push('}');
-    Some(format!("'{}'", out.replace('\'', "''")))
+    format!("'{}'", out.replace('\'', "''"))
 }
 
 /// An expression over one relation as EXPLAIN prints it, constants
@@ -7189,6 +7392,8 @@ pub fn explain_qualified_expr(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_printed_with(n, def, true, false)
 }
 
+/// [`expr_node_def`] as EXPLAIN prints the planned expression, its
+/// constants folded.
 fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_printed(n, def, true)
 }
@@ -8096,6 +8301,99 @@ mod array_quals {
             };
             let got = explain_conjuncts(s.where_clause.as_deref().unwrap(), &def).unwrap();
             assert_eq!(got, vec![(want.to_string(), None)], "{sql}");
+        }
+    }
+
+    /// An `ARRAY[...]` of constants, bare or cast, is the one array
+    /// constant `eval_const_expressions` folds it to, coerced whole to the
+    /// operator's input; with a column among its members it is printed
+    /// as built, under that coercion's cast (RP-1312). PostgreSQL 15.20.
+    #[test]
+    fn an_array_of_constants_is_folded() {
+        let def = TableDef::new(
+            "cr",
+            vec![
+                Column::new("c", "bpchar", false),
+                Column::new("b", "int4", false),
+                Column::new("t", "text", false),
+                Column::new("n", "numeric", false),
+                Column::new("f", "float8", false),
+            ],
+        );
+        for (sql, want) in [
+            (
+                "c = any(array['x1','x2']::bpchar[])",
+                "(c = ANY ('{x1,x2}'::bpchar[]))",
+            ),
+            (
+                "c = any(array['x1','x2 ']::bpchar[])",
+                "(c = ANY ('{x1,\"x2 \"}'::bpchar[]))",
+            ),
+            (
+                "c = any(array['x1','abcdefg']::char(5)[])",
+                "(c = ANY ('{\"x1   \",abcde}'::character(5)[]))",
+            ),
+            (
+                "c <> all(array['x1',null]::bpchar[])",
+                "(c <> ALL ('{x1,NULL}'::bpchar[]))",
+            ),
+            (
+                "c = any(array['x1'::bpchar,'x2'])",
+                "(c = ANY ('{x1,x2}'::bpchar[]))",
+            ),
+            ("c = any(array[]::bpchar[])", "(c = ANY ('{}'::bpchar[]))"),
+            ("b = any(array[1,2])", "(b = ANY ('{1,2}'::integer[]))"),
+            (
+                "b = any(array['1',' 2']::int[])",
+                "(b = ANY ('{1,2}'::integer[]))",
+            ),
+            (
+                "b = any(array[1,2]::int8[])",
+                "(b = ANY ('{1,2}'::bigint[]))",
+            ),
+            (
+                "t = any(array['a','b c',''])",
+                "(t = ANY ('{a,\"b c\",\"\"}'::text[]))",
+            ),
+            (
+                "t = any(array['x1','yyyy']::varchar(3)[])",
+                "(t = ANY ('{x1,yyy}'::text[]))",
+            ),
+            (
+                "t = any(array['a ','b']::bpchar[])",
+                "(t = ANY ('{a,b}'::text[]))",
+            ),
+            ("n = any(array[1,2])", "(n = ANY ('{1,2}'::numeric[]))"),
+            (
+                "n = any(array[1.5e1,-0.0,007.50])",
+                "(n = ANY ('{15,0.0,7.50}'::numeric[]))",
+            ),
+            (
+                "n = any(array[1.50e1,1e-2,12e-1])",
+                "(n = ANY ('{15.0,0.01,1.2}'::numeric[]))",
+            ),
+            (
+                "f = any(array[1.5,2])",
+                "(f = ANY ('{1.5,2}'::double precision[]))",
+            ),
+            (
+                "n = any(array[1,b])",
+                "(n = ANY ((ARRAY[1, b])::numeric[]))",
+            ),
+            (
+                "c = any(array['x1',b::text]::bpchar[])",
+                "(c = ANY (ARRAY['x1'::bpchar, ((b)::text)::bpchar]))",
+            ),
+        ] {
+            let p = pg_query::parse(&format!("select * from cr where {sql}")).unwrap();
+            let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+            else {
+                panic!()
+            };
+            let got = explain_conjuncts(s.where_clause.as_deref().unwrap(), &def)
+                .unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(got.len(), 1, "{sql}");
+            assert_eq!(got[0].0, want, "{sql}");
         }
     }
 }
