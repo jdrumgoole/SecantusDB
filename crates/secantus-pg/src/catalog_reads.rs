@@ -188,6 +188,8 @@ struct Needs {
     saops: Vec<(i64, i64)>,
     /// Columns in join clauses.
     joins: Vec<i64>,
+    /// Equality join clauses: `(attnum, the other relation, its attnum)`.
+    join_eqs: Vec<(i64, i64, i64)>,
     /// A restriction's explicit collation (`COLLATE`): `(attnum, operator,
     /// collation)`. Without one, the column's own.
     colls: Vec<(i64, i64, i64)>,
@@ -276,6 +278,13 @@ pub(crate) struct Model<'a> {
     /// restrictions, `(oid, relname, relnamespace)`, where the walk can
     /// tell them: a join above reads them (`catalog_join`).
     scan_rows: HashMap<i64, Vec<(i64, String, i64)>>,
+    /// Executor scans whose index's leading column an equality join clause
+    /// binds to `pg_class.oid` rather than a constant: `(position in
+    /// exec, the relation, its index, the other relation)`. A nested loop
+    /// runs each once per row of the outer `pg_class` scan, keyed by that
+    /// row's oid (`ExecReScanIndexScan`); `param_scans` makes them so
+    /// once every relation is planned.
+    param_scans: Vec<(usize, Rel, Index, i64)>,
 }
 
 /// `syscache.c`'s `cacheinfo`, in its order: each system cache's catalog
@@ -442,6 +451,7 @@ impl<'a> Model<'a> {
             relcache_built: true,
             shared_built: true,
             scan_rows: HashMap::new(),
+            param_scans: Vec::new(),
         }
     }
 
@@ -1412,7 +1422,7 @@ impl<'a> Model<'a> {
                             .cr_catalog_matches(rel, ix, &needs.eq_consts, &needs.range_consts);
                     // The equalities on the index's leading columns are the
                     // scan's key.
-                    let key = ix
+                    let key: Vec<K> = ix
                         .keys
                         .iter()
                         .map_while(|k| {
@@ -1426,6 +1436,19 @@ impl<'a> Model<'a> {
                                 })
                         })
                         .collect();
+                    // No constant for the leading column, but an equality
+                    // join to `pg_class.oid`: a parameterized scan, keyed by
+                    // each outer row (`param_scans`).
+                    if key.is_empty() && !*covering {
+                        if let Some((_, other, _)) = ix.keys.first().and_then(|lead| {
+                            needs.join_eqs.iter().find(|(a, o, oa)| {
+                                a == lead && *o == RELATION_RELATION && *oa == 1 && *o != rel.oid
+                            })
+                        }) {
+                            self.param_scans
+                                .push((self.exec.len(), rel.clone(), ix.clone(), *other));
+                        }
+                    }
                     if *covering {
                         Scan::IndexOnly(ix.oid, key, n)
                     } else {
@@ -2364,6 +2387,7 @@ impl<'a> Model<'a> {
                 self.plan_rel(&rel);
             }
         }
+        self.param_scans();
         let clauses = std::mem::take(&mut self.merge_clauses);
         for (opr, l, r) in clauses.clone() {
             self.mergejoinscansel(opr, l, r, &scope);
@@ -2922,6 +2946,36 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// The parameterized scans `plan_rel` noted, as the nested loop runs
+    /// them: one per row the outer `pg_class` scan returns, keyed by its
+    /// oid, with the inner scan's own constants. Where the outer scan's
+    /// rows are not known (`scan_rows`), the scan stays as planned: a scan
+    /// of the whole index.
+    fn param_scans(&mut self) {
+        let noted = std::mem::take(&mut self.param_scans);
+        for (at, rel, ix, other) in noted.into_iter().rev() {
+            let Some(rows) = self.scan_rows.get(&other).cloned() else {
+                continue;
+            };
+            let needs = self.needs.get(&rel.oid).cloned().unwrap_or_default();
+            let Some(&lead) = ix.keys.first() else {
+                continue;
+            };
+            let scans: Vec<Scan> = rows
+                .iter()
+                .map(|(oid, _, _)| {
+                    let mut eq = needs.eq_consts.clone();
+                    eq.push((lead, Bson::Int64(*oid)));
+                    let n = self.h.cr_catalog_matches(&rel, &ix, &eq, &needs.range_consts);
+                    Scan::Index(ix.oid, vec![K::O(*oid)], n)
+                })
+                .collect();
+            if at < self.exec.len() {
+                self.exec.splice(at..=at, scans);
+            }
+        }
+    }
+
     /// A join clause between two relations' columns: its operator's merge
     /// join families (`check_mergejoinable`), the type cache's hashing for a
     /// Memoize (`check_memoizable`), each side's statistics (`eqjoinsel`);
@@ -2930,6 +2984,15 @@ impl<'a> Model<'a> {
         for (rel, att) in [l, r] {
             self.needs.entry(rel).or_default().all.insert(att);
             self.needs.entry(rel).or_default().joins.push(att);
+        }
+        if self.h.cr_operator(opr).is_some_and(|o| o.name == "=") {
+            for ((rel, att), (other, oatt)) in [(l, r), (r, l)] {
+                self.needs
+                    .entry(rel)
+                    .or_default()
+                    .join_eqs
+                    .push((att, other, oatt));
+            }
         }
         if self.analyze_only {
             return;
