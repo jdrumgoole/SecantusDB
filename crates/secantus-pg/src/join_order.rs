@@ -247,6 +247,23 @@ struct Search {
     /// table's pathlist, the table's key and the outer table's.
     #[allow(clippy::type_complexity)]
     param_keys: Vec<Vec<Option<(String, String)>>>,
+    /// The search prices its analysed tables from their statistics
+    /// (RP-1099): two tables under a LIMIT with an ORDER BY, the plan only
+    /// this search weighs against a bounded Sort. Elsewhere an analysed
+    /// table is declined.
+    /// By table: an analysed table this search prices from its statistics.
+    /// Empty for a search that declines analysed tables.
+    measured: Vec<bool>,
+    /// By table: the stored fields the query reads of it, its keys among
+    /// them (an analysed side's scan and index-only paths read them).
+    reads: Vec<Vec<String>>,
+    /// Each analysed table's side on each of its keys, by table and key,
+    /// as the three-table search prices one (`analysed_join_side`), read
+    /// once a search: its statistics, `eqjoinsel` and `mergejoinscansel`.
+    #[allow(clippy::type_complexity)]
+    analysed: std::cell::RefCell<
+        HashMap<(usize, String), Option<std::rc::Rc<crate::scan_estimate::AnalysedSide>>>,
+    >,
 }
 
 /// Each base table's pathlist under a LIMIT (`Search::base_lists`) and its
@@ -1088,6 +1105,9 @@ impl PgHandler {
                 edge_outer,
                 general: false,
                 param_keys: Vec::new(),
+                measured: Vec::new(),
+                reads: Vec::new(),
+                analysed: std::cell::RefCell::new(HashMap::new()),
             },
         ))
     }
@@ -1171,6 +1191,94 @@ impl PgHandler {
         Some((big.iter().map(|&i| classes[i].clone()).collect(), class_ons))
     }
 
+    /// Base table `t`'s side of a join on its `key`: over a table the
+    /// search prices from its statistics (`Search::measured`) the side the
+    /// three-table search builds of it ([`Self::measured_side`]), else the
+    /// planner's defaults (`join_side`, which declines an analysed table).
+    fn key_side(&self, search: &Search, t: usize, key: &str) -> Option<JoinSide> {
+        if search.measured.get(t).copied().unwrap_or(false) {
+            return Some(self.measured_side(search, t, key)?.side);
+        }
+        let (table, filter) = &search.tables[t];
+        self.join_side(table, JoinKey::Column(column_of(key)?), filter, 0)
+    }
+
+    /// Analysed base table `t`'s side of a join on its `key`
+    /// (`analysed_join_side`): its rows, scans and key statistics, which
+    /// `eqjoinsel` and `mergejoinscansel` read. `None` for a table the
+    /// search does not price from its statistics, or a side not modelled.
+    fn measured_side(
+        &self,
+        search: &Search,
+        t: usize,
+        key: &str,
+    ) -> Option<std::rc::Rc<crate::scan_estimate::AnalysedSide>> {
+        if !search.measured.get(t).copied().unwrap_or(false) {
+            return None;
+        }
+        let at = (t, key.to_string());
+        if let Some(known) = search.analysed.borrow().get(&at) {
+            return known.clone();
+        }
+        let (table, filter) = &search.tables[t];
+        let built = self
+            .analysed_join_side(table, column_of(key)?, filter, search.reads.get(t)?)
+            .map(std::rc::Rc::new);
+        search.analysed.borrow_mut().insert(at, built.clone());
+        built
+    }
+
+    /// The selectivity of the clause between `key_a` of table `a` and
+    /// `key_b` of table `b` where either is priced from its statistics:
+    /// `eqjoinsel_inner` over both keys' (a table never analysed giving
+    /// its defaults), and the merge's `mergejoinscansel` fractions where
+    /// both are measured, `(a start, a end, b start, b end)`. `Some(None)`
+    /// where neither is: the sides' defaults decide. `None` where a side
+    /// or its fractions are not modelled.
+    #[allow(clippy::type_complexity)]
+    fn measured_clause(
+        &self,
+        search: &Search,
+        (a, key_a): (usize, &str),
+        (b, key_b): (usize, &str),
+    ) -> Option<Option<(f64, (f64, f64, f64, f64))>> {
+        use secantus_pgplan::joincost::KeyStats;
+        let measured = |t: usize| search.measured.get(t).copied().unwrap_or(false);
+        if !measured(a) && !measured(b) {
+            return Some(None);
+        }
+        let side = |t: usize, key: &str| -> Option<_> {
+            if measured(t) {
+                Some((None, Some(self.measured_side(search, t, key)?)))
+            } else {
+                Some((Some(self.key_side(search, t, key)?), None))
+            }
+        };
+        let (sa, ma) = side(a, key_a)?;
+        let (sb, mb) = side(b, key_b)?;
+        let scansel = match (&ma, &mb) {
+            (Some(x), Some(y)) => x.merge_scansel(y)?,
+            _ => (0.0, 1.0, 0.0, 1.0),
+        };
+        fn stats<'s>(
+            s: &Option<JoinSide>,
+            m: &'s Option<std::rc::Rc<crate::scan_estimate::AnalysedSide>>,
+        ) -> Option<KeyStats<'s>> {
+            match (m, s) {
+                (Some(m), _) => Some(m.key_stats()),
+                (None, Some(s)) => Some(KeyStats {
+                    ndistinct: s.ndistinct,
+                    default_ndistinct: s.default_ndistinct,
+                    null_frac: 0.0,
+                    mcv: &[],
+                }),
+                (None, None) => None,
+            }
+        }
+        let sel = secantus_pgplan::joincost::eqjoinsel_inner(&stats(&sa, &ma)?, &stats(&sb, &mb)?);
+        Some(Some((sel, scansel)))
+    }
+
     /// The side of a join a relation is, joined on `key` of base table
     /// `key_table`.
     fn search_side(
@@ -1181,8 +1289,7 @@ impl PgHandler {
         key_table: usize,
         class: Option<usize>,
     ) -> Option<JoinSide> {
-        let (table, filter) = &search.tables[key_table];
-        let base = self.join_side(table, JoinKey::Column(column_of(key)?), filter, 0)?;
+        let base = self.key_side(search, key_table, key)?;
         let r = &search.rels[rel];
         let width = search.width(r.set);
         if r.set.count_ones() == 1 {
@@ -1240,6 +1347,17 @@ impl PgHandler {
                 s.scan_ordered = false;
             }
         }
+        // A side priced from its statistics: the clause's `eqjoinsel` and
+        // its merges' `mergejoinscansel` (RP-1099). Further clauses over
+        // one are not modelled.
+        let measured = self.measured_clause(
+            search,
+            (clause.a_table, &clause.a_key),
+            (clause.b_table, &clause.b_key),
+        )?;
+        if measured.is_some() && !clause.extra.is_empty() {
+            return None;
+        }
         let set = sa | sb;
         // The join filters this join evaluates first: their selectivity
         // in its rows (`clauselist_selectivity`, each independent) and
@@ -1257,10 +1375,17 @@ impl PgHandler {
                 search.rels.push(Rel {
                     set,
                     rows: secantus_pgplan::costsize::clamp_row_est(
-                        if full {
-                            secantus_pgplan::joincost::full_join_rows(&side_a, &side_b)
-                        } else {
-                            join_rows(&side_a, &side_b, left)
+                        match (full, measured) {
+                            (true, Some((sel, _))) => {
+                                secantus_pgplan::joincost::full_join_rows_sel(&side_a, &side_b, sel)
+                            }
+                            (true, None) => {
+                                secantus_pgplan::joincost::full_join_rows(&side_a, &side_b)
+                            }
+                            (false, Some((sel, _))) => secantus_pgplan::joincost::join_rows_sel(
+                                &side_a, &side_b, left, sel,
+                            ),
+                            (false, None) => join_rows(&side_a, &side_b, left),
                         } * filter_sel,
                     ),
                     paths: JoinRel::new(search.limit.is_some()),
@@ -1477,6 +1602,9 @@ impl PgHandler {
                 sides: Some((side_a, side_b)),
             });
             rel.paths.set_filter_cost(CPU_OPERATOR_COST * filter_ops);
+            if let Some((_, scansel)) = measured {
+                rel.paths.set_merge_scansel(scansel);
+            }
             if full {
                 rel.paths
                     .add_full_paths_general(combo, a_class, b_class, &ra, &rb, rows, None);
@@ -1912,10 +2040,7 @@ impl PgHandler {
                 return rows;
             }
             if search.rels[rel].set.count_ones() == 1 {
-                let (name, filter) = &search.tables[table];
-                column_of(key)
-                    .and_then(|c| self.join_side(name, JoinKey::Column(c), filter, 0))
-                    .map_or(0.0, |s| s.rows)
+                self.key_side(search, table, key).map_or(0.0, |s| s.rows)
             } else {
                 search.rels[rel].rows
             }
@@ -2162,6 +2287,9 @@ impl PgHandler {
                     order_keys = n;
                 }
             }
+            if limit.is_some() && order.is_some() && search.tables.len() == 2 {
+                self.measure_search(&mut search, &chain)?;
+            }
             let (mut base_lists, mut param_keys, mut base_bitmap) =
                 self.build_base_lists(&search, &chain)?;
             let mut base_backward: Vec<Vec<bool>> = base_lists
@@ -2347,6 +2475,71 @@ impl PgHandler {
         })
     }
 
+    /// Under a LIMIT with an ORDER BY over two tables, the plan only this
+    /// search weighs against a bounded Sort, its analysed tables are priced
+    /// from their statistics (RP-1099): `Search::measured`, each one's
+    /// widths what ANALYZE measured (`stawidth`), and every table's fields
+    /// the query reads (`Search::reads`). `None` where an analysed table
+    /// has a WHERE, whose selectivity over its statistics is not modelled
+    /// here.
+    fn measure_search(&self, search: &mut Search, chain: &Chain<'_>) -> Option<()> {
+        let n = search.tables.len();
+        let mut measured = vec![false; n];
+        let mut reads = vec![Vec::new(); n];
+        for t in 0..n {
+            let JoinNode::Leaf { columns, .. } = chain.leaves.get(t)? else {
+                return None;
+            };
+            let used = |key: &str| {
+                search
+                    .needed
+                    .as_ref()
+                    .is_none_or(|needed| needed.iter().any(|k| k == key))
+                    || search
+                        .edges
+                        .iter()
+                        .any(|e| (e.u == t && e.u_key == key) || (e.v == t && e.v_key == key))
+            };
+            let (table, filter) = &search.tables[t];
+            // A leaf names a column by its stored field or by its name (a
+            // primary key's field is `_id`).
+            let def = self.lookup(table)?;
+            let field = |f: &str| {
+                def.columns
+                    .iter()
+                    .find(|c| c.field() == f)
+                    .or_else(|| def.columns.iter().find(|c| c.name == f))
+                    .map(|c| c.field())
+            };
+            reads[t] = columns
+                .iter()
+                .filter(|(k, _)| used(k))
+                .map(|(_, f)| field(f))
+                .collect::<Option<_>>()?;
+            let fields: Vec<String> = columns
+                .iter()
+                .map(|(_, f)| field(f))
+                .collect::<Option<_>>()?;
+            let Some(widths) = self.analysed_field_widths(table, &fields) else {
+                continue;
+            };
+            if !filter.is_empty() {
+                return None;
+            }
+            let keyed = search.widths.get_mut(t)?;
+            if keyed.len() != widths.len() {
+                return None;
+            }
+            for ((_, w), measured) in keyed.iter_mut().zip(widths) {
+                *w = measured;
+            }
+            measured[t] = true;
+        }
+        search.measured = measured;
+        search.reads = reads;
+        Some(())
+    }
+
     /// The class of the ORDER BY column `key` (`Search::order`): the class
     /// when it is a member, the clause's when one inner join's clause reads
     /// it (both its keys one class), the class an outer join's preserved
@@ -2499,8 +2692,12 @@ impl PgHandler {
                 (e.u, e.u_key.clone())
             }
         };
-        let (table, filter) = &search.tables[t];
-        let side = self.join_side(table, JoinKey::Column(column_of(&member)?), filter, 0)?;
+        // An analysed key's groups are its measured distinct count, which
+        // is not modelled here.
+        if search.measured.get(t).copied().unwrap_or(false) {
+            return None;
+        }
+        let side = self.key_side(search, t, &member)?;
         let stat = if side.unique {
             secantus_pgplan::hashagg::KeyStat::Unique
         } else {
@@ -2554,10 +2751,7 @@ impl PgHandler {
     /// between two tables.
     #[allow(clippy::type_complexity)]
     fn build_base_lists(&self, search: &Search, chain: &Chain<'_>) -> Option<BaseLists> {
-        let side_of = |t: usize, key: &str| {
-            let (table, filter) = &search.tables[t];
-            self.join_side(table, JoinKey::Column(column_of(key)?), filter, 0)
-        };
+        let side_of = |t: usize, key: &str| self.key_side(search, t, key);
         // Two edges between one pair of tables are several clauses.
         let mut pairs: Vec<(usize, usize)> = search
             .edges
@@ -2644,7 +2838,8 @@ impl PgHandler {
                 }
                 _ => None,
             };
-            let list = self.limit_base_paths(table, filter, columns, &keys, order_col)?;
+            let measured = search.measured.get(t).copied().unwrap_or(false);
+            let list = self.limit_base_paths(table, filter, columns, &keys, order_col, measured)?;
             parameterized |= list.iter().any(|(p, ..)| p.req_outer != 0);
             let cands: Vec<InPath> = list.iter().map(|(p, ..)| *p).collect();
             let (kept, ct, cs) = secantus_pgplan::joincost::base_pathlist(&cands, true)?;

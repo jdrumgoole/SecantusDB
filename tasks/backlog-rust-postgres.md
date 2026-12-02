@@ -2125,8 +2125,9 @@ a regression test.
       the select list lacks a resjunk entry every node down to the join
       returns: `VerboseJoin::sort_keys`, measured on PostgreSQL 15.20. A
       merge join under a LIMIT, on PostgreSQL 15.20 the plan of `... e
-      join k on e.a = k.a order by k.a limit 10`, waits on RP-1099's plain
-      plan.) Every other join does not:
+      join k on e.a = k.a order by k.a limit 10`, is priced in its plain
+      form since 2026-12-02 (RP-1099); its VERBOSE form waits on the
+      searched plan's renderer taking VERBOSE (RP-1099's (4)).) Every other join does not:
       PostgreSQL 15.19 prints a Memoize's `Output` likewise; here the
       plain plan. (Since 2026-11-17
       a nested loop over a scan and a Materialize of a scan, the ON its
@@ -3202,36 +3203,39 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join whose hashed side is empty reads one outer row]
       Backlog-ID: RP-1771
 
-- [ ] **An ORDER BY under a LIMIT over a two-table join of analysed
-      tables is an unpriced Sort over the join method it would use
-      without them.** `explain (costs off) select e.b, k.b from e join k
-      on e.a = k.a order by k.a limit 10` (`e`, `k` analysed, 1000 rows,
-      `k.a` the primary key) prints `Limit` over `Sort` (`Sort Key: k.a`)
-      over a `Hash Join`, every node `cost=0.00..0.00 rows=0 width=0`;
-      PostgreSQL 15.20 prints `Limit` over a `Merge Join` (`Merge Cond:
-      (k.a = e.a)`) of `Index Scan using k_pkey on k` and a Sort of `e`,
-      (cost=65.10..65.71 rows=10). The same with `order by e.a`, `order by
-      k.a desc` (an `Index Scan Backward`), a LEFT join from `k` and
-      `select k.b, k2.b from k join k k2 ...`. `... on e.a < k.a order by
-      e.b limit 5` is PostgreSQL's bounded Sort over a Nested Loop into
-      `Index Scan using k_pkey on k` (`Index Cond: (a > e.a)`); here a
-      Nested Loop of two Seq Scans with a `Join Filter`.
+- [ ] **An ORDER BY under a LIMIT over a two-table join with a WHERE
+      on an analysed table, or an inequality ON, is an unpriced Sort over
+      the join method it would use without the LIMIT.** `explain select
+      e.b, k.b from e join k on e.a = k.a where e.b = 'v1' order by k.a
+      limit 10` (`e`, `k` analysed, 1000 rows, `k.a` the primary key) is
+      15.20's `Limit` (cost=21.10..25.80 rows=10) over a `Merge Join` of
+      `Index Scan using k_pkey on k` and a Sort of `e`'s filtered Seq Scan;
+      here `Limit` over an unpriced Sort over a Hash Join. `... on e.a <
+      k.a order by e.b limit 5` is PostgreSQL's bounded Sort over a Nested
+      Loop into `Index Scan using k_pkey on k` (`Index Cond: (a > e.a)`);
+      here a Nested Loop of two Seq Scans with a `Join Filter`.
       Since 2026-11-27 EXPLAIN prints the plan the LIMIT search
       (`join_order::plan_searched`) picks, priced, wherever that search
-      plans two tables (`explain_ordered_limit`): over tables never
-      analysed with no WHERE, `order by k.a [desc] limit 3 [offset 2]`,
-      a LEFT join and a self join match 15.20 to the cost. What is left:
-      (1) the search declines every ANALYSED table -- `join_side` and
-      `limit_base_paths` both return `None` on `pt.analyzed`, so a join's
-      selectivity over measured columns (`eqjoinsel` over their MCVs),
-      `stawidth` widths (`Search::widths` reads `get_typavgwidth` only)
-      and measured distinct counts are what it needs; (2) the search
-      takes column equalities on integer keys only, so `e.b = k.b ...
-      order by e.b limit 3` (never analysed) declines, as does an
-      inequality ON (`four_table_chain` needs an `equi`); (3) an ORDER BY
-      of a column no clause reads and no index serves (`order by e.b`
-      over `e.a = k.a`, never analysed: PostgreSQL's bounded Sort over a
-      Hash Join, cost=81.03..81.04) is still unpriced; (4) the renderer
+      plans two tables (`explain_ordered_limit`), and since 2026-12-02
+      over analysed tables with no WHERE too (`Search::measured`: the
+      join's `eqjoinsel` and `mergejoinscansel` from the keys' statistics,
+      `stawidth` widths, the index's measured correlation): `order by k.a
+      [desc] limit 10 [offset 2]`, a LEFT join, a self join, and an
+      index-ordered side under a Materialize match 15.20 to the cost.
+      What is left: (1) an analysed table with a WHERE is declined
+      (`measure_search`, `limit_base_paths`: its selectivity over the
+      statistics is not modelled there), and the search prices analysed
+      tables only for two tables with an ORDER BY -- three under a LIMIT
+      (`... join k k2 on k2.a = k.a order by k.a limit 10`, 15.20's two
+      Merge Joins over an `Index Only Scan using k_pkey on k k2`) still
+      decline, as does an ORDER BY with a later key (`order_key_groups`
+      does not read measured distinct counts); (2) the search takes column
+      equalities on integer keys only, so `e.b = k.b ... order by e.b
+      limit 3` (never analysed) declines, as does an inequality ON
+      (`four_table_chain` needs an `equi`); (3) an ORDER BY of a column no
+      clause reads and no index serves (`order by e.b` over `e.a = k.a`,
+      analysed or not: PostgreSQL's bounded Sort over a Hash Join,
+      cost=66.75..66.77 analysed) is still unpriced; (4) the renderer
       declines a Memoize, a bitmap heap scan, a FULL join, an Incremental
       Sort, NULLS against the direction's default, a WHERE, and VERBOSE
       or ANALYZE (whose target lists and counts over the searched plan
@@ -3245,7 +3249,7 @@ a regression test.
       where k.a = 5 order by k.a limit 3` (or `order by e.a`) is 15.20's
       `Limit` (cost=0.28..25.80 rows=1) over the Nested Loop of RP-363.
       Found while working RP-966.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over a join is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over an inequality join reads the index]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by under a limit over an inequality join reads the index]
       Backlog-ID: RP-1099
 
 
