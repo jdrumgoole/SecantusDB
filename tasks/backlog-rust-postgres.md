@@ -3739,17 +3739,33 @@ a regression test.
       Measured on private 15.19 and 15.20 clusters.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns above an initplan's scan is a hashaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a key the primary key determines above an initplan's scan], tests/backlog/test_rp_explain_costs.py::test_plan[an initplan with a from is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a sum of a function call above an initplan's scan is priced]
       Backlog-ID: RP-440
-- [ ] **A `min` or `max` of an indexed column is an unpriced Aggregate.**
-      `explain select min(a) from k where a > 5` (`k.a` the primary key) is
-      an Aggregate over a Seq Scan at `cost=0.00..0.00`; PostgreSQL 15.20
-      (`preprocess_minmax_aggregates`) makes each such aggregate an
-      InitPlan, a Limit of one row over the index scan (`a IS NOT NULL`
-      added to its Index Cond) under a Result, where every aggregate is one
-      an index orders and that is cheaper. Above another InitPlan's scan
-      (`where a > (select 5)`) the numbering goes on: `InitPlan 2 (returns
-      $1)`; `init_plan_count_agg` leaves it unpriced.
-      Backlog-ID: RP-1494
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a min of an indexed column reads the index's first row]
+- [ ] **An index scan's Index Cond lists its column's quals in cost order.**
+      `explain select * from k where a in (1, 2, 3) and a < 10` prints
+      `Index Cond: ((a < 10) AND (a = ANY (...)))`; PostgreSQL 15.20 keeps
+      the WHERE's order, `((a = ANY ('{1,2,3}'::integer[])) AND (a <
+      10))`, and so `((a < 10) AND (a IS NOT NULL))` for `a < 10 and a is
+      not null`. `explain_scan_quals` sorts the conjuncts as a Filter's
+      (`order_qual_clauses` by cost, `order_scan_quals`), and
+      `quals_on_scan` takes the index's from that list; an index's quals
+      are `match_clauses_to_index`'s, the relation's `baserestrictinfo` in
+      the WHERE's order (equivalence-class constants put back after). The
+      Index Cond needs the conjuncts' written positions beside the sorted
+      list. Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an index cond keeps the where's order]
+      Backlog-ID: RP-1787
+- [ ] **An index declared DESC is read in the wrong direction.** Over
+      `create index dd_x on dd (x desc)`, `explain select x from dd order by
+      x limit 1` prints `Index Only Scan using dd_x`; PostgreSQL 15.20 reads
+      it `Backward`, and `explain select x from dd order by x desc limit 1`
+      forwards. The presorted paths (`user_paths`' `presorted`, the ORDER BY
+      block's `Scan Backward` rename, `join_order`'s) take every index as
+      ascending (`IndexRelation` holds no `indoption`); the stored index's
+      `key` has `-1` for a DESC column (`catalog_fill`'s `indoption`).
+      `min(x)` over it is left an unpriced Aggregate
+      (`index_leads_ascending` declines it), where PostgreSQL reads the
+      index backwards for its InitPlan. Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a desc index read for an ascending order is read backward], tests/backlog/test_rp_explain_costs.py::test_plan[a min over a desc index reads it backward]
+      Backlog-ID: RP-1788
 - [ ] **A GROUP BY of an expression is unpriced.** With no InitPlan,
       `explain select upper(b), count(*) from e group by upper(b)` over an
       analysed table is a HashAggregate and Seq Scan at `cost=0.00..0.00

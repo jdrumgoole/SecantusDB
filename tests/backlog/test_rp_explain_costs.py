@@ -20092,7 +20092,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # A min PostgreSQL reads as the index's first row
-    # (`preprocess_minmax_aggregates`), measured on 15.20.
+    # (`preprocess_minmax_aggregates`), measured on 15.20: it was an
+    # unpriced Aggregate over a Seq Scan (RP-1494).
     "a min of an indexed column reads the index's first row": (
         "RP-1494",
         _ANALYSED,
@@ -20103,6 +20104,205 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
             "          ->  Index Only Scan using k_pkey on k  (cost=0.28..48.18 rows=995 width=4)",
             "                Index Cond: ((a IS NOT NULL) AND (a > 5))",
+        ],
+    ),
+    # A min and a max of one column: an InitPlan each, the second copy of
+    # the relation aliased `k_1` (RP-1494), measured on 15.20.
+    "a min and a max of an indexed column are an initplan each": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(a), max(a) from k",
+        [
+            "Result  (cost=0.64..0.65 rows=1 width=8)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan using k_pkey on k  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (a IS NOT NULL)",
+            "  InitPlan 2 (returns $1)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan Backward using k_pkey on k k_1"
+            "  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (a IS NOT NULL)",
+        ],
+    ),
+    # A repeated max shares its InitPlan (`find_minmax_aggs_walker`),
+    # measured on 15.20 (RP-1494).
+    "a repeated max shares its initplan": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select max(a), min(a), max(a) from k where a < 100",
+        [
+            "Result  (cost=0.75..0.76 rows=1 width=12)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.38 rows=1 width=4)",
+            "          ->  Index Only Scan Backward using k_pkey on k"
+            "  (cost=0.28..10.26 rows=99 width=4)",
+            "                Index Cond: ((a IS NOT NULL) AND (a < 100))",
+            "  InitPlan 2 (returns $1)",
+            "    ->  Limit  (cost=0.28..0.38 rows=1 width=4)",
+            "          ->  Index Only Scan using k_pkey on k k_1"
+            "  (cost=0.28..10.26 rows=99 width=4)",
+            "                Index Cond: ((a IS NOT NULL) AND (a < 100))",
+        ],
+    ),
+    # A min filtered on another column: an Index Scan, which reads the
+    # heap, its share of the rows the filter keeps, measured on 15.20
+    # (RP-1494).
+    "a min filtered on another column reads the index": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(a) from k where b = 'v3'",
+        [
+            "Result  (cost=0.76..0.77 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.76 rows=1 width=4)",
+            "          ->  Index Scan using k_pkey on k  (cost=0.28..48.27 rows=100 width=4)",
+            "                Index Cond: (a IS NOT NULL)",
+            "                Filter: (b = 'v3'::text)",
+        ],
+    ),
+    # Above another InitPlan's scan the numbering goes on, and that
+    # InitPlan's cost is on the Result, measured on 15.20 (RP-1494).
+    "a min above an initplan's scan is the next initplan": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(a) from k where a > (select 5)",
+        [
+            "Result  (cost=0.34..0.35 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  InitPlan 2 (returns $1)",
+            "    ->  Limit  (cost=0.28..0.33 rows=1 width=4)",
+            "          ->  Index Only Scan using k_pkey on k  (cost=0.28..19.93 rows=333 width=4)",
+            "                Index Cond: ((a IS NOT NULL) AND (a > $0))",
+        ],
+    ),
+    # An aliased relation's copies are named from its alias, measured on
+    # 15.20 (RP-1494).
+    "a min and a max of an aliased relation name each copy": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(a), max(a) from k x where x.a > 5",
+        [
+            "Result  (cost=0.65..0.66 rows=1 width=8)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan using k_pkey on k x"
+            "  (cost=0.28..48.18 rows=995 width=4)",
+            "                Index Cond: ((a IS NOT NULL) AND (a > 5))",
+            "  InitPlan 2 (returns $1)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan Backward using k_pkey on k x_1"
+            "  (cost=0.28..48.18 rows=995 width=4)",
+            "                Index Cond: ((a IS NOT NULL) AND (a > 5))",
+        ],
+    ),
+    # A min of a column no index holds is the plain Aggregate, measured on
+    # 15.20 (RP-1494).
+    "a min of an unindexed column is a plain aggregate": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(b) from k",
+        [
+            "Aggregate  (cost=17.50..17.51 rows=1 width=32)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    # Beside a count, no InitPlan, measured on 15.20 (RP-1494).
+    "a min beside a count is a plain aggregate": (
+        "RP-1494",
+        _ANALYSED,
+        "explain select min(a), count(*) from k",
+        [
+            "Aggregate  (cost=20.00..20.01 rows=1 width=12)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # Where the index in the min's order reads past every row another
+    # column's equality keeps, the plain Aggregate over that column's
+    # index wins (`add_path`), measured on 15.20 (RP-1494).
+    "a min the plain aggregate beats is priced as it": (
+        "RP-1494",
+        _ANALYSED
+        + [
+            "create table d2 (x int, y int)",
+            "insert into d2 select g, g from generate_series(1, 1000) g",
+            "create index d2_xy on d2 (x, y)",
+            "create index d2_y on d2 (y)",
+            "analyze d2",
+        ],
+        "explain select min(x) from d2 where y = 3",
+        [
+            "Aggregate  (cost=8.29..8.30 rows=1 width=4)",
+            "  ->  Index Scan using d2_y on d2  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: (y = 3)",
+        ],
+    ),
+    # A B-tree searches for NULLs: a null test is an index qual, measured
+    # on 15.20 (RP-1786).
+    "a null test on an indexed column is an index cond": (
+        "RP-1786",
+        _ANALYSED,
+        "explain select * from k where a is not null and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.46 rows=9 width=7)",
+            "  Index Cond: ((a IS NOT NULL) AND (a < 10))",
+        ],
+    ),
+    "an is null on an indexed column is an index cond": (
+        "RP-1786",
+        _ANALYSED,
+        "explain select * from k where a is null",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..4.29 rows=1 width=7)",
+            "  Index Cond: (a IS NULL)",
+        ],
+    ),
+    # An index's quals in the WHERE's order, not the Filter's cost order
+    # (RP-1787), measured on 15.20.
+    "an index cond keeps the where's order": (
+        "RP-1787",
+        _ANALYSED,
+        "explain select * from k where a in (1, 2, 3) and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..16.86 rows=1 width=7)",
+            "  Index Cond: ((a = ANY ('{1,2,3}'::integer[])) AND (a < 10))",
+        ],
+    ),
+    # A DESC index read backwards for an ascending order (RP-1788),
+    # measured on 15.20.
+    "a desc index read for an ascending order is read backward": (
+        "RP-1788",
+        _ANALYSED
+        + [
+            "create table dd (x int)",
+            "insert into dd select g from generate_series(1, 1000) g",
+            "create index dd_x on dd (x desc)",
+            "analyze dd",
+        ],
+        "explain select x from dd order by x limit 1",
+        [
+            "Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "  ->  Index Only Scan Backward using dd_x on dd  (cost=0.28..43.27 rows=1000 width=4)",
+        ],
+    ),
+    "a min over a desc index reads it backward": (
+        "RP-1788",
+        _ANALYSED
+        + [
+            "create table dd (x int)",
+            "insert into dd select g from generate_series(1, 1000) g",
+            "create index dd_x on dd (x desc)",
+            "analyze dd",
+        ],
+        "explain select min(x) from dd",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan Backward using dd_x on dd"
+            "  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (x IS NOT NULL)",
         ],
     ),
     # A SELECT DISTINCT of two columns hashed above an InitPlan's scan,
@@ -23741,6 +23941,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1494",
+        "RP-1786",
         "RP-1784",
         "RP-1304",
         "RP-1776",

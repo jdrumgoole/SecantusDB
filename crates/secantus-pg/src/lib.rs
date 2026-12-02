@@ -52753,6 +52753,41 @@ impl PgHandler {
                         }
                     }
                 }
+                // A plain aggregate of `min`s and `max`s over one relation
+                // (RP-1494): `preprocess_minmax_aggregates`' Result over an
+                // InitPlan per aggregate, each a Limit over an index scan in
+                // its order, where that beats the plain Aggregate, which is
+                // priced over the cheapest scan otherwise. Its quals are on
+                // the InitPlans' scans already.
+                if !options.analyze
+                    && !options.verbose
+                    && tree.name == "Aggregate"
+                    && tree.details.is_empty()
+                    && options.target_init_plans.is_empty()
+                    && !options.dummy_relation
+                    && options.one_time_false == 0
+                    && options.semi_join.is_none()
+                    && options.scan_or_arms.is_empty()
+                {
+                    if let Statement::Aggregate(agg) = inner.as_ref() {
+                        match self.minmax_agg_plan(
+                            agg,
+                            &tree,
+                            &options.scan_quals,
+                            &options.init_plans,
+                            options.scan_alias.as_deref(),
+                            &index_columns,
+                        ) {
+                            Some(scan_estimate::MinMaxPlan::InitPlans(result)) => tree = *result,
+                            Some(scan_estimate::MinMaxPlan::Plain(scan, index, estimate)) => {
+                                explain::scan_path_node(&mut tree.children[0], index, &agg.table);
+                                tree.children[0].estimate = Some(scan);
+                                tree.estimate = Some(estimate);
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 explain::attach_scan_quals(
                     &mut tree,
                     &options.scan_quals,
