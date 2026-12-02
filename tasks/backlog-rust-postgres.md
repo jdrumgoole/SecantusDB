@@ -4118,14 +4118,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
 EXPLAIN with costs, over analysed tables. The gap tests are in
 `tests/backlog/test_rp_found_rp1070.py`.
 
-- [ ] **OPEN -- EXPLAIN does not price a `name` column's comparison.**
-      Over `n name` with a B-tree index, 2,000 analysed rows `'n'||(i%200)`,
-      `n = 'n1' and b < 0` is a Bitmap Heap Scan (`cost=4.35..24.30`) on
-      15.20, and here a Seq Scan at `cost=0.00..0.00 rows=0 width=0`.
-      `pg_class.relpages` of the index is 5 there and 7 here. Not
-      diagnosed. Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_indexed_name_column
-      Backlog-ID: RP-1499
 - [ ] **OPEN -- EXPLAIN does not price a comparison of a column under an
       ICU collation.** Over `t text collate "en-x-icu"`, indexed, 2,000
       analysed rows `'x'||(i%100)`, `t = 'x1' and b < 0` is a Bitmap Heap
@@ -4168,6 +4160,23 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       costs differ.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_group_by_of_indexed_text
       Backlog-ID: RP-1503
+
+## Found while working RP-1499 (2026-12-02)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
+EXPLAIN with costs, over analysed tables. The gap tests are in
+`tests/backlog/test_rp_found_rp1070.py`.
+
+- [ ] **OPEN -- EXPLAIN prints an indexed `= ANY` of an array as a
+      Filter.** Over `a(n int, b int)` indexed on `n`, 2,000 analysed rows
+      `i%200`, `n = any(array[1,2]::int[])` (or `any(array[1,2])`, or
+      `any('{1,2}'::int[])`) is a Bitmap Heap Scan at 15.20's costs
+      (`8.71..17.96 rows=20`), but its `Recheck Cond: (n = ANY
+      ('{1,2}'::integer[]))` is printed as a `Filter:` and its Bitmap Index
+      Scan has no `Index Cond`. The same IN list, `n in (1, 2)`, prints
+      both. A `text` column is the same. Only the plan's text differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_any_of_an_array_is_an_index_cond
+      Backlog-ID: RP-1804
 
 ## Found while working RP-1070 (2026-12-02)
 
@@ -5943,6 +5952,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       nothing in 30 s, 2 failures and 1 error beside 2,130 passes, and
       `sample` timed out after 60 s on each. The three passed alone
       (16.6 s together).
+      And while working RP-1499 (2026-12-02, the M1, the `pg-suites` list
+      at `-n 3` beside another lane, load average about 3-4, the run 65
+      min): pids 64465 and 64467, started together, printed nothing in 30
+      s, 1 failure and 1 error beside 2,131 passes, and `sample` timed out
+      after 60 s on each. Both passed alone (6.2 s together).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

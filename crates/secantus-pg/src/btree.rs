@@ -473,6 +473,15 @@ impl PgHandler {
             && types
                 .iter()
                 .all(|t| t.as_ref().is_some_and(|l| equal_image(&l.pg_type)));
+        // A key column's tuple attribute is its opclass's `opckeytype` where
+        // it has one: `name_ops`, the only B-tree opclass a `name` takes,
+        // keeps a `cstring`, its bytes and a NUL (an INCLUDE column keeps
+        // its own type, `ConstructTupleDescriptor`).
+        for t in types.iter_mut().flatten() {
+            if t.pg_type.trim_start_matches("pg_catalog.") == "name" {
+                *t = crate::heap::Laid::of("cstring", -1);
+            }
+        }
         for f in include {
             types.push(column_type(&f));
             fields.push(f);

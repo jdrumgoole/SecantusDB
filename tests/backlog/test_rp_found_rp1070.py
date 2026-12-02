@@ -18,11 +18,19 @@ was made to price its index scans (each test names its table's rows):
 
 - A unique index's size was modelled as if its keys had been inserted in
   order, where the B-tree model holds its real pages (RP-1498, fixed).
-- EXPLAIN does not price a comparison of an indexed `name` column
-  (RP-1499), one of a column under an ICU collation (RP-1500), an indexed
+- EXPLAIN did not price a comparison of an indexed `name` column, and a
+  `name` index was sized with 64-byte keys where `name_ops` keeps a
+  `cstring` (RP-1499, fixed). It does not price one of a column under an
+  ICU collation (RP-1500), an indexed
   array's `=` ANDed with a filter (RP-1501), a join of keys of two
   collations where one is indexed (RP-1502), or a GROUP BY of an indexed
   text column (RP-1503).
+
+And, measured the same way on 2026-12-02 while working RP-1499:
+
+- A `name` column's `IN` list was printed unfolded (RP-1803, fixed).
+- An indexed `= ANY` of an array prints its condition as a Filter
+  (RP-1804).
 """
 
 from __future__ import annotations
@@ -172,9 +180,11 @@ def test_a_join_never_probes_an_index_of_another_collation(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1499")
+@pytest.mark.backlog_fixed("RP-1499")
 def test_explain_prices_an_indexed_name_column(dsn: str) -> None:
-    """A `name` column's comparison is estimated from its statistics."""
+    """A `name` column's comparison was estimated from its statistics: its
+    two hundred repeating values overflow the MCV list, but its keys order
+    bytewise, as ANALYZE sorted them, so the list's contents are known."""
     plan = _explain(
         dsn,
         {
@@ -194,6 +204,99 @@ def test_explain_prices_an_indexed_name_column(dsn: str) -> None:
         "  ->  Bitmap Index Scan on a_n  (cost=0.00..4.35 rows=10 width=0)",
         "        Index Cond: (n = 'n1'::name)",
     ]
+
+
+_NAME_INDEXES = [
+    ("(n name, b int)", "n", "'n'||(i%200), i", 2000),
+    ("(n name, b int)", "n", "'n'||lpad(i::text, 40, '0'), i", 5000),
+    ("(n name, b int)", "n, b", "'n'||(i%50), i", 3000),
+    ("(n name, b int)", "b) include (n", "'n'||(i%50), i", 3000),
+]
+
+
+@pytest.mark.backlog_fixed("RP-1499")
+def test_a_name_index_keeps_cstring_keys(dsn: str) -> None:
+    """A `name` key column's index tuple held the 64-byte `name` where
+    `name_ops`' `opckeytype` keeps a `cstring`, its bytes and a NUL; an
+    INCLUDE column keeps its own type."""
+    sizes = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for cols, ix, sel, n in _NAME_INDEXES:
+            t = f"ni_{uuid.uuid4().hex[:8]}"
+            c.execute(f"create table {t} {cols}")
+            try:
+                c.execute(f"create index {t}_i on {t}({ix})")
+                c.execute(f"insert into {t} select {sel} from generate_series(1, {n}) i")
+                c.execute(f"analyze {t}")
+                row = c.execute(
+                    f"select relpages, pg_relation_size(oid) from pg_class where relname = '{t}_i'"
+                ).fetchone()
+                sizes.append(row)
+            finally:
+                c.execute(f"drop table {t}")
+    # 15.20.
+    assert sizes == [(5, 40960), (44, 360448), (16, 131072), (37, 303104)]
+
+
+@pytest.mark.backlog_fixed("RP-1803")
+def test_explain_folds_a_name_in_list(dsn: str) -> None:
+    """A `name` column's `IN` list was printed as `ARRAY['n1'::name, ...]`
+    where `eval_const_expressions` folds it to one array constant, each
+    member as `namein` keeps it (at most 63 bytes, clipped at a character
+    boundary)."""
+    long = "x" * 70
+    wide = "a" * 62 + "\u00e9z"
+    setup = {
+        "a": [
+            "create table {t} (n name, b int)",
+            "create index {t}_n on {t}(n)",
+            "insert into {t} select 'n'||(i%200), i from generate_series(1, 2000) i",
+        ]
+    }
+    plans = [
+        _explain(dsn, setup, q)
+        for q in [
+            "select b from {a} where n in ('n1', 'n2')",
+            "(costs off) select b from {a} where n not in ('n1', 'n2')",
+            f"(costs off) select b from {{a}} where n in ('{long}', null)",
+            f"(costs off) select b from {{a}} where n in ('{wide}', 'a\"b', '')",
+        ]
+    ]
+    # 15.20.
+    assert plans[0] == [
+        "Bitmap Heap Scan on a  (cost=8.71..34.10 rows=20 width=4)",
+        "  Recheck Cond: (n = ANY ('{n1,n2}'::name[]))",
+        "  ->  Bitmap Index Scan on a_n  (cost=0.00..8.71 rows=20 width=0)",
+        "        Index Cond: (n = ANY ('{n1,n2}'::name[]))",
+    ]
+    assert plans[1] == ["Seq Scan on a", "  Filter: (n <> ALL ('{n1,n2}'::name[]))"]
+    assert plans[2][1] == f"  Recheck Cond: (n = ANY ('{{{'x' * 63},NULL}}'::name[]))"
+    assert plans[3][1] == f'  Recheck Cond: (n = ANY (\'{{{"a" * 62},"a\\"b",""}}\'::name[]))'
+
+
+@pytest.mark.backlog("RP-1804")
+def test_explain_any_of_an_array_is_an_index_cond(dsn: str) -> None:
+    """An indexed `= ANY` of an array is the Bitmap Heap Scan's Recheck
+    Cond and its Bitmap Index Scan's Index Cond, as the same IN list's is."""
+    setup = {
+        "a": [
+            "create table {t} (n int, b int)",
+            "create index {t}_n on {t}(n)",
+            "insert into {t} select i%200, i from generate_series(1, 2000) i",
+        ]
+    }
+    # 15.20, for each spelling.
+    for q in [
+        "select b from {a} where n = any(array[1,2]::int[])",
+        "select b from {a} where n = any(array[1,2])",
+        "select b from {a} where n = any('{{1,2}}'::int[])",
+    ]:
+        assert _explain(dsn, setup, q) == [
+            "Bitmap Heap Scan on a  (cost=8.71..17.96 rows=20 width=4)",
+            "  Recheck Cond: (n = ANY ('{1,2}'::integer[]))",
+            "  ->  Bitmap Index Scan on a_n  (cost=0.00..8.71 rows=20 width=0)",
+            "        Index Cond: (n = ANY ('{1,2}'::integer[]))",
+        ], q
 
 
 @pytest.mark.backlog("RP-1500")
