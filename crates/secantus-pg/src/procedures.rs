@@ -75,9 +75,12 @@ impl PgHandler {
         let fields = outputs
             .iter()
             .map(|i| {
+                // A domain goes out as its base type (`printtup.c`), a
+                // user type as its own oid.
+                let ty = &types[*i];
                 self.field(
                     names.get(*i).cloned().unwrap_or_default(),
-                    wire_type(&types[*i]),
+                    self.user_wire_type(ty).unwrap_or_else(|| wire_type(ty)),
                 )
             })
             .collect::<Vec<_>>();

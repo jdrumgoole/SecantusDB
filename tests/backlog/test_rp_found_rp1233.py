@@ -411,9 +411,10 @@ def test_every_binding_of_an_unmodified_bit_keeps_its_bits(
     ]
 
 
-@pytest.mark.backlog("RP-1472")
+@pytest.mark.backlog_fixed("RP-1472")
 def test_call_finds_a_domain_parameter(conn: psycopg.Connection[Any]) -> None:
-    """`call p(4)` finds `p(x d)`, `d` over `int`, on 15.20."""
+    """`call p(4)` found `p(x d)`, `d` over `int`, as on 15.20, and its
+    output column went out as `int4`; it was 42883."""
     got = _answer(
         conn,
         "create procedure low1233.p(inout x low1233.d) language plpgsql as "
@@ -421,6 +422,32 @@ def test_call_finds_a_domain_parameter(conn: psycopg.Connection[Any]) -> None:
         "call low1233.p(4)",
     )
     assert got == [(5,)]
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        ("call low1233.o(4)", ("42725", "procedure low1233.o(integer) is not unique")),
+        ("call low1233.o('4')", ("42725", "procedure low1233.o(unknown) is not unique")),
+        ("call low1233.o(4::int8)", [(2,)]),
+        ("call low1233.o(4::low1233.d)", [(1,)]),
+        ("call low1233.o(4::int2::low1233.d)", [(1,)]),
+    ],
+)
+@pytest.mark.backlog_fixed("RP-1472")
+def test_call_narrows_a_domain_parameter_by_its_base(
+    conn: psycopg.Connection[Any], call: str, expected: Any
+) -> None:
+    """`o(d)` beside `o(int8)`: the domain had its base's (numeric) category
+    and is never preferred, as on 15.20; `call o('4')` was 0A000 (no type
+    category)."""
+    got = _answer(
+        conn,
+        "create procedure low1233.o(inout x low1233.d) language plpgsql as $$ begin x := 1; end $$",
+        "create procedure low1233.o(inout x int8) language plpgsql as $$ begin x := 2; end $$",
+        call,
+    )
+    assert got == expected
 
 
 @pytest.mark.backlog("RP-1473")
