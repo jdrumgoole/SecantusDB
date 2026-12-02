@@ -19277,6 +19277,76 @@ impl PgHandler {
         Ok(())
     }
 
+    /// Take `mode` on a relation a statement reaches without naming it, as
+    /// PostgreSQL opens it: ROW EXCLUSIVE on a table a function's, a
+    /// trigger's, a rule's or a CTE's write goes to
+    /// (`ExecInitResultRelation`), on the partition a row is routed into
+    /// (`ExecInitPartitionInfo`), on the table a foreign key's action
+    /// writes (the RI trigger's own query), and SHARE on each partition a
+    /// CREATE INDEX on their parent builds (`DefineIndex`). The hold is
+    /// the transaction's, as `wait_for_table_locks`'; one this session
+    /// already has costs nothing. A storage collection of the server's own
+    /// is no relation and takes none.
+    pub(crate) fn lock_reached_relation(&self, table: &str, mode: i32) -> PgWireResult<()> {
+        if table.is_empty() || table.starts_with("__") {
+            return Ok(());
+        }
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        if table_locks::holds(table, pid, mode) {
+            return Ok(());
+        }
+        self.log_access_exclusive_lock(table, mode);
+        if table_locks::acquire(
+            table,
+            pid,
+            mode,
+            true,
+            true,
+            || Ok(()),
+            Self::deadlock_error,
+        )? {
+            return Ok(());
+        }
+        table_locks::acquire(
+            table,
+            pid,
+            mode,
+            true,
+            false,
+            self.lock_wait_poll(),
+            Self::deadlock_error,
+        )?;
+        self.take_in_catalog_after_wait()
+    }
+
+    /// PostgreSQL takes in the catalog changes other sessions committed as
+    /// it acquires a lock (`AcceptInvalidationMessages` in
+    /// `LockRelationOid`), so a write that waited for a CREATE INDEX keeps
+    /// the new index. This server reads its catalog through the
+    /// transaction's storage snapshot, which a statement already running
+    /// took before the wait: a write a function ran after waiting left its
+    /// row out of a UNIQUE expression index, and a duplicate in. So the
+    /// running transaction is moved onto a fresh snapshot, keeping what it
+    /// wrote and the rows it locked, at READ COMMITTED, where PostgreSQL
+    /// gives a function's statement a snapshot of its own as well. Under
+    /// REPEATABLE READ the snapshot is the transaction's and stays (RP-1775).
+    fn take_in_catalog_after_wait(&self) -> PgWireResult<()> {
+        if !self.storage.in_user_txn() || !self.read_committed_now() {
+            return Ok(());
+        }
+        let keep_locks = self.storage.active_locked_len().unwrap_or(0);
+        match self
+            .storage
+            .rebase_active_transaction_to(&|_, _| true, keep_locks, false)
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                eprintln!("secantusd-pg: could not move a transaction past a lock wait: {e}");
+                Err(Self::serialization_failure())
+            }
+        }
+    }
+
     /// `LockAcquireExtended`: an ACCESS EXCLUSIVE lock on a relation is
     /// logged for standbys, so its transaction needs an xid, before it
     /// waits for the lock (`LogAccessExclusiveLockPrepare`). One this
@@ -46705,6 +46775,31 @@ impl PgHandler {
                 ))));
             }
         }
+        // The table a row write goes to, locked as the executor opens its
+        // result relation: a statement the client sent took it already
+        // (`wait_for_table_locks`), but one a function, a trigger, a rule
+        // or a data-modifying CTE runs names a table the client's SQL did
+        // not (RP-1459). Not a partitioned table: a write to a partition is
+        // planned against its tree's root, which PostgreSQL does not lock
+        // for it, and the partition a row reaches is locked as it does
+        // (`stamp_versions`, `note_deleted`).
+        let target = match &stmt {
+            Statement::Insert(i) => Some(i.table.as_str()),
+            Statement::Update(u) => Some(u.table.as_str()),
+            Statement::Delete(d) => Some(d.table.as_str()),
+            Statement::Merge(m) => Some(m.target.as_str()),
+            _ => None,
+        };
+        if let Some(table) = target {
+            let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+            if !table_locks::holds(table, pid, table_locks::ROW_EXCLUSIVE)
+                && !self
+                    .lookup(table)
+                    .is_some_and(|d| partition::is_partitioned(&d))
+            {
+                self.lock_reached_relation(table, table_locks::ROW_EXCLUSIVE)?;
+            }
+        }
         let may_change_catalog = Self::may_change_catalog(&stmt);
         // Creating a temporary relation touches the temp namespace as
         // surely as opening one does (`lookup` covers the latter); PREPARE
@@ -52754,6 +52849,22 @@ impl PgHandler {
                     self.refuse_in_transaction_block("CREATE INDEX CONCURRENTLY")?;
                 }
                 let table = ci.table.clone();
+                // A partitioned table's index is built on every partition,
+                // each opened with the parent's SHARE (`DefineIndex`), so
+                // it waits for a transaction that wrote a partition by its
+                // own name (RP-1459).
+                if !ci.concurrent {
+                    let mut todo = vec![table.clone()];
+                    while let Some(t) = todo.pop() {
+                        let parts = self.partitions_of(&t)?;
+                        for p in parts.iter().rev() {
+                            todo.push(p.name.clone());
+                        }
+                        if t != table {
+                            self.lock_reached_relation(&t, table_locks::SHARE)?;
+                        }
+                    }
+                }
                 // `pg_stat_progress_create_index`: CREATE INDEX (param1 1),
                 // building the index (phase 2).
                 let slot = progress::Running::start(
@@ -56601,6 +56712,9 @@ impl PgHandler {
                 }
                 continue;
             };
+            // `RI_FKey_check` reads the referenced row FOR KEY SHARE: ROW
+            // SHARE on its table (RP-1772).
+            self.lock_reached_relation(&parent.name, table_locks::ROW_SHARE)?;
             if !self.referenced_key_exists(&parent, &ref_fields, &values, pending)? {
                 return Err(Self::constraint_error(
                     "23503",
@@ -57026,6 +57140,25 @@ impl PgHandler {
         child_filter: &Document,
         new_key: Option<&[Bson]>,
     ) -> PgWireResult<()> {
+        // The RI trigger's query reaches the referencing table whether or
+        // not a row references the key: an action writes it, so opens it
+        // with ROW EXCLUSIVE (`RI_FKey_cascade_del`, `ri_set`; RP-1459); a
+        // check reads it FOR KEY SHARE, ROW SHARE, and NO ACTION first
+        // looks for another referenced row with the old key, FOR KEY
+        // SHARE too (`ri_restrict`, `ri_Check_Pk_Match`; RP-1772). A
+        // deferred check takes them at COMMIT.
+        match action {
+            Some("CASCADE" | "SET NULL" | "SET DEFAULT") => {
+                self.lock_reached_relation(&child.name, table_locks::ROW_EXCLUSIVE)?;
+            }
+            _ if !self.deferred_now(&fk.name, fk.deferrable, fk.initially_deferred) => {
+                self.lock_reached_relation(&child.name, table_locks::ROW_SHARE)?;
+                if action != Some("RESTRICT") {
+                    self.lock_reached_relation(&parent.name, table_locks::ROW_SHARE)?;
+                }
+            }
+            _ => {}
+        }
         let dependants = self
             .storage
             .find_matching(self.db(), &child.name, child_filter)
