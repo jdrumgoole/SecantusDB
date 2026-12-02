@@ -1523,13 +1523,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **`$out` and `$merge` write to `config`.** mongod 8.2.11 refuses
-      them: 31321 "Can't $out to internal database: config" and 31320
-      "Cannot $merge to internal database: config". This server runs them,
-      so an `$out` can replace `config.clusterParameters`. `admin` and
-      `local` are not measured. Found 2026-12-01 working RM-418.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_out_and_merge_into_config_are_refused
-      Backlog-ID: RM-1075
 - [ ] **`dropDatabase` drops `config`.** Sent in a session (as every
       driver sends it), mongod 8.2.11 refuses it on a replica set with
       40528 "Direct writes against config.transactions cannot be performed

@@ -6360,6 +6360,13 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
             format!("Can't $out to special collection: {coll}"),
         ));
     }
+    if is_internal_db(&db) {
+        return Err(CommandError::new(
+            31321,
+            "Location31321",
+            format!("Can't $out to internal database: {db}"),
+        ));
+    }
     let refused = if coll.contains('$') {
         Some(format!("Invalid collection name: {coll}"))
     } else {
@@ -6373,6 +6380,12 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
         )),
         None => Ok((db, coll)),
     }
+}
+
+/// mongod's `NamespaceString::isOnInternalDb`: `$out` and `$merge` refuse
+/// to write to these databases (31321 / 31320, measured 8.2.11).
+fn is_internal_db(db: &str) -> bool {
+    matches!(db, "admin" | "local" | "config")
 }
 
 /// `$merge` — write the pipeline's documents into the target collection.
@@ -6411,6 +6424,22 @@ fn apply_merge(
     bypass_validation: bool,
 ) -> Result<Vec<Document>, CommandError> {
     let merge = merge_spec(spec, db)?;
+    // mongod checks the target's namespace as it parses the stage, so these
+    // refuse a pipeline that produces no document (measured 8.2.11).
+    if merge.coll.starts_with("system.") {
+        return Err(CommandError::new(
+            31319,
+            "Location31319",
+            format!("Cannot $merge to special collection: {}", merge.coll),
+        ));
+    }
+    if is_internal_db(&merge.db) {
+        return Err(CommandError::new(
+            31320,
+            "Location31320",
+            format!("Cannot $merge to internal database: {}", merge.db),
+        ));
+    }
     // A `let` that names a variable nobody defined.
     if let Some(bindings) = &merge.let_vars {
         let bound: Vec<String> = vars.keys().cloned().collect();
@@ -6448,13 +6477,6 @@ fn apply_merge(
             73,
             "InvalidNamespace",
             format!("Collection names cannot start with '.': {}", merge.coll),
-        ));
-    }
-    if merge.coll.starts_with("system.") {
-        return Err(CommandError::new(
-            31319,
-            "Location31319",
-            format!("Cannot $merge to special collection: {}", merge.coll),
         ));
     }
     if docs.is_empty() {
