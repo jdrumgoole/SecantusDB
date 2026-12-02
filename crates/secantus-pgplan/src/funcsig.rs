@@ -127,6 +127,13 @@ fn accepts(param: &str, arg: &str) -> bool {
         "record" => return crate::pgtypes::oid_of_name(arg).is_none(),
         _ => {}
     }
+    // `find_coercion_pathway` looks through a domain to its base type: an
+    // argument goes where a domain is declared when it would go where the
+    // domain's (innermost) base is (RP-1472: `call p(4)` for `p(x d)`, `d`
+    // over `int`).
+    if let Some((base, _, _)) = crate::domains::base_type_and_typmod(param) {
+        return accepts(&base, arg);
+    }
     // A type this server does not know built in (a domain, an enum, a
     // composite) is not judged.
     let known = |t: &str| crate::pgtypes::oid_of_name(t.trim_end_matches("[]")).is_some();
@@ -793,7 +800,22 @@ fn unknown_resolution(
 /// the indices into `lists` that survive -- one is the winner, more is
 /// ambiguous. `None` where a parameter's type has no category here.
 fn narrow_candidates(lists: &[&[String]], args: &[String]) -> Option<Vec<usize>> {
-    let cats = categories();
+    // `func_select_candidate` reduces a domain argument to its base type,
+    // and a domain parameter has its base type's category and is never
+    // preferred (`DefineDomain`): `call p('4')` over `p(d)` and `p(int8)`,
+    // `d` over `int`, is 42725 (RP-1472).
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| crate::domains::base_type_and_typmod(a).map_or_else(|| a.clone(), |b| b.0))
+        .collect();
+    let args = args.as_slice();
+    let table = categories();
+    let cat = |t: &str| -> Option<(char, bool)> {
+        table.get(t).copied().or_else(|| {
+            let (base, _, _) = crate::domains::base_type_and_typmod(t)?;
+            table.get(&base).map(|&(c, _)| (c, false))
+        })
+    };
     let mut cands: Vec<usize> = (0..lists.len()).collect();
     let keep_best = |cands: &mut Vec<usize>, score: &dyn Fn(&str, &str) -> bool| {
         let count = |s: &usize| {
@@ -810,7 +832,7 @@ fn narrow_candidates(lists: &[&[String]], args: &[String]) -> Option<Vec<usize>>
     keep_best(&mut cands, &|p, a| {
         p == a
             || matches!(
-                (cats.get(p), cats.get(a)),
+                (cat(p), cat(a)),
                 (Some((pc, true)), Some((ac, _))) if pc == ac
             )
     });
@@ -831,7 +853,7 @@ fn narrow_candidates(lists: &[&[String]], args: &[String]) -> Option<Vec<usize>>
             let mut slot: Option<(char, bool)> = None;
             let mut conflict = false;
             for s in &cands {
-                let (c, p) = *cats.get(lists[*s][i].as_str())?;
+                let (c, p) = cat(lists[*s][i].as_str())?;
                 match slot {
                     None => slot = Some((c, p)),
                     Some((sc, sp)) if sc == c => slot = Some((sc, sp || p)),
@@ -852,8 +874,7 @@ fn narrow_candidates(lists: &[&[String]], args: &[String]) -> Option<Vec<usize>>
                 .copied()
                 .filter(|s| {
                     slots.iter().all(|&(i, c, p)| {
-                        cats.get(lists[*s][i].as_str())
-                            .is_some_and(|&(sc, sp)| sc == c && (!p || sp))
+                        cat(lists[*s][i].as_str()).is_some_and(|(sc, sp)| sc == c && (!p || sp))
                     })
                 })
                 .collect();
@@ -1328,5 +1349,60 @@ mod tests {
             select_routine(&[v(&["int4"]), v(&["int8"])], &v(&["int2"])),
             RoutineChoice::Ambiguous
         );
+    }
+
+    /// A domain parameter takes what its base type takes
+    /// (`find_coercion_pathway`), has its base's category and is never
+    /// preferred, as PostgreSQL 15.20 answers (RP-1472).
+    #[test]
+    fn a_domain_parameter_is_judged_by_its_base() {
+        use crate::domains::{set_user_domains, Domain};
+        let domain = |name: &str, base: &str| Domain {
+            name: name.to_string(),
+            oid: 90_000,
+            base: base.to_string(),
+            typmod: -1,
+            not_null: false,
+            checks: Vec::new(),
+            not_valid: Vec::new(),
+            default_sql: None,
+            collation: None,
+        };
+        set_user_domains(vec![domain("d1472", "int4"), domain("dd1472", "d1472")]);
+        // `call a(4)`, `call a(4::int2)`, `call a('4')` find `a(d)`; a
+        // bigint does not (42883).
+        for arg in ["int4", "int2", "unknown"] {
+            assert_eq!(
+                select_routine(&[v(&["d1472"])], &v(&[arg])),
+                RoutineChoice::One(0)
+            );
+        }
+        assert_eq!(
+            select_routine(&[v(&["d1472"])], &v(&["int8"])),
+            RoutineChoice::None
+        );
+        // Through a domain over the domain too.
+        assert_eq!(
+            select_routine(&[v(&["dd1472"])], &v(&["int4"])),
+            RoutineChoice::One(0)
+        );
+        // `o(d)` and `o(int8)`: neither is exact for an int4, nor preferred
+        // (42725); an untyped literal finds them both numeric (42725).
+        let o = [v(&["d1472"]), v(&["int8"])];
+        assert_eq!(select_routine(&o, &v(&["int4"])), RoutineChoice::Ambiguous);
+        assert_eq!(
+            select_routine(&o, &v(&["unknown"])),
+            RoutineChoice::Ambiguous
+        );
+        assert_eq!(select_routine(&o, &v(&["int8"])), RoutineChoice::One(1));
+        assert_eq!(select_routine(&o, &v(&["d1472"])), RoutineChoice::One(0));
+        // `q(d)` and `q(int4)`: an int4 is exact for `q(int4)`.
+        let q = [v(&["d1472"]), v(&["int4"])];
+        assert_eq!(select_routine(&q, &v(&["int4"])), RoutineChoice::One(1));
+        assert_eq!(
+            select_routine(&q, &v(&["unknown"])),
+            RoutineChoice::Ambiguous
+        );
+        set_user_domains(Vec::new());
     }
 }

@@ -7566,7 +7566,7 @@ impl PgHandler {
     /// The wire type for a column whose type is a USER enum: pgwire's `Type`
     /// takes a custom oid, and psycopg matches it against what EnumInfo
     /// registered.
-    fn user_wire_type(&self, pg_type: &str) -> Option<Type> {
+    pub(crate) fn user_wire_type(&self, pg_type: &str) -> Option<Type> {
         // A built-in name is never a user type: PostgreSQL resolves it in
         // `pg_catalog`, which every search path reads first. Answered without
         // the catalog reads below, which a result's every column used to pay.

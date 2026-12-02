@@ -5125,12 +5125,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **CALL finds no procedure whose parameter is a domain.** `p(x d)`,
-      `d` a domain over `int`: `call p(4)` runs on PostgreSQL; here it is
-      42883 (`procedure p(integer) does not exist`). A function of the same
-      parameter is found.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_call_finds_a_domain_parameter
-      Backlog-ID: RP-1472
 - [ ] **A PL/pgSQL parameter of a type with a dot in its name fails.**
       `f(x public."do.t1233")` called with `'d'` returns `d` on PostgreSQL;
       here 3F000 (`schema "do" does not exist`): the catalog keys the type
@@ -5918,6 +5912,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `test_rust_pgserver_differential.py::test_query_matches_postgres[SELECT
       repeat('ab',3)]` printed nothing in 30 s, 1 error beside 2,290
       passes, and `sample` timed out after 60 s. It passed alone.
+      And while working RP-1472 (2026-12-02, the M1, `gate_pg.sh --fast`'s
+      backlog verify of `test_rp_found_rp1233.py` at 4 workers beside
+      another lane, load average about 4, right after a rebuild): EVERY
+      worker's module server stalled at once (pid 77129 among them), all
+      52 tests errored at setup, and `sample` timed out after 60 s. The
+      same step rerun a minute later passed in 8 s, and the file alone
+      passed 48 of 48.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
