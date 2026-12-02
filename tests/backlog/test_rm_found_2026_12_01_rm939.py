@@ -111,11 +111,11 @@ def test_a_contained_or_counts_the_fetch_in_each_branch(rust_mongo: Any, mongod:
     assert rust == real
 
 
-@pytest.mark.backlog("RM-973")
+@pytest.mark.backlog_fixed("RM-973")
 def test_a_contained_or_branch_an_expr_empties_names_one_scan(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 says `IXSCAN { b: 1 }` where the `$expr` beside the
-    `$or` empties both branches' bounds (measured 2026-12-01); this server
-    names it twice."""
+    `$or` empties both branches' bounds (measured 2026-12-01): it collapses
+    equivalent branch scans into one. This server named it twice."""
     query = {"$or": CONTAINED, "$expr": {"$gt": ["$b", 4]}}
     rust, real = (
         planned(c, lambda db: len(list(db.g.find(query))), ["query"]) for c in (rust_mongo, mongod)

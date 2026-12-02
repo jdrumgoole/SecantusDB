@@ -1113,6 +1113,24 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     format!("cursor registration failed: {e:?}"),
                 )
             })?;
+        // Its first batch is its plan's scan of the collection, read
+        // whole: what that scan examined is counted by running the plan,
+        // as `explain` does (RM-1009; mongod 8.2.11 profiles one over five
+        // documents with `keysExamined: 0`, `docsExamined: 5`). What each
+        // of its `getMore`s examines is not established: they count nothing.
+        if ctx.exec_stats.is_none() {
+            let store = ctx.storage.clone();
+            if let Some((_, all)) = store.as_ref().and_then(|store| {
+                crate::explain::summary::find_examined_marks(store.as_ref(), &ctx.db_name, doc)
+            }) {
+                ctx.exec_stats = Some(crate::ExecStats {
+                    keys_examined: all.0,
+                    docs_examined: all.1,
+                    cursor_id,
+                    ..Default::default()
+                });
+            }
+        }
         return Ok(doc! {
             "cursor": {
                 "firstBatch": docs_to_bson(first_batch)?,

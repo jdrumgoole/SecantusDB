@@ -1971,7 +1971,62 @@ fn or_access_as(
     if let Some(merged) = sort_of(q).and_then(|s| merge_branches(&inputs, s, q)) {
         return Some((merged, None, rechecked));
     }
+    let mut inputs = collapse_equivalent_scans(inputs);
+    if inputs.len() == 1 {
+        return inputs.pop().map(|only| (only, None, rechecked));
+    }
     Some((Node::Or(inputs), None, rechecked))
+}
+
+/// mongod's `collapseEquivalentScans`: neighbouring branches that read the
+/// same index between the same bounds, the same way, are one scan, under
+/// a FETCH filtering the `$or` of their filters (none when one has none).
+/// mongod 8.2.11 plans `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt:
+/// ["$b", 4]}}` over `a_1` and `b_1` as one `IXSCAN { b: 1 }` under a
+/// FETCH of `{a: {$in: [1, 2]}}` (RM-973, measured 2026-12-02).
+fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
+    fn parts(node: &Node) -> Option<(&IxScan, Option<&Document>)> {
+        match node {
+            Node::IxScan(ix) => Some((ix, None)),
+            Node::Fetch { filter, input } => match input.as_ref() {
+                Node::IxScan(ix) => Some((ix, filter.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn same(a: &IxScan, b: &IxScan) -> bool {
+        a.index.name == b.index.name
+            && a.backward == b.backward
+            && a.filter.is_none()
+            && b.filter.is_none()
+            && !a.no_bounds
+            && !b.no_bounds
+            && a.bounds == b.bounds
+    }
+    let mut out: Vec<Node> = Vec::with_capacity(inputs.len());
+    for node in inputs {
+        let merged = match (out.last().and_then(parts), parts(&node)) {
+            (Some((last, kept)), Some((this, filter))) if same(last, this) => {
+                let filter = match (kept, filter) {
+                    (Some(a), Some(b)) => Some(super::parsed::parsed_query(
+                        &doc! { "$or": [a.clone(), b.clone()] },
+                    )),
+                    _ => None,
+                };
+                Some(match filter {
+                    Some(f) => Node::fetch(Some(f), Node::IxScan(last.clone())),
+                    None => Node::IxScan(last.clone()),
+                })
+            }
+            _ => None,
+        };
+        match merged {
+            Some(m) => *out.last_mut().expect("a last branch") = m,
+            None => out.push(node),
+        }
+    }
+    out
 }
 
 /// The `$or`'s branches merged in the sort's order, when every branch's

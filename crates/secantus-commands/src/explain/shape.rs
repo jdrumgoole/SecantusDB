@@ -912,11 +912,12 @@ pub(crate) fn fold_sort_limits(stages: &mut Vec<Bson>) {
                     break;
                 }
                 "$project" | "$addFields" | "$set" | "$replaceRoot" => {}
-                // A `$lookup` that absorbed an `$unwind` changes the count.
-                "$lookup"
+                // A `$lookup` or `$graphLookup` that absorbed an `$unwind`
+                // changes the count.
+                lookup @ ("$lookup" | "$graphLookup")
                     if !stages[j]
                         .as_document()
-                        .and_then(|d| d.get_document("$lookup").ok())
+                        .and_then(|d| d.get_document(lookup).ok())
                         .is_some_and(|l| l.contains_key("unwinding")) => {}
                 _ => break,
             }
@@ -957,13 +958,23 @@ pub(crate) fn fold_sort_limits(stages: &mut Vec<Bson>) {
 /// mongod absorbs a `$unwind` of a `$lookup`'s `as` field into the
 /// `$lookup` (`DocumentSourceLookUp::doOptimizeAt`): it lists one `$lookup`
 /// carrying `unwinding: {preserveNullAndEmptyArrays[, includeArrayIndex]}`,
-/// whose counts are the unwound documents' (measured 8.2.11, RM-829).
+/// whose counts are the unwound documents' (measured 8.2.11, RM-829). A
+/// `$graphLookup` absorbs one the same way
+/// (`DocumentSourceGraphLookUp::doOptimizeAt`, RM-1074).
 pub(crate) fn fold_lookup_unwinds(stages: &mut Vec<Bson>) {
     let mut i = 0;
     while i + 1 < stages.len() {
+        let lookup = if stages[i]
+            .as_document()
+            .is_some_and(|d| d.contains_key("$graphLookup"))
+        {
+            "$graphLookup"
+        } else {
+            "$lookup"
+        };
         let as_field = stages[i]
             .as_document()
-            .and_then(|d| d.get_document("$lookup").ok())
+            .and_then(|d| d.get_document(lookup).ok())
             .filter(|l| !l.contains_key("unwinding"))
             .and_then(|l| l.get_str("as").ok())
             .map(str::to_owned);
@@ -992,7 +1003,7 @@ pub(crate) fn fold_lookup_unwinds(stages: &mut Vec<Bson>) {
             .cloned()
             .unwrap_or_default();
         if let Some(Bson::Document(stage)) = stages.get_mut(i) {
-            if let Ok(spec) = stage.get_document_mut("$lookup") {
+            if let Ok(spec) = stage.get_document_mut(lookup) {
                 spec.insert("unwinding", unwinding);
             }
             // The stats are the unwound documents'.
@@ -1614,6 +1625,26 @@ mod tests {
                 Bson::Document(doc! { "$lookup": { "from": "d", "as": "y" } }),
                 Bson::Document(doc! { "$unwind": { "path": "$other" } }),
             ]
+        );
+    }
+
+    /// A `$graphLookup` absorbs the `$unwind` of its `as` field the same
+    /// way (mongod 8.2.11, RM-1074).
+    #[test]
+    fn an_unwind_of_the_as_field_folds_into_the_graph_lookup() {
+        use bson::Bson;
+        let mut stages = vec![
+            Bson::Document(doc! { "$graphLookup": { "from": "d", "as": "z" } }),
+            Bson::Document(doc! { "$unwind": { "path": "$z" } }),
+        ];
+        super::fold_lookup_unwinds(&mut stages);
+        assert_eq!(
+            stages,
+            vec![Bson::Document(doc! {
+                "$graphLookup": { "from": "d", "as": "z", "unwinding": {
+                    "preserveNullAndEmptyArrays": false,
+                } },
+            })]
         );
     }
 

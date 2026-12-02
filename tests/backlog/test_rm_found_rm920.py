@@ -59,8 +59,44 @@ def test_to_string_is_listed_as_a_convert(rust_mongo: Any, mongod: Any) -> None:
     assert _explain(rust_mongo, spec) == _explain(mongod, spec)
 
 
-@pytest.mark.backlog("RM-1072")
+@pytest.mark.backlog_fixed("RM-1072")
 def test_explain_refuses_text_score_without_text(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 refuses it with 40218."""
+    """mongod 8.2.11 refused it with 40218; this server's `explain` had
+    answered a plan."""
     spec = {"k": {"$meta": "textScore"}}
     assert _explain(rust_mongo, spec) == _explain(mongod, spec)
+
+
+@pytest.mark.backlog_fixed("RM-1072")
+@pytest.mark.parametrize("explain", [False, True])
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$project": {"k": {"$meta": "textScore"}}}],
+        [{"$sort": {"k": {"$meta": "textScore"}}}],
+        [{"$addFields": {"k": {"$add": [1, {"$meta": "textScore"}]}}}],
+        [{"$match": {"a": 1}}, {"$project": {"k": {"$meta": "textScore"}}}],
+        [{"$match": {"a": 1}}, {"$sort": {"k": {"$meta": "textScore"}}}],
+        [{"$project": {"a": 1}}, {"$sort": {"k": {"$meta": "textScore"}}}],
+        [{"$limit": 1}, {"$sort": {"k": {"$meta": "textScore"}}}],
+    ],
+)
+def test_text_score_without_text_is_refused_over_no_documents(
+    rust_mongo: Any, mongod: Any, pipeline: list, explain: bool
+) -> None:
+    """mongod 8.2.11 refused a pipeline reading the text score with no
+    `$text` when it parsed it, over an empty collection too, run or
+    explained."""
+
+    def answer(client: Any) -> Any:
+        client.drop_database("rmf920e")
+        db = client.rmf920e
+        db.create_collection("c")
+        command = {"aggregate": "c", "pipeline": pipeline, "cursor": {}}
+        if explain:
+            return mongo_answer(
+                lambda: db.command("explain", command, verbosity="queryPlanner") and "ok"
+            )
+        return mongo_answer(lambda: db.command(command)["cursor"]["firstBatch"])
+
+    assert answer(rust_mongo) == answer(mongod)
