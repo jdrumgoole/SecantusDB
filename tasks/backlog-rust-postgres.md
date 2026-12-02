@@ -3368,7 +3368,10 @@ a regression test.
       priced where the plan is a hash join over the pair's cheapest path,
       or a nested loop of `s` into the pair hash joined to its key table's
       parameterized index scan (one or two rows of `s`), which the
-      executor runs in that order too. Against a private PostgreSQL 15.20
+      executor runs in that order too; since 2026-12-02 ANALYZE counts
+      below that loop, each loop rebuilding the Hash for its row's key
+      and fetching a probe row first until one has been seen
+      (`count_nest_into_param_hash`). Against a private PostgreSQL 15.20
       cluster, 1,092 plans over 156 sampled runs (1 to 300 rows of `s`;
       unique, repeated, NULL and skewed keys; `e` indexed or not) matched
       in 488 and were unpriced in 604, none priced otherwise. Still
@@ -3382,7 +3385,6 @@ a regression test.
         a nested loop outer on `k_pkey` too); a key that repeats, one of a
         wider index, or one whose clause's MCV lists move its selectivity.
         RP-1481 has the row order of those;
-      - ANALYZE's counts below that parameterized nested loop;
       - ANALYZE's counts below a `Hash Left Join` that hashes the pair
         (`count_hash_join` reads a scan under its Hash, not a join);
       - a WHERE, an ON conjunct over the preserved table, an ON of
@@ -3394,7 +3396,7 @@ a regression test.
       The order and method of these plans match PostgreSQL's where they
       are drawn (and the rows already come out in its order).
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop into a parameterized hash join]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order]
       Backlog-ID: RP-978
 - [ ] **EXPLAIN prints no estimate for a scan filtered by a call whose
       overloads differ in `procost`, or by any expression over a type

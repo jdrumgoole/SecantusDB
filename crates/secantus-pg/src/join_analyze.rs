@@ -698,6 +698,8 @@ impl PgHandler {
                     .is_some_and(|j| j.children.len() == 2)
             {
                 self.analyze_nest_over_join(tree, sel, actual);
+            } else if tree.children[1].name == "Hash Join" {
+                self.analyze_nest_into_param_hash(tree, sel, actual);
             } else if crate::explain::param_scan(&tree.children[1])
                 .param_cond
                 .is_some()
@@ -1978,6 +1980,249 @@ impl PgHandler {
         material.actual_rows = Some(joined);
         material.actual_loops = Some(n_outer);
         material.children[0] = join;
+    }
+
+    /// A Nested Loop with no qual over a Seq Scan into a Hash Join that
+    /// probes with a bare Seq Scan and hashes an index scan parameterized
+    /// by the outer row: the plan of a LEFT join into the inner join it
+    /// null-extends (RP-978), the pair joined to its key table probed by
+    /// the preserved row (`s left join (e join k on k.a = e.a) on s.a =
+    /// k.a`). Each outer row rescans the Hash Join, and a parameter that
+    /// changed under its Hash rebuilds the table (`ExecReScanHashJoin`),
+    /// so every loop runs the index scan once for that row's key. Before
+    /// building, `ExecHashJoinImpl` fetches the first probe row where that
+    /// side is cheaper to start than the Hash is to finish -- until a
+    /// probe row has been seen (`hj_OuterNotEmpty`, which a rebuilding
+    /// rescan keeps) -- and an empty table ends the loop with no probe
+    /// row read past that one. The Hash's instrumentation is the largest
+    /// of each loop's table (`ExecHashAccumInstrumentation`).
+    fn analyze_nest_into_param_hash(
+        &self,
+        tree: &mut PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) {
+        self.count_nest_into_param_hash(tree, sel, actual);
+    }
+
+    /// [`Self::analyze_nest_into_param_hash`]'s counts, printed onto
+    /// `tree`; `None`, the tree untouched, where any count cannot be
+    /// accounted for exactly.
+    fn count_nest_into_param_hash(
+        &self,
+        tree: &mut PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) -> Option<()> {
+        if !tree.details.is_empty() || tree.inner_unique || tree.children.len() != 2 {
+            return None;
+        }
+        let left = match tree.name.as_str() {
+            "Nested Loop" => false,
+            "Nested Loop Left Join" => true,
+            _ => return None,
+        };
+        let (outer_table, outer_alias) = filtered_seq_scan(&tree.children[0])?;
+        let join = &tree.children[1];
+        let [(label, hash_cond)] = join.details.as_slice() else {
+            return None;
+        };
+        if label != "Hash Cond" || join.children.len() != 2 {
+            return None;
+        }
+        let (probe_table, probe_alias) = bare_seq_scan(&join.children[0])?;
+        let hash = &join.children[1];
+        let [scan] = hash.children.as_slice() else {
+            return None;
+        };
+        if hash.name != "Hash" || !scan.name.starts_with("Index Scan using ") {
+            return None;
+        }
+        let (key_table, key_alias) = leaf_relation(scan)?;
+        let [(label, index_cond)] = scan.details.as_slice() else {
+            return None;
+        };
+        if label != "Index Cond" {
+            return None;
+        }
+        // The Index Cond `(column = outer.column)`, as `move_param_conds`
+        // writes it.
+        let plain = |s: &str| !s.is_empty() && !s.contains([' ', '(', ')']);
+        let (own, param) = index_cond
+            .strip_prefix('(')?
+            .strip_suffix(')')?
+            .split_once(" = ")?;
+        let (param_alias, param_col) = param.split_once('.')?;
+        if !plain(own) || !plain(param_col) || param_alias != outer_alias {
+            return None;
+        }
+        // The Hash Cond `(probe.column = key.column)`, either way round.
+        let (l, r) = hash_cond
+            .strip_prefix('(')?
+            .strip_suffix(')')?
+            .split_once(" = ")?;
+        let (la, lc) = l.split_once('.')?;
+        let (ra, rc) = r.split_once('.')?;
+        let (probe_col, key_col) = if la == probe_alias && ra == key_alias {
+            (lc, rc)
+        } else if ra == probe_alias && la == key_alias {
+            (rc, lc)
+        } else {
+            return None;
+        };
+        if ![lc, rc].iter().all(|c| plain(c)) {
+            return None;
+        }
+        let outer_def = self.defined_table(&outer_table)?;
+        let probe_def = self.defined_table(&probe_table)?;
+        let key_def = self.defined_table(&key_table)?;
+        let param_field = outer_def.field_of(param_col)?;
+        let index_field = key_def.field_of(own)?;
+        let probe_key = crate::scan_estimate::HashKey::field(probe_def.field_of(probe_col)?);
+        let key_key = crate::scan_estimate::HashKey::field(key_def.field_of(key_col)?);
+        // The fields the index scan projects into the Hash: the key
+        // table's columns the statement returns, and its hash key.
+        let sep = secantus_pgplan::joins::SEP;
+        let mut read = Vec::new();
+        for c in &key_def.columns {
+            let returned = sel.columns.iter().any(|(_, f)| {
+                f.split_once(sep)
+                    .is_some_and(|(a, col)| a == key_alias && col == c.name)
+            });
+            if returned {
+                read.push(key_def.field_of(&c.name)?);
+            }
+        }
+        if !read.contains(&key_key.field) {
+            read.push(key_key.field.clone());
+        }
+        let (probe_startup, _, _, _) = join.children[0].estimate?;
+        let (_, hash_total, _, _) = hash.estimate?;
+        let (_, _, plan_rows, plan_width) = scan.estimate?;
+        // The probe row fetched before the build (`ExecHashJoinImpl`).
+        let fetch_first = probe_startup < hash_total;
+
+        let (outer_docs, outer_read) =
+            self.scan_rows(sel, &tree.children[0], &outer_table, &outer_alias)?;
+        if outer_docs.is_empty() {
+            return None;
+        }
+        let probe_docs = self.table_docs(&probe_table).ok()?;
+        let n_probe = probe_docs.len();
+        let mut probe_keys: std::collections::HashMap<Key, usize> =
+            std::collections::HashMap::new();
+        for d in &probe_docs {
+            if let Some(k) = hash_key_of(d, &probe_key)? {
+                *probe_keys.entry(k).or_default() += 1;
+            }
+        }
+        let key_docs = self.table_docs(&key_table).ok()?;
+        let mut by_param: std::collections::HashMap<Key, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, d) in key_docs.iter().enumerate() {
+            if let Some(k) = key_of(d.get(&index_field))? {
+                by_param.entry(k).or_default().push(i);
+            }
+        }
+        let multiplier = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("hash_mem_multiplier")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(2.0);
+        let work_mem = self.kb_setting("work_mem", 4096) * 1024;
+        let space_allowed = (work_mem as f64 * multiplier).min(usize::MAX as f64 / 2.0) as usize;
+        let nbuckets = initial_buckets(plan_rows, plan_width, space_allowed)?;
+
+        let mut outer_not_empty = false;
+        let (mut probe_loops, mut probe_rows) = (0usize, 0usize);
+        let (mut builds, mut hashed, mut fetched) = (0usize, 0usize, 0usize);
+        let mut info: Option<HashInfo> = None;
+        let (mut join_rows, mut joined) = (0usize, 0usize);
+        for d in &outer_docs {
+            let mut first = false;
+            if fetch_first && !outer_not_empty {
+                probe_loops += 1;
+                if n_probe == 0 {
+                    // No probe row: the join ends before its Hash runs.
+                    joined += usize::from(left);
+                    continue;
+                }
+                first = true;
+                outer_not_empty = true;
+            }
+            builds += 1;
+            // A NULL parameter makes the index scan return nothing.
+            let matches = match key_of(d.get(&param_field))? {
+                Some(k) => by_param.get(&k).map_or(&[][..], Vec::as_slice),
+                None => &[],
+            };
+            fetched += matches.len();
+            let mut keys: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+            let mut lens = Vec::new();
+            for &i in matches {
+                // A NULL key is not hashed (an inner join's `keepNulls`).
+                if let Some(k) = hash_key_of(&key_docs[i], &key_key)? {
+                    *keys.entry(k).or_default() += 1;
+                    lens.push(heap::minimal_tuple_len(&key_def, &key_docs[i], &read)?);
+                }
+            }
+            hashed += lens.len();
+            let built = build_hash(&lens, nbuckets, space_allowed)?;
+            info = Some(match info {
+                None => built,
+                Some(i) => HashInfo {
+                    buckets: i.buckets.max(built.buckets),
+                    original_buckets: i.original_buckets.max(built.original_buckets),
+                    batches: i.batches.max(built.batches),
+                    original_batches: i.original_batches.max(built.original_batches),
+                    peak_bytes: i.peak_bytes.max(built.peak_bytes),
+                },
+            });
+            let here = if lens.is_empty() {
+                // An empty table ends the join: only the row fetched
+                // first was read.
+                probe_rows += usize::from(first);
+                0
+            } else {
+                probe_loops += usize::from(!first);
+                probe_rows += n_probe;
+                keys.iter()
+                    .map(|(k, c)| c * probe_keys.get(k).copied().unwrap_or(0))
+                    .sum()
+            };
+            join_rows += here;
+            joined += if left { here.max(1) } else { here };
+        }
+        if joined != actual {
+            return None;
+        }
+        let loops = outer_docs.len();
+        {
+            let outer = &mut tree.children[0];
+            if !outer.details.is_empty() {
+                outer.removed_by_filter = Some(outer_read - loops);
+            }
+            outer.actual_rows = Some(loops);
+            let join = &mut tree.children[1];
+            join.actual_rows = Some(per_loop(join_rows, loops));
+            join.actual_loops = Some(loops);
+            let probe = &mut join.children[0];
+            probe.actual_rows = Some(per_loop(probe_rows, probe_loops));
+            probe.actual_loops = Some(probe_loops);
+            let hash = &mut join.children[1];
+            hash.actual_rows = Some(per_loop(hashed, builds));
+            hash.actual_loops = Some(builds);
+            hash.hash_info = info;
+            let scan = &mut hash.children[0];
+            scan.actual_rows = Some(per_loop(fetched, builds));
+            scan.actual_loops = Some(builds);
+            // Its Index Cond is its only qual: nothing rechecked, which
+            // the structured formats print as a zero.
+            scan.removed_by_filter = Some(0);
+        }
+        Some(())
     }
 
     /// A plain Nested Loop's children counted, without touching the
