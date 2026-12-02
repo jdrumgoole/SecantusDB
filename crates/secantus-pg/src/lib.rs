@@ -14283,7 +14283,12 @@ impl PgHandler {
         if mine.is_empty() {
             return Ok(committed);
         }
-        type Memo = Vec<(&'static str, CatalogDocs, Vec<(String, Option<Document>)>, CatalogDocs)>;
+        type Memo = Vec<(
+            &'static str,
+            CatalogDocs,
+            Vec<(String, Option<Document>)>,
+            CatalogDocs,
+        )>;
         thread_local! {
             /// The collection as this transaction reads it, for the
             /// committed rows and the transaction's own rows it was made
