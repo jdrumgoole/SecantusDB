@@ -9743,11 +9743,15 @@ impl PgHandler {
     ) -> Option<PlannerTable> {
         use secantus_pgplan::hashagg;
         let by_heap = for_scan && self.has_heap(table);
-        let def = self
-            .all_table_defs()
-            .ok()?
-            .into_iter()
-            .find(|d| d.name == table)?;
+        // The one definition, found among the shared ones and copied alone:
+        // copying every one to find it made each join's costing grow with
+        // the schema (RP-1768).
+        let def = TableDef::clone(
+            self.shared_table_defs()
+                .ok()?
+                .iter()
+                .find(|d| d.name == table)?,
+        );
         // The columns that are unique on their own: a one-column primary
         // key, UNIQUE constraint or unique index.
         let mut unique: Vec<String> = Vec::new();
