@@ -5150,13 +5150,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
       `'d'::"do.t1233"` works.
       Verify: tests/backlog/test_rp_found_rp1233.py::test_a_dot_in_a_parameter_type_name
       Backlog-ID: RP-1473
-- [ ] **A PL/pgSQL TABLE column of an array type reads as its element.**
-      In `f() returns table (x int[])`, `x := '{1,2}'` is 22P02 (`invalid
-      input syntax for type integer`); PostgreSQL returns `{1,2}`.
-      libpg_query's JSON drops a parameter's `[]`, which `run` puts back
-      only for the parameters a call binds (`Invocation::arg_types`).
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_an_array_table_column
-      Backlog-ID: RP-1474
 - [ ] **A user type named like a built-in in another case is taken for
       it in PL/pgSQL.** `"Date1233"` is fine; an enum `"Date"` is not. In
       `f(x "Date")` the frame is `f(date)`, and `pg_typeof(x)` is `date`

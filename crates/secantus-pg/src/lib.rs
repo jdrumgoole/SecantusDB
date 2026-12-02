@@ -2013,8 +2013,9 @@ pub(crate) fn pk_constraint_name(def: &TableDef) -> String {
 }
 
 /// A call's input arguments spread over every declared parameter position
-/// (a NULL for each OUT one), with the declared types to match, when the
-/// document records modes; otherwise as given.
+/// (a NULL for each OUT or TABLE one), with the declared types to match,
+/// when the document records modes; otherwise as given. The declared types
+/// are what keeps an output's `[]`, which the parsed body drops (RP-1474).
 pub(crate) fn positional_args(
     doc: &Document,
     args: &[Bson],
@@ -2031,14 +2032,15 @@ pub(crate) fn positional_args(
     };
     let modes = strings("param_modes");
     let all_types = strings("all_param_types");
-    if modes.is_empty() || modes.len() != all_types.len() || !modes.iter().any(|m| m == "o") {
+    let output_only = |m: &String| m == "o" || m == "t";
+    if modes.is_empty() || modes.len() != all_types.len() || !modes.iter().any(output_only) {
         return (args.to_vec(), types.to_vec());
     }
     let mut given = args.iter();
     let spread = modes
         .iter()
         .map(|m| {
-            if m == "o" {
+            if output_only(m) {
                 Bson::Null
             } else {
                 given.next().cloned().unwrap_or(Bson::Null)
@@ -65641,6 +65643,26 @@ impl PgWireServerHandlers for HandlerFactory {
                 handler.backend.wake.notified().await;
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod positional_args_tests {
+    use super::positional_args;
+    use bson::{doc, Bson};
+
+    /// A TABLE column, like an OUT parameter, takes a NULL at its position
+    /// and its declared type, `int4[]`, which the parsed body reads as
+    /// `int4` (RP-1474).
+    #[test]
+    fn a_table_column_keeps_its_declared_type() {
+        let d = doc! {
+            "param_modes": ["i", "t", "t"],
+            "all_param_types": ["int4", "int4[]", "text"],
+        };
+        let (args, types) = positional_args(&d, &[Bson::Int32(7)], &["int4".into()]);
+        assert_eq!(args, [Bson::Int32(7), Bson::Null, Bson::Null]);
+        assert_eq!(types, ["int4", "int4[]", "text"]);
     }
 }
 

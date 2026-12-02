@@ -465,9 +465,9 @@ def test_a_dot_in_a_parameter_type_name(conn: psycopg.Connection[Any]) -> None:
     assert got == [("d",)]
 
 
-@pytest.mark.backlog("RP-1474")
+@pytest.mark.backlog_fixed("RP-1474")
 def test_an_array_table_column(conn: psycopg.Connection[Any]) -> None:
-    """`{1,2}` on 15.20; `secantusd-pg` reads the column as its element."""
+    """`{1,2}` on 15.20; `secantusd-pg` read the column as its element."""
     got = _answer(
         conn,
         _function("", "x := '{1,2}'; return next;", "returns table (x int[])"),
