@@ -2024,10 +2024,15 @@ a regression test.
       `pg_description` has 796 of the 892 collation comments, 2
       `pg_extension` comments against 1, and 3228 function comments against
       3229 (15.20 has one more function than 15.19). Which libc locales a
-      fresh server should hold -- the host's, as `initdb` reads them, or a
-      recorded set -- is not settled: probe `pg_import_system_collations` on
-      macOS and Linux first (found while working RP-1144; this was part of
-      RP-1329).
+      fresh server should hold: **decided (Joe, 2026-12-02): the host's,
+      as `initdb` reads them** -- import the host's libc locales the way
+      `pg_import_system_collations` does when the store is created, and
+      persist them in the catalog, so they survive a restart and travel
+      with the store as PostgreSQL's do. Probe
+      `pg_import_system_collations` on macOS and Linux first, to pin what
+      each platform yields; the gap test below names a *recorded* set and
+      must be rewritten to compare against the host's import (found while
+      working RP-1144; this was part of RP-1329).
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
