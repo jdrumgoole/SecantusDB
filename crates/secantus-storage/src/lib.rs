@@ -413,6 +413,12 @@ pub struct UserTransactionHandle {
     /// Planner writes the transaction has made ([`note_planner_write`]),
     /// released when it ends.
     planner_pending: u64,
+    /// The `(db, collection)`s whose index catalog or registry row those
+    /// writes changed, and whether one changed no single collection's
+    /// (`note_planner_write`): its own reads of any other collection's are
+    /// the committed catalog's (see `Storage::txn_shared_gen`).
+    planner_colls: BTreeSet<(String, String)>,
+    planner_reset: bool,
     /// Collections created inside the transaction are held here, not
     /// written to the registry, until it commits (`set_defer_collection_creates`):
     /// `(db, collection) -> options blob`. Only the transaction itself reads
@@ -13741,6 +13747,8 @@ impl Storage {
             doomed: false,
             wrote_registry: false,
             planner_pending: 0,
+            planner_colls: BTreeSet::new(),
+            planner_reset: false,
             defer_creates: false,
             deferred_creates: BTreeMap::new(),
             deferred_placements: BTreeMap::new(),
@@ -18832,6 +18840,20 @@ impl Storage {
         // invalidation names that relation (RP-911); a change of another
         // collection leaves it.
         let Some(gen) = self.planner_shared_gen(&session) else {
+            if self.txn_shared_gen(&session, db, Some(coll)).is_some()
+                && deferred_row(&session, db, coll).is_none()
+            {
+                let changed = index_catalog_changed(db, coll);
+                if let Some((read_at, list)) = catalog_entry(
+                    &self.list_cache.read().unwrap_or_else(|e| e.into_inner()),
+                    db,
+                    coll,
+                ) {
+                    if changed <= *read_at {
+                        return Ok(Arc::clone(list));
+                    }
+                }
+            }
             return self.read_list_indexes(&session, db, coll).map(Arc::new);
         };
         let changed = index_catalog_changed(db, coll);
@@ -18897,6 +18919,25 @@ impl Storage {
     fn with_index_names<R>(&self, db: &str, f: impl FnOnce(&IndexNameIndex) -> R) -> Result<R> {
         let session = self.op_session()?;
         let Some(gen) = self.planner_shared_gen(&session) else {
+            // A transaction with planner writes of its own: the shared map
+            // brought up to date on its session, which re-reads the
+            // collections the change log names since the map was read --
+            // its own among them -- and kept by no one.
+            if self.txn_shared_gen(&session, db, None).is_some() {
+                let now = INDEX_CATALOG_SERIAL.load(Ordering::SeqCst);
+                let shared = self
+                    .index_names
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|idx| idx.db == db)
+                    .cloned();
+                if let Some(idx) = shared {
+                    if let Some(idx) = self.refresh_index_names(idx, now)? {
+                        return Ok(f(&idx));
+                    }
+                }
+            }
             let built = self.build_index_names(&session, db, 0)?;
             return Ok(f(&built));
         };
@@ -20834,6 +20875,46 @@ impl Storage {
         planner_settled()
     }
 
+    /// The committed planner generation, for a read of `(db, coll)` on a
+    /// transaction's session once the transaction has written the planner
+    /// catalog itself (when [`Self::planner_shared_gen`] is `None`): `Some`
+    /// while no planner write but its own has finished or is in flight
+    /// since its snapshot was taken, and it has written neither
+    /// `(db, coll)`'s index catalog or registry row nor one naming no
+    /// collection. Its view of `(db, coll)` is then the committed one, and
+    /// a cached answer read under that generation is its answer, as
+    /// PostgreSQL serves a relation its transaction has not invalidated
+    /// from the shared relation cache. Its own writes are read on its own
+    /// session, and nothing it reads here fills a cache: reading a
+    /// transaction's DDL from storage on every lookup made a block's DDL
+    /// grow with the schema (RP-1765).
+    ///
+    /// With no `coll`, the same for the whole of `db`'s catalog except what
+    /// the transaction wrote, which the caller reads on its session.
+    fn txn_shared_gen(&self, session: &Session, db: &str, coll: Option<&str>) -> Option<u64> {
+        if !std::ptr::eq(session, ACTIVE_TXN_SESSION.with(|c| c.get())) {
+            return None;
+        }
+        let hp = Self::active_handle()?;
+        // SAFETY: see `active_handle`; a shared read.
+        let handle = unsafe { &*hp };
+        let snapshot = handle.planner_gen?;
+        if handle.planner_reset
+            || handle
+                .planner_colls
+                .iter()
+                .any(|(d, c)| d == db && coll.is_some_and(|coll| c == coll))
+        {
+            return None;
+        }
+        // FINISHED before STARTED: a write starting after the first load is
+        // counted by the second.
+        let finished = PLANNER_FINISHED.load(Ordering::SeqCst);
+        let started = PLANNER_STARTED.load(Ordering::SeqCst);
+        (finished == snapshot && started == snapshot + handle.planner_pending)
+            .then_some(snapshot)
+    }
+
     /// [`Self::index_descs`] for a write, read once per catalog generation
     /// while the collection is registered (`planner_shared_gen`). Every
     /// write of the index catalog or the registry moves the generation
@@ -20847,6 +20928,20 @@ impl Storage {
         coll: &str,
     ) -> Result<Arc<Vec<IndexDesc>>> {
         let Some(gen) = self.planner_shared_gen(session) else {
+            if let Some(gen) = self
+                .txn_shared_gen(session, db, Some(coll))
+                .filter(|_| deferred_row(session, db, coll).is_none())
+            {
+                if let Some((g, descs)) = catalog_entry(
+                    &self.desc_cache.read().unwrap_or_else(|e| e.into_inner()),
+                    db,
+                    coll,
+                ) {
+                    if *g == gen {
+                        return Ok(Arc::clone(descs));
+                    }
+                }
+            }
             return Ok(Arc::new(self.index_descs(session, db, coll)?));
         };
         if let Some((g, descs)) = catalog_entry(
@@ -20886,6 +20981,20 @@ impl Storage {
         coll: &str,
     ) -> Result<Option<Arc<Document>>> {
         let Some(gen) = self.planner_shared_gen(session) else {
+            if let Some(gen) = self
+                .txn_shared_gen(session, db, Some(coll))
+                .filter(|_| deferred_row(session, db, coll).is_none())
+            {
+                if let Some((g, opts)) = catalog_entry(
+                    &self.options_cache.read().unwrap_or_else(|e| e.into_inner()),
+                    db,
+                    coll,
+                ) {
+                    if *g == gen {
+                        return Ok(Some(Arc::clone(opts)));
+                    }
+                }
+            }
             return Ok(coll_options(session, db, coll)?.map(Arc::new));
         };
         if let Some((g, opts)) = catalog_entry(
@@ -29241,6 +29350,10 @@ thread_local! {
 fn note_planner_write() {
     note_planner_started();
     note_index_catalog_reset();
+    if let Some(hp) = Storage::active_handle() {
+        // SAFETY: as `note_coll_table_write`.
+        unsafe { (*hp).planner_reset = true };
+    }
 }
 
 /// [`note_planner_write`] of `(db, coll)`'s index catalog or registry row
@@ -29249,6 +29362,10 @@ fn note_planner_write() {
 fn note_planner_write_of(db: &str, coll: &str) {
     note_planner_started();
     note_index_catalog_change(db, coll);
+    if let Some(hp) = Storage::active_handle() {
+        // SAFETY: as `note_coll_table_write`.
+        unsafe { (*hp).planner_colls.insert((db.to_string(), coll.to_string())) };
+    }
 }
 
 fn note_planner_started() {
@@ -29308,7 +29425,7 @@ fn index_catalog_log() -> &'static Mutex<IndexCatalogLog> {
 const INDEX_CATALOG_LOG_MAX: usize = 4096;
 
 /// [`Storage::index_owners`]'s index of one database's index names.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct IndexNameIndex {
     db: String,
     /// The change number it is current to.

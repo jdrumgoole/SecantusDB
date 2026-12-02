@@ -14275,8 +14275,34 @@ impl PgHandler {
     fn type_catalog_docs_raw(&self, collection: &'static str) -> PgWireResult<CatalogDocs> {
         let committed = self.committed_type_catalog_docs(collection)?;
         let overlay = self.pending.types();
-        if overlay.is_empty() {
+        let mine: Vec<(String, Option<Document>)> = overlay
+            .iter()
+            .filter(|((coll, _), _)| *coll == collection)
+            .map(|((_, id), doc)| (id.clone(), doc.clone()))
+            .collect();
+        if mine.is_empty() {
             return Ok(committed);
+        }
+        type Memo = Vec<(&'static str, CatalogDocs, Vec<(String, Option<Document>)>, CatalogDocs)>;
+        thread_local! {
+            /// The collection as this transaction reads it, for the
+            /// committed rows and the transaction's own rows it was made
+            /// from: rebuilding it on each of a statement's reads made a
+            /// block's DDL grow with the catalog (RP-1765: every table's
+            /// row type re-sorted, for each read, once a `CREATE TABLE` in
+            /// the block had noted its own). Holding the committed rows
+            /// keeps their address unique while the memo stands.
+            static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if let Some(hit) = MEMO.with(|m| {
+            m.borrow()
+                .iter()
+                .find(|(c, base, own, _)| {
+                    *c == collection && Arc::ptr_eq(base, &committed) && *own == mine
+                })
+                .map(|e| Arc::clone(&e.3))
+        }) {
+            return Ok(hit);
         }
         let mut by_id: std::collections::BTreeMap<String, Arc<Document>> = committed
             .iter()
@@ -14287,10 +14313,8 @@ impl PgHandler {
                 )
             })
             .collect();
-        for ((coll, id), doc) in overlay.iter() {
-            if *coll != collection {
-                continue;
-            }
+        drop(overlay);
+        for (id, doc) in &mine {
             match doc {
                 Some(d) => {
                     by_id.insert(id.clone(), Arc::new(d.clone()));
@@ -14300,7 +14324,13 @@ impl PgHandler {
                 }
             }
         }
-        Ok(Arc::new(by_id.into_values().collect()))
+        let out: CatalogDocs = Arc::new(by_id.into_values().collect());
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            m.retain(|(c, _, _, _)| *c != collection);
+            m.push((collection, committed, mine, Arc::clone(&out)));
+        });
+        Ok(out)
     }
 
     /// The COMMITTED rows of one type-catalog collection, `_id`-sorted, from
@@ -57237,6 +57267,34 @@ impl PgHandler {
                 return Ok(defs);
             }
         }
+        // Inside a transaction block: the committed catalog every session
+        // reads, as PostgreSQL's catalog snapshot is the latest committed
+        // one, with this transaction's own definitions over it. Every write
+        // a block makes to the catalog notes its definition (or its DROP)
+        // in `pending` (`note_uncommitted`), so the overlay is the whole of
+        // what its own read would add. Decoding the catalog through the
+        // block's transaction for each of a statement's reads instead made
+        // a block's DDL grow with the schema (RP-1765: 37 ms a `CREATE
+        // TABLE` with no other table, 168 ms with 400, in a debug build).
+        if self
+            .catalog_statements
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            if let Some((committed, _, _)) = self.committed_table_defs_at(true) {
+                let pending = self.pending.tables();
+                if pending.is_empty() {
+                    return Ok(committed);
+                }
+                let mut defs: Vec<Arc<TableDef>> = committed
+                    .iter()
+                    .filter(|d| !pending.contains_key(&d.name))
+                    .cloned()
+                    .collect();
+                defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
+                return Ok(Arc::new(defs));
+            }
+        }
         let raw = self
             .storage
             .find_matching(self.db(), CATALOG_COLLECTION, &Document::new())
@@ -57301,6 +57359,19 @@ impl PgHandler {
     fn committed_table_defs_indexed(
         &self,
     ) -> Option<(TableDefs, Option<Arc<TableIds>>, Arc<SpecialTables>)> {
+        self.committed_table_defs_at(false)
+    }
+
+    /// [`Self::committed_table_defs_indexed`]; with `any_session`, also for
+    /// a session whose transaction has catalog writes of its own, which then
+    /// lays them over what this returns. What this returns is the committed
+    /// catalog whichever session asks: every read below runs outside the
+    /// user transaction, and the key log it patches from counts a change
+    /// only once it has committed (`catalog_doc_changes_since`).
+    fn committed_table_defs_at(
+        &self,
+        any_session: bool,
+    ) -> Option<(TableDefs, Option<Arc<TableIds>>, Arc<SpecialTables>)> {
         /// One catalog version's definitions, each one's stored bytes, the
         /// index of their `_id`s, and the catalog key log's position the
         /// read is current to.
@@ -57314,7 +57385,7 @@ impl PgHandler {
         }
         type Cache = Mutex<HashMap<(usize, String), Entry>>;
         static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-        if !self.catalog_untouched() {
+        if !any_session && !self.catalog_untouched() {
             return None;
         }
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
