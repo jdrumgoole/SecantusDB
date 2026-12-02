@@ -2555,24 +2555,25 @@ a regression test.
       Backlog-ID: RP-1599
 
 - [ ] **A LEFT JOIN that probes its nullable side's primary key is
-      unpriced beside another ON clause, an `IS NULL` test, an ORDER BY
-      or a LIMIT, on an expression key, and through a Memoize.** RP-1317
+      unpriced beside another ON clause, an `IS NULL` test or a LIMIT, on
+      an expression key, and through a Memoize.** RP-1317
       draws the `Nested Loop Left Join` into `k_pkey` for one column
       equality. With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a
       private PostgreSQL 15.20 cluster draws the same loop, `Index Cond:
       (a = e.a)`, where this server prints every cost zero: `on e.a = k.a
       and k.b <> e.b` (the scan's `Filter: (b <> e.b)`), `and e.b = k.b`
       (`Filter: (e.b = b)`), `on e.a + 1 = k.a` (`Index Cond: (a = (e.a +
-      1))`), `and k.b is null` in the WHERE (the loop's `Filter`),
-      `order by e.a` (a Sort over it) and `limit 1`. `m left join big on
+      1))`), `and k.b is null` in the WHERE (the loop's `Filter`) and
+      `limit 1`. `m left join big on
       m.a = big.a` (1000 rows of ten keys, a 20,000-row primary key) is
       there the loop into a Memoize, `Cache Mode: logical`.
       `hash_join_of_with` takes a parameterized loop only with no further
       clause, join filter or expression key, and `unique_key_other_paths`
       answers none for a memoized one; which step declines the `IS NULL`
-      test, the Sort and the Limit is not yet known. Found while working
-      RP-1317.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
+      test and the Limit is not yet known. `order by e.a`, a Sort over
+      the loop, is priced since RP-1119's second part. Found while
+      working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
       Backlog-ID: RP-1615
 
 - [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
@@ -3147,36 +3148,37 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
       Backlog-ID: RP-1762
 
-- [ ] **A Sort of an ORDER BY on a join key over a two-table join is
-      unpriced.** With no LIMIT, `e`, `k` analysed (1000 rows, `k.a` the
-      primary key), PostgreSQL 15.20 prices the Sort as `cost_sort` over
-      the join's cheapest path: `explain select e.b, k.b from e join k on
-      e.a = k.a order by k.a` is `Sort (cost=94.97..97.47 rows=1000
-      width=10)` over the Hash Join (cost=27.50..45.14, width 10 with `k.a`
-      a resjunk column). Here every node is `cost=0.00..0.00 rows=0
-      width=0`, `order by e.a` and a LEFT join's key too:
-      `narrow_sort_column` declines a join key because a merge join yields
-      that order, and the model does not weigh `pathkeys`. The faithful
-      fix is `create_ordered_paths`: the cheapest total path sorted against
-      the cheapest path already in the key's class order, keeping the
-      cheaper (`add_path`'s 1.01 fuzz). Those keyed paths are the merges
-      `hash_join_of` builds (both sides sorted, when no key is indexed)
-      and, over a unique indexed key, `unique_key_other_paths`' `JoinRel`
-      (`cheapest_keyed_on(CLASS)`), neither of which `hash_join_of`
-      returns today beside its pick. A LEFT join's merge paths are keyed
-      only with the preserved side outer (`build_join_pathkeys` gives a
-      JOIN_RIGHT none), so `order by k.a` over `e left join k` is always a
-      Sort. Since RP-1119's first part, an ORDER BY on any other column
-      is priced on the narrow path, over joined rows (an alias, an
-      ordinal, a comma join) and over the Nested Loop a WHERE constant
-      leaves. Since RP-1131 an ORDER BY of the one clause's key over a
-      join whose cheapest path is the merge already in that order prints
-      the merge alone (`joined_merge_order_select`); one whose cheapest
-      path is a hash join stays unpriced, on an expression key too (`e
-      join e e2 on e.a + 1 = e2.a order by e2.a` is 15.20's `Sort
-      (cost=107.33..109.83 rows=1000 width=14)` over the Hash Join). Found
-      while working RP-1056.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key over a join prices its sort]
+- [ ] **A join ordered by its key is unpriced where a path already in the
+      key's order is the plan without being the join's cheapest, and in a
+      descending order.** With `e`, `k`, `f` analysed (`f`: 500 rows, no
+      index; `k.a` the primary key), PostgreSQL 15.20 plans `explain
+      select k.b, f.b from k join f on k.a = f.a order by k.a` as the
+      Merge Join (cost=30.69..60.94) over `k_pkey` and a Sort of `f`: the
+      join's cheapest path is the Hash Join (27.50..36.81), but
+      `create_ordered_paths` keeps the merge, already in the key's order,
+      over the Sort of the hash join (59.23..60.48). Here the Sort is
+      printed unpriced. Ordered by `k.a desc` the plan is that Sort
+      (`Sort Key: k.a DESC`, cost=59.23..60.48), unpriced here too: the
+      merges in a descending order read each input from its other end
+      (`select_outer_pathkeys_for_merge` adopts the query's pathkeys; a
+      backward index scan), which `hash_join_of_with` and
+      `unique_key_other_paths` do not cost. Also unpriced: a LEFT join
+      whose preserved side's keyed merge is that plan (`k left join k3 on
+      k.a = k3.a order by k.a`, 15.20's Merge Left Join cost=5.60..52.60),
+      a join on a second clause (`on e.a = k.a and e.b = k.b order by
+      k.a`, its Sort cost=53.57..53.82), a key with an index that is not
+      unique, and a nested loop whose outer is read through an index. Since
+      RP-1119's second part, a join ordered by a key of its one clause --
+      on the narrow path or over joined rows, inner or LEFT, an alias, an
+      ordinal, a comma join, a column beside an expression key -- prices
+      the Sort over the cheapest path where no path in the key's order
+      (`KeyedPaths::keyed`) comes within the 1.01 fuzz, and prints the
+      cheapest path alone where it is a merge in that order. The faithful
+      fix draws the keyed path's plan where it wins (`key_order_of` returns
+      `Unpriced` there): the merge `unique_key_other_paths`' `JoinRel`
+      finds with `cheapest_keyed_on(CLASS)`, or the cheaper of
+      `hash_join_of_with`'s merges. Found while working RP-1056.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
 
 - [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a

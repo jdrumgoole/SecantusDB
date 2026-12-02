@@ -50462,6 +50462,8 @@ impl PgHandler {
                 // An ORDER BY a merge join that is the join's cheapest path
                 // already yields is no Sort at all (RP-1131): the Sort is
                 // lifted off as for RP-1119, and not put back.
+                // On the narrow path, the same for a join key's order
+                // (RP-1119).
                 // An ORDER BY whose one column a WHERE constant fixes is
                 // no Sort either (RP-1172): its pathkey is redundant, so the
                 // Sort is lifted off and the join priced as it is without
@@ -50471,6 +50473,10 @@ impl PgHandler {
                 // is the merge join in that order.
                 let mut merge_ordered: Option<&str> = None;
                 let mut class_sort_key: Option<String> = None;
+                // The Sort Key of an inner join ordered by its key, where
+                // the class's first member in the target list is another
+                // column (RP-1119's find).
+                let mut member_sort_key: Option<String> = None;
                 // The Limit lifted off the join, its offset and count.
                 let limited = match inner.as_ref() {
                     Statement::Select(sel) if limit_lifted.is_some() => {
@@ -50517,6 +50523,11 @@ impl PgHandler {
                             && tree.children.len() == 1 =>
                     {
                         order_redundant |= self.narrow_order_redundant(sel);
+                        // A join key's order the join's cheapest path, a
+                        // merge, already yields (RP-1119): no Sort.
+                        if joined_sort.is_none() && self.narrow_order_merged(sel) {
+                            merge_ordered = Some("");
+                        }
                         let mut shell = std::mem::replace(&mut tree, explain::PlanNode::new(""));
                         tree = shell.children.pop().expect("one child");
                         Some(shell)
@@ -50870,6 +50881,17 @@ impl PgHandler {
                 }
                 if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order && !order_redundant)
                 {
+                    if let (Statement::Select(sel), Some([key])) =
+                        (stmt, options.sort_keys.as_deref())
+                    {
+                        if let Some((ordered, member)) = self.join_key_sort_member(sel) {
+                            if let Some(rest) = key.strip_prefix(ordered.as_str()) {
+                                if rest.is_empty() || rest.starts_with(' ') {
+                                    member_sort_key = Some(format!("{member}{rest}"));
+                                }
+                            }
+                        }
+                    }
                     if let Some(join) = tree.estimate.filter(|_| merge_ordered.is_none()) {
                         let (startup, total) =
                             secantus_pgplan::joincost::cost_sort(join.1, join.2, join.3, None);
@@ -51899,7 +51921,7 @@ impl PgHandler {
                 // A class-constant join's Sort is on its class's member of
                 // the target list (RP-1320).
                 let mut verbose_join = options.verbose_join.clone();
-                match class_sort_key.map(|key| vec![key]) {
+                match class_sort_key.or(member_sort_key).map(|key| vec![key]) {
                     Some(keys) => {
                         if let Some(v) = &mut verbose_join {
                             v.sort_keys.clone_from(&keys);
