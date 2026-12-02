@@ -911,19 +911,19 @@ impl PgHandler {
                     // an expression's computed over the row.
                     let (mut names, mut values) = (Vec::new(), Vec::new());
                     for (n, _) in ordered_key(&level) {
-                        let value = if n.starts_with('(') {
+                        // Each value by its type's output function (RP-1438).
+                        values.push(if n.starts_with('(') {
                             let expr = secantus_pgplan::plan_check_expression(&n, def)
                                 .map_err(|e| Self::err(&e))?;
-                            secantus_pgplan::apply_row_expr(&expr, row)
-                                .map_err(|e| Self::err(&e))?
+                            let v = secantus_pgplan::apply_row_expr(&expr, row)
+                                .map_err(|e| Self::err(&e))?;
+                            crate::detail_value_text(None, Some(&v))
                         } else {
-                            def.column(&n)
-                                .and_then(|c| row.get(c.field()).cloned())
-                                .unwrap_or(Bson::Null)
-                        };
-                        values.push(match value {
-                            Bson::Null => "null".to_string(),
-                            v => secantus_pgplan::value_text(&v),
+                            let column = def.column(&n);
+                            crate::detail_value_text(
+                                column,
+                                column.and_then(|c| row.get(c.field())),
+                            )
                         });
                         names.push(if n.starts_with('(') {
                             // Pretty-printed: no parentheses of its own.
@@ -1047,13 +1047,15 @@ impl PgHandler {
                         }
                     };
                     if taken[slot].2.contains(&key) {
-                        // As written: a `bpchar` is compared trimmed.
+                        // As written: a `bpchar` is compared trimmed. Each by
+                        // its type's output function (RP-1438).
                         let text: Vec<String> = columns
                             .iter()
                             .zip(&key)
                             .map(|(c, k)| {
-                                let v = def.column(c).and_then(|col| row.get(col.field()));
-                                secantus_pgplan::value_text(v.unwrap_or(k))
+                                let column = def.column(c);
+                                let v = column.and_then(|col| row.get(col.field()));
+                                crate::detail_value_text(column, Some(v.unwrap_or(k)))
                             })
                             .collect();
                         return Err(Self::constraint_error(
