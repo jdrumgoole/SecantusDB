@@ -190,16 +190,23 @@ pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage
     // Opening can rebuild an outdated index (`rebuild_outdated_indexes`); one
     // this server rebuilds keeps PostgreSQL's BinData order. Scoped, because
     // the opening thread may be a caller's (an embedded server's Python).
-    secantus_core::order::with_bindata_order(secantus_core::order::BinDataOrder::Bytes, || {
-        Storage::open_with_options(
-            home,
-            &StorageOptions {
-                wt_config: Some(config),
-                sql_rows: true,
-                ..StorageOptions::default()
-            },
-        )
-    })
+    let storage = secantus_core::order::with_bindata_order(
+        secantus_core::order::BinDataOrder::Bytes,
+        || {
+            Storage::open_with_options(
+                home,
+                &StorageOptions {
+                    wt_config: Some(config),
+                    sql_rows: true,
+                    ..StorageOptions::default()
+                },
+            )
+        },
+    )?;
+    // The host's libc collations, imported when the store was created
+    // (RP-1546).
+    crate::system_collations::install(&storage)?;
+    Ok(storage)
 }
 
 /// How long `stop` waits for live connection tasks to finish before giving up

@@ -203,6 +203,28 @@ pub(crate) fn class_rows(def: &TableDef, namespace_oid: impl Fn(&str) -> i64) ->
 /// `tools/probes/pg15_system_catalog_dump.py`), by oid. The planner sizes a
 /// catalog from them (RP-314).
 pub(crate) fn initdb_class_size(oid: i64) -> Option<(i32, f64, i32)> {
+    let (pages, tuples, allvisible) = recorded_class_size(oid)?;
+    // `initdb`'s VACUUM counted the rows it had made, and two catalogs'
+    // rows depend on the host (RP-1546): `pg_collation` holds the locales
+    // `pg_import_system_collations` found, and `pg_description` the ICU
+    // comments. Their `reltuples` is what this server made of them, not
+    // the reference cluster's count. (Their heaps' pages stay recorded:
+    // the heap model is the reference's, RP-1546's follow-on.)
+    let tuples = match oid {
+        // `default`, `C`, `POSIX`, `ucs_basic`, then the imports and ICU.
+        3456 => {
+            (4 + secantus_pgplan::collation::system_libc_collations().len()
+                + secantus_pgplan::collation::icu_collations().count()) as f64
+        }
+        // The reference cluster's ICU comments out (892 collation comments,
+        // 3 of them on `default`, `C` and `POSIX`), this server's in.
+        2609 => tuples - 889.0 + crate::system_catalogs::icu_collation_comment_count() as f64,
+        _ => tuples,
+    };
+    Some((pages, tuples, allvisible))
+}
+
+fn recorded_class_size(oid: i64) -> Option<(i32, f64, i32)> {
     static SIZES: std::sync::OnceLock<std::collections::HashMap<i64, (i32, f64, i32)>> =
         std::sync::OnceLock::new();
     SIZES

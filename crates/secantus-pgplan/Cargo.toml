@@ -26,6 +26,10 @@ fancy-regex = "0.20"
 # silently wrongly, which is the divergence shape this project refuses.
 unicode-normalization = "0.1"
 
+# `strxfrm_l` / `newlocale`: a libc collation orders as the host's C
+# library orders it (RP-1546), as PostgreSQL's `strcoll_l` does.
+libc = "0.2"
+
 bson = "2"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 # The IANA tz database, for `timestamptz`: PostgreSQL interprets a zone-less

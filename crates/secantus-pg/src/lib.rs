@@ -141,6 +141,7 @@ mod statistic;
 mod stream_join;
 mod subscriptions;
 mod system_catalogs;
+mod system_collations;
 mod table_locks;
 mod tidbitmap;
 mod tls;
@@ -26218,8 +26219,7 @@ impl PgHandler {
                         d.insert(
                             f("collation_schema"),
                             collation.map_or(Bson::Null, |n| {
-                                let builtin = matches!(n, "C" | "POSIX" | "ucs_basic" | "default")
-                                    || n.ends_with("-x-icu");
+                                let builtin = Self::builtin_collation(n);
                                 Bson::String(if builtin { "pg_catalog" } else { "public" }.into())
                             }),
                         );

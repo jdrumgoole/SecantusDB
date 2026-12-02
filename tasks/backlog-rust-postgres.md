@@ -122,15 +122,11 @@ one beside it.
   table refuses reads and writes with PostgreSQL's own `55000` for a
   handler-less wrapper; `postgres_fdw` / `file_fdw` are contrib modules this
   server does not ship.
-- **Scope decision — libc collations: SUPERSEDED (Joe, 2026-12-02).** It
-  read: only `C` / `POSIX` exist here (`COLLATE "en_US"` is 42704), since
-  which libc locales a server offers is the host's list. Joe has since
-  decided the other way: a new store imports the host's locales as
-  `initdb` does (`pg_import_system_collations`), and that is open work,
-  RP-1546. Until it lands the old behaviour stands. A libc collation
-  should then order through the host's own `strcoll_l`, which is in
-  reach, not through ICU as `CREATE COLLATION (provider = libc)` does
-  today (`libc_to_icu`).
+- **Scope decision — libc collations (Joe, 2026-12-02)**: a new store
+  imports the host's locales as `initdb` does
+  (`pg_import_system_collations`), once, and orders them through the
+  host's `strxfrm_l`. (It superseded an earlier decision that only `C` /
+  `POSIX` exist here.) What still diverges is RP-1546.
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -2017,52 +2013,29 @@ a regression test.
       while working RP-1323.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
       Backlog-ID: RP-1537
-- [ ] **A fresh server's `pg_collation` and `pg_description` hold fewer
-      rows than its `pg_class` records.** `pg_collation` holds 911 rows
-      where `pg_class.reltuples` says 1283, and `pg_description` 5137 where
-      it says 5232; a fresh PostgreSQL 15.20 cluster (private, 2026-11-30)
-      holds 1283 and 5233, with the same `reltuples`. A first database-wide
-      ANALYZE so finds both catalogs changed. `initdb` takes the missing
-      collations from the operating system (`pg_import_system_collations`):
-      375 libc ones there, 3 here, the 907 ICU ones on both sides.
-      `pg_description` has 796 of the 892 collation comments, 2
-      `pg_extension` comments against 1, and 3228 function comments against
-      3229 (15.20 has one more function than 15.19). Which libc locales a
-      fresh server should hold -- the host's, as `initdb` reads them, or a
-      recorded set -- is not settled: probe `pg_import_system_collations` on
-      macOS and Linux first (found while working RP-1144; this was part of
-      RP-1329).
-      **Measured on Linux (2026-12-02, Ubuntu 24.04 / WSL2, private
-      PostgreSQL 15.20 `initdb --locale=en_US.UTF-8` on a host whose
-      `locale -a` is `C`, `C.utf8`, `POSIX`, `en_US.utf8`):** `pg_collation`
-      holds 6 libc rows -- `C` 950, `POSIX` 951, `ucs_basic` **12340**,
-      `C.utf8` 12341, `en_US.utf8` 12342, `en_US` 12343 (the alias, made
-      after every `locale -a` name) -- and 852 ICU rows, oids 12344 to
-      13195 (Ubuntu's ICU). `collversion` is `2.39` (glibc's version) for
-      the two `en_US` rows and NULL for the C ones. A fresh `secantusd-pg`
-      of `0fc38048a` on the same host holds 3 libc rows (`ucs_basic` as
-      **962**, which is PostgreSQL 16's fixed oid, not 15's) and the
-      recorded 907 ICU rows at 12713 to 13619, and its `pg_collation` has
-      no `collversion` column at all.
-      **What the faithful build is** (`collationcmds.c`
-      `pg_import_system_collations`, read in 15.20's source): run
-      `locale -a`; skip a name that is not ASCII, whose encoding
-      (`pg_get_encoding_from_locale`: `nl_langinfo(CODESET)` under that
-      locale, through `chklocale.c`'s `encoding_match_list`) is unknown or
-      client-only, or that is SQL_ASCII; create a libc collation of each
-      remaining name (quietly skipping one that exists), then sort the
-      encoding-stripped aliases (`normalize_libc_locale_name`:
-      `en_US.utf8` -> `en_US`) by locale name and add each that does not
-      clash. `ucs_basic` is 12340 and the imports take the next oids, so
-      **the ICU rows' oids start after the libc ones and move with the
-      host** (12713 = 12341 + the Mac's 372). `collversion` is
-      `gnu_get_libc_version()` on glibc, NULL for `C` / `POSIX` / `C.*`,
-      and NULL off glibc. `pg_collation` is per database: `initdb` imports
-      into `template1`, and `CREATE DATABASE` copies it, so the import
-      runs once when the store is created and is persisted there, never
-      re-read from the host at start. libc collations still ORDER through
-      ICU here (`libc_to_icu`), which is a separate gap.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
+- [ ] **The ICU collations, and every later `initdb` object, keep the
+      reference cluster's oids whatever the host's locales.** A fresh
+      server now imports the host's libc locales as `initdb` does
+      (`pg_import_system_collations`, persisted in the store when it is
+      created, never re-read), at oids 12341 up after `ucs_basic` 12340,
+      with glibc's `collversion`. But `initdb` makes the ICU collations
+      after those imports, and `information_schema`, the snowball
+      dictionaries and `plpgsql` after the ICU ones, so on PostgreSQL
+      every oid from 12341 up moves with the host's locale count:
+      PostgreSQL 15.20 on Ubuntu 24.04 (4 locales, 2026-12-02) has
+      `und-x-icu` 12344 and `information_schema` 13255; this server keeps
+      the macOS reference's 12713 and 13679 everywhere, and places
+      imports past the reference's 372 slots at 15000 up. Every recorded
+      file keyed by those oids (`pg_icu_collations.tsv`, the catalog rows,
+      heaps, indexes and statistics) would be renumbered per host, the
+      heap model of `pg_collation` and `pg_description` rebuilt from the
+      rows actually made (their `relpages` and ctids stay the
+      reference's; `reltuples` is now counted), and the ICU list read
+      from the ICU the server links rather than the reference's 907.
+      libc collations order through `strxfrm_l` now; a user's `CREATE
+      COLLATION ... (provider = libc)` still orders through ICU
+      (`libc_to_icu`).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_the_icu_collations_follow_the_hosts_libc_imports
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the
