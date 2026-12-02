@@ -3590,9 +3590,9 @@ a regression test.
       `expr_qual` compares only integers, strings, floats and numerics,
       where it needs `unknown_operand_type` and the operator's
       restriction estimator, `eqsel` / `scalarltsel` here).
-      (The regex estimates this item was first about are done; a regex
-      whose NFA is past the port's size caps still prints zeros, which is
-      RP-1305.) Measured on a private 15.20 cluster.
+      (The regex estimates this item was first about are done, for every
+      regex PostgreSQL compiles: since RP-1305's space budget the NFA port
+      has no size caps of its own.) Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of numeric arithmetic compared with a constant]
       Backlog-ID: RP-423
 - [ ] **EXPLAIN prints a tsquery constant as written, not as its
@@ -5240,24 +5240,33 @@ Measured on PostgreSQL 15.20 (the shared reference on port 5415, upgraded
 from 15.19): every statement is VALUES-only. The gap tests are in
 `tests/backlog/test_rp_found_rp423.py`.
 
-- [ ] **A regex too complex for PostgreSQL to compile is accepted.**
-      `select 'a' ~ '^(?:a{255}){255}'` and the same regex in
+- [ ] **A regex whose NFA walks recurse past `max_stack_depth` is
+      accepted.** `select 'a' ~ '^(?:a{255}){255}'` and the same regex in
       `regexp_replace` are 2201B "invalid regular expression: regular
-      expression is too complex" on PostgreSQL 15.20 (`REG_ETOOBIG`: the
-      NFA's state and arc batches outgrow `REG_MAX_COMPILE_SPACE`, 500,000
-      states' and arcs' worth, as `newstate` / `allocarc` count them in
-      `v->spaceused`); `(?:a{100}){100}` compiles. Here the first two
-      run. `regcomp.rs` checks a regex without building its NFA; the NFA
-      port `regnfa.rs` (RP-423) builds one for the prefix, capped at
-      20,000 states and 1,000,000 arcs (`MAX_STATES`, `MAX_ARCS`, counting
-      every one made, as freed ones are not reused), without PostgreSQL's
-      batch accounting. So a regex past a cap that PostgreSQL compiles
-      also has no estimate here: EXPLAIN prints zeros. Only generated
-      regexes of nested, repeated constraint groups have been seen to
-      reach one (219 of 1,316 that 15.20 compiled, 2026-11-30). The fix counts
-      the batches `newstate` and `allocarc` allocate (their doubling
-      sizes, `STATEBATCHSIZE` / `ARCBATCHSIZE`) while `regcomp` builds the
-      NFA, and refuses where PostgreSQL does.
+      expression is too complex" on PostgreSQL 15.20; here they run. It is
+      not the space budget (`REG_MAX_COMPILE_SPACE` is ported since
+      2026-12-02 and refuses where 15.20 does, to the byte): it is
+      `STACK_TOO_DEEP`, which `duptraverse`, `deltraverse`,
+      `markreachable`, `markcanreach`, `emptyreachable`,
+      `findconstraintloop`, `clonesuccessorstates` and the other recursive
+      walks of `regc_nfa.c` ask, and which answers `REG_ETOOBIG` once the
+      C stack is deeper than `max_stack_depth`. Measured on 15.20
+      (Homebrew, arm64): `(?:a{255}){168}` compiles and `{169}` does not
+      at the default 2MB; at 1MB `{85}` is refused; at 4MB and 7MB `{255}`
+      compiles -- about 48.5 bytes of stack per state of the chain the
+      copy walks. The port walks iteratively, and gives up modelling (no
+      error) only where `clonesuccessorstates` nests past 500
+      (`MAX_CLONE_DEPTH`).
+      **Decision needed (2026-12-02):** the refusal depends on the C
+      frames of the build that compiled PostgreSQL, so any model stands
+      in for it. Options, most faithful first: (1) count each recursive
+      walk's depth as `regc_nfa.c` recurses, charge each frame the bytes
+      measured on 15.20 per function, and refuse against the session's
+      `max_stack_depth` less what the statement already uses -- refuses
+      where this build does, and moves with the GUC; (2) one measured
+      bytes-per-state constant for every walk; (3) leave it accepted.
+      Recommended: (1); the walks are already ported and need only the
+      depth count, and `MAX_CLONE_DEPTH` would become the same check.
       Verify: tests/backlog/test_rp_found_rp423.py::test_a_regex_too_complex_to_compile
       Backlog-ID: RP-1305
 

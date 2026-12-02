@@ -8,11 +8,12 @@
 //! regex: the engines (`pg_regex`, `secantus-core`'s `$regex`) still run
 //! it; before this, a regex they could not compile was 22P02 with the
 //! `regex` crate's message, and one they read differently (`a{2,1}`)
-//! matched nothing. [`regprefix`] also builds the regex's NFA as
-//! `parseqatom`, `repeat`, `bracket` and `processlacon` build it, over
-//! [`crate::regnfa`]'s port of `regc_nfa.c` and [`crate::regcolor`]'s of
-//! `regc_color.c`, for the fixed prefix the planner's estimate reads
-//! (RP-423).
+//! matched nothing. Both build the regex's NFA as `parseqatom`, `repeat`,
+//! `bracket` and `processlacon` build it, over [`crate::regnfa`]'s port
+//! of `regc_nfa.c` and [`crate::regcolor`]'s of `regc_color.c`:
+//! [`regcomp`] for `REG_ETOOBIG`, an NFA past `REG_MAX_COMPILE_SPACE`
+//! (RP-1305), and [`regprefix`] for the fixed prefix the planner's
+//! estimate reads (RP-423).
 
 use crate::regcolor::{Cvec, CLASSES};
 use crate::regnfa::{self, Color, Nfa, Prefix, S};
@@ -91,6 +92,8 @@ pub(crate) enum RegError {
     Assert,
     InvArg,
     BadOpt,
+    ETooBig,
+    Cancel,
 }
 
 impl RegError {
@@ -111,6 +114,8 @@ impl RegError {
             RegError::Assert => "\"can't happen\" -- you found a bug",
             RegError::InvArg => "invalid argument to regex function",
             RegError::BadOpt => "invalid embedded option",
+            RegError::ETooBig => "regular expression is too complex",
+            RegError::Cancel => "operation cancelled",
         }
     }
 }
@@ -118,8 +123,61 @@ impl RegError {
 /// `RE_compile_and_cache`'s error: 2201B, "invalid regular expression: "
 /// and `pg_regerror`'s text.
 pub(crate) fn check(pattern: &str, cflags: u32) -> Result<()> {
-    regcomp(pattern, cflags)
-        .map_err(|e| Error::InvalidRegex(format!("invalid regular expression: {}", e.text())))
+    cached_regcomp(pattern, cflags).map_err(|e| {
+        // `CHECK_FOR_INTERRUPTS` before the error, so a compile a cancel
+        // cut short (`REG_CANCEL`) is the cancel's error.
+        if let Err(cancel) = crate::cancel::check() {
+            return cancel;
+        }
+        Error::InvalidRegex(format!("invalid regular expression: {}", e.text()))
+    })
+}
+
+/// `MAX_CACHED_RES`: how many regexes `RE_compile_and_cache` keeps
+/// compiled.
+const MAX_CACHED_RES: usize = 32;
+
+/// One `re_array` entry: the regex, its flags, and `pg_regcomp`'s answer.
+type CachedRe = (String, u32, std::result::Result<(), RegError>);
+
+thread_local! {
+    /// `re_array`: the regexes compiled lately, the most recent first,
+    /// with what `pg_regcomp` answered for each. A regex in it is not
+    /// compiled again: building its NFA (RP-1305) costs as much as it does
+    /// PostgreSQL, and a regex is checked for each row it is applied to.
+    static RE_CACHE: std::cell::RefCell<Vec<CachedRe>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `RE_compile_and_cache`: [`regcomp`]'s answer, from the cache when the
+/// regex was compiled lately (moved to the front, as PostgreSQL moves it),
+/// else compiled and put at the front, the oldest dropped past
+/// [`MAX_CACHED_RES`]. Unlike PostgreSQL, which caches only a regex it
+/// compiled, a refusal is cached too: it is the same refusal each time.
+fn cached_regcomp(pattern: &str, cflags: u32) -> std::result::Result<(), RegError> {
+    let hit = RE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let at = c
+            .iter()
+            .position(|(p, f, _)| *f == cflags && p == pattern)?;
+        let entry = c.remove(at);
+        let answer = entry.2;
+        c.insert(0, entry);
+        Some(answer)
+    });
+    if let Some(answer) = hit {
+        return answer;
+    }
+    let answer = regcomp(pattern, cflags);
+    if answer == Err(RegError::Cancel) {
+        return answer;
+    }
+    RE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.truncate(MAX_CACHED_RES - 1);
+        c.insert(0, (pattern.to_string(), cflags, answer));
+    });
+    answer
 }
 
 /// The compile flags `parse_re_flags` reads from a regex function's
@@ -180,10 +238,35 @@ pub(crate) fn regcomp(pattern: &str, cflags: u32) -> std::result::Result<(), Reg
     if cflags & EXTENDED == 0 && cflags & ADVF != 0 {
         return Err(RegError::InvArg);
     }
-    let mut v = Vars::new(pattern, cflags, true, Nfa::disabled());
+    let mut v = Vars::new(pattern, cflags, true, Nfa::new());
     v.lexstart();
     if v.err.is_none() {
-        v.parse(Stop::Eos, false, 0, 0);
+        if v.cflags & (NLSTOP | NLANCH) != 0 {
+            // Newline's own color.
+            v.nlcolor = v.nfa.unique_color('\n');
+        }
+        let (init, fin) = (v.nfa.init, v.nfa.final_);
+        let top = v.parse(Stop::Eos, false, init, fin);
+        if v.err.is_none() && (v.nfa.toobig || v.nfa.cancelled) {
+            v.error(RegError::ETooBig);
+        }
+        if v.err.is_none() {
+            // What `pg_regcomp` allocates after parsing, in its order
+            // (RP-1305): `nfatree`'s copy of each subexpression, optimised
+            // beside the NFA parsed -- the whole regex's here, as every
+            // other node's is a part of it -- then each LACON's, then the
+            // parsed NFA's own `optimize` and `makesearch`.
+            v.nfa.specialcolors();
+            let (begin, end) = (v.tree[top].begin, v.tree[top].end);
+            v.nfa.nfanode_space(begin, end, false);
+            for (begin, end, behind) in std::mem::take(&mut v.lacons) {
+                v.nfa.nfanode_space(begin, end, behind);
+            }
+            v.nfa.search_space();
+            if v.nfa.toobig || v.nfa.cancelled {
+                v.error(RegError::ETooBig);
+            }
+        }
     }
     match v.err {
         Some(e) => Err(e),
@@ -314,8 +397,7 @@ struct Vars {
     /// Each closed capturing group's subexpression (`v->subs`), by
     /// number.
     subs: Vec<Option<usize>>,
-    /// The NFA being built; a disabled one when the regex is only
-    /// checked.
+    /// The NFA being built.
     nfa: Nfa,
     /// The subexpressions (`struct subre`), as far as the NFA's shape
     /// depends on them.
@@ -326,6 +408,9 @@ struct Vars {
     nlcolor: Color,
     /// LACONs so far.
     nlacons: Color,
+    /// Each LACON's sub-NFA, its begin and end states, and whether it
+    /// looks behind (`v->lacons`).
+    lacons: Vec<(S, S, bool)>,
     /// The state holding the word characters' arcs (`v->wordchrs`), once
     /// a word boundary has needed them.
     wordchrs: Option<S>,
@@ -348,6 +433,7 @@ impl Vars {
             c_ctype,
             nlcolor: 0,
             nlacons: 0,
+            lacons: Vec::new(),
             wordchrs: None,
         }
     }
@@ -507,11 +593,18 @@ impl Vars {
         self.at(0) == Some(c)
     }
 
-    /// `ERR`: the first error stands, and the token stream ends.
+    /// `ERR`: the first error stands, and the token stream ends. A batch
+    /// the NFA was refused came first (`NERR(REG_ETOOBIG)`).
     fn error(&mut self, e: RegError) {
         self.nexttype = Tok::Eos;
         if self.err.is_none() {
-            self.err = Some(e);
+            self.err = Some(if self.nfa.cancelled {
+                RegError::Cancel
+            } else if self.nfa.toobig {
+                RegError::ETooBig
+            } else {
+                e
+            });
         }
     }
 
@@ -668,6 +761,9 @@ impl Vars {
     /// `next`: lex one token into `nexttype`.
     fn next(&mut self) -> bool {
         loop {
+            if self.err.is_none() && (self.nfa.toobig || self.nfa.cancelled) {
+                self.error(RegError::ETooBig);
+            }
             if self.err.is_some() {
                 return false;
             }
@@ -1680,6 +1776,8 @@ impl Vars {
             return;
         }
         self.nlacons += 1;
+        let behind = matches!(latype, Latype::BehindPos | Latype::BehindNeg);
+        self.lacons.push((begin, end, behind));
         let n = self.nlacons;
         self.nfa.newarc(regnfa::LACON, n, lp, rp);
     }

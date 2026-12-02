@@ -36,26 +36,100 @@ pub(crate) const DOLLAR: u8 = b'$';
 /// An arc that matches nothing (`CANTMATCH`).
 const CANTMATCH: u8 = b'x';
 
-/// The most states the model builds before it gives up (`REG_ETOOBIG`
-/// in spirit): a regex this large is left unmodelled.
-const MAX_STATES: usize = 20_000;
+/// `sizeof(struct state)` and `sizeof(struct arc)` on an LP64 build
+/// (`regguts.h`): an `int`, a `char` and two `int`s then five pointers;
+/// an `int` and a `short` (`color`) then eight pointers.
+const STATE_SIZE: usize = 56;
+const ARC_SIZE: usize = 72;
+/// `offsetof(struct statebatch, s)` and `offsetof(struct arcbatch, a)`:
+/// a chain link and a `size_t`.
+const BATCH_HEADER: usize = 16;
+/// `FIRSTSBSIZE` / `MAXSBSIZE` and `FIRSTABSIZE` / `MAXABSIZE`: a batch
+/// holds twice its predecessor's states (arcs), up to the maximum.
+const FIRSTSBSIZE: usize = 32;
+const MAXSBSIZE: usize = 1024;
+const FIRSTABSIZE: usize = 64;
+const MAXABSIZE: usize = 1024;
 
-/// The most arcs it makes, for the same reason: breaking constraint loops
-/// can make hundreds for each state. PostgreSQL bounds the memory of both
-/// (`REG_MAX_COMPILE_SPACE`; RP-1305).
-const MAX_ARCS: usize = 1_000_000;
+/// `REG_MAX_COMPILE_SPACE`: the batches of states and arcs one regex's
+/// NFAs may hold before `newstate` or `allocarc` refuses another,
+/// `REG_ETOOBIG` (RP-1305).
+const REG_MAX_COMPILE_SPACE: usize = 500_000 * (STATE_SIZE + 4 * ARC_SIZE);
 
 #[cfg(test)]
 thread_local! {
-    /// A lower cap, for the test of reaching it.
-    static TEST_MAX_ARCS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_ARCS) };
+    /// A smaller budget, for the test of reaching it.
+    static TEST_COMPILE_SPACE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(REG_MAX_COMPILE_SPACE) };
+    /// The most `spaceused` has reached, for the tests that compare it
+    /// with PostgreSQL's.
+    static TEST_PEAK_SPACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn max_arcs() -> usize {
+fn max_compile_space() -> usize {
     #[cfg(test)]
-    return TEST_MAX_ARCS.with(|m| m.get());
+    return TEST_COMPILE_SPACE.with(|m| m.get());
     #[cfg(not(test))]
-    MAX_ARCS
+    REG_MAX_COMPILE_SPACE
+}
+
+/// `STATEBATCHSIZE(n)`.
+fn statebatchsize(n: usize) -> usize {
+    n * STATE_SIZE + BATCH_HEADER
+}
+
+/// `ARCBATCHSIZE(n)`.
+fn arcbatchsize(n: usize) -> usize {
+    n * ARC_SIZE + BATCH_HEADER
+}
+
+/// `v->spaceused`: the space the batches of one regex's NFAs hold, the
+/// one being parsed and each `nfanode` copies, shared by them all.
+pub(crate) type Space = std::rc::Rc<std::cell::Cell<usize>>;
+
+/// One NFA's batches of states or of arcs, as `newstate` / `allocarc`
+/// take from them: the freelist first, then what is left of the last
+/// batch, then a new batch twice its size, if the budget allows. The
+/// port keeps its states and arcs in vectors, so only the counts are
+/// kept here.
+#[derive(Default)]
+struct Batches {
+    /// The freelist's length.
+    free: usize,
+    /// The last batch's size, and how much of it is taken.
+    last: usize,
+    used: usize,
+    /// The space all of them hold, which `freenfa` gives back.
+    held: usize,
+}
+
+impl Batches {
+    /// One more state or arc: false where a new batch is refused,
+    /// `REG_ETOOBIG`.
+    fn take(&mut self, space: &Space, first: usize, max: usize, size: fn(usize) -> usize) -> bool {
+        if self.free > 0 {
+            self.free -= 1;
+        } else if self.last > 0 && self.used < self.last {
+            self.used += 1;
+        } else {
+            if space.get() >= max_compile_space() {
+                return false;
+            }
+            let n = if self.last > 0 {
+                (self.last * 2).min(max)
+            } else {
+                first
+            };
+            let bytes = size(n);
+            space.set(space.get() + bytes);
+            #[cfg(test)]
+            TEST_PEAK_SPACE.with(|p| p.set(p.get().max(space.get())));
+            self.held += bytes;
+            self.last = n;
+            self.used = 1;
+        }
+        true
+    }
 }
 
 /// How deep `clonesuccessorstates` recurses before the model gives up
@@ -132,21 +206,25 @@ pub(crate) struct Nfa {
     child: bool,
     /// `HASCANTMATCH`.
     hascantmatch: bool,
-    /// No NFA is built (a regex only checked), or the model gave up.
+    /// The model gave up, or a batch was refused: every operation is a
+    /// no-op.
     off: bool,
     /// The model gave up: too many states, or a construct it does not
     /// model.
     pub(crate) unmodelled: bool,
+    /// `v->spaceused`, shared with the NFAs `nfanode` copies.
+    space: Space,
+    states_held: Batches,
+    arcs_held: Batches,
+    /// A batch was refused: `REG_ETOOBIG`.
+    pub(crate) toobig: bool,
+    /// A cancel arrived while it was built: `REG_CANCEL`.
+    pub(crate) cancelled: bool,
+    /// The states and arcs asked for, for [`Nfa::cancel_requested`].
+    made: u32,
 }
 
 impl Nfa {
-    /// An NFA that records nothing: every operation is a no-op.
-    pub(crate) fn disabled() -> Self {
-        let mut n = Self::empty(ColorMap::new());
-        n.off = true;
-        n
-    }
-
     fn empty(cm: ColorMap) -> Self {
         Nfa {
             states: Vec::new(),
@@ -165,6 +243,12 @@ impl Nfa {
             hascantmatch: false,
             off: false,
             unmodelled: false,
+            space: Space::default(),
+            states_held: Batches::default(),
+            arcs_held: Batches::default(),
+            toobig: false,
+            cancelled: false,
+            made: 0,
         }
     }
 
@@ -172,12 +256,13 @@ impl Nfa {
     /// by a rainbow and BOL / BOS arcs and `final` reaching `post` by a
     /// rainbow and EOL / EOS arcs.
     pub(crate) fn new() -> Self {
-        Self::newnfa(ColorMap::new(), false)
+        Self::newnfa(ColorMap::new(), Space::default(), false)
     }
 
-    fn newnfa(cm: ColorMap, child: bool) -> Self {
+    fn newnfa(cm: ColorMap, space: Space, child: bool) -> Self {
         let mut n = Self::empty(cm);
         n.child = child;
+        n.space = space;
         n.post = n.newfstate(b'@');
         n.pre = n.newfstate(b'>');
         n.init = n.newstate();
@@ -194,6 +279,35 @@ impl Nfa {
 
     pub(crate) fn is_off(&self) -> bool {
         self.off
+    }
+
+    /// `CANCEL_REQUESTED`, which `newstate` and `newarc` ask before making
+    /// anything, as "no code path will go very long without making a new
+    /// state or arc": a cancel (or a statement timeout) stops a regex
+    /// that takes seconds to compile. Asked once in 4,096 times here, the
+    /// cancel hook being dearer than PostgreSQL's flag.
+    fn cancel_requested(&mut self) -> bool {
+        self.made = self.made.wrapping_add(1);
+        if self.made.is_multiple_of(4096) && crate::cancel::pending() {
+            self.cancelled = true;
+            self.give_up();
+            return true;
+        }
+        false
+    }
+
+    /// `REG_ETOOBIG`: a batch of states or arcs past the budget.
+    fn too_big(&mut self) {
+        self.toobig = true;
+        self.give_up();
+    }
+
+    /// `freenfa`: the space this NFA's batches hold is given back.
+    fn freenfa(&mut self) {
+        let held = self.states_held.held + self.arcs_held.held;
+        self.space.set(self.space.get() - held);
+        self.states_held = Batches::default();
+        self.arcs_held = Batches::default();
     }
 
     /// The model cannot answer for this regex.
@@ -390,11 +504,14 @@ impl Nfa {
 
     /// `newstate`, appended to the state chain.
     pub(crate) fn newstate(&mut self) -> S {
-        if self.off {
+        if self.off || self.cancel_requested() {
             return 0;
         }
-        if self.nstates >= MAX_STATES {
-            self.give_up();
+        if !self
+            .states_held
+            .take(&self.space, FIRSTSBSIZE, MAXSBSIZE, statebatchsize)
+        {
+            self.too_big();
             return 0;
         }
         let id = self.states.len();
@@ -460,6 +577,7 @@ impl Nfa {
         st.next = None;
         st.live = false;
         st.flag = 0;
+        self.states_held.free += 1;
     }
 
     // ---- arcs ----
@@ -467,7 +585,7 @@ impl Nfa {
     /// `newarc`: an arc, unless one of the same type and color already
     /// joins the two states.
     pub(crate) fn newarc(&mut self, ty: u8, co: Color, from: S, to: S) {
-        if self.off {
+        if self.off || self.cancel_requested() {
             return;
         }
         if self.states[from].nouts <= self.states[to].nins {
@@ -494,8 +612,11 @@ impl Nfa {
 
     /// `createarc`: an arc at the head of both chains.
     fn createarc(&mut self, ty: u8, co: Color, from: S, to: S) {
-        if self.arcs.len() >= max_arcs() {
-            self.give_up();
+        if !self
+            .arcs_held
+            .take(&self.space, FIRSTABSIZE, MAXABSIZE, arcbatchsize)
+        {
+            self.too_big();
             return;
         }
         let id = self.arcs.len();
@@ -563,6 +684,7 @@ impl Nfa {
         a.outchain_rev = None;
         a.inchain = None;
         a.inchain_rev = None;
+        self.arcs_held.free += 1;
     }
 
     /// A state's out-chain, walked as it is: for a search that changes
@@ -897,9 +1019,9 @@ impl Nfa {
 
     /// `nfanode`: the sub-NFA from `begin` to `end`, the regex's topmost
     /// subexpression, copied into an NFA of its own.
-    fn nfanode(mut self, begin: S, end: S) -> Nfa {
+    fn nfanode(&mut self, begin: S, end: S) -> Nfa {
         let cm = std::mem::replace(&mut self.cm, ColorMap::new());
-        let mut n = Nfa::newnfa(cm, true);
+        let mut n = Nfa::newnfa(cm, self.space.clone(), true);
         n.bos = self.bos;
         n.eos = self.eos;
         n.hascantmatch = self.hascantmatch;
@@ -936,9 +1058,98 @@ impl Nfa {
         n
     }
 
+    /// `nfanode`'s share of the budget, for the sub-NFA from `begin` to
+    /// `end`: copied and optimised beside this NFA (and for `search`, a
+    /// lookbehind constraint's, given `makesearch`'s implicit `.*`), then
+    /// freed, its colormap given back. A copy past the budget leaves this
+    /// NFA `REG_ETOOBIG` too, as `v->err` is the whole compile's.
+    pub(crate) fn nfanode_space(&mut self, begin: S, end: S, search: bool) {
+        if self.off {
+            return;
+        }
+        let mut n = self.nfanode(begin, end);
+        n.optimize();
+        if search {
+            n.makesearch();
+        }
+        n.freenfa();
+        self.cm = std::mem::replace(&mut n.cm, ColorMap::new());
+        if n.toobig {
+            self.too_big();
+        }
+        if n.cancelled {
+            self.cancelled = true;
+            self.give_up();
+        }
+    }
+
+    /// The last of `pg_regcomp`'s work on its NFA: `optimize`, with the
+    /// main NFA as the work area, then `makesearch`, which can as much as
+    /// double it (measured on 15.20's own `spaceused`: `(?:a*b*c*d*e*f*
+    /// g*h*i*j*){155}` is refused there, 72.5 MB at `{100}` against the
+    /// optimised 36.5 MB).
+    pub(crate) fn search_space(&mut self) {
+        self.optimize();
+        self.makesearch();
+    }
+
+    /// `makesearch`: an unanchored regex gains an implicit `.*` (and `^*`,
+    /// `\A*`) at `pre`, and each state `pre` reaches that is also reached
+    /// another way is split in two, the other way's in-arcs moving to the
+    /// copy.
+    fn makesearch(&mut self) {
+        if self.off {
+            return;
+        }
+        let pre = self.pre;
+        let bos = self.bos;
+        if self
+            .out_chain(pre)
+            .any(|a| self.arcs[a].co != bos[0] && self.arcs[a].co != bos[1])
+        {
+            self.rainbow(None, pre, pre);
+            self.newarc(PLAIN, bos[0], pre, pre);
+            self.newarc(PLAIN, bos[1], pre, pre);
+        }
+        // `slist`, a list each state joins at its head.
+        let mut slist: Vec<S> = Vec::new();
+        for a in self.outs(pre) {
+            let s = self.arcs[a].to;
+            let mut b = self.states[s].ins;
+            while let Some(x) = b {
+                if self.arcs[x].from != pre {
+                    break;
+                }
+                b = self.arcs[x].inchain;
+            }
+            if b.is_some() && self.states[s].tmp.is_none() {
+                self.states[s].tmp = Some(s);
+                slist.push(s);
+            }
+        }
+        for s in slist.into_iter().rev() {
+            let s2 = self.newstate();
+            if self.off {
+                return;
+            }
+            self.copyouts(s, s2);
+            for a in self.ins(s) {
+                let from = self.arcs[a].from;
+                if from != pre {
+                    self.cparc(a, from, s2);
+                    self.freearc(a);
+                }
+            }
+            if self.off {
+                return;
+            }
+            self.states[s].tmp = None;
+        }
+    }
+
     /// The fixed prefix of the sub-NFA from `begin` to `end`: `nfanode`,
     /// `optimize`, then `findprefix`. `None` where the model gave up.
-    pub(crate) fn prefix(self, begin: S, end: S) -> Option<Prefix> {
+    pub(crate) fn prefix(mut self, begin: S, end: S) -> Option<Prefix> {
         if self.off || self.unmodelled {
             return None;
         }
@@ -1864,11 +2075,11 @@ mod tests {
         assert_eq!(prefix(pattern, false), Some(NoMatch));
     }
 
-    /// Reaching either cap leaves the regex unmodelled, wherever it is
-    /// reached: the constraint arc `pull` or `push` copies may be the one
-    /// that is not made (RP-423).
+    /// A batch refused anywhere leaves the regex unmodelled, wherever it
+    /// is refused: the constraint arc `pull` or `push` copies may be the
+    /// one that is not made (RP-423, RP-1305).
     #[test]
-    fn a_capped_nfa_is_not_modelled() {
+    fn a_refused_batch_is_not_modelled() {
         for pattern in [
             "^(?:a|b\\y)+(?!c)[cd]$",
             "(?:\\y|(?=a)\\m|^)*(?:a$|b)+",
@@ -1876,28 +2087,98 @@ mod tests {
         ] {
             let whole = prefix(pattern, false);
             assert!(whole.is_some(), "{pattern}");
-            let (mut capped, mut built) = (0, 0);
-            for at in 1..2000 {
-                super::TEST_MAX_ARCS.with(|m| m.set(at));
+            let (mut refused, mut built) = (0, 0);
+            for at in (0..200_000).step_by(997) {
+                super::TEST_COMPILE_SPACE.with(|m| m.set(at));
                 // No panic, and the whole answer or none.
                 match prefix(pattern, false) {
-                    None => capped += 1,
+                    None => refused += 1,
                     answer => {
                         assert_eq!(answer, whole, "{pattern} {at}");
                         built += 1;
                     }
                 }
             }
-            assert!(capped > 0 && built > 0, "{pattern} {capped} {built}");
-            super::TEST_MAX_ARCS.with(|m| m.set(super::MAX_ARCS));
+            assert!(refused > 0 && built > 0, "{pattern} {refused} {built}");
+            super::TEST_COMPILE_SPACE.with(|m| m.set(super::REG_MAX_COMPILE_SPACE));
         }
-        super::TEST_MAX_ARCS.with(|m| m.set(super::MAX_ARCS));
+        super::TEST_COMPILE_SPACE.with(|m| m.set(super::REG_MAX_COMPILE_SPACE));
         assert_eq!(prefix("^ab", false), Some(Partial("ab".to_string())));
     }
 
-    /// A regex whose NFA outgrows the model is left to it, not built.
+    /// The batches `newstate` and `allocarc` allocate double from 32
+    /// states and 64 arcs up to 1024, after the freelist and the last
+    /// batch are used up, and `freenfa` gives their space back (RP-1305).
     #[test]
-    fn a_huge_regex_is_not_modelled() {
-        assert_eq!(prefix("^(?:a{255}){255}", false), None);
+    fn batches_are_postgres() {
+        let space = super::Space::default();
+        let mut b = super::Batches::default();
+        let take = |b: &mut super::Batches| {
+            assert!(b.take(
+                &space,
+                super::FIRSTSBSIZE,
+                super::MAXSBSIZE,
+                super::statebatchsize
+            ));
+        };
+        take(&mut b);
+        assert_eq!(space.get(), 16 + 32 * 56);
+        for _ in 1..32 {
+            take(&mut b);
+        }
+        assert_eq!(space.get(), 16 + 32 * 56);
+        b.free = 1;
+        take(&mut b);
+        assert_eq!((b.free, space.get()), (0, 16 + 32 * 56));
+        take(&mut b);
+        assert_eq!((b.last, space.get()), (64, 32 + 96 * 56));
+        let mut n = super::Nfa::new();
+        let held = n.space.get();
+        assert_eq!(
+            held,
+            (16 + 32 * 56) + (16 + 64 * 72),
+            "four states, six arcs"
+        );
+        n.freenfa();
+        assert_eq!(n.space.get(), 0);
+        assert_eq!(super::REG_MAX_COMPILE_SPACE, 172_000_000);
+    }
+
+    /// The most space a regex's batches hold while `pg_regcomp` compiles
+    /// it, at each stage that can hold the most -- the parse, `nfatree`'s
+    /// copy, a lookahead's and a lookbehind's copy, the main NFA's
+    /// `optimize` and `makesearch` -- is PostgreSQL's, to the byte:
+    /// measured with a `fprintf` of `v->spaceused` beside each batch
+    /// `newstate` and `allocarc` allocate, in a 15.20 build (RP-1305).
+    #[test]
+    fn the_space_a_regex_holds_is_postgres() {
+        use crate::regcomp::{regcomp, RegError, ADVANCED};
+        for (pattern, peak) in [
+            ("(?:a*b*c*d*e*f*g*h*i*j*){10}", 833_568),
+            ("(?:[a-z]*b*c*d*e*f*){10}", 597_984),
+            ("(?<=(?:a*b*c*d*){5})a", 93_856),
+            ("(?=(?:a*b*c*d*){5})a", 56_976),
+            ("^(?:a*b*c*d*){10}", 155_520),
+            ("((?:a*b*c*d*){10})", 181_968),
+            ("(?:a{255}){3}", 249_632),
+            ("a|b|c(d|e)*", 12_864),
+            ("\\mfoo\\M[[:alpha:]]+", 12_864),
+            ("x(?!y)z", 12_864),
+            ("(a)(b)\\2*(?:c|d){3,7}", 38_528),
+        ] {
+            super::TEST_PEAK_SPACE.with(|p| p.set(0));
+            assert_eq!(regcomp(pattern, ADVANCED), Ok(()), "{pattern}");
+            assert_eq!(super::TEST_PEAK_SPACE.with(|p| p.get()), peak, "{pattern}");
+        }
+        // Past the budget in `fixconstraintloops` and the passes after it
+        // (15.20 refuses it), and a refusal the parse meets first stands.
+        assert_eq!(
+            regcomp("(?:\\y(?:ab|cd)*\\Y){20}", ADVANCED),
+            Err(RegError::ETooBig)
+        );
+        assert_eq!(
+            regcomp("(?:a*b*c*d*e*f*g*h*i*j*){155}(", ADVANCED),
+            Err(RegError::EParen)
+        );
     }
 }
