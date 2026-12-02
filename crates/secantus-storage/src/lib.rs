@@ -20911,8 +20911,7 @@ impl Storage {
         // counted by the second.
         let finished = PLANNER_FINISHED.load(Ordering::SeqCst);
         let started = PLANNER_STARTED.load(Ordering::SeqCst);
-        (finished == snapshot && started == snapshot + handle.planner_pending)
-            .then_some(snapshot)
+        (finished == snapshot && started == snapshot + handle.planner_pending).then_some(snapshot)
     }
 
     /// [`Self::index_descs`] for a write, read once per catalog generation
@@ -29364,7 +29363,11 @@ fn note_planner_write_of(db: &str, coll: &str) {
     note_index_catalog_change(db, coll);
     if let Some(hp) = Storage::active_handle() {
         // SAFETY: as `note_coll_table_write`.
-        unsafe { (*hp).planner_colls.insert((db.to_string(), coll.to_string())) };
+        unsafe {
+            (*hp)
+                .planner_colls
+                .insert((db.to_string(), coll.to_string()))
+        };
     }
 }
 
