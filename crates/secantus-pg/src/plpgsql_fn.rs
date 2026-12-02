@@ -1339,6 +1339,18 @@ pub(crate) fn parameter_type(key: &str) -> String {
 
 /// The type of a parameter whose catalog key is `key`: a user type's key is
 /// the type's name already, not SQL text to fold (RP-1233).
+/// A declared type's name as the catalog keys it (`pg_catalog.text` is
+/// `text`, a user type's key as it is).
+pub(crate) fn type_key(ty: &str) -> String {
+    declared_key(ty)
+}
+
+/// The CONTEXT label `do_compile` gives the routine `create_sql` defines
+/// (`format_procedure`, under the search path of the moment).
+pub(crate) fn compile_label(create_sql: &str) -> String {
+    function_label(create_sql)
+}
+
 fn declared_key(key: &str) -> String {
     if is_user_type_key(key.strip_suffix("[]").unwrap_or(key)) {
         key.to_string()

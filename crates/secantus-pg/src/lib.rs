@@ -2366,6 +2366,24 @@ impl PlHost<'_> {
     }
 }
 
+/// Whether a call of the PL/pgSQL routine `def` finds the compile
+/// `plpgsql_validator` made at its CREATE in the session's cache.
+/// `plpgsql_compile` caches by `compute_function_hashkey`, and the
+/// validator's key differs from every call's for a trigger function (a
+/// call's carries the trigger's oid), one with a collatable input (a
+/// call's carries its input collation, the validator's none), and one with
+/// a polymorphic input (resolved to the call's types, the validator's to
+/// `int4`'s family). Measured on PostgreSQL 15.20 (RP-1234).
+fn validator_compile_is_reused(def: &secantus_pgplan::UserFunctionDef) -> bool {
+    let ret = def.return_type.trim().to_ascii_lowercase();
+    ret != "trigger"
+        && ret != "pg_catalog.trigger"
+        && def.params.iter().all(|(_, ty)| {
+            let ty = plpgsql_fn::type_key(ty);
+            !is_polymorphic_type(&ty) && !secantus_pgplan::collation::collatable(&ty)
+        })
+}
+
 /// A polymorphic pseudo-type (`IsPolymorphicType`).
 fn is_polymorphic_type(ty: &str) -> bool {
     matches!(
@@ -16894,6 +16912,8 @@ impl PgHandler {
             doc.insert("schema", schema);
         }
         let read_back = normalize_function_doc(&doc);
+        // Whether `plpgsql_validator` compiled the body here.
+        let mut validator_compiled = false;
         // PostgreSQL checks the body at CREATE (`check_function_bodies`).
         match def.language.as_str() {
             "plpgsql" => {
@@ -16915,6 +16935,7 @@ impl PgHandler {
                 if checks {
                     self.check_plpgsql_declarations(&def.name, &create_sql, &def.body)?;
                 }
+                validator_compiled = checks;
                 // `make_return_stmt` refuses a RETURN's expression as it
                 // reads the RETURN, before a later error (RP-960).
                 let shape = if def.returns_set {
@@ -17034,6 +17055,9 @@ impl PgHandler {
             self.delete_type_doc(Self::FUNCTION_COLLECTION, &key)?;
         }
         self.insert_type_doc(Self::FUNCTION_COLLECTION, &key, doc)?;
+        if validator_compiled && validator_compile_is_reused(&def) {
+            self.keep_validator_compile(&key)?;
+        }
         // The validator runs once the routine is in the catalog, so a body
         // calling itself resolves (`ProcedureCreate`, then
         // `fmgr_sql_validator`). A statement outside a block is not undone
@@ -17055,6 +17079,32 @@ impl PgHandler {
         } else {
             "CREATE FUNCTION"
         }))])
+    }
+
+    /// Keep the compile `plpgsql_validator` made of the routine `key` at its
+    /// CREATE: `do_compile` labels it (`format_procedure` under the search
+    /// path of the CREATE) and enters it in the session's cache, which a
+    /// call reuses while the routine's row stands -- so the session that
+    /// made it keeps that label wherever its search path moves (RP-1234).
+    fn keep_validator_compile(&self, key: &str) -> PgWireResult<()> {
+        // The catalog as read is cached by its version: the new row is
+        // seen once the version moves.
+        bump_catalog_version();
+        let docs = self.type_catalog_docs(Self::FUNCTION_COLLECTION)?;
+        let Some(doc) = docs.iter().find(|d| d.get_str("_id") == Ok(key)) else {
+            return Ok(());
+        };
+        let row = self.catalog_row(doc);
+        if row.is_none() {
+            return Ok(());
+        }
+        self.install_user_types();
+        let sql = plpgsql_create_sql(doc);
+        // The row is new, so this compiles: the label is made now.
+        plpgsql_fn::Host::compiled_label(&PlHost { h: self }, &sql, row, &|| {
+            plpgsql_fn::compile_label(&sql)
+        });
+        Ok(())
     }
 
     /// The type lookups PL/pgSQL's compiler makes of a body's declarations
