@@ -16,6 +16,9 @@
 - `regexp_split_to_array` and `regexp_split_to_table` refused a lookaround
   or a back reference (RP-1488, fixed);
 - an empty match just after a match was skipped (RP-1489, fixed);
+- a regex past `REG_MAX_COMPILE_SPACE` was accepted, and a long compile
+  could not be cancelled (RP-1305, fixed in part); one whose NFA walks
+  recurse past `max_stack_depth` still is (RP-1305, open);
 - planning a statement whose expression casts a column to `tsquery` sends
   `text-search query doesn't contain lexemes: ""` NOTICEs, from EXPLAIN and
   PREPARE alike, which run nothing; PostgreSQL 15.20 sends none (RP-1783,
@@ -271,9 +274,11 @@ def test_an_invalid_regex_in_a_where_is_refused_at_plan_time(dsn: str) -> None:
     ]
 
 
-# A regex whose NFA outgrows `REG_MAX_COMPILE_SPACE` is `REG_ETOOBIG`
-# (15.20, found while porting the NFA for RP-423): `(?:a{100}){100}`
-# compiles, `(?:a{255}){255}` does not.
+# A regex whose NFA walks recurse past `max_stack_depth` is `REG_ETOOBIG`
+# (`STACK_TOO_DEEP` in `duptraverse` and its kin), not one past the space
+# budget (15.20, with the default 2MB: `(?:a{255}){168}` compiles,
+# `(?:a{255}){169}` does not; at 1MB `{85}` is refused, at 4MB `{255}`
+# compiles): `(?:a{100}){100}` compiles, `(?:a{255}){255}` does not.
 TOO_COMPLEX = {
     "select 'a' ~ '^(?:a{255}){255}' as m": (
         "2201B",
@@ -293,6 +298,43 @@ TOO_COMPLEX = {
 @pytest.mark.parametrize("query", list(TOO_COMPLEX))
 def test_a_regex_too_complex_to_compile(query: str, dsn: str) -> None:
     assert answer(dsn, query) == TOO_COMPLEX[query]
+
+
+TOO_BIG = ("2201B", "invalid regular expression: regular expression is too complex", None)
+
+# A regex whose NFAs outgrow `REG_MAX_COMPILE_SPACE` -- the batches of
+# states and arcs `newstate` and `allocarc` allocate, 172,000,000 bytes'
+# worth -- is `REG_ETOOBIG`: in `nfatree`'s copy (`{255}`), in a
+# lookbehind constraint's, or in the constraint-loop passes. Measured on
+# PostgreSQL 15.20 (`{154}` of the ten letters is the last that compiles;
+# the crate's tests pin the space each stage holds, to the byte).
+PAST_THE_BUDGET = {
+    "select 'a' ~ '(?:a*b*c*d*e*f*g*h*i*j*){255}' as m": TOO_BIG,
+    "select regexp_replace('a', '(?:a*b*c*d*e*f*g*h*i*j*){255}', 'x') as r": TOO_BIG,
+    r"select 'a' ~ '(?:\y(?:ab|cd)*\Y){20}' as m": TOO_BIG,
+    "select 'a' ~ '(?<=(?:a*b*c*d*e*f*g*h*i*j*){240})a' as m": TOO_BIG,
+    "select 'a' ~ '(?:a*b*c*d*e*f*g*h*i*j*){10}' as m": ([(True,)], ["m"]),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1305")
+@pytest.mark.parametrize("query", list(PAST_THE_BUDGET))
+def test_a_regex_past_the_compile_space(query: str, dsn: str) -> None:
+    """Each refused one was accepted: the NFA port had its own caps."""
+    assert answer(dsn, query) == PAST_THE_BUDGET[query]
+
+
+@pytest.mark.backlog_fixed("RP-1305")
+def test_a_long_regex_compile_is_cancelled(dsn: str) -> None:
+    """A regex that takes seconds to compile stops at a statement timeout
+    (`newstate` and `newarc` ask `CANCEL_REQUESTED`); 15.20 answers 57014
+    after the second, as the compile would run on for half a minute."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("set statement_timeout = '1s'")
+        with pytest.raises(psycopg.errors.QueryCanceled) as e:
+            c.execute("select 'a' ~ '(?:a*b*c*d*e*f*g*h*i*j*){150}'")
+        assert e.value.diag.message_primary == "canceling statement due to statement timeout"
+        assert c.execute("select 1").fetchall() == [(1,)]
 
 
 # A word boundary: `\m`, `\M`, `\y`, `\Y` and the older `[[:<:]]` and
