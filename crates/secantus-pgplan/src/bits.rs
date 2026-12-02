@@ -50,14 +50,28 @@ pub fn parse(text: &str) -> Result<String> {
     Ok(body.to_string())
 }
 
+/// The type key `ty` as the text a cast reads: `bit` with no modifier is
+/// `"bit"`, as `format_type` writes it, since a bare `bit` is the
+/// grammar's `bit(1)` (`BitWithoutLength`). A parameter's type, whose
+/// modifier is dropped, is bound with it (RP-1471).
+pub fn unmodified_type_text(ty: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    match ty {
+        "bit" => Cow::Owned("\"bit\"".into()),
+        "bit[]" => Cow::Owned("\"bit\"[]".into()),
+        other => Cow::Borrowed(other),
+    }
+}
+
 /// An explicit cast to `bit(n)` (pad with zeros or truncate) or `varbit(n)`
-/// (truncate). `n` of `None` is `bit(1)` for bit and unbounded for varbit.
+/// (truncate). `n` of `None` (typmod -1) leaves the value as it is, as
+/// `bit()` and `varbit()` do for a `len <= 0`: the type with no modifier is
+/// `"bit"`, as `format_type` writes it, since a bare `bit` is the
+/// grammar's `bit(1)` and arrives here as `Some(1)` (RP-1471).
 pub fn fit_explicit(bits: &str, ty: &str, n: Option<usize>) -> String {
     let varying = ty != "bit";
-    let n = match n {
-        Some(n) => n,
-        None if varying => return bits.to_string(),
-        None => 1,
+    let Some(n) = n else {
+        return bits.to_string();
     };
     let mut out: String = bits.chars().take(n).collect();
     if !varying {
@@ -355,5 +369,20 @@ mod tests {
         assert!(fit_assignment("11", "bit", Some(1)).is_err());
         assert!(fit_assignment("111111", "varbit", Some(5)).is_err());
         assert_eq!(fit_assignment("111111", "varbit", None).unwrap(), "111111");
+    }
+
+    #[test]
+    fn an_explicit_cast_to_bit_with_no_modifier_keeps_the_length() {
+        // `'101'::"bit"` is `101`; `'101'::bit` is the grammar's `bit(1)`
+        // (RP-1471).
+        assert_eq!(fit_explicit("101", "bit", None), "101");
+        assert_eq!(fit_explicit("101", "bit", Some(1)), "1");
+        assert_eq!(fit_explicit("1", "bit", Some(3)), "100");
+        assert_eq!(fit_explicit("101", "varbit", None), "101");
+        assert_eq!(fit_explicit("101", "varbit", Some(2)), "10");
+        assert_eq!(unmodified_type_text("bit"), "\"bit\"");
+        assert_eq!(unmodified_type_text("bit[]"), "\"bit\"[]");
+        assert_eq!(unmodified_type_text("bit(3)"), "bit(3)");
+        assert_eq!(unmodified_type_text("varbit"), "varbit");
     }
 }
