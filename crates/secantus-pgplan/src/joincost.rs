@@ -4089,6 +4089,7 @@ mod tests {
             histogram: Vec::new(),
             correlation: None,
             mcv_complete: true,
+            sorted: false,
         };
         let stats = ColumnStats {
             null_frac: 0.0,

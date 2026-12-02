@@ -8822,6 +8822,7 @@ impl PgHandler {
                     // The list `initdb`'s ANALYZE stored, not one this
                     // server sampled: its ties are already decided.
                     mcv_complete: true,
+                    sorted: false,
                 })
             })();
             stats.insert(

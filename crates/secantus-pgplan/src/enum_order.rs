@@ -1724,10 +1724,27 @@ impl Rewriter<'_> {
                     }
                 }
             }
-            // A comparison under a LOCALE collation compares sort keys.
+            // A comparison under a LOCALE collation compares sort keys --
+            // but `texteq` / `bpchareq` under a deterministic one compare
+            // the bytes (`memcmp`), as a plain comparison does, which a
+            // storage filter, an index and ANALYZE's statistics then serve
+            // (RP-1500).
             if kind == Ok(AExprKind::AexprOp) && (ordered || equality) {
                 if let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) {
-                    if let Some(collation) = self.coll_between(&[l, r])? {
+                    let collation = self.coll_between(&[l, r])?;
+                    let bytewise_eq = |c: &str| -> Result<bool> {
+                        Ok(equality
+                            && c != crate::collation::INDETERMINATE
+                            && c != crate::collation::CITEXT
+                            && !self.array_of(l)
+                            && !self.array_of(r)
+                            && crate::collation::resolve(c)?.deterministic())
+                    };
+                    let collation = match collation {
+                        Some(c) if bytewise_eq(&c)? => None,
+                        c => c,
+                    };
+                    if let Some(collation) = collation {
                         if collation == crate::collation::INDETERMINATE {
                             *node = Self::undetermined(l, r);
                             self.changed = true;
@@ -1821,8 +1838,21 @@ impl Rewriter<'_> {
                 ) {
                     let mut all: Vec<&pg_query::protobuf::Node> = vec![l];
                     all.extend(items.items.iter());
-                    if let Some(collation) = self.coll_between(&all)? {
-                        let arrays = all.iter().any(|n| self.array_of(n));
+                    let arrays = all.iter().any(|n| self.array_of(n));
+                    // `= ANY` of `texteq` under a deterministic collation
+                    // compares the bytes, as `=` does (RP-1500).
+                    let collation = match self.coll_between(&all)? {
+                        Some(c)
+                            if !arrays
+                                && c != crate::collation::INDETERMINATE
+                                && c != crate::collation::CITEXT
+                                && crate::collation::resolve(&c)?.deterministic() =>
+                        {
+                            None
+                        }
+                        c => c,
+                    };
+                    if let Some(collation) = collation {
                         let key = |n: &pg_query::protobuf::Node| {
                             if arrays {
                                 self.coll_array_side(n, &collation)
