@@ -446,6 +446,25 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
         crate::agg_stream::count_bucket_controls(storage, &ctx.db_name, c, &mut pipeline);
     }
+    // A `$geoNear` over a time-series collection must name its `key`:
+    // mongod refuses it while it optimizes, 5892921 (RM-1045).
+    if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
+        let no_key = pipeline.iter().filter_map(Bson::as_document).any(
+            |s| matches!(s.get("$geoNear"), Some(Bson::Document(g)) if !g.contains_key("key")),
+        );
+        if no_key
+            && storage
+                .get_collection_options(&ctx.db_name, c)
+                .is_ok_and(|o| o.contains_key("timeseries"))
+        {
+            return Err(CommandError::new(
+                5892921,
+                crate::util::error_code_name(5892921),
+                "Failed to optimize pipeline :: caused by :: Must specify 'key' option for \
+                 $geoNear on a time-series collection",
+            ));
+        }
+    }
     // The command's `let`, which mongod substitutes before it folds.
     let fold_vars = crate::util::command_let_vars(doc.get("let"), ctx);
     for stage in pipeline.iter().filter_map(Bson::as_document) {

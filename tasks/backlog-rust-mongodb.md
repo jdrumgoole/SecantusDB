@@ -1023,13 +1023,6 @@ These are explicit non-goals. Don't add them without a reason.
       every bucket and counts all 5. Found 2026-12-01 (RM-918).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined
       Backlog-ID: RM-1044
-- [ ] **A `$geoNear` with no `key` on a time-series collection answers 27.**
-      mongod 8.2.11 refuses it with 5892921 (`Failed to optimize pipeline ::
-      caused by :: Must specify 'key' option for $geoNear on a time-series
-      collection`). This server says it found no geo index. Found 2026-12-01
-      (RM-918).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_geo_near_of_a_time_series_collection_needs_its_key
-      Backlog-ID: RM-1045
 - [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
       mongod 8.2.11 explodes each branch's scan that needs it and merges
       them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`

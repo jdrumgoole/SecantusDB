@@ -227,10 +227,10 @@ def test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined(
     assert rust == real
 
 
-@pytest.mark.backlog("RM-1045")
+@pytest.mark.backlog_fixed("RM-1045")
 def test_a_geo_near_of_a_time_series_collection_needs_its_key(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 refuses a `$geoNear` with no `key` with 5892921. This
-    server says it found no geo index (27)."""
+    server said it found no geo index (27)."""
     command = {
         "aggregate": "ts",
         "pipeline": [{"$geoNear": {"near": [0, 0], "distanceField": "d"}}],
