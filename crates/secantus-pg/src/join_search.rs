@@ -569,11 +569,14 @@ fn listed_tables(node: &JoinNode) -> Option<Three<'_>> {
 /// with its sides swapped, as `joins::build_join` swaps one -- as the
 /// chain `(x JOIN y) RIGHT JOIN z`, its ON's equalities turned back, for
 /// the search to read as one (RP-1063): PostgreSQL plans the two alike.
-/// `None` for any other node, and for an ON whose equalities are not plain
-/// column pairs.
+/// `z FULL JOIN (x JOIN y)` likewise as `(x JOIN y) FULL JOIN z`: a FULL
+/// join's sides are interchangeable, the search weighs either as outer
+/// (`add_full_paths`), and PostgreSQL returns the two in one order
+/// (RP-1333). `None` for any other node, and for an ON whose equalities
+/// are not plain column pairs.
 pub(crate) fn right_chain(node: &JoinNode) -> Option<JoinNode> {
     let JoinNode::Join {
-        kind: JoinKind::Left,
+        kind: kind @ (JoinKind::Left | JoinKind::Full),
         left,
         right,
         on,
@@ -605,7 +608,11 @@ pub(crate) fn right_chain(node: &JoinNode) -> Option<JoinNode> {
         return None;
     }
     Some(JoinNode::Join {
-        kind: JoinKind::Right,
+        kind: if *kind == JoinKind::Full {
+            JoinKind::Full
+        } else {
+            JoinKind::Right
+        },
         left: right.clone(),
         right: left.clone(),
         on: on.clone(),
@@ -857,6 +864,19 @@ impl PgHandler {
     pub(crate) fn three_table_plan(&self, node: &JoinNode) -> Option<ThreePlan> {
         use secantus_pgplan::joincost::join_rows;
         let chain = right_chain(node);
+        // `z FULL JOIN (x JOIN y)` read as `(x JOIN y) FULL JOIN z`: `z` is
+        // still the join's first side, whose paths as outer are weighed
+        // first (`make_join_rel` turns a `reversed` pair back to the
+        // written order), and keeps a tie of cost.
+        let base_first = chain.as_ref().is_some_and(|c| {
+            matches!(
+                c,
+                JoinNode::Join {
+                    kind: JoinKind::Full,
+                    ..
+                }
+            )
+        });
         let node = chain.as_ref().unwrap_or(node);
         // A WHERE over two of the three tables that is no equality is a
         // join filter of the top join, where it is first evaluable, and its
@@ -1219,6 +1239,9 @@ impl PgHandler {
             // joined first, then z (`join_is_legal`).
             if full1 || full2 {
                 combos.truncate(1);
+                if base_first {
+                    combos[0].pair_first = false;
+                }
             }
             (pairs, combos)
         };

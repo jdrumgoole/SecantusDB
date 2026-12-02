@@ -3098,23 +3098,38 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two equalities over never analysed tables is priced]
       Backlog-ID: RP-1757
 
-- [ ] **A FULL chain over a large hashed pair is planned and ordered
-      differently.** `select x.c, y.c, z.c from t5 z full join (u1 x join
-      t4 y on x.b = y.b) on z.b = x.a` (never analysed: `t4` 3,000 rows,
-      `t5` 300, `u1` 1,000; RP-1169's setup) returns the same 536,908 rows
-      as a private PostgreSQL 15.20 cluster in another order. PostgreSQL
-      hashes a Merge Join of `x` and `y` (with `enable_mergejoin` off, a
-      Hash Join hashing `x`), whose 428,800 rows split the Hash Full Join's
-      table into batches (`Buckets: 262144 (originally 16384)  Batches: 4
-      (originally 1)`), so each batch's unmatched pair rows come out after
-      that batch's probes, the first at row 36,895; here the pair is a Hash
-      Join hashing `y`, and the chain's FULL step carries no hashed-tuple
-      layout (`Step::hash_tuple` is `None`), so its table is never split
-      (`hash_batches`) and every unmatched row comes last. Two parts: the
-      pair's plan, and the FULL step's tuple layout. Found while working
-      RP-1169.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_chain_over_a_batched_pair_returns_rows_in_postgres_order
-      Backlog-ID: RP-1333
+- [ ] **A LIMIT over a FULL join of a table and a pair returns other
+      rows.** `select x.c, y.c, z.c from t4 y full join (u1 x join t5 z on
+      x.a = z.b) on y.b = x.b limit 7` (never analysed: `t4` and `t5` 60
+      rows, `u1` 100; `_setup(60, 60, 100)` of the gap test) is a Limit over
+      a Hash Full Join hashing `y` in PostgreSQL 15.20 (a private cluster),
+      its outer the pair as a Nested Loop of `z` and a Materialize of `x`
+      with `Join Filter: (x.a = z.b)`, cheapest to start: `('u1', 'x57',
+      'zw1')`, `('u1', 'x50', 'zw1')`, ... Here the pair is a Hash Join and
+      the rows differ: `('u1', 'x1', 'zw1')`, `('u6', 'x1', 'zwwwwww6')`,
+      ... for `y` written first, `('u1', 'x1', 'zw1')`, `('u1', 'x8',
+      'zw1')`, ... for the pair written first (PostgreSQL returns the same
+      seven for both). The LIMIT search (`join_order.rs`) does not weigh
+      the nested loop under a FULL join for its startup cost. Found while
+      working RP-1333.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_limit_over_a_full_join_to_a_pair_returns_postgres_rows
+      Backlog-ID: RP-1761
+
+- [ ] **A FULL join of a table and a pair whose ON holds a filter returns
+      its rows in another order.** `select x.c, y.c, z.c from t5 z full
+      join (u1 x join t4 y on x.b = y.b) on z.b = x.a and z.a > 0` (never
+      analysed, `_setup(60, 60, 100)`) is a Hash Full Join hashing the Merge
+      Join of `x` and `y` (`Join Filter: (z.a > 0)`) in PostgreSQL 15.20 (a
+      private cluster); here the pair is a Hash Join hashing `y`, so the
+      Hash Full Join's table holds the pair's rows in another order: the
+      same 1,154 rows, `('u1', 'x1', 'zw1')`, `('u1', 'x57', 'zw1')`, ...
+      against `('u1', 'x36', 'zw1')`, `('u1', 'x29', 'zw1')`, ... The
+      three-table search declines a FULL join with a join filter
+      (`three_table_plan`: a Hash Full Join only, not weighed alone), and
+      the general search's pair is not PostgreSQL's. Found while working
+      RP-1333.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
+      Backlog-ID: RP-1762
 
 - [ ] **A Sort of an ORDER BY on a join key over a two-table join is
       unpriced.** With no LIMIT, `e`, `k` analysed (1000 rows, `k.a` the
