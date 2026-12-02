@@ -2439,6 +2439,7 @@ impl PgHandler {
                 .list_indexes(self.db(), table)
                 .unwrap_or_default()
                 .iter()
+                .filter(|ix| secantus_storage::index_ready(ix))
                 .all(|ix| ix.get_document("key").is_ok_and(|k| k.len() == 1))
         });
         single.then_some(kept)
@@ -2727,7 +2728,7 @@ impl PgHandler {
             (set.count_ones() == 1).then_some(set.trailing_zeros() as usize)
         };
         let (ta, tb) = (leaf_of(built.a)?, leaf_of(built.b)?);
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         // A table's key as EXPLAIN prints it: `alias.column`.
         let shown = |t: usize, key: &str| -> Option<String> {
             let col = column_of(key)?;

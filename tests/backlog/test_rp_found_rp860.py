@@ -571,11 +571,11 @@ def test_a_failed_unique_build_shows_its_key_once_parenthesised(dsn: str) -> Non
     ]
 
 
-@pytest.mark.backlog("RP-1454")
+@pytest.mark.backlog_fixed("RP-1454")
 def test_a_failed_concurrent_build_leaves_an_invalid_index(dsn: str) -> None:
     """A CREATE INDEX CONCURRENTLY that fails leaves its index invalid and
     not ready, and writes pass it by, on PostgreSQL 15.20 (a private
-    cluster). Here a failed build leaves no index. Found while working
+    cluster). A failed build left no index. Found while working
     RP-1232."""
     assert _script(
         dsn,
@@ -596,6 +596,283 @@ def test_a_failed_concurrent_build_leaves_an_invalid_index(dsn: str) -> None:
         ("error", "22012", "division by zero", None),
         [("d1232z", False, False, True)],
         "INSERT 0 1",
+        "DROP TABLE",
+    ]
+
+
+def _noticed(dsn: str, statements: list[str]) -> list[object]:
+    """`_script`, with each WARNING and NOTICE a statement raised before
+    its answer, as `(severity, sqlstate, message)`."""
+    out: list[object] = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in _SETUP:
+            c.execute(q)
+        c.add_notice_handler(
+            lambda d: out.append((d.severity_nonlocalized, d.sqlstate, d.message_primary))
+        )
+        for q in statements:
+            try:
+                cur = c.execute(q)
+            except psycopg.Error as e:
+                out.append(("error", e.sqlstate, str(e).splitlines()[0], e.diag.statement_position))
+                continue
+            out.append(cur.fetchall() if cur.description else cur.statusmessage)
+    return out
+
+
+_FLAGS_1454 = (
+    "select indexrelid::regclass::text, indisvalid, indisready from pg_index"
+    " where indrelid = '{}'::regclass order by pg_index.indexrelid"
+)
+
+
+@pytest.mark.backlog_fixed("RP-1454")
+def test_an_invalid_index_is_rebuilt_by_reindex(dsn: str) -> None:
+    """An expression index a failed CONCURRENTLY build left keeps its name,
+    keys no write, serves no plan, and is built and made valid by a REINDEX
+    that succeeds, on PostgreSQL 15.20 (a private cluster). Here it was
+    not left at all, and REINDEX rebuilt no index."""
+    failed = ("error", "22012", "division by zero", None)
+    assert _script(
+        dsn,
+        [
+            "drop table if exists d1454",
+            "create table d1454 (a int)",
+            "insert into d1454 values (3), (1)",
+            "create index concurrently d1454z on d1454 ((10 / (a - 1)))",
+            "select indexdef from pg_indexes where indexname = 'd1454z'",
+            "insert into d1454 values (1)",
+            "create index d1454z on d1454 (a)",
+            "set enable_seqscan = off",
+            "explain (costs off) select * from d1454 where 10 / (a - 1) = 5",
+            "reset enable_seqscan",
+            "reindex index d1454z",
+            _FLAGS_1454.format("d1454"),
+            "delete from d1454 where a = 1",
+            "reindex index d1454z",
+            _FLAGS_1454.format("d1454"),
+            "insert into d1454 values (1)",
+            "select count(*) from d1454 where 10 / (a - 1) = 5",
+            "drop table d1454",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 2",
+        failed,
+        [("CREATE INDEX d1454z ON public.d1454 USING btree (((10 / (a - 1))))",)],
+        "INSERT 0 1",
+        ("error", "42P07", 'relation "d1454z" already exists', None),
+        "SET",
+        [("Seq Scan on d1454",), ("  Filter: ((10 / (a - 1)) = 5)",)],
+        "RESET",
+        failed,
+        [("d1454z", False, False)],
+        "DELETE 2",
+        "REINDEX",
+        [("d1454z", True, True)],
+        failed,
+        [(1,)],
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1454")
+def test_an_invalid_unique_index_checks_no_write(dsn: str) -> None:
+    """A UNIQUE index a failed CONCURRENTLY build left lets a duplicate in
+    and answers no query; REINDEX TABLE builds it, REINDEX CONCURRENTLY of
+    the table passes over it with a WARNING, and REINDEX INDEX
+    CONCURRENTLY builds `<name>_ccnew` beside it -- left invalid when it
+    fails, and swapped in with its own oid when it succeeds -- on
+    PostgreSQL 15.20 (a private cluster). Here no index was left, and
+    REINDEX built nothing."""
+    duplicate = ("error", "23505", 'could not create unique index "u1454z"', None)
+    assert _noticed(
+        dsn,
+        [
+            "drop table if exists u1454",
+            "create table u1454 (a int)",
+            "insert into u1454 values (1), (1), (2)",
+            "create unique index concurrently u1454z on u1454 (a)",
+            "insert into u1454 values (2)",
+            "select count(*) from u1454 where a = 2",
+            "reindex table u1454",
+            "reindex table concurrently u1454",
+            "reindex index concurrently u1454z",
+            _FLAGS_1454.format("u1454"),
+            "delete from u1454 where a in (1, 2)",
+            "reindex index concurrently u1454z",
+            _FLAGS_1454.format("u1454"),
+            "insert into u1454 values (5), (5)",
+            "reindex table u1454",
+            _FLAGS_1454.format("u1454"),
+            "begin",
+            "reindex table concurrently u1454",
+            "rollback",
+            "drop table u1454",
+        ],
+    ) == [
+        ("NOTICE", "00000", 'table "u1454" does not exist, skipping'),
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 3",
+        duplicate,
+        "INSERT 0 1",
+        [(2,)],
+        duplicate,
+        (
+            "WARNING",
+            "0A000",
+            'cannot reindex invalid index "public.u1454z" concurrently, skipping',
+        ),
+        ("NOTICE", "00000", 'table "u1454" has no indexes that can be reindexed concurrently'),
+        "REINDEX",
+        ("error", "23505", 'could not create unique index "u1454z_ccnew"', None),
+        [("u1454z", False, False), ("u1454z_ccnew", False, False)],
+        "DELETE 4",
+        "REINDEX",
+        [("u1454z_ccnew", False, False), ("u1454z", True, True)],
+        (
+            "error",
+            "23505",
+            'duplicate key value violates unique constraint "u1454z"',
+            None,
+        ),
+        "REINDEX",
+        [("u1454z_ccnew", True, True), ("u1454z", True, True)],
+        "BEGIN",
+        (
+            "error",
+            "25001",
+            "REINDEX CONCURRENTLY cannot run inside a transaction block",
+            None,
+        ),
+        "ROLLBACK",
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1454")
+def test_every_kind_of_build_leaves_an_invalid_index(dsn: str) -> None:
+    """A failed CONCURRENTLY build of a UNIQUE expression index, of a
+    UNIQUE partial index and of an expression index each leaves an invalid
+    index. REINDEX TABLE builds them in oid order, and one that fails takes
+    the others back with it, on PostgreSQL 15.20 (a private cluster)."""
+    flags = (
+        "select indexrelid::regclass::text, indisvalid, indisready, indislive, indisunique"
+        " from pg_index where indrelid = 'e1454'::regclass order by pg_index.indexrelid"
+    )
+    assert _script(
+        dsn,
+        [
+            "drop table if exists e1454",
+            "create table e1454 (a int, b int)",
+            "insert into e1454 values (1, 1), (1, 3), (2, 2)",
+            "create unique index concurrently e1454z on e1454 ((a + 0))",
+            "create unique index concurrently e1454p on e1454 (a) where b > 0",
+            "create index concurrently e1454q on e1454 ((10 / (b - 2)))",
+            flags,
+            "insert into e1454 values (1, 5)",
+            "select count(*) from e1454 where a + 0 = 1",
+            "reindex table e1454",
+            "delete from e1454 where a = 1",
+            "reindex table e1454",
+            flags,
+            "delete from e1454 where b = 2",
+            "reindex table e1454",
+            flags,
+            "insert into e1454 values (7, 9)",
+            "insert into e1454 values (7, 9)",
+            "insert into e1454 values (8, 2)",
+            "drop table e1454",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 3",
+        ("error", "23505", 'could not create unique index "e1454z"', None),
+        ("error", "23505", 'could not create unique index "e1454p"', None),
+        ("error", "22012", "division by zero", None),
+        [
+            ("e1454z", False, False, True, True),
+            ("e1454p", False, False, True, True),
+            ("e1454q", False, False, True, False),
+        ],
+        "INSERT 0 1",
+        [(3,)],
+        ("error", "23505", 'could not create unique index "e1454z"', None),
+        "DELETE 3",
+        ("error", "22012", "division by zero", None),
+        [
+            ("e1454z", False, False, True, True),
+            ("e1454p", False, False, True, True),
+            ("e1454q", False, False, True, False),
+        ],
+        "DELETE 1",
+        "REINDEX",
+        [
+            ("e1454z", True, True, True, True),
+            ("e1454p", True, True, True, True),
+            ("e1454q", True, True, True, False),
+        ],
+        "INSERT 0 1",
+        ("error", "23505", 'duplicate key value violates unique constraint "e1454z"', None),
+        ("error", "22012", "division by zero", None),
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1454")
+def test_what_an_invalid_index_is_refused_for(dsn: str) -> None:
+    """CLUSTER, ALTER TABLE CLUSTER ON and ON CONFLICT refuse an index a
+    failed CONCURRENTLY build left; CREATE INDEX CONCURRENTLY refuses a
+    transaction block and a partitioned table, on PostgreSQL 15.20 (a
+    private cluster). ADD PRIMARY KEY USING INDEX is checked by message
+    only: its position is RP-1766's."""
+    out = _script(
+        dsn,
+        [
+            "drop table if exists c1454, c1454p",
+            "create table c1454 (a int)",
+            "insert into c1454 values (1), (1)",
+            "create unique index concurrently c1454z on c1454 (a)",
+            "cluster c1454 using c1454z",
+            "alter table c1454 cluster on c1454z",
+            "insert into c1454 values (7) on conflict (a) do nothing",
+            "alter table c1454 add primary key using index c1454z",
+            "begin",
+            "create index concurrently on c1454 (a)",
+            "rollback",
+            "create table c1454p (a int) partition by range (a)",
+            "create index concurrently on c1454p (a)",
+            "drop table c1454, c1454p",
+        ],
+    )
+    pk = out.pop(7)
+    assert isinstance(pk, tuple) and pk[:3] == ("error", "55000", 'index "c1454z" is not valid')
+    assert out == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "INSERT 0 2",
+        ("error", "23505", 'could not create unique index "c1454z"', None),
+        ("error", "0A000", 'cannot cluster on invalid index "c1454z"', None),
+        ("error", "0A000", 'cannot cluster on invalid index "c1454z"', None),
+        (
+            "error",
+            "42P10",
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            None,
+        ),
+        "BEGIN",
+        (
+            "error",
+            "25001",
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+            None,
+        ),
+        "ROLLBACK",
+        "CREATE TABLE",
+        ("error", "0A000", 'cannot create index on partitioned table "c1454p" concurrently', None),
         "DROP TABLE",
     ]
 

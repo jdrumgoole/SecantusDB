@@ -2005,6 +2005,9 @@ impl PgHandler {
         let scans = match stmt {
             Statement::Select(sel) => {
                 let cleared = if tree.name == "Sort" {
+                    // Ordered by the keys no WHERE constant fixes (RP-1348).
+                    let reduced = self.joined_reduced_order_select(sel).map(|(s, _)| s);
+                    let sel = reduced.as_ref().unwrap_or(sel);
                     self.joined_sort_select(sel)
                         .or_else(|| self.class_join_order(sel, None).map(|o| o.select))
                 } else {

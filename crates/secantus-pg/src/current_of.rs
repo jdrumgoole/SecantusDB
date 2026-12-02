@@ -48,39 +48,42 @@ impl PgHandler {
         let Ok(indexes) = self.storage.list_indexes(self.db(), &sel.table) else {
             return false;
         };
-        indexes.iter().any(|ix| {
-            if ["partialFilterExpression", "sqlMethod", "sqlKeys"]
-                .iter()
-                .any(|k| ix.contains_key(*k))
-            {
-                return false;
-            }
-            let Ok(key) = ix.get_document("key") else {
-                return false;
-            };
-            let cols: Vec<(&str, bool)> = key
-                .iter()
-                .map(|(f, d)| (f.as_str(), !matches!(d, Bson::Int32(-1) | Bson::Int64(-1))))
-                .collect();
-            if cols.len() < sel.order.len() {
-                return false;
-            }
-            // An ascending index column keeps NULLs last, a descending one
-            // first; a backward scan reverses both.
-            let matches = |backward: bool| {
-                sel.order.iter().zip(&cols).all(|(k, (f, asc))| {
-                    let ascending = *asc != backward;
-                    let nulls_last = ascending;
-                    k.field == *f
-                        && k.ascending == ascending
-                        && matches!(
-                            (&k.nulls, nulls_last),
-                            (Nulls::Last, true) | (Nulls::First, false)
-                        )
-                })
-            };
-            matches(false) || matches(true)
-        })
+        indexes
+            .iter()
+            .filter(|ix| secantus_storage::index_ready(ix))
+            .any(|ix| {
+                if ["partialFilterExpression", "sqlMethod", "sqlKeys"]
+                    .iter()
+                    .any(|k| ix.contains_key(*k))
+                {
+                    return false;
+                }
+                let Ok(key) = ix.get_document("key") else {
+                    return false;
+                };
+                let cols: Vec<(&str, bool)> = key
+                    .iter()
+                    .map(|(f, d)| (f.as_str(), !matches!(d, Bson::Int32(-1) | Bson::Int64(-1))))
+                    .collect();
+                if cols.len() < sel.order.len() {
+                    return false;
+                }
+                // An ascending index column keeps NULLs last, a descending one
+                // first; a backward scan reverses both.
+                let matches = |backward: bool| {
+                    sel.order.iter().zip(&cols).all(|(k, (f, asc))| {
+                        let ascending = *asc != backward;
+                        let nulls_last = ascending;
+                        k.field == *f
+                            && k.ascending == ascending
+                            && matches!(
+                                (&k.nulls, nulls_last),
+                                (Nulls::Last, true) | (Nulls::First, false)
+                            )
+                    })
+                };
+                matches(false) || matches(true)
+            })
     }
 
     /// `filter` with a `WHERE CURRENT OF` marker replaced by the id of the

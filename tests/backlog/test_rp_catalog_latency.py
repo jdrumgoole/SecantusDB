@@ -558,3 +558,73 @@ def test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time(pg: Any)
         f"{early * 1000:.1f} ms each, the last {BLOCK_SAMPLE} {late * 1000:.1f} ms each "
         f"(all: {', '.join(f'{c * 1000:.0f}' for c in costs)} ms)"
     )
+
+
+@pytest.mark.backlog("RP-1765")
+def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
+    pg_pair: tuple[Any, Any],
+) -> None:
+    """PostgreSQL 15.20 takes the same time for a `CREATE TABLE` inside a
+    transaction block whatever the schema holds (private cluster,
+    2026-12-02: the second to eighth of eight in a block 3.0 ms each with
+    no other table, 3.2 ms with 400). A debug `secantusd-pg` on Linux
+    (Ubuntu 24.04 / WSL2, `8db35e7a8`) took 41.4 ms with none and 141.6 ms
+    with 400, where autocommit stayed at 35 ms: every statement after
+    the block's first DDL rebuilds the catalog the planner sees from all
+    of the schema. Same block on both servers, taken in alternation,
+    each position the fastest of its rounds: the last four of sixteen
+    on the grown server within a tenth again of the empty one's, plus
+    2 ms."""
+    small, large = pg_pair
+    _grow(large, "rp_bg", GROWTH_TABLES)
+    rounds: dict[int, list[list[float]]] = {0: [], 1: []}
+    for r in range(3):
+        for side, conn in ((0, small), (1, large)) if r % 2 == 0 else ((1, large), (0, small)):
+            rounds[side].append(_block_costs(conn, f"rp_bg{side}_{r}"))
+    best = {
+        side: [min(b[i] for b in blocks) for i in range(BLOCK_STATEMENTS)]
+        for side, blocks in rounds.items()
+    }
+    late = {side: statistics.median(c[-BLOCK_SAMPLE:]) for side, c in best.items()}
+    assert late[1] < 1.1 * late[0] + 0.002, (
+        f"the last {BLOCK_SAMPLE} of {BLOCK_STATEMENTS} CREATE TABLEs in a block: "
+        f"{late[0] * 1000:.1f} ms each with no other table, "
+        f"{late[1] * 1000:.1f} ms with {GROWTH_TABLES}"
+    )
+
+
+#: A join of `pg_attribute` to `pg_class` by a relation's name, as `psql`'s
+#: `\d` family and ORM introspection write it.
+JOIN_BY_NAME_QUERY = (
+    "SELECT a.attname, coll.collname FROM pg_catalog.pg_attribute a "
+    "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+    "LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation "
+    "WHERE c.relname = 'rp_jn' AND a.attnum > 0"
+)
+
+
+def _join_by_name(conn: Any, _: str) -> float:
+    start = time.monotonic()
+    assert conn.execute(JOIN_BY_NAME_QUERY).fetchall() == [("v", "C")]
+    return time.monotonic() - start
+
+
+@pytest.mark.backlog("RP-1768")
+def test_a_catalog_join_by_relation_name_costs_the_same_at_400_tables(
+    pg_pair: tuple[Any, Any],
+) -> None:
+    """PostgreSQL 15.20 answers a join of `pg_attribute` to `pg_class` by
+    a relation's name through `pg_class_relname_nsp_index` and
+    `pg_attribute_relid_attnum_index`, in the same time whatever the
+    schema holds (throwaway private cluster, 2026-12-02: 0.3 ms with no
+    other table, 0.4 ms with 3,200). A release `secantusd-pg` on Linux
+    (`8db35e7a8`) took 21.9 ms and 483.9 ms, a debug one 5.7 s at 3,733
+    relations: the join reads every relation's attributes. Paired rounds
+    as the other pairs here; within a tenth again plus 1 ms with 400
+    tables."""
+    small, large = pg_pair
+    for conn in (small, large):
+        conn.execute('CREATE TABLE rp_jn (v text COLLATE "C")')
+    _grow(large, "rp_jg", GROWTH_TABLES)
+    pairs = _paired(small, large, _join_by_name, "rp_jn")
+    assert _median_excess(pairs, 1.1) < 0.001, _ratios(pairs, "catalog join by name", GROWTH_TABLES)

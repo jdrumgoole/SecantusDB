@@ -205,6 +205,8 @@ one beside it.
       followed the runner rather than its pytest child).
       **If it recurs, capture the exception text and errno before theorising** —
       that names the failure and distinguishes the remaining possibilities.
+      Not seen on Linux (2026-12-02, Ubuntu 24.04 on WSL2, RP-014's run):
+      it passed in both transports, 4.02 s sync and 4.02 s async.
       Backlog-ID: RP-006
       Verify: none -- client-side psycopg test flake connecting to reserved addresses; never touches the server
 
@@ -420,33 +422,51 @@ one beside it.
   "Canceled on identification as a pivot, during commit attempt", where
   PostgreSQL commits. So the false pivot is found at commit too, not only
   during a write.
+  **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+  debug build of `0fc38048a`):** the `predicate-gin` case 40 times,
+  alone and then beside the other Phase 1 loops (load 7 to 13), each
+  run also taking RP-1652's `inet-analyze` case; none raised 40001.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
-- [ ] **RP-911's regression test failed twice on `main`'s Linux CI on
-  2026-11-23; regression or noise not yet known.**
-  `tests/backlog/test_rp_catalog_latency.py::test_the_first_catalog_query_after_ddl_costs_the_same_at_800_tables_within_a_tenth`
-  (the `pg-oracle (backlog)` job) asserts that the first catalog query
-  after DDL on a server with 800 more tables costs no more than 1.1 times
-  its pair's plus 1 ms, as the median of 15 paired rounds. Its 2026-11-17
-  rewrite (paired rounds instead of each server's minimum) followed four
-  PRs whose verdicts CI noise had flipped. On 2026-11-23 it failed on two
-  consecutive MongoDB-only merges to `main`, which do not reach the PG
-  server's catalog code: run 45100149143 (`daad5bf1d`, PR #2958), median
-  42.3 ms with no other table against 53.7 ms with 800; and run
-  45150181851 (`4953e53be`, PR #2963), 31.6 ms against 37.3 ms. That is
-  18-27% over, not a borderline miss, and both were in the same job. The
-  run between them (`fc60922b9`) passed. Next step: run the test 20 times
-  on Linux x86_64 (or on CI with `workflow_dispatch`) against the PG
-  server built at `cce0bb9cd` and at the current `main`, to tell whether
-  the first query after DDL now grows with the schema again (a real
-  RP-911 regression) or the bound sits inside the runner's noise. If it
-  is noise, the fix is the measurement, not the bound. Filed by the
-  MongoDB session; nothing on the PG side was changed. (The same tests'
-  `relation "..." does not exist` failures of 2026-11-24 were RP-1080, a
-  catalog version moved before its commit, fixed: they are not this
-  latency question.)
-  Verify: none -- intermittent on Linux CI; RP-911's regression test is the check
-  Backlog-ID: RP-1078
+- [ ] **A join of `pg_attribute` to `pg_class` by a relation's name reads
+  every relation's attributes: it costs 70 times PostgreSQL's and grows
+  with the schema.** `SELECT a.attname, coll.collname FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_collation coll ON
+  coll.oid = a.attcollation WHERE c.relname = 't' AND a.attnum > 0`, the
+  shape `psql`'s `\d` family and ORM introspection write: PostgreSQL 15.20
+  (throwaway private cluster, 2026-12-02) 0.3 ms with no other table and
+  0.4 ms with 3,200, through `pg_class_relname_nsp_index` and then
+  `pg_attribute_relid_attnum_index` for the one relation found. A release
+  `secantusd-pg` on Linux (`8db35e7a8`) 21.9 ms and 483.9 ms; a debug one
+  5.7 s at 3,733 relations, 66 ms against 251 ms at 400 in the gap test.
+  The catalog statements that name a relation by `regclass` (RP-1100's
+  pairs) are within a tenth; this join by name is not. Found working the
+  Linux plan (RP-1081's probe, which used this query).
+  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_catalog_join_by_relation_name_costs_the_same_at_400_tables
+  Backlog-ID: RP-1768
+- [ ] **A `CREATE TABLE` inside a transaction block costs more the more
+  tables the database has; in autocommit it does not.** A debug
+  `secantusd-pg` on Linux (Ubuntu 24.04 / WSL2, `8db35e7a8`,
+  2026-12-02), eight `CREATE TABLE`s in autocommit and then eight in one
+  block, four times: with no other table 35.2 ms in autocommit, 36.0 ms
+  for a block's first, 41.4 ms for the rest; with 400 tables 35.9 ms,
+  76.6 ms and 141.6 ms. PostgreSQL 15.20 (private cluster, same
+  measurement) 4.9 / 3.4 / 3.0 ms and 4.4 / 3.3 / 3.2 ms. The gap test
+  measures 23.7 ms against 111.6 ms for the last four of sixteen. The
+  likely cause, read from the code and not yet profiled: in a
+  block that has written the catalog, `install_user_types` neither
+  reuses nor records the catalog view it publishes
+  (`block_wrote_catalog` moves `serial` off 0, and a read on the
+  block's own session may not fill a shared cache), so each later
+  statement rebuilds it from every table: migration tools (Alembic,
+  Django) run their DDL this way. PostgreSQL reads its own transaction's
+  catalog rows through the same caches and indexes, invalidating only
+  the entries a command names (`CommandCounterIncrement`). RP-1112 fixed
+  growth with the block's length, not with the schema; this may be what
+  RP-1530's late statements met on a module server already holding
+  hundreds of tables. Found working the Linux plan's Phase 2.
+  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables
+  Backlog-ID: RP-1765
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
   a transaction block cost over twice the first ones, once, on Linux CI
   (2026-11-30).** RP-1112's regression test
@@ -460,6 +480,14 @@ one beside it.
   were flat at about 35 to 59 ms a statement. The cause is not known:
   runner load over the end of both blocks, or a cost that grows there. On
   another sighting, time longer blocks on Linux before touching the limit.
+  **Timed on Linux (2026-12-02, Ubuntu 24.04 on WSL2, debug build of
+  `8db35e7a8`):** within one block the cost barely grows, the last
+  quarter against the first 34.6 to 34.3 ms at 16 statements, 46.0 to
+  43.2 at 32, 69.4 to 62.1 at 64. But each larger block ran on a schema
+  the smaller ones had grown (0, 48, then 144 tables), and its
+  statements cost more with every table: that is RP-1765, a block's
+  DDL growing with the SCHEMA, which a module-scoped server holding
+  hundreds of tables would show as late statements costing twice.
   Verify: none -- one failure on a Linux runner, not reproduced; the regression test stays in CI
   Backlog-ID: RP-1530
 - [ ] **NOT REPRODUCED -- left open as a watch item. A cancel during the
@@ -510,6 +538,10 @@ one beside it.
   What remains is the CPU the parse threads abandoned BEFORE the cancel
   take until they finish, since libpg_query cannot be stopped mid-parse.
   Left open as a watch item until the lane stays green.
+  **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+  debug build of `8db35e7a8`, `SECANTUS_PG_CANCEL_TRACE=1`):** both
+  tests 60 times at load 7 to 13 (the other Phase 1 loops beside them),
+  none late.
   Backlog-ID: RP-571
   Verify: none -- intermittent, Linux CI only, not reproduced on macOS; RP-002's two regression tests are the check, and print the cancel trace on a miss
 - [ ] **RUST pgserver: the planner's choices that decide row order are only
@@ -1125,6 +1157,33 @@ one beside it.
       once in two tries; `./inv validate-psycopg-rust --tls` on a
       developer's machine holds every test to one run. Nothing gates the
       plain number on Linux.
+
+      - **Measured 2026-12-02 on a quiet Linux machine** (Ubuntu 24.04 on
+        WSL2, 16 cores, load 0.7 to 1.5 throughout; a release build of
+        `8db35e7a8`; `./inv validate-psycopg-rust --tls`): 5,788 started
+        and 5,788 reported in each transport, 5,657 passed both ways.
+        **Every NOTIFY test passed, in both transports**: `test_notify`
+        0.509 / 0.511 s, `test_notify_timeout` 0.506 / 0.505 s, the async
+        twins 0.502 to 0.513 s, all eight `test_notify_query_notify` cases,
+        `test_notifies` 0.514 / 0.516 s. `test_leak` 72 of 72 in both
+        files. **`test_type_error_shadow` passed in 13.2 s** (plain and
+        TLS) against its 20 s. So the plan's step 3: on Linux itself the
+        server is on time; what fails on `ubuntu-latest` is that runner
+        and the lane's debug build, and `SHARED_RUNNER_NOISE` keeps its
+        carve-out with this measurement in its reason. The latest CI run
+        before it (2026-12-01, run 46555081992) failed only
+        `test_type_error_shadow`, at the 20 s timeout, in both transports.
+        The 13 other failures here were the gauge's own proxy, not the
+        server: `pproxy` installs uvloop when it can import it, and
+        uvloop 0.22 under Python 3.12 has no loop for its
+        `get_event_loop()`, so it exits before listening (every
+        `test_cancel_safe_*`, `test_remote_closed` and
+        `test_wait_remote_closed` case). The `admin` extra brings uvloop
+        (`uvicorn[standard]`); CI syncs `--extra dev` only and passes them.
+        Run the gauge from a venv without `admin`, or expect those 13.
+        **Left for Joe**: whether the plain Linux number gets a gate. On
+        that runner it would fail on `test_type_error_shadow` every run,
+        which PostgreSQL itself does not fit there (above).
       Backlog-ID: RP-014
       Verify: none -- CI-runner timing flakes in psycopg's own suite on Linux
 
@@ -1254,6 +1313,12 @@ one beside it.
       with it, all reached their timing assertion. PostgreSQL makes a
       committed `CREATE TABLE` visible to its own session's next statement
       every time.
+      **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+      debug build of `8db35e7a8`):** a server grown to 3,200 tables, then
+      2,000 `CREATE TABLE`s each followed at once by the test's collation
+      query on the same connection: every one found its table. The test
+      itself passed 3 of 3 alone. (A first probe that joined `pg_class`
+      by name instead found RP-1768.)
       Verify: none -- intermittent (2 of 11 runs), not reproducible on demand; the test named above is where it shows
       Backlog-ID: RP-1081
 
@@ -1302,6 +1367,18 @@ one beside it.
       query at 3,200 tables took 0.89 ms less (60 interleaved rounds).
       About 0.4 to 0.7 ms of 13 ms still grows there; what CI's runner
       measures with the fix is not known yet.
+      **Measured on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2, a
+      quiet box, debug build of `8db35e7a8`):** the 3,200-table pair at
+      ratio medians of 1.04, 1.04 and 1.03 (18.2 to 18.4 ms with no other
+      table, 18.7 to 19.1 with 3,200), and the 800-table pair at 1.04,
+      1.02 and 1.00, then 20 runs more at 1.01 to 1.03, all passing.
+      About 0.5 to 0.9 ms of 18 ms still grows at 3,200 tables here too.
+      (This was RP-1078: RP-911's 800-table pair failed twice on `main`
+      on 2026-11-23, at 42.3 against 53.7 ms and 31.6 against 37.3 ms, on
+      MongoDB-only merges. Those failures came before this item's
+      2026-11-27 fixes, which measured real growth on CI's runner, so
+      the old tree, `cce0bb9cd`, was not rebuilt to time again: the 20
+      Linux runs above are the current tree's answer.)
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
@@ -1354,6 +1431,17 @@ one beside it.
           transaction that holds a higher RecordId than any committed one;
         - a record replayed from the oplog after `largest_record_id` read
           the table.
+      **Not reproduced on Linux x86_64 either (2026-12-02, Ubuntu 24.04 on
+      WSL2, `0fc38048a`):** 12 runs of 40 kills with a debug build (CI's
+      seed first, then 11 random seeds) and 8 runs of 100 kills with the
+      PGO release build, 1,280 kill cycles, none failed and no
+      `WT_DUPLICATE_KEY`. Read against both leads, the counter itself
+      holds: every write to a collection's table takes its RecordId from
+      `mint_record_id` (the replay's inserts too), the first mint reads
+      `largest_record_id` under the counter's own lock, and only a drop
+      or a rename resets a counter. So the duplicate needs a key in the
+      table that no mint handed out, or a counter reset while another
+      transaction held a higher RecordId; the kill loop runs neither DDL.
       Verify: none -- one failure on a Linux runner, not reproduced; `test_pg_kill_loop` is where it shows
       Backlog-ID: RP-1729
 
@@ -1379,7 +1467,32 @@ one beside it.
       worker still RUNNING while a round's scan is planned (a slow Linux
       runner stretches it), and the CI worker's test order on the shared
       module-scoped server. On another sighting, start there.
-      Verify: none -- one failure on a Linux runner, not reproduced; RP-1514's regression test stays in CI
+      **Not reproduced on Linux x86_64 either (2026-12-02):** the
+      `inet-analyze` case 40 times beside RP-848's (see there), every
+      result PostgreSQL's. Still not tried: an autovacuum worker running
+      while a round's scan is planned.
+      **Second sighting (2026-12-02):** snapshot PR #3434 (run 46808613488,
+      job 143212971869, `fe2ede83`, RP-1454's unready indexes; its new
+      `ready` filter cannot drop this index, since `index_ready` is false
+      only for a failed CONCURRENTLY build). The test was
+      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages[bit]`
+      (RP-287), and ALL six rounds were 40001 against `ok 40001 40001 40001
+      ok ok`. That test runs no ANALYZE, and in the first sighting the
+      rounds after the test's ANALYZE came right. ANALYZE and VACUUM bump
+      the catalog version (`put_comment_doc`), so the shape fits a stale
+      `am_shapes` memo (am_ssi.rs: stamped with the version loaded BEFORE
+      the index list is read) lacking the new GIN index until the next
+      bump. One way in is the window the DDL path documents, where the
+      version moves when the DDL runs, before its commit (the second bump
+      is under `marks.end()`). Probed with a debug build of tree
+      `006b78ec` (it has the memo): two connections planning `@>` scans
+      of the table through every drop / create / GIN build / 3,000-row
+      insert, 25 rounds, every one `ok`. So a concurrent planner alone
+      does not trigger it. Next: an autovacuum worker mid-run during the
+      CREATE INDEX (it reaches `am_built`/`am_shapes` from its own
+      handler), and whether CREATE INDEX in autocommit takes the
+      post-commit bump.
+      Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
 ## Found by a CI run (2026-11-28)
@@ -1510,6 +1623,20 @@ per query.
       server's whole life, a second session reading the catalog beside
       every connection, so a fix should prove the catalog caches cannot
       take that session's view as the connection's.
+      **Not reproduced on Linux x86_64 (2026-12-02, Ubuntu 24.04 on WSL2,
+      debug build of `0fc38048a`, a private PostgreSQL 15.20 as the
+      reference):** the corpus test 575 times, 200 serially, 75 two at a
+      time and 300 three at a time at load 7 to 13, none wrong. A probe
+      aimed at the lead (release build, four connections each running
+      `COMMENT ON INDEX` then `obj_description` at once, two more running
+      DDL to move the catalog version, `autovacuum_naptime = 1`) answered
+      489 of 489 right in 60 s. Read against the lead: the planner
+      thread's publication is keyed by store, database, catalog version,
+      serial and `search_path`, and one assembled under a user
+      transaction's own session is never recorded, so a launcher's view
+      could only be reused by a statement of the same database at the
+      same version, which both read committed; a stale view would need a
+      catalog version visible before its write.
       Backlog-ID: RP-499
       Verify: none -- seen twice in Linux CI (2026-11-07, 2026-11-09), 600 + ~2,000 local runs never reproduced it
 
@@ -2574,24 +2701,25 @@ a regression test.
       Backlog-ID: RP-1599
 
 - [ ] **A LEFT JOIN that probes its nullable side's primary key is
-      unpriced beside another ON clause, an `IS NULL` test, an ORDER BY
-      or a LIMIT, on an expression key, and through a Memoize.** RP-1317
+      unpriced beside another ON clause, an `IS NULL` test or a LIMIT, on
+      an expression key, and through a Memoize.** RP-1317
       draws the `Nested Loop Left Join` into `k_pkey` for one column
       equality. With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a
       private PostgreSQL 15.20 cluster draws the same loop, `Index Cond:
       (a = e.a)`, where this server prints every cost zero: `on e.a = k.a
       and k.b <> e.b` (the scan's `Filter: (b <> e.b)`), `and e.b = k.b`
       (`Filter: (e.b = b)`), `on e.a + 1 = k.a` (`Index Cond: (a = (e.a +
-      1))`), `and k.b is null` in the WHERE (the loop's `Filter`),
-      `order by e.a` (a Sort over it) and `limit 1`. `m left join big on
+      1))`), `and k.b is null` in the WHERE (the loop's `Filter`) and
+      `limit 1`. `m left join big on
       m.a = big.a` (1000 rows of ten keys, a 20,000-row primary key) is
       there the loop into a Memoize, `Cache Mode: logical`.
       `hash_join_of_with` takes a parameterized loop only with no further
       clause, join filter or expression key, and `unique_key_other_paths`
       answers none for a memoized one; which step declines the `IS NULL`
-      test, the Sort and the Limit is not yet known. Found while working
-      RP-1317.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
+      test and the Limit is not yet known. `order by e.a`, a Sort over
+      the loop, is priced since RP-1119's second part. Found while
+      working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
       Backlog-ID: RP-1615
 
 - [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
@@ -3166,64 +3294,38 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
       Backlog-ID: RP-1762
 
-- [ ] **A Sort of an ORDER BY on a join key over a two-table join is
-      unpriced.** With no LIMIT, `e`, `k` analysed (1000 rows, `k.a` the
-      primary key), PostgreSQL 15.20 prices the Sort as `cost_sort` over
-      the join's cheapest path: `explain select e.b, k.b from e join k on
-      e.a = k.a order by k.a` is `Sort (cost=94.97..97.47 rows=1000
-      width=10)` over the Hash Join (cost=27.50..45.14, width 10 with `k.a`
-      a resjunk column). Here every node is `cost=0.00..0.00 rows=0
-      width=0`, `order by e.a` and a LEFT join's key too:
-      `narrow_sort_column` declines a join key because a merge join yields
-      that order, and the model does not weigh `pathkeys`. The faithful
-      fix is `create_ordered_paths`: the cheapest total path sorted against
-      the cheapest path already in the key's class order, keeping the
-      cheaper (`add_path`'s 1.01 fuzz). Those keyed paths are the merges
-      `hash_join_of` builds (both sides sorted, when no key is indexed)
-      and, over a unique indexed key, `unique_key_other_paths`' `JoinRel`
-      (`cheapest_keyed_on(CLASS)`), neither of which `hash_join_of`
-      returns today beside its pick. A LEFT join's merge paths are keyed
-      only with the preserved side outer (`build_join_pathkeys` gives a
-      JOIN_RIGHT none), so `order by k.a` over `e left join k` is always a
-      Sort. Since RP-1119's first part, an ORDER BY on any other column
-      is priced on the narrow path, over joined rows (an alias, an
-      ordinal, a comma join) and over the Nested Loop a WHERE constant
-      leaves. Since RP-1131 an ORDER BY of the one clause's key over a
-      join whose cheapest path is the merge already in that order prints
-      the merge alone (`joined_merge_order_select`); one whose cheapest
-      path is a hash join stays unpriced, on an expression key too (`e
-      join e e2 on e.a + 1 = e2.a order by e2.a` is 15.20's `Sort
-      (cost=107.33..109.83 rows=1000 width=14)` over the Hash Join). Found
-      while working RP-1056.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key over a join prices its sort]
+- [ ] **A join ordered by its key is unpriced where a path already in the
+      key's order is the plan without being the join's cheapest, and in a
+      descending order.** With `e`, `k`, `f` analysed (`f`: 500 rows, no
+      index; `k.a` the primary key), PostgreSQL 15.20 plans `explain
+      select k.b, f.b from k join f on k.a = f.a order by k.a` as the
+      Merge Join (cost=30.69..60.94) over `k_pkey` and a Sort of `f`: the
+      join's cheapest path is the Hash Join (27.50..36.81), but
+      `create_ordered_paths` keeps the merge, already in the key's order,
+      over the Sort of the hash join (59.23..60.48). Here the Sort is
+      printed unpriced. Ordered by `k.a desc` the plan is that Sort
+      (`Sort Key: k.a DESC`, cost=59.23..60.48), unpriced here too: the
+      merges in a descending order read each input from its other end
+      (`select_outer_pathkeys_for_merge` adopts the query's pathkeys; a
+      backward index scan), which `hash_join_of_with` and
+      `unique_key_other_paths` do not cost. Also unpriced: a LEFT join
+      whose preserved side's keyed merge is that plan (`k left join k3 on
+      k.a = k3.a order by k.a`, 15.20's Merge Left Join cost=5.60..52.60),
+      a join on a second clause (`on e.a = k.a and e.b = k.b order by
+      k.a`, its Sort cost=53.57..53.82), a key with an index that is not
+      unique, and a nested loop whose outer is read through an index. Since
+      RP-1119's second part, a join ordered by a key of its one clause --
+      on the narrow path or over joined rows, inner or LEFT, an alias, an
+      ordinal, a comma join, a column beside an expression key -- prices
+      the Sort over the cheapest path where no path in the key's order
+      (`KeyedPaths::keyed`) comes within the 1.01 fuzz, and prints the
+      cheapest path alone where it is a merge in that order. The faithful
+      fix draws the keyed path's plan where it wins (`key_order_of` returns
+      `Unpriced` there): the merge `unique_key_other_paths`' `JoinRel`
+      finds with `cheapest_keyed_on(CLASS)`, or the cheaper of
+      `hash_join_of_with`'s merges. Found while working RP-1056.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
-
-- [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a
-      WHERE constant fixes over one table or beside another key.**
-      `explain select e.b from e where e.b = 'v1' order by e.b` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) prints a priced `Sort`
-      (`Sort Key: b`, cost=20.82..21.07) over the Seq Scan; PostgreSQL
-      15.20 prints the Seq Scan alone (cost=0.00..17.50 rows=100 width=3):
-      the constant is in the column's equivalence class, so the pathkey is
-      redundant (`pathkey_is_redundant`). `select * from k where a = 5
-      order by a` is an unpriced Sort over the Index Scan (PostgreSQL's
-      Index Scan alone, cost=0.28..8.29). A redundant key beside another
-      is printed too: `... e join k on e.a = k.a where e.b = 'v1' order by
-      e.b, k.b` is an unpriced `Sort Key: e.b, k.b` where PostgreSQL sorts
-      by `k.b` alone over the Hash Join (cost=41.82..42.07 rows=100
-      width=6), and `select a from e where b = 'v1' and a > 5 order by b,
-      a` prints `Sort Key: b, a` for PostgreSQL's `Sort Key: a` (the costs
-      already match). Since RP-1172 a two-table join whose ONE ORDER BY
-      column is fixed prints no Sort (`narrow_order_redundant`,
-      `joined_redundant_order_select`); one table's Sort is drawn by
-      `explain::plan_tree` from every `sel.order` key, and the scan's
-      width must keep the ORDER BY column as its resjunk entry when the
-      Sort goes (`select a from e where b = 'v1' order by b` is width 7).
-      The type check is `constant_in_class` (scan_estimate.rs): a cast
-      column (`a = 5.0` over an integer) keeps its Sort. Found while
-      working RP-1172.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a single table's order by a column a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[an index scan's order by the key a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[a join's sort keys only the order by columns no where fixes], tests/backlog/test_rp_explain_costs.py::test_plan[a single table's sort keys only the order by columns no where fixes]
-      Backlog-ID: RP-1348
 
 - [ ] **EXPLAIN ANALYZE of a two-table join whose WHERE filters one side
       counts no rows below the join.** `explain (analyze, timing off,
@@ -4837,19 +4939,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A failed CREATE INDEX CONCURRENTLY leaves no invalid index.** On
-      PostgreSQL 15.20 (a private cluster) the build commits the catalog row
-      first, and one that fails (22012 from a key, 23505 from a duplicate)
-      leaves the index INVALID: `indisvalid` and `indisready` false,
-      `indislive` true, its name taken (42P07) until DROP INDEX, and writes
-      neither maintain it nor are checked by it. Here `CONCURRENTLY` is
-      planned as the plain form (only its table lock differs), so a build
-      that fails leaves no index and its name is free. The fix needs the two
-      flags kept per index, and the writes, the planner and REINDEX to heed
-      them.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_failed_concurrent_build_leaves_an_invalid_index
-      Backlog-ID: RP-1454
 - [ ] **A partial index over plain columns ignores an error in its
       predicate.** With rows 3 and 1, `create index dz on d (a) where 10 /
       (a - 1) > 0` is 22012 `division by zero` on PostgreSQL 15.20 (a
@@ -5422,6 +5511,20 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       one, and joins the key's equivalence class.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a numeric equality], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a timestamp range], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a float8 range]
       Backlog-ID: RP-1416
+
+- [ ] **A scan filtered by a comparison over a cast column is unpriced.**
+      `explain select a from e where a = 5.0` (`e (a int, b text)`
+      analysed, 1000 rows) prints `Seq Scan on e (cost=0.00..0.00 rows=0
+      width=0)` over its `Filter: ((a)::numeric = 5.0)`; a private
+      PostgreSQL 15.20 cluster prints `cost=0.00..20.00 rows=5 width=4` (no
+      statistics on the cast expression: `eqsel`'s default 0.005), and a
+      Sort over it (`order by b`) is unpriced too where PostgreSQL's is
+      `cost=20.06..20.07 rows=5 width=7`. The cast keeps the column out of
+      the constant's equivalence class (`constant_in_class`), so an ORDER
+      BY of the column keeps its Sort: only the estimate is missing. Found
+      while working RP-1348.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a comparison over a cast column]
+      Backlog-ID: RP-1769
 
 ## Found while working RP-1027 (2026-11-26)
 
@@ -6955,3 +7058,35 @@ tests are in `tests/backlog/test_rp_found_rp1435.py`.
       there.
       Verify: tests/backlog/test_rp_found_rp1435.py::test_explicit_collations_conflict_below_an_operator, tests/backlog/test_rp_found_rp1435.py::test_a_stored_expressions_explicit_collations_conflict
       Backlog-ID: RP-1755
+
+## Found while working RP-1454 (2026-12-02)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1454.py`.
+
+- [ ] **ADD CONSTRAINT UNIQUE USING INDEX ignores the index it names.**
+      On PostgreSQL 15.20 `alter table x add constraint k unique using
+      index i` makes `i` the constraint's index, renamed to `k` with the
+      NOTICE `ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index
+      "i" to "k"`, and refuses an index that is not unique (42809 `"i" is
+      not a unique index`, DETAIL `Cannot create a primary key or unique
+      constraint using such an index.`) or not valid (55000 `index "i" is
+      not valid`), both at the constraint (position 23 in the test). Here
+      the planner reads `ConstrUnique` without its `indexname`: the
+      constraint is built over no columns, so over a unique index it is
+      23505 `could not create unique index "k"`, `Key ()=() is
+      duplicated.`, and over a plain one it answers ALTER TABLE. ADD
+      PRIMARY KEY USING INDEX, which does take the index, raises the same
+      two refusals with no position and the 42809 with no DETAIL.
+      Verify: tests/backlog/test_rp_found_rp1454.py::test_add_unique_using_index_takes_the_index_over
+      Backlog-ID: RP-1766
+
+- [ ] **`pg_get_indexdef(oid, 0, true)` keeps an operator key's extra
+      parentheses.** psql's `\d` lists an index by the pretty form, which
+      on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
+      plain form prints `(((10 / (a - 1))))`. Here both print the plain
+      form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
+      key (`lower(b)`) prints the same in both. RP-1560 is the same
+      mechanism in a unique violation's DETAIL.
+      Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
+      Backlog-ID: RP-1767
