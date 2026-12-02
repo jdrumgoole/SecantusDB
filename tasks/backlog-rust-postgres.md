@@ -1204,6 +1204,15 @@ one beside it.
       `tmp_path_retention_count = 1`: each run's exit deletes the runs
       before it. Close this when a `cow-root` `storage-engine` job passes
       with that in place.
+      **Scanned 2026-12-02: no 72 GB runner in three and a half weeks.**
+      Every `storage-engine (ubuntu-latest)` job of `test.yml` from
+      2026-11-08 to run 46784476264, 276 of them, passed. 235 printed
+      their disk: 207 on `/dev/root 145G`, 28 on `/dev/mapper/cow-root
+      145G`, none on the 72 GB `cow-root`. So `cow-root` is not the small
+      disk by itself; the size is. The letter of the close condition is
+      met by those 28, and its point -- the job passing on the 72 GB disk
+      -- is not, because that runner was never handed out; whether to
+      close on that is Joe's call.
       Backlog-ID: RP-312
       Verify: none -- seen once in CI, not reproduced; a gap test needs the writer named first (the job now reports it)
 
