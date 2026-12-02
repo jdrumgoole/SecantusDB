@@ -105,14 +105,14 @@ def test_a_sort_of_distinct_scan_groups_counts_mongods_bytes(rust_mongo: Any, mo
     assert counted(rust_mongo) == counted(mongod)
 
 
-@pytest.mark.backlog("RM-903")
+@pytest.mark.backlog_fixed("RM-903")
 def test_a_sort_takes_a_limit_through_an_unwind_that_keeps_all(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 copies a `$limit` ahead of an `$unwind` with
     `preserveNullAndEmptyArrays`, and the `$sort` before it takes the copy
-    in: it counts 20,650 bytes, this server's whole sort 123,900
-    (2026-11-30). Compared loosely enough that the top-k sizing of the test
+    in: it counts 20,650 bytes, where this server's whole sort counted
+    123,900 (2026-11-30). Compared loosely enough that the top-k sizing of the test
     above does not decide it."""
     stages = [
         {"$unwind": {"path": "$a", "preserveNullAndEmptyArrays": True}},
