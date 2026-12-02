@@ -32,7 +32,7 @@ def test_out_and_merge_into_config_are_refused(rust_mongo: Any, mongod_rs: Any) 
     assert _out_and_merge(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-1076")
+@pytest.mark.backlog_fixed("RM-1076")
 def test_drop_database_config_in_a_session_is_refused(rust_mongo: Any, mongod_rs: Any) -> None:
     expected = mongo_answer(lambda: mongod_rs.drop_database("config"))
     assert expected[:2] == ("err", 40528), expected

@@ -1504,14 +1504,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **`dropDatabase` drops `config`.** Sent in a session (as every
-      driver sends it), mongod 8.2.11 refuses it on a replica set with
-      40528 "Direct writes against config.transactions cannot be performed
-      using a transaction or on a session."; this server drops the
-      database. Without a session is not measured. Found 2026-12-01
-      working RM-418.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_drop_database_config_in_a_session_is_refused
-      Backlog-ID: RM-1076
 - [ ] **An invalid document can be written to `config.clusterParameters`
       directly.** mongod 8.2.11's op observer checks it before the write
       commits and refuses the write: an update with a field of the wrong
