@@ -296,16 +296,6 @@ fn param_candidates(create_sql: &str) -> Vec<ParamCandidate> {
     out
 }
 
-/// A user type's catalog key (`s.t`, or `t` in `public`) as the type name
-/// SQL writes: each part quoted.
-fn key_as_type_name(key: &str) -> String {
-    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    match key.split_once('.') {
-        Some((schema, name)) => format!("{}.{}", q(schema), q(name)),
-        None => q(key),
-    }
-}
-
 /// `create_sql` with each declaration whose type `resolve` answers as a
 /// row type ([`Host::row_type`]) declared `record` instead, and those
 /// declarations. The text is unchanged when there are none.
@@ -322,12 +312,10 @@ pub(crate) fn row_typed(
     let mut decls = Vec::new();
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     for p in param_candidates(create_sql) {
-        if let Some((name, columns)) = resolve(&key_as_type_name(&p.key)) {
-            let two_parts = match name.split_once('.') {
-                Some(_) => key_as_type_name(&name),
-                None => format!("public.{}", key_as_type_name(&name)),
-            };
-            spans.push((p.start, p.end, two_parts));
+        // Both keys as the qualified name their schema's type has: a dot in
+        // a `public` type's name is not a schema's (RP-1473).
+        if let Some((name, columns)) = resolve(&user_type_sql(&p.key)) {
+            spans.push((p.start, p.end, user_type_sql(&name)));
             decls.push(RowDecl {
                 lineno: 0,
                 refname: p.refname,
@@ -439,14 +427,18 @@ mod tests {
                    $secantus_body$ begin x.a := 5; return x.b; end $secantus_body$ \
                    LANGUAGE plpgsql";
         assert!(parsed(sql).is_err());
+        // `s` is a schema there is, so the key `s.c` is its type `c`
+        // (`schemas::split_key`, RP-1473); `c` is `public`'s.
+        secantus_pgplan::schemas::set_user_schemas(vec!["s".into()]);
         let (out, decls) = row_typed(sql, &|t| match t {
             "\"s\".\"c\"" => Some(("s.c".into(), vec![("a".into(), "int4".into())])),
-            "\"c\"" => Some(("c".into(), vec![("a".into(), "int4".into())])),
+            "\"public\".\"c\"" => Some(("c".into(), vec![("a".into(), "int4".into())])),
             _ => None,
         });
+        secantus_pgplan::schemas::set_user_schemas(Vec::new());
         assert!(
             out.starts_with(
-                "CREATE FUNCTION f(x \"s\".\"c\", n integer, public.\"c\") RETURNS text"
+                "CREATE FUNCTION f(x \"s\".\"c\", n integer, \"public\".\"c\") RETURNS text"
             ),
             "{out}"
         );

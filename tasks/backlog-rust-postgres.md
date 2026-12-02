@@ -5146,13 +5146,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **A PL/pgSQL parameter of a type with a dot in its name fails.**
-      `f(x public."do.t1233")` called with `'d'` returns `d` on PostgreSQL;
-      here 3F000 (`schema "do" does not exist`): the catalog keys the type
-      `do.t1233`, which reads back as a type of schema `do`. A plain
-      `'d'::"do.t1233"` works.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_a_dot_in_a_parameter_type_name
-      Backlog-ID: RP-1473
 - [ ] **A user type named like a built-in in another case is taken for
       it in PL/pgSQL.** `"Date1233"` is fine; an enum `"Date"` is not. In
       `f(x "Date")` the frame is `f(date)`, and `pg_typeof(x)` is `date`
@@ -5933,6 +5926,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       52 tests errored at setup, and `sample` timed out after 60 s. The
       same step rerun a minute later passed in 8 s, and the file alone
       passed 48 of 48.
+      And while working RP-1473 (2026-12-02, the M1, 59 slice and backlog
+      files at `-n 4` beside another lane, load average about 3): pid 17423
+      of `test_batch64_distinct_order_by_must_name_the_select_list`
+      printed nothing in 30 s, 1 failure beside 3,624 passes, and `sample`
+      timed out after 60 s. It passed alone 3 of 3 (2.8-4.8 s).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

@@ -450,10 +450,11 @@ def test_call_narrows_a_domain_parameter_by_its_base(
     assert got == expected
 
 
-@pytest.mark.backlog("RP-1473")
+@pytest.mark.backlog_fixed("RP-1473")
 def test_a_dot_in_a_parameter_type_name(conn: psycopg.Connection[Any]) -> None:
-    """`d` on 15.20; `secantusd-pg` raises 3F000, `schema "do" does not exist`,
-    for `public."do.t1233"`."""
+    """`d` on 15.20; `secantusd-pg` raised 3F000, `schema "do" does not
+    exist`, for `public."do.t1233"`: the interpreter's cast split the
+    type's catalog key `do.t1233` at its dot."""
     got = _answer(
         conn,
         'drop type if exists public."do.t1233" cascade',
@@ -463,6 +464,99 @@ def test_a_dot_in_a_parameter_type_name(conn: psycopg.Connection[Any]) -> None:
     )
     conn.execute('drop type if exists public."do.t1233" cascade')
     assert got == [("d",)]
+
+
+@pytest.mark.backlog_fixed("RP-1473")
+def test_a_dot_in_a_type_name_wherever_plpgsql_declares_it(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """Every PL/pgSQL use of a type with a dot in its name, as 15.20 answers:
+    an array parameter, a DECLARE written qualified, a TABLE column, an OUT
+    parameter, and another schema's type of the same name, on and off the
+    path. Each raised 3F000 (`schema "do" does not exist`)."""
+    conn.execute('drop type if exists public."do.t1233" cascade')
+    conn.execute("create type public.\"do.t1233\" as enum ('d')")
+
+    def f(signature: str, body: str, call: str) -> Any:
+        return _answer(
+            conn,
+            f"create function low1233.{signature} language plpgsql as $$ {body} $$",
+            call,
+        )
+
+    try:
+        got = [
+            f(
+                'a(x public."do.t1233"[]) returns text',
+                "begin return pg_typeof(x)::text || x::text; end",
+                "select low1233.a('{d}')",
+            ),
+            f(
+                "b() returns text",
+                'declare v public."do.t1233"; '
+                "begin v := 'd'; return pg_typeof(v)::text || v::text; end",
+                "select low1233.b()",
+            ),
+            f(
+                'c() returns table (y public."do.t1233")',
+                "begin y := 'd'; return next; end",
+                "select y::text from low1233.c()",
+            ),
+            f(
+                'o(out y public."do.t1233")',
+                "begin y := 'd'; end",
+                "select low1233.o()::text",
+            ),
+            f(
+                'l(x low1233."do.t1233") returns text',
+                "begin return pg_typeof(x)::text || x::text; end",
+                "select low1233.l('d')",
+            ),
+            _answer(conn, "set search_path = low1233, public", "select low1233.l('d')"),
+        ]
+    finally:
+        conn.execute("reset search_path")
+        conn.execute('drop type public."do.t1233" cascade')
+    assert got == [
+        [('"do.t1233"[]{d}',)],
+        [('"do.t1233"d',)],
+        [("d",)],
+        [("d",)],
+        [('low1233."do.t1233"d',)],
+        [('"do.t1233"d',)],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1789")
+def test_a_dot_in_a_type_name_prints_whole(conn: psycopg.Connection[Any]) -> None:
+    """`format_type`, `pg_typeof` and `::regtype::text` of a type with a dot
+    in its name, as 15.20 prints them: `"do.t1233"`, and `low1233."do.t1233"`
+    off the path. `secantusd-pg` printed `"do".t1233`, split at the dot."""
+    conn.execute('drop type if exists public."do.t1233" cascade')
+    conn.execute("create type public.\"do.t1233\" as enum ('d')")
+    try:
+        got = [
+            _answer(
+                conn,
+                "select pg_typeof('d'::public.\"do.t1233\")::text, "
+                "format_type('public.\"do.t1233\"'::regtype, null), "
+                "'public.\"do.t1233\"[]'::regtype::text, "
+                "pg_typeof('d'::low1233.\"do.t1233\")::text",
+            ),
+            _answer(
+                conn,
+                "set search_path = low1233",
+                "select pg_typeof('d'::public.\"do.t1233\")::text, "
+                "pg_typeof('d'::low1233.\"do.t1233\")::text",
+            ),
+        ]
+    finally:
+        conn.execute("reset search_path")
+        conn.execute('drop type public."do.t1233" cascade')
+    assert got == [
+        [('"do.t1233"', '"do.t1233"', '"do.t1233"[]', 'low1233."do.t1233"')],
+        [('public."do.t1233"', '"do.t1233"')],
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1474")

@@ -39253,27 +39253,13 @@ pub fn regtype_text(oid: i64) -> String {
     {
         return format!("{}[]", display_type(name));
     }
-    // Named as it is visible (`public.mood` with `public` off the path).
-    // A `public` type named after a built-in (`public.uuid`) is shadowed by
-    // `pg_catalog`'s, searched first, so it is never visible bare.
-    let user_name = |oid: i64| {
-        user_type_name(oid)
-            .or_else(|| user_composite_name(oid))
-            .map(|n| match n.strip_prefix("public.") {
-                Some(bare) if pgtypes::shadowed_by_catalog(bare) => n,
-                _ => schemas::type_visible_name(&n),
-            })
-    };
-    if let Some(name) = user_name(oid) {
-        // PostgreSQL renders a regtype per IDENTIFIER PART: a schema-qualified
-        // `testschema.testcomp` prints unquoted as `schema.name` (each part
-        // quoted by `quote_identifier`'s rule -- measured: `"CamelCase"` and
-        // `"order"`, but `mood`), NOT as one quoted `"schema.name"`.
-        return quote_type_path(&name);
+    let user_name = |oid: i64| user_type_name(oid).or_else(|| user_composite_name(oid));
+    if let Some(key) = user_name(oid) {
+        return user_type_text(&key);
     }
     // A user type's array: `mood[]`, the element rendered as above.
-    if let Some(name) = user_name(oid - USER_TYPE_ARRAY_OID_OFFSET) {
-        return format!("{}[]", quote_type_path(&name));
+    if let Some(key) = user_name(oid - USER_TYPE_ARRAY_OID_OFFSET) {
+        return format!("{}[]", user_type_text(&key));
     }
     // A system catalog's or view's row type (`pg_type`,
     // `information_schema.tables`), or its array.
@@ -39281,6 +39267,39 @@ pub fn regtype_text(oid: i64) -> String {
         return name;
     }
     oid.to_string()
+}
+
+/// A user type's catalog key as `format_type` prints it: named as it is
+/// visible (`public.mood` with `public` off the path), each identifier
+/// part quoted by `quote_identifier`'s rule (measured: `"CamelCase"` and
+/// `"order"`, but `mood`; a schema-qualified `testschema.testcomp`, NOT one
+/// quoted `"schema.name"`). A `public` type named after a built-in
+/// (`public.uuid`) is shadowed by `pg_catalog`'s, searched first, so it is
+/// never visible bare.
+///
+/// The key is split by [`schemas::split_key`], which checks the prefix
+/// against the schemas there are: a dot may be part of the name itself,
+/// `public."do.t"` keyed `do.t` and `s."a.b"` keyed `s.a.b`, which print
+/// as `"do.t"` and `s."a.b"` (RP-1789).
+fn user_type_text(key: &str) -> String {
+    let (schema, bare) = match key.split_once('.') {
+        Some(("public", bare)) => ("public".to_string(), bare.to_string()),
+        _ => schemas::split_key(key),
+    };
+    // `"int"` is kept as it prints (`pgtypes::user_type_key`).
+    let quote = |part: &str| {
+        if pgtypes::is_quoted_grammar_name(part) {
+            part.to_string()
+        } else {
+            scalar::quote_identifier(part)
+        }
+    };
+    let shadowed = schema == "public" && pgtypes::shadowed_by_catalog(&bare);
+    if !shadowed && schemas::type_schema_of(&bare).as_deref() == Some(schema.as_str()) {
+        quote(&bare)
+    } else {
+        format!("{}.{}", quote(&schema), quote(&bare))
+    }
 }
 
 fn quote_type_path(name: &str) -> String {
