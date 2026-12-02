@@ -3500,17 +3500,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       RM-902.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_of_distinct_scan_groups_counts_mongods_bytes
       Backlog-ID: RM-1002
-- [ ] **A `$sort` does not take in a `$limit` after an `$unwind` that keeps
-      every document.** mongod 8.2.11 copies a `$limit` ahead of an
-      `$unwind` with `preserveNullAndEmptyArrays: true`, and a `$sort`
-      before it takes the copy in (`explain`: `[{$sort}, {$unwind},
-      {$limit: 50}]` after a `$group` lists the `$sort` with `limit: 50`).
-      `limit_for_pushdown` (`secantus-core/src/aggregate.rs`) stops at the
-      `$unwind`, so the sort is a whole one: 123,900 bytes sorted to
-      mongod's 20,650. The interrupt checks already count the copy
-      (`fold_skips_and_limits`). Found 2026-11-30 working RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_takes_a_limit_through_an_unwind_that_keeps_all
-      Backlog-ID: RM-903
 - [ ] **A clustered read rechecks an `_id` comparison its bounds decided,
       where mongod does not.** mongod 8.2.11 drops the comparison from a
       `CLUSTERED_IXSCAN`'s filter, so NaN is ordered, not incomparable:
@@ -3735,3 +3724,34 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       both stages (5 and 6 under a SUBPLAN of 6 works, `limit: 2` filled).
       Verify: tests/backlog/test_rm_found_oplog_scan.py::test_a_limit_under_a_subplan_is_not_worked_at_its_end
       Backlog-ID: RM-1064
+
+## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
+
+- [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
+      document when a smaller `$limit` already stands ahead of it.** mongod
+      8.2.11 lists `[$group, {$limit: 20}, $addFields, $unwind
+      (preserveNullAndEmptyArrays), {$limit: 50}]` as `[{$limit: 20},
+      $addFields, {$limit: 50}, $unwind, {$limit: 50}]`: each `$unwind`
+      remembers the smallest `$limit` it pushed, not what stands ahead of it
+      (`DocumentSourceUnwind::_smallestLimitPushedDown`). This server lists
+      no copy: `limits_pass_unwinds` (`explain/hoist.rs`) skips the copy when
+      a `$limit` no larger stands ahead over one-for-one stages, so that a
+      pipeline hoisted again, whose copy has moved into the query, does not
+      gain a second one (without it a collection's `[{$limit: 20},
+      $addFields, $unwind, {$limit: 50}]` hoisted for ever). The rows and
+      the bytes sorted agree; only the listing differs (a `$lookup` in place
+      of the `$addFields` too). Modelling it needs the copy recorded on the
+      `$unwind`, not inferred from its neighbours.
+      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
+      Backlog-ID: RM-1079
+- [ ] **A `$sort` inside a `$facet` after a `$group` counts too few bytes.**
+      mongod 8.2.11 counts 20,650 bytes in `totalBytesSorted` for
+      `[$addFields, $group, {$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit:
+      50}]}}]` over 300 groups, as it does with no `$facet`; this server
+      11,175 (9 kept: 3,693 to 2,001). With no `$group` ahead, over the
+      collection's documents, the two agree, so the facet's sort sizes a
+      group as a document read from the store rather than as the `$group`'s
+      output (`sort_source`, `secantus-core/src/aggregate.rs`, and the
+      RM-435 sizing of a group SBE built).
+      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facets_sort_after_a_group_counts_mongods_bytes
+      Backlog-ID: RM-1080
