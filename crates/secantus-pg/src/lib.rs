@@ -50689,35 +50689,115 @@ impl PgHandler {
                             } else if distinct {
                                 let fields: Vec<String> =
                                     sel.columns.iter().map(|(_, f)| f.clone()).collect();
-                                let hashed = scan.and_then(|e| {
+                                // A column an InitPlan's equality fixes
+                                // is no pathkey (`pathkey_is_redundant`):
+                                // where every one is, the Unique compares
+                                // none, straight over the scan; where
+                                // some are, its sorted paths are not
+                                // modelled.
+                                let fixed = sel
+                                    .columns
+                                    .iter()
+                                    .filter(|(_, f)| {
+                                        options.init_plans.iter().any(|ip| {
+                                            ip.field == *f
+                                                && ip.op == secantus_pgplan::colstats::Op::Eq
+                                                && matches!(
+                                                    ip.coercion,
+                                                    secantus_pgplan::Coercion::None
+                                                        | secantus_pgplan::Coercion::Param
+                                                )
+                                        })
+                                    })
+                                    .count();
+                                let all_fixed = fixed == sel.columns.len();
+                                // The HashAggregate, or a Unique over a
+                                // Sort or straight over an index scan in
+                                // the columns' order: `Err` the one of
+                                // those kept (`Err(0)` the Sort, or the
+                                // scan itself where every column is fixed).
+                                let chosen = scan.and_then(|e| {
                                     let groups = self.distinct_groups_over(
                                         &sel.table,
                                         &sel.filter,
                                         &fields,
                                         Some(e.2),
                                     )?;
-                                    // A Unique over a Sort, or straight over
-                                    // an index scan in the columns' order.
                                     let hashed = scan_estimate::hashed_distinct_estimate(
                                         e,
                                         fields.len(),
                                         groups,
                                     );
-                                    // `add_path`'s fuzz factor: within 1%
-                                    // either may be kept, so neither is.
-                                    std::iter::once(scan_estimate::sort_estimate(e, work_mem))
-                                        .chain(ordered.iter().map(|(e, _)| *e))
-                                        .all(|input| {
-                                            let unique = scan_estimate::unique_estimate(
-                                                input,
-                                                fields.len(),
-                                                groups,
-                                            );
-                                            hashed.1 * 1.01 < unique.1
-                                        })
-                                        .then_some(hashed)
+                                    let sort = scan_estimate::sort_estimate(e, work_mem);
+                                    let uniques: Vec<scan_estimate::Estimate> = if all_fixed {
+                                        vec![scan_estimate::unique_estimate(e, 0, groups)]
+                                    } else {
+                                        std::iter::once(sort)
+                                            .chain(ordered.iter().map(|(e, _)| *e))
+                                            .map(|input| {
+                                                scan_estimate::unique_estimate(
+                                                    input,
+                                                    fields.len(),
+                                                    groups,
+                                                )
+                                            })
+                                            .collect()
+                                    };
+                                    let costs: Vec<(f64, f64)> =
+                                        uniques.iter().map(|u| (u.0, u.1)).collect();
+                                    Some(
+                                        match secantus_pgplan::costsize::grouping_choice(
+                                            (hashed.0, hashed.1),
+                                            &costs,
+                                            groups,
+                                            false,
+                                        ) {
+                                            None => Ok(hashed),
+                                            Some(i) => Err((i, sort, uniques[i])),
+                                        },
+                                    )
                                 });
-                                if hashed.is_some() {
+                                // A floor that wins: its scan's true cost,
+                                // and so the plan, is not modelled.
+                                let chosen = chosen.filter(|c| {
+                                    !(floor && matches!(c, Err((i, ..)) if *i > 0)
+                                        || fixed > 0 && !all_fixed && c.is_err())
+                                });
+                                let hashed = match chosen {
+                                    Some(Ok(h)) => Some(h),
+                                    _ => None,
+                                };
+                                if let Some(Err((i, sort, unique))) = chosen {
+                                    let mut node = tree.children.remove(0);
+                                    if all_fixed {
+                                        draw(&mut node);
+                                    } else if i == 0 {
+                                        draw(&mut node);
+                                        let mut sort_node = explain::PlanNode::over("Sort", node);
+                                        // The InitPlan's range table entry
+                                        // qualifies the keys (`useprefix`).
+                                        let alias = options
+                                            .scan_alias
+                                            .clone()
+                                            .unwrap_or_else(|| explain::display_alias(&sel.table));
+                                        let keys: Vec<String> = sel
+                                            .columns
+                                            .iter()
+                                            .map(|(_, f)| format!("{alias}.{f}"))
+                                            .collect();
+                                        sort_node
+                                            .details
+                                            .push(("Sort Key".into(), keys.join(", ")));
+                                        sort_node.estimate = Some(sort);
+                                        node = sort_node;
+                                    } else {
+                                        let (e, path) = ordered[i - 1].clone();
+                                        explain::scan_path_node(&mut node, Some(path), &sel.table);
+                                        node.estimate = Some(e);
+                                    }
+                                    tree.children.insert(0, node);
+                                    Some(unique)
+                                } else if hashed.is_some() {
                                     draw(&mut tree.children[0]);
                                     tree.name = "HashAggregate".into();
                                     // The InitPlan's range table entry
@@ -50732,8 +50812,10 @@ impl PgHandler {
                                         .map(|(_, f)| format!("{alias}.{f}"))
                                         .collect();
                                     tree.details.push(("Group Key".into(), keys.join(", ")));
+                                    hashed
+                                } else {
+                                    None
                                 }
-                                hashed
                             } else {
                                 draw(&mut tree);
                                 scan

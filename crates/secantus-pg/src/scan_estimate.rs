@@ -7993,22 +7993,66 @@ impl PgHandler {
         let keys = &agg.group_by;
         // Each bare key's stored field.
         let stored = |k: &secantus_pgplan::GroupKey| stored_field(sel, &k.field);
-        // Over an indexed table, a key the WHERE may fix by an equality
-        // (no pathkey, `pathkey_is_redundant`), or an expression among the
-        // keys beside an index that leads with the first (an Incremental
-        // Sort), is not modelled.
-        let declined = indexed && {
-            let mut named = Vec::new();
-            filter_fields(&sel.filter, &mut named).is_none()
-                || keys.iter().any(|k| {
-                    k.expr.is_none()
-                        && stored(k).is_none_or(|f| {
-                            named.contains(&f)
-                                || param_quals.iter().any(|q| {
-                                    q.field == f && q.op == secantus_pgplan::colstats::Op::Eq
-                                })
-                        })
+        // A key an InitPlan's equality fixes is no pathkey: the parameter
+        // is a pseudo-constant member of the key's class
+        // (`pathkey_is_redundant`), unless the column is the side coerced.
+        // So is one a WHERE constant of its class fixes (as for an ORDER
+        // BY, [`Self::order_keys_fixed`]).
+        let def = self.lookup(&sel.table);
+        let constant_fixed = |f: &str| {
+            def.as_ref()
+                .and_then(|d| d.columns.iter().find(|c| c.field() == f))
+                .is_some_and(|col| {
+                    matches!(
+                        key_constant(&sel.filter, f),
+                        Some(Some(v)) if constant_in_class(&col.pg_type, &v)
+                    )
                 })
+        };
+        let fixed: Vec<bool> = keys
+            .iter()
+            .map(|k| {
+                k.expr.is_none()
+                    && stored(k).is_some_and(|f| {
+                        constant_fixed(&f)
+                            || param_quals.iter().any(|q| {
+                                q.field == f
+                                    && q.op == secantus_pgplan::colstats::Op::Eq
+                                    && matches!(
+                                        q.coercion,
+                                        secantus_pgplan::Coercion::None
+                                            | secantus_pgplan::Coercion::Param
+                                    )
+                            })
+                    })
+            })
+            .collect();
+        let all_fixed = fixed.iter().all(|f| *f);
+        // A key the WHERE's constants name otherwise may be fixed by an
+        // equality: the sorted paths over it are not modelled.
+        let mut named = Vec::new();
+        let named_known = filter_fields(&sel.filter, &mut named).is_some();
+        let named_key = !named_known
+            || keys.iter().any(|k| {
+                k.expr.is_none()
+                    && stored(k).is_none_or(|f| named.contains(&f) && !constant_fixed(&f))
+            });
+        // Over an indexed table, a key the WHERE may fix by an equality
+        // short of every key being fixed by an InitPlan's, or an
+        // expression among the keys beside an index that leads with the
+        // first (an Incremental Sort), is not modelled.
+        let declined = indexed && {
+            named_key
+                || (!all_fixed
+                    && keys.iter().zip(&fixed).any(|(k, fixed)| {
+                        *fixed
+                            || k.expr.is_none()
+                                && stored(k).is_none_or(|f| {
+                                    param_quals.iter().any(|q| {
+                                        q.field == f && q.op == secantus_pgplan::colstats::Op::Eq
+                                    })
+                                })
+                    }))
                 || (keys.iter().any(|k| k.expr.is_some())
                     && keys
                         .first()
@@ -8094,68 +8138,121 @@ impl PgHandler {
             }
         }
         // The index scans already in the keys' order, each a GroupAggregate
-        // straight over it.
+        // straight over it. Where every key is fixed, every path is in the
+        // keys' (empty) order, and the GroupAggregate is straight over the
+        // scan kept.
         let want = PathWant {
             limit: None,
-            order: if plain.len() == keys.len() {
+            order: if plain.len() == keys.len() && !all_fixed {
                 plain.clone()
             } else {
                 Vec::new()
             },
             floor: false,
         };
-        // One that wins, a floor or not, is a GroupAggregate.
-        let (Some(((mut scan, index, ordered), _)), Some(keyed)) = (
+        let (Some(((mut scan, index, ordered), floor)), Some(keyed)) = (
             self.init_plan_scan_path(&sel.table, &sel.filter, param_quals, &fields, &vars, &want),
             self.init_plan_scan_estimate(&sel.table, &sel.filter, param_quals, &plain),
         ) else {
             return;
         };
-        let presorted: Vec<(f64, f64, f64)> = ordered
-            .iter()
-            .map(|((s, t), _)| (*s, t + key_cost * scan.2, scan.2))
+        let rows = scan.2;
+        let presorted: Vec<(Estimate, ScanIndex)> = ordered
+            .into_iter()
+            .map(|((s, t), path)| ((s, t + key_cost * rows, rows, scan.3 + key_width), path))
             .collect();
-        scan.1 += key_cost * scan.2;
+        scan.1 += key_cost * rows;
         scan.3 += key_width;
-        let Some(groups) = self.distinct_groups_over(&sel.table, &sel.filter, &vars, Some(scan.2))
+        let Some(groups) = self.distinct_groups_over(&sel.table, &sel.filter, &vars, Some(rows))
         else {
             return;
         };
         let mut aggs = secantus_pgplan::costsize::AggCosts::simple(clause.calls, clause.finals);
         aggs.trans_per_tuple +=
             secantus_pgplan::costsize::CPU_OPERATOR_COST * f64::from(clause.arg_ops);
-        if groups > 50_000.0
-            || secantus_pgplan::costsize::sorted_grouping_wins_over(
-                scan.1,
-                scan.2,
+        let group_over = |input: Estimate| {
+            secantus_pgplan::costsize::presorted_group(
+                input.0,
+                input.1,
+                rows,
                 groups,
                 keys.len(),
                 Some(aggs),
-                false,
-                &presorted,
             )
-        {
-            return;
-        }
-        let (startup, total) = secantus_pgplan::costsize::hashed_grouping_cost(
+        };
+        // The sorted paths, in the order `add_paths_to_grouping_rel` adds
+        // them: over the cheapest path, sorted by the keys not fixed
+        // (`cost_sort`) unless every key is, then over each index scan
+        // in their order.
+        let sort = sort_estimate(scan, self.kb_setting("work_mem", 4096));
+        let sorted: Vec<(f64, f64)> =
+            std::iter::once(group_over(if all_fixed { scan } else { sort }))
+                .chain(presorted.iter().map(|(e, _)| group_over(*e)))
+                .collect();
+        let hash = secantus_pgplan::costsize::hashed_grouping_cost(
             scan.1,
-            scan.2,
+            rows,
             groups,
             keys.len(),
             Some(aggs),
         );
+        let choice = secantus_pgplan::costsize::grouping_choice(hash, &sorted, groups, false);
         // The output target holds each expression key whole, which
         // `set_pathtarget_cost_width` prices once a group (`create_agg_path`).
-        let total = total + key_cost * groups;
-        let (rows, w) = (groups, keyed.3 + key_width + clause.width);
+        let w = keyed.3 + key_width + clause.width;
         let mut scan_node = tree.children[0].children.remove(0);
-        explain::scan_path_node(&mut scan_node, index, &sel.table);
-        scan_node.estimate = Some(scan);
-        tree.children[0] = scan_node;
+        let ((startup, total), child) = match choice {
+            // A hash table that would not fit `hash_mem` spills, which is
+            // not priced.
+            None if groups > 50_000.0 => return,
+            None => {
+                explain::scan_path_node(&mut scan_node, index, &sel.table);
+                scan_node.estimate = Some(scan);
+                (hash, scan_node)
+            }
+            // A sorted path where a key the constants name may be fixed,
+            // or one sorted by an expression, is not modelled; nor an
+            // index scan that wins as a floor ([`PathWant::floor`]).
+            Some(_) if named_key || plain.len() != keys.len() => return,
+            Some(0) if all_fixed => {
+                explain::scan_path_node(&mut scan_node, index, &sel.table);
+                scan_node.estimate = Some(scan);
+                (sorted[0], scan_node)
+            }
+            Some(0) => {
+                explain::scan_path_node(&mut scan_node, index, &sel.table);
+                scan_node.estimate = Some(scan);
+                let mut sort_node = explain::PlanNode::over("Sort", scan_node);
+                let by: Vec<&String> = printed
+                    .iter()
+                    .zip(&fixed)
+                    .filter(|(_, f)| !**f)
+                    .map(|(p, _)| p)
+                    .collect();
+                sort_node.details.push((
+                    "Sort Key".into(),
+                    by.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                ));
+                sort_node.estimate = Some(sort);
+                (sorted[0], sort_node)
+            }
+            Some(_) if floor => return,
+            Some(i) => {
+                let (e, path) = presorted[i - 1].clone();
+                explain::scan_path_node(&mut scan_node, Some(path), &sel.table);
+                scan_node.estimate = Some(e);
+                (sorted[i], scan_node)
+            }
+        };
+        if choice.is_some() {
+            tree.name = "GroupAggregate".into();
+        }
+        let total = total + key_cost * groups;
+        tree.children[0] = child;
         for d in tree.details.iter_mut().filter(|(k, _)| k == "Group Key") {
             d.1 = printed.join(", ");
         }
-        tree.estimate = Some((startup + init_cost, total + init_cost, rows, w));
+        tree.estimate = Some((startup + init_cost, total + init_cost, groups, w));
     }
 
     /// A user table's sequential scan whose WHERE compares columns with
