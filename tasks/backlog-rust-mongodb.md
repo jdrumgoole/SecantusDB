@@ -962,12 +962,6 @@ These are explicit non-goals. Don't add them without a reason.
       the read itself uses). Measured 2026-12-01 (RM-938).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
       Backlog-ID: RM-985
-- [ ] **A failed `aggregate`'s profile entry names no plan.** mongod 8.2.11's
-      entry for one that fails as it runs (`$mergeObjects` of a number)
-      names its `planSummary` and `queryFramework`; this server adds them
-      only when the command succeeds. Measured 2026-12-01 (RM-938).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_failed_aggregates_entry_names_its_plan
-      Backlog-ID: RM-986
 - [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
       `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
       sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads
@@ -1023,13 +1017,6 @@ These are explicit non-goals. Don't add them without a reason.
       every bucket and counts all 5. Found 2026-12-01 (RM-918).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined
       Backlog-ID: RM-1044
-- [ ] **A `$geoNear` with no `key` on a time-series collection answers 27.**
-      mongod 8.2.11 refuses it with 5892921 (`Failed to optimize pipeline ::
-      caused by :: Must specify 'key' option for $geoNear on a time-series
-      collection`). This server says it found no geo index. Found 2026-12-01
-      (RM-918).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_geo_near_of_a_time_series_collection_needs_its_key
-      Backlog-ID: RM-1045
 - [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
       mongod 8.2.11 explodes each branch's scan that needs it and merges
       them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`
@@ -1523,13 +1510,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **`$out` and `$merge` write to `config`.** mongod 8.2.11 refuses
-      them: 31321 "Can't $out to internal database: config" and 31320
-      "Cannot $merge to internal database: config". This server runs them,
-      so an `$out` can replace `config.clusterParameters`. `admin` and
-      `local` are not measured. Found 2026-12-01 working RM-418.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_out_and_merge_into_config_are_refused
-      Backlog-ID: RM-1075
 - [ ] **`dropDatabase` drops `config`.** Sent in a session (as every
       driver sends it), mongod 8.2.11 refuses it on a replica set with
       40528 "Direct writes against config.transactions cannot be performed
@@ -2057,12 +2037,6 @@ Still different, all 77:
       RM-909.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
       Backlog-ID: RM-993
-- [ ] **A count over empty bounds reports one key examined.** For a count of
-      `{a: {$gte: 99, $lt: 5}}` over `a_1_b_1`, mongod 8.2.11
-      reports `totalKeysExamined: 0` and this server 1, both over an
-      IXSCAN with `a: []`. Found 2026-12-01 working RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_count_over_empty_bounds_examines_no_key
-      Backlog-ID: RM-995
 - [ ] **A count over a descending, then a range-bounded field examines one key
       more than mongod's.** For a count of `{a: {$gte: 3}, b: {$lt: 5}}` over
       `{a: -1, b: 1}`,
@@ -3720,13 +3694,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       2026-12-01).
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
-
-- [ ] **A `$project` that computes `_id` puts it first.** For
-      `[{$project: {_id: "$a", a: 1}}]` mongod 8.2.11 returns `{a: 1, _id:
-      1}`, the computed `_id` after the included field, and this server
-      `{_id: 1, a: 1}`. Measured 2026-12-01 working RM-920.
-      Verify: tests/backlog/test_rm_found_rm920.py::test_a_computed_id_follows_the_included_fields
-      Backlog-ID: RM-1070
 
 - [ ] **`explain` lists `$toString` as written.** mongod 8.2.11 prints
       `{$toString: "$a"}` in a `$project` as the `$convert` it parses it

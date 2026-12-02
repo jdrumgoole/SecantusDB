@@ -178,10 +178,10 @@ def test_a_count_of_null_over_a_multikey_index_fetches_nothing(
     assert _count(rust_mongo, q) == _count(mongod, q)
 
 
-@pytest.mark.backlog("RM-995")
+@pytest.mark.backlog_fixed("RM-995")
 def test_a_count_over_empty_bounds_examines_no_key(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 examines no key for a count over empty bounds; this
-    server reports one."""
+    server reported one."""
     for client in (rust_mongo, mongod):
         _fill(client, PLAIN, [("a", 1), ("b", 1)])
     q = {"a": {"$gte": 99, "$lt": 5}}

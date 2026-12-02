@@ -24,8 +24,9 @@ def _out_and_merge(client: Any) -> Any:
         client.config.drop_collection("rmfound418")
 
 
-@pytest.mark.backlog("RM-1075")
+@pytest.mark.backlog_fixed("RM-1075")
 def test_out_and_merge_into_config_are_refused(rust_mongo: Any, mongod_rs: Any) -> None:
+    """`$out` and `$merge` into `config` were run; they are refused as on mongod."""
     expected = _out_and_merge(mongod_rs)
     assert [e[:2] for e in expected] == [("err", 31321), ("err", 31320)], expected
     assert _out_and_merge(rust_mongo) == expected

@@ -555,6 +555,10 @@ impl Scan {
             all.to_vec()
         };
         sort_entries(&mut all, ix.backward);
+        // `IndexBoundsChecker::getStartSeekPoint` finds no start when a
+        // field has no interval, and `IndexScan` is at EOF before it reads a
+        // key (measured 8.2.11: `{a: {$gte: 99, $lt: 5}}` examines 0). RM-995.
+        let done = ranges.iter().any(Vec::is_empty);
         Scan {
             entries: all,
             after_run,
@@ -565,7 +569,7 @@ impl Scan {
             filter: ix.filter.clone(),
             pos: 0,
             started: false,
-            done: false,
+            done,
             seen: BTreeSet::new(),
             keys: 0,
             returned: 0,

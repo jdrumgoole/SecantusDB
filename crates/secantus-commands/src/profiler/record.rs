@@ -369,7 +369,8 @@ pub(crate) fn finish(
         entry.insert("protocol", if ctx.op_query { "op_query" } else { "op_msg" });
         entry.insert("millis", int32(millis));
         let summary = exec.and_then(|e| e.plan_summary.clone()).or_else(|| {
-            ok.then(|| crate::explain::summary::plan_summary(doc, ctx))
+            (ok || failed_planned(name, ok, ctx))
+                .then(|| crate::explain::summary::plan_summary(doc, ctx))
                 .flatten()
         });
         if let Some(summary) = summary {
@@ -730,6 +731,12 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
         {
             entry.insert("queryFramework", framework);
         }
+    } else if failed_planned(name, ok, ctx) {
+        let shaped = crate::opdebug::planned_request(doc);
+        if let Some(framework) = crate::explain::summary::plan_info(shaped.as_ref(), ctx).framework
+        {
+            entry.insert("queryFramework", framework);
+        }
     }
     if let Some(c) = &ctx.op_counts {
         if let Some(n) = c.keys_inserted {
@@ -801,6 +808,13 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
     {
         entry.insert("storage", storage);
     }
+}
+
+/// An `aggregate` that failed after its pipeline parsed and was optimized:
+/// mongod had planned it, and its entry still names the plan and engine
+/// (measured 8.2.11, 2026-12-01; RM-986).
+fn failed_planned(name: &str, ok: bool, ctx: &CommandContext) -> bool {
+    !ok && name.eq_ignore_ascii_case("aggregate") && ctx.pipeline_optimized
 }
 
 /// One more global IS in an operation's `locks`: the lock mongod takes to

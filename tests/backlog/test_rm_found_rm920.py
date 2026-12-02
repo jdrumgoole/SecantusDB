@@ -28,14 +28,26 @@ def _explain(client: Any, projection: dict) -> Any:
     )
 
 
-@pytest.mark.backlog("RM-1070")
-def test_a_computed_id_follows_the_included_fields(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 returns `a` and then `_id`."""
+@pytest.mark.backlog_fixed("RM-1070")
+@pytest.mark.parametrize(
+    "spec",
+    [{"_id": "$a", "a": 1}, {"b": "$a", "_id": "$a", "a": 1}, {"b": "$a", "_id": "$a"}],
+)
+def test_a_computed_id_follows_the_included_fields(
+    rust_mongo: Any, mongod: Any, spec: dict
+) -> None:
+    """mongod 8.2.11 appended a computed `_id` after the included fields, in
+    spec order; this server had kept it first."""
 
     def fields(client: Any) -> Any:
         db = _db(client)
-        pipeline = [{"$project": {"_id": "$a", "a": 1}}]
-        return mongo_answer(lambda: [list(d.items()) for d in db.c.aggregate(pipeline)])
+        pipeline = [{"$project": spec}]
+        return mongo_answer(
+            lambda: (
+                [list(d.items()) for d in db.c.aggregate(pipeline)],
+                [list(d.items()) for d in db.c.find({}, spec)],
+            )
+        )
 
     assert fields(rust_mongo) == fields(mongod)
 

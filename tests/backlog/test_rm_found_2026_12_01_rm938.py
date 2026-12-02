@@ -51,17 +51,28 @@ def test_a_time_series_filter_beside_an_index_names_the_buckets_plan(
     assert answers[0] == answers[1]
 
 
-@pytest.mark.backlog("RM-986")
-def test_a_failed_aggregates_entry_names_its_plan(rust_mongo: Any, mongod: Any) -> None:
+@pytest.mark.backlog_fixed("RM-986")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$group": {"_id": None, "a": {"$mergeObjects": "$m"}}}],
+        [{"$project": {"a": {"$add": ["$m", "x"]}}}],
+        [{"$noSuchStage": {}}],
+    ],
+    ids=["group", "project", "unparsed"],
+)
+def test_a_failed_aggregates_entry_names_its_plan(
+    rust_mongo: Any, mongod: Any, pipeline: list
+) -> None:
     """mongod 8.2.11's profile entry of an aggregate that fails as it runs
-    names its plan and engine (measured 2026-12-01). This server's names
-    neither."""
+    names its plan and engine; one that fails to parse names neither
+    (measured 2026-12-01). This server named neither for either."""
     answers = []
     for client in (rust_mongo, mongod):
         db = client[fresh("failed")]
         try:
             db.ts.insert_one({"m": 1})
-            answers.append(_entry(db, [{"$group": {"_id": None, "a": {"$mergeObjects": "$m"}}}]))
+            answers.append(_entry(db, pipeline))
         finally:
             client.drop_database(db.name)
     assert answers[0] == answers[1]
