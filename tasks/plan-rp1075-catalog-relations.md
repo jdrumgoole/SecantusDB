@@ -1,7 +1,7 @@
 # Plan: each system catalog becomes its own relation (RP-1075)
 
-Status: **draft for review** (2026-12-01). No code lands before Joe has read
-it and answered the questions in section 3. Joe's decision is recorded on
+Status: **reviewed** (2026-12-02). Joe answered the six questions in
+section 3; phase 0 may start. Joe's decision is recorded on
 RP-1075 in `tasks/backlog-rust-postgres.md` (commit `f62979222`): option
 (1). Each system catalog becomes a relation of its own, read and written
 through its own WiredTiger table the way PostgreSQL reads its heaps, and
@@ -244,7 +244,7 @@ which asks for `pg_class` and `pg_database`.
     `pg_range`, `pg_sequence`, ...), `_id` is that key, the same way the
     server keys a composite primary key as an `_id` document.
   - `pg_depend` and `pg_shdepend` have no unique key, so their `_id` is
-    generated. That choice is open (section 3, question 3).
+    generated (decided: section 3, question 3).
 - **System columns.** Catalog rows get tuple headers (`xmin`, `cmin`,
   `xmax`, `ctid`) in `secantus_pg_tuple_headers`, like user rows.
   `tuple_headers::Headers::open` skips every `__` collection today. It gains
@@ -258,8 +258,9 @@ which asks for `pg_class` and `pg_database`.
     gap.
 - **TOAST.** PostgreSQL also gives every catalog's TOAST table and TOAST
   index a file. The server does not model TOAST ("What is not modelled:
-  TOAST", `heap.rs`). Section 5 lists this as a scope question; it is not in
-  the 64 + 122 count.
+  TOAST", `heap.rs`). Joe put the catalogs' TOAST tables and indexes in
+  scope (section 3, question 6); they are not in the 64 + 122 count, which
+  grows by them.
 
 ### 2.2 Catalog indexes
 
@@ -451,36 +452,34 @@ Each write invalidates the affected cache entries
 - **(b) Keep 0A000** as a written scope decision until (a) is built, with
   the non-superuser case answering 42501 as PostgreSQL does.
 
-The phases below keep (b) throughout and put (a) last, so RP-1075 can close
-without it.
+The phases below keep (b) as the interim answer and put (a) last, as
+phase 9 (Joe chose (a), section 3, question 1); RP-1075 closes after it.
 
 ---
 
-## 3. Questions for Joe before phase 1
+## 3. Decisions (Joe, 2026-12-02)
 
-1. **Direct catalog writes** (2.9): (a) at the end, or (b) as a lasting
-   scope decision?
-2. **Store-format churn**: every phase is a new format (15, 16, ...). Either
-   no release of either Rust server is cut between phase 1 and the last
-   phase, as the storage-model plan froze releases between its phases 2 and
-   6, or each release carries a dump-and-restore. Recommended: a freeze.
-3. **`_id` of catalogs with no unique key** (`pg_depend`, `pg_shdepend`): a
-   generated id (mongod's default), or the RecordId's value. PostgreSQL
-   identifies these rows only by ctid. Recommended: generated, since ctid
-   moves on update.
-4. **`--database` names**: today they are served in process and never
-   written. Under (1) a database is a set of catalog rows. Recommended: the
-   first start with a new name runs `createdb` from `template1` and writes
-   its `pg_database` row (persisted; a later start without the flag still
-   lists it).
-5. **Bootstrap writes and the oplog**: initdb's ~20k rows per database could
-   be written untimestamped, followed by a checkpoint (as the store's
-   initiation does for the FCV, storage-model plan phase 7), instead of as
-   roughly 60k oplog entries. Recommended: untimestamped plus checkpoint,
-   measured in phase 0.
-6. **Catalog TOAST relations** (pg_toast tables and indexes of catalogs,
-   which have files in PostgreSQL): in scope here, or a follow-up tied to
-   TOAST modelling?
+All six questions are answered. Phase 1 may start once phase 0 is done.
+
+1. **Direct catalog writes** (2.9): **(a), faithful, built last.** Superuser
+   DML on a catalog becomes a heap write plus per-row invalidation, and
+   catalog DDL answers 42501 unless `allow_system_table_mods` is set. Until
+   that final phase, writes stay 0A000 (a non-superuser gets 42501).
+   RP-1075 does not close until (a) is built.
+2. **Store-format churn**: **release freeze.** No release of either Rust
+   server is cut from the first phase that moves the format (phase 1, format
+   15) until the last phase lands. This is the same freeze the
+   storage-model plan held between its phases 2 and 6.
+3. **`_id` of `pg_depend` and `pg_shdepend` rows**: **a generated id**
+   (mongod's default), stable across updates where a ctid is not.
+4. **`--database` names**: **persisted through `createdb`.** The first
+   start with a new name runs `createdb` from `template1` and writes its
+   `pg_database` row and catalogs. A later start without the flag still
+   lists the database.
+5. **Bootstrap writes**: **untimestamped, then a checkpoint** (as store
+   initiation does for the FCV), measured in phase 0 before it is adopted.
+6. **Catalog TOAST relations**: **in scope.** Each catalog's `pg_toast`
+   table and index get their own relation and file within RP-1075.
 
 ---
 
@@ -733,7 +732,7 @@ PostgreSQL too.
   `pg_identify_object` coverage, and the comment tests (RP-1100's comment
   walk disappears, so its latency test should improve).
 
-### Phase 8: retire the computed path and close RP-1075 (format 22 only if anything on disk changes)
+### Phase 8: retire the computed path (format 22 only if anything on disk changes)
 
 - **Removed:**
   - `build_catalog_rows`' catalog arms;
@@ -747,9 +746,10 @@ PostgreSQL too.
 - New test `test_every_catalog_and_catalog_index_has_a_file`: iterate
   `select oid from pg_class where relnamespace = 11 and relkind in ('r','i')`
   and require 64 + 122 non-NULL, existing files.
-- RP-1075 closes per the backlog protocol.
-- Then, if Joe chose (a) in question 1, phase 9 is the direct-write work in
-  2.9 plus the planner's syscache conversion, planned separately.
+- RP-1075's file gap test passes; the item stays open for phase 9.
+- Then phase 9, the direct-write work in 2.9 plus the planner's syscache
+  conversion, planned separately: Joe chose (a) in question 1, so RP-1075
+  stays open until it lands.
 
 ---
 

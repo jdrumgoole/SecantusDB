@@ -4622,18 +4622,6 @@ answers all pass on that cluster.
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
 
-- [ ] **An error in a partition bound, or in a CHECK's collations, has no
-      cursor position.** `create table pb partition of p for values from
-      ('A') to ('B')` that overlaps is 42P17 at the lower bound's datum on
-      PostgreSQL (position 49; a list's clashing value likewise, 47), and
-      an empty range at its lower bound (`check_new_partition_bound`'s
-      `parser_errposition`). Here none of them has a position:
-      `partitions::bound_document` keeps each datum's SQL and not its
-      location. A CHECK comparing two explicit collations (42P21, position
-      50) has none either, as its SQL is parsed again from text.
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_bound_error_points_at_its_datum, tests/backlog/test_rp_found_rp1228.py::test_a_checks_collation_conflict_points_at_the_clause
-      Backlog-ID: RP-1435
-
 - [ ] **Hash partitioning ignores a nondeterministic collation.** Under
       `partition by hash (t collate ci)`, `ci` case-insensitive, `'a'` and
       `'A'` are equal and land in one partition on PostgreSQL
@@ -5419,6 +5407,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       own plan (`tasks/plan-rp1075-catalog-relations.md`) over several PRs.
       The item stays open until every catalog table and catalog index has a
       file, and no batch takes it before the plan exists.
+      **Plan reviewed (Joe, 2026-12-02)**, section 3 of the plan: direct
+      catalog writes built faithfully as its last phase (the item stays
+      open until then); no release of either Rust server from phase 1 to
+      the last phase; generated `_id`s for `pg_depend`/`pg_shdepend`;
+      `--database` names persisted through `createdb`; bootstrap rows
+      written untimestamped plus a checkpoint; catalog TOAST in scope.
+      Work it phase by phase from the plan, not as one `/fix-one` item.
       Question was (2026-11-26) which file, if any; measured on this server: all 64
       `pg_catalog` tables (11 of them shared, which PostgreSQL keeps under
       `global/`) and all 122 catalog indexes answer NULL; the 75 catalog
@@ -6762,3 +6757,28 @@ tests are in `tests/backlog/test_rp_found_rp1420.py`.
       TABLE reports `drop auto-cascades to index t_c_key`.
       Verify: tests/backlog/test_rp_found_rp1420.py::test_a_dropped_columns_index_leaves_pg_index
       Backlog-ID: RP-1740
+
+## Found while working RP-1435 (2026-12-01)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1435.py`.
+
+- [ ] **Two explicit collations conflict only as the operands of one
+      comparison.** `select 'a' collate "C" || 'b' collate "POSIX"` is
+      42P21 `collation mismatch between explicit collations "C" and
+      "POSIX"` on PostgreSQL 15.20, at the second COLLATE (position 31),
+      and so is `select ('a' collate "C" || 'x') < ('b' collate "POSIX")`
+      (40): `assign_collations_walker` carries an explicit collation up
+      through every operator and function, and two different ones
+      conflict wherever they meet. Here `enum_order`'s `coll_between`
+      reads only the direct operands of a comparison or an ordering, so
+      the first answers `ab` and the second `t`. The same expressions are
+      accepted where they are stored: a CHECK (`check ((a collate "C" ||
+      'x') < (b collate "POSIX"))`), a column DEFAULT (position at the
+      clause), a generated column, an index expression, a domain's CHECK
+      and a partition key (the last two with no position on PostgreSQL).
+      The fix derives each expression's collation and its strength
+      bottom-up as `parse_collate.c` does, and reports the conflict from
+      there.
+      Verify: tests/backlog/test_rp_found_rp1435.py::test_explicit_collations_conflict_below_an_operator, tests/backlog/test_rp_found_rp1435.py::test_a_stored_expressions_explicit_collations_conflict
+      Backlog-ID: RP-1755

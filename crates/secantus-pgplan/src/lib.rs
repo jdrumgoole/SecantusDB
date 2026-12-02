@@ -15171,7 +15171,7 @@ fn cook_check(
     };
     let Err(refused) = optype::check_constraint(raw, name, def) else {
         column(None, true)?;
-        return plan_check_expression(expression, def).map(drop);
+        return plan_cooked_check(raw, expression, def);
     };
     let at = take_error_location();
     let whole =
@@ -15181,6 +15181,38 @@ fn cook_check(
         set_error_location(a);
     }
     Err(refused)
+}
+
+/// Plan the CHECK `raw` from its catalog text, `expression`. A collation
+/// conflict found there is located in that text; PostgreSQL's cursor is at
+/// the clause in the statement, which is the same clause of `raw`, counted
+/// in the tree's order.
+fn plan_cooked_check(
+    raw: &pg_query::protobuf::Node,
+    expression: &str,
+    def: &TableDef,
+) -> Result<()> {
+    let _ = enum_order::take_stored_collate_location();
+    let Err(e) = plan_check_expression(expression, def) else {
+        return Ok(());
+    };
+    if let Some(at) = enum_order::take_stored_collate_location() {
+        let stored = parse_one(&format!("SELECT {expression}"))
+            .ok()
+            .and_then(|stmt| match stmt {
+                N::SelectStmt(sel) => sel.target_list.first().cloned(),
+                _ => None,
+            })
+            .map(|target| enum_order::collate_clause_locations(&target))
+            .unwrap_or_default();
+        let written = enum_order::collate_clause_locations(raw);
+        if stored.len() == written.len() {
+            if let Some(i) = stored.iter().position(|l| *l == at) {
+                set_error_location(written[i]);
+            }
+        }
+    }
+    Err(e)
 }
 
 /// A CHECK's references to its own table's whole row, `name` (`def`),
