@@ -486,6 +486,7 @@ impl PgHandler {
                         procedure: false,
                         nonatomic: false,
                         catalog_row: self.catalog_row(&doc),
+                        return_type: None,
                     },
                     &PlHost { h: self },
                 )
@@ -539,6 +540,7 @@ impl PgHandler {
                 procedure: false,
                 nonatomic: false,
                 catalog_row: None,
+                return_type: None,
             },
             &PlHost { h: self },
         )

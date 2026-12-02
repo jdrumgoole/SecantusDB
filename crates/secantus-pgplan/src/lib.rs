@@ -51402,6 +51402,21 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 }
             }
         }
+        // `pg_cast` reaches `name` only from text, varchar and bpchar: a
+        // boolean or an inet is cast by I/O conversion, its OUTPUT
+        // function's text read by `namein`, not by the cast it has to text
+        // -- `false::name` is `f` (`booltext` makes `false::text` `false`),
+        // and `'1.2.3.4'::inet::name` drops the `/32` `text(inet)` keeps
+        // (15.20).
+        if target == "name"
+            && value != Bson::Null
+            && matches!(arg_type.as_str(), "bool" | "boolean" | "inet")
+        {
+            return cast_value(
+                Bson::String(typeout::output_text(&value, &arg_type)),
+                &target,
+            );
+        }
         // A cast to a domain is `coerce_to_domain`: a cast to the base type
         // AT the base's modifier (`getBaseTypeAndTypmod`, through a domain
         // over a domain too), then every domain's constraints over the

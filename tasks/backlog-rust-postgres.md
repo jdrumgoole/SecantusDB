@@ -5166,11 +5166,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **A PL/pgSQL `returns text` function returns a boolean as `t`.**
-      `return x is null` in one is `true` on PostgreSQL (`boolean`'s cast
-      to `text`); here it is `t`, its output function's text.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_a_boolean_returned_as_text
-      Backlog-ID: RP-1476
 
 ## Found while working RP-689 (2026-11-10)
 
