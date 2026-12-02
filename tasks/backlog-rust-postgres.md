@@ -431,29 +431,6 @@ one beside it.
   GIN test 40 of 40 each.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
-- [ ] **A `CREATE TABLE` inside a transaction block costs more the more
-  tables the database has; in autocommit it does not.** A debug
-  `secantusd-pg` on Linux (Ubuntu 24.04 / WSL2, `8db35e7a8`,
-  2026-12-02), eight `CREATE TABLE`s in autocommit and then eight in one
-  block, four times: with no other table 35.2 ms in autocommit, 36.0 ms
-  for a block's first, 41.4 ms for the rest; with 400 tables 35.9 ms,
-  76.6 ms and 141.6 ms. PostgreSQL 15.20 (private cluster, same
-  measurement) 4.9 / 3.4 / 3.0 ms and 4.4 / 3.3 / 3.2 ms. The gap test
-  measures 23.7 ms against 111.6 ms for the last four of sixteen. The
-  likely cause, read from the code and not yet profiled: in a
-  block that has written the catalog, `install_user_types` neither
-  reuses nor records the catalog view it publishes
-  (`block_wrote_catalog` moves `serial` off 0, and a read on the
-  block's own session may not fill a shared cache), so each later
-  statement rebuilds it from every table: migration tools (Alembic,
-  Django) run their DDL this way. PostgreSQL reads its own transaction's
-  catalog rows through the same caches and indexes, invalidating only
-  the entries a command names (`CommandCounterIncrement`). RP-1112 fixed
-  growth with the block's length, not with the schema; this may be what
-  RP-1530's late statements met on a module server already holding
-  hundreds of tables. Found working the Linux plan's Phase 2.
-  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables
-  Backlog-ID: RP-1765
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
   a transaction block cost over twice the first ones, once, on Linux CI
   (2026-11-30).** RP-1112's regression test

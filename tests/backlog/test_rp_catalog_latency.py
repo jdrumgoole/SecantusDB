@@ -560,7 +560,7 @@ def test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time(pg: Any)
     )
 
 
-@pytest.mark.backlog("RP-1765")
+@pytest.mark.backlog_fixed("RP-1765")
 def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     pg_pair: tuple[Any, Any],
 ) -> None:
@@ -574,7 +574,15 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     of the schema. Same block on both servers, taken in alternation,
     each position the fastest of its rounds: the last four of sixteen
     on the grown server within a tenth again of the empty one's, plus
-    2 ms."""
+    2 ms.
+
+    Fixed (RP-1765): a block's reads of what it did not write come from
+    the shared caches -- the table definitions with its own laid over
+    them, the type catalogs, and the storage's index lists, descriptions
+    and registry options -- and its own are read through its transaction,
+    as PostgreSQL's relation cache serves a relation the transaction has
+    not invalidated. The same debug build after the fix: 32.8 ms with no
+    other table, 35.8 ms with 400."""
     small, large = pg_pair
     _grow(large, "rp_bg", GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}

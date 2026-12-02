@@ -1924,6 +1924,9 @@ jobs:
           # Composite keys named like extended JSON (`"$date"`), pinned
           # with PostgreSQL 15.19's answers written in. Binary only.
           files="$files tests/test_rust_pg_dollar_names.py"
+          # A transaction block's DDL beside the committed catalog (RP-1765),
+          # with PostgreSQL 15.20's answers written in. Binary only.
+          files="$files tests/test_rust_pg_block_ddl_catalog.py"
           # Every differential corpus under tools/probes/pg_corpora/, held to
           # PostgreSQL's recorded answers (pg_corpora/expected/). Binary only.
           # Until 2026-10-21 the corpora ran on a developer's box and nowhere
