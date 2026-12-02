@@ -430,7 +430,8 @@ impl crate::PgHandler {
             self.index_relations()
         };
         for ix in relations {
-            if ix.primary || ix.exclusion || ix.keys.len() != 1 {
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            if ix.primary || ix.exclusion || ix.keys.len() != 1 || !ix.ready {
                 continue;
             }
             let def = &ix.table;

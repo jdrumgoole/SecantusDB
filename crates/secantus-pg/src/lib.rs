@@ -155,6 +155,7 @@ mod txn_gucs;
 mod txn_state;
 mod type_depend;
 mod type_names;
+mod unready_index;
 mod window_order;
 mod wire_portals;
 mod x509;
@@ -409,6 +410,9 @@ struct IndexRelation {
     unique: bool,
     primary: bool,
     exclusion: bool,
+    /// Built and maintained: false for one a failed `CREATE INDEX
+    /// CONCURRENTLY` left (`indisvalid` / `indisready`, RP-1454).
+    ready: bool,
     /// A partition's copy of an ancestor's index: the ancestor table and the
     /// index's name there, whose stored definition the copy builds from
     /// (`DefineIndex` recursing to each partition).
@@ -9744,6 +9748,9 @@ impl PgHandler {
             .storage
             .list_indexes(self.db(), table)
             .unwrap_or_default()
+            .into_iter()
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            .filter(secantus_storage::index_ready)
         {
             let is_unique = ix
                 .get_document("options")
@@ -10167,6 +10174,9 @@ impl PgHandler {
             .storage
             .list_indexes(self.db(), table)
             .unwrap_or_default()
+            .into_iter()
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            .filter(secantus_storage::index_ready)
         {
             let Ok(ikeys) = ix.get_document("key") else {
                 continue;
@@ -11485,6 +11495,9 @@ impl PgHandler {
             .storage
             .list_indexes(self.db(), table)
             .unwrap_or_default()
+            .into_iter()
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            .filter(secantus_storage::index_ready)
         {
             let unique = ix
                 .get_document("options")
@@ -15345,6 +15358,15 @@ impl PgHandler {
         self.try_index_relations().unwrap_or_default()
     }
 
+    /// The index relations a plan may read: not one a failed `CREATE INDEX
+    /// CONCURRENTLY` left, which `get_relation_info` passes over
+    /// (`indisvalid` false, RP-1454).
+    fn planner_index_relations(&self) -> Vec<IndexRelation> {
+        let mut all = self.index_relations();
+        all.retain(|ix| ix.ready);
+        all
+    }
+
     /// Every index relation `pg_class` / `pg_index` list, in oid order. A
     /// failed read of the catalog or of a table's index list is the error,
     /// never an empty list.
@@ -15483,6 +15505,7 @@ impl PgHandler {
                 unique: true,
                 primary: true,
                 exclusion: false,
+                ready: true,
                 origin: None,
             });
         }
@@ -15541,6 +15564,7 @@ impl PgHandler {
                 unique,
                 primary: false,
                 exclusion: false,
+                ready: secantus_storage::index_ready(ix),
                 origin: None,
             });
         }
@@ -15567,6 +15591,7 @@ impl PgHandler {
                 unique: !u.exclusion,
                 primary: u.primary,
                 exclusion: u.exclusion,
+                ready: true,
                 origin: None,
             });
         }
@@ -15637,6 +15662,7 @@ impl PgHandler {
                 unique: ix.unique,
                 primary: ix.primary,
                 exclusion: ix.exclusion,
+                ready: ix.ready,
                 origin: ix.origin.clone(),
             })
             .collect();
@@ -15653,6 +15679,7 @@ impl PgHandler {
                         unique: rel.unique,
                         primary: rel.primary,
                         exclusion: rel.exclusion,
+                        ready: rel.ready,
                         origin: rel.origin.clone(),
                     });
                 }
@@ -15713,6 +15740,7 @@ impl PgHandler {
             unique: ix.unique,
             primary: ix.primary,
             exclusion: ix.exclusion,
+            ready: ix.ready,
             origin: ix
                 .origin
                 .clone()
@@ -19282,6 +19310,14 @@ impl PgHandler {
             .into_iter()
             .find(|ix| ix.get_str("name") == Ok(index));
         if let Some(ix) = stored {
+            // `check_index_is_clusterable`: not one a failed CONCURRENTLY
+            // build left (RP-1454).
+            if !secantus_storage::index_ready(&ix) {
+                return Err(Self::user_error(
+                    "0A000",
+                    format!("cannot cluster on invalid index \"{index}\""),
+                ));
+            }
             // An expression index: sorted on each row's computed key, which
             // `cluster_table` fills into `__cluster<i>` fields.
             if let Some((exprs, keys)) = Self::index_expressions(&ix) {
@@ -19966,53 +20002,16 @@ impl PgHandler {
         }
         options.insert("sqlOid", self.mint_index_oid()?);
         // Every row's key is computed before anything is written: one that
-        // errors leaves no index behind (RP-1232). A UNIQUE index cannot be
-        // built over rows that already collide either.
+        // errors leaves no index behind (RP-1232), unless the build was
+        // CONCURRENTLY's, which commits the index first (RP-1454).
         let index = Self::expression_index_doc(name, &options);
-        if !ci.unique {
-            self.check_expr_keys(def, &index)?;
-        } else {
-            let rows = self
-                .storage
-                .find_matching(self.db(), &def.name, &Document::new())
-                .map_err(|e| Self::storage_err("could not read", e))?;
-            let mut seen: Vec<(Vec<Bson>, String)> = Vec::new();
-            let mut duplicate: Option<String> = None;
-            for raw in rows {
-                let row = secantus_core::bsondoc::from_bytes(&raw)
-                    .map_err(|e| Self::storage_err("could not decode a row", e))?;
-                // Every row's key is computed before any two are compared
-                // (the heap scan feeds the sort that finds duplicates), so a
-                // key that errors is the answer even past a duplicate
-                // (RP-1453).
-                let Some((key, text)) = self.expression_key(def, &index, &row)? else {
-                    continue;
-                };
-                if duplicate.is_some() {
-                    continue;
-                }
-                // The row it collides with is the one shown: identical to
-                // this one for a plain duplicate, and PostgreSQL's choice
-                // (the first) when a collation calls two texts equal.
-                match seen.iter().find(|(k, _)| *k == key) {
-                    Some((_, first)) => duplicate = Some(first.clone()),
-                    None => seen.push((key, text)),
-                }
+        let key_spec = bson::doc! { field.clone(): 1_i32 };
+        if let Err(e) = self.check_expression_build(def, name, &index) {
+            if ci.concurrent {
+                self.leave_unready_index(&def.name, name, &key_spec, &options)?;
             }
-            if let Some(first) = duplicate {
-                let mut info = ErrorInfo::new(
-                    "ERROR".into(),
-                    "23505".into(),
-                    format!("could not create unique index \"{name}\""),
-                );
-                info.detail = Some(format!(
-                    "Key ({})=({first}) is duplicated.",
-                    error_key_columns(&ci.key_sql).join(", ")
-                ));
-                return Err(PgWireError::UserError(Box::new(info)));
-            }
+            return Err(e);
         }
-        let key_spec = bson::doc! { field: 1_i32 };
         self.storage
             .create_index(self.db(), &def.name, name, &key_spec, &options)
             .map_err(|e| Self::storage_err("could not create the index", e))?;
@@ -20022,25 +20021,131 @@ impl PgHandler {
         // reaches the table indirectly (a view's, a trigger's) does not wait
         // for this statement's SHARE lock (RP-1459). So a key that errors
         // only now, on a row such a write put in since the keys were
-        // computed above, takes the index and its keys back. Inside a
-        // transaction, that transaction's rollback does.
+        // computed above, takes the index and its keys back -- or, after
+        // CONCURRENTLY, leaves the index not ready. Inside a transaction,
+        // that transaction's rollback does.
         if let Err(e) = self.refresh_expr_fields(&def.name, &Document::new()) {
             if !self.storage.in_user_txn() {
-                let undone = self
-                    .storage
-                    .drop_index(self.db(), &def.name, name)
-                    .map_err(|e| Self::storage_err("could not drop the index", e))
-                    .and_then(|_| {
-                        self.clear_expr_field(&def.name, &Self::expression_index_field(name))
-                    });
-                if let Err(u) = undone {
-                    eprintln!("secantusd-pg: undoing the failed build of index \"{name}\": {u}");
-                }
+                self.undo_expression_build(&def.name, name, &key_spec, &options, ci.concurrent);
             }
             return Err(e);
         }
         self.index_catalog_written();
         Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
+    }
+
+    /// Take back the expression index `name` whose rows could not all take
+    /// their key: its keys cleared, and the index dropped -- or, for a
+    /// CONCURRENTLY build (`unready`), kept, not ready (RP-1454). A failure
+    /// here is reported beside the build's own error, which stays the
+    /// statement's answer.
+    fn undo_expression_build(
+        &self,
+        table: &str,
+        name: &str,
+        key_spec: &Document,
+        options: &Document,
+        unready: bool,
+    ) {
+        let undone = self
+            .storage
+            .drop_index(self.db(), table, name)
+            .map_err(|e| Self::storage_err("could not drop the index", e))
+            .and_then(|_| self.clear_expr_field(table, &Self::expression_index_field(name)))
+            .and_then(|()| {
+                if unready {
+                    self.leave_unready_index(table, name, key_spec, options)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(u) = undone {
+            eprintln!("secantusd-pg: undoing the failed build of index \"{name}\": {u}");
+        }
+    }
+
+    /// What `CREATE INDEX CONCURRENTLY` leaves when its build fails: the
+    /// index committed but never built -- `indisvalid` and `indisready`
+    /// false, its name taken, and no write maintaining or checked by it
+    /// (`ready: false` in storage, RP-1454). A failure to record it is the
+    /// error, in place of the build's.
+    fn leave_unready_index(
+        &self,
+        table: &str,
+        name: &str,
+        key_spec: &Document,
+        options: &Document,
+    ) -> PgWireResult<()> {
+        let mut options = options.clone();
+        options.insert(secantus_storage::INDEX_READY_OPT, false);
+        self.storage
+            .create_index(self.db(), table, name, key_spec, &options)
+            .map_err(|e| Self::storage_err("could not create the index", e))?;
+        self.index_catalog_written();
+        Ok(())
+    }
+
+    /// The checks an expression index's build makes of the rows before
+    /// anything is written (`index`: its options with its name): every
+    /// row's key computes, and for a UNIQUE one no two rows share one
+    /// (23505 `could not create unique index`).
+    fn check_expression_build(
+        &self,
+        def: &TableDef,
+        name: &str,
+        index: &Document,
+    ) -> PgWireResult<()> {
+        if !index.get_bool("unique").unwrap_or(false) {
+            return self.check_expr_keys(def, index);
+        }
+        let rows = self
+            .storage
+            .find_matching(self.db(), &def.name, &Document::new())
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        let mut seen: Vec<(Vec<Bson>, String)> = Vec::new();
+        let mut duplicate: Option<String> = None;
+        for raw in rows {
+            let row = secantus_core::bsondoc::from_bytes(&raw)
+                .map_err(|e| Self::storage_err("could not decode a row", e))?;
+            // Every row's key is computed before any two are compared
+            // (the heap scan feeds the sort that finds duplicates), so a
+            // key that errors is the answer even past a duplicate
+            // (RP-1453).
+            let Some((key, text)) = self.expression_key(def, index, &row)? else {
+                continue;
+            };
+            if duplicate.is_some() {
+                continue;
+            }
+            // The row it collides with is the one shown: identical to
+            // this one for a plain duplicate, and PostgreSQL's choice
+            // (the first) when a collation calls two texts equal.
+            match seen.iter().find(|(k, _)| *k == key) {
+                Some((_, first)) => duplicate = Some(first.clone()),
+                None => seen.push((key, text)),
+            }
+        }
+        if let Some(first) = duplicate {
+            let key_sql: Vec<String> = index
+                .get_array("sqlKeys")
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|k| k.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut info = ErrorInfo::new(
+                "ERROR".into(),
+                "23505".into(),
+                format!("could not create unique index \"{name}\""),
+            );
+            info.detail = Some(format!(
+                "Key ({})=({first}) is duplicated.",
+                error_key_columns(&key_sql).join(", ")
+            ));
+            return Err(PgWireError::UserError(Box::new(info)));
+        }
+        Ok(())
     }
 
     fn expression_index_doc(name: &str, options: &Document) -> Document {
@@ -20437,8 +20542,10 @@ impl PgHandler {
             .storage
             .list_indexes_shared(self.db(), &def.name)
             .map(|all| {
+                // One a failed CONCURRENTLY build left checks nothing
+                // (RP-1454).
                 all.iter()
-                    .filter(|d| Self::computed_unique(d))
+                    .filter(|d| Self::computed_unique(d) && secantus_storage::index_ready(d))
                     .cloned()
                     .collect()
             })
@@ -20610,7 +20717,7 @@ impl PgHandler {
             .list_indexes(self.db(), &def.name)
             .unwrap_or_default()
             .into_iter()
-            .filter(Self::computed_unique)
+            .filter(|ix| Self::computed_unique(ix) && secantus_storage::index_ready(ix))
         {
             let Some(cu) = self.computed_unique_index(def, &ix)? else {
                 continue;
@@ -20635,7 +20742,8 @@ impl PgHandler {
         Ok(())
     }
 
-    /// The UNIQUE expression indexes on `table`.
+    /// The UNIQUE expression indexes on `table` that writes check: not one
+    /// a failed CONCURRENTLY build left (RP-1454).
     fn unique_expression_indexes(&self, table: &str) -> PgWireResult<Vec<Document>> {
         Ok(self
             .storage
@@ -20643,7 +20751,9 @@ impl PgHandler {
             .map_err(|e| Self::storage_err("could not list the indexes", e))?
             .into_iter()
             .filter(|ix| {
-                ix.get_bool("unique").unwrap_or(false) && ix.get_array("sqlExpressions").is_ok()
+                ix.get_bool("unique").unwrap_or(false)
+                    && ix.get_array("sqlExpressions").is_ok()
+                    && secantus_storage::index_ready(ix)
             })
             .collect())
     }
@@ -20666,6 +20776,15 @@ impl PgHandler {
         let def = self
             .lookup(&ci.table)
             .ok_or_else(|| Self::err(&PlanError::UndefinedTable(ci.table.clone())))?;
+        if ci.concurrent && partition::is_partitioned(&def) {
+            return Err(Self::user_error(
+                "0A000",
+                format!(
+                    "cannot create index on partitioned table \"{}\" concurrently",
+                    secantus_pgplan::schemas::split_key(&def.name).1
+                ),
+            ));
+        }
         // The index goes in its table's schema.
         let index_schema = secantus_pgplan::schemas::split_key(&def.name).0;
         let name = match &ci.name {
@@ -20812,6 +20931,10 @@ impl PgHandler {
             ix.insert("key", key_spec.clone());
             let rows = self.table_docs(&def.name)?;
             if let Some((_, columns, value)) = self.computed_unique_clash(&def, &ix, &[], &rows)? {
+                // CONCURRENTLY committed the index before this scan (RP-1454).
+                if ci.concurrent {
+                    self.leave_unready_index(&def.name, &name, &key_spec, &options)?;
+                }
                 let mut info = ErrorInfo::new(
                     "ERROR".into(),
                     "23505".into(),
@@ -20821,17 +20944,43 @@ impl PgHandler {
                 return Err(PgWireError::UserError(Box::new(info)));
             }
         }
+        if let Err(e) = self.storage_create_index(&def, &name, &key_spec, &options) {
+            if ci.concurrent && matches!(&e, PgWireError::UserError(i) if i.code == "23505") {
+                self.leave_unready_index(&def.name, &name, &key_spec, &options)?;
+            }
+            return Err(e);
+        }
+        self.index_catalog_written();
+        Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
+    }
+
+    /// Build a column index in storage: a UNIQUE one over rows that share a
+    /// key is 23505 `could not create unique index`, its DETAIL the key's
+    /// columns and values.
+    fn storage_create_index(
+        &self,
+        def: &TableDef,
+        name: &str,
+        key_spec: &Document,
+        options: &Document,
+    ) -> PgWireResult<()> {
         self.storage
-            .create_index(self.db(), &def.name, &name, &key_spec, &options)
+            .create_index(self.db(), &def.name, name, key_spec, options)
+            .map(|_| ())
             .map_err(|e| match e {
                 secantus_storage::StorageError::DuplicateKey(c) => {
-                    let names: Vec<&str> = ci.columns.iter().map(|(c, _)| c.as_str()).collect();
-                    // Each by its type's output function (RP-1438).
-                    let values: Vec<String> = fields
-                        .iter()
-                        .zip(&names)
-                        .map(|(f, n)| detail_value_text(def.column(n), c.key_value.get(f)))
-                        .collect();
+                    // Each key field's column, and its value by its type's
+                    // output function (RP-1438).
+                    let (names, values): (Vec<String>, Vec<String>) = key_spec
+                        .keys()
+                        .map(|f| {
+                            let column = def.columns.iter().find(|col| col.field() == *f);
+                            (
+                                column.map_or_else(|| f.clone(), |col| col.name.clone()),
+                                detail_value_text(column, c.key_value.get(f)),
+                            )
+                        })
+                        .unzip();
                     let mut info = ErrorInfo::new(
                         "ERROR".into(),
                         "23505".into(),
@@ -20845,9 +20994,7 @@ impl PgHandler {
                     PgWireError::UserError(Box::new(info))
                 }
                 other => Self::storage_err("could not create the index", other),
-            })?;
-        self.index_catalog_written();
-        Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
+            })
     }
 
     /// `CREATE [OR REPLACE] VIEW`: the definition is planned now, so a view
@@ -24110,6 +24257,8 @@ impl PgHandler {
             .list_indexes(self.db(), name)
             .unwrap_or_default()
             .iter()
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            .filter(|ix| secantus_storage::index_ready(ix))
             .any(|ix| {
                 let options = ix.get_document("options").ok();
                 let unique = options
@@ -27343,6 +27492,13 @@ impl PgHandler {
                         d.insert(f("indisunique"), ix.unique);
                         d.insert(f("indisprimary"), ix.primary);
                         d.insert(f("indisexclusion"), ix.exclusion);
+                        // A failed CONCURRENTLY build leaves the index live
+                        // but neither valid nor ready (RP-1454).
+                        for flag in ["indisvalid", "indisready"] {
+                            if let Some(field) = def.field_of(flag) {
+                                d.insert(field, ix.ready);
+                            }
+                        }
                         // A DEFERRABLE key's index does not check on insert.
                         if let Some(field) = def.field_of("indimmediate") {
                             let deferrable = ix
@@ -30531,6 +30687,9 @@ impl PgHandler {
             .storage
             .list_indexes(self.db(), table)
             .unwrap_or_default()
+            .into_iter()
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            .filter(secantus_storage::index_ready)
         {
             let options = ix.get_document("options").ok();
             let unique = ix.get_bool("unique").unwrap_or(false)
@@ -30596,6 +30755,7 @@ impl PgHandler {
                     .any(|ix| {
                         ix.get_str("name") == Ok(name.as_str())
                             && Self::index_expressions(ix).is_some()
+                            && secantus_storage::index_ready(ix)
                     })
                     .then(|| name.clone()));
             }
@@ -30635,6 +30795,9 @@ impl PgHandler {
             .storage
             .list_indexes(self.db(), table)
             .unwrap_or_default()
+            .into_iter()
+            // Not one a failed CONCURRENTLY build left (RP-1454).
+            .filter(secantus_storage::index_ready)
         {
             let options = ix.get_document("options").ok();
             let unique = ix.get_bool("unique").unwrap_or(false)
@@ -36165,6 +36328,14 @@ impl PgHandler {
             .into_iter()
             .find(|d| d.get_str("name") == Ok(ix))
             .ok_or_else(|| Self::user_error("42704", format!("index \"{ix}\" does not exist")))?;
+        // `transformIndexConstraint` asks before it asks for uniqueness: not
+        // one a failed CONCURRENTLY build left (RP-1454).
+        if !secantus_storage::index_ready(&stored) {
+            return Err(Self::user_error(
+                "55000",
+                format!("index \"{ix}\" is not valid"),
+            ));
+        }
         let unique = stored
             .get_document("options")
             .ok()
@@ -37977,6 +38148,8 @@ impl PgHandler {
                 .list_indexes(self.db(), table)
                 .unwrap_or_default()
                 .iter()
+                // Not one a failed CONCURRENTLY build left (RP-1454).
+                .filter(|ix| secantus_storage::index_ready(ix))
                 .filter(|ix| {
                     ix.get_str("sqlPredicate").is_err()
                         && ix
@@ -50485,6 +50658,14 @@ impl PgHandler {
                     _ => None,
                 };
                 let mut order_redundant = false;
+                // A join's ORDER BY with a key a WHERE constant fixes beside
+                // others (RP-1348): the select ordered by the others, which
+                // the Sort is by.
+                let mut reduced_order: Option<(secantus_pgplan::Select, Vec<usize>)> = None;
+                // The positions of the ORDER BY keys a Sort keeps, where a
+                // WHERE constant fixes the others, and their count
+                // (RP-1348).
+                let mut order_kept: Option<(Vec<usize>, usize)> = None;
                 let joined_sort = match stmt {
                     Statement::Select(sel)
                         if sel.limit.is_none()
@@ -50495,6 +50676,8 @@ impl PgHandler {
                     {
                         let redundant = self.joined_redundant_order_select(sel);
                         order_redundant = redundant.is_some();
+                        reduced_order = self.joined_reduced_order_select(sel);
+                        let sel = reduced_order.as_ref().map_or(sel, |(s, _)| s);
                         redundant
                             .or_else(|| self.joined_sort_select(sel))
                             .or_else(|| {
@@ -50530,6 +50713,21 @@ impl PgHandler {
                         }
                         let mut shell = std::mem::replace(&mut tree, explain::PlanNode::new(""));
                         tree = shell.children.pop().expect("one child");
+                        // By the keys no WHERE constant fixes (RP-1348).
+                        if let (Some((reduced, at)), Some(_), Statement::Select(sel)) =
+                            (&reduced_order, &joined_sort, stmt)
+                        {
+                            order_kept = Some((at.clone(), sel.order.len()));
+                            let shown: Vec<String> = reduced
+                                .order
+                                .iter()
+                                .map(|k| explain::order_key_text(reduced, k))
+                                .collect();
+                            if let Some(d) = shell.details.iter_mut().find(|(k, _)| k == "Sort Key")
+                            {
+                                d.1 = shown.join(", ");
+                            }
+                        }
                         Some(shell)
                     }
                     _ => None,
@@ -51350,11 +51548,23 @@ impl PgHandler {
                         } else {
                             sel.limit.is_none() && sel.offset == 0
                         };
+                        // A key a WHERE constant fixes is redundant
+                        // (`pathkey_is_redundant`, RP-1348): the Sort is
+                        // by the others, or there is none, the key a
+                        // resjunk entry of the scan's target list still.
+                        let fixed = self.order_keys_fixed(sel);
+                        let kept: Vec<&secantus_pgplan::OrderKey> = sel
+                            .order
+                            .iter()
+                            .zip(&fixed)
+                            .filter(|(_, f)| !**f)
+                            .map(|(k, _)| k)
+                            .collect();
                         // Every key one way with its default NULLS, the
                         // order a B-tree gives forwards or backwards.
-                        let one_way = sel.order.iter().all(|k| {
+                        let one_way = kept.iter().all(|k| {
                             use secantus_pgplan::Nulls;
-                            k.ascending == sel.order[0].ascending
+                            k.ascending == kept[0].ascending
                                 && k.nulls
                                     == if k.ascending {
                                         Nulls::Last
@@ -51394,7 +51604,7 @@ impl PgHandler {
                                 order: if computed {
                                     Vec::new()
                                 } else {
-                                    sel.order.iter().map(|k| k.field.clone()).collect()
+                                    kept.iter().map(|k| k.field.clone()).collect()
                                 },
                                 floor: false,
                             };
@@ -51449,7 +51659,7 @@ impl PgHandler {
                                     scan_estimate::Estimate,
                                     scan_estimate::ScanIndex,
                                 )> = None;
-                                for (cost, path) in &ordered {
+                                for (cost, path) in ordered.iter().filter(|_| !kept.is_empty()) {
                                     let e = as_scan(*cost);
                                     let (s, t, _, _) = top(e);
                                     let cheaper = presorted.as_ref().is_none_or(|(w, _)| {
@@ -51472,7 +51682,7 @@ impl PgHandler {
                                             tree.children.remove(0)
                                         };
                                         explain::scan_path_node(&mut scan, Some(path), &sel.table);
-                                        if !sel.order[0].ascending {
+                                        if !kept[0].ascending {
                                             scan.name = scan.name.replacen(
                                                 " Scan using ",
                                                 " Scan Backward using ",
@@ -51490,6 +51700,26 @@ impl PgHandler {
                                             tree = scan;
                                         }
                                     }
+                                } else if kept.is_empty() {
+                                    // Every key fixed: the cheapest path,
+                                    // with no Sort (RP-1348).
+                                    let mut scan = if sort_limited {
+                                        tree.children[0].children.remove(0)
+                                    } else {
+                                        tree.children.remove(0)
+                                    };
+                                    explain::scan_path_node(&mut scan, index, &sel.table);
+                                    scan.estimate = Some(estimate);
+                                    presorted_drawn = true;
+                                    order_kept = Some((Vec::new(), sel.order.len()));
+                                    if sort_limited {
+                                        tree.estimate = Some(scan_estimate::limit_estimate(
+                                            estimate, sel.offset, count,
+                                        ));
+                                        tree.children[0] = scan;
+                                    } else {
+                                        tree = scan;
+                                    }
                                 } else {
                                     let sort_node = if sort_limited {
                                         tree.estimate = Some(scan_estimate::limit_estimate(
@@ -51499,6 +51729,28 @@ impl PgHandler {
                                     } else {
                                         &mut tree
                                     };
+                                    // The Sort by the keys no WHERE
+                                    // constant fixes (RP-1348).
+                                    if kept.len() < sel.order.len() {
+                                        let shown: Vec<String> = kept
+                                            .iter()
+                                            .map(|k| explain::order_key_text(sel, k))
+                                            .collect();
+                                        if let Some(d) = sort_node
+                                            .details
+                                            .iter_mut()
+                                            .find(|(k, _)| k == "Sort Key")
+                                        {
+                                            d.1 = shown.join(", ");
+                                        }
+                                        let at = fixed
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, f)| !**f)
+                                            .map(|(i, _)| i)
+                                            .collect();
+                                        order_kept = Some((at, fixed.len()));
+                                    }
                                     explain::scan_path_node(
                                         &mut sort_node.children[0],
                                         index,
@@ -51928,7 +52180,22 @@ impl PgHandler {
                         }
                         explain::attach_sort_keys(&mut tree, &Some(keys));
                     }
-                    None => explain::attach_sort_keys(&mut tree, &options.sort_keys),
+                    None => {
+                        // Only the keys the Sort kept (RP-1348).
+                        if let (Some((at, all)), Some(v)) = (&order_kept, &mut verbose_join) {
+                            if v.sort_keys.len() == *all {
+                                v.sort_keys = at.iter().map(|i| v.sort_keys[*i].clone()).collect();
+                            }
+                        }
+                        let keys = match (&order_kept, &options.sort_keys) {
+                            (Some((at, all)), Some(keys)) if keys.len() == *all => {
+                                Some(at.iter().map(|i| keys[*i].clone()).collect())
+                            }
+                            (Some(_), Some(_)) => None,
+                            _ => options.sort_keys.clone(),
+                        };
+                        explain::attach_sort_keys(&mut tree, &keys)
+                    }
                 }
                 explain::attach_series_scan(&mut tree, &options.series_scan);
                 explain::attach_function_scan(&mut tree, &options.function_scan);
@@ -52104,7 +52371,22 @@ impl PgHandler {
                     &cost,
                 );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
-                explain::attach_verbose(&mut tree, &options.verbose_scan);
+                // Every ORDER BY key, where a WHERE constant fixed some
+                // (RP-1348): each is a resjunk entry still.
+                let verbose_keys: Option<Vec<String>> = match (&order_kept, inner.as_ref()) {
+                    (Some((_, all)), Statement::Select(sel)) if sel.order.len() == *all => {
+                        Some(match &options.sort_keys {
+                            Some(keys) if keys.len() == *all => keys.clone(),
+                            _ => sel
+                                .order
+                                .iter()
+                                .map(|k| explain::order_key_text(sel, k))
+                                .collect(),
+                        })
+                    }
+                    _ => None,
+                };
+                explain::attach_verbose(&mut tree, &options.verbose_scan, verbose_keys.as_deref());
                 explain::attach_verbose_join(&mut tree, &verbose_join);
                 explain::attach_verbose_chain(&mut tree, &options.verbose_chain);
                 explain::attach_verbose_nested_join(&mut tree, &options.verbose_nested);
@@ -52257,13 +52539,16 @@ impl PgHandler {
                     // every row the Sort did; a class-constant join's too,
                     // which may be the merge join in that order instead
                     // (RP-1320), counted in ascending order alone.
-                    let class_order = self.class_join_order(sel, None);
+                    // Ordered by the keys no WHERE constant fixes (RP-1348).
+                    let reduced = self.joined_reduced_order_select(sel).map(|(s, _)| s);
+                    let ordered = reduced.as_ref().unwrap_or(sel);
+                    let class_order = self.class_join_order(ordered, None);
                     let merged = class_order
                         .as_ref()
                         .filter(|o| o.merged == Some(""))
                         .map(|o| o.select.clone());
                     let joined_sort = self
-                        .joined_sort_select(sel)
+                        .joined_sort_select(ordered)
                         .or_else(|| class_order.filter(|o| o.merged.is_none()).map(|o| o.select));
                     if tree.name == "Sort"
                         && tree.children.len() == 1
@@ -52421,6 +52706,10 @@ impl PgHandler {
                 Ok(vec![Response::Execution(Tag::new("DROP TRIGGER"))])
             }
             Statement::CreateIndex(ci) => {
+                // `PreventInTransactionBlock`, before the table is looked at.
+                if ci.concurrent {
+                    self.refuse_in_transaction_block("CREATE INDEX CONCURRENTLY")?;
+                }
                 let table = ci.table.clone();
                 // `pg_stat_progress_create_index`: CREATE INDEX (param1 1),
                 // building the index (phase 2).
@@ -53793,7 +54082,14 @@ impl PgHandler {
                 full,
                 process_toast,
                 schema,
+                concurrent,
             } => {
+                // `ExecReindex` refuses a block for CONCURRENTLY before
+                // REINDEX DATABASE / SCHEMA / SYSTEM refuse one for
+                // themselves.
+                if concurrent {
+                    self.refuse_in_transaction_block("REINDEX CONCURRENTLY")?;
+                }
                 if outside_block {
                     self.refuse_in_transaction_block(&command)?;
                 }
@@ -53825,6 +54121,17 @@ impl PgHandler {
                     {
                         return Err(Self::relation_missing(index));
                     }
+                }
+                // An index a failed CONCURRENTLY build left is built and
+                // made ready, or passed over by CONCURRENTLY (RP-1454).
+                if command.starts_with("REINDEX") {
+                    self.reindex_unready(
+                        &command,
+                        &tables,
+                        &indexes,
+                        schema.as_deref(),
+                        concurrent,
+                    )?;
                 }
                 // REINDEX rebuilds each B-tree from the rows, as a build
                 // records it (RP-196); REINDEX SCHEMA each of the schema's

@@ -12243,8 +12243,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1172): a key a WHERE constant fixes over one table, or beside
-    # another key, is no Sort and no Sort Key either; and the counts below
-    # a join whose WHERE filters one side.
+    # another key, is no Sort and no Sort Key either (RP-1348); and the
+    # counts below a join whose WHERE filters one side.
     "a single table's order by a column a where fixes sorts nothing": (
         "RP-1348",
         _ANALYSED,
@@ -12287,6 +12287,122 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Sort Key: a",
             "  ->  Seq Scan on e  (cost=0.00..20.00 rows=100 width=7)",
             "        Filter: ((a > 5) AND (b = 'v1'::text))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1348): the fixed
+    # key stays a resjunk entry of the scan's target list, in any
+    # direction, under a Limit, beside an index scan's Sort and under
+    # VERBOSE; and a join's Sort by the other key is counted under ANALYZE.
+    "a single table's order by a fixed column not selected keeps its width": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select a from e where b = 'v1' order by b desc nulls last",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "  Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a limit over an order by a where fixes is over the scan": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select a from e where b = 'v1' order by b limit 3",
+        [
+            "Limit  (cost=0.00..0.53 rows=3 width=7)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an index scan's sort keys only the column no where fixes": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select * from k where a = 5 order by a, b",
+        [
+            "Sort  (cost=8.30..8.31 rows=1 width=7)",
+            "  Sort Key: b",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 5)",
+        ],
+    ),
+    "a single table's sort keys a leading column after a fixed one": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select a from e where b = 'v1' and a > 5 order by a, b",
+        [
+            "Sort  (cost=23.32..23.57 rows=100 width=7)",
+            "  Sort Key: a",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=100 width=7)",
+            "        Filter: ((a > 5) AND (b = 'v1'::text))",
+        ],
+    ),
+    "verbose prints a fixed key as a resjunk entry beside the sort": (
+        "RP-1348",
+        _ANALYSED,
+        "explain (verbose) select a from e where b = 'v1' and a > 5 order by b, a",
+        [
+            "Sort  (cost=23.32..23.57 rows=100 width=7)",
+            "  Output: a, b",
+            "  Sort Key: e.a",
+            "  ->  Seq Scan on public.e  (cost=0.00..20.00 rows=100 width=7)",
+            "        Output: a, b",
+            "        Filter: ((e.a > 5) AND (e.b = 'v1'::text))",
+        ],
+    ),
+    "verbose prints a fixed key as a resjunk entry with no sort": (
+        "RP-1348",
+        _ANALYSED,
+        "explain (verbose) select a from e where b = 'v1' order by b",
+        [
+            "Seq Scan on public.e  (cost=0.00..17.50 rows=100 width=7)",
+            "  Output: a, b",
+            "  Filter: (e.b = 'v1'::text)",
+        ],
+    ),
+    "verbose of a join's sort keys only the order by columns no where fixes": (
+        "RP-1348",
+        _ANALYSED,
+        "explain (verbose)"
+        " select e.b, k.b from e join k on e.a = k.a where e.b = 'v1' order by e.b, k.b",
+        [
+            "Sort  (cost=41.82..42.07 rows=100 width=6)",
+            "  Output: e.b, k.b",
+            "  Sort Key: k.b",
+            "  ->  Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "        Output: e.b, k.b",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on public.k  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: k.a, k.b",
+            "        ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "              Output: e.b, e.a",
+            "              ->  Seq Scan on public.e  (cost=0.00..17.50 rows=100 width=7)",
+            "                    Output: e.b, e.a",
+            "                    Filter: (e.b = 'v1'::text)",
+        ],
+    ),
+    "a comma join's sort keys only the order by columns no where fixes": (
+        "RP-1348",
+        _ANALYSED,
+        "explain select e.b, k.b from e, k where e.a = k.a and e.b = 'v1' order by e.b, k.b",
+        [
+            "Sort  (cost=41.82..42.07 rows=100 width=6)",
+            "  Sort Key: k.b",
+            "  ->  Hash Join  (cost=18.75..38.50 rows=100 width=6)",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "              ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1348): a cast column's comparison has no statistics, so `eqsel`'s
+    # default selectivity.
+    "a scan filtered by a comparison over a cast column": (
+        "RP-1769",
+        _ANALYSED,
+        "explain select a from e where a = 5.0",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=4)",
+            "  Filter: ((a)::numeric = 5.0)",
         ],
     ),
     "analyze of a join whose where filters one side counts its scans": (
@@ -23069,6 +23185,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1348",
         "RP-1764",
         "RP-1328",
         "RP-1731",
