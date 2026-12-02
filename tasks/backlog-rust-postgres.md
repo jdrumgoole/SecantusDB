@@ -3763,19 +3763,21 @@ a regression test.
       index backwards for its InitPlan. Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a desc index read for an ascending order is read backward], tests/backlog/test_rp_explain_costs.py::test_plan[a min over a desc index reads it backward]
       Backlog-ID: RP-1788
-- [ ] **A GROUP BY of an expression is unpriced.** With no InitPlan,
-      `explain select upper(b), count(*) from e group by upper(b)` over an
+- [ ] **A GROUP BY key projected twice is unpriced.** `explain select
+      upper(b), upper(b), count(*) from e group by upper(b)` over an
       analysed table is a HashAggregate and Seq Scan at `cost=0.00..0.00
-      rows=0 width=0`; PostgreSQL 15.20 prices it `(cost=22.50..22.62
-      rows=10 width=40)` over `(cost=0.00..17.50 rows=1000 width=32)`:
-      the scan computes the key (`make_group_input_target`, its cost a row
-      in `cost_seqscan`), the output target prices it again a group, and
-      `estimate_num_groups` counts the groups of the columns it reads
-      (`(a % 3)` is 1000 groups, `a`'s distinct count). The same shape
-      above an InitPlan's scan is priced since RP-440
-      (`init_plan_grouped_aggs`). Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by of an expression is priced]
-      Backlog-ID: RP-1310
+      rows=0 width=0`; PostgreSQL 15.20 prices it `(cost=22.50..22.65
+      rows=10 width=72)` over `(cost=0.00..17.50 rows=1000 width=35)`: the
+      second entry carries no sortgroupref, so `make_group_input_target`
+      hands the scan the column it reads (`b`, 3 bytes) rather than the
+      expression, and the output target computes the expression twice a
+      group. A bare column projected twice (`select b, b, count(*) ...
+      group by b`) is `(cost=20.00..20.10 rows=10 width=14)` over the
+      plain scan. `scan_estimate::grouped_select_is_plain` declines both,
+      on both the plain path and the InitPlan one. Measured on a private
+      15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by key projected twice is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a group by column projected twice is priced]
+      Backlog-ID: RP-1791
 
 ## Found by batch 54 (2026-10-24)
 
@@ -5145,13 +5147,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
       `'d'::"do.t1233"` works.
       Verify: tests/backlog/test_rp_found_rp1233.py::test_a_dot_in_a_parameter_type_name
       Backlog-ID: RP-1473
-- [ ] **A PL/pgSQL TABLE column of an array type reads as its element.**
-      In `f() returns table (x int[])`, `x := '{1,2}'` is 22P02 (`invalid
-      input syntax for type integer`); PostgreSQL returns `{1,2}`.
-      libpg_query's JSON drops a parameter's `[]`, which `run` puts back
-      only for the parameters a call binds (`Invocation::arg_types`).
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_an_array_table_column
-      Backlog-ID: RP-1474
 - [ ] **A user type named like a built-in in another case is taken for
       it in PL/pgSQL.** `"Date1233"` is fine; an enum `"Date"` is not. In
       `f(x "Date")` the frame is `f(date)`, and `pg_typeof(x)` is `date`

@@ -19685,8 +19685,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a > $0)",
         ],
     ),
-    # A GROUP BY of an expression with no InitPlan, measured on 15.20
-    # (RP-1310).
+    # A GROUP BY of an expression with no InitPlan, measured on 15.20: it
+    # was unpriced (RP-1310).
     "a group by of an expression is priced": (
         "RP-1310",
         _ANALYSED,
@@ -19695,6 +19695,55 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "HashAggregate  (cost=22.50..22.62 rows=10 width=40)",
             "  Group Key: upper(b)",
             "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=32)",
+        ],
+    ),
+    # A GROUP BY key left out of the select list, a resjunk entry PostgreSQL
+    # prices as though projected, measured on 15.20: it was unpriced, with
+    # no InitPlan and above one (RP-1790).
+    "a group by of a key left out of the select list is priced": (
+        "RP-1790",
+        _ANALYSED,
+        "explain select count(*) from e group by b, upper(b)",
+        [
+            "HashAggregate  (cost=25.00..25.12 rows=10 width=43)",
+            "  Group Key: b, upper(b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=35)",
+        ],
+    ),
+    "a group by of a key left out of the select list above an initplan is priced": (
+        "RP-1790",
+        _ANALYSED,
+        "explain select count(*) from e where a > (select 5) group by upper(b)",
+        [
+            "HashAggregate  (cost=20.01..20.13 rows=10 width=40)",
+            "  Group Key: upper(e.b)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..18.33 rows=333 width=32)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    # A GROUP BY key projected twice, measured on 15.20 (RP-1791): the
+    # second entry is no group key, so the scan returns the column it reads
+    # and the output computes the expression again.
+    "a group by key projected twice is priced": (
+        "RP-1791",
+        _ANALYSED,
+        "explain select upper(b), upper(b), count(*) from e group by upper(b)",
+        [
+            "HashAggregate  (cost=22.50..22.65 rows=10 width=72)",
+            "  Group Key: upper(b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=35)",
+        ],
+    ),
+    "a group by column projected twice is priced": (
+        "RP-1791",
+        _ANALYSED,
+        "explain select b, b, count(*) from e group by b",
+        [
+            "HashAggregate  (cost=20.00..20.10 rows=10 width=14)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
         ],
     ),
     # A grouped sum above an InitPlan's scan of a table with an index the
@@ -23941,6 +23990,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1310",
+        "RP-1790",
         "RP-1494",
         "RP-1786",
         "RP-1784",
@@ -24187,8 +24238,9 @@ def test_hash_memory_of_a_join_sorted_on_its_hashed_side(rust_pg: Any) -> None:
 )
 def test_expression_group_key_is_printed(query: str, key: str, rust_pg: Any) -> None:
     """An expression GROUP BY key printed as its output name (`Group Key:
-    upper`); PostgreSQL 15.20 prints the expression. These plans are still
-    unpriced (RP-1310), so only the key's line is compared (RP-1162)."""
+    upper`); PostgreSQL 15.20 prints the expression (RP-1162). The whole
+    plan, priced since RP-1310, is compared in `test_plan`; only the key's
+    line here."""
     plan = run(fresh_db(_dsn(rust_pg)), _ANALYSED, "explain " + query)
     assert plan[1] == f"  Group Key: {key}"
 
