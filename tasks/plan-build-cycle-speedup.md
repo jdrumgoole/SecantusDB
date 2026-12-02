@@ -4,9 +4,9 @@ Status: **done on the 12-core Mac** (2026-12-02, `origin/main` 7b2986f07,
 cargo 1.100.0). Step 2 adopted with a 12 GB cap; steps 3 and 4 measured and
 not adopted; an apparent debug-object leak turned out to be a counting error
 (hard links), and `split-debuginfo` stays at its default. The numbers and
-decisions are in "Mac results" below. Still open: confirm it
-over a real batch's first ten items ("Landing and rollout"), and the M1
-takes the change as it is.
+decisions are in "Mac results" below, and a ten-item MongoDB batch
+confirmed it the same day ("First real batch"). The M1 takes the change as
+it is.
 
 Stop `scripts/fix_many.sh` wiping cargo's incremental state before every item,
 then trim debug info on the big crates. On the Windows PC the wipe alone made
@@ -362,6 +362,49 @@ What does grow a real lane (~4 GB an item, 43 GB after ~8 items on
 from what real items do -- branch switches, more crates touched -- and is
 still open. Measure it with `du`, per item, over the first ten items of the
 next batch.
+
+## First real batch (2026-12-02)
+
+Ten MongoDB items (`fix_many.sh -j 2 -i rm-batch`, load ceiling 7,
+`CARGO_BUILD_JOBS=3`) from `origin/main` c55fab4bd, with the per-item size
+line from PR #3458. All ten landed, none declined, 10:05 to 13:53 (3 h 48 min).
+Item wall times: lane 1 (local gate) 54, 33, 86, 35 min; lane 2 (Actions
+gate) 27, 26, 73, 30, 27, 36 min.
+
+**Disk, by `du`, at the start of each item:**
+
+| lane | lane GB | incremental GB |
+| --- | --- | --- |
+| 1 | 20, 27, 27, 28 | 5, 7, 7, 7 |
+| 2 | 39, 41, 41, 42, 42, 42 | 11, 12, 12, 12, 12, 12 |
+
+After the first item a lane grows about 1 GB an item at most, and mostly not
+at all. The ~4 GB an item of 2026-11-08 is not there. Incremental state was
+never cleared and no cargo target was wiped in the ten items. Lane 2 sits at
+the 12 GB cap (`du -g` rounds up, and the clear fires only above 12), so
+expect it to clear once early in a batch and rebuild for about 2 minutes.
+
+**Local gate steps, lane 1**, against `gatepar3` (2026-11-28). These are
+from the item sessions' transcripts; three of the four items recorded them
+(RM-1070, RM-973 in full; RM-1009 skipped the server build):
+
+| step | `gatepar3` (s) | this batch (s) |
+| --- | --- | --- |
+| `binary-build` | 173 | 1, 1, 1 |
+| `server-build` | 420 | 324, 326 |
+| `rust-test` | 304 | 105, 39, 31 |
+| `adapter-test` | 488 | 287, 270, 264 |
+| `storage-engine` | 445 | 247, 258 |
+| `ci-selected` | 266 | 190, 172 |
+| `mongod-live` | 634 | 569, 565, 576 |
+
+Not a clean A/B: `gatepar3` ran at load 5-11 beside a second local gate,
+while this batch's other lane gated on Actions and lane 1's steps started at
+load 2-5. `mongod-live` and `storage-engine`, which compile little, also
+dropped 10-45%, so part of every gain is load. `binary-build` and `rust-test`
+fell by far more than that, which is what keeping incremental state is for.
+`mongod-live` (~570 s) is now the longest step in the fast gate, and it is
+test execution, not compiling: that is the next target.
 
 ## The timing script
 
