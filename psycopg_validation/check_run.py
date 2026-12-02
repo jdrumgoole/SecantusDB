@@ -34,6 +34,14 @@ transport, so one failing over TLS and passing in the clear says nothing
 about TLS. They are still printed, and they do not fail the comparison.
 Without the flag every test counts, which is how a developer's machine runs
 it.
+
+``--gate-plain`` holds the PLAIN run to passing too (Joe, 2026-12-02, RP-014):
+a test that fails in the clear fails the comparison, whatever TLS did. With
+``--write-plain-held FILE`` those tests are written out to be run again in
+the clear, and ``--plain-rerun RERUN.json`` reads that second run: one that
+passed the second time is printed and not counted, as for TLS. On a shared
+runner the `SHARED_RUNNER_NOISE` tests and `SHARED_RUNNER_SLOW` are printed
+and not held.
 """
 
 from __future__ import annotations
@@ -68,6 +76,21 @@ SHARED_RUNNER_NOISE: tuple[tuple[str, str], ...] = (
         "::test_leak",
         "counts Python objects in the client before and after; 22 of its 72 cases"
         " failed in one run in the clear and none in the run before",
+    ),
+)
+
+
+#: Tests a hosted runner cannot pass whatever the server does: (what the test
+#: id holds, why). Left out of `--gate-plain` on a shared runner only.
+#:
+#: What leaving it out loses: the plain lane does not see this test's
+#: throughput fall further. On a quiet Linux machine it passes (13.2 s of its
+#: 20, release build, 2026-12-02), and a developer's run still holds it.
+SHARED_RUNNER_SLOW: tuple[tuple[str, str], ...] = (
+    (
+        "test_concurrency_async.py::test_type_error_shadow",
+        "150,000 prepared INSERTs from three connections against a 20 s timeout;"
+        " PostgreSQL 16 itself takes 23 to 25 s on ubuntu-latest (RP-014)",
     ),
 )
 
@@ -108,6 +131,13 @@ def noise_reason(test: str) -> str | None:
     return next((why for part, why in SHARED_RUNNER_NOISE if part in test), None)
 
 
+def plain_ungated_reason(test: str) -> str | None:
+    """Why a plain failure of `test` is not held on a shared runner, if not."""
+    return noise_reason(test) or next(
+        (why for part, why in SHARED_RUNNER_SLOW if part in test), None
+    )
+
+
 def _option(argv: list[str], name: str) -> tuple[str | None, list[str]]:
     """`(value, the rest)` for `name VALUE` in `argv`."""
     if name not in argv:
@@ -120,11 +150,19 @@ def _option(argv: list[str], name: str) -> tuple[str | None, list[str]]:
 
 def main(argv: list[str]) -> int:
     shared_runner = "--shared-runner" in argv
-    argv = [a for a in argv if a != "--shared-runner"]
+    gate_plain = "--gate-plain" in argv
+    argv = [a for a in argv if a not in ("--shared-runner", "--gate-plain")]
     tls_path, argv = _option(argv, "--tls")
     write_held, argv = _option(argv, "--write-held")
     rerun_path, argv = _option(argv, "--rerun")
-    if len(argv) != 1 or ((write_held or rerun_path) and not tls_path):
+    write_plain_held, argv = _option(argv, "--write-plain-held")
+    plain_rerun_path, argv = _option(argv, "--plain-rerun")
+    plain_opts = write_plain_held or plain_rerun_path
+    if (
+        len(argv) != 1
+        or ((write_held or rerun_path or gate_plain) and not tls_path)
+        or (plain_opts and not gate_plain)
+    ):
         print(__doc__, file=sys.stderr)
         return 2
     try:
@@ -147,6 +185,30 @@ def main(argv: list[str]) -> int:
         return 1
     for test in sorted(t for t, o in plain.items() if o in _BAD):
         print(f"FAILED in the clear{' and over TLS' if tls[test] in _BAD else ''}: {test}")
+    plain_failed = sorted(t for t, o in plain.items() if o in _BAD)
+    plain_held = (
+        [t for t in plain_failed if not (shared_runner and plain_ungated_reason(t))]
+        if gate_plain
+        else []
+    )
+    if gate_plain:
+        for test in plain_failed:
+            if test not in plain_held:
+                print(f"FAILED in the clear, and not held to it on a shared runner: {test}")
+    if write_plain_held is not None:
+        Path(write_plain_held).write_text("".join(f"{t}\n" for t in plain_held))
+        for test in plain_held:
+            print(f"failed in the clear, to be run again: {test}")
+    if plain_rerun_path is not None and plain_held:
+        try:
+            again = load(Path(plain_rerun_path))
+        except Truncated as exc:
+            print(f"TRUNCATED PLAIN RERUN: {exc}", file=sys.stderr)
+            return 1
+        passed_again = [t for t in plain_held if again.get(t) == "passed"]
+        for test in passed_again:
+            print(f"FAILED in the clear once, and passed when run again: {test}")
+        plain_held = [t for t in plain_held if t not in passed_again]
     only = tls_only_failures(plain, tls)
     held = [t for t in only if not (shared_runner and noise_reason(t))]
     for test in only:
@@ -158,6 +220,8 @@ def main(argv: list[str]) -> int:
         Path(write_held).write_text("".join(f"{t}\n" for t in held))
         for test in held:
             print(f"failed over TLS only, to be run again: {test}")
+        return 0
+    if write_plain_held is not None:
         return 0
     if rerun_path is not None and held:
         # A test that failed over TLS once and passes when run again failed
@@ -174,7 +238,9 @@ def main(argv: list[str]) -> int:
         held = [t for t in held if t not in passed_again]
     for test in held:
         print(f"FAILED over TLS only: {test}", file=sys.stderr)
-    if held:
+    for test in plain_held:
+        print(f"FAILED in the clear: {test}", file=sys.stderr)
+    if held or plain_held:
         return 1
     if only:
         print(f"{len(only)} failed over TLS only; none of them is held against TLS (see above)")

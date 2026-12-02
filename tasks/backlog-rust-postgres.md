@@ -1155,8 +1155,8 @@ one beside it.
       either transport. **So a change that delays NOTIFY over TLS only
       would not fail that lane**, and neither would a TLS fault that shows
       once in two tries; `./inv validate-psycopg-rust --tls` on a
-      developer's machine holds every test to one run. Nothing gates the
-      plain number on Linux.
+      developer's machine holds every test to one run. (The plain number
+      is gated since 2026-12-02: below.)
 
       - **Measured 2026-12-02 on a quiet Linux machine** (Ubuntu 24.04 on
         WSL2, 16 cores, load 0.7 to 1.5 throughout; a release build of
@@ -1181,9 +1181,14 @@ one beside it.
         `test_wait_remote_closed` case). The `admin` extra brings uvloop
         (`uvicorn[standard]`); CI syncs `--extra dev` only and passes them.
         Run the gauge from a venv without `admin`, or expect those 13.
-        **Left for Joe**: whether the plain Linux number gets a gate. On
-        that runner it would fail on `test_type_error_shadow` every run,
-        which PostgreSQL itself does not fit there (above).
+        **Decided (Joe, 2026-12-02): gate the plain number, with
+        `test_type_error_shadow` left out by name.** The lane now runs
+        `check_run --gate-plain`: a test that fails in the clear is run
+        again in the clear, and one that fails twice fails the job, apart
+        from `SHARED_RUNNER_NOISE` and `SHARED_RUNNER_SLOW` (that test,
+        whose written reason is PostgreSQL's own 23 to 25 s there). What
+        stays open here is that test's throughput on the runner: the
+        server's 2.2x over PostgreSQL's time with a debug build.
       Backlog-ID: RP-014
       Verify: none -- CI-runner timing flakes in psycopg's own suite on Linux
 

@@ -20,8 +20,10 @@
 #      again when run again, apart from the timing tests a hosted runner
 #      fails by itself (`SHARED_RUNNER_NOISE` in
 #      psycopg_validation/check_run.py).
-# A test that fails in BOTH runs is printed and does not fail this job: it is
-# the plain gauge's finding, and this lane is not where that number is kept.
+#   3. No test fails in the clear and fails again when run again in the
+#      clear (`--gate-plain`; Joe, 2026-12-02, RP-014), apart from those
+#      same timing tests and `SHARED_RUNNER_SLOW`: test_type_error_shadow,
+#      which PostgreSQL itself does not fit in 20 s on this runner.
 name: psycopg gauge (Rust PG server, plain and TLS)
 
 on:
@@ -183,6 +185,11 @@ jobs:
             .validation/psycopg-raw-rust.json --tls .validation/psycopg-raw-rust-tls.json \
             --shared-runner --write-held .validation/tls-only.txt
           echo "count=$(grep -c . .validation/tls-only.txt || true)" >> "$GITHUB_OUTPUT"
+          # And the tests that failed in the clear, to be run again there.
+          uv run --no-sync python -m psycopg_validation.check_run \
+            .validation/psycopg-raw-rust.json --tls .validation/psycopg-raw-rust-tls.json \
+            --shared-runner --gate-plain --write-plain-held .validation/plain-failed.txt
+          echo "plain=$(grep -c . .validation/plain-failed.txt || true)" >> "$GITHUB_OUTPUT"
 
       - name: Run again, over TLS, what failed over TLS only
         if: steps.held.outputs.count != '0'
@@ -199,7 +206,21 @@ jobs:
           uv run --no-sync python -m psycopg_validation.runner
           echo "runner exit: $?"
 
-      - name: Nothing fails over TLS only, twice
+      - name: Run again, in the clear, what failed in the clear
+        if: steps.held.outputs.plain != '0'
+        shell: bash
+        env:
+          SECANTUS_GAUGE_SERVER: rust
+          SECANTUS_PSYCOPG_ONLY_FILE: .validation/plain-failed.txt
+          PYTHONUNBUFFERED: "1"
+          PYTEST_ADDOPTS: "-rfE"
+        run: |
+          set +e
+          unset PGPASSWORD
+          uv run --no-sync python -m psycopg_validation.runner
+          echo "runner exit: $?"
+
+      - name: Nothing fails twice, over TLS only or in the clear
         shell: bash
         # A test that failed over TLS, passed in the clear and passed over
         # TLS the second time is printed. One that failed both times, or was
@@ -207,7 +228,8 @@ jobs:
         run: |
           uv run --no-sync python -m psycopg_validation.check_run \
             .validation/psycopg-raw-rust.json --tls .validation/psycopg-raw-rust-tls.json \
-            --shared-runner --rerun .validation/psycopg-raw-rust-tls-rerun.json
+            --shared-runner --rerun .validation/psycopg-raw-rust-tls-rerun.json \
+            --gate-plain --plain-rerun .validation/psycopg-raw-rust-rerun.json
 
       - name: Upload the raw reports
         if: always()
@@ -218,5 +240,7 @@ jobs:
             .validation/psycopg-raw-rust.json
             .validation/psycopg-raw-rust-tls.json
             .validation/psycopg-raw-rust-tls-rerun.json
+            .validation/psycopg-raw-rust-rerun.json
             .validation/tls-only.txt
+            .validation/plain-failed.txt
           if-no-files-found: warn
