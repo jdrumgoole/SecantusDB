@@ -20529,9 +20529,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (b = 'v1'::text)",
         ],
     ),
-    # Arithmetic over a float8 column is not a key expression here (RP-411).
+    # Arithmetic over a float8 column is a key expression, its integer
+    # constant coerced to the operator's input (RP-411).
     "an in subquery over float8 arithmetic is a hash join over its aggregate": (
-        "RP-411",
+        "RP-411:fixed",
         _COERCED,
         "explain select * from e where a in (select a + 1 from f)",
         [
@@ -20543,6 +20544,60 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Group Key: (f.a + '1'::double precision)",
             "              ->  Seq Scan on f  (cost=0.00..16.00 rows=1000 width=8)",
         ],
+    ),
+    # `float4 + int4` is the cross-type `float48pl`: the real column stays
+    # bare and the constant is a float8 (RP-411).
+    "an in subquery over real arithmetic is a hash join over its aggregate": (
+        "RP-411:fixed",
+        _COERCED,
+        "explain select * from e where a in (select a + 1 from r)",
+        [
+            "Hash Join  (cost=40.00..64.56 rows=500 width=7)",
+            "  Hash Cond: ((e.a)::double precision = (r.a + '1'::double precision))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=27.50..27.50 rows=1000 width=4)",
+            "        ->  HashAggregate  (cost=17.50..27.50 rows=1000 width=4)",
+            "              Group Key: (r.a + '1'::double precision)",
+            "              ->  Seq Scan on r  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    # A comparison of float arithmetic with an integer constant is an
+    # expression qual with no statistics, the constant coerced (RP-1784,
+    # fixed).
+    "a scan filtered by float8 arithmetic": (
+        "RP-1784",
+        _COERCED,
+        "explain select * from f where a + 1 > 5",
+        [
+            "Seq Scan on f  (cost=0.00..21.00 rows=333 width=11)",
+            "  Filter: ((a + '1'::double precision) > '5'::double precision)",
+        ],
+    ),
+    "a scan filtered by a range of float8 arithmetic": (
+        "RP-1784",
+        _COERCED,
+        "explain select * from f where a * 2 < 100 and a * 2 > 10",
+        [
+            "Seq Scan on f  (cost=0.00..26.00 rows=5 width=11)",
+            "  Filter: (((a * '2'::double precision) < '100'::double precision)"
+            " AND ((a * '2'::double precision) > '10'::double precision))",
+        ],
+    ),
+    "a scan filtered by real arithmetic on the right": (
+        "RP-1784",
+        _COERCED,
+        "explain select * from r where 5 < a + 1",
+        [
+            "Seq Scan on r  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ('5'::double precision < (a + '1'::double precision))",
+        ],
+    ),
+    # Analysed, a table with a numeric column prints zero costs (RP-1785).
+    "a scan of an analysed table with a numeric column": (
+        "RP-1785",
+        _COERCED,
+        "explain select * from n",
+        ["Seq Scan on n  (cost=0.00..15.00 rows=1000 width=8)"],
     ),
     # An expression over a table of under 200 rows has its rows as its
     # distinct count, no default estimate (RP-1490, fixed).
@@ -21964,11 +22019,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (numnode(ts_rewrite((c)::tsquery, 'select 1'::text)) = 1)",
         ],
     ),
-    # Still open: a comparison of an expression of a type other than an
-    # integer or a string with a constant, `numeric_gt` over the cast's
-    # `int4pl` and `numeric(int4)` (15.20; here zeros).
+    # Fixed under RP-411: a comparison of a numeric expression with an
+    # integer constant, `numeric_gt` over the cast's `int4pl` and
+    # `numeric(int4)`, the constant folded to a numeric (15.20).
     "estimate of a numeric comparison of an expression": (
-        "RP-423",
+        "RP-423:fixed",
         _ANALYSED_STRINGS,
         "explain select * from w where (a + 1)::numeric > 5",
         [
@@ -23550,6 +23605,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1784",
         "RP-1304",
         "RP-1776",
         "RP-1349",
