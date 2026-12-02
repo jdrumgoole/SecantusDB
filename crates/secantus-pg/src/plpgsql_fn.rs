@@ -1309,6 +1309,22 @@ fn canonical_type(raw: &str) -> String {
     }
 }
 
+/// A DECLARE's type text as a variable's type: [`canonical_type`], but a
+/// bare `bit` is the grammar's `bit(1)` (`BitWithoutLength`), kept with its
+/// modifier, so the variable's type `bit` -- a parameter's, whose modifier
+/// is dropped, or a `"bit"` one -- is the type with none (RP-1471).
+fn declared_var_type(raw: &str) -> String {
+    let t = raw.trim();
+    let (base, array) = match t.strip_suffix("[]") {
+        Some(b) => (b.trim_end(), "[]"),
+        None => (t, ""),
+    };
+    if base.eq_ignore_ascii_case("bit") {
+        return format!("bit(1){array}");
+    }
+    canonical_type(raw)
+}
+
 /// Is `key`, a type key of the catalog without its `[]`, a user type's? A
 /// built-in's key is lower case, so `Date` is a user type and `date` is not
 /// (`oid_of_name` folds); `"char"` is the built-in's own key, and `"int"`
@@ -1467,7 +1483,7 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
                 .and_then(|t| t.get("PLpgSQL_type"))
                 .and_then(|t| t.get("typname"))
                 .and_then(Value::as_str)
-                .map(canonical_type)
+                .map(declared_var_type)
                 .unwrap_or_else(|| "text".into());
             let value = if name == "found" {
                 Bson::Boolean(false)
@@ -2868,7 +2884,11 @@ impl Interp<'_> {
         }
         let length = ty.as_deref().and_then(|ty| {
             let (sql, _, types) = self.bind(&format!("SELECT {body}")).ok()?;
-            self.host.assignment_length(ty, &sql, &types)
+            self.host.assignment_length(
+                &secantus_pgplan::bits::unmodified_type_text(ty),
+                &sql,
+                &types,
+            )
         });
         let sql = match (&ty, &length) {
             // A bare `bit` is the grammar's `bit(1)`; `varbit` reads the
@@ -2969,8 +2989,10 @@ impl Interp<'_> {
     /// by PL/pgSQL's assignment rule ([`Self::coerce_moved`]).
     fn convert_to(&self, ty: &str, v: Bson, src: &str) -> Result<Bson, PlError> {
         let ty = ty.to_string();
-        let unmodified_same = secantus_pgplan::declared_type_and_typmod(&ty)
-            .is_some_and(|(base, typmod)| typmod < 0 && base == src);
+        let unmodified_same = secantus_pgplan::declared_type_and_typmod(
+            &secantus_pgplan::bits::unmodified_type_text(&ty),
+        )
+        .is_some_and(|(base, typmod)| typmod < 0 && base == src);
         if unmodified_same || secantus_pgplan::domains::same_domain(src, &ty) {
             return Ok(v);
         }
@@ -2984,7 +3006,11 @@ impl Interp<'_> {
             return self.convert_to(&ty, text, "text");
         }
         let types = [src.to_string()];
-        let length = self.host.assignment_length(&ty, "SELECT $1", &types);
+        let length = self.host.assignment_length(
+            &secantus_pgplan::bits::unmodified_type_text(&ty),
+            "SELECT $1",
+            &types,
+        );
         let read = match &length {
             // `varbit` reads a bit string at its own length, for the fit
             // to measure (as `eval_typed` does).
@@ -4518,6 +4544,9 @@ fn sql_type(ty: &str) -> String {
             && w.chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$')
     };
+    if let std::borrow::Cow::Owned(quoted) = secantus_pgplan::bits::unmodified_type_text(ty) {
+        return quoted;
+    }
     let element = ty.strip_suffix("[]").unwrap_or(ty);
     if element == secantus_pgplan::QUOTED_CHAR
         || secantus_pgplan::pgtypes::is_quoted_grammar_name(element)
@@ -4625,6 +4654,14 @@ mod rp573_declarations {
         assert_eq!(sql_type("Over845"), "\"Over845\"");
         assert_eq!(sql_type("public.My\"T[]"), "public.\"My\"\"T\"[]");
         assert_eq!(sql_type("varchar(3)"), "varchar(3)");
+        // The type with no modifier; a bare `bit` is `bit(1)` (RP-1471).
+        assert_eq!(sql_type("bit"), "\"bit\"");
+        assert_eq!(sql_type("bit[]"), "\"bit\"[]");
+        assert_eq!(sql_type("bit(1)"), "bit(1)");
+        assert_eq!(declared_var_type("bit"), "bit(1)");
+        assert_eq!(declared_var_type("BIT []"), "bit(1)[]");
+        assert_eq!(declared_var_type("\"bit\""), "bit");
+        assert_eq!(declared_var_type("bit(3)"), "bit(3)");
         assert_eq!(sql_type("double precision"), "double precision");
         assert_eq!(canonical_type("\"char\""), "\"char\"");
         assert_eq!(sql_type("\"char\"[]"), "\"char\"[]");

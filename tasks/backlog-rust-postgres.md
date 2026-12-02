@@ -4953,14 +4953,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **A cast to `"bit"` cuts the string to one bit.** `"bit"`, and
-      `pg_catalog."bit"`, name the type with no modifier, so `'101'::"bit"`
-      is `101` on PostgreSQL; here it is `1`, as `::bit` (the grammar's
-      `bit(1)`) is. A PL/pgSQL parameter `x bit(3)` loses its bits the same
-      way: its type is `bit` (a parameter's modifier is dropped), and each
-      use of `x` is cast `::bit`.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_quoted_bit_has_no_length
-      Backlog-ID: RP-1471
 - [ ] **CALL finds no procedure whose parameter is a domain.** `p(x d)`,
       `d` a domain over `int`: `call p(4)` runs on PostgreSQL; here it is
       42883 (`procedure p(integer) does not exist`). A function of the same

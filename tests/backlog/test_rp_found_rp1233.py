@@ -348,14 +348,67 @@ def test_pg_typeof_quotes_an_array_element(conn: psycopg.Connection[Any]) -> Non
     assert got == [('"S1233"."Arr"[]',)]
 
 
-@pytest.mark.backlog("RP-1471")
+@pytest.mark.backlog_fixed("RP-1471")
 def test_quoted_bit_has_no_length(conn: psycopg.Connection[Any]) -> None:
-    """`"bit"` is the type with no modifier: all three answer `101` on 15.20."""
+    """`"bit"` is the type with no modifier: all three answer `101` on 15.20.
+    `secantusd-pg` answered `1`, fitting a cast with no modifier to
+    `bit(1)`, and bound a parameter of `bit(3)` -- type `bit` -- as `::bit`,
+    the grammar's `bit(1)`."""
     got = [
         _answer(conn, "select '101'::\"bit\"::text, '101'::pg_catalog.\"bit\"::text"),
         _answer(conn, _function("x bit(3)", "return x::text;"), "select low1233.f('101')"),
     ]
     assert got == [[("101", "101")], [("101",)]]
+
+
+@pytest.mark.backlog_fixed("RP-1471")
+def test_every_binding_of_an_unmodified_bit_keeps_its_bits(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """On 15.20: a SQL function's `bit` parameter named in its body (`1013`),
+    a PL/pgSQL `bit[]` parameter (`{101,11}`), a variable declared `"bit"`
+    (`10101`) and an assignment to a `bit(3)` parameter (`10101`) keep every
+    bit; a variable declared with a bare `bit` is `bit(1)` and refuses
+    `B'101'`. `secantusd-pg` bound each as `::bit`, the grammar's `bit(1)`."""
+    got = [
+        _answer(
+            conn,
+            "create function low1233.f(x bit) returns text language sql as "
+            "$$ select x::text || length(x) $$",
+            "select low1233.f('101')",
+        ),
+        _answer(
+            conn,
+            "drop function if exists low1233.f",
+            _function("x bit[]", "return x::text;"),
+            "select low1233.f('{101,11}')",
+        ),
+        _answer(
+            conn,
+            "drop function if exists low1233.f",
+            _function('x "bit"', 'declare y "bit"; begin y := x; return y::text; end;'),
+            "select low1233.f(B'10101')",
+        ),
+        _answer(
+            conn,
+            "drop function if exists low1233.f",
+            _function("x bit(3)", "x := B'10101'; return x::text;"),
+            "select low1233.f('101')",
+        ),
+        _answer(
+            conn,
+            "drop function if exists low1233.f",
+            _function("", "declare y bit; begin y := B'101'; return y::text; end;"),
+            "select low1233.f()",
+        ),
+    ]
+    assert got == [
+        [("1013",)],
+        [("{101,11}",)],
+        [("10101",)],
+        [("10101",)],
+        ("22026", "bit string length 3 does not match type bit(1)"),
+    ]
 
 
 @pytest.mark.backlog("RP-1472")
