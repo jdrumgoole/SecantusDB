@@ -1351,7 +1351,28 @@ one beside it.
       worker still RUNNING while a round's scan is planned (a slow Linux
       runner stretches it), and the CI worker's test order on the shared
       module-scoped server. On another sighting, start there.
-      Verify: none -- one failure on a Linux runner, not reproduced; RP-1514's regression test stays in CI
+      **Second sighting (2026-12-02):** snapshot PR #3434 (run 46808613488,
+      job 143212971869, `fe2ede83`, RP-1454's unready indexes; its new
+      `ready` filter cannot drop this index, since `index_ready` is false
+      only for a failed CONCURRENTLY build). The test was
+      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages[bit]`
+      (RP-287), and ALL six rounds were 40001 against `ok 40001 40001 40001
+      ok ok`. That test runs no ANALYZE, and in the first sighting the
+      rounds after the test's ANALYZE came right. ANALYZE and VACUUM bump
+      the catalog version (`put_comment_doc`), so the shape fits a stale
+      `am_shapes` memo (am_ssi.rs: stamped with the version loaded BEFORE
+      the index list is read) lacking the new GIN index until the next
+      bump. One way in is the window the DDL path documents, where the
+      version moves when the DDL runs, before its commit (the second bump
+      is under `marks.end()`). Probed with a debug build of tree
+      `006b78ec` (it has the memo): two connections planning `@>` scans
+      of the table through every drop / create / GIN build / 3,000-row
+      insert, 25 rounds, every one `ok`. So a concurrent planner alone
+      does not trigger it. Next: an autovacuum worker mid-run during the
+      CREATE INDEX (it reaches `am_built`/`am_shapes` from its own
+      handler), and whether CREATE INDEX in autocommit takes the
+      post-commit bump.
+      Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
 ## Found by a CI run (2026-11-28)
