@@ -34,14 +34,14 @@ on its own: per decision 4, a non-reproduction here only adds counts.
 | 0 | box provisioned: cargo on `PATH`, PostgreSQL 15.20 with a current OpenSSL, `perf`, `mongod` 8.2.11 under `.scratch` for RP-1074; the reference cluster re-`initdb`'d `-U postgres --locale=en_US.UTF-8`. CI's OpenSSL check fixed to test the library it loads | #3425 |
 | 1 | **nothing reproduced**: RP-1729 1,640 kill cycles; RP-499 575 corpus runs (up to three at a time) plus a probe aimed at its lead; RP-848 / RP-1652 40 GIN rounds; RP-571 60 runs under load; RP-1081 2,000 checks at 3,200 tables. Counts in each entry | linux-pg-p12 |
 | 2 | RP-1100's pairs measure 1.00 to 1.04 here; RP-1078 folded into it. Found: **RP-1765** (a `CREATE TABLE` in a block grows with the schema: 41 to 142 ms at 400 tables, PostgreSQL 3 ms) and **RP-1768** (a `pg_attribute` / `pg_class` join by name reads every relation: 22 to 484 ms at 3,200, PostgreSQL 0.3 to 0.4 ms). Both have failing gap tests | linux-pg-p12 |
-| 3 | psycopg's suite, release build, quiet box: every NOTIFY test, `test_leak` and `test_type_error_shadow` (13.2 s) pass in both transports, so step 3 applies: the CI lateness is the runner and its debug build. RP-006 did not recur. **Open for Joe**: a gate on the plain Linux number | linux-pg-p12 |
+| 3 | psycopg's suite, release build, quiet box: every NOTIFY test, `test_leak` and `test_type_error_shadow` (13.2 s) pass in both transports, so step 3 applies: the CI lateness is the runner and its debug build. RP-006 did not recur. The plain Linux number is now gated (Joe, 2026-12-02): `check_run --gate-plain`, `test_type_error_shadow` left out by name | linux-pg-p12, linux-pg-rp014 |
 | 4 | statement costs measured on Linux (the one-row read is the gap, not parse). The first item of the prepared-write list done: a template stores into `varchar(n)` / `smallint` under a per-execution check, prepared INSERT 160 to 133 us, UPDATE 325 to 264 us (PostgreSQL 80 / 87) | linux-pg-p4 |
-| 5 | RP-1546 built (the host's libc collations, as `initdb` imports them) and RP-1763 fixed; RP-1546 stays open for the per-host oid renumbering. RP-312: no `cow-root` run found among 276 jobs; left open | #3432 |
+| 5 | RP-1546 built (the host's libc collations, as `initdb` imports them) and RP-1763 fixed; RP-1546 stays open for the per-host oid renumbering. RP-312: no `cow-root` run found among 276 jobs; left open to wait for one (Joe, 2026-12-02) | #3432 |
 
-What is left: the two new divergences (RP-1765, RP-1768), the rest of
-RP-007's list, RP-1546's renumbering, the CI diagnostic runs that decision
-4 asks for before any Phase 1 item closes, and Joe's two calls (RP-014's
-gate; RP-312).
+What is left: the two new divergences (RP-1765, RP-1768; Joe, 2026-12-02:
+fix both as part of this plan), the rest of RP-007's list, RP-1546's
+renumbering, and the CI diagnostic runs that decision 4 asks for (branch
+`linux-pg-diag`, never merged).
 
 ## Phase 0 — provision the box (blocks everything)
 

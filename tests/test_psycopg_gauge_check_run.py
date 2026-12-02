@@ -132,3 +132,52 @@ def test_a_truncated_run_fails_before_anything_is_listed(tmp_path: Path) -> None
     absent = str(tmp_path / "absent.json")
     assert check_run.main([str(plain), "--tls", absent, "--write-held", str(held)]) == 1
     assert not held.exists()
+
+
+def test_gate_plain_fails_on_a_test_that_fails_in_the_clear(tmp_path: Path) -> None:
+    """Without the flag a test failing in both runs is the plain gauge's
+    finding; with it (RP-014, Joe 2026-12-02) it fails the comparison."""
+    plain = _report(tmp_path / "p.json", {"t::a": "passed", "t::b": "failed"})
+    tls = _report(tmp_path / "t.json", {"t::a": "passed", "t::b": "failed"})
+    assert check_run.main([str(plain), "--tls", str(tls)]) == 0
+    assert check_run.main([str(plain), "--tls", str(tls), "--gate-plain"]) == 1
+    # Passing over TLS does not excuse failing in the clear.
+    tls_ok = _report(tmp_path / "o.json", {"t::a": "passed", "t::b": "passed"})
+    assert check_run.main([str(plain), "--tls", str(tls_ok), "--gate-plain"]) == 1
+
+
+def test_gate_plain_leaves_out_what_a_shared_runner_cannot_pass(tmp_path: Path) -> None:
+    shadow = "tests/test_concurrency_async.py::test_type_error_shadow"
+    notify = "tests/test_notify.py::test_notify"
+    plain = _report(tmp_path / "p.json", {shadow: "failed", notify: "failed", "t::a": "passed"})
+    tls = _report(tmp_path / "t.json", {shadow: "failed", notify: "failed", "t::a": "passed"})
+    gated = [str(plain), "--tls", str(tls), "--gate-plain"]
+    assert check_run.main(gated) == 1
+    assert check_run.main([*gated, "--shared-runner"]) == 0
+    assert check_run.plain_ungated_reason(shadow) is not None
+    assert check_run.plain_ungated_reason("t::a") is None
+    # Anything else failing in the clear still fails a shared runner's lane.
+    worse = _report(tmp_path / "w.json", {shadow: "failed", notify: "passed", "t::a": "failed"})
+    assert check_run.main([str(worse), "--tls", str(tls), "--gate-plain", "--shared-runner"]) == 1
+
+
+def test_a_plain_failure_that_passes_when_run_again_does_not_fail(tmp_path: Path) -> None:
+    plain = _report(tmp_path / "p.json", {"t::a": "failed", "t::b": "failed", "t::c": "passed"})
+    tls = _report(tmp_path / "t.json", {"t::a": "passed", "t::b": "passed", "t::c": "passed"})
+    held = tmp_path / "plain-held.txt"
+    base = [str(plain), "--tls", str(tls), "--gate-plain"]
+    assert check_run.main([*base, "--write-plain-held", str(held)]) == 0
+    assert held.read_text().splitlines() == ["t::a", "t::b"]
+    both = _report(tmp_path / "r1.json", {"t::a": "passed", "t::b": "passed"})
+    one = _report(tmp_path / "r2.json", {"t::a": "passed", "t::b": "failed"})
+    assert check_run.main([*base, "--plain-rerun", str(both)]) == 0
+    assert check_run.main([*base, "--plain-rerun", str(one)]) == 1
+    assert check_run.main([*base, "--plain-rerun", str(tmp_path / "absent.json")]) == 1
+
+
+def test_plain_rerun_options_need_gate_plain(tmp_path: Path) -> None:
+    plain = _report(tmp_path / "p.json", {"t::a": "passed"})
+    tls = _report(tmp_path / "t.json", {"t::a": "passed"})
+    held = str(tmp_path / "h.txt")
+    assert check_run.main([str(plain), "--tls", str(tls), "--write-plain-held", held]) == 2
+    assert check_run.main([str(plain), "--gate-plain"]) == 2
