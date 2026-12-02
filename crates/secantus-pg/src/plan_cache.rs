@@ -35,11 +35,16 @@
 //!     `SET v = v + $1`, a residual WHERE), which carries the statement's
 //!     values and is checked against its column when it runs;
 //!   - a value bound for STORAGE (an INSERT's row, an UPDATE's `SET v = $1`),
-//!     but only into a column no value of that kind can fail to fit
-//!     (`stores_verbatim`). The planner checks a stored value against its
+//!     but only into a column whose conversion keeps the value as it is
+//!     (`store_check`). The planner checks a stored value against its
 //!     column -- a varchar length, an integer range, a domain -- and a
-//!     stand-in passing that check says nothing about the next value, so a
-//!     column with any such check is never templated. A `uuid` column takes
+//!     stand-in passing that check says nothing about the next value: so
+//!     where the check is one the planner keeps a passing value unchanged
+//!     under (a `varchar(n)`'s length, a `smallint`'s range), the template
+//!     carries it and each execution runs it on its own value, planning
+//!     afresh -- and so meeting the planner's own truncation or error --
+//!     when it fails; a column with any other check (a domain, `numeric`,
+//!     a `char(n)`'s padding) is never templated. A `uuid` column takes
 //!     a string as it is: only a canonical UUID can reach it from a
 //!     template (above), and any other string fails to plan as a stand-in. One conversion is
 //!     carried: an int32 bound for an `int8` column is stored as the same
@@ -529,24 +534,79 @@ fn stored_form(s: &Bson, v: &Bson) -> bool {
 }
 
 /// Can every value of `v`'s BSON type be stored in `column` exactly as it
-/// is, with nothing to check? True for the four pairings where the column's
+/// is, with nothing to check? True for the pairings where the column's
 /// type holds the whole range of the value's and declares no width, domain,
 /// enum or generation: `int4` <- int32, `int8` <- int64, `float8` <- double,
-/// `text` <- string; and `uuid` <- string, which only a canonical UUID
-/// reaches (see the module docs). (`v` is the value in the PLAN, so an int32 the planner
-/// widened for an `int8` column arrives here as an int64.)
-pub(crate) fn stores_verbatim(v: &Bson, column: &Column) -> bool {
-    column.typmod == -1
-        && column.extra.is_empty()
-        && column.field_override.is_none()
-        && matches!(
-            (v, column.pg_type.as_str()),
-            (Bson::Int32(_), "int4")
-                | (Bson::Int64(_), "int8")
-                | (Bson::Double(_), "float8")
-                | (Bson::String(_), "text")
-                | (Bson::String(_), "uuid")
-        )
+/// `text` and an unbounded `varchar` <- string; and `uuid` <- string, which
+/// only a canonical UUID reaches (see the module docs). (`v` is the value in
+/// the PLAN, so an int32 the planner widened for an `int8` column arrives
+/// here as an int64.)
+#[cfg(test)]
+fn stores_verbatim(v: &Bson, column: &Column) -> bool {
+    matches!(store_check(v, column), Some(StoreCheck::None))
+}
+
+/// What an execution must check of a value before a template may store it
+/// in a column as it is: nothing, or the one test the planner's own
+/// conversion makes before it keeps the value unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreCheck {
+    /// Every value of the kind is stored as it is.
+    None,
+    /// A `varchar(n)` keeps a string of at most `n` characters as it is
+    /// (`varchar_input`); a longer one is cut to its blanks or refused
+    /// (22001), which only planning answers.
+    MaxChars(usize),
+    /// A `smallint` keeps an int32 in its range as it is (`int2in`'s
+    /// range); one outside it is refused (22003).
+    Int16,
+}
+
+impl StoreCheck {
+    /// Does `v` pass, so the template's plan stores it as it is? A value
+    /// that does not is planned afresh, and so meets the planner's own
+    /// conversion and error.
+    pub(crate) fn passes(self, v: &Bson) -> bool {
+        match (self, v) {
+            (StoreCheck::None, _) => true,
+            (StoreCheck::MaxChars(n), Bson::String(s)) => s.chars().count() <= n,
+            (StoreCheck::Int16, Bson::Int32(n)) => i16::try_from(*n).is_ok(),
+            _ => false,
+        }
+    }
+}
+
+/// The check a template stores `v` in `column` under, or `None` when no
+/// check is enough: a column of another type, or one with a domain, enum,
+/// generation or field override, whose conversion is the planner's alone.
+pub(crate) fn store_check(v: &Bson, column: &Column) -> Option<StoreCheck> {
+    if !column.extra.is_empty() || column.field_override.is_some() {
+        return None;
+    }
+    match (v, column.pg_type.as_str(), column.typmod) {
+        (Bson::Int32(_), "int4", -1)
+        | (Bson::Int64(_), "int8", -1)
+        | (Bson::Double(_), "float8", -1)
+        | (Bson::String(_), "text" | "uuid" | "varchar", -1) => Some(StoreCheck::None),
+        (Bson::String(_), "varchar", m) if m > 4 => {
+            usize::try_from(m - 4).ok().map(StoreCheck::MaxChars)
+        }
+        (Bson::Int32(_), "int2", -1) => Some(StoreCheck::Int16),
+        _ => None,
+    }
+}
+
+/// Do `params` pass each check a template carries, `(parameter, check)`?
+pub(crate) fn passes_checks(params: &[Bson], checks: &[(usize, StoreCheck)]) -> bool {
+    checks
+        .iter()
+        .all(|(i, check)| params.get(*i).is_some_and(|v| check.passes(v)))
+}
+
+/// Which stand-in of `a` a stored `value` is: the index of the one it is,
+/// as it is or widened.
+pub(crate) fn stand_in_index(a: &[Bson], value: &Bson) -> Option<usize> {
+    a.iter().position(|s| stored_form(s, value))
 }
 
 /// The top-level values of `d` only: a stored row's own fields. A stand-in
@@ -690,7 +750,7 @@ pub(crate) fn as_planned(plan_a: &Statement, a: Vec<Bson>, b: Vec<Bson>) -> (Vec
 
 /// Where `plan` STORES one of the stand-ins `a`: `(table, field, value)` for
 /// each field of an INSERT's rows or an UPDATE's SET holding one. The caller
-/// checks each against its column (`stores_verbatim`).
+/// checks each against its column (`store_check`).
 pub(crate) fn stored_stand_ins<'p>(
     plan: &'p Statement,
     a: &[Bson],
@@ -950,10 +1010,24 @@ mod tests {
         assert!(stores_verbatim(&text(), &col("uuid")));
         // A narrower range, a conversion, a parse.
         assert!(!stores_verbatim(&Bson::Int32(1), &col("int2")));
+        assert_eq!(
+            store_check(&Bson::Int32(1), &col("int2")),
+            Some(StoreCheck::Int16)
+        );
+        assert!(StoreCheck::Int16.passes(&Bson::Int32(32767)));
+        assert!(!StoreCheck::Int16.passes(&Bson::Int32(32768)));
+        assert!(!StoreCheck::Int16.passes(&Bson::Int64(1)));
+        let mut vc = col("varchar");
+        assert!(stores_verbatim(&text(), &vc));
+        vc.typmod = 4 + 3;
+        assert_eq!(store_check(&text(), &vc), Some(StoreCheck::MaxChars(3)));
+        // Characters, not bytes, as `varchar_input` counts them.
+        assert!(StoreCheck::MaxChars(3).passes(&Bson::String("\u{e9}t\u{e9}".into())));
+        assert!(!StoreCheck::MaxChars(3).passes(&Bson::String("abc ".into())));
+        assert!(!StoreCheck::MaxChars(3).passes(&Bson::Int32(1)));
         assert!(!stores_verbatim(&Bson::Int32(1), &col("int8")));
         assert!(!stores_verbatim(&Bson::Int64(1), &col("int4")));
         assert!(!stores_verbatim(&Bson::Double(1.0), &col("float4")));
-        assert!(!stores_verbatim(&text(), &col("varchar")));
         assert!(!stores_verbatim(&text(), &col("date")));
         assert!(!stores_verbatim(&Bson::Boolean(true), &col("bool")));
         // A declared width, and a domain / enum / generated column.

@@ -21944,3 +21944,77 @@ def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
     assert (
         written.rstrip().splitlines()[-1].startswith("secantus-wt: WiredTiger panic, aborting:")
     ), written
+
+
+#: PostgreSQL 15.20's answers to `_checked_store` (a throwaway private
+#: cluster, 2026-12-02).
+_CHECKED_STORE_PG15 = [
+    ("ok", 1),
+    ("ok", 2),
+    ("ok", 3),
+    ("err", 4, "22001", "value too long for type character varying(3)"),
+    ("ok", 5),
+    ("ok", 6),
+    ("err", 7, "22003", "smallint out of range"),
+    ("ok", 8),
+    ("ok", 9),
+    ("ok", 10),
+    ("ok-upd", "x"),
+    ("ok-upd", "yy"),
+    ("err-upd", "abcd", "22001", "value too long for type character varying(3)"),
+    ("ok-upd", "ab   "),
+    [
+        (1, "ab", 2, 1),
+        (2, "ab ", 3, 2),
+        (3, "abc", 3, 3),
+        (5, "ab ", 3, 5),
+        (6, "été", 5, 6),
+        (8, "q", 1, -32768),
+        (9, "zz", 2, 9),
+        (10, "  ", 2, 10),
+    ],
+]
+
+
+def _checked_store(c: psycopg.Connection) -> list[object]:
+    rows = [
+        (1, "ab", 1),
+        (2, "xyz", 2),
+        (3, "abc", 3),
+        (4, "abcd", 4),
+        (5, "ab  ", 5),
+        (6, "été", 6),
+        (7, "ok", 40000),
+        (8, "q", -32768),
+        (9, "zz", 9),
+        (10, "  ", 10),
+    ]
+    out: list[object] = []
+    c.execute("create table rp007_cs (k int primary key, v varchar(3), s smallint)")
+    for k, v, s in rows:
+        try:
+            c.execute("insert into rp007_cs values (%s, %s, %s)", (k, v, s), prepare=True)
+            out.append(("ok", k))
+        except psycopg.Error as e:
+            out.append(("err", k, e.sqlstate, str(e).splitlines()[0]))
+    for v in ("x", "yy", "abcd", "ab   "):
+        try:
+            c.execute("update rp007_cs set v = %s where k = %s", (v, 2), prepare=True)
+            out.append(("ok-upd", v))
+        except psycopg.Error as e:
+            out.append(("err-upd", v, e.sqlstate, str(e).splitlines()[0]))
+    out.append(c.execute("select k, v, octet_length(v), s from rp007_cs order by k").fetchall())
+    return out
+
+
+def test_a_template_stores_into_a_checked_column_only_what_passes_its_check(home: Path) -> None:
+    """A prepared INSERT or UPDATE is planned twice and then reused as a
+    template (`plan_cache`). One storing into a `varchar(n)` or `smallint`
+    column now is too, each execution checking its own value as the
+    planner's conversion does (`StoreCheck`, RP-007): a value that fails
+    -- too long, longer only by blanks (which `varchar_input` cuts), out
+    of range -- is planned afresh and meets PostgreSQL's truncation or
+    error, never stored as it is."""
+    with _Server(home) as server, server.connect() as c:
+        got = _checked_store(c)
+    assert got == _CHECKED_STORE_PG15
