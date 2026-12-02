@@ -609,7 +609,10 @@ pub(crate) fn heap_order(store: usize, db: i64, table: i64) -> Option<HeapOrder>
         };
         if live.contains(&tuple) {
             let k = order.key(&key);
-            order.at.insert(k, tuple);
+            // A recorded row the host's `initdb` did not make (a reference
+            // collation) shares the key of the one before it here
+            // (`initdb::key`, RP-1546): that one keeps its own place.
+            order.at.entry(k).or_insert(tuple);
         }
     }
     for (key, at) in crate::catalog_places::live_places(store, db, table, index.oid) {
@@ -807,7 +810,16 @@ mod tests {
             };
             let mut places: Vec<i64> = order.at.values().copied().collect();
             places.sort_unstable();
-            assert_eq!(places, heap.tids, "{}", heap.name);
+            if matches!(*table, 3456 | 2609) && !secantus_pgplan::initdb::is_reference() {
+                // `pg_collation`'s and `pg_description`'s recorded heaps
+                // hold the reference cluster's collations and their
+                // comments, not all of them this host's (RP-1546): each
+                // of the host's rows has one place in them.
+                places.dedup();
+                assert!(places.iter().all(|p| heap.tids.contains(p)));
+            } else {
+                assert_eq!(places, heap.tids, "{}", heap.name);
+            }
             keyed += 1;
         }
         assert!(keyed > 40, "{keyed}");
