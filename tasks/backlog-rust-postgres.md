@@ -3165,33 +3165,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
 
-- [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a
-      WHERE constant fixes over one table or beside another key.**
-      `explain select e.b from e where e.b = 'v1' order by e.b` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) prints a priced `Sort`
-      (`Sort Key: b`, cost=20.82..21.07) over the Seq Scan; PostgreSQL
-      15.20 prints the Seq Scan alone (cost=0.00..17.50 rows=100 width=3):
-      the constant is in the column's equivalence class, so the pathkey is
-      redundant (`pathkey_is_redundant`). `select * from k where a = 5
-      order by a` is an unpriced Sort over the Index Scan (PostgreSQL's
-      Index Scan alone, cost=0.28..8.29). A redundant key beside another
-      is printed too: `... e join k on e.a = k.a where e.b = 'v1' order by
-      e.b, k.b` is an unpriced `Sort Key: e.b, k.b` where PostgreSQL sorts
-      by `k.b` alone over the Hash Join (cost=41.82..42.07 rows=100
-      width=6), and `select a from e where b = 'v1' and a > 5 order by b,
-      a` prints `Sort Key: b, a` for PostgreSQL's `Sort Key: a` (the costs
-      already match). Since RP-1172 a two-table join whose ONE ORDER BY
-      column is fixed prints no Sort (`narrow_order_redundant`,
-      `joined_redundant_order_select`); one table's Sort is drawn by
-      `explain::plan_tree` from every `sel.order` key, and the scan's
-      width must keep the ORDER BY column as its resjunk entry when the
-      Sort goes (`select a from e where b = 'v1' order by b` is width 7).
-      The type check is `constant_in_class` (scan_estimate.rs): a cast
-      column (`a = 5.0` over an integer) keeps its Sort. Found while
-      working RP-1172.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a single table's order by a column a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[an index scan's order by the key a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[a join's sort keys only the order by columns no where fixes], tests/backlog/test_rp_explain_costs.py::test_plan[a single table's sort keys only the order by columns no where fixes]
-      Backlog-ID: RP-1348
-
 - [ ] **EXPLAIN ANALYZE of a two-table join whose WHERE filters one side
       counts no rows below the join.** `explain (analyze, timing off,
       summary off, costs off) select e.b, k.b from e join k on e.a = k.a
@@ -5376,6 +5349,20 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       one, and joins the key's equivalence class.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a numeric equality], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a timestamp range], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a float8 range]
       Backlog-ID: RP-1416
+
+- [ ] **A scan filtered by a comparison over a cast column is unpriced.**
+      `explain select a from e where a = 5.0` (`e (a int, b text)`
+      analysed, 1000 rows) prints `Seq Scan on e (cost=0.00..0.00 rows=0
+      width=0)` over its `Filter: ((a)::numeric = 5.0)`; a private
+      PostgreSQL 15.20 cluster prints `cost=0.00..20.00 rows=5 width=4` (no
+      statistics on the cast expression: `eqsel`'s default 0.005), and a
+      Sort over it (`order by b`) is unpriced too where PostgreSQL's is
+      `cost=20.06..20.07 rows=5 width=7`. The cast keeps the column out of
+      the constant's equivalence class (`constant_in_class`), so an ORDER
+      BY of the column keeps its Sort: only the estimate is missing. Found
+      while working RP-1348.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a comparison over a cast column]
+      Backlog-ID: RP-1769
 
 ## Found while working RP-1027 (2026-11-26)
 

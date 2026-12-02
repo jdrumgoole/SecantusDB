@@ -303,6 +303,26 @@ fn sort_method(n: &PlanNode) -> &'static str {
     }
 }
 
+/// One ORDER BY key of a select as its Sort's `Sort Key` lists it: the
+/// select list's name for the column, else the column, with a NULLS
+/// placement other than the direction's default (`show_sortorder_options`).
+pub(crate) fn order_key_text(
+    sel: &secantus_pgplan::Select,
+    k: &secantus_pgplan::OrderKey,
+) -> String {
+    let name = sel
+        .columns
+        .iter()
+        .find(|(_, f)| *f == k.field)
+        .map_or_else(|| display_alias(&k.field), |(o, _)| o.clone());
+    match (k.ascending, &k.nulls) {
+        (true, secantus_pgplan::Nulls::First) => format!("{name} NULLS FIRST"),
+        (true, _) => name,
+        (false, secantus_pgplan::Nulls::Last) => format!("{name} DESC NULLS LAST"),
+        (false, _) => format!("{name} DESC"),
+    }
+}
+
 pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
     match stmt {
         Statement::Select(sel) => {
@@ -373,27 +393,7 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             }
             if !sel.order.is_empty() {
                 let mut sort = PlanNode::over("Sort", node);
-                let keys: Vec<String> = sel
-                    .order
-                    .iter()
-                    .map(|k| {
-                        let name = sel
-                            .columns
-                            .iter()
-                            .find(|(_, f)| *f == k.field)
-                            .map_or_else(|| display_alias(&k.field), |(o, _)| o.clone());
-                        // A NULLS placement other than the direction's
-                        // default is printed (`show_sortorder_options`).
-                        match (k.ascending, &k.nulls) {
-                            (true, secantus_pgplan::Nulls::First) => format!("{name} NULLS FIRST"),
-                            (true, _) => name,
-                            (false, secantus_pgplan::Nulls::Last) => {
-                                format!("{name} DESC NULLS LAST")
-                            }
-                            (false, _) => format!("{name} DESC"),
-                        }
-                    })
-                    .collect();
+                let keys: Vec<String> = sel.order.iter().map(|k| order_key_text(sel, k)).collect();
                 sort.details.push(("Sort Key".into(), keys.join(", ")));
                 node = sort;
             }
@@ -5773,7 +5773,7 @@ mod join_type_tests {
         let mut sort = PlanNode::over("Sort", PlanNode::new("Seq Scan on k"));
         sort.details
             .push(("Sort Key".into(), "((a + 1)) DESC".into()));
-        attach_verbose(&mut sort, &Some(v));
+        attach_verbose(&mut sort, &Some(v), None);
         assert_eq!(
             sort.details,
             [
@@ -6003,9 +6003,13 @@ fn qualify_node_keys(n: &mut PlanNode, alias: &str) {
     }
 }
 
+/// `order_keys`, where given, is every ORDER BY key as an unreduced Sort
+/// Key would list it: a key a WHERE constant fixes is no Sort Key, but is
+/// still a resjunk entry of each target list (RP-1348).
 pub(crate) fn attach_verbose(
     root: &mut PlanNode,
     scan: &Option<secantus_pgplan::ruleutils::VerboseScan>,
+    order_keys: Option<&[String]>,
 ) {
     let Some(v) = scan else {
         return;
@@ -6034,31 +6038,36 @@ pub(crate) fn attach_verbose(
         })
     };
     let own = format!("{}.", v.refname);
-    let mut keys: Vec<String> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
     let mut n: &PlanNode = root;
     while upper(n) {
         if let Some((_, text)) = n.details.iter().find(|(k, _)| k == "Sort Key") {
-            for key in text.split(", ") {
-                if let Some((u, _, _)) = computed(key) {
-                    keys.push(u.clone());
-                    continue;
-                }
-                let col = key.split_once(' ').map_or(key, |(c, _)| c);
-                let col = if v.prefixed {
-                    match col.strip_prefix(&own) {
-                        Some(c) => c,
-                        None => return,
-                    }
-                } else {
-                    col
-                };
-                if !v.columns.iter().any(|c| c == col) {
-                    return;
-                }
-                keys.push(col.to_string());
-            }
+            texts.extend(text.split(", ").map(str::to_string));
         }
         n = &n.children[0];
+    }
+    if let Some(all) = order_keys {
+        texts = all.to_vec();
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for key in &texts {
+        if let Some((u, _, _)) = computed(key) {
+            keys.push(u.clone());
+            continue;
+        }
+        let col = key.split_once(' ').map_or(key.as_str(), |(c, _)| c);
+        let col = if v.prefixed {
+            match col.strip_prefix(&own) {
+                Some(c) => c,
+                None => return,
+            }
+        } else {
+            col
+        };
+        if !v.columns.iter().any(|c| c == col) {
+            return;
+        }
+        keys.push(col.to_string());
     }
     if !is_scan_name(&n.name) || !n.children.is_empty() || !n.name.ends_with(&plain) {
         return;

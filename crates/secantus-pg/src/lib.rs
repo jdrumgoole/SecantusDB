@@ -50658,6 +50658,14 @@ impl PgHandler {
                     _ => None,
                 };
                 let mut order_redundant = false;
+                // A join's ORDER BY with a key a WHERE constant fixes beside
+                // others (RP-1348): the select ordered by the others, which
+                // the Sort is by.
+                let mut reduced_order: Option<(secantus_pgplan::Select, Vec<usize>)> = None;
+                // The positions of the ORDER BY keys a Sort keeps, where a
+                // WHERE constant fixes the others, and their count
+                // (RP-1348).
+                let mut order_kept: Option<(Vec<usize>, usize)> = None;
                 let joined_sort = match stmt {
                     Statement::Select(sel)
                         if sel.limit.is_none()
@@ -50668,6 +50676,8 @@ impl PgHandler {
                     {
                         let redundant = self.joined_redundant_order_select(sel);
                         order_redundant = redundant.is_some();
+                        reduced_order = self.joined_reduced_order_select(sel);
+                        let sel = reduced_order.as_ref().map_or(sel, |(s, _)| s);
                         redundant
                             .or_else(|| self.joined_sort_select(sel))
                             .or_else(|| {
@@ -50703,6 +50713,21 @@ impl PgHandler {
                         }
                         let mut shell = std::mem::replace(&mut tree, explain::PlanNode::new(""));
                         tree = shell.children.pop().expect("one child");
+                        // By the keys no WHERE constant fixes (RP-1348).
+                        if let (Some((reduced, at)), Some(_), Statement::Select(sel)) =
+                            (&reduced_order, &joined_sort, stmt)
+                        {
+                            order_kept = Some((at.clone(), sel.order.len()));
+                            let shown: Vec<String> = reduced
+                                .order
+                                .iter()
+                                .map(|k| explain::order_key_text(reduced, k))
+                                .collect();
+                            if let Some(d) = shell.details.iter_mut().find(|(k, _)| k == "Sort Key")
+                            {
+                                d.1 = shown.join(", ");
+                            }
+                        }
                         Some(shell)
                     }
                     _ => None,
@@ -51523,11 +51548,23 @@ impl PgHandler {
                         } else {
                             sel.limit.is_none() && sel.offset == 0
                         };
+                        // A key a WHERE constant fixes is redundant
+                        // (`pathkey_is_redundant`, RP-1348): the Sort is
+                        // by the others, or there is none, the key a
+                        // resjunk entry of the scan's target list still.
+                        let fixed = self.order_keys_fixed(sel);
+                        let kept: Vec<&secantus_pgplan::OrderKey> = sel
+                            .order
+                            .iter()
+                            .zip(&fixed)
+                            .filter(|(_, f)| !**f)
+                            .map(|(k, _)| k)
+                            .collect();
                         // Every key one way with its default NULLS, the
                         // order a B-tree gives forwards or backwards.
-                        let one_way = sel.order.iter().all(|k| {
+                        let one_way = kept.iter().all(|k| {
                             use secantus_pgplan::Nulls;
-                            k.ascending == sel.order[0].ascending
+                            k.ascending == kept[0].ascending
                                 && k.nulls
                                     == if k.ascending {
                                         Nulls::Last
@@ -51567,7 +51604,7 @@ impl PgHandler {
                                 order: if computed {
                                     Vec::new()
                                 } else {
-                                    sel.order.iter().map(|k| k.field.clone()).collect()
+                                    kept.iter().map(|k| k.field.clone()).collect()
                                 },
                                 floor: false,
                             };
@@ -51622,7 +51659,7 @@ impl PgHandler {
                                     scan_estimate::Estimate,
                                     scan_estimate::ScanIndex,
                                 )> = None;
-                                for (cost, path) in &ordered {
+                                for (cost, path) in ordered.iter().filter(|_| !kept.is_empty()) {
                                     let e = as_scan(*cost);
                                     let (s, t, _, _) = top(e);
                                     let cheaper = presorted.as_ref().is_none_or(|(w, _)| {
@@ -51645,7 +51682,7 @@ impl PgHandler {
                                             tree.children.remove(0)
                                         };
                                         explain::scan_path_node(&mut scan, Some(path), &sel.table);
-                                        if !sel.order[0].ascending {
+                                        if !kept[0].ascending {
                                             scan.name = scan.name.replacen(
                                                 " Scan using ",
                                                 " Scan Backward using ",
@@ -51663,6 +51700,26 @@ impl PgHandler {
                                             tree = scan;
                                         }
                                     }
+                                } else if kept.is_empty() {
+                                    // Every key fixed: the cheapest path,
+                                    // with no Sort (RP-1348).
+                                    let mut scan = if sort_limited {
+                                        tree.children[0].children.remove(0)
+                                    } else {
+                                        tree.children.remove(0)
+                                    };
+                                    explain::scan_path_node(&mut scan, index, &sel.table);
+                                    scan.estimate = Some(estimate);
+                                    presorted_drawn = true;
+                                    order_kept = Some((Vec::new(), sel.order.len()));
+                                    if sort_limited {
+                                        tree.estimate = Some(scan_estimate::limit_estimate(
+                                            estimate, sel.offset, count,
+                                        ));
+                                        tree.children[0] = scan;
+                                    } else {
+                                        tree = scan;
+                                    }
                                 } else {
                                     let sort_node = if sort_limited {
                                         tree.estimate = Some(scan_estimate::limit_estimate(
@@ -51672,6 +51729,28 @@ impl PgHandler {
                                     } else {
                                         &mut tree
                                     };
+                                    // The Sort by the keys no WHERE
+                                    // constant fixes (RP-1348).
+                                    if kept.len() < sel.order.len() {
+                                        let shown: Vec<String> = kept
+                                            .iter()
+                                            .map(|k| explain::order_key_text(sel, k))
+                                            .collect();
+                                        if let Some(d) = sort_node
+                                            .details
+                                            .iter_mut()
+                                            .find(|(k, _)| k == "Sort Key")
+                                        {
+                                            d.1 = shown.join(", ");
+                                        }
+                                        let at = fixed
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, f)| !**f)
+                                            .map(|(i, _)| i)
+                                            .collect();
+                                        order_kept = Some((at, fixed.len()));
+                                    }
                                     explain::scan_path_node(
                                         &mut sort_node.children[0],
                                         index,
@@ -52101,7 +52180,22 @@ impl PgHandler {
                         }
                         explain::attach_sort_keys(&mut tree, &Some(keys));
                     }
-                    None => explain::attach_sort_keys(&mut tree, &options.sort_keys),
+                    None => {
+                        // Only the keys the Sort kept (RP-1348).
+                        if let (Some((at, all)), Some(v)) = (&order_kept, &mut verbose_join) {
+                            if v.sort_keys.len() == *all {
+                                v.sort_keys = at.iter().map(|i| v.sort_keys[*i].clone()).collect();
+                            }
+                        }
+                        let keys = match (&order_kept, &options.sort_keys) {
+                            (Some((at, all)), Some(keys)) if keys.len() == *all => {
+                                Some(at.iter().map(|i| keys[*i].clone()).collect())
+                            }
+                            (Some(_), Some(_)) => None,
+                            _ => options.sort_keys.clone(),
+                        };
+                        explain::attach_sort_keys(&mut tree, &keys)
+                    }
                 }
                 explain::attach_series_scan(&mut tree, &options.series_scan);
                 explain::attach_function_scan(&mut tree, &options.function_scan);
@@ -52277,7 +52371,22 @@ impl PgHandler {
                     &cost,
                 );
                 explain::attach_scan_alias(&mut tree, &options.scan_alias);
-                explain::attach_verbose(&mut tree, &options.verbose_scan);
+                // Every ORDER BY key, where a WHERE constant fixed some
+                // (RP-1348): each is a resjunk entry still.
+                let verbose_keys: Option<Vec<String>> = match (&order_kept, inner.as_ref()) {
+                    (Some((_, all)), Statement::Select(sel)) if sel.order.len() == *all => {
+                        Some(match &options.sort_keys {
+                            Some(keys) if keys.len() == *all => keys.clone(),
+                            _ => sel
+                                .order
+                                .iter()
+                                .map(|k| explain::order_key_text(sel, k))
+                                .collect(),
+                        })
+                    }
+                    _ => None,
+                };
+                explain::attach_verbose(&mut tree, &options.verbose_scan, verbose_keys.as_deref());
                 explain::attach_verbose_join(&mut tree, &verbose_join);
                 explain::attach_verbose_chain(&mut tree, &options.verbose_chain);
                 explain::attach_verbose_nested_join(&mut tree, &options.verbose_nested);
@@ -52430,13 +52539,16 @@ impl PgHandler {
                     // every row the Sort did; a class-constant join's too,
                     // which may be the merge join in that order instead
                     // (RP-1320), counted in ascending order alone.
-                    let class_order = self.class_join_order(sel, None);
+                    // Ordered by the keys no WHERE constant fixes (RP-1348).
+                    let reduced = self.joined_reduced_order_select(sel).map(|(s, _)| s);
+                    let ordered = reduced.as_ref().unwrap_or(sel);
+                    let class_order = self.class_join_order(ordered, None);
                     let merged = class_order
                         .as_ref()
                         .filter(|o| o.merged == Some(""))
                         .map(|o| o.select.clone());
                     let joined_sort = self
-                        .joined_sort_select(sel)
+                        .joined_sort_select(ordered)
                         .or_else(|| class_order.filter(|o| o.merged.is_none()).map(|o| o.select));
                     if tree.name == "Sort"
                         && tree.children.len() == 1

@@ -5096,33 +5096,88 @@ impl PgHandler {
         )
     }
 
+    /// Per ORDER BY key of a one-table select, whether a WHERE equality to
+    /// a constant fixes it (RP-1348): a bare stored column the WHERE sets
+    /// equal to a non-NULL value of its type's operator family puts the
+    /// constant in the key's equivalence class, so the pathkey is redundant
+    /// (`pathkey_is_redundant`) and PostgreSQL sorts by the other keys
+    /// alone, or not at all. A computed key, a `jsonb` one and a column
+    /// cast first (`a = 5.0` over an integer, `constant_in_class`) stay.
+    pub(crate) fn order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Vec<bool> {
+        let def = self.lookup(&sel.table);
+        sel.order
+            .iter()
+            .map(|k| {
+                if k.expr.is_some() || k.jsonb {
+                    return false;
+                }
+                let Some(col) = def
+                    .as_ref()
+                    .and_then(|d| d.columns.iter().find(|c| c.field() == k.field))
+                else {
+                    return false;
+                };
+                matches!(
+                    key_constant(&sel.filter, &k.field),
+                    Some(Some(v)) if constant_in_class(&col.pg_type, &v)
+                )
+            })
+            .collect()
+    }
+
     /// [`Self::narrow_order_redundant`] for a join planned as joined rows:
-    /// the select with its ORDER BY cleared where that ORDER BY is one bare
-    /// column a WHERE equality to a constant fixes -- written on it, or, in
-    /// an inner join, on a column a join clause equates it with -- so the
-    /// constant is in its equivalence class and the pathkey is redundant.
-    /// The column stays among the keys the rows above the join read
-    /// (`JoinRows::needed`), so the join's width counts it as PostgreSQL's
-    /// resjunk entry. `None` for any other ORDER BY.
+    /// the select with its ORDER BY cleared where every key of that ORDER
+    /// BY is one a WHERE constant fixes ([`Self::joined_order_keys_fixed`]),
+    /// so each pathkey is redundant. The columns stay among the keys the
+    /// rows above the join read (`JoinRows::needed`), so the join's width
+    /// counts them as PostgreSQL's resjunk entries. `None` for any other
+    /// ORDER BY.
     pub(crate) fn joined_redundant_order_select(
         &self,
         sel: &secantus_pgplan::Select,
     ) -> Option<secantus_pgplan::Select> {
+        let fixed = self.joined_order_keys_fixed(sel)?;
+        if !fixed.iter().all(|f| *f) {
+            return None;
+        }
+        let mut cleared = sel.clone();
+        cleared.order.clear();
+        Some(cleared)
+    }
+
+    /// The select with only the ORDER BY keys of a join planned as joined
+    /// rows that no WHERE constant fixes (RP-1348): PostgreSQL's Sort is by
+    /// those alone (`pathkey_is_redundant`), priced as an ORDER BY of them.
+    /// With it, the positions of the keys kept. `None` where no key, or
+    /// every key, is fixed.
+    pub(crate) fn joined_reduced_order_select(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<(secantus_pgplan::Select, Vec<usize>)> {
+        let fixed = self.joined_order_keys_fixed(sel)?;
+        if !fixed.iter().any(|f| *f) || fixed.iter().all(|f| *f) {
+            return None;
+        }
+        let at: Vec<usize> = (0..fixed.len()).filter(|i| !fixed[*i]).collect();
+        let mut reduced = sel.clone();
+        reduced.order = at.iter().map(|i| sel.order[*i].clone()).collect();
+        Some((reduced, at))
+    }
+
+    /// Per ORDER BY key of a join planned as joined rows, whether it is a
+    /// bare column a WHERE equality to a constant fixes -- written on it,
+    /// or, in an inner join, on a column a join clause equates it with --
+    /// so the constant is in its equivalence class and the pathkey is
+    /// redundant (RP-1172, RP-1348). `None` for a select that is no such
+    /// join, or has no ORDER BY.
+    fn joined_order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Option<Vec<bool>> {
         use secantus_pgplan::joins::{JoinKind, JoinNode};
         use secantus_pgplan::Statement;
         let sub = sel.sub.as_ref()?;
         let Statement::JoinRows(j) = sub.plan.as_ref() else {
             return None;
         };
-        let [k] = sel.order.as_slice() else {
-            return None;
-        };
-        if sel.join.is_some()
-            || k.expr.is_some()
-            || k.jsonb
-            || k.bpchar
-            || !j.needed.contains(&k.field)
-        {
+        if sel.join.is_some() || sel.order.is_empty() {
             return None;
         }
         let JoinNode::Join {
@@ -5155,19 +5210,25 @@ impl PgHandler {
             Some(Some(v)) => pg_type(key).is_some_and(|t| constant_in_class(&t, &v)),
             _ => false,
         };
-        let through_class = || {
+        let through_class = |key: &str| {
             *kind == JoinKind::Inner
                 && equi
                     .iter()
                     .chain(&j.where_equalities)
-                    .any(|(l, r)| (*l == k.field && fixed(r)) || (*r == k.field && fixed(l)))
+                    .any(|(l, r)| (*l == key && fixed(r)) || (*r == key && fixed(l)))
         };
-        if !fixed(&k.field) && !through_class() {
-            return None;
-        }
-        let mut cleared = sel.clone();
-        cleared.order.clear();
-        Some(cleared)
+        Some(
+            sel.order
+                .iter()
+                .map(|k| {
+                    k.expr.is_none()
+                        && !k.jsonb
+                        && !k.bpchar
+                        && j.needed.contains(&k.field)
+                        && (fixed(&k.field) || through_class(&k.field))
+                })
+                .collect(),
+        )
     }
 
     /// [`Self::narrow_sort_column`] for a join planned as joined rows
