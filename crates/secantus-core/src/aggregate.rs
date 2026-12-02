@@ -3169,7 +3169,10 @@ fn project_one(doc: &Document, spec: &Document, vars: &Vars) -> R<Document> {
 
     if has_inclusion {
         let mut result = Document::new();
-        if id_handling != Some(0) {
+        // A computed `_id` is appended with the other computed fields, in
+        // spec order, after the included ones (mongod 8.2.11; RM-1070).
+        let id_computed = computed.iter().any(|(k, _)| *k == "_id");
+        if id_handling != Some(0) && !id_computed {
             if let Some(id) = doc.get("_id") {
                 result.insert("_id".to_string(), id.clone());
             }
@@ -3813,6 +3816,20 @@ mod project_id_only_tests {
         apply_pipeline(docs, &[bson!({"$project": spec})], &Vars::new(), None)
             .unwrap()
             .remove(0)
+    }
+
+    /// A computed `_id` follows the included fields, in spec order (RM-1070).
+    #[test]
+    fn a_computed_id_follows_the_included_fields() {
+        let keys = |spec: Bson| project(spec).keys().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            keys(Bson::Document(doc! {"_id": "$w", "v": 1})),
+            ["v", "_id"]
+        );
+        assert_eq!(
+            keys(Bson::Document(doc! {"b": "$w", "_id": "$w"})),
+            ["b", "_id"]
+        );
     }
 
     /// mongod 8.2.11 (2026-09-30).

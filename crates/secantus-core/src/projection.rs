@@ -760,6 +760,13 @@ pub fn apply_projection_with(
             } else {
                 apply_projection_with(doc, &flags, query, vars)?
             };
+            // A computed `_id` is a computed field like any other: mongod
+            // 8.2.11 appends it after the included fields, in spec order
+            // (`{_id: "$a", a: 1}` -> `{a, _id}`), so the implicitly kept
+            // stored `_id` must not hold its first place (RM-1070).
+            if computed.iter().any(|(k, _)| k == "_id") {
+                result.remove("_id");
+            }
             with_computed(&mut result, doc, &computed, vars)?;
             return Ok(result);
         }
@@ -1092,6 +1099,22 @@ mod tests {
             );
         }
         owned
+    }
+
+    /// mongod 8.2.11 appends a computed `_id` after the included fields, in
+    /// spec order (RM-1070).
+    #[test]
+    fn a_computed_id_follows_the_included_fields() {
+        let d = doc! {"_id": 7, "a": 1, "b": 2, "z": 3};
+        let keys = |s: Document| proj(d.clone(), s).keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(doc! {"_id": "$a", "a": 1}), ["a", "_id"]);
+        assert_eq!(
+            keys(doc! {"b": "$z", "_id": "$a", "a": 1}),
+            ["a", "b", "_id"]
+        );
+        assert_eq!(keys(doc! {"b": "$z", "_id": "$a"}), ["b", "_id"]);
+        assert_eq!(keys(doc! {"_id": "$nope", "a": 1}), ["a"]);
+        assert_eq!(keys(doc! {"_id.x": "$a", "a": 1}), ["_id", "a"]);
     }
 
     fn raw_of(d: &Document) -> Vec<u8> {

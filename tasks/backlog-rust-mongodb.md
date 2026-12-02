@@ -3714,13 +3714,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
 
-- [ ] **A `$project` that computes `_id` puts it first.** For
-      `[{$project: {_id: "$a", a: 1}}]` mongod 8.2.11 returns `{a: 1, _id:
-      1}`, the computed `_id` after the included field, and this server
-      `{_id: 1, a: 1}`. Measured 2026-12-01 working RM-920.
-      Verify: tests/backlog/test_rm_found_rm920.py::test_a_computed_id_follows_the_included_fields
-      Backlog-ID: RM-1070
-
 - [ ] **`explain` lists `$toString` as written.** mongod 8.2.11 prints
       `{$toString: "$a"}` in a `$project` as the `$convert` it parses it
       into (`{$convert: {input: "$a", to: {$const: "string"}, format:
