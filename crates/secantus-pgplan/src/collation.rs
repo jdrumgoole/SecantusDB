@@ -467,25 +467,38 @@ pub fn icu_collations() -> impl Iterator<Item = (i64, &'static str, &'static str
         })
 }
 
+/// The recorded ICU collations by name: `(locale, collversion)`. Read once:
+/// `pg_collation`'s rows ask for every built-in's version, and a scan of the
+/// table per name made each read of the catalog quadratic in it (RP-1768).
+fn icu_by_name() -> &'static std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)> {
+    static BY_NAME: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)>,
+    > = std::sync::OnceLock::new();
+    BY_NAME.get_or_init(|| {
+        let mut by_name = std::collections::HashMap::new();
+        for l in ICU_COLLATIONS.lines() {
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let mut p = l.split('\t');
+            let (Some(_oid), Some(name), Some(locale)) = (p.next(), p.next(), p.next()) else {
+                continue;
+            };
+            // The first line of a name, as the scans this replaces found.
+            by_name.entry(name).or_insert((locale, p.next()));
+        }
+        by_name
+    })
+}
+
 /// The `collversion` the recorded ICU collation `name` has.
 pub fn icu_collation_version(name: &str) -> Option<&'static str> {
-    ICU_COLLATIONS
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .find_map(|l| {
-            let mut p = l.split('\t');
-            p.next()?;
-            (p.next()? == name).then_some(())?;
-            p.next()?;
-            p.next()
-        })
+    icu_by_name().get(name).and_then(|(_, v)| *v)
 }
 
 /// The ICU locale of a built-in ICU collation.
 fn icu_builtin(name: &str) -> Option<&'static str> {
-    icu_collations()
-        .find(|(_, n, _)| *n == name)
-        .map(|(_, _, l)| l)
+    icu_by_name().get(name).map(|(l, _)| *l)
 }
 
 /// Is `locale` one ICU can build a collator for? (`CREATE COLLATION`'s

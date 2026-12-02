@@ -178,6 +178,10 @@ enum Prepared<'a> {
     /// a block reads through an index): its rows built whole when it is
     /// fed, as the materialised path builds them.
     Rows(&'a secantus_pgplan::joins::JoinNode),
+    /// A leftmost item already read: a system catalog read for its join's
+    /// other side's key (`PgHandler::catalog_probe_rows`, RP-1768), or the
+    /// side read before it for that.
+    Held(Vec<Document>),
     /// `node`, `join`'s tree or a left side within it, in its plan's order
     /// (`PgHandler::plan_orders`): with three to eight tables the one
     /// PostgreSQL's search picks (`three_table_rows`, `four_table_rows`),
@@ -540,7 +544,11 @@ impl PgHandler {
             },
             JoinNode::Lateral { .. } => Ok(None),
             JoinNode::Join {
-                left, right, equi, ..
+                kind,
+                left,
+                right,
+                equi,
+                ..
             } => {
                 let left = match planned {
                     Some(join) if self.plan_orders(join, left) != PlanOrder::AsWritten => {
@@ -636,6 +644,29 @@ impl PgHandler {
                         }
                     }
                 }
+                // A system catalog on a side whose unmatched rows the join
+                // drops, beside a left side built whole anyway: read for the
+                // other side's key, as `join_rows` reads it (RP-1768).
+                if let Prepared::Rows(lnode) = left.as_ref() {
+                    if Self::is_catalog_key_leaf(lnode) || Self::is_catalog_key_leaf(right) {
+                        let (lrows, probed) =
+                            self.catalog_probed_sides(*kind, lnode, right, equi)?;
+                        let rows = match probed {
+                            Some(rows) => rows,
+                            None => self.join_rows(right)?,
+                        };
+                        let bytes: usize = rows.iter().map(doc_bytes).sum();
+                        if bytes > *budget {
+                            return Ok(None);
+                        }
+                        *budget -= bytes;
+                        return Ok(Some(Prepared::Join {
+                            node,
+                            left: Box::new(Prepared::Held(lrows)),
+                            right: rows,
+                        }));
+                    }
+                }
                 // Anything else (a subquery, a function, a join): built
                 // whole, as the materialised path builds it, and held only
                 // within the bound.
@@ -680,6 +711,14 @@ impl PgHandler {
                         return Ok(());
                     }
                 }
+            }
+            Prepared::Held(rows) => {
+                for chunk in rows.chunks(JOIN_BATCH) {
+                    if !sink(chunk.to_vec())? {
+                        break;
+                    }
+                }
+                Ok(())
             }
             Prepared::Rows(node) => {
                 let rows = self.join_rows(node)?;

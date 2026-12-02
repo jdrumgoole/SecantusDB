@@ -11965,6 +11965,148 @@ impl PgHandler {
         self.materialise_sub_cells(stmt, def, None)
     }
 
+    /// Is `node` a leaf reading one of the system catalogs whose oid index
+    /// `catalog_key` knows? Only then is a join's other side read first.
+    pub(crate) fn is_catalog_key_leaf(node: &secantus_pgplan::joins::JoinNode) -> bool {
+        matches!(
+            node,
+            secantus_pgplan::joins::JoinNode::Leaf { plan, .. }
+                if matches!(plan.as_ref(), Statement::Select(s)
+                    if matches!(s.table.as_str(), "pg_attribute" | "pg_class" | "pg_type"))
+        )
+    }
+
+    /// A join's two sides for `join_rows`: the left side's rows, and the
+    /// right side's where they were read here. A catalog leaf on a side
+    /// whose unmatched rows the join drops (either side of an inner join,
+    /// the nullable side of an outer one) is read for the other side's key
+    /// (`catalog_probe_rows`); the other side is read first for that. A
+    /// LATERAL right side is left alone, as is any other join.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn catalog_probed_sides(
+        &self,
+        kind: secantus_pgplan::joins::JoinKind,
+        left: &secantus_pgplan::joins::JoinNode,
+        right: &secantus_pgplan::joins::JoinNode,
+        equi: &[(String, String)],
+    ) -> PgWireResult<(Vec<Document>, Option<Vec<Document>>)> {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        if equi.is_empty() || matches!(right, JoinNode::Lateral { .. }) {
+            return Ok((self.join_rows(left)?, None));
+        }
+        if matches!(kind, JoinKind::Inner | JoinKind::Right) && Self::is_catalog_key_leaf(left) {
+            let rrows = self.join_rows(right)?;
+            for (lk, rk) in equi {
+                if let Some(lrows) = self.catalog_probe_rows(left, lk, &rrows, rk)? {
+                    return Ok((lrows, Some(rrows)));
+                }
+            }
+            return Ok((self.join_rows(left)?, Some(rrows)));
+        }
+        let lrows = self.join_rows(left)?;
+        if matches!(kind, JoinKind::Inner | JoinKind::Left) && Self::is_catalog_key_leaf(right) {
+            for (lk, rk) in equi {
+                if let Some(rrows) = self.catalog_probe_rows(right, rk, &lrows, lk)? {
+                    return Ok((lrows, Some(rrows)));
+                }
+            }
+        }
+        Ok((lrows, None))
+    }
+
+    /// A system catalog leaf of a join read as PostgreSQL reads it on the
+    /// inner side of a nested loop: through the catalog's oid index, for the
+    /// one key the other side's rows hold (RP-1768). `pg_attribute JOIN
+    /// pg_class ON c.oid = a.attrelid WHERE c.relname = 't'` scans
+    /// `pg_class_relname_nsp_index` and then `pg_attribute_relid_attnum_index`
+    /// for that relation's oid, and reads no other relation's attributes;
+    /// built whole, every relation's were.
+    ///
+    /// `leaf` is joined on `leaf_key` to `other_key` of `other`, the rows of
+    /// the join's other side, already read. The caller has checked that a
+    /// leaf row matching none of them cannot reach the join's output (an
+    /// inner join, or `leaf` on an outer join's nullable side), so leaving
+    /// those rows out is exact: the rows read are those the full read would
+    /// have joined, in its order. `None` -- read the leaf as usual -- unless
+    /// the leaf is a plain read of a catalog whose oid index the key leads
+    /// (`catalog_key`) and the other side holds at most one key, every key
+    /// an integer; with none, the leaf has no row to give.
+    pub(crate) fn catalog_probe_rows(
+        &self,
+        leaf: &secantus_pgplan::joins::JoinNode,
+        leaf_key: &str,
+        other: &[Document],
+        other_key: &str,
+    ) -> PgWireResult<Option<Vec<Document>>> {
+        use secantus_pgplan::joins::JoinNode;
+        let JoinNode::Leaf { plan, def, columns } = leaf else {
+            return Ok(None);
+        };
+        let Statement::Select(sel) = plan.as_ref() else {
+            return Ok(None);
+        };
+        let plain = sel.sub.is_none()
+            && sel.join.is_none()
+            && sel.series.is_none()
+            && sel.windows.is_empty()
+            && sel.order.is_empty()
+            && sel.distinct == secantus_pgplan::Distinct::None
+            && sel.limit.is_none()
+            && sel.offset == 0
+            && sel.lock.is_none()
+            && sel.lock_clauses.is_empty()
+            && Self::virtual_table(&sel.table).is_some();
+        if !plain {
+            return Ok(None);
+        }
+        // The stored field the joined key reads: the leaf def's column at
+        // the select's position of it.
+        let Some((_, leaf_field)) = columns.iter().find(|(k, _)| k == leaf_key) else {
+            return Ok(None);
+        };
+        let Some(stored) = def
+            .columns
+            .iter()
+            .position(|c| c.field() == *leaf_field)
+            .and_then(|i| sel.columns.get(i))
+            .map(|(_, f)| f.clone())
+        else {
+            return Ok(None);
+        };
+        if catalog_key(&sel.table, &bson::doc! { stored.clone(): 0_i64 }).is_none() {
+            return Ok(None);
+        }
+        let mut key: Option<i64> = None;
+        for row in other {
+            let k = match row.get(other_key) {
+                None | Some(Bson::Null) => continue,
+                Some(Bson::Int32(n)) => i64::from(*n),
+                Some(Bson::Int64(n)) => *n,
+                Some(_) => return Ok(None),
+            };
+            match key {
+                Some(seen) if seen != k => return Ok(None),
+                _ => key = Some(k),
+            }
+        }
+        let Some(key) = key else {
+            return Ok(Some(Vec::new()));
+        };
+        let pin = bson::doc! { stored: key };
+        let mut probed = sel.clone();
+        probed.filter = if sel.filter.is_empty() {
+            pin
+        } else {
+            bson::doc! { "$and": [Bson::Document(sel.filter.clone()), Bson::Document(pin)] }
+        };
+        let node = JoinNode::Leaf {
+            plan: Box::new(Statement::Select(probed)),
+            def: def.clone(),
+            columns: columns.clone(),
+        };
+        self.join_rows(&node).map(Some)
+    }
+
     /// `materialise_sub`, leaving out the columns `skip` marks (by position):
     /// ones nothing outside reads (`SubSource::unread`, a join leaf's columns
     /// no joined row carries), which PostgreSQL never keeps in a tuple
@@ -12114,7 +12256,11 @@ impl PgHandler {
                         return Ok(rows);
                     }
                 }
-                let lrows = self.join_rows(left)?;
+                // A system catalog on a side whose unmatched rows the join
+                // drops is read through its oid index for the other side's
+                // key (`catalog_probe_rows`, RP-1768): that side is read
+                // first.
+                let (lrows, probed_right) = self.catalog_probed_sides(*kind, left, right, equi)?;
                 if let JoinNode::Lateral {
                     sql,
                     params,
@@ -12138,7 +12284,10 @@ impl PgHandler {
                         right_keys,
                     );
                 }
-                let mut rrows = self.join_rows(right)?;
+                let mut rrows = match probed_right {
+                    Some(rows) => rows,
+                    None => self.join_rows(right)?,
+                };
                 let mut lrows = lrows;
                 // The equalities between one side's own columns its
                 // equivalence classes imply: quals of that side's scan, so
@@ -13549,6 +13698,115 @@ impl PgHandler {
         Some((std::borrow::Cow::Owned(implied), by))
     }
 
+    /// A narrow join's two sides where one is a system catalog joined on
+    /// the column its oid index leads, and its unmatched rows are dropped:
+    /// the other side read first, and the catalog read for the one key that
+    /// side's rows under the WHERE hold, as PostgreSQL's nested loop probes
+    /// the index (`catalog_probe_rows`, RP-1768). `None` for any other join.
+    /// The other side's rows are returned whole: the join filters them.
+    #[allow(clippy::type_complexity)]
+    fn narrow_catalog_probe(
+        &self,
+        join: &secantus_pgplan::JoinSelect,
+    ) -> PgWireResult<Option<(Vec<Document>, Vec<Document>)>> {
+        if join.left_sub.is_some() || join.right_sub.is_some() || join.left.1 == join.right.1 {
+            return Ok(None);
+        }
+        let Some((a, b)) = &join.on else {
+            return Ok(None);
+        };
+        let (lcol, rcol) = if a.0 == join.left.1 {
+            (&a.1, &b.1)
+        } else {
+            (&b.1, &a.1)
+        };
+        let field = |table: &str, col: &str| self.lookup(table).and_then(|d| d.field_of(col));
+        let (Some(lf), Some(rf)) = (field(&join.left.0, lcol), field(&join.right.0, rcol)) else {
+            return Ok(None);
+        };
+        let keyed = |table: &str, f: &str| {
+            matches!(table, "pg_attribute" | "pg_class" | "pg_type")
+                && catalog_key(table, &bson::doc! { f: 0_i64 }).is_some()
+        };
+        // The catalog on the right of any join (an outer join's right is its
+        // nullable side), or on the left of an inner one. Where both could
+        // be, the side the WHERE restricts is the outer one, read first.
+        let right_ok = keyed(&join.right.0, &rf);
+        let left_ok = !join.left_join && keyed(&join.left.0, &lf);
+        if !right_ok && !left_ok {
+            return Ok(None);
+        }
+        let (left_preds, right_preds) = self.narrow_join_preds(join)?;
+        // A `pg_class` side the WHERE pins by `relname` reads that name's
+        // rows alone (`virtual_rows`' name pin): PostgreSQL's plan reads it
+        // first, through `pg_class_relname_nsp_index`.
+        let name_pin = |table: &str, alias: &str| -> Option<Document> {
+            if table != "pg_class" {
+                return None;
+            }
+            let field = self.lookup(table)?.field_of("relname")?;
+            join.filter.iter().find_map(|p| match (&p.op, &p.value) {
+                (secantus_pgplan::JoinOp::Eq, Bson::String(s))
+                    if p.alias == alias && p.col == "relname" =>
+                {
+                    Some(bson::doc! { field.clone(): s.clone() })
+                }
+                _ => None,
+            })
+        };
+        let left_pin = name_pin(&join.left.0, &join.left.1);
+        let right_pin = name_pin(&join.right.0, &join.right.1);
+        let probe_right = right_ok
+            && (!left_ok
+                || left_pin.is_some()
+                || (right_pin.is_none() && (right_preds.is_empty() || !left_preds.is_empty())));
+        let (other_table, other_field, other_preds, other_pin, cat_table, cat_field) =
+            if probe_right {
+                (&join.left.0, &lf, &left_preds, left_pin, &join.right.0, &rf)
+            } else {
+                (&join.right.0, &rf, &right_preds, right_pin, &join.left.0, &lf)
+            };
+        // The pin is one of the WHERE's own predicates, applied again by the
+        // join: reading through it drops only rows the join would drop.
+        let other = match other_pin {
+            Some(pin) => self
+                .virtual_rows_checked(other_table, &pin)?
+                .unwrap_or_default(),
+            None => self.table_docs(other_table)?,
+        };
+        let mut key: Option<Option<i64>> = Some(None);
+        for row in other.iter().filter(|d| other_preds.iter().all(|keep| keep(d))) {
+            let k = match row.get(other_field) {
+                None | Some(Bson::Null) => continue,
+                Some(Bson::Int32(n)) => i64::from(*n),
+                Some(Bson::Int64(n)) => *n,
+                Some(_) => {
+                    key = None;
+                    break;
+                }
+            };
+            match key {
+                Some(Some(seen)) if seen != k => {
+                    key = None;
+                    break;
+                }
+                _ => key = Some(Some(k)),
+            }
+        }
+        let catalog = match key {
+            Some(None) => Vec::new(),
+            Some(Some(k)) => self
+                .virtual_rows_checked(cat_table, &bson::doc! { cat_field.clone(): k })?
+                .unwrap_or_default(),
+            None => self.table_docs(cat_table)?,
+        };
+        Ok(Some(if probe_right {
+            (other, catalog)
+        } else {
+            (catalog, other)
+        }))
+    }
+
     fn join_docs_with(
         &self,
         join: &secantus_pgplan::JoinSelect,
@@ -13557,6 +13815,13 @@ impl PgHandler {
         bound: Option<usize>,
         keep_order_key: bool,
     ) -> PgWireResult<Vec<Document>> {
+        let (left_rows, right_rows) = match (left_rows, right_rows) {
+            (None, None) => match self.narrow_catalog_probe(join)? {
+                Some((l, r)) => (Some(l), Some(r)),
+                None => (None, None),
+            },
+            sides => sides,
+        };
         let mut left_rows = Some(match left_rows {
             Some(r) => r,
             None => self.table_docs(&join.left.0)?,
@@ -26445,6 +26710,17 @@ impl PgHandler {
     /// a function ran, a `SET ROLE` -- reads afresh. Relations whose rows
     /// move with data (sequences, large objects, activity) are not cached.
     fn virtual_rows(&self, name: &str, filter: &Document) -> Option<Vec<Document>> {
+        // `pg_class` by name: the rows of relations of that name alone, as
+        // its relname index reads them (RP-1768). Built for this read, and
+        // not cached: it is a few rows.
+        if name == "pg_class" && catalog_key(name, filter).is_none() {
+            if let Some(relname) = pinned_relname(filter) {
+                CLASS_NAME_PIN.with(|p| *p.borrow_mut() = Some(relname));
+                let rows = self.catalog_rows_keyed(name, None);
+                CLASS_NAME_PIN.with(|p| *p.borrow_mut() = None);
+                return Some(rows?.filtered(filter));
+            }
+        }
         const CACHED: &[&str] = &[
             "pg_am",
             "pg_attrdef",
@@ -27282,6 +27558,14 @@ impl PgHandler {
                     .collect()
             }
             "pg_class" => {
+                // A read by name builds that name's rows alone; anything
+                // this build reads of `pg_class` itself is not pinned.
+                let name_pin = CLASS_NAME_PIN.with(|p| p.borrow_mut().take());
+                let other_name = |raw: &str| {
+                    name_pin
+                        .as_deref()
+                        .is_some_and(|n| secantus_pgplan::schemas::split_key(raw).1 != n)
+                };
                 let f = |name: &str| def.field_of(name).expect("column");
                 // `relowner`: the owning role's oid; the bootstrap
                 // superuser's (10) when the owner is not a role this
@@ -27312,6 +27596,9 @@ impl PgHandler {
                     .collect();
                 let sizes = self.recorded_sizes();
                 for t in self.shared_table_defs().ok()?.iter() {
+                    if other_name(&t.name) {
+                        continue;
+                    }
                     let mut d = Document::new();
                     d.insert(
                         f("oid"),
@@ -27394,6 +27681,9 @@ impl PgHandler {
                 }
                 let mut stored_indexes: HashMap<String, Vec<Document>> = HashMap::new();
                 for ix in &indexes {
+                    if other_name(&ix.name) {
+                        continue;
+                    }
                     let mut d = Document::new();
                     d.insert(f("oid"), Bson::Int64(ix.oid));
                     // In its table's schema: the `schema.name` key that
@@ -27475,6 +27765,9 @@ impl PgHandler {
                 // tells one from a table.
                 // A view is a relation too, `relkind 'v'`.
                 for (name, _) in self.views().unwrap_or_default() {
+                    if other_name(&name) {
+                        continue;
+                    }
                     let natts = self
                         .internal_query(&format!(
                             "SELECT * FROM {} LIMIT 0",
@@ -27514,6 +27807,9 @@ impl PgHandler {
                 }
                 for s in self.all_sequence_docs().ok()? {
                     let name = s.get_str("_id").unwrap_or_default().to_string();
+                    if other_name(&name) {
+                        continue;
+                    }
                     let mut d = Document::new();
                     d.insert(f("oid"), Bson::Int64(self.sequence_relid(&name)));
                     d.insert(f("relname"), name.as_str());
@@ -27559,7 +27855,7 @@ impl PgHandler {
                     .collect();
                 for (name, oid, fields) in self.composites().unwrap_or_default().iter() {
                     let oid = *oid;
-                    if listed.contains(&oid) || self.lookup(name).is_some() {
+                    if other_name(name) || listed.contains(&oid) || self.lookup(name).is_some() {
                         continue;
                     }
                     let (schema, bare) = secantus_pgplan::schemas::split_key(name);
@@ -27597,12 +27893,21 @@ impl PgHandler {
                     rows.push(d);
                 }
                 // PostgreSQL's own relations, as its pg_class lists them.
-                rows.extend(catalog_meta::class_rows(&def, |nsp| {
-                    namespaces
-                        .iter()
-                        .find(|(n, _)| n == nsp)
-                        .map_or(0, |(_, o)| *o)
-                }));
+                let relname = f("relname");
+                rows.extend(
+                    catalog_meta::class_rows(&def, |nsp| {
+                        namespaces
+                            .iter()
+                            .find(|(n, _)| n == nsp)
+                            .map_or(0, |(_, o)| *o)
+                    })
+                    .into_iter()
+                    .filter(|d| {
+                        name_pin
+                            .as_deref()
+                            .is_none_or(|n| d.get_str(&relname).is_ok_and(|r| r == n))
+                    }),
+                );
                 rows
             }
             "pg_namespace" => {
@@ -56810,7 +57115,23 @@ impl PgHandler {
         // the catalog: 620 ms at 250 tables in a debug build (RP-014).
         // Not while a catalog-changing statement runs: what it wrote is
         // committed but the version has not moved yet.
-        if !self.storage.in_user_txn()
+        //
+        // An extended-protocol statement group outside a block (the
+        // transaction `open_extended_group` opens at its first Execute) is
+        // an autocommit statement's: its catalog reads are PostgreSQL's
+        // catalog snapshot, the latest committed catalog, unless the group
+        // changed the catalog itself, which `committed_table_defs` refuses
+        // (`catalog_untouched`). Read through the transaction instead, every
+        // prepared statement's Execute decoded the whole catalog several
+        // times over (RP-1768: 21 ms a catalog join with no other table,
+        // 94 ms with 400, in a debug build).
+        let autocommit_group = self
+            .implicit_extended
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !self
+                .in_transaction
+                .load(std::sync::atomic::Ordering::Relaxed);
+        if (!self.storage.in_user_txn() || autocommit_group)
             && self
                 .catalog_statements
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -59587,6 +59908,39 @@ thread_local! {
     /// out of the per-message cache.
     static CATALOG_FILL_ERROR: std::cell::RefCell<Option<PgWireError>> =
         const { std::cell::RefCell::new(None) };
+    /// The `relname` a `pg_class` read pins (RP-1768): its build makes only
+    /// the rows of relations of that name, as PostgreSQL's
+    /// `pg_class_relname_nsp_index` returns them. Taken by the build as its
+    /// first act, so a read the build makes of `pg_class` is never pinned.
+    static CLASS_NAME_PIN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The `relname` `filter` requires a `pg_class` row to hold, if it requires
+/// one: an equality with a string at the top of the filter or in its
+/// top-level `$and`.
+fn pinned_relname(filter: &Document) -> Option<String> {
+    static FIELD: OnceLock<Option<String>> = OnceLock::new();
+    let field = FIELD
+        .get_or_init(|| PgHandler::virtual_table("pg_class").and_then(|d| d.field_of("relname")))
+        .as_ref()?;
+    fn find(filter: &Document, field: &str) -> Option<String> {
+        let direct = filter.get(field).and_then(|v| match v {
+            Bson::String(s) => Some(s.clone()),
+            Bson::Document(d) if d.len() == 1 => match d.get("$eq") {
+                Some(Bson::String(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        direct.or_else(|| {
+            filter.get_array("$and").ok()?.iter().find_map(|c| match c {
+                Bson::Document(d) => find(d, field),
+                _ => None,
+            })
+        })
+    }
+    find(filter, field)
 }
 
 /// Note `e`, a read a virtual catalog's rows needed, for the statement
