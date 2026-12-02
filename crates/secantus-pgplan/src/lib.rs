@@ -8558,6 +8558,13 @@ fn routine_type_missing(tn: &pg_query::protobuf::TypeName) -> Result<Option<Stri
     {
         return Ok(None);
     }
+    // A bare user type's name is looked up through the search path
+    // (`TypenameGetTypid`), not only as `public`'s (RP-1475).
+    if let [bare] = parts.as_slice() {
+        if schemas::type_schema_of(&pgtypes::user_type_key(bare)).is_some() {
+            return Ok(None);
+        }
+    }
     let row_type = match parts.as_slice() {
         [bare] => schemas::relation_exists(&schemas::resolve_unqualified(bare)),
         [schema, bare] => {
@@ -41417,7 +41424,7 @@ pub const USER_TYPE_ARRAY_OID_OFFSET: i64 = 100_000;
 /// `to_regtype('x')`), read through the grammar as `parseTypeString` reads
 /// it: an unquoted part folds to lower case, a quoted one keeps its case.
 fn text_type_oid(name: &str) -> Option<i64> {
-    if let Some(oid) = pgtypes::oid_of_name(name).or_else(|| pgtypes::pseudo_type_oid(name)) {
+    if let Some(oid) = pgtypes::oid_of_type_text(name).or_else(|| pgtypes::pseudo_type_oid(name)) {
         return Some(oid);
     }
     let Some((parts, array)) = parsed_type_name(name) else {
@@ -44041,15 +44048,17 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
     // `'sad'::mood` -- an enum VALUE. The value stays its label text (which
     // is also how the store carries it); only membership is checked, and the
     // failure is 22P02 with PostgreSQL's own wording.
-    if let Some((_, labels)) = user_enum(target) {
+    if let Some((enum_oid, labels)) = user_enum(target) {
         return match value {
             Bson::String(label) => {
                 if labels.contains(&label) {
                     Ok(Bson::String(label))
                 } else {
+                    // `format_type_be`: quoted, and qualified when not
+                    // visible (`"Date"`, `s."T"`).
                     Err(Error::InvalidText(format!(
                         "invalid input value for enum {}: \"{label}\"",
-                        schemas::type_visible_name(target)
+                        regtype_text(enum_oid)
                     )))
                 }
             }

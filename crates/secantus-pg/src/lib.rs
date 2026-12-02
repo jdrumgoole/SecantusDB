@@ -63658,7 +63658,7 @@ impl PgHandler {
                 by_oid(o).or_else(|| by_oid(o - Self::USER_TYPE_ARRAY_OID_OFFSET))
             }),
         };
-        let Some((name, _, labels)) = found else {
+        let Some((_, enum_oid, labels)) = found else {
             return Ok(());
         };
         fn first_bad<'a>(v: &'a Bson, labels: &[String]) -> Option<&'a str> {
@@ -63676,7 +63676,7 @@ impl PgHandler {
                     "22P02".to_owned(),
                     format!(
                         "invalid input value for enum {}: \"{label}\"",
-                        secantus_pgplan::schemas::type_visible_name(name)
+                        secantus_pgplan::regtype_text(*enum_oid)
                     ),
                 );
                 info.where_context =

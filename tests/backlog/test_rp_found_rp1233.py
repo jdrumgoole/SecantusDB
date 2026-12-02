@@ -570,9 +570,11 @@ def test_an_array_table_column(conn: psycopg.Connection[Any]) -> None:
     assert got == [([1, 2],)]
 
 
-@pytest.mark.backlog("RP-1475")
+@pytest.mark.backlog_fixed("RP-1475")
 def test_a_type_named_like_a_built_in(conn: psycopg.Connection[Any]) -> None:
-    """An enum `"Date"` is not the built-in `date`, on 15.20."""
+    """An enum `"Date"` is not the built-in `date`, on 15.20. The parameter
+    was `date` (`oid_of_name` folded the key `Date`), and the variable
+    could not be found off `public`."""
     got = [
         _answer(
             conn,

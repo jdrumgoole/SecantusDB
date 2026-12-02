@@ -1338,7 +1338,32 @@ fn declared_var_type(raw: &str) -> String {
     if base.eq_ignore_ascii_case("bit") {
         return format!("bit(1){array}");
     }
-    canonical_type(raw)
+    on_search_path(canonical_type(raw))
+}
+
+/// A declared type's key with a bare user type's name looked up as
+/// `TypenameGetTypid` looks it up when the function compiles: the session's
+/// temporary schema, then each schema on the search path, so `v "T"` is the
+/// `"T"` of the first schema that has one, not always `public`'s (RP-1475).
+/// A built-in, a qualified name, and a type no schema on the path holds
+/// keep the key they have.
+fn on_search_path(key: String) -> String {
+    let (base, array) = match key.strip_suffix("[]") {
+        Some(b) => (b, "[]"),
+        None => (key.as_str(), ""),
+    };
+    if base.contains(['.', '(']) || !is_user_type_key(base) {
+        return key;
+    }
+    match secantus_pgplan::schemas::type_schema_of(base) {
+        Some(schema) if schema != "pg_catalog" => {
+            format!(
+                "{}{array}",
+                secantus_pgplan::schemas::relation_key(&schema, base)
+            )
+        }
+        _ => key,
+    }
 }
 
 /// Is `key`, a type key of the catalog without its `[]`, a user type's? A
@@ -4570,7 +4595,7 @@ fn length_read_type(base: &str) -> String {
 /// A canonical type (see [`canonical_type`]) as SQL text: a name the
 /// grammar would fold (`Over845`) is quoted, so the cast names the same
 /// type (RP-865). A modifier or `[]` after the name is kept as written.
-fn sql_type(ty: &str) -> String {
+pub(crate) fn sql_type(ty: &str) -> String {
     let plain = |w: &str| {
         w.chars()
             .next()
