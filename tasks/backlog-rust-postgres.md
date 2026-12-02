@@ -4804,19 +4804,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A failed CREATE INDEX CONCURRENTLY leaves no invalid index.** On
-      PostgreSQL 15.20 (a private cluster) the build commits the catalog row
-      first, and one that fails (22012 from a key, 23505 from a duplicate)
-      leaves the index INVALID: `indisvalid` and `indisready` false,
-      `indislive` true, its name taken (42P07) until DROP INDEX, and writes
-      neither maintain it nor are checked by it. Here `CONCURRENTLY` is
-      planned as the plain form (only its table lock differs), so a build
-      that fails leaves no index and its name is free. The fix needs the two
-      flags kept per index, and the writes, the planner and REINDEX to heed
-      them.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_failed_concurrent_build_leaves_an_invalid_index
-      Backlog-ID: RP-1454
 - [ ] **A partial index over plain columns ignores an error in its
       predicate.** With rows 3 and 1, `create index dz on d (a) where 10 /
       (a - 1) > 0` is 22012 `division by zero` on PostgreSQL 15.20 (a
@@ -6922,3 +6909,35 @@ tests are in `tests/backlog/test_rp_found_rp1435.py`.
       there.
       Verify: tests/backlog/test_rp_found_rp1435.py::test_explicit_collations_conflict_below_an_operator, tests/backlog/test_rp_found_rp1435.py::test_a_stored_expressions_explicit_collations_conflict
       Backlog-ID: RP-1755
+
+## Found while working RP-1454 (2026-12-02)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1454.py`.
+
+- [ ] **ADD CONSTRAINT UNIQUE USING INDEX ignores the index it names.**
+      On PostgreSQL 15.20 `alter table x add constraint k unique using
+      index i` makes `i` the constraint's index, renamed to `k` with the
+      NOTICE `ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index
+      "i" to "k"`, and refuses an index that is not unique (42809 `"i" is
+      not a unique index`, DETAIL `Cannot create a primary key or unique
+      constraint using such an index.`) or not valid (55000 `index "i" is
+      not valid`), both at the constraint (position 23 in the test). Here
+      the planner reads `ConstrUnique` without its `indexname`: the
+      constraint is built over no columns, so over a unique index it is
+      23505 `could not create unique index "k"`, `Key ()=() is
+      duplicated.`, and over a plain one it answers ALTER TABLE. ADD
+      PRIMARY KEY USING INDEX, which does take the index, raises the same
+      two refusals with no position and the 42809 with no DETAIL.
+      Verify: tests/backlog/test_rp_found_rp1454.py::test_add_unique_using_index_takes_the_index_over
+      Backlog-ID: RP-1766
+
+- [ ] **`pg_get_indexdef(oid, 0, true)` keeps an operator key's extra
+      parentheses.** psql's `\d` lists an index by the pretty form, which
+      on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
+      plain form prints `(((10 / (a - 1))))`. Here both print the plain
+      form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
+      key (`lower(b)`) prints the same in both. RP-1560 is the same
+      mechanism in a unique violation's DETAIL.
+      Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
+      Backlog-ID: RP-1767

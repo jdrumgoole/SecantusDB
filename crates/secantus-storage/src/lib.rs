@@ -4009,6 +4009,19 @@ fn index_serves_this_thread(opts: &Document) -> bool {
     index_bindata_order(opts) == order::bindata_order()
 }
 
+/// The option that marks an index NOT READY: listed in the catalog, its
+/// name taken, but holding no entries, maintained by no write, enforcing
+/// no uniqueness and chosen by no planner -- mongod's `ready: false`, and
+/// what a PostgreSQL `CREATE INDEX CONCURRENTLY` that failed leaves
+/// (`indisready` / `indisvalid` false, RP-1454). Absent means ready.
+pub const INDEX_READY_OPT: &str = "ready";
+
+/// Whether an index is ready: built, maintained and usable
+/// ([`INDEX_READY_OPT`]).
+pub fn index_ready(opts: &Document) -> bool {
+    opts.get_bool(INDEX_READY_OPT) != Ok(false)
+}
+
 /// The collation an index's ENTRIES are keyed by, from its catalog options.
 fn index_key_collation(opts: &Document) -> Option<Collation> {
     if opts.get_i32(COLLATION_KEYS).ok()? != secantus_core::collation::KEY_FORMAT {
@@ -18320,7 +18333,11 @@ impl Storage {
         geo_sphere: Option<GeoSphere>,
         key_coll: Option<Collation>,
     ) -> Result<Option<IndexPlan>> {
-        let entries: Vec<EntryKey> = if let Some(geo) = &geo {
+        // An index not ready is built empty: no row is read, so no key can
+        // fail and no duplicate is reported.
+        let entries: Vec<EntryKey> = if !index_ready(options) {
+            Vec::new()
+        } else if let Some(geo) = &geo {
             // 2d geo index: one geohash cell per point-valued doc. Always flagged
             // multikey so the regular (numeric) pickers skip it.
             stored_options.insert("multikey", Bson::Boolean(true));
@@ -19315,6 +19332,7 @@ impl Storage {
         let mut indexes = self.iter_indexes(session, db, coll)?;
         indexes.retain(|(_, _, opts)| {
             !opts.get_bool("hidden").unwrap_or(false)
+                && index_ready(opts)
                 && !opts.contains_key(COLLATION_KEYS)
                 && index_serves_this_thread(opts)
         });
@@ -19338,6 +19356,7 @@ impl Storage {
             .any(|(n, k, o)| {
                 o.contains_key(COLLATION_KEYS)
                     && !o.get_bool("hidden").unwrap_or(false)
+                    && index_ready(o)
                     && named(n, k)
             }))
     }
@@ -20669,12 +20688,14 @@ impl Storage {
     }
 
     /// Parse every stored index into an `IndexDesc` (name, key_spec, sparse,
-    /// unique, partial filter).
+    /// unique, partial filter). An index not ready is left out: no write
+    /// maintains it and no plan reads it ([`INDEX_READY_OPT`]).
     fn index_descs(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<IndexDesc>> {
         let rid_bytes = is_clustered(session, db, coll)?;
         Ok(self
             .iter_indexes(session, db, coll)?
             .into_iter()
+            .filter(|(_, _, opts)| index_ready(opts))
             .map(|(name, key_spec, opts)| {
                 let mut desc = index_desc_from(name, key_spec, &opts);
                 desc.rid_bytes = rid_bytes;
@@ -22971,6 +22992,9 @@ impl Storage {
         id_idx.insert("name", ID_INDEX_NAME.to_string());
         let mut out = vec![(id_idx, vec![Vec::new()])];
         for (name, key_spec, opts) in self.iter_indexes(&session, db, coll)? {
+            if !index_ready(&opts) {
+                continue;
+            }
             let paths = if opts.get_bool("multikey").unwrap_or(false) {
                 self.multikey_paths_of(&session, db, coll, &name, &key_spec)?
             } else {
@@ -27512,7 +27536,9 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
         let text = key.values().any(|kind| kind.as_str() == Some("text"));
         indexes.push(mdb_catalog::CatalogIndex {
             spec,
-            ready: true,
+            // An index whose build failed and left it listed is not ready,
+            // as mongod lists an unfinished one (RP-1454).
+            ready: index_ready(&opts),
             multikey: if pathless {
                 // A wildcard index is multikey once a document has held an
                 // array under it, with no paths (its own entries say where);
@@ -27597,6 +27623,7 @@ fn is_internal_index_option(k: &str) -> bool {
             | "buildSeq"
             | "multikeyPaths"
             | "timeseriesOriginalSpec"
+            | INDEX_READY_OPT
     )
 }
 
@@ -30110,6 +30137,68 @@ mod tests {
         assert_eq!(pg, vec![3]);
         // mongod's order, without it: the longer "x10" is above "x8" too.
         assert_eq!(ids_of(&st, "c", above_x8), vec![2, 3]);
+    }
+
+    /// An index created not ready (`ready: false`, what a failed
+    /// PostgreSQL `CREATE INDEX CONCURRENTLY` leaves, RP-1454) is listed,
+    /// but built over no document, enforces no uniqueness, is maintained by
+    /// no write and read by no plan; the catalog lists it as mongod lists an
+    /// unfinished index. Created ready again, it is built and enforces.
+    #[test]
+    fn an_index_not_ready_is_listed_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("db");
+        std::fs::create_dir_all(&home).unwrap();
+        let st = Storage::open(home.to_str().unwrap()).unwrap();
+        // Every write goes in: an insert reports a refused document.
+        let put = |id: i32, u: i32| {
+            let (n, refused) = st
+                .insert(
+                    "app",
+                    "c",
+                    vec![encode_doc(&doc! {"_id": id, "u": u}).unwrap()],
+                    true,
+                )
+                .unwrap();
+            assert_eq!((n, refused), (1, Vec::new()));
+        };
+        put(1, 7);
+        put(2, 7);
+        let key = doc! {"u": 1i32};
+        st.create_index(
+            "app",
+            "c",
+            "u_1",
+            &key,
+            &doc! {"unique": true, INDEX_READY_OPT: false},
+        )
+        .unwrap();
+        let listed = st.list_indexes("app", "c").unwrap();
+        let ix = listed
+            .iter()
+            .find(|d| d.get_str("name") == Ok("u_1"))
+            .unwrap();
+        assert!(!index_ready(ix));
+        // No uniqueness, and no entry for a write.
+        put(3, 7);
+        assert!(st
+            .planner_indexes("app", "c")
+            .unwrap()
+            .iter()
+            .all(|(d, _)| d.get_str("name") != Ok("u_1")));
+        assert_eq!(ids_of(&st, "c", doc! {"u": 7}), vec![7, 7, 7]);
+        let session = st.conn.open_session().unwrap();
+        assert!(st
+            .index_descs(&session, "app", "c")
+            .unwrap()
+            .iter()
+            .all(|d| d.name != "u_1"));
+        // Built ready, over the rows as they are: the duplicates refuse it.
+        st.drop_index("app", "c", "u_1").unwrap();
+        assert!(matches!(
+            st.create_index("app", "c", "u_1", &key, &doc! {"unique": true}),
+            Err(StorageError::DuplicateKey(_))
+        ));
     }
 
     fn ids_of(st: &Storage, coll: &str, filter: Document) -> Vec<i32> {

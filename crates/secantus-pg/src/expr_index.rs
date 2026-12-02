@@ -110,7 +110,7 @@ impl PgHandler {
             .list_indexes_shared(self.db(), &def.name)
             .map_err(|e| Self::storage_err("could not list the indexes", e))?
             .iter()
-            .any(|ix| Self::index_expressions(ix).is_some()))
+            .any(|ix| secantus_storage::index_ready(ix) && Self::index_expressions(ix).is_some()))
     }
 
     /// `row`'s key in the expression index that `field` holds, as an error
@@ -137,14 +137,19 @@ impl PgHandler {
             .transpose()
     }
 
-    /// `table`'s expression indexes, planned.
+    /// `table`'s expression indexes, planned. One a failed CONCURRENTLY
+    /// build left is not among them: no write keys it, and no plan reads
+    /// it (RP-1454).
     pub(crate) fn expr_indexes(&self, def: &TableDef) -> PgWireResult<Vec<ExprIndex>> {
         let indexes = self
             .storage
             .list_indexes_shared(self.db(), &def.name)
             .map_err(|e| Self::storage_err("could not list the indexes", e))?;
         let mut out = Vec::new();
-        for ix in indexes.iter() {
+        for ix in indexes
+            .iter()
+            .filter(|ix| secantus_storage::index_ready(ix))
+        {
             out.extend(Self::plan_expr_index(def, ix)?);
         }
         Ok(out)
