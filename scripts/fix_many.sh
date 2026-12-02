@@ -171,30 +171,42 @@ lane() {
         # (scripts/wait_for_load.sh has the 2026-11-02 numbers).
         scripts/wait_for_load.sh "fix_many item $n" 2>>"$out/summary.txt"
         [[ -e $out/STOP ]] && return 0
-        # A reused lane's cargo targets grow with every item: cargo keeps
-        # each build's incremental state and never removes a stale one. On
-        # 2026-11-07 two lanes reached 41 and 50 GB after about six items
-        # each (36 GB of it incremental) and filled the disk mid-gate. The
-        # incremental state is a cache: clear it before each item (the
-        # compiled dependencies stay, so the next build is not cold), and
-        # stop the batch rather than start an item on a disk below the floor.
+        # A reused lane keeps cargo's incremental state from item to item:
+        # it is what makes the next item's rebuild cheap. Clearing it before
+        # every item, as this loop did until 2026-12-02, cost 123 s of
+        # compile an item (a gate's five compile passes: 172 s cleared, 50 s
+        # kept; 12-core Mac, tasks/plan-build-cycle-speedup.md). Kept, it
+        # held at 5.1 GB over seven items, peaking at 8.4 GB just after a
+        # cold build (summed file sizes; du, below, counts a hard-linked
+        # file once and reads lower), so it is cleared only past a cap
+        # above that peak. The cap is not optional: on 2026-11-07 two lanes
+        # reached 41 and 50 GB after about six real items each, 36 GB of it
+        # incremental, and filled the disk mid-gate.
         if [[ -n $wt ]]; then
-            rm -rf "$wt"/crates/target/*/incremental "$wt"/crates/*/target/*/incremental
-            # cargo also keeps every superseded compiled dependency in
-            # target/*/deps, so a lane still grows item by item (lane 1 of
-            # the 2026-11-08 batch reached 43 GB after ~8 items). Past the
-            # cap, wipe the lane's cargo targets: one cold build (~10-15
-            # min) instead of a batch stopped at the disk floor. The lane's
-            # .venv and its WiredTiger build/ stay. The cap was 35 GB, and
-            # batch 4 (2026-11-26..28) wiped a lane nine times in 47 items
-            # with 782 GB free: 80 GB is a wipe every ~16 items per lane at
-            # ~4 GB an item (Joe, 2026-11-28). The disk floor below still
-            # stops a batch on a smaller disk.
+            local inc_gb
+            inc_gb=$(du -sgc "$wt"/crates/target/*/incremental "$wt"/crates/*/target/*/incremental 2>/dev/null | awk 'END {print $1 + 0}')
+            if [[ $inc_gb -gt ${SECANTUS_LANE_INCREMENTAL_MAX_GB:-12} ]]; then
+                rm -rf "$wt"/crates/target/*/incremental "$wt"/crates/*/target/*/incremental
+                echo "$(date '+%F %T') lane $k: ${inc_gb} GB of incremental state over SECANTUS_LANE_INCREMENTAL_MAX_GB (${SECANTUS_LANE_INCREMENTAL_MAX_GB:-12}): cleared" >>"$out/summary.txt"
+            fi
+            # A lane still grows item by item (lane 1 of the 2026-11-08
+            # batch reached 43 GB after ~8 items). A one-line edit repeated
+            # in place grew nothing (du, 2026-12-02), so the growth comes
+            # from what real items do -- switching branches, touching more
+            # crates -- and is not yet pinned down. Past the cap, wipe the
+            # lane's cargo targets: one cold build (~10-15 min) instead of a
+            # batch stopped at the disk floor. The
+            # lane's .venv and its WiredTiger build/ stay. The cap was 35 GB,
+            # and batch 4 (2026-11-26..28) wiped a lane nine times in 47
+            # items with 782 GB free, so it went to 80 GB (Joe, 2026-11-28);
+            # it is 92 since incremental state is kept (80 plus the
+            # incremental cap). The disk floor below still stops a batch on
+            # a smaller disk, which can set both caps lower.
             local lane_gb
             lane_gb=$(du -sg "$wt" 2>/dev/null | awk '{print $1}')
-            if [[ ${lane_gb:-0} -gt ${SECANTUS_LANE_MAX_GB:-80} ]]; then
+            if [[ ${lane_gb:-0} -gt ${SECANTUS_LANE_MAX_GB:-92} ]]; then
                 rm -rf "$wt"/crates/target "$wt"/crates/*/target
-                echo "$(date '+%F %T') lane $k: ${lane_gb} GB over SECANTUS_LANE_MAX_GB (${SECANTUS_LANE_MAX_GB:-80}): cargo targets wiped" >>"$out/summary.txt"
+                echo "$(date '+%F %T') lane $k: ${lane_gb} GB over SECANTUS_LANE_MAX_GB (${SECANTUS_LANE_MAX_GB:-92}): cargo targets wiped" >>"$out/summary.txt"
             fi
         fi
         # uv's cache keeps every wheel each lane's `./inv sync` builds: it

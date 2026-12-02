@@ -1,8 +1,12 @@
 # Plan: cut the per-item build cycle on the Mac lanes
 
-Status: **planned, not started** (2026-12-01). Measured on the Windows PC
-only; every step below measures on a Mac before it changes the repo. Joe runs
-it on the 12-core Mac, or points a session there at this file.
+Status: **done on the 12-core Mac** (2026-12-02, `origin/main` 7b2986f07,
+cargo 1.100.0). Step 2 adopted with a 12 GB cap; steps 3 and 4 measured and
+not adopted; an apparent debug-object leak turned out to be a counting error
+(hard links), and `split-debuginfo` stays at its default. The numbers and
+decisions are in "Mac results" below. Still open: confirm it
+over a real batch's first ten items ("Landing and rollout"), and the M1
+takes the change as it is.
 
 Stop `scripts/fix_many.sh` wiping cargo's incremental state before every item,
 then trim debug info on the big crates. On the Windows PC the wipe alone made
@@ -286,18 +290,78 @@ Fill the Mac column as each step finishes. Each row decides one step.
 
 | Measurement | Decides | PC | Mac |
 | --- | --- | --- | --- |
-| Five passes, incremental kept (s) | Step 2 | 126.5 | |
-| Five passes, incremental wiped (s) | Step 2 | 427.8 | |
-| Incremental state after 1 item (GB) | Step 2 cap | 6.8 | |
-| Incremental state after 6 items (GB) | Step 2 cap | not measured | |
-| `pg-test-build`, full debug info (s) | Step 3 | 94-104 | |
-| `pg-test-build`, `big4` trimmed (s) | Step 3 | 39.5 | |
-| Cold build, no cache (s) | Step 4 | 940 at 16 jobs | |
-| Cold build, sccache warm (s) | Step 4 | not measured | |
-| Fast gate, compile steps as a share of the whole | What to do next | not measured | |
+| Five passes, incremental kept (s) | Step 2 | 126.5 | 49.6 |
+| Five passes, incremental wiped (s) | Step 2 | 427.8 | 172.2 |
+| Incremental state after 1 item (GB) | Step 2 cap | 6.8 | 5.1 (8.4 just after a cold build) |
+| Incremental state after 6 items (GB) | Step 2 cap | not measured | 5.1 |
+| `pg-test-build`, full debug info (s) | Step 3 | 94-104 | 16.7 |
+| `pg-test-build`, `big4` trimmed (s) | Step 3 | 39.5 | 16.1 |
+| Cold build, no cache (s) | Step 4 | 940 at 16 jobs | 328 at 10 jobs |
+| Cold build, sccache warm (s) | Step 4 | not measured | 223 at 10 jobs |
+| Fast gate, compile steps as a share of the whole | What to do next | not measured | not separable, see below |
 
 The last row matters most. If compile is a small share of a fast gate on the
 Mac, the next target is test execution and load-waiting, not the compiler.
+
+## Mac results (2026-12-02)
+
+12-core Mac, pinned detached worktree at 7b2986f07, `CARGO_BUILD_JOBS=3` for
+every timed round (10 for cold builds, which are not the measurement), load
+under 2-2.5 before each run. Both rounds of each kind agreed within 2.5 s.
+
+**Step 1 / 2: adopted.** Kept 49.6 s, wiped 172.2 s (pg-clippy 8.6 / 27.0,
+pg-test-build 16.7 / 63.3, ws-clippy 5.9 / 13.5, ws-test-build 10.6 / 31.3,
+pg-build 7.9 / 37.3): 123 s an item, past the 60 s stop rule. Six growth
+rounds with nothing wiped held incremental state at 5.1 GB; it reads 8.4 GB
+just after a cold build, before cargo drops the stale sessions. (These are
+summed file sizes, which count a hard-linked file once per name; the lane
+script's `du` counts it once and reads lower, so the cap fires late, not
+early.) The cap is
+12 GB, above that peak; the lane cap goes from 80 to 92.
+
+**Step 3: not adopted.** `big4` `line-tables-only` took the five passes to
+47.3 s, 4.6% faster, under the 15% bar (as expected: `unpacked` already keeps
+debug info out of the link on macOS). `all` was not run.
+
+**Step 4: not adopted** (sccache uninstalled, Joe). A cold build through an
+empty cache took 358 s, through a full one 223 s (99.9% hits: Rust 1,031 of
+1,033, C/C++ 1,596 of 1,597), short of the halving bar. What is left is our
+own crates (incremental, which sccache does not cache), 270 uncacheable
+build-script and link calls, and linking. Same-worktree hits only; at 3 jobs
+it was not measured.
+
+**Gate share.** This Mac's lanes run `gate_rm.py` (MongoDB), not
+`gate_pg.sh`, and lane 2 gates on GitHub Actions. The newest local fast gate
+on record (`gatepar3`, 2026-11-28) spent 593 s in build-only steps
+(`binary-build` 173, `server-build` 420) and 792 s in cargo test steps that
+mix compiling and running, but its steps overlap, so a wall-clock share
+cannot be read from it.
+
+**Not in the plan: an apparent debug-object leak, which was not one.** The
+script's `target_gb` (summed file sizes) grew ~1.5 GB a round while
+incremental state stayed flat, and a file listing across one item found
+3,865 new `*.rcgu.o` files (1.86 GB by size), none removed, in
+`target/debug/build/<crate>/<hash>/out/`: 256 per unit per build under new
+names, which macOS's default `split-debuginfo = "unpacked"` keeps because
+the binary's debug map points at them. But those names are hard links to
+objects the incremental state already holds. Measured with `du`, which
+counts an inode once, the targets did not grow at all: `unpacked` 15.64 ->
+15.64 -> 15.64 GiB over two items, `off` 30.43 -> 30.36 -> 30.36. So
+**do not size anything from summed file sizes in a cargo target**: they
+over-count by the hard links (27.8 GB of incremental state by size was 9 GB
+by `du`).
+
+The `split-debuginfo` trial still stands as timing: `packed` 221 s for the
+five passes (`dsymutil` on every link), `off` 49.9 s against `unpacked`'s
+49.6. `off` drops file and line from backtrace frames (a panic still reports
+its location) and lldb's source stepping. With no disk to gain, Joe kept the
+default (2026-12-02).
+
+What does grow a real lane (~4 GB an item, 43 GB after ~8 items on
+2026-11-08) is not reproduced by a one-line edit repeated in place: it comes
+from what real items do -- branch switches, more crates touched -- and is
+still open. Measure it with `du`, per item, over the first ten items of the
+next batch.
 
 ## The timing script
 
