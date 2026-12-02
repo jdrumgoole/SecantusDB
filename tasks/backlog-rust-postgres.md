@@ -4155,18 +4155,46 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       index. Only the plan differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_an_icu_index_does_not_serve_a_c_comparison
       Backlog-ID: RP-1807
-- [ ] **OPEN -- EXPLAIN shows a Seq Scan for an indexed `=` on an array
-      ANDed with a filter.** Over `t int[]` with a B-tree index, 2,000
-      analysed rows `array[i%100, 1]`, `t = array[1, 1] and b < 0` is a
-      Bitmap Heap Scan on 15.20 (`Recheck Cond: (t =
-      '{1,1}'::integer[])`). `stats_correlations` leaves arrays out: with
-      them in, the plan and costs were 15.20's (`4.43..22.62`), but the
-      scan's whole WHERE was printed as its `Filter: ((t = ARRAY[1, 1])
-      AND (b < 0))`, with no `Index Cond` or `Recheck Cond`. The fix
-      prints them and folds the array constant, then takes that exclusion
-      out. Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_array_key_with_a_filter
-      Backlog-ID: RP-1501
+- [ ] **OPEN -- EXPLAIN does not price a Sort or Aggregate over an
+      indexed array's `=`.** Over `t int[]` with a B-tree index, 2,000
+      analysed rows `array[i%100, 1]`, `select count(*) ... where t =
+      array[1, 1]` is an Aggregate (`cost=22.63..22.64`) over a Bitmap
+      Heap Scan on 15.20, and `... and b < 500 order by b` a Sort
+      (`cost=22.68..22.69 rows=5`) over one. Here both are unpriced over
+      a Seq Scan, the Aggregate through a Subquery Scan, where the same
+      WHERE alone is priced as 15.20's Bitmap Heap Scan (RP-1501). Not
+      yet traced; an array comparison is evaluated per row
+      (`array_compare_is_per_row`), the likely place to start. A scalar
+      `int` key's Sort and Aggregate are priced. Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_aggregate_over_an_array_key
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_sort_over_an_array_key
+      Backlog-ID: RP-1815
+- [ ] **OPEN -- An `IN` list of arrays is one Bitmap Index Scan, not a
+      BitmapOr.** Over the same indexed `t int[]`, `t in (array[1, 1],
+      array[2, 1])` is an `OR` of two `=` on 15.20 (`transformAExprIn`
+      finds no array type of `integer[]` for a ScalarArrayOpExpr): a
+      BitmapOr of two Bitmap Index Scans, `cost=8.88..26.48 rows=40`.
+      Here the `OR` is the Index Cond of one Bitmap Index Scan
+      (`cost=8.87..26.37`). The Recheck Cond is 15.20's. Only the plan
+      differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_an_in_list_of_arrays_is_a_bitmap_or
+      Backlog-ID: RP-1816
+- [ ] **OPEN -- A two-dimensional array constant is printed unfolded and
+      not priced.** Over the same indexed `t int[]`, `t = array[[1, 1]]`
+      is an Index Scan (`cost=0.28..8.29 rows=1`, `Index Cond: (t =
+      '{{1,1}}'::integer[])`) on 15.20. Here it is an unpriced Seq Scan
+      printing `Filter: (t = ARRAY['{1,1}'::integer[]])`: the inner
+      `ARRAY[...]` is folded, the outer one not. `t = '{{1,1}}'` is
+      also unpriced. Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_a_two_dimensional_array_key
+      Backlog-ID: RP-1817
+- [ ] **OPEN -- EXPLAIN does not price an array built from a column.**
+      Over the same `t int[]`, `t = array[b, 1]` is a Seq Scan at
+      `cost=0.00..42.00 rows=10` on 15.20 (no index qual; `eqsel` with a
+      non-constant). Here the Seq Scan is unpriced. Only the plan
+      differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_array_built_from_a_column
+      Backlog-ID: RP-1818
 - [ ] **OPEN -- EXPLAIN does not price a join of keys of two collations
       where one is indexed.** `p3.a = p7.t`, a default-collation text
       PRIMARY KEY and a `collate "C"` key, is a Hash Join at

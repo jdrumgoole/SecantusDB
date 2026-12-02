@@ -21,8 +21,8 @@ was made to price its index scans (each test names its table's rows):
 - EXPLAIN did not price a comparison of an indexed `name` column, and a
   `name` index was sized with 64-byte keys where `name_ops` keeps a
   `cstring` (RP-1499, fixed). It did not price one of a column under an
-  ICU collation (RP-1500, fixed), and does not price an indexed
-  array's `=` ANDed with a filter (RP-1501), a join of keys of two
+  ICU collation (RP-1500, fixed), or an indexed array's `=` ANDed with
+  a filter (RP-1501, fixed), and does not price a join of keys of two
   collations where one is indexed (RP-1502), or a GROUP BY of an indexed
   text column (RP-1503).
 
@@ -31,6 +31,16 @@ And, measured the same way on 2026-12-02 while working RP-1499:
 - A `name` column's `IN` list was printed unfolded (RP-1803, fixed).
 - An indexed `= ANY` of an array prints its condition as a Filter
   (RP-1804).
+
+And, measured the same way on 2026-12-02 while working RP-1501, over an
+indexed `int[]` column holding `array[i%100, 1]`:
+
+- `ARRAY[1, 1] = t` was not priced (RP-1813, fixed), and an unindexed
+  array's `=` was printed before the scan's other quals (RP-1814, fixed).
+- A Sort or Aggregate over its `=` is not priced (RP-1815), an `IN` list
+  of arrays is one Bitmap Index Scan where 15.20 builds a BitmapOr
+  (RP-1816), a two-dimensional constant is printed unfolded (RP-1817),
+  and `t = ARRAY[b, 1]` is not priced (RP-1818).
 
 And, measured the same way on 2026-12-02 while working RP-1500, over a
 column under the ICU collation `en-x-icu`:
@@ -451,21 +461,19 @@ def test_an_icu_index_does_not_serve_a_c_comparison(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1501")
+_INT_ARRAYS = [
+    "create table {t} (t int[], b int)",
+    "create index {t}_t on {t}(t)",
+    "insert into {t} select array[i%100, 1], i from generate_series(1, 2000) i",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1501")
 def test_explain_array_key_with_a_filter(dsn: str) -> None:
-    """An indexed array's `=` ANDed with a filter is a Bitmap Heap Scan,
-    its condition the index's."""
-    plan = _explain(
-        dsn,
-        {
-            "a": [
-                "create table {t} (t int[], b int)",
-                "create index {t}_t on {t}(t)",
-                "insert into {t} select array[i%100, 1], i from generate_series(1, 2000) i",
-            ]
-        },
-        "select b from {a} where t = array[1, 1] and b < 0",
-    )
+    """An indexed array's `=` ANDed with a filter was a Bitmap Heap Scan,
+    its condition the index's: `ARRAY[1, 1]` a constant, as
+    `eval_const_expressions` folds it."""
+    plan = _explain(dsn, {"a": _INT_ARRAYS}, "select b from {a} where t = array[1, 1] and b < 0")
     # 15.20.
     assert plan == [
         "Bitmap Heap Scan on a  (cost=4.43..22.62 rows=1 width=4)",
@@ -510,4 +518,110 @@ def test_explain_prices_a_group_by_of_indexed_text(dsn: str) -> None:
         "HashAggregate  (cost=39.00..40.00 rows=100 width=11)",
         "  Group Key: t",
         "  ->  Seq Scan on a  (cost=0.00..29.00 rows=2000 width=3)",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1813")
+def test_explain_array_constant_on_the_left(dsn: str) -> None:
+    """`ARRAY[1, 1] = t` was an unpriced Seq Scan: the constant on the
+    left is the column's clause through the commutator, its Recheck Cond
+    as written and its Index Cond with the key on the left."""
+    plan = _explain(dsn, {"a": _INT_ARRAYS}, "select b from {a} where array[1, 1] = t and b < 0")
+    # 15.20.
+    assert plan == [
+        "Bitmap Heap Scan on a  (cost=4.43..22.62 rows=1 width=4)",
+        "  Recheck Cond: ('{1,1}'::integer[] = t)",
+        "  Filter: (b < 0)",
+        "  ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "        Index Cond: (t = '{1,1}'::integer[])",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1814")
+def test_explain_orders_an_array_equality_after_a_filter(dsn: str) -> None:
+    """An unindexed array's `= ARRAY[...]` joins an equivalence class, put
+    back after the scan's other quals; it was printed first, as written."""
+    unindexed = [_INT_ARRAYS[0], _INT_ARRAYS[2]]
+    plan = _explain(dsn, {"a": unindexed}, "select b from {a} where t = array[1, 1] and b < 0")
+    # 15.20.
+    assert plan == [
+        "Seq Scan on a  (cost=0.00..47.00 rows=1 width=4)",
+        "  Filter: ((b < 0) AND (t = '{1,1}'::integer[]))",
+    ]
+
+
+@pytest.mark.backlog("RP-1815")
+def test_explain_prices_an_aggregate_over_an_array_key(dsn: str) -> None:
+    """An Aggregate over an indexed array's `=` is priced over its Bitmap
+    Heap Scan, with no Subquery Scan between."""
+    plan = _explain(dsn, {"a": _INT_ARRAYS}, "select count(*) from {a} where t = array[1, 1]")
+    # 15.20.
+    assert plan == [
+        "Aggregate  (cost=22.63..22.64 rows=1 width=8)",
+        "  ->  Bitmap Heap Scan on a  (cost=4.43..22.58 rows=20 width=0)",
+        "        Recheck Cond: (t = '{1,1}'::integer[])",
+        "        ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "              Index Cond: (t = '{1,1}'::integer[])",
+    ]
+
+
+@pytest.mark.backlog("RP-1815")
+def test_explain_prices_a_sort_over_an_array_key(dsn: str) -> None:
+    """A Sort over an indexed array's `=` ANDed with a filter is priced."""
+    plan = _explain(
+        dsn, {"a": _INT_ARRAYS}, "select b from {a} where t = array[1, 1] and b < 500 order by b"
+    )
+    # 15.20.
+    assert plan == [
+        "Sort  (cost=22.68..22.69 rows=5 width=4)",
+        "  Sort Key: b",
+        "  ->  Bitmap Heap Scan on a  (cost=4.43..22.62 rows=5 width=4)",
+        "        Recheck Cond: (t = '{1,1}'::integer[])",
+        "        Filter: (b < 500)",
+        "        ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "              Index Cond: (t = '{1,1}'::integer[])",
+    ]
+
+
+@pytest.mark.backlog("RP-1816")
+def test_explain_an_in_list_of_arrays_is_a_bitmap_or(dsn: str) -> None:
+    """An `IN` list of arrays is an `OR` of `=` (there is no array of
+    `integer[]` for a ScalarArrayOpExpr), each arm its own Bitmap Index
+    Scan under a BitmapOr."""
+    plan = _explain(
+        dsn, {"a": _INT_ARRAYS}, "select b from {a} where t in (array[1, 1], array[2, 1])"
+    )
+    # 15.20.
+    assert plan == [
+        "Bitmap Heap Scan on a  (cost=8.88..26.48 rows=40 width=4)",
+        "  Recheck Cond: ((t = '{1,1}'::integer[]) OR (t = '{2,1}'::integer[]))",
+        "  ->  BitmapOr  (cost=8.88..8.88 rows=40 width=0)",
+        "        ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "              Index Cond: (t = '{1,1}'::integer[])",
+        "        ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+        "              Index Cond: (t = '{2,1}'::integer[])",
+    ]
+
+
+@pytest.mark.backlog("RP-1817")
+def test_explain_a_two_dimensional_array_key(dsn: str) -> None:
+    """`ARRAY[[1, 1]]` folds to one constant, `'{{1,1}}'::integer[]`, and
+    an indexed `=` against it is an Index Scan."""
+    plan = _explain(dsn, {"a": _INT_ARRAYS}, "select b from {a} where t = array[[1, 1]]")
+    # 15.20.
+    assert plan == [
+        "Index Scan using a_t on a  (cost=0.28..8.29 rows=1 width=4)",
+        "  Index Cond: (t = '{{1,1}}'::integer[])",
+    ]
+
+
+@pytest.mark.backlog("RP-1818")
+def test_explain_prices_an_array_built_from_a_column(dsn: str) -> None:
+    """`t = ARRAY[b, 1]` is no index qual; its Seq Scan is priced, the
+    `=` estimated without a constant (`eqsel`'s non-constant branch)."""
+    plan = _explain(dsn, {"a": _INT_ARRAYS}, "select b from {a} where t = array[b, 1]")
+    # 15.20.
+    assert plan == [
+        "Seq Scan on a  (cost=0.00..42.00 rows=10 width=4)",
+        "  Filter: (t = ARRAY[b, 1])",
     ]

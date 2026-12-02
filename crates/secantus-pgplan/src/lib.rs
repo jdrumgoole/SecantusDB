@@ -54900,8 +54900,17 @@ fn coerce_any_array(rhs: Bson, element_type: &str) -> Result<Bson> {
 }
 
 /// `const op column` as `column commutator(op) const`, for a built-in
-/// comparison whose left side folds to a constant; `None` otherwise.
+/// comparison whose left side folds to a constant -- an `ARRAY[...]` of
+/// constants too, one `Const` once `eval_const_expressions` has run
+/// (RP-1501); `None` otherwise.
 fn commuted_comparison(e: &AExpr, op: &str) -> Option<AExpr> {
+    fn constant(n: &pg_query::protobuf::Node) -> bool {
+        match n.node.as_ref() {
+            Some(N::AArrayExpr(a)) => a.elements.iter().all(constant),
+            Some(N::TypeCast(tc)) => tc.arg.as_deref().is_some_and(constant),
+            _ => folds_to_constant(n),
+        }
+    }
     let commutator = match op {
         "=" => "=",
         "<>" => "<>",
@@ -54913,7 +54922,7 @@ fn commuted_comparison(e: &AExpr, op: &str) -> Option<AExpr> {
         _ => return None,
     };
     if user_ops::defines(op)
-        || !e.lexpr.as_deref().is_some_and(folds_to_constant)
+        || !e.lexpr.as_deref().is_some_and(constant)
         || !matches!(
             e.rexpr.as_deref().and_then(|r| r.node.as_ref()),
             Some(N::ColumnRef(_))
