@@ -4986,6 +4986,17 @@ fn drop_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
 
 pub fn drop_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::stats_admin::drop_database_problem(doc)?;
+    // Dropping `config` drops `config.transactions`, which mongod refuses on
+    // a session (RM-1076, measured 8.2.11 on a replica set; every driver
+    // sends `dropDatabase` on one). Without a session is not measured.
+    if ctx.db_name == "config" && doc.get_document("lsid").is_ok() {
+        return Err(CommandError::new(
+            40528,
+            "Location40528",
+            "Direct writes against config.transactions cannot be performed using a \
+             transaction or on a session.",
+        ));
+    }
     let storage = ctx.storage()?;
     // Every cursor open on one of its collections ends with that collection.
     if let Ok(cursors) = ctx.cursors() {

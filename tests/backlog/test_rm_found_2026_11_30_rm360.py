@@ -224,10 +224,10 @@ def test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage(
     assert ours == theirs
 
 
-@pytest.mark.backlog("RM-1074")
+@pytest.mark.backlog_fixed("RM-1074")
 def test_a_graph_lookup_absorbs_the_unwind_of_its_as(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 lists the `$graphLookup` alone, with `unwinding`; this
-    server lists the `$unwind` behind it (2026-12-01)."""
+    server listed the `$unwind` behind it (2026-12-01)."""
     pipeline = [{"$redact": "$$KEEP"}, _GRAPH, {"$unwind": "$z"}]
     ours, _ = _names_and_answer(rust_mongo, pipeline)
     theirs, _ = _names_and_answer(mongod, pipeline)

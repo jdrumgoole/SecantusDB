@@ -26,10 +26,17 @@ pub(crate) type UncommittedTypes = HashMap<(&'static str, String), Option<Docume
 /// committed. Later statements in the SAME transaction consult it on top of
 /// the committed catalog; all of it ends with the transaction, whichever
 /// way it ends.
+/// The counter [`PendingCatalog::tables_gen`] draws on.
+static PENDING_TABLES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Default)]
 pub(crate) struct PendingCatalog {
     /// Tables created (`Some`) or dropped (`None`) in the open transaction.
     tables: Mutex<HashMap<String, Option<TableDef>>>,
+    /// Moved, from one counter every session draws on, whenever `tables`
+    /// may have changed ([`Self::tables`]): a view built over these tables
+    /// is current while it stands, in any session (RP-1765).
+    tables_gen: std::sync::atomic::AtomicU64,
     /// Types created or dropped in the open transaction. A plain read does
     /// not see an uncommitted `CREATE TYPE`, so `CREATE TYPE t ...; SELECT
     /// 't'::regtype` in one transaction needs this overlay. Wrapping the
@@ -44,8 +51,26 @@ pub(crate) struct PendingCatalog {
 }
 
 impl PendingCatalog {
+    /// The tables, to change: moves [`Self::tables_gen`].
     pub(crate) fn tables(&self) -> MutexGuard<'_, HashMap<String, Option<TableDef>>> {
+        let guard = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        self.tables_gen.store(
+            PENDING_TABLES_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        guard
+    }
+
+    /// The tables, to read only.
+    pub(crate) fn tables_ref(&self) -> MutexGuard<'_, HashMap<String, Option<TableDef>>> {
         self.tables.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where [`Self::tables`] stands: no other value is ever given to this
+    /// or another session's tables, so a view keyed by it is the view of
+    /// these tables as they stand.
+    pub(crate) fn tables_gen(&self) -> u64 {
+        self.tables_gen.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn types(&self) -> MutexGuard<'_, UncommittedTypes> {

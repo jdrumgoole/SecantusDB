@@ -431,27 +431,30 @@ one beside it.
   GIN test 40 of 40 each.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
-- [ ] **A `CREATE TABLE` inside a transaction block costs more the more
-  tables the database has; in autocommit it does not.** A debug
-  `secantusd-pg` on Linux (Ubuntu 24.04 / WSL2, `8db35e7a8`,
-  2026-12-02), eight `CREATE TABLE`s in autocommit and then eight in one
-  block, four times: with no other table 35.2 ms in autocommit, 36.0 ms
-  for a block's first, 41.4 ms for the rest; with 400 tables 35.9 ms,
-  76.6 ms and 141.6 ms. PostgreSQL 15.20 (private cluster, same
-  measurement) 4.9 / 3.4 / 3.0 ms and 4.4 / 3.3 / 3.2 ms. The gap test
-  measures 23.7 ms against 111.6 ms for the last four of sixteen. The
-  likely cause, read from the code and not yet profiled: in a
-  block that has written the catalog, `install_user_types` neither
-  reuses nor records the catalog view it publishes
-  (`block_wrote_catalog` moves `serial` off 0, and a read on the
-  block's own session may not fill a shared cache), so each later
-  statement rebuilds it from every table: migration tools (Alembic,
-  Django) run their DDL this way. PostgreSQL reads its own transaction's
-  catalog rows through the same caches and indexes, invalidating only
-  the entries a command names (`CommandCounterIncrement`). RP-1112 fixed
-  growth with the block's length, not with the schema; this may be what
-  RP-1530's late statements met on a module server already holding
-  hundreds of tables. Found working the Linux plan's Phase 2.
+- [ ] **A `CREATE TABLE` inside a transaction block still costs more the
+  more tables the database has, though far less than it did.** Found by
+  the Linux plan's Phase 2: a debug `secantusd-pg` (Ubuntu 24.04 / WSL2,
+  `8db35e7a8`, 2026-12-02) took 23.7 ms against 111.6 ms for the last
+  four of sixteen in a block, with no other table and with 400.
+  PostgreSQL 15.20 takes 3.0 and 3.2 ms. PR #3462 made a block's reads of
+  what it has not written come from the shared caches. Those are the
+  table definitions with its own laid over them, the type catalogs, and
+  the storage's index lists, descriptions and options. Placing a new
+  table in the page model now reads only that table's index list. After
+  it, the same build measured 32.8 ms against 35.8 ms on WSL2 (the gap
+  test passes there). Linux CI's backlog-long lane (run 46905183233,
+  2026-12-02) measured 10.1 ms against 13.6 ms, just over the test's
+  then limit of a tenth more plus 2 ms (13.1 ms), so the gap test flipped
+  either way on CI (main's run 46916864555 passed it). The bound is now
+  a twentieth more plus 0.5 ms (11.1 ms there), which PostgreSQL's
+  3.0 / 3.2 ms meets. Its first CI run (PR #3472, pg-oracle
+  backlog lane) measured 7.4 ms against 8.7 ms with a limit of 8.27 ms.
+  The test fails as it should, but by only 0.4 ms. It may still flip
+  until the growth itself is fixed. What still grows is not yet traced. A WT
+  lookup count per statement, the method the earlier growth was found
+  with (`secantus_collections`, `secantus_indexes`, `secantus_idents`
+  lookups at 0 and 400 tables), is the next step. Migration tools
+  (Alembic, Django) run their DDL this way.
   Verify: tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables
   Backlog-ID: RP-1765
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in

@@ -896,12 +896,6 @@ These are explicit non-goals. Don't add them without a reason.
       Found 2026-12-01 working RM-912.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
       Backlog-ID: RM-1073
-- [ ] **`explain` lists the `$unwind` a `$graphLookup` absorbed.** mongod
-      8.2.11 lists `[{$graphLookup: {..., as: "z"}}, {$unwind: "$z"}]` as
-      one `$graphLookup`, as it does a `$lookup`; this server folds only
-      the `$lookup` (`explain/shape.rs`). Found 2026-12-01 working RM-912.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_graph_lookup_absorbs_the_unwind_of_its_as
-      Backlog-ID: RM-1074
 - [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
       does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
       {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
@@ -980,13 +974,6 @@ These are explicit non-goals. Don't add them without a reason.
       and one above the `OR` (not checked). Found 2026-12-01 (RM-939).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_counts_the_fetch_in_each_branch
       Backlog-ID: RM-972
-- [ ] **An `$or` whose branches an `$expr` beside it empties names two
-      scans.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
-      4]}}` over `a_1` and `b_1`, mongod 8.2.11 says `IXSCAN { b: 1 }`; this
-      server says it twice. Both examine no key, in a `find` or a write.
-      Found 2026-12-01 (RM-939).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_branch_an_expr_empties_names_one_scan
-      Backlog-ID: RM-973
 - [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
       `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
       0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
@@ -1510,14 +1497,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **`dropDatabase` drops `config`.** Sent in a session (as every
-      driver sends it), mongod 8.2.11 refuses it on a replica set with
-      40528 "Direct writes against config.transactions cannot be performed
-      using a transaction or on a session."; this server drops the
-      database. Without a session is not measured. Found 2026-12-01
-      working RM-418.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_drop_database_config_in_a_session_is_refused
-      Backlog-ID: RM-1076
 - [ ] **An invalid document can be written to `config.clusterParameters`
       directly.** mongod 8.2.11's op observer checks it before the write
       commits and refuses the write: an update with a field of the wrong
@@ -3643,14 +3622,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_heeds_return_key_and_show_record_id
       Backlog-ID: RM-1008
 
-- [ ] **A tailable find's profile entry has no `keysExamined` or
-      `docsExamined`.** mongod 8.2.11 writes 0 and 5 for one that scans
-      five documents; this server leaves both out, as its count of what a
-      find examined is skipped for a tailable one (measured 2026-12-01).
-      Not established: what each `getMore` should count.
-      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_is_profiled_with_what_it_examined
-      Backlog-ID: RM-1009
-
 ## Found working RM-917, the works of a command's stages (2026-12-01)
 
 - [ ] **A `findAndModify` of one `_id` with a projection is explained as an
@@ -3703,14 +3674,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       working RM-920.
       Verify: tests/backlog/test_rm_found_rm920.py::test_to_string_is_listed_as_a_convert
       Backlog-ID: RM-1071
-
-- [ ] **`explain` plans a `textScore` read with no `$text`.** mongod
-      8.2.11 refuses `[{$limit: 2}, {$project: {k: {$meta: "textScore"}}}]`
-      with 40218 (query requires text score metadata, but it is not
-      available); this server's `explain` answers a plan. Measured
-      2026-12-01 working RM-920.
-      Verify: tests/backlog/test_rm_found_rm920.py::test_explain_refuses_text_score_without_text
-      Backlog-ID: RM-1072
 
 ## Found working RM-1048, oplog scans (2026-12-01)
 
