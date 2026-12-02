@@ -10,11 +10,13 @@ description: >
 # releases (3.0.22, 3.4.7, 3.5.8, 3.6.4, 4.0.2) a delta CRL is never a
 # certificate's list (PostgreSQL sets no X509_V_FLAG_USE_DELTAS), so an
 # issuer with only a delta has no list and the client is told "unknown ca";
-# the runner's PGDG postgresql-15 links Ubuntu's OpenSSL 3.0.13, from before
-# that fix, which reads the delta as a full list. secantusd-pg keeps the
-# current OpenSSL's answer, so the reference the login comparisons run
-# against must link a current OpenSSL too -- which no package for this runner
-# does. Built once per (runner image, versions) and restored after that.
+# the PGDG postgresql-15 links the image's own OpenSSL, which need not have
+# that fix (Ubuntu 24.04's 3.0.13 does not: it reads the delta as a full
+# list; the runner moved to Ubuntu 26 by 2026-12, and a developer box on
+# 24.04 still has 3.0.13). secantusd-pg keeps the current OpenSSL's answer,
+# so the reference the login comparisons run against must link a current
+# OpenSSL whatever the image ships: pinned here, never the system's.
+# Built once per (runner image, versions) and restored after that.
 #
 # Which scope saves it: a cache saved by a pull_request run is readable by
 # that PR alone, and one saved on the default branch by every PR. Each
@@ -129,9 +131,16 @@ runs:
           echo "::error::$BIN/postgres does not load $DIR/openssl/lib/libssl"
           exit 1
         fi
-        got=$("$DIR/openssl/bin/openssl" version | cut -d' ' -f2)
-        if [ "$got" != "$OSSL" ]; then
-          echo "::error::OpenSSL reports $got, expected $OSSL"
+        # The CLI has no rpath: without LD_LIBRARY_PATH it loads the image's
+        # libcrypto, and fails outright on one older than 3.4 (Ubuntu 24.04's
+        # 3.0.13 lacks the OPENSSL_3.4.0 symbols it asks for). Check both the
+        # version it was built as and the library it actually loaded.
+        out=$(LD_LIBRARY_PATH="$DIR/openssl/lib" "$DIR/openssl/bin/openssl" version)
+        got=$(cut -d' ' -f2 <<<"$out")
+        lib=$(sed -n 's/.*(Library: OpenSSL \([^ ]*\).*/\1/p' <<<"$out")
+        lib=${lib:-$got}
+        if [ "$got" != "$OSSL" ] || [ "$lib" != "$OSSL" ]; then
+          echo "::error::OpenSSL reports $out, expected $OSSL"
           exit 1
         fi
 
